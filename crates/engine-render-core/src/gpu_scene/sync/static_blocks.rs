@@ -1,6 +1,6 @@
 //! HLOD representation pages, prewarm VT/NDAG prefetch, residency delta diff, FastGeo pages, and overlap staging.
 
-use super::{SyncAccum, SyncContext, draw_flags};
+use super::{StaticBindings, SyncAccum, SyncContext, draw_flags};
 use crate::gpu_scene::*;
 
 impl GpuSceneCache {
@@ -9,6 +9,7 @@ impl GpuSceneCache {
         ctx: &SyncContext,
         snapshot: &'a RenderSnapshot,
         assets: &AssetRegistry,
+        workers: &engine_jobs::WorkerPool,
         acc: &mut SyncAccum,
     ) -> Result<(Vec<blocks::Block<'a>>, crate::StaticBlockStats)> {
         let frame = &snapshot.scene.static_frame;
@@ -30,6 +31,11 @@ impl GpuSceneCache {
         for page in frame.pages.iter().chain(&frame.prewarm) {
             max_hlod_id = max_hlod_id.max(page.id as usize + 1);
         }
+        let mut bindings = StaticBindings {
+            frame,
+            assets,
+            pending: Some(workers),
+        };
         if self.world.resident_page_bits.len() < max_hlod_id {
             self.world.resident_page_bits.resize(max_hlod_id, false);
         }
@@ -42,7 +48,7 @@ impl GpuSceneCache {
         //    `frame.overlap` / `frame.boundary` incoming indices 1:1.
         for page in &frame.pages {
             let Some((mesh, material, two_sided, has_discard, resolved)) =
-                self.resolve_static_page(page, assets)?
+                self.resolve_static_page(page, &mut bindings)?
             else {
                 continue;
             };
@@ -94,12 +100,12 @@ impl GpuSceneCache {
         let hlod_complete = blocks.len() == frame.pages.len();
 
         // 1b. Process HLOD prewarm requests (UE 5.10 ScreenPixels + VTRequestedPixels prefetch).
-        self.process_prewarm_and_residency_diff(ctx, snapshot, assets, &mut stats)?;
+        self.process_prewarm_and_residency_diff(ctx, &mut bindings, &mut stats)?;
 
         // 2. Bind zero-entity `FastGeoStaticCluster` pages directly into the persistent `Blocks` pool.
         for page in &frame.fast_geo_pages {
             let Some((mesh, material, two_sided, has_discard, resolved)) =
-                self.resolve_static_page(page, assets)?
+                self.resolve_static_page(page, &mut bindings)?
             else {
                 continue;
             };
@@ -163,7 +169,7 @@ impl GpuSceneCache {
     fn resolve_static_page(
         &mut self,
         page: &Arc<engine_assets::StaticPage>,
-        assets: &AssetRegistry,
+        bindings: &mut StaticBindings<'_>,
     ) -> Result<Option<(MeshDrawInfo, u32, bool, bool, Option<blocks::CachedResolve>)>> {
         if let Some((m, mat, ts, hd)) = self.world.instances.blocks.lookup_cached(
             page,
@@ -174,10 +180,10 @@ impl GpuSceneCache {
             self.world.surfaces.touch_slot(mat);
             return Ok(Some((m, mat, ts, hd, None)));
         }
-        let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
+        let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, bindings)? else {
             return Ok(None);
         };
-        let material = self.resolve_base_material_l1(page.material, assets)?;
+        let material = self.resolve_base_material_l1(page.material, bindings.assets)?;
         let two_sided = mesh.dag.is_none()
             && (!mesh.backface_cullable
                 || self.world.surfaces.is_double_sided(material)
@@ -197,18 +203,17 @@ impl GpuSceneCache {
     fn process_prewarm_and_residency_diff(
         &mut self,
         ctx: &SyncContext,
-        snapshot: &RenderSnapshot,
-        assets: &AssetRegistry,
+        bindings: &mut StaticBindings<'_>,
         stats: &mut crate::StaticBlockStats,
     ) -> Result<()> {
-        let frame = &snapshot.scene.static_frame;
+        let frame = bindings.frame;
         let mut prewarm_vt_px: Vec<f32> = Vec::new();
         let mut prewarm_vt_slots: Vec<u32> = Vec::new();
         for (idx, page) in frame.prewarm.iter().enumerate() {
-            let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
+            let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, bindings)? else {
                 continue;
             };
-            let mat_slot = self.resolve_base_material_l1(page.material, assets)?;
+            let mat_slot = self.resolve_base_material_l1(page.material, bindings.assets)?;
             self.world.resident_page_frame_mark[page.id as usize] = true;
             let (screen_px, vt_requested_pixels) = frame
                 .prewarm_sizing

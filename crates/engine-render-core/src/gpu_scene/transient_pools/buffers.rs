@@ -46,7 +46,6 @@ pub struct TransientBufferPool {
     observed_intervals: HashMap<&'static str, TransientInterval>,
     packed_intervals: HashMap<&'static str, TransientInterval>,
     last_config_hash: u64,
-    last_extend: bool,
     needs_repack: bool,
     epoch: u64,
     pub physical_bytes: u64,
@@ -68,7 +67,6 @@ impl Default for TransientBufferPool {
             observed_intervals: HashMap::new(),
             packed_intervals: HashMap::new(),
             last_config_hash: 0,
-            last_extend: false,
             needs_repack: false,
             epoch: 0,
             physical_bytes: 0,
@@ -143,32 +141,30 @@ impl TransientBufferPool {
         })
     }
 
-    /// Record exact Pass-level intervals observed from the just-compiled `GpuPlan` and repack
-    /// the shared linear transient heap whenever intervals widen, new buffers appear, or config changes.
-    pub fn observe_and_repack(
+    /// Apply the last frame's observations before any packet acquires these buffers.
+    pub(crate) fn prepare(
         &mut self,
         device: &Arc<VulkanDevice>,
         deletions: &DeferredDeletionQueue,
         retire_tl: u64,
         config_hash: u64,
         extend_lifetimes: bool,
-        observed: &ObservedPassLifetimes,
     ) -> Result<()> {
         for old_buf in self.retired_standalone.drain(..) {
             deletions.push(retire_tl, old_buf);
         }
-        if self.specs.is_empty() {
-            return Ok(());
-        }
-        let mode_changed =
-            self.last_config_hash != config_hash || self.last_extend != extend_lifetimes;
-        if mode_changed {
+        if self.last_config_hash != config_hash {
             self.observed_intervals.clear();
             self.last_config_hash = config_hash;
-            self.last_extend = extend_lifetimes;
-            self.needs_repack = true;
+            self.needs_repack = !self.packed.is_empty();
         }
+        if self.needs_repack {
+            self.repack(device, deletions, retire_tl, extend_lifetimes)?;
+        }
+        Ok(())
+    }
 
+    pub(crate) fn observe(&mut self, observed: &ObservedPassLifetimes) {
         for desc in &self.specs {
             if let Some(&obs) = observed.buffer_intervals.get(desc.name) {
                 let merged = match self.observed_intervals.get(desc.name).copied() {
@@ -187,11 +183,6 @@ impl TransientBufferPool {
                 }
             }
         }
-
-        if !self.needs_repack || self.observed_intervals.is_empty() {
-            return Ok(());
-        }
-        self.repack(device, deletions, retire_tl, extend_lifetimes)
     }
 
     fn repack(

@@ -1,9 +1,15 @@
 use super::*;
-use crate::{TextureAsset, TextureUsage, bake_texture, load_or_compress_texture};
+use crate::{TextureAsset, TextureBake, TextureUsage, load_or_compress_texture};
 use std::fs;
 
 fn pattern(width: u32, height: u32) -> TextureAsset {
-    let mut tex = TextureAsset::new("odd", width, height, true, vec![0; (width * height * 4) as usize]);
+    let mut tex = TextureAsset::new(
+        "odd",
+        width,
+        height,
+        true,
+        vec![0; (width * height * 4) as usize],
+    );
     let mut state = 0x6412_395fu32;
     for p in tex.rgba8.chunks_exact_mut(4) {
         state ^= state << 13;
@@ -91,8 +97,9 @@ fn repair_bad_headers_roots_and_detail_blocks_at_their_validation_boundary() -> 
     fs::write(path, damaged)?;
     // Interactive registration must not inspect a single detail page.
     assert!(load()?.1);
-    assert!(!bake_texture(&tex, TextureUsage::Color, true, dir.path())?);
-    assert!(bake_texture(&tex, TextureUsage::Color, true, dir.path())?);
+    let bake = TextureBake::new(tex.into(), TextureUsage::Color, true);
+    assert!(!bake.bake(dir.path())?);
+    assert!(bake.bake(dir.path())?);
     assert_eq!(fs::read(path)?, raw);
     Ok(())
 }
@@ -106,9 +113,9 @@ fn direct_images_preserve_aligned_mips_and_luts_and_cache_failures_are_explicit(
         (87, 67, TextureUsage::LinearData, false),
         (257, 2, TextureUsage::LutPalette, true),
     ] {
-        let tex = pattern(w, h);
+        let tex = std::sync::Arc::new(pattern(w, h));
         let (expected, _) = load_or_compress_texture(&tex, usage, bc, None)?;
-        assert!(!bake_texture(&tex, usage, bc, dir.path())?);
+        assert!(!TextureBake::new(tex.clone(), usage, bc).bake(dir.path())?);
         let (disk, hit) = load_or_compress_texture(&tex, usage, bc, Some(dir.path()))?;
         assert!(hit && disk.tiled_svt.is_none());
         assert_eq!(disk.data, expected.data);
@@ -123,7 +130,23 @@ fn direct_images_preserve_aligned_mips_and_luts_and_cache_failures_are_explicit(
     let tex = pattern(257, 12);
     let (fallback, hit) = load_or_compress_texture(&tex, TextureUsage::Color, false, Some(&file))?;
     assert!(!hit && fallback.tiled_svt.unwrap().tile_bytes(0, 1, 0).is_some());
-    assert!(bake_texture(&tex, TextureUsage::Color, false, &file).is_err());
+    assert!(
+        TextureBake::new(tex.into(), TextureUsage::Color, false)
+            .bake(&file)
+            .is_err()
+    );
     assert_eq!(fs::read(&file)?, b"do not overwrite");
+    Ok(())
+}
+
+#[test]
+fn short_pixel_payload_is_rejected_before_encoding_or_publication() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut tex = pattern(31, 17);
+    tex.rgba8.pop();
+    assert!(load_or_compress_texture(&tex, TextureUsage::NormalMap, true, None).is_err());
+    let bake = TextureBake::new(tex.into(), TextureUsage::NormalMap, true);
+    assert!(bake.bake(dir.path()).is_err());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 0);
     Ok(())
 }

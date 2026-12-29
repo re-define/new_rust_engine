@@ -15,6 +15,11 @@ pub(super) struct DirectSamples {
     pub stride: u32,
 }
 
+impl engine_render_core::BlackboardSlot for DirectSamples {
+    type Product = engine_render_core::prod::StochasticDirect;
+    type Value = Self;
+}
+
 pub(super) fn direct_history(
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
@@ -74,7 +79,7 @@ impl RenderSystem for DirectFilter {
             samples,
             history,
             stride,
-        }) = bb.get_custom::<DirectSamples>()
+        }) = bb.slot::<DirectSamples>()
         else {
             // Another direct-light provider can supply complete HDR lighting.
             return Ok(());
@@ -96,10 +101,14 @@ impl RenderSystem for DirectFilter {
             Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
         ];
         let mut buffers = vec![
+            (rdg.track_buffer(frame.camera_buf.handle), Read),
             (rdg.track_buffer(t.vis64_buf.handle), Read),
             (rdg.track_buffer(t.surface_buf.handle), Read),
             (rdg.track_buffer(frame.vis_frame_buf.handle), Read),
-            (rdg.track_buffer(scene.world.material_table_buf.handle), Read),
+            (
+                rdg.track_buffer(scene.world.material_table_buf.handle),
+                Read,
+            ),
         ];
         pc.exposure = env.read_exposure(rdg, &mut buffers)?;
         let pipes = crate::pipelines::DirectPipelines::get(env)?;

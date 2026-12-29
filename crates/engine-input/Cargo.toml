@@ -1,0 +1,20 @@
+[package]
+name = "engine-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+native = ["dep:anyhow", "dep:raw-window-handle", "dep:parking_lot", "dep:windows-sys"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+raw-window-handle = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+parking_lot = { workspace = true, optional = true }
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_System_SystemServices",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_XboxController",
+] }

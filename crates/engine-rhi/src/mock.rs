@@ -9,7 +9,7 @@ use crate::handles::{
 use crate::types::{BufferCopy, BufferImageCopy, ImageLayout, IndexType, ShaderStage};
 use anyhow::{Result, ensure};
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Mutex;
 
@@ -114,6 +114,7 @@ impl MockRenderEncoder {
                 matches!(
                     c,
                     MockCmd::Draw { .. }
+                        | MockCmd::DrawIndirect { .. }
                         | MockCmd::DrawIndexed { .. }
                         | MockCmd::DrawIndexedIndirect { .. }
                         | MockCmd::DrawMeshTasksIndirect { .. }
@@ -158,7 +159,13 @@ impl RenderEncoder for MockRenderEncoder {
         });
     }
 
-    fn draw_indirect(&self, buffer: BufferHandle, offset: DeviceSize, draw_count: u32, stride: u32) {
+    fn draw_indirect(
+        &self,
+        buffer: BufferHandle,
+        offset: DeviceSize,
+        draw_count: u32,
+        stride: u32,
+    ) {
         self.commands.lock().unwrap().push(MockCmd::DrawIndirect {
             buffer,
             offset,
@@ -426,8 +433,6 @@ pub struct MockResourceAudit {
     pub buffer_audits: Vec<(BufferHandle, MockAuditAccess)>,
     pub rejections: Mutex<Vec<String>>,
     pub executed_signals: Mutex<Vec<u64>>,
-    pub known_images: HashSet<ImageHandle>,
-    pub known_buffers: HashSet<BufferHandle>,
 }
 
 impl MockResourceAudit {
@@ -454,7 +459,6 @@ impl ResourceAuditFrame for MockResourceAudit {
         view: ImageViewHandle,
         alias: Option<(u32, Range<u64>)>,
     ) {
-        self.known_images.insert(image);
         self.imported_images.insert(image, (view, alias));
     }
 
@@ -463,7 +467,6 @@ impl ResourceAuditFrame for MockResourceAudit {
     }
 
     fn import_buffer(&mut self, buffer: BufferHandle, alias: Option<(u32, Range<u64>)>) {
-        self.known_buffers.insert(buffer);
         self.imported_buffers.insert(buffer, alias);
     }
 
@@ -479,7 +482,7 @@ impl ResourceAuditFrame for MockResourceAudit {
     ) -> Result<()> {
         if self.strict_imports {
             ensure!(
-                self.known_images.contains(&image),
+                self.imported_images.contains_key(&image),
                 "MockResourceAudit: image {:?} used at {:?} was never imported",
                 image,
                 site
@@ -498,7 +501,7 @@ impl ResourceAuditFrame for MockResourceAudit {
     ) -> Result<()> {
         if self.strict_imports {
             ensure!(
-                self.known_buffers.contains(&buffer),
+                self.imported_buffers.contains_key(&buffer),
                 "MockResourceAudit: buffer {:?} used at {:?} was never imported",
                 buffer,
                 site
@@ -529,154 +532,8 @@ impl ResourceAuditFrame for MockResourceAudit {
     }
 }
 
-/// Headless mock buffer implementing [`crate::RhiBuffer`] for zero-GPU unit tests.
-pub struct MockRhiBuffer {
-    pub name: String,
-    pub handle: BufferHandle,
-    pub device_address: u64,
-    pub bytes: Vec<u8>,
-}
+mod device;
+pub use device::{MockRhiBuffer, MockRhiDevice, MockRhiImage};
 
-impl crate::RhiBuffer for MockRhiBuffer {
-    fn handle(&self) -> BufferHandle {
-        self.handle
-    }
-    fn device_address(&self) -> u64 {
-        self.device_address
-    }
-    fn size(&self) -> u64 {
-        self.bytes.len() as u64
-    }
-    fn write_mapped(&mut self, offset: usize, data: &[u8]) -> Result<()> {
-        ensure!(
-            offset.saturating_add(data.len()) <= self.bytes.len(),
-            "MockRhiBuffer '{}' write out of bounds: {offset}..{} > {}",
-            self.name,
-            offset + data.len(),
-            self.bytes.len()
-        );
-        self.bytes[offset..offset + data.len()].copy_from_slice(data);
-        Ok(())
-    }
-}
-
-/// Headless mock 2D image implementing [`crate::RhiImage`] for zero-GPU unit tests.
-pub struct MockRhiImage {
-    pub name: String,
-    pub handle: ImageHandle,
-    pub view: ImageViewHandle,
-    pub extent: crate::Extent3D,
-    pub format: crate::Format,
-    pub aspect: crate::ImageAspect,
-    pub mip_levels: u32,
-}
-
-impl crate::RhiImage for MockRhiImage {
-    fn handle(&self) -> ImageHandle {
-        self.handle
-    }
-    fn view(&self) -> ImageViewHandle {
-        self.view
-    }
-    fn extent(&self) -> crate::Extent3D {
-        self.extent
-    }
-    fn format(&self) -> crate::Format {
-        self.format
-    }
-    fn aspect(&self) -> crate::ImageAspect {
-        self.aspect
-    }
-    fn mip_levels(&self) -> u32 {
-        self.mip_levels
-    }
-}
-
-/// Headless mock [`crate::RhiDevice`] assigning deterministic handles, BDAs, and bindless slots.
-pub struct MockRhiDevice {
-    capabilities: crate::DeviceCapabilities,
-    next_id: std::sync::atomic::AtomicU64,
-    next_sampled: std::sync::atomic::AtomicU32,
-    next_storage: std::sync::atomic::AtomicU32,
-    pub immediate_cmds: Mutex<Vec<MockCmd>>,
-}
-
-impl Default for MockRhiDevice {
-    fn default() -> Self {
-        Self::new(crate::DeviceCapabilities::default())
-    }
-}
-
-impl MockRhiDevice {
-    pub fn new(capabilities: crate::DeviceCapabilities) -> Self {
-        Self {
-            capabilities,
-            next_id: std::sync::atomic::AtomicU64::new(1),
-            next_sampled: std::sync::atomic::AtomicU32::new(0),
-            next_storage: std::sync::atomic::AtomicU32::new(0),
-            immediate_cmds: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl crate::RhiDevice for MockRhiDevice {
-    fn capabilities(&self) -> crate::DeviceCapabilities {
-        self.capabilities
-    }
-
-    fn create_buffer(&self, desc: crate::RhiBufferDesc<'_>) -> Result<Box<dyn crate::RhiBuffer>> {
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let size = desc.size.max(16) as usize;
-        Ok(Box::new(MockRhiBuffer {
-            name: desc.name.to_owned(),
-            handle: BufferHandle::from_raw(id),
-            device_address: 0x1000_0000 + id * 0x1000,
-            bytes: vec![0u8; size],
-        }))
-    }
-
-    fn create_image_2d(&self, desc: crate::RhiImageDesc<'_>) -> Result<Box<dyn crate::RhiImage>> {
-        let id = self
-            .next_id
-            .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
-        Ok(Box::new(MockRhiImage {
-            name: desc.name.to_owned(),
-            handle: ImageHandle::from_raw(id),
-            view: ImageViewHandle::from_raw(id + 1),
-            extent: crate::Extent3D {
-                width: desc.width,
-                height: desc.height,
-                depth: 1,
-            },
-            format: desc.format,
-            aspect: desc.aspect,
-            mip_levels: desc.mip_levels,
-        }))
-    }
-
-    fn register_sampled_image(&self, _view: ImageViewHandle, _layout: ImageLayout) -> u32 {
-        self.next_sampled
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn register_storage_image(&self, _view: ImageViewHandle) -> u32 {
-        self.next_storage
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn retire_sampled_image(&self, _slot: u32, _retire_timeline: u64) {}
-
-    fn retire_storage_image(&self, _slot: u32, _retire_timeline: u64) {}
-
-    fn immediate_submit(&self, record: &mut dyn FnMut(&dyn ImmediateEncoder)) -> Result<()> {
-        let enc = MockImmediateEncoder::new();
-        record(&enc);
-        self.immediate_cmds
-            .lock()
-            .unwrap()
-            .extend(enc.take_commands());
-        Ok(())
-    }
-}
+#[cfg(test)]
+mod tests;

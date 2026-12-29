@@ -8,10 +8,11 @@ use engine_core::EntityId;
 const PAGE: usize = 256;
 pub const FAST_GEO_GEN_BIT: u32 = 0x8000_0000;
 
+type Directory = Vec<Option<Box<[u32; PAGE]>>>;
+
 #[derive(Default)]
 pub struct FrameColumn<T> {
-    pages: Vec<Option<Box<[u32; PAGE]>>>,
-    fast_geo_pages: Vec<Option<Box<[u32; PAGE]>>>,
+    directories: [Directory; 2],
     ids: Vec<EntityId>,
     values: Vec<T>,
 }
@@ -19,8 +20,8 @@ pub struct FrameColumn<T> {
 pub type SkinSlices = FrameColumn<(u32, u32)>;
 
 #[inline]
-fn is_fast_geo(id: EntityId) -> bool {
-    (id.generation & FAST_GEO_GEN_BIT) != 0
+fn namespace(id: EntityId) -> usize {
+    usize::from((id.generation & FAST_GEO_GEN_BIT) != 0)
 }
 
 impl<T> FrameColumn<T> {
@@ -42,12 +43,8 @@ impl<T> FrameColumn<T> {
         if id.index == u32::MAX {
             return;
         }
-        let fg = is_fast_geo(id);
-        let dir = if fg {
-            &mut self.fast_geo_pages
-        } else {
-            &mut self.pages
-        };
+        let space = namespace(id);
+        let dir = &mut self.directories[space];
         let index = id.index as usize;
         let page = index / PAGE;
         if dir.len() <= page {
@@ -57,7 +54,7 @@ impl<T> FrameColumn<T> {
         let row = &mut entries[index % PAGE];
         if let Some(old) = self.ids.get_mut(*row as usize)
             && old.index == id.index
-            && is_fast_geo(*old) == fg
+            && namespace(*old) == space
         {
             *old = id;
             self.values[*row as usize] = value;
@@ -69,11 +66,7 @@ impl<T> FrameColumn<T> {
     }
     #[inline]
     fn row(&self, id: &EntityId) -> Option<usize> {
-        let dir = if is_fast_geo(*id) {
-            &self.fast_geo_pages
-        } else {
-            &self.pages
-        };
+        let dir = &self.directories[namespace(*id)];
         let index = id.index as usize;
         let row = dir.get(index / PAGE)?.as_ref()?[index % PAGE] as usize;
         (self.ids.get(row) == Some(id)).then_some(row)
@@ -86,11 +79,7 @@ impl<T> FrameColumn<T> {
         let row = self.row(id)?;
         self.ids.swap_remove(row);
         if let Some(&moved) = self.ids.get(row) {
-            let dir = if is_fast_geo(moved) {
-                &mut self.fast_geo_pages
-            } else {
-                &mut self.pages
-            };
+            let dir = &mut self.directories[namespace(moved)];
             let index = moved.index as usize;
             dir[index / PAGE].as_mut().unwrap()[index % PAGE] = row as u32;
         }

@@ -2,6 +2,7 @@
 use super::fixups::{PageFlags, PageWrites, Slot};
 use super::*;
 use engine_assets::FixupChunk;
+use engine_rhi_vulkan::DeferredDeletionQueue;
 use std::cmp::Reverse;
 
 // The staging ring aligns each upload to at least 16 bytes. Reserve the
@@ -98,7 +99,6 @@ impl GeometryStreamingSystem {
             }
             *budget -= cost;
             let mut root = self.pending_root_uploads.pop_front().unwrap();
-            let aid = root.runtime_asset_id as usize;
             let slot = Slot::Root(root.phys_slot);
             match root.payload {
                 RootUploadPayload::Full(payload) => writes.upload(slot, payload),
@@ -108,7 +108,11 @@ impl GeometryStreamingSystem {
                     }
                 }
             }
-            if let Some(asset) = self.assets.get_mut(aid).and_then(Option::as_mut) {
+            if let Some(id) = root.owner {
+                let aid = id as usize;
+                let asset = self.assets[aid]
+                    .as_mut()
+                    .expect("pending root has a live owner");
                 writes.update_cut(
                     asset,
                     &mut self.resident_stream,
@@ -204,13 +208,15 @@ impl GeometryStreamingSystem {
             {
                 return true;
             }
-            let Some((slot, eviction)) = (match self.acquire_slot(completed, available - cost, writes) {
-                Ok(v) => v,
-                Err(e) => {
-                    install_err = Some(e);
-                    return true;
-                }
-            }) else {
+            let Some((slot, eviction)) =
+                (match self.acquire_slot(completed, available - cost, writes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        install_err = Some(e);
+                        return true;
+                    }
+                })
+            else {
                 return true;
             };
             available -= cost + eviction;
@@ -285,6 +291,7 @@ impl GeometryStreamingSystem {
     pub(crate) fn install_ready_pages(
         &mut self,
         staging: &mut StagingRingBuffer,
+        deletions: &DeferredDeletionQueue,
         cur_tl: u64,
         completed_tl: u64,
         budgets: PageBudgets,
@@ -304,10 +311,12 @@ impl GeometryStreamingSystem {
         } else {
             STREAMING_PAGE_BYTES as u64
         };
-        let mut available = staging.available_bytes().saturating_sub(staging_reserve);
+        let mut available = staging
+            .available_bytes()
+            .saturating_sub(staging_reserve + self.metadata_bytes());
         self.upload_roots(&mut writes, &mut available);
         self.upload_streams(&mut writes, available, cur_tl, completed_tl, budgets)?;
-        let copies = writes.stage(staging, cur_tl)?;
+        let copies = self.stage_page_batch(writes, staging, cur_tl, deletions)?;
         let stream_res = self.lru.len() as u32;
         self.stats.stream_pages_resident = stream_res;
         self.stats.io_pending =

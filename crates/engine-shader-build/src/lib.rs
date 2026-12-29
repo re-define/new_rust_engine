@@ -1,11 +1,12 @@
-//! Shared Slang-to-SPIR-V build helper used by `engine-render-core` and all `render-*` crates.
+//! Shared Slang-to-SPIR-V build helper used by `engine-render-core` and shader-owning render features.
 //!
 //! Each render crate owns its own `build.rs` and compiles only its own shaders against
 //! the shared `engine_layout.slang` GPU constants header, keeping shader ownership
 //! decentralized and enabling fast crate-local incremental rebuilds.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,7 +33,7 @@ impl ShaderTarget {
     /// Compute shader with `entry = "cs_main"`; `source` may include a subdirectory
     /// (e.g. `"geometry/hiz_build"` -> symbol `HIZ_BUILD_COMP`, output `hiz_build.comp.spv`).
     pub fn cs(source: &'static str) -> Self {
-        let name = source.rsplit('/').next().unwrap_or(source);
+        let name = source.rsplit('/').next().unwrap();
         Self::cs_entry(name, source, "cs_main")
     }
 
@@ -121,25 +122,22 @@ fn clean_watch_path(path: &Path) -> PathBuf {
 /// only watches real existing shader files on disk (never emitting Cargo watch paths for
 /// `OUT_DIR`-generated headers such as `engine_layout.slang` or `engine_structs.slang`,
 /// which would otherwise force Cargo to treat `build.rs` as permanently dirty).
-fn collect_transitive_shader_watches(shader_dir: &Path, targets: &[ShaderTarget]) -> Vec<PathBuf> {
-    let mut visited = HashSet::<PathBuf>::new();
-    let mut watched = Vec::new();
+fn collect_transitive_shader_watches(
+    shader_dir: &Path,
+    targets: &[ShaderTarget],
+) -> BTreeSet<PathBuf> {
+    let mut watched = BTreeSet::new();
     let mut queue: Vec<PathBuf> = targets
         .iter()
         .map(|t| shader_dir.join(format!("{}.slang", t.source)))
         .collect();
     while let Some(path) = queue.pop() {
-        if !path.is_file() {
-            continue;
-        }
         let clean = clean_watch_path(&path);
-        if !visited.insert(clean.clone()) {
+        if !watched.insert(clean.clone()) {
             continue;
         }
-        watched.push(clean.clone());
-        let Ok(src) = fs::read_to_string(&clean) else {
-            continue;
-        };
+        let src = fs::read_to_string(&clean)
+            .unwrap_or_else(|e| panic!("read shader dependency {}: {e}", clean.display()));
         let parent = clean.parent().unwrap_or(shader_dir);
         for line in src.lines() {
             let trimmed = line.trim();
@@ -157,7 +155,7 @@ fn collect_transitive_shader_watches(shader_dir: &Path, targets: &[ShaderTarget]
                     }
                 }
             } else if let Some(rest) = trimmed.strip_prefix("import ") {
-                let module = rest.split(';').next().unwrap_or("").trim();
+                let module = rest.split_once(';').map_or(rest, |(name, _)| name).trim();
                 if !module.is_empty() && !module.contains(' ') {
                     let rel = format!("{}.slang", module.replace('.', "/"));
                     let candidate = shader_dir.join(&rel);
@@ -179,24 +177,6 @@ fn emit_transitive_shader_watches(shader_dir: &Path, targets: &[ShaderTarget]) {
 
 /// Compile a crate's shaders from workspace `shaders/` into `OUT_DIR/compiled_shaders.rs`.
 pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
-    compile_crate_shaders_inner(targets, false, false);
-}
-
-/// Compile a crate's shaders and also emit `OUT_DIR/engine_struct_checks.rs` (used by `engine-render-core`).
-pub fn compile_crate_shaders_with_struct_checks(targets: &[ShaderTarget]) {
-    compile_crate_shaders_inner(targets, true, false);
-}
-
-/// Compile a crate's shaders and also emit `OUT_DIR/vfx_struct_checks.rs` (used by `render-effects`).
-pub fn compile_crate_shaders_with_vfx_struct_checks(targets: &[ShaderTarget]) {
-    compile_crate_shaders_inner(targets, false, true);
-}
-
-fn compile_crate_shaders_inner(
-    targets: &[ShaderTarget],
-    emit_struct_checks: bool,
-    emit_vfx_checks: bool,
-) {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shader_dir = manifest_dir.join("../../shaders");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -206,7 +186,7 @@ fn compile_crate_shaders_inner(
     println!("cargo:rerun-if-env-changed=SLANGC");
 
     write_engine_layout(&out_dir);
-    structs::write_engine_structs(&out_dir, emit_struct_checks, emit_vfx_checks);
+    structs::write_engine_structs(&out_dir);
 
     let mut outputs = HashSet::new();
     let mut symbols = HashSet::new();
@@ -227,62 +207,6 @@ fn compile_crate_shaders_inner(
     let push_sizes: Vec<AtomicUsize> = (0..targets.len()).map(|_| AtomicUsize::new(0)).collect();
     let next_idx = AtomicUsize::new(0);
 
-    let compile = |idx: usize| {
-        let t = &targets[idx];
-        let file = format!("{}.slang", t.source);
-        let src = shader_dir.join(&file);
-        let dst = out_dir.join(&t.output);
-        let mut command = Command::new(&compiler);
-        if t.precise {
-            command.args(["-fp-mode", "precise"]);
-        }
-        for &(k, v) in &t.defines {
-            command.arg(format!("-D{k}={v}"));
-        }
-        let status = command
-            .arg(&src)
-            .arg("-I")
-            .arg(&shader_dir)
-            .arg("-I")
-            .arg(&out_dir)
-            .arg("-target")
-            .arg("spirv")
-            .arg("-profile")
-            .arg("spirv_1_6")
-            .arg("-matrix-layout-column-major")
-            .arg("-fvk-use-scalar-layout")
-            .arg("-entry")
-            .arg(t.entry)
-            .arg("-stage")
-            .arg(t.stage)
-            .arg("-o")
-            .arg(&dst)
-            .status()
-            .expect("invoke slangc");
-        assert!(status.success(), "slangc failed on {file}:{}", t.entry);
-        let raw = fs::read(&dst).expect("read compiled SPIR-V");
-        let bytes = if !t.per_primitive.is_empty() {
-            let patched = spirv::inject_per_primitive_ext(&raw, t.per_primitive)
-                .unwrap_or_else(|e| panic!("PerPrimitiveEXT patch failed for {file}: {e}"));
-            fs::write(&dst, &patched).expect("write patched SPIR-V");
-            patched
-        } else {
-            raw
-        };
-        let push_bytes = spirv::reflect_push_constant_bytes(&bytes).unwrap_or_else(|e| {
-            panic!(
-                "SPIR-V push-constant reflection failed for {} ({}): {e}",
-                t.symbol, t.output
-            )
-        });
-        assert!(
-            push_bytes <= 128,
-            "shader {} push constant block ({push_bytes} B) exceeds Vulkan 128 B limit",
-            t.symbol
-        );
-        push_sizes[idx].store(push_bytes, Ordering::Relaxed);
-    };
-
     let workers = env::var("NUM_JOBS")
         .ok()
         .and_then(|n| n.parse::<usize>().ok())
@@ -298,7 +222,8 @@ fn compile_crate_shaders_inner(
                     if idx >= targets.len() {
                         break;
                     }
-                    compile(idx);
+                    let bytes = compile_target(&targets[idx], &compiler, &shader_dir, &out_dir);
+                    push_sizes[idx].store(bytes, Ordering::Relaxed);
                 }
             });
         }
@@ -315,69 +240,60 @@ fn compile_crate_shaders_inner(
     fs::write(out_dir.join("compiled_shaders.rs"), code).unwrap();
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn output_stem_preserves_raster_vs_compute_extension() {
-        let nested = ShaderTarget::cs("geometry/hiz_build");
-        assert_eq!(nested.symbol, "HIZ_BUILD_COMP");
-        assert_eq!(nested.source, "geometry/hiz_build");
-        assert_eq!(nested.output, "hiz_build.comp.spv");
-
-        let cs = ShaderTarget::cs("foo").output_stem("bar");
-        assert_eq!(cs.output, "bar.comp.spv");
-        let fs = ShaderTarget::raster("FS", "foo", "fs_main", "fragment", "foo.frag", &[])
-            .output_stem("bar.frag");
-        assert_eq!(fs.output, "bar.frag.spv");
+fn compile_target(t: &ShaderTarget, compiler: &OsStr, shader_dir: &Path, out_dir: &Path) -> usize {
+    let file = format!("{}.slang", t.source);
+    let src = shader_dir.join(&file);
+    let dst = out_dir.join(&t.output);
+    let mut command = Command::new(compiler);
+    if t.precise {
+        command.args(["-fp-mode", "precise"]);
     }
-
-    #[test]
-    fn transitive_watches_ignore_missing_generated_headers() {
-        let shader_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
-        let watched = collect_transitive_shader_watches(
-            &shader_dir,
-            &[ShaderTarget::cs("geometry/hiz_build")],
-        );
-        assert!(watched.len() >= 2, "expected hiz_build and imported core.common");
-        assert!(watched.iter().all(|p| p.is_file()));
-        assert!(!watched.iter().any(|p| {
-            p.file_name()
-                .is_some_and(|n| n == "engine_layout.slang" || n == "engine_structs.slang")
-        }));
+    for &(k, v) in &t.defines {
+        command.arg(format!("-D{k}={v}"));
     }
-
-    #[test]
-    fn per_primitive_patch_errors_when_location_is_missing() {
-        // Minimal valid SPIR-V header + OpMemoryModel + OpDecorate(Location=0) + Input OpVariable(%10)
-        let words: Vec<u32> = vec![
-            0x0723_0203, 0x0001_0600, 0, 20, 0,
-            (3 << 16) | 14, 0, 1, // OpMemoryModel Logical GLSL450
-            (4 << 16) | 71, 10, 30, 0, // OpDecorate %10 Location 0
-            (4 << 16) | 59, 9, 10, 1, // OpVariable %9 %10 Input
-        ];
-        let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert!(spirv::inject_per_primitive_ext(&raw, &[0]).is_ok());
-        let err = spirv::inject_per_primitive_ext(&raw, &[1]).unwrap_err();
-        assert!(err.contains("not found"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn reflect_push_constant_bytes_computes_exact_struct_span() {
-        // Struct { u64 @0, u64 @8, u32 @16 } -> 20 bytes
-        let words: Vec<u32> = vec![
-            0x0723_0203, 0x0001_0600, 0, 20, 0,
-            (4 << 16) | 21, 1, 64, 0, // OpTypeInt %1 64 0
-            (4 << 16) | 21, 2, 32, 0, // OpTypeInt %2 32 0
-            (5 << 16) | 30, 3, 1, 1, 2, // OpTypeStruct %3 %1 %1 %2
-            (4 << 16) | 32, 4, 9, 3, // OpTypePointer %4 PushConstant %3
-            (4 << 16) | 59, 4, 5, 9, // OpVariable %4 %5 PushConstant
-            (5 << 16) | 72, 3, 0, 35, 0, // MemberDecorate %3 0 Offset 0
-            (5 << 16) | 72, 3, 1, 35, 8, // MemberDecorate %3 1 Offset 8
-            (5 << 16) | 72, 3, 2, 35, 16, // MemberDecorate %3 2 Offset 16
-        ];
-        let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(spirv::reflect_push_constant_bytes(&raw).unwrap(), 20);
-    }
+    let status = command
+        .arg(&src)
+        .arg("-I")
+        .arg(shader_dir)
+        .arg("-I")
+        .arg(out_dir)
+        .arg("-target")
+        .arg("spirv")
+        .arg("-profile")
+        .arg("spirv_1_6")
+        .arg("-matrix-layout-column-major")
+        .arg("-fvk-use-scalar-layout")
+        .arg("-entry")
+        .arg(t.entry)
+        .arg("-stage")
+        .arg(t.stage)
+        .arg("-o")
+        .arg(&dst)
+        .status()
+        .expect("invoke slangc");
+    assert!(status.success(), "slangc failed on {file}:{}", t.entry);
+    let raw = fs::read(&dst).expect("read compiled SPIR-V");
+    let bytes = if !t.per_primitive.is_empty() {
+        let patched = spirv::inject_per_primitive_ext(&raw, t.per_primitive)
+            .unwrap_or_else(|e| panic!("PerPrimitiveEXT patch failed for {file}: {e}"));
+        fs::write(&dst, &patched).expect("write patched SPIR-V");
+        patched
+    } else {
+        raw
+    };
+    let push_bytes = spirv::reflect_push_constant_bytes(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "SPIR-V push-constant reflection failed for {} ({}): {e}",
+            t.symbol, t.output
+        )
+    });
+    assert!(
+        push_bytes <= 128,
+        "shader {} push constant block ({push_bytes} B) exceeds Vulkan 128 B limit",
+        t.symbol
+    );
+    push_bytes
 }
+
+#[cfg(test)]
+mod tests;

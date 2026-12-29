@@ -4,15 +4,14 @@
 mod diving_bell;
 mod foliage;
 mod props;
+pub(crate) use props::clothesline_point;
 
-use engine_assets::{MeshAsset, MeshFlags};
+use engine_sim::authoring::{MeshAsset, MeshCpuRetention, MeshFlags};
 use glam::Vec3;
 use std::f32::consts::{PI, TAU};
 
 pub use diving_bell::build_diving_bell_hull_mesh;
-pub(crate) use diving_bell::{
-    build_buried_hatch_mesh, build_diving_bell_glass_and_cavity_mesh,
-};
+pub(crate) use diving_bell::{build_buried_hatch_mesh, build_diving_bell_glass_and_cavity_mesh};
 pub use foliage::{
     build_canopy_branches_mesh, build_canopy_leaf_stages, build_grass_tuft_mesh,
     build_stylized_bush_meshes, build_wildflower_cluster_mesh,
@@ -87,12 +86,54 @@ impl MeshAcc {
         let v = Vec3::new;
         let u0 = [0.0, 0.0];
         let u1 = [1.0, 1.0];
-        self.push_quad(v(x0, y0, z1), v(x1, y0, z1), v(x1, y1, z1), v(x0, y1, z1), u0, u1);
-        self.push_quad(v(x1, y0, z0), v(x0, y0, z0), v(x0, y1, z0), v(x1, y1, z0), u0, u1);
-        self.push_quad(v(x1, y0, z1), v(x1, y0, z0), v(x1, y1, z0), v(x1, y1, z1), u0, u1);
-        self.push_quad(v(x0, y0, z0), v(x0, y0, z1), v(x0, y1, z1), v(x0, y1, z0), u0, u1);
-        self.push_quad(v(x0, y1, z1), v(x1, y1, z1), v(x1, y1, z0), v(x0, y1, z0), u0, u1);
-        self.push_quad(v(x0, y0, z0), v(x1, y0, z0), v(x1, y0, z1), v(x0, y0, z1), u0, u1);
+        self.push_quad(
+            v(x0, y0, z1),
+            v(x1, y0, z1),
+            v(x1, y1, z1),
+            v(x0, y1, z1),
+            u0,
+            u1,
+        );
+        self.push_quad(
+            v(x1, y0, z0),
+            v(x0, y0, z0),
+            v(x0, y1, z0),
+            v(x1, y1, z0),
+            u0,
+            u1,
+        );
+        self.push_quad(
+            v(x1, y0, z1),
+            v(x1, y0, z0),
+            v(x1, y1, z0),
+            v(x1, y1, z1),
+            u0,
+            u1,
+        );
+        self.push_quad(
+            v(x0, y0, z0),
+            v(x0, y0, z1),
+            v(x0, y1, z1),
+            v(x0, y1, z0),
+            u0,
+            u1,
+        );
+        self.push_quad(
+            v(x0, y1, z1),
+            v(x1, y1, z1),
+            v(x1, y1, z0),
+            v(x0, y1, z0),
+            u0,
+            u1,
+        );
+        self.push_quad(
+            v(x0, y0, z0),
+            v(x1, y0, z0),
+            v(x1, y0, z1),
+            v(x0, y0, z1),
+            u0,
+            u1,
+        );
     }
 
     pub(super) fn push_cylinder(&mut self, p0: Vec3, p1: Vec3, r0: f32, r1: f32, segs: u32) {
@@ -173,7 +214,7 @@ impl MeshAcc {
             bake_surface: None,
         };
         mesh.compute_bounds();
-        mesh.set_cpu_retention(engine_assets::MeshCpuRetention::ReleaseAfterGpuUpload);
+        mesh.set_cpu_retention(MeshCpuRetention::ReleaseAfterGpuUpload);
         mesh
     }
 }

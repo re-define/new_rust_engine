@@ -148,6 +148,12 @@ impl Archetype {
     pub fn has(&self, key: TypeId) -> bool {
         self.layout.binary_search_by_key(&key, |s| s.0).is_ok()
     }
+    pub fn has_cell_pages(&self, cell: IVec3) -> bool {
+        self.cells.contains_key(&cell)
+    }
+    pub fn has_runtime_pages(&self) -> bool {
+        !self.runtime.pages.is_empty()
+    }
     pub fn live_pages(&self) -> impl Iterator<Item = &Table> {
         self.pages.iter().filter(|p| !p.ids.is_empty())
     }

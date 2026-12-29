@@ -84,6 +84,7 @@ fn main() -> Result<()> {
         hour: args.hour,
         render: args.render,
         debug_view: args.debug_view,
+        hud: args.hud,
         overrides: args.overrides,
         rdg: args.rdg,
         #[cfg(feature = "ui")]

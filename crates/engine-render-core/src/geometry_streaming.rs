@@ -13,8 +13,8 @@ mod shared_root;
 mod tests;
 
 use assets::{
-    PendingRootUpload, ReadyStreamingPage, RegisteredDagAsset, ResidentStreamingPage,
-    RootUploadPayload,
+    PendingDagMetadata, PendingRootUpload, ReadyStreamingPage, RegisteredDagAsset,
+    ResidentStreamingPage, RootUploadPayload,
 };
 pub(crate) use clas_pool::{ClasPagePool, ClasPipelines, PageClasEvent};
 #[cfg(test)]
@@ -24,9 +24,9 @@ use crate::layout::{GEOM_ROOT_BANK_PAGES, GEOM_STREAM_BANK_PAGES};
 use crate::paging::{PageBudgets, PageLru};
 use anyhow::Result;
 use engine_assets::{ROOT_PAGE_BYTES, STREAMING_PAGE_BYTES};
+use engine_jobs::io::IoPool;
 #[cfg(test)]
 use engine_jobs::io::IoRequest;
-use engine_jobs::io::IoPool;
 use engine_jobs::{PageStreamer, PageStreamerConfig};
 use engine_rhi::BufferUsage;
 use engine_rhi_vulkan::{
@@ -85,6 +85,7 @@ pub struct GeometryStreamingSystem {
     assets: Vec<Option<RegisteredDagAsset>>,
     free_asset_ids: Vec<u32>,
     generation: u64,
+    pending_metadata: Vec<PendingDagMetadata>,
     pending_root_uploads: VecDeque<PendingRootUpload>,
     ready_stream_pages: Vec<ReadyStreamingPage>,
     ancestors: Vec<u32>,
@@ -92,8 +93,10 @@ pub struct GeometryStreamingSystem {
     pending_parents: HashSet<u32>,
     /// Indexed by runtime asset id. Consumers can detect changes even after a skipped frame.
     pub(crate) revisions: Vec<u32>,
+    /// The root-page representation and acceleration structures share this lifetime.
+    pub(crate) ray_backend: crate::RayAccelBackend,
     /// True when NV CLAS hardware acceleration is active and `ClasPagePool` consumes page events.
-    clas_tracking_enabled: bool,
+    pub(crate) clas_tracking_enabled: bool,
     /// Coalesced per-page evictions awaiting `ClasPagePool::sync_pages` (strictly bounded by slot count).
     pending_clas_evictions: HashSet<(bool, u32)>,
     /// Coalesced per-page installs `(is_root, phys_slot, cluster_base) -> (cluster_count, has_skin)`.
@@ -185,12 +188,14 @@ impl GeometryStreamingSystem {
             assets: Vec::with_capacity(128),
             free_asset_ids: Vec::new(),
             generation: 0,
+            pending_metadata: Vec::new(),
             pending_root_uploads: VecDeque::new(),
             ready_stream_pages: Vec::new(),
             ancestors: Vec::new(),
             requests: Vec::new(),
             pending_parents: HashSet::new(),
             revisions: vec![0; Self::MAX_REGISTERED_ASSETS],
+            ray_backend,
             clas_tracking_enabled,
             pending_clas_evictions: HashSet::new(),
             pending_clas_installs: HashMap::new(),

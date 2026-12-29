@@ -7,9 +7,10 @@ mod sky;
 mod traffic;
 
 use anyhow::{Context, Result, ensure};
-use engine_core::EntityTags as T;
+use engine_sim::authoring::{
+    ChunkBlueprint, EntitySpawnDesc, EntityTags as T, LightComponent, LightKind,
+};
 use engine_sim::scene::{SceneBuilder, SceneClock, SceneRegistry};
-use engine_world::{ChunkBlueprint, EntitySpawnDesc, LightComponent, LightKind};
 use glam::{DVec3, IVec3, Quat, Vec3};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
@@ -330,7 +331,7 @@ fn load_base_district(
     let doc: District = serde_json::from_slice(
         &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
     )?;
-    ensure!(doc.version == 1, "unsupported district version");
+    ensure!(doc.version == 2, "unsupported district version");
     let library = library::load(&root, &builder.assets(), &doc.libraries, &doc.materials)?;
     let vehicles = run_transit(builder, &doc, &library)?;
     Ok((root, doc, library, vehicles))

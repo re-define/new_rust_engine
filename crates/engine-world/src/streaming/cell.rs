@@ -17,12 +17,11 @@ const VERSION: u32 = 3;
 const MAX_LAYER: u64 = 512 * 1024 * 1024;
 
 impl ChunkBlueprint {
-    pub fn write_binary(&self, mut dst: impl Write) -> Result<()> {
+    pub fn write_binary(&self, mut dst: impl Write) -> Result<CellFileInfo> {
         validate_shared(self.coord, &self.shared_entities)?;
         validate_rows(self.coord, &self.detail_entities)?;
         if let Some(ref fg) = self.fast_geo {
-            ensure!(fg.coord == self.coord, "FastGeoPage coordinate mismatch");
-            fg.validate()?;
+            source::validate_main_page(fg, self.coord)?;
         }
         let empty_legacy_proxy: &[EntitySpawnDesc] = &[];
         let layers = [
@@ -31,6 +30,20 @@ impl ChunkBlueprint {
             postcard::to_stdvec(&self.detail_entities)?,
             postcard::to_stdvec(&self.fast_geo.as_deref())?,
         ];
+        let info = CellFileInfo {
+            file_bytes: 24
+                + layers
+                    .iter()
+                    .map(|layer| 12 + layer.len() as u64)
+                    .sum::<u64>(),
+            decoded_bytes: source::payload_bytes(
+                &self.detail_entities,
+                &self.shared_entities,
+                self.fast_geo.as_deref(),
+            ),
+            content_bounds: self.content_bounds,
+        };
+        info.validate()?;
         dst.write_all(&MAGIC)?;
         dst.write_all(&VERSION.to_le_bytes())?;
         for c in self.coord.to_array() {
@@ -46,20 +59,25 @@ impl ChunkBlueprint {
             dst.write_all(&layer)?;
         }
         dst.flush()?;
-        Ok(())
+        Ok(info)
     }
 }
 
 pub(super) fn read(
     path: &std::path::Path,
     coord: IVec3,
+    file_bytes: u64,
     ctx: Option<&mut IoContext<'_>>,
 ) -> Result<CellRows> {
     let trace = ctx.as_ref().map(|c| c.trace());
     let open = trace.and_then(|t| t.span("IO", "OpenCell"));
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0; 8];
-    if file.metadata()?.len() >= 8 {
+    ensure!(
+        file.metadata()?.len() == file_bytes,
+        "cell length differs from catalog"
+    );
+    if file_bytes >= 8 {
         file.read_exact(&mut magic)?;
     }
     drop(open);
@@ -225,7 +243,8 @@ mod tests {
             fast_geo: Some(Arc::new(fg)),
             ..Default::default()
         };
-        bp.write_binary(&mut bytes)?;
+        let info = bp.write_binary(&mut bytes)?;
+        assert_eq!(info.file_bytes, bytes.len() as u64);
 
         let decode_slice = |data: &[u8], coord| {
             let mut c = Cursor::new(data);
@@ -235,6 +254,10 @@ mod tests {
 
         // v3 cold decode restores shared, detail, AND fast_geo in one pass.
         let first = decode_slice(&bytes, bp.coord)?;
+        assert_eq!(
+            info.decoded_bytes,
+            source::payload_bytes(&first.detail, &first.shared, first.fast_geo.as_deref())
+        );
         assert_eq!(first.shared.len(), 1);
         assert_eq!(first.detail.len(), 1);
         assert_eq!(first.detail[0].name, bp.detail_entities[0].name);

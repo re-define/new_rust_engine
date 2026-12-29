@@ -4,14 +4,14 @@
 use super::scenes_assets::{category_color, origin_color};
 use engine_telemetry::{
     AssetCategory, AssetOriginKind, AssetPreviewFrame, AssetPreviewMode, AssetPreviewRequest,
-    CommandSender, MaterialShapeMode, PreviewLightPreset, SceneAssetSummary, TextureChannelMode,
-    UiCommand,
+    CommandSender, MaterialShapeMode, PreviewLightPreset, ProjectSessionId, SceneAssetSummary,
+    TextureChannelMode,
 };
 use gpui::{
-    App, Bounds, Context, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollWheelEvent, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb,
-    size,
+    App, Bounds, Context, Div, ElementId, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollWheelEvent,
+    Stateful, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, div,
+    img, prelude::*, px, rgb, size,
 };
 use std::sync::{
     Arc,
@@ -32,7 +32,10 @@ enum DragMode {
 
 pub(super) struct AssetPreviewView {
     cmd_tx: CommandSender,
+    session: ProjectSessionId,
     asset: SceneAssetSummary,
+    // Reject in-flight frames from a previous window, even when its asset ID is reused.
+    first_request: u64,
     use_scene_material: bool,
     yaw: f32,
     pitch: f32,
@@ -52,6 +55,7 @@ pub(super) struct AssetPreviewView {
 
 impl AssetPreviewView {
     pub(super) fn open_window(
+        session: ProjectSessionId,
         asset: SceneAssetSummary,
         cmd_tx: CommandSender,
         cx: &mut App,
@@ -76,7 +80,9 @@ impl AssetPreviewView {
                 cx.new(|cx| {
                     let mut view = Self {
                         cmd_tx,
+                        session,
                         asset,
+                        first_request: NEXT_PREVIEW_SEQ.load(Ordering::Relaxed),
                         use_scene_material: true,
                         yaw: 0.65,
                         pitch: 0.35,
@@ -109,7 +115,12 @@ impl AssetPreviewView {
         let same_asset = self.asset.id == asset.id && self.asset.category == asset.category;
         self.asset = asset;
         if !same_asset {
+            self.first_request = NEXT_PREVIEW_SEQ.load(Ordering::Relaxed);
             self.reset_camera_state();
+            self.drag = None;
+            if self.asset.category == AssetCategory::Texture {
+                self.auto_spin = false;
+            }
             self.rendered_image = None;
             self.stats_lines.clear();
             self.loading = true;
@@ -124,7 +135,7 @@ impl AssetPreviewView {
 
     pub(super) fn apply_frame(
         &mut self,
-        frame: Option<Arc<AssetPreviewFrame>>,
+        frame: Option<&AssetPreviewFrame>,
         cx: &mut Context<Self>,
     ) {
         let Some(frame) = frame else {
@@ -133,25 +144,22 @@ impl AssetPreviewView {
             cx.notify();
             return;
         };
-        if frame.asset_id != self.asset.id || frame.category != self.asset.category {
-            return;
-        }
-        if frame.width == 0 || frame.height == 0 || frame.bgra8.is_empty() {
-            self.rendered_image = None;
-            self.stats_lines = frame.stats_lines.clone();
-            self.loading = false;
-            cx.notify();
-            return;
-        }
-        if let Some(buf) =
-            image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra8.clone())
+        if frame.seq < self.first_request
+            || frame.asset_id != self.asset.id
+            || frame.category != self.asset.category
         {
-            let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-            self.rendered_image = Some(render_img);
-            self.stats_lines = frame.stats_lines.clone();
-            self.loading = false;
-            cx.notify();
+            return;
         }
+        self.stats_lines.clone_from(&frame.stats_lines);
+        self.rendered_image = if frame.width == 0 || frame.height == 0 || frame.bgra8.is_empty() {
+            None
+        } else {
+            let buf = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra8.clone())
+                .expect("preview worker must supply the requested BGRA8 extent");
+            Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+        };
+        self.loading = false;
+        cx.notify();
     }
 
     fn reset_camera_state(&mut self) {
@@ -163,13 +171,12 @@ impl AssetPreviewView {
 
     fn dispatch_request(&mut self, cx: &mut Context<Self>) {
         let seq = NEXT_PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
-        let material_override = if self.asset.category == AssetCategory::Mesh
-            && self.use_scene_material
-        {
-            self.asset.preview_material_id
-        } else {
-            None
-        };
+        let material_override =
+            if self.asset.category == AssetCategory::Mesh && self.use_scene_material {
+                self.asset.preview_material_id
+            } else {
+                None
+            };
         let req = AssetPreviewRequest {
             seq,
             asset_id: self.asset.id,
@@ -187,7 +194,16 @@ impl AssetPreviewView {
             mat_shape: self.mat_shape,
             show_grid: self.show_grid,
         };
-        let _ = self.cmd_tx.send(UiCommand::request_asset_preview(req));
+        if self
+            .cmd_tx
+            .send(self.session.request_asset_preview(req))
+            .is_err()
+        {
+            self.loading = false;
+            self.auto_spin = false;
+            self.rendered_image = None;
+            self.stats_lines = vec!["Preview worker disconnected".into()];
+        }
         cx.notify();
     }
 
@@ -226,12 +242,7 @@ impl AssetPreviewView {
         self.drag = Some((mode, ev.position));
     }
 
-    fn on_mouse_move(
-        &mut self,
-        ev: &MouseMoveEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some((mode, last)) = self.drag else {
             return;
         };
@@ -259,21 +270,11 @@ impl AssetPreviewView {
         self.dispatch_request(cx);
     }
 
-    fn on_mouse_up(
-        &mut self,
-        _ev: &MouseUpEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
+    fn on_mouse_up(&mut self, _ev: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         self.drag = None;
     }
 
-    fn on_scroll(
-        &mut self,
-        ev: &ScrollWheelEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll(&mut self, ev: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let steps = match ev.delta {
             ScrollDelta::Lines(d) => d.y,
             ScrollDelta::Pixels(d) => f32::from(d.y) / 40.0,
@@ -288,56 +289,40 @@ impl AssetPreviewView {
 
 impl Drop for AssetPreviewView {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(UiCommand::close_asset_preview());
+        // The engine may already have shut down when GPUI drops the last window.
+        let _ = self.cmd_tx.send(self.session.close_asset_preview());
     }
 }
 
-impl Render for AssetPreviewView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+fn pill(id: impl Into<ElementId>, label: &'static str, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(7.0))
+        .py(px(3.0))
+        .rounded(px(3.0))
+        .text_size(px(11.0))
+        .bg(rgb(if active { 0x2a5a85 } else { 0x1b2433 }))
+        .hover(|s| s.bg(rgb(0x344e70)))
+        .text_color(rgb(0xe2e8f0))
+        .child(label)
+}
+
+impl AssetPreviewView {
+    fn header(&self, cx: &Context<Self>) -> Div {
         let cat = self.asset.category;
-        let is_3d = cat != AssetCategory::Texture;
-
-        let pill = |id: &'static str, label: &'static str, active: bool| {
-            div()
-                .id(id)
-                .cursor_pointer()
-                .px(px(7.0))
-                .py(px(3.0))
-                .rounded(px(3.0))
-                .text_size(px(11.0))
-                .bg(rgb(if active { 0x2a5a85 } else { 0x1b2433 }))
-                .hover(|s| s.bg(rgb(0x344e70)))
-                .text_color(rgb(0xe2e8f0))
-                .child(label)
-        };
-
-        // Top header bar
         let mut header_actions = div().flex().items_center().gap(px(4.0));
-        if cat == AssetCategory::Mesh || self.asset.manifest_asset_id.is_some() {
-            let aid = self.asset.id;
-            let mid = self.asset.manifest_asset_id.clone();
-            header_actions = header_actions.child(
-                pill("pv-place", "Place in Scene", false).on_click(cx.listener(
-                    move |this, _, _, _| {
-                        let _ = this
-                            .cmd_tx
-                            .send(UiCommand::spawn_asset_instance(aid, mid.clone()));
-                    },
-                )),
-            );
-        }
         if let Some(ref src) = self.asset.source_path {
             let src_clone = src.clone();
-            header_actions = header_actions.child(
-                pill("pv-reveal", "Reveal File", false).on_click(cx.listener(
-                    move |_, _, _, cx| {
+            header_actions =
+                header_actions.child(pill("pv-reveal", "Reveal File", false).on_click(
+                    cx.listener(move |_, _, _, cx| {
                         cx.reveal_path(&src_clone);
-                    },
-                )),
-            );
+                    }),
+                ));
         }
 
-        let header = div()
+        div()
             .flex()
             .items_center()
             .justify_between()
@@ -377,9 +362,11 @@ impl Render for AssetPreviewView {
                             .child(self.asset.display_name.clone()),
                     ),
             )
-            .child(header_actions);
+            .child(header_actions)
+    }
 
-        // Mode & lighting toolbar
+    fn toolbar(&self, cx: &Context<Self>) -> Div {
+        let cat = self.asset.category;
         let mut toolbar = div()
             .flex()
             .flex_wrap()
@@ -391,75 +378,45 @@ impl Render for AssetPreviewView {
 
         if cat == AssetCategory::Texture {
             for ch in TextureChannelMode::ALL {
-                let id = match ch {
-                    TextureChannelMode::Rgba => "pv-ch-rgba",
-                    TextureChannelMode::Rgb => "pv-ch-rgb",
-                    TextureChannelMode::Alpha => "pv-ch-a",
-                    TextureChannelMode::Red => "pv-ch-r",
-                    TextureChannelMode::Green => "pv-ch-g",
-                    TextureChannelMode::Blue => "pv-ch-b",
-                };
-                toolbar = toolbar.child(
-                    pill(id, ch.label(), self.tex_channel == ch).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.tex_channel = ch;
-                            this.dispatch_request(cx);
-                        },
-                    )),
-                );
+                let id = ("pv-ch", ch as usize);
+                toolbar = toolbar.child(pill(id, ch.label(), self.tex_channel == ch).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.tex_channel = ch;
+                        this.dispatch_request(cx);
+                    }),
+                ));
             }
         } else {
             if matches!(cat, AssetCategory::Mesh | AssetCategory::Material) {
                 for m in AssetPreviewMode::ALL {
-                    let id = match m {
-                        AssetPreviewMode::Shaded => "pv-m-shaded",
-                        AssetPreviewMode::Wireframe => "pv-m-wire",
-                        AssetPreviewMode::Normals => "pv-m-norm",
-                        AssetPreviewMode::Albedo => "pv-m-albedo",
-                        AssetPreviewMode::UvChecker => "pv-m-uv",
-                    };
-                    toolbar = toolbar.child(
-                        pill(id, m.label(), self.mode == m).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.mode = m;
-                                this.dispatch_request(cx);
-                            },
-                        )),
-                    );
+                    let id = ("pv-m", m as usize);
+                    toolbar = toolbar.child(pill(id, m.label(), self.mode == m).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.mode = m;
+                            this.dispatch_request(cx);
+                        }),
+                    ));
                 }
             }
             if cat == AssetCategory::Material {
                 for sh in MaterialShapeMode::ALL {
-                    let id = match sh {
-                        MaterialShapeMode::Sphere => "pv-sh-sphere",
-                        MaterialShapeMode::Cube => "pv-sh-cube",
-                        MaterialShapeMode::Plane => "pv-sh-plane",
-                    };
-                    toolbar = toolbar.child(
-                        pill(id, sh.label(), self.mat_shape == sh).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.mat_shape = sh;
-                                this.dispatch_request(cx);
-                            },
-                        )),
-                    );
+                    let id = ("pv-sh", sh as usize);
+                    toolbar = toolbar.child(pill(id, sh.label(), self.mat_shape == sh).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.mat_shape = sh;
+                            this.dispatch_request(cx);
+                        }),
+                    ));
                 }
             }
             for lp in PreviewLightPreset::ALL {
-                let id = match lp {
-                    PreviewLightPreset::Studio => "pv-l-studio",
-                    PreviewLightPreset::Outdoor => "pv-l-out",
-                    PreviewLightPreset::WarmKey => "pv-l-warm",
-                    PreviewLightPreset::Rim => "pv-l-rim",
-                };
-                toolbar = toolbar.child(
-                    pill(id, lp.label(), self.light == lp).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.light = lp;
-                            this.dispatch_request(cx);
-                        },
-                    )),
-                );
+                let id = ("pv-l", lp as usize);
+                toolbar = toolbar.child(pill(id, lp.label(), self.light == lp).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.light = lp;
+                        this.dispatch_request(cx);
+                    }),
+                ));
             }
             toolbar = toolbar
                 .child(
@@ -506,7 +463,10 @@ impl Render for AssetPreviewView {
             }
         }
 
-        // Interactive viewport canvas
+        toolbar
+    }
+
+    fn canvas(&self, cx: &Context<Self>) -> Stateful<Div> {
         let mut canvas_box = div()
             .id("preview-canvas")
             .flex()
@@ -517,7 +477,7 @@ impl Render for AssetPreviewView {
             .bg(rgb(0x0b0f16))
             .overflow_hidden();
 
-        if is_3d {
+        if self.asset.category != AssetCategory::Texture {
             canvas_box = canvas_box
                 .on_mouse_down(
                     MouseButton::Left,
@@ -549,19 +509,20 @@ impl Render for AssetPreviewView {
                     .object_fit(ObjectFit::Contain),
             );
         } else {
-            canvas_box = canvas_box.child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(rgb(0x7c93b0))
-                    .child(if self.loading {
+            canvas_box =
+                canvas_box.child(div().text_size(px(12.0)).text_color(rgb(0x7c93b0)).child(
+                    if self.loading {
                         "Rendering asset preview..."
                     } else {
                         "Preview unavailable for this asset."
-                    }),
-            );
+                    },
+                ));
         }
 
-        // Metadata & source provenance footer
+        canvas_box
+    }
+
+    fn footer(&self) -> Div {
         let mut footer = div()
             .flex()
             .flex_col()
@@ -586,25 +547,33 @@ impl Render for AssetPreviewView {
         for line in &self.stats_lines {
             footer = footer.child(line.clone());
         }
-        if is_3d {
+        if self.asset.category != AssetCategory::Texture {
             footer = footer.child(
                 div()
                     .mt(px(2.0))
                     .text_size(px(10.0))
                     .text_color(rgb(0x6e85a3))
-                    .child("LMB Drag: Orbit · RMB/MMB Drag: Pan · Scroll: Zoom · Double-Click: Reset"),
+                    .child(
+                        "LMB Drag: Orbit · RMB/MMB Drag: Pan · Scroll: Zoom · Double-Click: Reset",
+                    ),
             );
         }
 
+        footer
+    }
+}
+
+impl Render for AssetPreviewView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(0x0b0f16))
             .text_color(rgb(0xdbe6f5))
-            .child(header)
-            .child(toolbar)
-            .child(canvas_box)
-            .child(footer)
+            .child(self.header(cx))
+            .child(self.toolbar(cx))
+            .child(self.canvas(cx))
+            .child(self.footer())
     }
 }

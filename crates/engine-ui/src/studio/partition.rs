@@ -541,83 +541,80 @@ impl StudioView {
             );
         }
 
-        // Selected Entity Detail Box (always compact at bottom when an entity is picked!)
         if t.selected_entity.is_some() && !t.selected_details.is_empty() {
-            let mut detail_box = div()
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .p(px(6.0))
-                .rounded(px(4.0))
-                .bg(rgb(0x101926))
-                .border_1()
-                .border_color(rgb(0x27476e))
-                .text_size(px(10.5))
-                .text_color(rgb(0xd6e4f5));
-            for line in &t.selected_details {
-                detail_box = detail_box.child(line.clone());
-            }
-            if let (Some(sel_assets), Some(proj)) = (
-                t.sections.get::<SelectedEntityAssets>(),
-                t.sections.get::<SceneProjectSnapshot>(),
-            ) {
-                let mesh_summary = sel_assets.mesh.and_then(|mid| {
-                    proj.assets
-                        .iter()
-                        .find(|a| a.id == mid && a.category == AssetCategory::Mesh)
-                        .cloned()
-                });
-                let mat_summary = sel_assets.material.and_then(|mid| {
-                    proj.assets
-                        .iter()
-                        .find(|a| a.id == mid && a.category == AssetCategory::Material)
-                        .cloned()
-                });
-                if mesh_summary.is_some() || mat_summary.is_some() {
-                    let mut preview_btns = div().flex().gap(px(4.0)).mt(px(3.0));
-                    if let Some(ms) = mesh_summary {
-                        preview_btns = preview_btns.child(
-                            div()
-                                .id("ent-preview-mesh")
-                                .cursor_pointer()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(3.0))
-                                .bg(rgb(0x255078))
-                                .hover(|s| s.bg(rgb(0x326a9e)))
-                                .text_size(px(10.0))
-                                .text_color(rgb(0xf1f5f9))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_asset_preview(ms.clone(), cx);
-                                }))
-                                .child("Preview Mesh"),
-                        );
-                    }
-                    if let Some(mt) = mat_summary {
-                        preview_btns = preview_btns.child(
-                            div()
-                                .id("ent-preview-mat")
-                                .cursor_pointer()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(3.0))
-                                .bg(rgb(0x5c3478))
-                                .hover(|s| s.bg(rgb(0x744496)))
-                                .text_size(px(10.0))
-                                .text_color(rgb(0xf1f5f9))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_asset_preview(mt.clone(), cx);
-                                }))
-                                .child("Preview Material"),
-                        );
-                    }
-                    detail_box = detail_box.child(preview_btns);
-                }
-            }
-            inspector_panel = inspector_panel.child(detail_box);
+            inspector_panel = inspector_panel.child(Self::selected_detail(t, cx));
         }
-
         inspector_panel
+    }
+
+    fn selected_detail(t: &TelemetrySnapshot, cx: &Context<Self>) -> gpui::Div {
+        let mut detail_box = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .p(px(6.0))
+            .rounded(px(4.0))
+            .bg(rgb(0x101926))
+            .border_1()
+            .border_color(rgb(0x27476e))
+            .text_size(px(10.5))
+            .text_color(rgb(0xd6e4f5));
+        for line in &t.selected_details {
+            detail_box = detail_box.child(line.clone());
+        }
+        if let (Some(selected), Some(project)) = (
+            t.sections.get::<SelectedEntityAssets>(),
+            t.sections.get::<SceneProjectSnapshot>(),
+        ) {
+            let mut buttons = div().flex().gap(px(4.0)).mt(px(3.0));
+            let mut visible = false;
+            for (target, category, id, label, bg, hover) in [
+                (
+                    selected.mesh,
+                    AssetCategory::Mesh,
+                    "ent-preview-mesh",
+                    "Preview Mesh",
+                    0x255078,
+                    0x326a9e,
+                ),
+                (
+                    selected.material,
+                    AssetCategory::Material,
+                    "ent-preview-mat",
+                    "Preview Material",
+                    0x5c3478,
+                    0x744496,
+                ),
+            ] {
+                let Some(index) = target.and_then(|asset_id| {
+                    project
+                        .assets
+                        .iter()
+                        .position(|a| a.id == asset_id && a.category == category)
+                }) else {
+                    continue;
+                };
+                visible = true;
+                buttons = buttons.child(
+                    div()
+                        .id(id)
+                        .cursor_pointer()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(bg))
+                        .hover(move |s| s.bg(rgb(hover)))
+                        .text_size(px(10.0))
+                        .text_color(rgb(0xf1f5f9))
+                        .on_click(Self::preview_click(project, index, cx))
+                        .child(label),
+                );
+            }
+            if visible {
+                detail_box = detail_box.child(buttons);
+            }
+        }
+        detail_box
     }
 }
 

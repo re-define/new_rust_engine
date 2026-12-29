@@ -91,9 +91,34 @@ pub(crate) struct RayMaterial {
     pub interpreted: bool,
 }
 
+/// Both address tables occupy the tail of one frame-slot CameraPacket. The
+/// selector also reads the page banks themselves, tracked by their own handles.
+#[derive(Clone, Copy)]
+pub(crate) struct RayPageTables {
+    packet: crate::RdgBufferId,
+    addresses: (u64, u64),
+}
+
+impl RayPageTables {
+    fn bind(rdg: &mut GpuSystemGraph, packet: crate::BufferRef) -> Self {
+        Self {
+            packet: rdg.track_buffer(packet.handle),
+            addresses: crate::snapshot::CameraPacket::geometry_table_addresses(
+                packet.device_address,
+            ),
+        }
+    }
+
+    fn read(self, buffers: &mut Vec<(crate::RdgBufferId, RdgBufferUsage)>) -> (u64, u64) {
+        buffers.push((self.packet, RdgBufferUsage::ComputeStorageRead));
+        self.addresses
+    }
+}
+
 pub(crate) struct RayInput<'a> {
+    /// The submission slot retired by the render thread. Snapshot IDs may repeat or skip.
+    pub frame_slot: usize,
     pub wind: crate::RayWind,
-    pub ray_backend: crate::RayAccelBackend,
     pub scene_origin: glam::DVec3,
     pub surface_edits: u32,
     pub skins_buf: (BufferHandle, u64),
@@ -103,8 +128,7 @@ pub(crate) struct RayInput<'a> {
     pub deform_pipes: DeformPipelines,
     pub geom_streaming: &'a mut GeometryStreamingSystem,
     pub asset_dag_id: &'a HashMap<AssetId, u32>,
-    pub root_table_bda: u64,
-    pub stream_table_bda: u64,
+    pub camera_packet: crate::BufferRef,
     pub cur_tl: u64,
     pub deletions: &'a engine_rhi_vulkan::DeferredDeletionQueue,
     pub materials: &'a dyn Fn(MaterialKey) -> RayMaterial,
@@ -153,6 +177,19 @@ impl RayScene {
         }
     }
 
+    /// The same AssetId can outlive a raster variant. Drop its borrowed BLAS
+    /// binding before the DAG slot is reused, including cached static-page rows.
+    pub(crate) fn invalidate_mesh_binding(&mut self, id: AssetId) {
+        if self.bottom.remove(&id).is_some() {
+            self.invalidate_static_instances();
+        }
+    }
+
+    fn invalidate_static_instances(&mut self) {
+        self.persistent.invalidate_all();
+        self.last_tlas_slot = None;
+    }
+
     pub(crate) fn unregister_dag_asset(
         &mut self,
         aid: u32,
@@ -178,8 +215,7 @@ impl RayScene {
         if before == self.touched.len() && !all && ids.is_empty() {
             return;
         }
-        self.persistent.invalidate_all();
-        self.last_tlas_slot = None;
+        self.invalidate_static_instances();
         let dirty = |id| !self.touched.contains_key(&id);
         self.bottom.retain(|&id, _| !dirty(id));
         self.khr_pool.retire(dirty, retire, deferred);
@@ -194,11 +230,10 @@ impl RayScene {
         input: RayInput<'_>,
     ) -> Result<()> {
         use engine_rhi::RayTracingBackend;
-        // Dispatch to vendor-agnostic standard KHR triangle BLAS path on AMD/Intel/non-CLAS GPUs
-        // (or when `RayAccelBackend::StandardKhr` is selected via runtime config / CLI).
-        let use_standard_khr = input.ray_backend == crate::RayAccelBackend::StandardKhr
-            || !d.supports_cluster_acceleration();
-        if use_standard_khr && d.supports_ray_queries() && d.supports_acceleration_structures() {
+        if !input.geom_streaming.clas_tracking_enabled
+            && d.supports_ray_queries()
+            && d.supports_acceleration_structures()
+        {
             return self.prepare_standard_khr(d, rdg, snapshot, assets, input);
         }
         self.prepare_mega_geometry(d, rdg, snapshot, assets, input)

@@ -9,29 +9,31 @@ mod types;
 
 use crate::asset::*;
 use crate::gpu_types::*;
-use compile::encode_spawn_batch;
+use compile::{encode_emitter, encode_spawn_batch};
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
-use std::collections::HashMap;
-use types::{InstanceSlot, LiveLightningArc, RibbonTrail};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use types::{InstanceSlot, LiveLightningArc, RibbonTrail, VfxEmitterState, VfxSystemInstance};
 
 pub use types::{
-    VfxAttachedRibbon, VfxBurstEvent, VfxDataChannel, VfxEmitterState, VfxInstanceHandle,
-    VfxLightningEvent, VfxRibbonStyle, VfxSystemInstance,
+    VfxAttachedRibbon, VfxBurstEvent, VfxDataChannel, VfxInstanceHandle, VfxLightningEvent,
+    VfxRibbonStyle,
 };
 
 /// World-level UE6 Niagara VFX runtime resource (ECS `World::insert_resource(VfxWorld::new())`).
 pub struct VfxWorld {
-    assets: Vec<VfxSystemAsset>,
+    assets: Vec<Arc<VfxSystemAsset>>,
     name_to_id: HashMap<String, VfxSystemId>,
     /// O(1) generational instance slot table.
     slots: Vec<InstanceSlot>,
     free_slots: Vec<u32>,
     /// Dense list of live slot indices for cache-friendly ticking.
     active_slots: Vec<u32>,
-    /// Pinned mask for the persistent 1024-slot GPU emitter constant table.
-    emitter_slots_in_use: Box<[bool; GPU_VFX_PERSISTENT_EMITTERS as usize]>,
-    next_emitter_slot: u16,
+    /// Retired slots rejoin the FIFO tail, keeping live emitter indices exclusive.
+    free_emitter_slots: VecDeque<u16>,
+    /// Retired sprites can still have GPU particles reading their force and curve data.
+    retiring_emitter_slots: Vec<(u16, f64)>,
     /// Upper bound (s) until the longest-lived spawned GPU particle expires.
     max_particle_life_remaining_s: f32,
     ribbons: HashMap<u64, RibbonTrail>,
@@ -41,7 +43,7 @@ pub struct VfxWorld {
     pub channel: VfxDataChannel,
     next_ribbon_trail_id: u64,
     rng_counter: u32,
-    clock_s: f32,
+    clock_s: f64,
     needs_pool_reset: bool,
 }
 
@@ -59,8 +61,8 @@ impl VfxWorld {
             slots: Vec::new(),
             free_slots: Vec::new(),
             active_slots: Vec::new(),
-            emitter_slots_in_use: Box::new([false; GPU_VFX_PERSISTENT_EMITTERS as usize]),
-            next_emitter_slot: 0,
+            free_emitter_slots: (0..GPU_VFX_PERSISTENT_EMITTERS as u16).collect(),
+            retiring_emitter_slots: Vec::new(),
             max_particle_life_remaining_s: 0.0,
             ribbons: HashMap::new(),
             attached_ribbons: HashMap::new(),
@@ -74,18 +76,21 @@ impl VfxWorld {
         }
     }
 
+    /// Replacing a named asset affects future spawns. Existing instances retain their
+    /// corresponding emitter definitions and burst schedules until retirement.
     pub fn register_system(&mut self, asset: VfxSystemAsset) -> VfxSystemId {
         if let Some(&existing) = self.name_to_id.get(&asset.name) {
-            self.assets[existing.0 as usize] = asset;
+            self.assets[existing.0 as usize] = Arc::new(asset);
             return existing;
         }
         let id = VfxSystemId(self.assets.len() as u32);
         self.name_to_id.insert(asset.name.clone(), id);
-        self.assets.push(asset);
+        self.assets.push(Arc::new(asset));
         id
     }
 
     /// Spawn a live VFX system instance at a world transform.
+    /// Returns None for an unknown system or insufficient persistent GPU emitter slots.
     pub fn spawn_system(
         &mut self,
         system: VfxSystemId,
@@ -111,40 +116,6 @@ impl VfxWorld {
         self.spawn_system_inner(system, Some(entity), position, rotation, scale, color_tint)
     }
 
-    /// Allocate a FIFO ring slot in the persistent 1024-slot GPU emitter constant table,
-    /// skipping pinned slots owned by currently active emitters so lingering particles from
-    /// recently retired bursts retain intact curve/force constants for ~1000 subsequent spawns.
-    fn alloc_emitter_slot(&mut self) -> u16 {
-        let cap = GPU_VFX_PERSISTENT_EMITTERS as usize;
-        for _ in 0..cap {
-            let slot = self.next_emitter_slot as usize;
-            self.next_emitter_slot = ((slot + 1) % cap) as u16;
-            if !self.emitter_slots_in_use[slot] {
-                self.emitter_slots_in_use[slot] = true;
-                return slot as u16;
-            }
-        }
-        // Saturated: fall back to advancing ring cursor.
-        let slot = self.next_emitter_slot;
-        self.next_emitter_slot = ((slot as usize + 1) % cap) as u16;
-        slot
-    }
-
-    fn release_emitter_slots(&mut self, inst: &VfxSystemInstance) {
-        for es in &inst.emitter_states {
-            let slot = es.emitter_slot as usize;
-            if slot < self.emitter_slots_in_use.len() {
-                self.emitter_slots_in_use[slot] = false;
-            }
-        }
-    }
-
-    fn alloc_ribbon_trail_id(&mut self) -> u64 {
-        let id = self.next_ribbon_trail_id;
-        self.next_ribbon_trail_id = self.next_ribbon_trail_id.wrapping_add(1);
-        id
-    }
-
     fn spawn_system_inner(
         &mut self,
         system: VfxSystemId,
@@ -154,22 +125,28 @@ impl VfxWorld {
         scale: f32,
         color_tint: [f32; 3],
     ) -> Option<VfxInstanceHandle> {
-        let emitter_specs: Vec<(usize, bool, bool)> = self
-            .assets
-            .get(system.0 as usize)?
+        let asset = self.assets.get(system.0 as usize)?;
+        let required = asset
             .emitters
             .iter()
-            .map(|em| {
-                (
-                    em.spawn.bursts.len(),
-                    matches!(em.renderer, VfxRenderer::Sprite(_)),
-                    matches!(em.renderer, VfxRenderer::Ribbon(_)),
-                )
-            })
-            .collect();
+            .filter(|em| matches!(em.renderer, VfxRenderer::Sprite(_)))
+            .count();
+        if required > self.free_emitter_slots.len() {
+            // Reclaim lazily under pressure. The pending list is bounded by the slot count.
+            self.retiring_emitter_slots.retain(|&(slot, until)| {
+                if until > self.clock_s {
+                    return true;
+                }
+                self.free_emitter_slots.push_back(slot);
+                false
+            });
+            if required > self.free_emitter_slots.len() {
+                return None;
+            }
+        }
+        let scale = scale.max(0.01);
         let (slot_idx, generation) = if let Some(free) = self.free_slots.pop() {
-            let s = &mut self.slots[free as usize];
-            (free, s.generation)
+            (free, self.slots[free as usize].generation)
         } else {
             let idx = self.slots.len() as u32;
             self.slots.push(InstanceSlot {
@@ -179,31 +156,34 @@ impl VfxWorld {
             (idx, 1)
         };
         let handle = VfxInstanceHandle::from_parts(slot_idx, generation);
-        let emitter_states = emitter_specs
-            .into_iter()
-            .map(|(n_bursts, is_sprite, is_ribbon)| VfxEmitterState {
+        let emitter_states = asset
+            .emitters
+            .iter()
+            .map(|em| VfxEmitterState {
                 spawn_accumulator: 0.0,
-                fired_bursts: vec![false; n_bursts],
-                prev_origin: position,
+                particles_until_s: 0.0,
+                fired_bursts: vec![false; em.spawn.bursts.len()],
+                prev_origin: position + (rotation * (em.local_offset * scale)).as_dvec3(),
                 distance_accum: 0.0,
-                emitter_slot: if is_sprite {
-                    self.alloc_emitter_slot()
-                } else {
-                    u16::MAX
-                },
-                ribbon_trail_id: if is_ribbon {
-                    self.alloc_ribbon_trail_id()
+                emitter_slot: matches!(em.renderer, VfxRenderer::Sprite(_)).then(|| {
+                    self.free_emitter_slots
+                        .pop_front()
+                        .expect("sprite budget reserved")
+                }),
+                ribbon_trail_id: if matches!(em.renderer, VfxRenderer::Ribbon(_)) {
+                    let id = self.next_ribbon_trail_id;
+                    self.next_ribbon_trail_id = id.wrapping_add(1);
+                    id
                 } else {
                     0
                 },
             })
             .collect();
         self.slots[slot_idx as usize].instance = Some(VfxSystemInstance {
-            handle,
-            system,
+            asset: Arc::clone(asset),
             position,
             rotation,
-            scale: scale.max(0.01),
+            scale,
             color_tint,
             attached_entity,
             age_s: 0.0,
@@ -223,16 +203,6 @@ impl VfxWorld {
             return None;
         }
         slot.instance.as_mut()
-    }
-
-    fn retire_active_slot(&mut self, active_pos: usize) {
-        let slot_idx = self.active_slots.swap_remove(active_pos);
-        if let Some(inst) = self.slots[slot_idx as usize].instance.take() {
-            self.release_emitter_slots(&inst);
-        }
-        let slot = &mut self.slots[slot_idx as usize];
-        slot.generation = slot.generation.wrapping_add(1).max(1);
-        self.free_slots.push(slot_idx);
     }
 
     /// Synchronize transforms of all entity-attached VFX system instances with live ECS rows.
@@ -279,176 +249,125 @@ impl VfxWorld {
     /// and compile a compact camera-relative `VfxFramePacket` for the GPU.
     pub fn tick_and_compile(&mut self, dt: f32, camera_world_pos: DVec3) -> VfxFramePacket {
         let dt = dt.clamp(0.0, 0.05);
-        self.clock_s += dt;
+        self.clock_s += f64::from(dt);
 
         // 1. Drain DataChannel bursts & lightning arcs published by Gameplay / UAF Notifies.
-        let bursts = std::mem::take(&mut self.channel.bursts);
-        for b in bursts {
+        let mut events = std::mem::take(&mut self.channel);
+        for b in events.bursts.drain(..) {
             self.spawn_system(b.system, b.position, b.rotation, b.scale, b.color_tint);
         }
-        let arcs = std::mem::take(&mut self.channel.lightning_arcs);
-        for a in arcs {
+        for a in events.lightning_arcs.drain(..) {
             self.spawn_lightning_arc(a);
         }
+        self.channel = events;
 
         self.max_particle_life_remaining_s = (self.max_particle_life_remaining_s - dt).max(0.0);
 
         let mut packet = VfxFramePacket {
             dt,
-            time_s: self.clock_s,
-            max_particle_life_remaining_s: self.max_particle_life_remaining_s,
-            reset_pool: std::mem::take(&mut self.needs_pool_reset),
+            time_s: self.clock_s as f32,
             ..Default::default()
         };
 
         // 2. Tick system instances, emit GPU emitter descriptors, spawn batches, and dynamic lights.
-        self.tick_instances(dt, camera_world_pos, &mut packet);
+        self.tick_instances(camera_world_pos, &mut packet);
         packet.max_particle_life_remaining_s = self.max_particle_life_remaining_s;
 
         // 3. Age & tessellate ribbons and lightning arcs into camera-relative GPU quads.
         self.emit_ribbons_and_lightning(dt, camera_world_pos, &mut packet);
 
+        // Idle packets bypass the GPU pass, so reset on the next packet actually submitted.
+        let has_work = packet.has_gpu_work();
+        packet.reset_pool = has_work && self.needs_pool_reset;
+        self.needs_pool_reset = !has_work;
         packet
     }
 
-    fn tick_instances(&mut self, dt: f32, camera_world_pos: DVec3, packet: &mut VfxFramePacket) {
+    fn tick_instances(&mut self, camera_world_pos: DVec3, packet: &mut VfxFramePacket) {
         let mut active_i = 0;
         while active_i < self.active_slots.len() {
-            let slot_idx = self.active_slots[active_i] as usize;
-            let Some(sys_id) = self.slots[slot_idx].instance.as_ref().map(|i| i.system) else {
-                self.retire_active_slot(active_i);
-                continue;
-            };
-            let Some(asset) = self.assets.get(sys_id.0 as usize) else {
-                self.retire_active_slot(active_i);
-                continue;
-            };
-            let duration = asset.duration_s.max(0.01);
-            let loop_behavior = asset.loop_behavior;
-            let max_dist_sq = (asset.max_distance_m as f64).powi(2);
-
-            let inst = self.slots[slot_idx].instance.as_mut().unwrap();
-            if !inst.alive {
-                // Explicitly stopped instance: retire immediately without emitting a phantom frame.
-                self.retire_active_slot(active_i);
-                continue;
-            }
-            let prev_age = inst.age_s;
-            inst.age_s += dt;
-            if inst.age_s >= duration {
-                match loop_behavior {
-                    LoopBehavior::Once => {
-                        inst.alive = false;
-                    }
-                    LoopBehavior::Infinite => {
+            let slot_idx = self.active_slots[active_i];
+            let mut inst = self.slots[slot_idx as usize]
+                .instance
+                .take()
+                .expect("active VFX instance");
+            if inst.alive {
+                let duration = inst.asset.duration_s.max(0.01);
+                inst.age_s += packet.dt;
+                if inst.age_s >= duration {
+                    inst.loops_completed = inst.loops_completed.saturating_add(1);
+                    inst.alive = match inst.asset.loop_behavior {
+                        LoopBehavior::Once => false,
+                        LoopBehavior::Infinite => true,
+                        LoopBehavior::Multiple(n) => inst.loops_completed < n,
+                    };
+                    if inst.alive {
                         inst.age_s %= duration;
-                        inst.loops_completed += 1;
                         for es in &mut inst.emitter_states {
                             es.fired_bursts.fill(false);
                         }
                     }
-                    LoopBehavior::Multiple(n) => {
-                        inst.loops_completed += 1;
-                        if inst.loops_completed >= n {
-                            inst.alive = false;
-                        } else {
-                            inst.age_s %= duration;
-                            for es in &mut inst.emitter_states {
-                                es.fired_bursts.fill(false);
-                            }
-                        }
-                    }
+                }
+                let norm_age = (inst.age_s / duration).min(1.0);
+                let in_range = inst.position.distance_squared(camera_world_pos)
+                    <= (inst.asset.max_distance_m as f64).powi(2);
+                for i in 0..inst.emitter_states.len() {
+                    self.tick_emitter(&mut inst, i, camera_world_pos, norm_age, in_range, packet);
                 }
             }
 
-            let dist_sq = (inst.position - camera_world_pos).length_squared();
-            let in_range = dist_sq <= max_dist_sq;
-            let inst_pos = inst.position;
-            let inst_rot = inst.rotation;
-            let inst_scale = inst.scale;
-            let inst_tint = inst.color_tint;
-            let inst_age = inst.age_s;
-            let inst_alive = inst.alive;
-            let norm_age = (inst_age / duration).clamp(0.0, 1.0);
-
-            let emitter_count = self.assets[sys_id.0 as usize].emitters.len();
-            if !in_range {
-                // Keep burst triggers and `prev_origin` synchronized while culled out of range so
-                // approaching the system never dumps expired bursts or teleports `per_meter` spawns.
-                for em_i in 0..emitter_count {
-                    let local_off = self.assets[sys_id.0 as usize].emitters[em_i].local_offset;
-                    let world_origin =
-                        inst_pos + (inst_rot * (local_off * inst_scale)).as_dvec3();
-                    let es = &mut self.slots[slot_idx].instance.as_mut().unwrap().emitter_states
-                        [em_i];
-                    for (bi, &(burst_t, _)) in self.assets[sys_id.0 as usize].emitters[em_i]
-                        .spawn
-                        .bursts
-                        .iter()
-                        .enumerate()
-                    {
-                        if inst_age >= burst_t {
-                            es.fired_bursts[bi] = true;
-                        }
-                    }
-                    es.prev_origin = world_origin;
-                }
-            } else if inst_alive || prev_age < duration {
-                for em_i in 0..emitter_count {
-                    self.tick_emitter(
-                        slot_idx,
-                        sys_id,
-                        em_i,
-                        dt,
-                        camera_world_pos,
-                        inst_pos,
-                        inst_rot,
-                        inst_scale,
-                        inst_tint,
-                        inst_age,
-                        inst_alive,
-                        norm_age,
-                        packet,
-                    );
-                }
-            }
-
-            if self.slots[slot_idx].instance.as_ref().is_none_or(|i| !i.alive) {
-                self.retire_active_slot(active_i);
-            } else {
+            let slot = &mut self.slots[slot_idx as usize];
+            if inst.alive {
+                slot.instance = Some(inst);
                 active_i += 1;
+            } else {
+                self.active_slots.swap_remove(active_i);
+                for es in inst.emitter_states {
+                    if let Some(id) = es.emitter_slot {
+                        if es.particles_until_s > self.clock_s {
+                            self.retiring_emitter_slots.push((id, es.particles_until_s));
+                        } else {
+                            self.free_emitter_slots.push_back(id);
+                        }
+                    }
+                }
+                slot.generation = slot.generation.wrapping_add(1).max(1);
+                self.free_slots.push(slot_idx);
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn tick_emitter(
         &mut self,
-        slot_idx: usize,
-        sys_id: VfxSystemId,
-        em_i: usize,
-        dt: f32,
+        inst: &mut VfxSystemInstance,
+        i: usize,
         camera_world_pos: DVec3,
-        inst_pos: DVec3,
-        inst_rot: Quat,
-        inst_scale: f32,
-        inst_tint: [f32; 3],
-        inst_age: f32,
-        inst_alive: bool,
         norm_age: f32,
+        in_range: bool,
         packet: &mut VfxFramePacket,
     ) {
-        let em = &self.assets[sys_id.0 as usize].emitters[em_i];
-        let world_origin = inst_pos + (inst_rot * (em.local_offset * inst_scale)).as_dvec3();
-        let rel_origin = (world_origin - camera_world_pos).as_vec3();
+        let em = &inst.asset.emitters[i];
+        let es = &mut inst.emitter_states[i];
+        let inst_rot = inst.rotation;
+        let inst_scale = inst.scale;
+        let inst_tint = inst.color_tint;
+        let world_origin = inst.position + (inst_rot * (em.local_offset * inst_scale)).as_dvec3();
+        // Both types of culling must consume expired bursts and motion history.
+        if !in_range
+            || (es.emitter_slot.is_some() && packet.emitters.len() >= GPU_VFX_MAX_EMITTERS as usize)
+        {
+            es.consume_bursts(&em.spawn, inst.age_s);
+            es.prev_origin = world_origin;
+            return;
+        }
 
         match em.renderer {
             VfxRenderer::Light(light_spec) => {
                 let mult = light_spec.intensity_curve.sample(norm_age);
                 let intensity = light_spec.peak_intensity * mult * inst_scale;
                 if intensity > 0.25 {
-                    let lpos =
-                        world_origin + (inst_rot * (light_spec.local_offset * inst_scale)).as_dvec3();
+                    let lpos = world_origin
+                        + (inst_rot * (light_spec.local_offset * inst_scale)).as_dvec3();
                     packet.dynamic_lights.push(VfxDynamicLight {
                         position: lpos.to_array(),
                         color: [
@@ -463,117 +382,23 @@ impl VfxWorld {
                 }
             }
             VfxRenderer::Sprite(sprite_spec) => {
-                if packet.emitters.len() >= GPU_VFX_MAX_EMITTERS as usize {
-                    return;
-                }
-                let is_local = em.sim_space == SimSpace::Local;
-                let is_stateless = em.sim_target == SimTarget::Stateless;
-                let emitter_slot = self.slots[slot_idx]
-                    .instance
-                    .as_ref()
-                    .unwrap()
-                    .emitter_states[em_i]
-                    .emitter_slot;
-                let vortex_axis = if is_local {
-                    em.forces.vortex_axis.normalize_or_zero()
-                } else {
-                    (inst_rot * em.forces.vortex_axis).normalize_or_zero()
-                };
-                let rel_attractor = if is_local {
-                    em.forces.attractor_offset * inst_scale
-                } else {
-                    let world_attractor = world_origin
-                        + (inst_rot * (em.forces.attractor_offset * inst_scale)).as_dvec3();
-                    (world_attractor - camera_world_pos).as_vec3()
-                };
-                let flags_w = u32::from(em.forces.ground_bounce_y.is_some())
-                    | (u32::from(is_local) << 1)
-                    | (u32::from(is_stateless) << 2);
-
-                packet.emitters.push(GpuVfxEmitterDesc {
-                    origin_scale: [rel_origin.x, rel_origin.y, rel_origin.z, inst_scale],
-                    rotation: inst_rot.to_array(),
-                    gravity_drag: [
-                        em.forces.gravity.x,
-                        em.forces.gravity.y,
-                        em.forces.gravity.z,
-                        em.forces.drag,
-                    ],
-                    curl_ground: [
-                        em.forces.curl_strength,
-                        em.forces.curl_frequency,
-                        em.forces.curl_speed,
-                        em.forces
-                            .ground_bounce_y
-                            .map_or(-10000.0, |gy| gy - camera_world_pos.y as f32),
-                    ],
-                    vortex_axis_strength: [
-                        vortex_axis.x,
-                        vortex_axis.y,
-                        vortex_axis.z,
-                        em.forces.vortex_strength,
-                    ],
-                    attractor_pos_strength: [
-                        rel_attractor.x,
-                        rel_attractor.y,
-                        rel_attractor.z,
-                        em.forces.attractor_strength,
-                    ],
-                    bounce_render: [
-                        em.forces.bounce_restitution,
-                        sprite_spec.soft_fade_m,
-                        sprite_spec.velocity_stretch,
-                        sprite_spec.emissive_boost,
-                    ],
-                    render_flags: [
-                        sprite_spec.shape as u32,
-                        sprite_spec.blend as u32,
-                        sprite_spec.alignment as u32,
-                        flags_w,
-                    ],
-                    color_stops: em.color_over_life.stops,
-                    size_stops: em.size_over_life.stops,
-                    extra: [
-                        em.forces.vortex_pull_in,
-                        em.forces.attractor_radius.max(0.05),
-                        sprite_spec.ring_inner_ratio,
-                        sprite_spec.uv_scroll_speed,
-                    ],
-                    pad0: [f32::from_bits(u32::from(emitter_slot)), 0.0, 0.0, 0.0],
-                    pad1: [0.0; 4],
-                });
-
-                let es = &mut self.slots[slot_idx]
-                    .instance
-                    .as_mut()
-                    .unwrap()
-                    .emitter_states[em_i];
-                let mut spawn_count: u32 = 0;
-                for (bi, &(burst_t, count)) in em.spawn.bursts.iter().enumerate() {
-                    if !es.fired_bursts[bi] && inst_age >= burst_t {
-                        es.fired_bursts[bi] = true;
-                        spawn_count = spawn_count.saturating_add(count);
-                    }
-                }
-                if inst_alive && em.spawn.rate_per_sec > 0.0 {
-                    es.spawn_accumulator += em.spawn.rate_per_sec * dt;
-                    let whole = es.spawn_accumulator.floor() as u32;
-                    es.spawn_accumulator -= whole as f32;
-                    spawn_count = spawn_count.saturating_add(whole);
-                }
-                if inst_alive && em.spawn.per_meter > 0.0 {
-                    let moved = (world_origin - es.prev_origin).length() as f32;
-                    es.distance_accum += moved * em.spawn.per_meter;
-                    let whole = es.distance_accum.floor() as u32;
-                    es.distance_accum -= whole as f32;
-                    spawn_count = spawn_count.saturating_add(whole.min(64));
-                }
-                es.prev_origin = world_origin;
-
+                let emitter_slot = es.emitter_slot.expect("sprite emitter owns a GPU slot");
+                packet.emitters.push(encode_emitter(
+                    em,
+                    sprite_spec,
+                    emitter_slot,
+                    inst_rot,
+                    inst_scale,
+                    world_origin,
+                    camera_world_pos,
+                ));
+                let spawn_count =
+                    es.spawn_count(&em.spawn, inst.age_s, inst.alive, world_origin, packet.dt);
                 if spawn_count > 0 && packet.spawns.len() < GPU_VFX_MAX_SPAWN_BATCHES as usize {
                     let seed = self.next_seed();
-                    let em = &self.assets[sys_id.0 as usize].emitters[em_i];
                     let max_life = em.lifetime_range[0].max(em.lifetime_range[1]).max(0.05);
+                    es.particles_until_s =
+                        es.particles_until_s.max(self.clock_s + f64::from(max_life));
                     self.max_particle_life_remaining_s =
                         self.max_particle_life_remaining_s.max(max_life);
                     packet.spawns.push(encode_spawn_batch(
@@ -616,15 +441,8 @@ impl VfxWorld {
                     RibbonBlend::Additive => VfxRibbonStyle::BladeSlash,
                     RibbonBlend::AlphaBlend => VfxRibbonStyle::SmokeTrail,
                 };
-                let es = &mut self.slots[slot_idx]
-                    .instance
-                    .as_mut()
-                    .unwrap()
-                    .emitter_states[em_i];
-                let trail_id = es.ribbon_trail_id;
-                es.prev_origin = world_origin;
                 self.push_ribbon_sample_full(
-                    trail_id,
+                    es.ribbon_trail_id,
                     base,
                     tip,
                     color_hdr,

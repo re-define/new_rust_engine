@@ -22,9 +22,9 @@ pub(super) struct BodyRecipe {
 }
 impl BodyRecipe {
     pub(super) fn new(world: &World, body: PhysicsBodySpawn) -> Option<Self> {
-        let row = world.get_row(body.entity)?;
-        let offset = body.position - world.world_position(body.entity)?;
-        let relative_rotation = row.transform.rot().inverse() * body.rotation;
+        let row = world.spatial_sample(body.entity)?;
+        let offset = body.position - row.position;
+        let relative_rotation = row.rotation.inverse() * body.rotation;
         let xz_radius = body.shape.xz_bounding_radius(body.rotation)
             + Vec3::new(offset.x as f32, 0.0, offset.z as f32).length();
         Some(Self {
@@ -50,9 +50,12 @@ struct Motion<'a> {
 impl Motion<'_> {
     fn get(&self, id: EntityId) -> Option<SuspendedVelocity> {
         let rows = &self.previous.bodies;
-        let indices = self
-            .indices
-            .get_or_init(|| rows.iter().enumerate().map(|(i, s)| (s.entity, i)).collect());
+        let indices = self.indices.get_or_init(|| {
+            rows.iter()
+                .enumerate()
+                .map(|(i, s)| (s.entity, i))
+                .collect()
+        });
         let &i = indices.get(&id)?;
         let s = rows[i];
         Some(SuspendedVelocity(s.linear_velocity, s.angular_velocity))
@@ -63,8 +66,9 @@ impl Motion<'_> {
 pub struct BodyBindings {
     /// Non-agent, non-bone physics entities tracked independently by the physics module
     /// across both streamed `Activated` cells and persistent/runtime spawns.
-    tracked: Vec<EntityId>,
+    pub(super) tracked: Vec<EntityId>,
     tracked_set: HashSet<EntityId>,
+    activity_edits: Vec<(EntityId, Option<EntityTags>, Option<bool>)>,
     proxy_scan_tick: u64,
     // None means a scene-authored body recipe currently owns this entity.
     live: HashMap<EntityId, Option<AssetId>>,
@@ -155,83 +159,83 @@ impl BodyBindings {
         origin: DVec3,
         cfg: &PhysicsActivationConfig,
     ) {
-        let events: Vec<ResidencyEvent> = world
-            .read_messages(&mut self.residency_cursor)
-            .copied()
-            .collect();
-        for ev in events {
+        // Coalesce all transitions of the same handle before changing membership.
+        // A cell can leave and re-enter before the physics tick consumes the events.
+        let missed = world.messages_missed(&self.residency_cursor);
+        let mut cursor = self.residency_cursor;
+        for ev in world.read_messages(&mut cursor) {
             if ev.activated {
                 self.track_candidate(world, ev.entity);
-            } else if self.tracked_set.remove(&ev.entity) {
+            } else if self.tracked_set.contains(&ev.entity) {
                 self.dirty.push(ev.entity);
             }
         }
-        // Discover newly attached PhysicsProxyComponents (e.g. runtime spawns or deferred commands).
-        let added_proxies: Vec<EntityId> = world
-            .delta::<PhysicsProxyComponent>(self.proxy_scan_tick)
-            .changed()
-            .map(|(id, _)| id)
-            .collect();
-        self.proxy_scan_tick = world.change_tick();
-        for id in added_proxies {
-            self.track_candidate(world, id);
+        self.residency_cursor = cursor;
+        if missed {
+            for (id, _) in world.query_activated::<PhysicsProxyComponent>() {
+                self.track_candidate(world, id);
+            }
+            for (id, _) in world.query_activated::<BodyRecipe>() {
+                self.track_candidate(world, id);
+            }
+        } else {
+            for (id, _) in world
+                .delta::<PhysicsProxyComponent>(self.proxy_scan_tick)
+                .changed()
+            {
+                self.track_candidate(world, id);
+            }
         }
-
-        let extras: Vec<DVec3> = world.simulation_origins().to_vec();
-        let tracked_set = &mut self.tracked_set;
+        self.proxy_scan_tick = world.change_tick();
+        let extras = world.simulation_origins();
         self.tracked.retain(|&id| {
-            let Some(loc_physics) = world.location(id).map(|loc| loc.activity().physics) else {
-                tracked_set.remove(&id);
-                return false;
-            };
-            if world.component::<super::AgentActivity>(id).is_some()
+            if !world.is_entity_activated(id)
+                || world.component::<super::AgentActivity>(id).is_some()
                 || world.component::<crate::BoneCollider>(id).is_some()
             {
-                tracked_set.remove(&id);
+                self.tracked_set.remove(&id);
                 return false;
             }
-            let Some(row) = world.get_row(id) else {
-                tracked_set.remove(&id);
-                return false;
-            };
+            let row = world
+                .spatial_sample(id)
+                .expect("activated body has a spatial row");
             let tags = row.tags;
-            let was_active = loc_physics || tags.contains(EntityTags::PHYSICS_ACTIVE);
-            if !world.is_entity_activated(id) {
-                if was_active {
-                    world.set_entity_domain_active(id, SimulationDomain::Physics, false);
-                }
-                return true;
-            }
-            let Some(pos) = world.world_position(id) else {
-                tracked_set.remove(&id);
-                return false;
-            };
-            // Ensure PHYSICS_CAPABLE is present if a valid proxy asset was attached without the tag.
-            if !tags.contains(EntityTags::PHYSICS_CAPABLE)
+            let was_active = row.activity.physics || tags.contains(EntityTags::PHYSICS_ACTIVE);
+            let needs_tag = !tags.contains(EntityTags::PHYSICS_CAPABLE)
                 && world
                     .component::<PhysicsProxyComponent>(id)
-                    .is_some_and(|p| p.0.is_valid())
-            {
-                world.set_tags(id, tags | EntityTags::PHYSICS_CAPABLE);
-            }
+                    .is_some_and(|p| p.0.is_valid());
             let is_static = tags.contains(EntityTags::STATIC_COLLIDER)
                 || !tags.intersects(EntityTags::DYNAMIC_BODY | EntityTags::KINEMATIC);
             let want_active = if is_static {
-                let row_radius = row.bounds[3].max(0.0);
+                let radius = row.radius.max(0.0);
                 let extent_xz = world
                     .component::<BodyRecipe>(id)
-                    .map_or(row_radius, |r| r.xz_radius.max(row_radius));
-                cfg.query_active_with_radius(pos, extent_xz, origin, &extras, was_active)
+                    .map_or(radius, |r| r.xz_radius.max(radius));
+                cfg.query_active_with_radius(row.position, extent_xz, origin, extras, was_active)
             } else {
-                cfg.body_active(pos, origin, &extras, was_active)
+                cfg.body_active(row.position, origin, extras, was_active)
             };
-            if want_active != was_active || loc_physics != want_active {
-                world.set_entity_domain_active(id, SimulationDomain::Physics, want_active);
+            let toggle = want_active != was_active || row.activity.physics != want_active;
+            if needs_tag || toggle {
+                self.activity_edits.push((
+                    id,
+                    needs_tag.then_some(tags | EntityTags::PHYSICS_CAPABLE),
+                    toggle.then_some(want_active),
+                ));
             }
             true
         });
+        debug_assert_eq!(self.tracked.len(), self.tracked_set.len());
+        for (id, tags, physics) in self.activity_edits.drain(..) {
+            if let Some(tags) = tags {
+                world.set_tags(id, tags);
+            }
+            if let Some(active) = physics {
+                world.set_entity_domain_active(id, SimulationDomain::Physics, active);
+            }
+        }
     }
-
     pub fn queue_spawn(&mut self, id: EntityId) {
         self.dirty.push(id);
     }

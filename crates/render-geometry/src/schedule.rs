@@ -187,6 +187,8 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
                     prod::View::NAME,
                     prod::Instances::NAME,
                     prod::SkinBuffer::NAME,
+                    prod::Materials::NAME,
+                    prod::RvtPages::NAME,
                     prod::Triangles::NAME,
                     prod::ClusterArgs::NAME,
                 ])
@@ -264,7 +266,12 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         g.add(
             S::new(hiz)
                 .after(phase.choose(
-                    &["HardwareRaster", "SoftTriangles", "SoftBricks", "TessPatchRaster"][..],
+                    &[
+                        "HardwareRaster",
+                        "SoftTriangles",
+                        "SoftBricks",
+                        "TessPatchRaster",
+                    ][..],
                     &[
                         "RecoveryHardwareRaster",
                         "RecoverySoftTriangles",
@@ -281,7 +288,8 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
 impl RenderSystem for VisibilityStage {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         let scene = env.gpu_scene;
-        let has_traditional = scene.world.active_instance_count > 0 && !scene.world.draw_batches.is_empty();
+        let has_traditional =
+            scene.world.active_instance_count > 0 && !scene.world.draw_batches.is_empty();
         match *self {
             InstancePatches => scene.world.dirty_patch_count > 0,
             Clear | Hardware(Phase::Main) | HiZ(Phase::Main) => true,
@@ -324,19 +332,12 @@ impl RenderSystem for VisibilityStage {
             Prefix(p) => ctx.prefix(p)?,
             ScatterSoft(p) => ctx.scatter(p, false)?,
             ScatterHardware(p) => ctx.scatter(p, true)?,
-            Hardware(p) => raster::hardware(
-                env,
-                ctx.gpu,
-                &ctx.pipes,
-                bb.depth_reverse_z,
-                p,
-                scene.clusters_active(),
-            )?,
+            Hardware(p) => raster::hardware(env, ctx.gpu, &ctx.pipes, bb.depth_reverse_z, p)?,
             SoftTriangles(p) => ctx.software(p, false)?,
             SoftBricks(p) => ctx.software(p, true)?,
-            TessClusters(p) => ctx.tess_clusters(p, env.frame_slot())?,
+            TessClusters(p) => ctx.tess_clusters(p)?,
             TessPatchSplit(p) => ctx.tess_patch_split(p)?,
-            TessPatchRaster(p) => ctx.tess_patch_rasterize(p, env.frame_slot())?,
+            TessPatchRaster(p) => ctx.tess_patch_rasterize(p)?,
             HiZ(p) => ctx.hiz(
                 p,
                 p == Phase::Recovery

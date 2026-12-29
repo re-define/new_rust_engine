@@ -3,8 +3,9 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
-    RdgUsage as Access, RenderBlackboard, RenderContext, RenderRequests, RenderSystem, SurfaceMode,
+    BlackboardSlot, ComputeBuffer, DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer,
+    RdgImageAccess as Image, RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext,
+    RenderRequests, RenderSystem, SurfaceMode, prod,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -31,9 +32,11 @@ engine_render_core::assert_push_abi!(Push =>
     crate::pipelines::shaders::TRANSMISSION_RT_COMP_PUSH_BYTES,
 );
 
-#[derive(Clone, Copy)]
-struct TransmissionWorkState {
-    work: engine_render_core::ComputeBuffer,
+struct TransmissionWorkState;
+
+impl BlackboardSlot for TransmissionWorkState {
+    type Product = prod::TransmissionWork;
+    type Value = ComputeBuffer;
 }
 
 pub(crate) enum Transmission {
@@ -75,55 +78,8 @@ impl RenderSystem for Transmission {
         let pipes = crate::pipelines::TransmissionPipelines::get(env)?;
         let groups = [width.div_ceil(8), height.div_ceil(8), 1];
 
-        // Stage 1 (decoupled AsyncCompute): Compact clear-medium glass pixels from GBuffer + Vis64
-        // concurrently with Direct Lighting & GI (zero ResolvedLighting dependency!).
         if matches!(self, Self::Classify) {
-            let work = env.transient_queue_bytes(
-                rdg,
-                engine_render_core::buf::TRANSMISSION_WORK,
-                16 + u64::from(width) * u64::from(height) * 4,
-            )?;
-            let pc = Push {
-                camera: frame.camera_buf.device_address,
-                visibility: targets.vis64_buf.device_address,
-                queue: work.address,
-                normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
-                width,
-                height,
-                ..Push::zeroed()
-            };
-            env.reset_indirect_queues(
-                rdg,
-                "ResetTransmissionWork",
-                RdgQueue::AsyncCompute,
-                &[work],
-            )?;
-            let classify_images = vec![Image::all(bb.gbuf_normal, Access::ShaderSampledRead)];
-            let classify_buffers = vec![
-                (work.id, Buffer::ComputeStorageReadWrite),
-                (
-                    rdg.track_buffer(targets.vis64_buf.handle),
-                    Buffer::ComputeStorageRead,
-                ),
-                (
-                    rdg.track_buffer(targets.surface_buf.handle),
-                    Buffer::ComputeStorageRead,
-                ),
-                (
-                    rdg.track_buffer(scene.world.material_table_buf.handle),
-                    Buffer::ComputeStorageRead,
-                ),
-            ];
-            rdg.add_system(
-                "TransmissionClassify",
-                RdgQueue::AsyncCompute,
-                classify_images,
-                classify_buffers,
-                DispatchSize::Groups(groups).command(pipes.transmission_classify, &pc, false),
-                false,
-            );
-            bb.insert_custom(TransmissionWorkState { work });
-            return Ok(());
+            return classify(env, rdg, bb, pipes.transmission_classify);
         }
 
         let tlas = if env.config.options.transmission == SurfaceMode::Hybrid {
@@ -144,20 +100,12 @@ impl RenderSystem for Transmission {
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             sky: rdg.image_info(sky.prefilter).sampled_slot,
             brdf: scene.shared.lighting_luts.brdf,
-            output: if tlas != 0 {
-                rdg.image_info(bb.resolved_lighting).storage_slot
-            } else {
-                rdg.image_info(bb.require_slot::<engine_render_core::ReflectionScratchSlot>()?.0)
-                    .storage_slot
-            },
+            output: rdg.image_info(bb.resolved_lighting).storage_slot,
             width,
             height,
         };
         if tlas != 0 {
-            let work = bb
-                .get_custom::<TransmissionWorkState>()
-                .expect("TransmissionClassify must run before Transmission in hybrid mode")
-                .work;
+            let work = bb.require_slot::<TransmissionWorkState>()?;
             pc.queue = work.address;
             // In-place glass update on `bb.resolved_lighting`: opaque pixels are untouched!
             pc.lighting = u32::MAX;
@@ -173,6 +121,14 @@ impl RenderSystem for Transmission {
             }
             env.read_clouds(bb, &mut trace_images);
             let mut trace_buffers = vec![
+                (
+                    rdg.track_buffer(frame.camera_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(frame.atmosphere_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
                 (work.id, Buffer::ComputeStorageRead),
                 (
                     rdg.track_buffer(targets.vis64_buf.handle),
@@ -182,10 +138,7 @@ impl RenderSystem for Transmission {
                     rdg.track_buffer(targets.surface_buf.handle),
                     Buffer::ComputeStorageRead,
                 ),
-                (
-                    rdg.track_buffer(sky.sky_sh_handle),
-                    Buffer::ComputeStorageRead,
-                ),
+                (sky.sky_sh_id, Buffer::ComputeStorageRead),
             ];
             env.secondary_reads(rdg, &mut trace_buffers);
             rdg.add_system(
@@ -199,31 +152,37 @@ impl RenderSystem for Transmission {
             return Ok(());
         }
 
-        let refl_scratch = bb
-            .require_slot::<engine_render_core::ReflectionScratchSlot>()?
-            .0;
-        let mut images = vec![Image::all(refl_scratch, Access::ComputeStorageWrite)];
-        for input in [
-            bb.resolved_lighting,
-            bb.gbuf_normal,
-            bb.gbuf_albedo,
-            sky.prefilter,
-        ] {
-            images.push(Image::all(input, Access::ShaderSampledRead));
-        }
-        let mut buffers = vec![];
-        for b in [&targets.vis64_buf, &targets.surface_buf] {
-            buffers.push((rdg.track_buffer(b.handle), Buffer::ComputeStorageRead));
-        }
-        env.read_clouds(bb, &mut images);
-        buffers.push((
-            rdg.track_buffer(sky.sky_sh_handle),
-            Buffer::ComputeStorageRead,
-        ));
-        buffers.push((
-            rdg.track_buffer(scene.world.material_table_buf.handle),
-            Buffer::ComputeStorageRead,
-        ));
+        let lighting = bb.resolved_lighting;
+        let scratch = bb
+            .slot_mut::<engine_render_core::ReflectionScratchSlot>()
+            .ok_or_else(|| anyhow::anyhow!("missing reflection scratch target for transmission"))?;
+        let refl_scratch = std::mem::replace(&mut scratch.0, lighting);
+        pc.output = rdg.image_info(refl_scratch).storage_slot;
+        let images = vec![
+            Image::all(refl_scratch, Access::ComputeStorageWrite),
+            Image::all(bb.resolved_lighting, Access::ShaderSampledRead),
+            Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
+            Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
+            Image::all(sky.prefilter, Access::ShaderSampledRead),
+        ];
+        let buffers = vec![
+            (
+                rdg.track_buffer(frame.camera_buf.handle),
+                Buffer::ComputeStorageRead,
+            ),
+            (
+                rdg.track_buffer(targets.vis64_buf.handle),
+                Buffer::ComputeStorageRead,
+            ),
+            (
+                rdg.track_buffer(targets.surface_buf.handle),
+                Buffer::ComputeStorageRead,
+            ),
+            (
+                rdg.track_buffer(scene.world.material_table_buf.handle),
+                Buffer::ComputeStorageRead,
+            ),
+        ];
         let cmd = DispatchSize::Groups(groups).command(pipes.transmission, &pc, false);
         rdg.add_system(
             "ScreenTransmission",
@@ -233,11 +192,70 @@ impl RenderSystem for Transmission {
             cmd,
             false,
         );
-        let prev = bb.resolved_lighting;
         bb.resolved_lighting = refl_scratch;
-        if let Some(slot) = bb.slot_mut::<engine_render_core::ReflectionScratchSlot>() {
-            slot.0 = prev;
-        }
         Ok(())
     }
+}
+
+/// Compact transparent pixels on AsyncCompute independently of direct lighting.
+fn classify(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    bb: &mut RenderBlackboard,
+    pipeline: engine_rhi::PipelineHandle,
+) -> Result<()> {
+    let scene = env.gpu_scene;
+    let targets = &scene.viewport.targets;
+    let (width, height) = (targets.width, targets.height);
+    let groups = [width.div_ceil(8), height.div_ceil(8), 1];
+    let work = env.transient_queue_bytes(
+        rdg,
+        engine_render_core::buf::TRANSMISSION_WORK,
+        16 + u64::from(width) * u64::from(height) * 4,
+    )?;
+    let pc = Push {
+        camera: env.frame_buffers().camera_buf.device_address,
+        visibility: targets.vis64_buf.device_address,
+        queue: work.address,
+        normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
+        width,
+        height,
+        ..Push::zeroed()
+    };
+    env.reset_indirect_queues(
+        rdg,
+        "ResetTransmissionWork",
+        RdgQueue::AsyncCompute,
+        &[work],
+    )?;
+    let classify_images = vec![Image::all(bb.gbuf_normal, Access::ShaderSampledRead)];
+    let classify_buffers = vec![
+        (
+            rdg.track_buffer(env.frame_buffers().camera_buf.handle),
+            Buffer::ComputeStorageRead,
+        ),
+        (work.id, Buffer::ComputeStorageReadWrite),
+        (
+            rdg.track_buffer(targets.vis64_buf.handle),
+            Buffer::ComputeStorageRead,
+        ),
+        (
+            rdg.track_buffer(targets.surface_buf.handle),
+            Buffer::ComputeStorageRead,
+        ),
+        (
+            rdg.track_buffer(scene.world.material_table_buf.handle),
+            Buffer::ComputeStorageRead,
+        ),
+    ];
+    rdg.add_system(
+        "TransmissionClassify",
+        RdgQueue::AsyncCompute,
+        classify_images,
+        classify_buffers,
+        DispatchSize::Groups(groups).command(pipeline, &pc, false),
+        false,
+    );
+    bb.insert_slot::<TransmissionWorkState>(work);
+    Ok(())
 }

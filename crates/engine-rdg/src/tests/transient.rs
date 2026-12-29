@@ -32,7 +32,6 @@ fn rdg_partial_alias_does_not_forget_the_rest_of_the_heap() {
     assert_eq!(report.generated_aliasing_barriers, 3);
 }
 
-
 #[test]
 fn p0_transient_buffer_aliasing_and_conflict_detection() {
     let mut g = GpuSystemGraph::new();
@@ -84,7 +83,14 @@ fn p0_transient_buffer_aliasing_and_conflict_detection() {
         false,
     );
     g.mark_external_buffer_output(out);
+    // The renderer requests a diagnostic graph only after all feature passes are recorded.
+    g.capture(GraphSnapshot::default());
     let (_pkt, rep) = g.compile(1, vec![]).unwrap();
+    let graph = &rep.graph.as_ref().unwrap().gpu;
+    let writer = &graph.nodes[0].writes[0];
+    assert!(writer.starts_with("ScratchA [B"));
+    assert!(graph.nodes[1].reads.contains(writer));
+    assert!(graph.nodes[2].writes[0].starts_with("ScratchB [B"));
     assert_eq!(rep.executed_passes, 4);
     assert_eq!(rep.generated_aliasing_barriers, 1);
     assert!(
@@ -128,7 +134,6 @@ fn p0_transient_buffer_aliasing_and_conflict_detection() {
     );
     assert!(bad.compile(1, vec![]).is_err());
 }
-
 
 #[test]
 fn p2_multilayer_subresource_byte_range_and_clobber_poisoning() {
@@ -217,8 +222,6 @@ fn p2_multilayer_subresource_byte_range_and_clobber_poisoning() {
             .any(|p| matches!(p, CompiledPassSubmit::ClearColorImage { .. }))
     );
 }
-
-
 
 #[test]
 fn disjoint_intervals_reuse_byte_zero() {

@@ -159,7 +159,8 @@ impl ParsedSmallRoot {
                 return None;
             }
             max_vert_end = max_vert_end.max(m.vertex_offset() as usize + m.vertex_count() as usize);
-            max_tri_end = max_tri_end.max(m.triangle_offset() as usize + m.triangle_count() as usize);
+            max_tri_end =
+                max_tri_end.max(m.triangle_offset() as usize + m.triangle_count() as usize);
             if m.bone_influence_count() > 0 {
                 max_bone_end = max_bone_end
                     .max(m.bone_influence_offset() as usize + m.bone_influence_count() as usize);
@@ -376,7 +377,8 @@ impl SharedRootBin {
         });
         if self.layout.has_skin && !parsed.skin_verts.is_empty() {
             slices.push(SharedSliceUpload {
-                byte_offset: self.layout.skin_verts_off + v_base * size_of::<GpuSkinVertex>() as u32,
+                byte_offset: self.layout.skin_verts_off
+                    + v_base * size_of::<GpuSkinVertex>() as u32,
                 bytes: bytemuck::cast_slice(&parsed.skin_verts).to_vec(),
             });
         }
@@ -486,9 +488,7 @@ impl SharedRootPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_assets::{
-        MeshFlags, bake_mesh_dag_bvh, pack_dag_into_pages, primitives,
-    };
+    use engine_assets::{MeshFlags, bake_mesh_dag_bvh, pack_dag_into_pages, primitives};
 
     #[test]
     fn small_meshes_pack_densely_into_one_shared_root_page_with_disjoint_slices() {
@@ -514,7 +514,11 @@ mod tests {
                     Some(s)
                 })
                 .expect("shared placement succeeds");
-            assert_eq!(allocated_new, i == 0, "all 50 cubes must fit in 1 root page");
+            assert_eq!(
+                allocated_new,
+                i == 0,
+                "all 50 cubes must fit in 1 root page"
+            );
             assert_eq!(place.phys_slot, 0);
             assert_eq!(fixup.part_fixups[0].first_local_cluster, i);
             for s in &place.slices {

@@ -1,7 +1,7 @@
 //! UE 5.10 / 6.0-aligned 3-State World Partition Streaming (`Unloaded / Loaded / Activated`).
 //!
 //! World Partition exclusively manages spatial cell residency (default 128 m cell grid),
-//! asynchronous I/O + staging (`Loaded`), O(1) world activation (`Activated`), and HLOD
+//! asynchronous I/O + staging (`Loaded`), warm activation without disk I/O (`Activated`), and HLOD
 //! distant representation selection. Simulation module activation (Physics, UAF Animation,
 //! Mover, AI) is completely decoupled and owned independently by each module.
 
@@ -10,6 +10,8 @@ pub use activation::{ActivationBand, SimulationDomain, SystemActivity};
 mod cell;
 mod index;
 mod queue;
+mod source;
+pub use source::{CellFileInfo, ChunkSource};
 mod view;
 use crate::world::EntitySpawnDesc;
 use glam::{DVec3, IVec3};
@@ -367,6 +369,9 @@ pub struct StreamingStats {
     pub staged_entities: u32,
     pub pending_builds: u32,
     pub pending_reads: u32,
+    /// Estimated bytes for in-flight reads, and decoded payloads awaiting commit.
+    pub pending_read_bytes: u64,
+    pub ready_bytes: u64,
     pub fast_geo_pages: u32,
     pub fast_geo_instances: u32,
     pub fast_geo_colliders: u32,
@@ -396,14 +401,8 @@ impl StreamSources {
     }
 }
 
-use anyhow::{Context, Result, ensure};
-use std::{path::PathBuf, sync::Arc};
-
-#[derive(Clone, Debug)]
-pub enum ChunkSource {
-    Memory(Arc<ChunkBlueprint>),
-    File(PathBuf),
-}
+use anyhow::{Result, ensure};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CellCounts {
@@ -428,56 +427,6 @@ impl CellRows {
             detail: self.detail.len(),
             shared: self.shared.len(),
         }
-    }
-    pub fn into_rows(mut self) -> Vec<EntitySpawnDesc> {
-        if self.detail.is_empty() {
-            return self.shared;
-        }
-        self.detail.append(&mut self.shared);
-        self.detail
-    }
-}
-
-impl ChunkSource {
-    pub fn content_bounds(&self) -> Option<[DVec3; 2]> {
-        match self {
-            Self::Memory(bp) => bp.content_bounds,
-            Self::File(_) => None,
-        }
-    }
-
-    pub fn blueprint(&self, coord: IVec3) -> Result<ChunkBlueprint> {
-        let rows = self.read_on(coord, None)?;
-        Ok(ChunkBlueprint {
-            coord,
-            shared_entities: rows.shared,
-            detail_entities: rows.detail,
-            fast_geo: rows.fast_geo,
-            content_bounds: self.content_bounds(),
-        })
-    }
-
-    pub(crate) fn read_on(
-        &self,
-        coord: IVec3,
-        ctx: Option<&mut engine_jobs::io::IoContext<'_>>,
-    ) -> Result<CellRows> {
-        let rows = match self {
-            Self::Memory(bp) => CellRows {
-                detail: bp.detail_entities.clone(),
-                shared: bp.shared_entities.clone(),
-                fast_geo: bp.fast_geo.clone(),
-            },
-            Self::File(path) => cell::read(path, coord, ctx)
-                .with_context(|| format!("loading {} ({coord:?})", path.display()))?,
-        };
-        validate_rows(coord, &rows.detail)?;
-        validate_shared(coord, &rows.shared)?;
-        if let Some(ref fg) = rows.fast_geo {
-            ensure!(fg.coord == coord, "FastGeoPage coordinate mismatch");
-            fg.validate()?;
-        }
-        Ok(rows)
     }
 }
 

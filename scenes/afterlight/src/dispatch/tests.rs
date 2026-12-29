@@ -1,12 +1,9 @@
 use super::route::{CURB_WAIT_M, OUTER_LANE_M, PedMode, SIDEWALK_Y, UrbanPedestrian};
 use crate::traffic::{BLOCK_PITCH_M, CROSSWALK_OFFSET_M, Dir, TrafficBoard, Z_ORIGIN_M};
-use engine_assets::ColliderShape;
-use engine_core::{
-    EntityId,
-    time::{EngineClock, FrameInput, FrameTime},
+use engine_sim::authoring::{
+    BodyKind, ColliderShape, EngineClock, EntityId, FrameInput, FrameTime, MoverComponent,
+    PhysicsBodySpawn, PhysicsInputBuffer, QueryWorld,
 };
-use engine_mover::MoverComponent;
-use engine_physics::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, QueryWorld};
 use engine_sim::{AgentBehavior, AgentUpdate};
 use glam::{DVec3, Quat, Vec3};
 use std::sync::Arc;
@@ -55,13 +52,8 @@ fn urban_pedestrians_cross_road_and_climb_opposite_sidewalk_curb_without_stickin
     let board = Arc::new(TrafficBoard::default());
     let at = (0, 0);
     let start = UrbanPedestrian::sidewalk_point(at, Dir::South, CROSSWALK_OFFSET_M, 1, CURB_WAIT_M);
-    let target = UrbanPedestrian::sidewalk_point(
-        at,
-        Dir::South,
-        CROSSWALK_OFFSET_M,
-        -1,
-        CURB_WAIT_M + 0.35,
-    );
+    let target =
+        UrbanPedestrian::sidewalk_point(at, Dir::South, CROSSWALK_OFFSET_M, -1, CURB_WAIT_M + 0.35);
 
     let entity = EntityId::new(1, 1);
     let mut mover = MoverComponent::new(entity, start, Quat::IDENTITY);

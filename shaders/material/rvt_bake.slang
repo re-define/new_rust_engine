@@ -114,6 +114,11 @@ RvtFsOut fs_rvt_bake(RvtVsOut inp) {
     uint shading = uint(round(mat.pbr_params.w));
     uint2 px = uint2(inp.clip_pos.xy);
 
+    // Cache the dry surface only when the mask fits UNORM and no authored
+    // program or scale operation has to run after the coat.
+    bool liveCoat = shading == SHADING_TOON && liveGroundPalette(mat);
+    if (liveCoat) mat.extra_slots.w &= ~MAT_FLAG_TOP_COAT;
+
     // Evaluate the authored surface (4-layer triplanar terrain, stylized FBM palette, road, decal).
     evaluateSurface<MATERIAL_BIN_COUNT>(
         cam, vf, mat, shading,
@@ -123,8 +128,13 @@ RvtFsOut fs_rvt_bake(RvtVsOut inp) {
     );
 
     float3 abs_wp = inp.world_rel + cam.camera_world_pos.xyz;
+    float coatMask = 0.0;
+    if (liveCoat) {
+        GpuWorldSurfaceParams ws = *(GpuWorldSurfaceParams*)vf.world_surface_bda;
+        coatMask = paletteCoatMask(abs_wp, s.n.y, ws) * mat.emissive_and_coat.w;
+    }
     RvtFsOut o;
-    o.color = float4(linearToSrgb(saturate(s.base)), 1.0);
+    o.color = float4(linearToSrgb(saturate(s.base)), coatMask);
     o.normal_rough = float4(encodeOctNormal01(s.n), saturate(s.rough), saturate(s.metal));
     o.height_disp = float4(abs_wp.y, 0.0, 1.0, 1.0);
     return o;
@@ -145,6 +155,7 @@ void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
     float4 h_pack   = gTextures[pc_fin.scratch_height_slot].Load(int3(tid.xy, 0));
 
     float3 albedo = srgbToLinear(col_srgb.rgb);
+    float coatMask = col_srgb.a;
     float2 oct_n  = (h_pack.w > 0.5) ? nrm_rm.xy : encodeOctNormal01(float3(0.0, 1.0, 0.0));
     float rough   = nrm_rm.z;
     float metal   = nrm_rm.w;
@@ -183,7 +194,11 @@ void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
                     float pit = pow(saturate(1.0 - r * r), 0.80);
                     disp_y = min(disp_y, pit_depth * pit);
                     cav_ao = min(cav_ao, 1.0 - ao_str * pit);
-                    albedo = lerp(albedo, albedo * st.color_rough.rgb, pit * 0.65);
+                    // A compressed snow print carries the stamp tint and locally
+                    // loses loose cover, even when the surrounding snow is full.
+                    float3 pigment = lerp(albedo, float3(1.0), coatMask) * st.color_rough.rgb;
+                    albedo = lerp(albedo, pigment, pit * 0.65);
+                    coatMask *= 1.0 - pit * 0.65;
                     if (st.color_rough.w >= 0.0) rough = lerp(rough, st.color_rough.w, pit * 0.6);
                 } else if (r < 1.85) {
                     float u = (r - 1.0) / 0.85;
@@ -208,6 +223,7 @@ void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
                     disp_y = min(disp_y, st.dir_strength.z * pit);
                     cav_ao = min(cav_ao, 1.0 - st.meta.z * pit);
                     albedo = lerp(albedo, albedo * st.color_rough.rgb, pit * 0.72);
+                    coatMask *= 1.0 - pit * 0.72;
                     if (st.color_rough.w >= 0.0) rough = lerp(rough, st.color_rough.w, pit * 0.75);
                 } else if (dist_seg < 1.65) {
                     float u = (dist_seg - 1.0) / 0.65;
@@ -226,7 +242,7 @@ void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
 
     uint2 dst = uint2(pc_fin.phys_origin_x + tid.x, pc_fin.phys_origin_y + tid.y);
     if (pc_fin.dst_color_u != 0xFFFFFFFFu) {
-        gStorageImages[pc_fin.dst_color_u][dst] = float4(linearToSrgb(saturate(albedo)), valid);
+        gStorageImages[pc_fin.dst_color_u][dst] = float4(linearToSrgb(saturate(albedo)), rvtSurfaceAlpha(valid, coatMask));
     }
     if (pc_fin.dst_normal_u != 0xFFFFFFFFu) {
         gStorageImages[pc_fin.dst_normal_u][dst] = float4(oct_n, saturate(rough), saturate(metal));

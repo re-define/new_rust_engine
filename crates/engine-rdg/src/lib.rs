@@ -29,16 +29,20 @@ pub use transient::{RdgGanttBar, TransientInterval};
 
 mod command;
 mod types;
+use command::{
+    BufferStateTrack, BufferSubrangeTrack, GpuSystem, ImageStateTrack, SubresourceTrack,
+};
 pub use command::{DispatchSize, GpuCommand, ObservedPassLifetimes, RdgCompileReport};
-pub use types::{RdgAliasRegion, RdgBufferId, RdgBufferRange, RdgBufferUsage, RdgDebugConfig, RdgImageAccess, RdgImageId, RdgQueue, RdgUsage, RenderImageResource};
-use command::{BufferStateTrack, BufferSubrangeTrack, GpuSystem, ImageStateTrack, SubresourceTrack};
-
+pub use types::{
+    RdgAliasRegion, RdgBufferId, RdgBufferRange, RdgBufferUsage, RdgDebugConfig, RdgImageAccess,
+    RdgImageId, RdgQueue, RdgUsage, RenderImageResource,
+};
 
 pub struct GpuSystemGraph {
     resources: Option<Box<dyn ResourceAuditFrame>>,
     group: &'static str,
     group_ordinals: HashMap<&'static str, usize>,
-    capture: Option<capture::Capture>,
+    capture: Option<GraphSnapshot>,
     images: Vec<ImageStateTrack>,
     image_lookup: HashMap<ImageHandle, RdgImageId>,
     /// Linear subresource-state arena shared by all registered images (zero per-image Vec allocs).
@@ -141,7 +145,7 @@ impl GpuSystemGraph {
     }
 
     pub fn capture(&mut self, graph: GraphSnapshot) {
-        self.capture = Some(capture::Capture::new(graph));
+        self.capture = Some(graph);
     }
 
     pub fn set_debug_config(&mut self, debug: RdgDebugConfig) {
@@ -324,9 +328,6 @@ impl GpuSystemGraph {
             subranges: Vec::new(),
         });
         self.buffer_lookup.insert(handle, id);
-        if let Some(lbl) = label {
-            self.name_buffer(handle, lbl);
-        }
         id
     }
 
@@ -619,16 +620,10 @@ impl GpuSystemGraph {
                 frame.record_rejection(err);
             }
         })?;
-        let graph = self.capture.take().map(|systems| {
-            Arc::new(plan.describe(
-                frame_index,
-                systems,
-                &self.images,
-                &self.pass_images,
-                &self.pass_buffers,
-                &self.gantt_bars,
-            ))
-        });
+        let graph = self
+            .capture
+            .take()
+            .map(|systems| Arc::new(plan.describe(frame_index, systems, self)));
         Ok(self.lower(frame_index, transfer_copies, plan, graph))
     }
 

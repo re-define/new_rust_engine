@@ -187,7 +187,7 @@ def basin(lib):
     m.rod("Paving", (0, 0, 0.807), (0, 0, 0.865), 5.942, 96)
     lib.model("lagoon", m)
 
-    m = Mesh("Tide", horizon=True, cast=False, indexed=True)
+    m = Mesh("Tide", horizon=True, cast=False)
     start = m.push([polar(tau * i / 192) * 18.93 + Z * 0.209 for i in range(192)])
     center = m.push([Z * 0.209])
     for i in range(192):

@@ -199,10 +199,9 @@ impl GpuSceneCache {
                 .write_mapped(0, bytes)?;
         }
         if !self.world.instances.motion.is_empty() {
-            self.slots.frame_bufs[slot].prev_models_buf.write_mapped(
-                0,
-                bytemuck::cast_slice(&self.world.instances.motion),
-            )?;
+            self.slots.frame_bufs[slot]
+                .prev_models_buf
+                .write_mapped(0, bytemuck::cast_slice(&self.world.instances.motion))?;
         }
         let init_indirect = &self.world.instances.indirect;
         if !init_indirect.is_empty() {

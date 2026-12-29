@@ -100,7 +100,7 @@ impl World {
         loc.set_chunk_coord(chunk_coord);
         loc.block_id = bid;
         loc.row_index = ridx;
-        loc.set_source(0, authored.map_or(0, |(_, layer)| layer.kind() as u8));
+        loc.set_source(0, authored.map_or(0, |(_, layer)| layer as u8));
 
         self.components
             .spawn_columns(&mut self.registry, id, &mut desc);
@@ -119,6 +119,10 @@ impl World {
         self.begin_structural_scope();
         let was_activated = self.is_entity_activated(id);
         let loc = self.registry.locations[id.index as usize];
+        let tick = self.components.changes.advance();
+        let mut queue = crate::HookQueue::default();
+        self.collect_remove_hooks(id, tick, &mut queue);
+        self.events.enqueue_hooks(queue);
         let tags =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
         let moved = block_soa::swap_remove_row(
@@ -133,8 +137,23 @@ impl World {
         self.end_structural_scope();
     }
 
+    /// Collect deferred actions while the spatial row and component pages are readable.
+    fn collect_remove_hooks(&self, id: EntityId, tick: u64, queue: &mut crate::HookQueue) {
+        let types = self
+            .components
+            .entity_component_types(id, &self.registry)
+            .iter()
+            .copied()
+            .chain(self.sparse.attached_types_for(id));
+        for ty in types {
+            if self.meta.has_on_remove(ty) {
+                self.collect_hooks(id, ty, crate::HookKind::OnRemove, tick, queue);
+            }
+        }
+    }
+
     pub(super) fn retire_entity(&mut self, id: EntityId, tags: EntityTags, was_activated: bool) {
-        self.begin_structural_scope();
+        debug_assert!(self.events.flush_depth > 0);
         if is_foliage_entity(tags) {
             self.activity.active_foliage_count =
                 self.activity.active_foliage_count.saturating_sub(1);
@@ -158,25 +177,6 @@ impl World {
             }
         }
 
-        // Fire registered `OnRemove` hooks BEFORE erasing component storage.
-        let mut remove_hooks = Vec::new();
-        for &ty in self.components.entity_component_types(id, &self.registry) {
-            if self.meta.has_on_remove(ty) {
-                remove_hooks.push(ty);
-            }
-        }
-        for ty in self.sparse.attached_types_for(id) {
-            if self.meta.has_on_remove(ty) {
-                remove_hooks.push(ty);
-            }
-        }
-        if !remove_hooks.is_empty() {
-            let tick = self.components.changes.advance();
-            for ty in remove_hooks {
-                self.run_component_hooks(id, ty, crate::HookKind::OnRemove, tick);
-            }
-        }
-
         self.components.clear_entity(id, &mut self.registry);
         let removed_sparse = self.sparse.clear_entity(id);
         if !removed_sparse.is_empty() {
@@ -197,20 +197,31 @@ impl World {
             was_activated,
             tags,
         });
-        self.end_structural_scope();
     }
 
+    #[inline]
     pub fn world_position(&self, id: EntityId) -> Option<DVec3> {
-        if !self.is_alive(id) {
-            return None;
-        }
-        let loc = self.registry.locations[id.index as usize];
-        if loc.is_persistent() {
-            return self.spatial.persistent_positions.get(&id).copied();
-        }
-        let transform = block_soa::transforms(self.spatial.arena.block_bytes(loc.block_id))
-            [loc.row_index as usize];
-        Some(self.chunk_origin(loc.chunk_coord()) + transform.pos().as_dvec3())
+        self.spatial_sample(id).map(|s| s.position)
+    }
+
+    #[inline]
+    pub fn spatial_sample(&self, id: EntityId) -> Option<SpatialSample> {
+        let loc = self.registry.location(id)?;
+        let bytes = self.spatial.arena.block_bytes(loc.block_id);
+        let row = loc.row_index as usize;
+        let transform = block_soa::transforms(bytes)[row];
+        let position = if loc.is_persistent() {
+            *self.spatial.persistent_positions.get(&id)?
+        } else {
+            self.chunk_origin(loc.chunk_coord()) + transform.pos().as_dvec3()
+        };
+        Some(SpatialSample {
+            position,
+            rotation: transform.rot(),
+            radius: block_soa::bounds(bytes)[row][3],
+            tags: block_soa::tags(bytes)[row],
+            activity: loc.activity(),
+        })
     }
 
     pub fn get_row(&self, id: EntityId) -> Option<EntityRowData> {

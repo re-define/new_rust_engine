@@ -35,33 +35,76 @@ import core.common;
 #include "post/reconstruction_guides.slang"
 #include "effects/reflection_filter.slang"
 #include "tests/sampling_contracts.slang"
+
+bool reflectionBudgetContract() {
+    // GGX widths 0.0324 and 0.1444 delimit the fade. Their midpoint should
+    // divide sky and traced energy equally, even though perceptual r is curved.
+    float previous = 1.0;
+    [loop] for (uint i = 0; i < 256; ++i) {
+        float r = float(i) / 255.0;
+        float weight = traceWeight(r);
+        if (!(weight >= 0.0 && weight <= previous)) return false;
+        if (r <= 0.18 && weight != 1.0) return false;
+        if (r >= 0.38 && weight != 0.0) return false;
+        previous = weight;
+    }
+    return abs(traceWeight(sqrt(0.0884)) - 0.5) < 1.e-5;
+}
+
 void displayContracts(uint* r) {
     DisplayHistory old = (DisplayHistory)0;
     bool exact = true;
-    [loop] for (uint i = 0; i < 32u * 3u * 64u; ++i) {
-        old.surface = 1u + i / 192u;
-        old.direction = (i / 64u) % 3u;
+    [loop] for (uint i = 0; i < 32u * 4u * 64u; ++i) {
+        old.surface = 1u + i / 256u;
+        old.state = (i / 64u) % 4u;
         old.contrast = float(i & 63u) / 63.0;
         float a = packDisplayHistory(false, old);
         DisplayHistory read = unpackDisplayHistory(a);
-        exact = exact && (asuint(a) & 8191u) == 0u && a >= 1 && a < 64 && read.surface == old.surface &&
-                read.direction == old.direction && abs(read.contrast - old.contrast) < 0.00001;
+        exact = exact && (asuint(a) & 8191u) == 0u && a >= 1 && a < 256 && read.surface == old.surface &&
+                read.state == old.state && abs(read.contrast - old.contrast) < 0.00001;
     }
     r[0] = exact;
     r[1] = displaySurface(0) == 0 && displaySurface(2048) == 32 &&
            packDisplayHistory(true, old) < 0.5 && unpackDisplayHistory(0.5).surface == 0;
     old.surface = displaySurface(73);
-    old.direction = 0;
+    old.state = 0;
     DisplayHistory next = old;
-    r[2] = deferDisplayClamp(old, next, float3(0,0.3,0.1), 0, true, 0) == 1 && next.direction == 1;
+    r[2] = deferDisplayClamp(old, next, float3(0,0.3,0.1), 0, true, 0) == 1 && next.state == 1;
     old = unpackDisplayHistory(packDisplayHistory(false, next));
     r[3] = deferDisplayClamp(old, next, 0.2, 0, true, 0) == 0;
-    r[4] = deferDisplayClamp(old, next, -0.2, 0, true, 0) == 1 && next.direction == 2;
+    r[4] = deferDisplayClamp(old, next, -0.2, 0, true, 0) == 1 && next.state == 2;
     r[5] = deferDisplayClamp(old, next, -0.2, 1, true, 0) == 0;
     r[6] = deferDisplayClamp(old, next, -0.2, 0, false, 0) == 0;
     r[7] = deferDisplayClamp(old, next, -0.2, 0, true, 1) == 0;
     next.surface = displaySurface(74);
-    r[8] = deferDisplayClamp(old, next, -0.2, 0, true, 0) == 0;
+    bool changed = deferDisplayClamp(old, next, -0.2, 0, true, 0) == 0;
+    bool first = displayCoverage(old, next, 0, true) == 0;
+    DisplayHistory switched = unpackDisplayHistory(packDisplayHistory(false, next));
+    DisplayHistory back = old;
+    bool across = displayCoverage(switched, back, 0, true) == 1;
+    bool moving = displayCoverage(switched, back, 1, true) == 0;
+    bool noJitter = displayCoverage(switched, back, 0, false) == 0;
+    back.surface = 0;
+    r[8] = changed && first && across && moving && noJitter &&
+        displayCoverage(switched, back, 0, true) == 0;
+}
+
+// Both colors remain in the spatial box while a sprite moves across sky.
+// Reprojection should reject the old color, but preserve a thin silhouette.
+bool skySpriteContract() {
+    DisplayFootprint f = (DisplayFootprint)0;
+    float3 sky = float3(0.68, 0.76, 0.91);
+    float3 leaf = float3(0.82, 0.48, 0.14);
+    f.low = min(sky, leaf);
+    f.high = max(sky, leaf);
+    f.current = leaf;
+    bool entering = resolveChange(0, sky, f, 0) == 1;
+    f.current = sky;
+    bool leaving = resolveChange(0, leaf, f, 0) == 1 && resolveChange(0, sky, f, 0) == 0;
+    f.maxAlpha = SKY_LIGHT_ALPHA;
+    bool star = !openSky(f) && resolveChange(0, leaf, f, 0) == 0;
+    f.maxAlpha = 1;
+    return entering && leaving && star && resolveChange(0, leaf, f, 0) == 0;
 }
 
 void mipContracts(uint* r) {
@@ -211,9 +254,17 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[34]=diskResponse(0,0.01,0.001)>0;
     r[35]=diskResponse(0.5,0.01,0.001)==0;
     r[36]=abs(diskResponse(0,0.01,0.0001)/diskResponse(0,0.02,0.0001)-4)<0.002;
-    r[37]=resolveChange(2,1,1,0,0)==0 && resolveChange(1,8,1,0,0)==0;
-    r[38]=resolveChange(2,9,float3(0.5,0.2,0.1),0,0.6)==0;
-    r[39]=resolveChange(2,9,float3(0.5,0.2,0.1),0,0.2)==1;
+    DisplayFootprint area=(DisplayFootprint)0;
+    area.maxAlpha=2;
+    area.changeSum=1;
+    bool isolated=resolveChange(2,1,area, 0)==0;
+    area.changeSum=9;
+    r[37]=isolated && resolveChange(1,1,area, 0)==0;
+    area.high=0.6;
+    r[38]=resolveChange(2,float3(0.5,0.2,0.1),area, 0)==0;
+    area.high=0.2;
+    r[39]=resolveChange(2,float3(0.5,0.2,0.1),area, 0)==1 &&
+        resolveChange(2,float3(0.5,0.2,0.1),area, 1)==0;
     StratifiedCdf4 set=stratifiedCdf4(0.5);
     appendMass(set,5,1);
     appendMass(set,8,1);
@@ -643,6 +694,8 @@ void main(uint3 thread:SV_DispatchThreadID) {
     mipContracts(r+263);
     displayContracts(r+269);
     pageScoreContracts(r+278);
+    r[281]=reflectionBudgetContract();
+    r[282]=skySpriteContract();
     r[384]=svtTileKey(0,0,0,0);
     r[385]=svtTileKey(18,0,32,0);
     r[386]=svtTileKey(124,1,0,63);

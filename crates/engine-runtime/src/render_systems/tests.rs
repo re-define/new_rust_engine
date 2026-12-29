@@ -18,6 +18,7 @@ fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Resu
             "RayShadow",
             "DirectLighting",
         ],
+        ["VsmClearMask", "VsmMark", "VsmAllocate", "ShadowTraversal"],
         [
             "VsmAllocate",
             "ShadowCheckRetry",
@@ -29,6 +30,12 @@ fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Resu
             "ClusterTraversal",
             "ClusterOcclusion",
             "HardwareRaster",
+        ],
+        [
+            "RvtBake",
+            "SoftTriangles",
+            "HiZMid",
+            "RecoverySoftTriangles",
         ],
         ["SoftBricks", "HiZMid", "ClusterRecovery", "ClusterRetest"],
         [
@@ -191,7 +198,12 @@ fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Resu
         ["BloomDownMip1", "BloomDownMip5", "BloomUpMip0", "Tonemap"],
     ] {
         for pair in chain.windows(2) {
-            assert!(level(pair[0]) < level(pair[1]));
+            assert!(
+                level(pair[0]) < level(pair[1]),
+                "{} must precede {}",
+                pair[0],
+                pair[1]
+            );
         }
     }
     g.add(S::new("Invalid").after(&["FrameOutput"]), LightGrid);

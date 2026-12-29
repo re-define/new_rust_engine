@@ -311,7 +311,10 @@ impl CompactArena {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.has_room(upper_blocks))
-            .min_by_key(|(_, s)| s.capacity_blocks.saturating_sub(s.conservative_used_blocks()))
+            .min_by_key(|(_, s)| {
+                s.capacity_blocks
+                    .saturating_sub(s.conservative_used_blocks())
+            })
         {
             self.active_slab = Some(best_idx);
             return Ok(best_idx);

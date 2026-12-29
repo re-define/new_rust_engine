@@ -2,36 +2,8 @@
 //! UAV atomic overlap, physical transient buffer aliasing handoff, and `ClobberResources` poison.
 
 use super::LowerMetrics;
+use super::alias::{AliasOccupant, claim};
 use crate::*;
-
-/// Last users of an interval of transient linear buffer memory.
-#[derive(Clone, Copy)]
-pub(super) struct AliasBufferOccupant {
-    buf_id: RdgBufferId,
-    region: RdgAliasRegion,
-    stage: StageFlags,
-    access: AccessFlags,
-    queue: RhiQueueKind,
-}
-
-fn release_buffer_region(users: &mut Vec<AliasBufferOccupant>, claimed: RdgAliasRegion) {
-    for index in (0..users.len()).rev() {
-        if !users[index].region.overlaps(claimed) {
-            continue;
-        }
-        let old = users.swap_remove(index);
-        if old.region.byte_start < claimed.byte_start {
-            let mut left = old;
-            left.region.byte_end = claimed.byte_start;
-            users.push(left);
-        }
-        if old.region.byte_end > claimed.byte_end {
-            let mut right = old;
-            right.region.byte_start = claimed.byte_end;
-            users.push(right);
-        }
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lower_buffer_accesses(
@@ -41,7 +13,7 @@ pub(super) fn lower_buffer_accesses(
     b_idx: usize,
     local_pos: usize,
     clobber_resources: bool,
-    alias_occupants: &mut Vec<AliasBufferOccupant>,
+    alias_occupants: &mut Vec<AliasOccupant<RdgBufferId>>,
     barriers: &mut BarrierPlan,
     clobbers: &mut Vec<CompiledPassSubmit>,
     metrics: &mut LowerMetrics,
@@ -56,19 +28,9 @@ pub(super) fn lower_buffer_accesses(
 
         // First-class Transient Buffer Heap Aliasing Handoff:
         if let Some(reg) = btrack.alias {
-            let mut prev_stage = StageFlags::NONE;
-            let mut prev_access = AccessFlags::NONE;
-            let mut need_alias_mem = false;
-            for occ in alias_occupants.iter() {
-                if occ.buf_id != bid && occ.region.overlaps(reg) {
-                    if occ.queue == queue {
-                        prev_stage |= occ.stage;
-                        prev_access |= occ.access;
-                    }
-                    need_alias_mem = true;
-                }
-            }
-            if need_alias_mem {
+            if let Some((prev_stage, prev_access)) =
+                claim(alias_occupants, bid, reg, queue, dst_stage, dst_access)
+            {
                 let will_clobber = clobber_resources && usage.is_write();
                 let alias_mem = MemoryBarrierDesc {
                     src_stage: if prev_stage == StageFlags::NONE {
@@ -97,24 +59,8 @@ pub(super) fn lower_buffer_accesses(
                 metrics.generated_aliasing_barriers += 1;
                 btrack.whole = GpuSystemGraph::default_buffer_subrange();
                 btrack.subranges.clear();
-                release_buffer_region(alias_occupants, reg);
             } else if clobber_resources && usage.is_write() && !btrack.whole.ever_written {
                 clobber_this_buffer = true;
-            }
-            if let Some(existing) = alias_occupants
-                .iter_mut()
-                .find(|occ| occ.buf_id == bid && occ.queue == queue)
-            {
-                existing.stage |= dst_stage;
-                existing.access |= dst_access;
-            } else {
-                alias_occupants.push(AliasBufferOccupant {
-                    buf_id: bid,
-                    region: reg,
-                    stage: dst_stage,
-                    access: dst_access,
-                    queue,
-                });
             }
         }
 

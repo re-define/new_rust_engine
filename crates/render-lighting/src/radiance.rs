@@ -1,9 +1,10 @@
 //! Shared world-probe scheduler. Each instantiation owns a distinct GPU
 //! directory, history, scratch space and budget. A reflection can request
 //! the directional volume while the diffuse provider runs an irradiance field.
-use crate::{ScreenBrdf, dispatch::dispatch_64};
-use anyhow::{Context, Result};
+use crate::ScreenBrdf;
+use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
+use engine_render_core::dispatch::dispatch_64;
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DirectionalCache, DispatchSize,
@@ -130,6 +131,11 @@ struct Resources<const IRRADIANCE: bool> {
     scratch: ComputeBuffer,
 }
 
+impl<const IRRADIANCE: bool> engine_render_core::BlackboardSlot for Resources<IRRADIANCE> {
+    type Product = crate::schedule::ProbeVolume<IRRADIANCE>;
+    type Value = Self;
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ProbeUpdate<const IRRADIANCE: bool> {
     Begin,
@@ -208,6 +214,11 @@ pub(crate) struct FieldAtlas {
     pub jobs: ComputeBuffer,
 }
 
+impl engine_render_core::BlackboardSlot for FieldAtlas {
+    type Product = engine_render_core::prod::FieldRays;
+    type Value = Self;
+}
+
 impl FieldAtlas {
     // Integration reads radiance rays and writes the irradiance map.
     // Occlusion reads depth and writes moments and validity. Both address
@@ -235,7 +246,14 @@ impl FieldAtlas {
             ..Push::zeroed()
         };
         let cmd = DispatchSize::indirect(self.jobs.id).command(kernel, &pc, false);
-        rdg.add_system(name, RdgQueue::AsyncCompute, Vec::new(), buffers, cmd, false);
+        rdg.add_system(
+            name,
+            RdgQueue::AsyncCompute,
+            Vec::new(),
+            buffers,
+            cmd,
+            false,
+        );
         Ok(())
     }
 }
@@ -268,20 +286,16 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             scratch,
         } = if matches!(self, Begin) {
             let resources = Resources::<IRRADIANCE>::allocate(env, rdg)?;
-            bb.insert_custom(resources);
+            bb.insert_slot::<Resources<IRRADIANCE>>(resources);
             resources
         } else {
-            *bb.get_custom::<Resources<IRRADIANCE>>()
-                .context("probe volume preparation")?
+            *bb.require_slot::<Resources<IRRADIANCE>>()?
         };
         let seeds = bb
             .slot::<ScreenProbeSeeds>()
             .copied()
             .filter(|_| !IRRADIANCE);
-        let brdf = bb
-            .get_custom::<ScreenBrdf>()
-            .copied()
-            .filter(|_| !IRRADIANCE);
+        let brdf = bb.slot::<ScreenBrdf>().copied().filter(|_| !IRRADIANCE);
         let world = bb.slot::<LightingCacheFrame>().map(|f| f.cache);
         let scene = &env.gpu_scene;
         let f = env.frame_buffers();
@@ -367,6 +381,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
 
             // Stage 1: Trace primary rays.
             let mut trace_bufs = vec![
+                (rdg.track_buffer(f.camera_buf.handle), Read),
                 (work.id, Read),
                 (data.id, Read),
                 (tiles.id, Read),
@@ -401,6 +416,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                 decode_imgs.push(Image::all(i, RdgUsage::ShaderSampledRead));
             }
             let mut decode_bufs = vec![
+                (rdg.track_buffer(f.camera_buf.handle), Read),
                 (work.id, Read),
                 (data.id, Read),
                 (hits_queue.id, Read),
@@ -410,7 +426,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                     rdg.track_buffer(f.feedback_buf.handle),
                     Buffer::ComputeAtomicOverlap,
                 ),
-                (rdg.track_buffer(sky.sky_sh_handle), Read),
+                (sky.sky_sh_id, Read),
             ];
             pc.exitance = bb.read_exitance(&mut decode_bufs)?;
             for b in [&t.vis64_buf, &t.surface_buf] {
@@ -444,6 +460,8 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             let mut shade_imgs = Vec::new();
             env.read_clouds(bb, &mut shade_imgs);
             let mut shade_bufs = vec![
+                (rdg.track_buffer(f.camera_buf.handle), Read),
+                (rdg.track_buffer(f.atmosphere_buf.handle), Read),
                 (work.id, Read),
                 (shade_queue.id, Read),
                 (scratch.id, Both),
@@ -451,7 +469,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                     rdg.track_buffer(f.feedback_buf.handle),
                     Buffer::ComputeAtomicOverlap,
                 ),
-                (rdg.track_buffer(sky.sky_sh_handle), Read),
+                (sky.sky_sh_id, Read),
             ];
             env.secondary_reads(rdg, &mut shade_bufs);
             let (shade_name, shade_pipe) = if IRRADIANCE {
@@ -460,7 +478,10 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                     field_pipes.as_ref().unwrap().field_shade_hits,
                 )
             } else {
-                ("RadianceShadeHits", rc_pipes.as_ref().unwrap().rc_shade_hits)
+                (
+                    "RadianceShadeHits",
+                    rc_pipes.as_ref().unwrap().rc_shade_hits,
+                )
             };
             rdg.add_system(
                 shade_name,
@@ -480,7 +501,10 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             Guide if IRRADIANCE => Read,
             _ => Both,
         };
-        let mut buffers = vec![(work.id, access)];
+        let mut buffers = vec![
+            (rdg.track_buffer(f.camera_buf.handle), Read),
+            (work.id, access),
+        ];
         let relocates = IRRADIANCE && matches!(self, Guide);
         if relocates || matches!(self, Begin | Rank | Compact | Filter) {
             buffers.push((data.id, Both));
@@ -596,7 +620,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                 buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
                 rdg.mark_external_buffer_output(data.id);
                 if IRRADIANCE {
-                    bb.insert_custom(FieldAtlas { data, jobs: work });
+                    bb.insert_slot::<FieldAtlas>(FieldAtlas { data, jobs: work });
                     (
                         "IrradianceFilter",
                         field_pipes.as_ref().unwrap().field_filter,

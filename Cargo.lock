@@ -733,6 +733,7 @@ dependencies = [
  "crossbeam-channel",
  "engine-baker",
  "engine-harness",
+ "engine-input",
  "engine-render-api",
  "engine-runtime",
  "engine-ui",
@@ -1371,6 +1372,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-hud"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "engine-gpu-abi",
+]
+
+[[package]]
+name = "engine-input"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "parking_lot",
+ "raw-window-handle",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "engine-jobs"
 version = "0.1.0"
 dependencies = [
@@ -1494,6 +1513,7 @@ dependencies = [
  "crossbeam-channel",
  "engine-assets",
  "engine-core",
+ "engine-hud",
  "engine-jobs",
  "engine-physics",
  "engine-render-core",
@@ -1530,6 +1550,8 @@ dependencies = [
  "anyhow",
  "engine-assets",
  "engine-core",
+ "engine-hud",
+ "engine-input",
  "engine-jobs",
  "engine-mover",
  "engine-physics",
@@ -1544,6 +1566,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "urlencoding",
 ]
 
 [[package]]
@@ -1576,7 +1599,6 @@ name = "engine-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine-sim",
  "engine-telemetry",
  "gpui",
  "image",
@@ -4439,6 +4461,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "engine-hud",
  "engine-render-core",
  "engine-rhi",
  "engine-shader-build",
@@ -4726,14 +4749,7 @@ name = "scene-afterlight"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine-assets",
- "engine-core",
- "engine-mover",
- "engine-physics",
  "engine-sim",
- "engine-uaf",
- "engine-vfx",
- "engine-world",
  "glam",
  "serde",
  "serde_json",
@@ -4744,16 +4760,8 @@ name = "scene-meadow"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine-assets",
- "engine-core",
- "engine-mover",
- "engine-physics",
- "engine-procgen",
  "engine-render-api",
  "engine-sim",
- "engine-uaf",
- "engine-vfx",
- "engine-world",
  "glam",
 ]
 

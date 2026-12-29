@@ -12,7 +12,6 @@ mod gpu_suite {
     };
     pub(crate) use engine_runtime::FrameInput;
     pub(crate) use packages::StudioScene;
-    pub(crate) use std::path::Path;
 
     /// Keep simulation and skinning probes independent of the active art package.
     pub(crate) fn probe_actor(

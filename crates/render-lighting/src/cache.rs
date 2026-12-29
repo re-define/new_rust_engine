@@ -1,8 +1,8 @@
 //! Persistent surface lighting. The provider owns placement, allocation and
 //! light transport. Consumers only see the resolved read-only directory.
-use crate::dispatch::{dispatch_64, dispatch_groups};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
+use engine_render_core::dispatch::{dispatch_64, dispatch_groups};
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DispatchSize,
@@ -75,6 +75,11 @@ struct Work {
     push: WorldUpdate,
 }
 
+impl engine_render_core::BlackboardSlot for Work {
+    type Product = engine_render_core::prod::WorldAllocator;
+    type Value = Self;
+}
+
 fn prepare(
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
@@ -126,7 +131,7 @@ fn prepare(
         sums,
         push,
     };
-    bb.insert_custom(work);
+    bb.insert_slot::<Work>(work);
     Ok(work)
 }
 
@@ -154,8 +159,7 @@ impl RenderSystem for LightingCache {
         } = if matches!(self, Prepare) {
             prepare(env, rdg, bb)?
         } else {
-            *bb.get_custom::<Work>()
-                .context("missing world cache resources")?
+            *bb.require_slot::<Work>()?
         };
         let scene = &env.gpu_scene;
         let t = &scene.viewport.targets;
@@ -169,6 +173,7 @@ impl RenderSystem for LightingCache {
                 Both
             },
         )];
+        buffers.push((rdg.track_buffer(f.camera_buf.handle), Read));
         let mut images = Vec::new();
         let ray = matches!(self, Trace | Direct) && push.tlas != 0;
         if matches!(self, Trace) && !ray && env.config.options.rays.screen_first(false) {
@@ -213,7 +218,11 @@ impl RenderSystem for LightingCache {
                     buffers.push((rdg.track_buffer(b.handle), Read));
                 }
                 if !ray {
-                    buffers.push((rdg.track_buffer(scene.world.material_table_buf.handle), Read));
+                    buffers.push((rdg.track_buffer(f.vis_frame_buf.handle), Read));
+                    buffers.push((
+                        rdg.track_buffer(scene.world.material_table_buf.handle),
+                        Read,
+                    ));
                 }
                 for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
                     images.push(Image::all(i, RdgUsage::ShaderSampledRead));
@@ -231,6 +240,8 @@ impl RenderSystem for LightingCache {
             Direct => {
                 if ray {
                     env.read_clouds(bb, &mut images);
+                    buffers.push((rdg.track_buffer(f.atmosphere_buf.handle), Read));
+                    buffers.push(crate::sky_sh_read(env, rdg, bb)?);
                 }
                 buffers.push((vertices.id, Both));
                 (

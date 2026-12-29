@@ -20,7 +20,8 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
 
     for scene in scenes {
         let t_scene = Instant::now();
-        let (ctx, _) = scene.build_cpu(assets_root, scene.default_npcs(), Some(baked_dir.clone()))?;
+        let (ctx, _) =
+            scene.build_cpu(assets_root, scene.default_npcs(), Some(baked_dir.clone()))?;
 
         if let Some(cache) = ctx
             .world

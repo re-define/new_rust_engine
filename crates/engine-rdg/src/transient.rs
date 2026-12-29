@@ -553,8 +553,7 @@ impl<K: Eq + Hash, V> PlacedResourceCache<K, V> {
             };
             let mut removed_one = false;
             self.entries.retain(|_, bucket| {
-                if !removed_one
-                    && let Some(pos) = bucket.iter().position(|(_, e)| *e == min_epoch)
+                if !removed_one && let Some(pos) = bucket.iter().position(|(_, e)| *e == min_epoch)
                 {
                     let (v, _) = bucket.swap_remove(pos);
                     evicted.push(v);

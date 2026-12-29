@@ -47,6 +47,7 @@ pub struct AgentSets {
     /// UE 5.10 MassLOD 250-bucket count-capped LOD & ±10% staggered tick scheduler.
     pub lod_buckets: engine_world::LodBucketScheduler,
     lod_inputs: Vec<engine_world::LodEntityInput>,
+    lod_viewers: Vec<engine_world::LodViewer>,
     /// Independent non-destructive message cursors into `World`'s unified structural event bus.
     residency_cursor: MessageCursor<ResidencyEvent>,
     physics_activity_cursor: MessageCursor<PhysicsActivityEvent>,
@@ -78,48 +79,56 @@ impl AgentSets {
                 .insert(slot);
         }
     }
-    pub fn refresh(
-        &mut self,
-        w: &mut World,
-        origin: DVec3,
-        sim_cfg: &SimulationActivationConfig,
-    ) {
-        let mut roster = w
-            .remove_resource::<AgentRoster>()
-            .unwrap_or_default();
-        self.refresh_with_roster(w, &mut roster.0, origin, sim_cfg);
-        w.insert_resource(roster);
+    pub fn refresh(&mut self, w: &mut World, origin: DVec3, sim_cfg: &SimulationActivationConfig) {
+        let (roster, rebuild) = self.collect_candidates(w);
+        self.collect_wakeups(w, origin, sim_cfg);
+        let npcs = roster.ids();
+        let counts = self.evaluate_candidates(w, npcs, origin, sim_cfg, rebuild);
+        for (id, activity) in self.activity_edits.drain(..) {
+            w.insert_component(id, activity);
+        }
+        for (id, active) in self.simulation_edits.drain(..) {
+            w.set_entity_activity(id, active);
+        }
+        // Skip our own self-emitted `PhysicsActivityEvent`s without affecting sibling consumers
+        // (`BodyBindings`, `physical::reconcile`), which read through independent `MessageCursor`s.
+        let _ = w.read_messages(&mut self.physics_activity_cursor).count();
+        self.cold.retain(|&i| {
+            w.component::<UafInstance>(npcs[i])
+                .is_some_and(|a| a.palette.is_empty())
+        });
+        self.work.clear();
+        self.work.extend_from_slice(&self.awake);
+        if !self.cold.is_empty() {
+            self.work.extend_from_slice(&self.cold);
+            self.work.sort_unstable();
+            self.work.dedup();
+        }
+        self.counts = AgentCounts {
+            active: self.awake.len(),
+            reduced: 0,
+            background: self.background.len(),
+            dormant: self.size - self.awake.len() - self.background.len(),
+            checked: self.candidates.len(),
+            cold: self.cold.len(),
+            ..counts
+        };
+        self.tick = w.change_tick();
     }
 
-    fn refresh_with_roster(
-        &mut self,
-        w: &mut World,
-        npcs: &mut Vec<EntityId>,
-        origin: DVec3,
-        sim_cfg: &SimulationActivationConfig,
-    ) {
+    fn collect_candidates(&mut self, w: &mut World) -> (AgentRoster, bool) {
+        let mut roster = AgentRoster::snapshot(w);
         let missed_messages = w.messages_missed(&self.residency_cursor)
             || w.messages_missed(&self.physics_activity_cursor);
-        let residency_events: Vec<EntityId> = w
-            .read_messages(&mut self.residency_cursor)
-            .map(|ev| ev.entity)
-            .collect();
-        let physics_events: Vec<EntityId> = w
-            .read_messages(&mut self.physics_activity_cursor)
-            .map(|ev| ev.entity)
-            .collect();
-        let sim_cfg_changed = w.is_resource_changed::<SimulationActivationConfig>(self.tick);
 
         let rebuild = self.world_id != w.world_id()
-            || self.size != npcs.len()
+            || self.size != roster.ids().len()
             || missed_messages
             || w.delta::<AgentActivity>(self.tick).has_added_or_removed()
             || w.delta::<MoverComponent>(self.tick).has_added_or_removed()
             || w.delta::<AgentController>(self.tick).has_added_or_removed()
             || w.delta::<UafInstance>(self.tick).has_added()
             || w.delta::<AgentPolicy>(self.tick).is_overflowed();
-        let cfg = w.config();
-        let mut counts = AgentCounts::default();
         self.thinking.clear();
         self.candidates.clear();
         self.changed.clear();
@@ -139,6 +148,7 @@ impl AgentSets {
         if rebuild {
             // Keep the registration order of the survivors. Pending actors
             // arrive from cell pages in arbitrary order and have no slot yet.
+            let npcs = std::sync::Arc::make_mut(&mut roster.0);
             let mut previous_slot = 0;
             npcs.retain(|&id| {
                 let keep = w
@@ -153,6 +163,15 @@ impl AgentSets {
                     .filter_map(|(id, a)| (a.slot == usize::MAX).then_some(id)),
             );
             npcs[base..].sort_unstable_by_key(|id| id.to_u64());
+            if w.resource::<AgentRoster>()
+                .is_none_or(|r| r.ids() != npcs.as_slice())
+            {
+                w.insert_resource(roster.clone());
+            }
+            let npcs = roster.ids();
+            let same_world = self.world_id == w.world_id();
+            self.lod_buckets
+                .retain_entities(|id| same_world && w.component::<AgentActivity>(id).is_some());
             self.world_id = w.world_id();
             self.size = npcs.len();
             self.cells.clear();
@@ -174,13 +193,25 @@ impl AgentSets {
                     self.candidates.push(a.slot);
                 }
             });
-            for id in physics_events.into_iter().chain(residency_events) {
-                if let Some(a) = w.component::<AgentActivity>(id) {
-                    self.candidates.push(a.slot);
-                }
-            }
         }
-        if sim_cfg_changed
+        // Reading both cursors also advances them on a full rebuild.
+        let events = w
+            .read_messages(&mut self.physics_activity_cursor)
+            .map(|e| e.entity)
+            .chain(
+                w.read_messages(&mut self.residency_cursor)
+                    .map(|e| e.entity),
+            );
+        if !rebuild {
+            self.candidates
+                .extend(events.filter_map(|id| w.component::<AgentActivity>(id).map(|a| a.slot)));
+        }
+        (roster, rebuild)
+    }
+
+    fn collect_wakeups(&mut self, w: &World, origin: DVec3, sim_cfg: &SimulationActivationConfig) {
+        let cfg = w.config();
+        if w.is_resource_changed::<SimulationActivationConfig>(self.tick)
             || self.origins.first() != Some(&origin)
             || self.origins[1..] != *w.simulation_origins()
         {
@@ -222,6 +253,18 @@ impl AgentSets {
                 }
             }
         }
+    }
+
+    fn evaluate_candidates(
+        &mut self,
+        w: &World,
+        npcs: &[EntityId],
+        origin: DVec3,
+        sim_cfg: &SimulationActivationConfig,
+        rebuild: bool,
+    ) -> AgentCounts {
+        let cfg = w.config();
+        let mut counts = AgentCounts::default();
         self.candidates.sort_unstable();
         self.candidates.dedup();
         self.activity_edits.clear();
@@ -307,132 +350,95 @@ impl AgentSets {
                 }
             }
         }
-        for (id, activity) in self.activity_edits.drain(..) {
-            w.insert_component(id, activity);
-        }
-        for (id, active) in self.simulation_edits.drain(..) {
-            w.set_entity_activity(id, active);
-        }
-        // Skip our own self-emitted `PhysicsActivityEvent`s without affecting sibling consumers
-        // (`BodyBindings`, `physical::reconcile`), which read through independent `MessageCursor`s.
-        let _ = w.read_messages(&mut self.physics_activity_cursor).count();
-        self.cold.retain(|&i| {
-            w.component::<UafInstance>(npcs[i])
-                .is_some_and(|a| a.palette.is_empty())
-        });
-        self.work.clear();
-        self.work.extend_from_slice(&self.awake);
-        if !self.cold.is_empty() {
-            self.work.extend_from_slice(&self.cold);
-            self.work.sort_unstable();
-            self.work.dedup();
-        }
-        self.counts = AgentCounts {
-            active: self.awake.len(),
-            reduced: 0,
-            background: self.background.len(),
-            dormant: self.size - self.awake.len() - self.background.len(),
-            checked: self.candidates.len(),
-            cold: self.cold.len(),
-            ..counts
-        };
-        self.tick = w.change_tick();
-    }
-    pub fn tick_background(&mut self, w: &mut World, elapsed_s: f32, dt: f32) {
-        let roster = w.remove_resource::<AgentRoster>().unwrap_or_default();
-        self.tick_background_with_roster(w, &roster.0, elapsed_s, dt);
-        w.insert_resource(roster);
+        counts
     }
 
-    fn tick_background_with_roster(
-        &mut self,
-        w: &mut World,
-        npcs: &[EntityId],
-        elapsed_s: f32,
-        dt: f32,
-    ) {
-        // Full-rate AI without locomotion may update internal decisions but
-        // cannot integrate transforms or enqueue physics actions.
-        if dt > 0. {
-            for &i in &self.thinking {
-                let id = npcs[i];
-                if let Some(pos) = w.component::<MoverComponent>(id).map(|m| m.state.position)
-                    && let Some(controller) = w.component_mut::<AgentController>(id)
-                {
-                    controller.behavior.background(pos, elapsed_s, dt);
-                }
-            }
-        }
-        // Step the 250-bucket MassLOD scheduler over live agents so crowd counts stay capped
-        // and distant background agents stagger their ticks by ±10% instead of spiking together.
-        if !npcs.is_empty() && dt > 0. {
-            let mut cfg = self.lod_buckets.config();
-            if cfg.tick_intervals_s[3] > 0.25 {
-                cfg.tick_intervals_s[3] = 0.25;
-                self.lod_buckets.set_config(cfg);
-            }
-            self.lod_inputs.clear();
-            let mut movers = w.column_reader::<MoverComponent>();
-            for &id in npcs {
-                if let Some(m) = movers(id) {
-                    self.lod_inputs.push(engine_world::LodEntityInput {
-                        entity: id,
-                        position: m.state.position,
-                        radius: m.capsule_radius,
-                    });
-                }
-            }
-            let viewers: Vec<engine_world::LodViewer> = self
-                .origins
-                .iter()
-                .copied()
-                .map(engine_world::LodViewer::omnidirectional)
-                .collect();
-            self.lod_buckets.update(&viewers, &self.lod_inputs, dt);
-        }
-        if self.background.is_empty() {
-            self.background_time = 0.0;
-            self.counts.background_ticks = 0;
+    pub fn tick_background(&mut self, w: &mut World, elapsed_s: f32, dt: f32) {
+        self.counts.background_ticks = 0;
+        if dt <= 0.0 {
             return;
         }
-        if self.background.len() > 1 {
-            let mut ticked = 0usize;
-            for &i in &self.background {
-                let id = npcs[i];
-                let (should_tick, step_dt) = self
-                    .lod_buckets
-                    .state(id)
-                    .map_or((false, 0.0), |s| (s.should_tick, s.tick_dt));
-                if !should_tick {
-                    continue;
-                }
-                if let Some(position) = w.component::<MoverComponent>(id).map(|m| m.state.position)
-                    && let Some(controller) = w.component_mut::<AgentController>(id)
+        let roster = AgentRoster::snapshot(w);
+        let npcs = roster.ids();
+        // AI without locomotion may update decisions, never transforms or physics.
+        for &slot in &self.thinking {
+            Self::tick_controller(w, npcs[slot], elapsed_s, dt);
+        }
+        self.schedule_lod(w, npcs, dt);
+        if self.background.len() != 1 {
+            self.background_time = 0.0;
+            for &slot in &self.background {
+                let id = npcs[slot];
+                if let Some(state) = self.lod_buckets.state(id)
+                    && state.should_tick
+                    && Self::tick_controller(w, id, elapsed_s, state.tick_dt.max(dt))
                 {
-                    controller
-                        .behavior
-                        .background(position, elapsed_s, step_dt.max(dt));
-                    ticked += 1;
+                    self.counts.background_ticks += 1;
                 }
             }
-            self.counts.background_ticks = ticked;
             return;
         }
         self.background_time += dt;
-        if self.background_time < 0.25 {
+        if self.background_time >= 0.25 {
+            let delta = std::mem::take(&mut self.background_time);
+            let slot = *self.background.first().unwrap();
+            self.counts.background_ticks =
+                usize::from(Self::tick_controller(w, npcs[slot], elapsed_s, delta));
+        }
+    }
+
+    fn tick_controller(w: &mut World, id: EntityId, elapsed_s: f32, dt: f32) -> bool {
+        if let Some(position) = w.component::<MoverComponent>(id).map(|m| m.state.position)
+            && let Some(controller) = w.component_mut::<AgentController>(id)
+        {
+            controller.behavior.background(position, elapsed_s, dt);
+            return true;
+        }
+        false
+    }
+
+    fn schedule_lod(&mut self, w: &World, npcs: &[EntityId], dt: f32) {
+        if self.background.is_empty() && self.awake.is_empty() && self.lod_inputs.is_empty() {
             return;
         }
-        let delta = std::mem::take(&mut self.background_time);
-        for &i in &self.background {
-            let id = npcs[i];
-            if let Some(position) = w.component::<MoverComponent>(id).map(|m| m.state.position)
-                && let Some(controller) = w.component_mut::<AgentController>(id)
-            {
-                controller.behavior.background(position, elapsed_s, delta);
-            }
+        let mut cfg = self.lod_buckets.config();
+        if cfg.tick_intervals_s[3] > 0.25 {
+            cfg.tick_intervals_s[3] = 0.25;
+            self.lod_buckets.set_config(cfg);
         }
-        self.counts.background_ticks = self.background.len();
+        // Preserve registration order for equal-distance caps. Dormant slots consume
+        // neither a component lookup nor a place in the live LOD histogram.
+        self.lod_inputs.clear();
+        let mut movers = w.column_reader::<MoverComponent>();
+        let mut gather = |slot: usize| {
+            let entity = npcs[slot];
+            if let Some(m) = movers(entity) {
+                self.lod_inputs.push(engine_world::LodEntityInput {
+                    entity,
+                    position: m.state.position,
+                    radius: m.capsule_radius,
+                });
+            }
+        };
+        let mut awake = self.awake.iter().copied().peekable();
+        for &slot in &self.background {
+            while let Some(i) = awake.next_if(|&i| i < slot) {
+                gather(i);
+            }
+            gather(slot);
+        }
+        awake.for_each(gather);
+        self.lod_viewers.clear();
+        self.lod_viewers.extend(
+            self.origins
+                .iter()
+                .copied()
+                .map(engine_world::LodViewer::omnidirectional),
+        );
+        self.lod_buckets
+            .update(&self.lod_viewers, &self.lod_inputs, dt);
     }
+
     pub fn reduced(&mut self) {
         self.counts.active -= 1;
         self.counts.reduced += 1;

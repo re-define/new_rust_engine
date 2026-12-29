@@ -14,7 +14,7 @@
 2. **8 叉 BVH 64 线程双层融合遍历（`cluster_bvh`）**：在烘焙 `frontier` 位掩码引导下将单根节点一步寄存器展开至 $8 \times 8 = 64$ 个孙节点，结合抗剪切最大奇异值与轮廓切线锥误差选择水密 DAG 割集。
 3. **硬件 Mesh Shader 三分箱 + 统一 24.8 定点软件微三角形混合光栅化**：硬件路径按单面不透明、双面不透明、Alpha Cutout/HLOD 抖动三分箱并由 RDG `MergeRenderPasses` 融合进单个 `vkCmdBeginRendering`（`vis_tri_frag` 将 `ddx/ddy` 外提至 `discard` 之前确保辅助通道梯度合法，`cluster_mesh` / `cluster_soft_rast` 将 `hasClusterRvtFoliageTrample` 外提至工作组级）；亚像素微三角形与曲面细分微三角形共享 `shaders/geometry/soft_rast_24_8.slang` 24.8 定点光栅化器（对扫描线整型边界强制钳制防止远距特大三角形溢出），32 线程工作重分配由 `shaders/geometry/work_distribute_32.slang` 提供 Wave32 2 屏障/0 屏障快路径，剔除与间接发布（`cull_frustum`、`cluster_occlusion`、`tess_patch_split`、`ndag_abi::publish*`）均采用波前原子聚合与松弛 `requestPage` 预检。
 4. **UE6 风格双路径 Nanite Tessellation**：低倍细分（$\max(\text{tf}) \le 8$）直接走 `ClusterTessRast` 滑动缓存 Immediate Dice（八面体法线打包为 `uint` 并与 `sPrevVert` 别名复用，单工作组节省 **1.5 KiB LDS**）；高倍特写走 6 层递归 `TessPatchSplit`（Nießner & Loop 法线锥位移包围盒双遍 Hi-Z 剔除、`[32,1,1]` `cs_init_args` 与遮挡队列溢出上报）+ `TessPatchRasterize`，零额外 ID 位开销写回基底三角形 `VisBuffer64`。
-5. **64 对数深度桶 SGGX `4×4×4` 稀疏体素砖块 3D DDA 与按需瞬态队列**：Subgroup 前缀和（`brick_depth_prefix` `s_wave[8]`）从前向后排序，按 $14\text{ px}$ 投影跨度分流硬件 Mesh Shader（近裁剪保守扩张、`vis_id` 与 `hlod` 紧致打包进 `rev_occ_bounds_vis` 将 `PerPrimitiveEXT` 从 8 槽压至 **7 槽 `LOC0..=6`**，每工作组省 **192 B**）与软件 32 路锁步存活环队列 12 步 DDA（循环尾加 `px_base` WAR 屏障）；全部 12 条帧内中间队列（`DEFERRED_OCCLUDED`、`BVH_NODES_A/B`、`BVH_DEFERRED`、`CLUSTER_CANDIDATES/DEFERRED`、`BRICK_VIS/SOFT_UNSORTED`、5 条 `TESS_*`）统一经 `env.transient_buffer_typed(...)` 接入 `TransientBufferPool` 与下游 Lighting/GI/Post 物理别名复用，且体素砖块（`Prefix / Scatter* / SoftBricks / brick_mesh`）与曲面细分 Pass 分别由 `scene.has_voxel_bricks()` / `scene.has_tessellation()` 按需门控跳过。
+5. **64 对数深度桶 SGGX `4×4×4` 稀疏体素砖块 3D DDA 与按需瞬态队列**：Subgroup 前缀和（`brick_depth_prefix` `s_wave[8]`）从前向后排序，按 $14\text{ px}$ 投影跨度分流硬件 Mesh Shader（近裁剪保守扩张、`vis_id` 与 `hlod` 紧致打包进 `rev_occ_bounds_vis` 将 `PerPrimitiveEXT` 从 8 槽压至 **7 槽 `LOC0..=6`**，每工作组省 **192 B**）与软件 32 路锁步存活环队列 12 步 DDA（循环尾加 `px_base` WAR 屏障）；全部 13 条帧内中间队列（`VIS_DEFERRED_OCC`、`VIS_BVH_NODES_A/B`、`VIS_BVH_DEFERRED`、`VIS_CLUSTER_CANDIDATES/DEFERRED`、`VIS_BRICK_VIS_UNSORTED` 和 `VIS_BRICK_SOFT_UNSORTED`、5 条 `TESS_*`）统一经 `env.transient_buffer_typed(...)` 接入 `TransientBufferPool` 与下游 Lighting/GI/Post 物理别名复用，且体素砖块（`Prefix / Scatter* / SoftBricks / brick_mesh`）与曲面细分 Pass 分别由 `scene.has_voxel_bricks()` / `scene.has_tessellation()` 按需门控跳过。
 
 ---
 
@@ -22,7 +22,7 @@
 
 ```text
 crates/render-geometry/
-├── build.rs            # 27 个 Slang 目标 (4 个软光栅/细分 Compute 目标启用 .precise() 严格 IEEE 浮点；BRICK_FRAG_FRAG 注入 7 槽 PerPrimitiveEXT LOC0..=6)
+├── build.rs            # 27 个 Slang 目标 (5 个软光栅和细分 Compute 目标启用 .precise()，包含审计入口；BRICK_FRAG_FRAG 注入 7 槽 PerPrimitiveEXT LOC0..=6)
 └── src/
     ├── lib.rs          # Phase::{Main, Recovery}, RasterLists, 深度桶前缀和与散射发射器
     ├── pipelines.rs    # GeometryPipelines 核心管线 + 惰性子束 TessPipelines / BrickPipelines / AuditPipelines (不支持 Mesh Shader 时 7 条网格管线优雅回退 null，无细分/体素场景零编译)
@@ -37,6 +37,15 @@ crates/render-geometry/
   `DepthPrefixPush` (16 B)、`ScatterPush` (24 B)、`DepthScatterPush` (48 B)、`BrickMeshPush` (56 B)、`SoftRasterPush` (56 B)、`GeometryPush` (72 B)、`ClusterMeshPush` (72 B)、`HiZPush` (80 B)、`CullPush` (88 B)、`ClusterTessPush` (88 B)、`ClusterInstPush` (96 B)、`PatchRastPush` (96 B)、`ClusterBvhPush` (104 B)、`PatchSplitPush` (112 B)、`ClusterOccPush` (128 B)。
 
 ---
+
+### 2.1 可见性与 RDG 资源依赖
+
+- 上述 13 个临时队列的 [缓冲键](../../crates/engine-render-api/src/products.rs) 按可见性 8 项和细分 5 项划分。最终可见列表由帧槽保存，材质解析与 [DebugViewPass](render-post.md) 通过 `track_visibility_lists` 共享同一组 RDG 句柄。
+- [剔除阶段](../../crates/render-geometry/src/culling.rs)通过 `ComputeStorageRead` 读取 `camera_buf`。簇实例播种、BVH 遍历和最终遮挡测试共享 `cluster_accesses` 的七项访问声明。每遍只在进入层循环前解析一次共享句柄，各层追加输入、输出及延迟队列。
+- [Hi-Z 构建](../../shaders/geometry/hiz_build.slang)每次派发最多生成 5 级 mip。`HiZMid` 和 `HiZFinal` 各自只有 `write_footer != 0` 的末次派发读取相机，写入本帧投影视图矩阵、世界位置和有效位。第一个分组读取 `VisBuffer64`，后续分组读取并更新同一个深度金字塔。
+- `raster::indexed_draws` 和 `cluster_draws` 分别录制传统索引与网格着色器命令。`hardware` 负责深度附件的首次清零与后续加载，只有实际绘制时才登记 `GraphicsStorageRead` 相机读取、材质、VT/SVT 页表和 RVT 图集。空场景仍保留深度清零。硬件与软件簇三角形在开启 `raster_audit` 时，还登记经 `cam.vis_frame_bda` 间接读取的反馈表描述符。
+- 软件三角形和体素砖块均以计算着色器读取相机。`SoftTriangles` 与 `RecoverySoftTriangles` 额外声明读取 `Materials` 和 `RvtPages`。植被踩踏通过相机描述符间接读取当前帧的 RVT 表、各卷页表与图集。软件体素没有这条依赖。
+- 曲面细分通过 `tess_inputs` 共享相机、实例、蒙皮和两张细分查找表的读取声明。仅初始化分裂参数或播种遮挡补丁的派发不读取相机。直接细分和叶片光栅读取材质及 VT/SVT/RVT 数据，递归分裂额外登记历史模型矩阵，六层复用同一组 RDG 资源编号。恢复播种只提交遮挡补丁、分裂队列和计数器所需地址，保持 `PatchSplitPush` 布局不变。
 
 ## 3. 核心算法与数学公式
 

@@ -1,6 +1,6 @@
 //! Niagara seasonal weather VFX presets (Summer pollen, Autumn leaves, Winter snowfall & step puffs).
 
-use engine_vfx::{
+use engine_sim::authoring::{
     ColorCurve4, EmitterSpawn, ForceModules, InitialVelocity, ShapeLocation, SizeCurve4,
     SpriteAlign, SpriteBlend, SpriteRendererSpec, SpriteShape, VfxEmitterAsset, VfxRenderer,
     VfxSystemAsset,

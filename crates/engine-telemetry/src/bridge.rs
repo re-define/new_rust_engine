@@ -1,6 +1,6 @@
-use crate::{AssetPreviewFrame, AssetPreviewRequest, DebugViewId};
+use crate::{AssetPreviewFrame, AssetPreviewRequest, DebugViewId, ProjectSessionId};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use engine_core::{AssetId, EntityId};
+use engine_core::EntityId;
 use engine_jobs::{TripleBuffer, TripleReader, TripleWriter};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -8,38 +8,12 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Virtual key codes for `InputEvent::KeyState` shared between `gpui` UI and Game Thread.
-pub mod input_keys {
-    pub const KEY_W: u32 = 1;
-    pub const KEY_S: u32 = 2;
-    pub const KEY_A: u32 = 3;
-    pub const KEY_D: u32 = 4;
-    pub const KEY_E: u32 = 5;
-    pub const KEY_Q: u32 = 6;
-    pub const KEY_SPACE: u32 = 7;
-    pub const KEY_SHIFT: u32 = 8;
-    pub const KEY_CTRL: u32 = 9;
-    pub const KEY_TOGGLE_TOUR: u32 = 10;
-    pub const KEY_PAUSE: u32 = 11;
-    pub const KEY_STEP: u32 = 12;
-}
-
-/// Lock-free input sample captured by `gpui` UI / OS thread and consumed by Game Thread.
-#[derive(Clone, Copy, Debug)]
-pub enum InputEvent {
-    KeyState { code: u32, pressed: bool },
-    MouseDelta { dx: f32, dy: f32 },
-    Scroll { delta: f32 },
-    Pan { dx: f32, dy: f32 },
-    Reset,
-    ToggleTour,
-}
-
 /// Open typed command envelope sent asynchronously from UI/Editor panels to the Game Thread.
 /// Downstream games and Studio panels can dispatch arbitrary custom command structs via
 /// [`UiCommand::new`] without modifying `engine-telemetry`.
 pub struct UiCommand {
     name: &'static str,
+    project: Option<ProjectSessionId>,
     payload: Box<dyn Any + Send + Sync>,
 }
 
@@ -47,6 +21,7 @@ impl fmt::Debug for UiCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UiCommand")
             .field("name", &self.name)
+            .field("project", &self.project)
             .field("type_id", &(*self.payload).type_id())
             .finish()
     }
@@ -56,6 +31,7 @@ impl UiCommand {
     pub fn new<T: Send + Sync + 'static>(command: T) -> Self {
         Self {
             name: std::any::type_name::<T>(),
+            project: None,
             payload: Box::new(command),
         }
     }
@@ -65,11 +41,14 @@ impl UiCommand {
     }
 
     pub fn downcast<T: Send + Sync + 'static>(self) -> Result<T, Self> {
-        let name = self.name;
         match self.payload.downcast::<T>() {
             Ok(v) => Ok(*v),
-            Err(payload) => Err(Self { name, payload }),
+            Err(payload) => Err(Self { payload, ..self }),
         }
+    }
+
+    pub fn project_session(&self) -> Option<ProjectSessionId> {
+        self.project
     }
 
     pub fn select_entity(entity: Option<EntityId>) -> Self {
@@ -120,59 +99,58 @@ impl UiCommand {
         Self::new(commands::ReloadShaders)
     }
 
-    pub fn load_scene_folder(path: PathBuf) -> Self {
-        Self::new(commands::LoadSceneFolder(path))
-    }
-
-    pub fn create_scene_project(directory: PathBuf, title: String) -> Self {
-        Self::new(commands::CreateSceneProject { directory, title })
-    }
-
-    pub fn refresh_scene_catalog() -> Self {
-        Self::new(commands::RefreshSceneCatalog)
-    }
-
-    pub fn add_asset_reference(
-        path: PathBuf,
-        copy_into_project: bool,
-        spawn_in_scene: bool,
-    ) -> Self {
-        Self::new(commands::AddAssetReference {
-            path,
-            copy_into_project,
-            spawn_in_scene,
-        })
-    }
-
-    pub fn add_asset_search_root(directory: PathBuf) -> Self {
-        Self::new(commands::AddAssetSearchRoot(directory))
-    }
-
-    pub fn remove_asset_reference(manifest_asset_id: String) -> Self {
-        Self::new(commands::RemoveAssetReference(manifest_asset_id))
-    }
-
-    pub fn spawn_asset_instance(asset_id: AssetId, manifest_asset_id: Option<String>) -> Self {
-        Self::new(commands::SpawnAssetInstance {
-            asset_id,
-            manifest_asset_id,
-        })
-    }
-
-    pub fn save_scene_manifest() -> Self {
-        Self::new(commands::SaveSceneManifest)
-    }
-
-    pub fn request_asset_preview(request: AssetPreviewRequest) -> Self {
-        Self::new(commands::RequestAssetPreview(request))
-    }
-
-    pub fn close_asset_preview() -> Self {
-        Self::new(commands::CloseAssetPreview)
-    }
-
     pub fn shutdown() -> Self {
         Self::new(commands::Shutdown)
+    }
+}
+
+/// Capture the session when displaying a row or launching a picker. Never retarget a
+/// delayed result to the project that happens to be active when the callback runs.
+impl ProjectSessionId {
+    pub fn command<T: Send + Sync + 'static>(self, payload: T) -> UiCommand {
+        UiCommand {
+            project: Some(self),
+            ..UiCommand::new(payload)
+        }
+    }
+
+    pub fn load_scene_folder(self, path: PathBuf) -> UiCommand {
+        self.command(commands::LoadSceneFolder(path))
+    }
+
+    pub fn create_scene_project(self, directory: PathBuf, title: String) -> UiCommand {
+        self.command(commands::CreateSceneProject { directory, title })
+    }
+
+    pub fn refresh_scene_catalog(self) -> UiCommand {
+        self.command(commands::RefreshSceneCatalog)
+    }
+
+    pub fn add_asset_reference(self, path: PathBuf, copy_into_project: bool) -> UiCommand {
+        self.command(commands::AddAssetReference {
+            path,
+            copy_into_project,
+        })
+    }
+
+    pub fn add_asset_search_root(self, directory: PathBuf) -> UiCommand {
+        self.command(commands::AddAssetSearchRoot(directory))
+    }
+
+    pub fn remove_asset_reference(self, manifest_asset_id: String) -> UiCommand {
+        self.command(commands::RemoveAssetReference(manifest_asset_id))
+    }
+
+    pub fn save_scene_manifest(self) -> UiCommand {
+        self.command(commands::SaveSceneManifest)
+    }
+
+    pub fn request_asset_preview(self, request: AssetPreviewRequest) -> UiCommand {
+        self.command(commands::RequestAssetPreview(request))
+    }
+
+    pub fn close_asset_preview(self) -> UiCommand {
+        self.command(commands::CloseAssetPreview)
     }
 }
 
@@ -200,130 +178,10 @@ impl Default for EnvironmentControls {
     }
 }
 
-/// Single frame timing sample stored inside `FrameTimelineHistory`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FrameTimingSample {
-    pub frame_ms: f32,
-    pub hitch: bool,
-}
-
-/// One resource bar in the 2D RDG Transient Memory Aliasing Gantt timeline.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RdgGanttEntry {
-    pub name: String,
-    pub is_buffer: bool,
-    pub byte_start: u64,
-    pub byte_end: u64,
-    pub first_use: u32,
-    pub last_use: u32,
-    pub touches_async: bool,
-}
-
-/// Snapshot of compiled RDG & RHI efficiency metrics published per frame to Studio UI.
-#[derive(Clone, Debug, Default)]
-pub struct RdgTelemetrySummary {
-    pub transient_physical_bytes: u64,
-    pub transient_saved_bytes: u64,
-    pub buffer_transient_saved_bytes: u64,
-    pub executed_passes: u32,
-    pub merged_render_passes: u32,
-    pub merged_render_passes_hoisted: u32,
-    pub async_compute_passes: u32,
-    pub transfer_passes: u32,
-    pub cross_queue_forks: u32,
-    pub parallel_recorded_passes: u32,
-    pub parallel_secondary_cmds: u32,
-    pub bind_calls_saved: u32,
-    pub placed_cache_hits: u32,
-    pub placed_cache_misses: u32,
-    pub barriers_input: u32,
-    pub barriers_submitted: u32,
-    pub gantt: Vec<RdgGanttEntry>,
-}
-
-/// 120-frame rolling performance timeline, hitch detector (`frame_ms > 2x avg`), and
-/// RDG transient memory + Sync2 barrier folding + 2D Gantt summary published to Studio UI.
-#[derive(Clone, Debug, Default)]
-pub struct FrameTimelineHistory {
-    pub samples: std::collections::VecDeque<FrameTimingSample>,
-    pub avg_frame_ms: f32,
-    pub p99_frame_ms: f32,
-    pub hitch_threshold_ms: f32,
-    pub hitch_count: u32,
-    pub latest_hitch: bool,
-    pub rdg: RdgTelemetrySummary,
-}
-
-impl FrameTimelineHistory {
-    pub const CAPACITY: usize = 120;
-
-    pub fn push(&mut self, mut sample: FrameTimingSample) {
-        let baseline = if self.samples.len() >= 8 {
-            self.avg_frame_ms.max(4.0)
-        } else {
-            16.67
-        };
-        let threshold = (baseline * 2.0).max(20.0);
-        sample.hitch = sample.frame_ms > threshold;
-        self.latest_hitch = sample.hitch;
-        if sample.hitch {
-            self.hitch_count = self.hitch_count.saturating_add(1);
-        }
-        if self.samples.len() >= Self::CAPACITY {
-            self.samples.pop_front();
-        }
-        self.samples.push_back(sample);
-        self.recompute_stats();
-    }
-
-    pub fn update_rdg_summary(&mut self, s: RdgTelemetrySummary) {
-        self.rdg = s;
-    }
-
-    fn recompute_stats(&mut self) {
-        let len = self.samples.len();
-        if len == 0 {
-            self.avg_frame_ms = 0.0;
-            self.p99_frame_ms = 0.0;
-            self.hitch_threshold_ms = 20.0;
-            return;
-        }
-        let mut buf = [0.0f32; Self::CAPACITY];
-        let mut sum = 0.0f32;
-        for (dst, sample) in buf.iter_mut().zip(self.samples.iter()) {
-            *dst = sample.frame_ms;
-            sum += sample.frame_ms;
-        }
-        self.avg_frame_ms = sum / len as f32;
-        self.hitch_threshold_ms = (self.avg_frame_ms * 2.0).max(20.0);
-        let slice = &mut buf[..len];
-        slice.sort_by(|a, b| a.total_cmp(b));
-        let p99_idx = ((len * 99) / 100).min(len - 1);
-        self.p99_frame_ms = slice[p99_idx];
-    }
-
-    #[inline]
-    pub fn transient_saved_percent(&self) -> f32 {
-        let total = self.rdg.transient_physical_bytes + self.rdg.transient_saved_bytes;
-        if total == 0 {
-            0.0
-        } else {
-            (self.rdg.transient_saved_bytes as f64 / total as f64 * 100.0) as f32
-        }
-    }
-
-    #[inline]
-    pub fn barriers_folded(&self) -> u32 {
-        self.rdg
-            .barriers_input
-            .saturating_sub(self.rdg.barriers_submitted)
-    }
-}
-
 /// Built-in Studio & engine control commands carried inside [`UiCommand`].
 pub mod commands {
     use super::{AssetPreviewRequest, DebugViewId, EnvironmentControls};
-    use engine_core::{AssetId, EntityId};
+    use engine_core::EntityId;
     use std::path::PathBuf;
 
     #[derive(Clone, Copy, Debug)]
@@ -348,6 +206,25 @@ pub mod commands {
     pub struct SetEnvironment(pub EnvironmentControls);
     #[derive(Clone, Copy, Debug)]
     pub struct SetDebugView(pub DebugViewId);
+    /// Subscribe only to the inspector requested by the Studio host.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetPanel(pub Option<&'static str>);
+    #[derive(Default, Clone, Copy, Debug)]
+    pub struct SetHud {
+        pub visible: Option<bool>,
+        pub stats: Option<bool>,
+        pub crosshair: Option<bool>,
+        pub ecs: Option<bool>,
+        pub streaming: Option<bool>,
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub struct ToggleTour;
+    #[derive(Clone, Copy, Debug)]
+    pub struct TogglePause;
+    #[derive(Clone, Copy, Debug)]
+    pub struct Step;
+    #[derive(Clone, Copy, Debug)]
+    pub struct TestRumble;
     #[derive(Clone, Copy, Debug)]
     pub struct ReloadShaders;
     #[derive(Clone, Debug)]
@@ -358,22 +235,28 @@ pub mod commands {
         pub title: String,
     }
     #[derive(Clone, Copy, Debug)]
+    pub enum SwitchChoice {
+        Save,
+        Discard,
+        Cancel,
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub struct ResolveSceneSwitch {
+        /// A delayed response cannot confirm another prompt in the same project.
+        pub revision: u64,
+        pub choice: SwitchChoice,
+    }
+    #[derive(Clone, Copy, Debug)]
     pub struct RefreshSceneCatalog;
     #[derive(Clone, Debug)]
     pub struct AddAssetReference {
         pub path: PathBuf,
         pub copy_into_project: bool,
-        pub spawn_in_scene: bool,
     }
     #[derive(Clone, Debug)]
     pub struct AddAssetSearchRoot(pub PathBuf);
     #[derive(Clone, Debug)]
     pub struct RemoveAssetReference(pub String);
-    #[derive(Clone, Debug)]
-    pub struct SpawnAssetInstance {
-        pub asset_id: AssetId,
-        pub manifest_asset_id: Option<String>,
-    }
     #[derive(Clone, Copy, Debug)]
     pub struct SaveSceneManifest;
     #[derive(Clone, Debug)]
@@ -423,7 +306,7 @@ impl fmt::Debug for TelemetrySections {
 
 impl TelemetrySections {
     pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) {
-        self.entries.insert(TypeId::of::<T>(), Arc::new(value));
+        self.insert_arc(Arc::new(value));
     }
 
     pub fn insert_arc<T: Send + Sync + 'static>(&mut self, value: Arc<T>) {
@@ -477,7 +360,7 @@ pub struct TelemetrySnapshot {
     pub gt_ms: f32,
     pub rt_ms: f32,
     pub rhi_ms: f32,
-    pub gpu_profile: Option<std::sync::Arc<crate::GpuFrame>>,
+    pub gpu_profile: Option<Arc<crate::GpuFrame>>,
     /// The last render-thread sample, which can be newer than the GPU queries.
     pub gpu_memory: crate::RenderMemoryStats,
     pub phys_ms: f32,
@@ -486,6 +369,13 @@ pub struct TelemetrySnapshot {
     pub activated_chunks: u32,
     pub loaded_chunks: u32,
     pub unloaded_chunks: u32,
+    pub pending_reads: u32,
+    pub pending_bytes: u64,
+    pub ready_bytes: u64,
+    pub deferred_transitions: u32,
+    pub active_agents: u32,
+    pub controller_reply: Option<(u64, &'static str)>,
+    pub total_agents: u32,
     pub hlod_horizon_m: f32,
     pub fast_geo_pages: u32,
     pub fast_geo_clusters: u32,
@@ -511,7 +401,7 @@ pub struct TelemetrySnapshot {
     pub scene_status: Option<&'static str>,
     pub camera_fly_speed: f32,
     /// Immutable grid sorted by (z, x). Frames and the UI share it until refresh.
-    pub chunks: std::sync::Arc<[ChunkSummaryItem]>,
+    pub chunks: Arc<[ChunkSummaryItem]>,
     pub inspected_chunk: Option<ChunkInspectorSnapshot>,
     pub selected_entity: Option<EntityId>,
     pub selected_details: Vec<String>,
@@ -524,70 +414,43 @@ pub type CommandSender = Sender<UiCommand>;
 
 /// Split endpoints connecting the `gpui` Main/UI Thread and the Engine Game Thread with zero locks.
 pub struct UiBridge {
-    pub input_tx: Sender<InputEvent>,
+    engine: std::sync::Weak<()>,
     pub cmd_tx: CommandSender,
     pub telemetry_rx: TripleReader<TelemetrySnapshot>,
     pub preview_rx: TripleReader<Option<Arc<AssetPreviewFrame>>>,
 }
 
+impl UiBridge {
+    /// Also works when the render host fails during initialization, before the first frame.
+    pub fn is_connected(&self) -> bool {
+        self.engine.strong_count() != 0
+    }
+}
+
 pub struct EngineBridgeEnd {
-    pub input_rx: Receiver<InputEvent>,
+    _connection: Arc<()>,
     pub cmd_rx: Receiver<UiCommand>,
     pub telemetry_tx: TripleWriter<TelemetrySnapshot>,
     pub preview_tx: TripleWriter<Option<Arc<AssetPreviewFrame>>>,
 }
 
 pub fn create_ui_bridge() -> (UiBridge, EngineBridgeEnd) {
-    // Release and focus-loss events must survive a burst of pointer traffic.
-    let (input_tx, input_rx) = unbounded();
+    let connection = Arc::new(());
     let (cmd_tx, cmd_rx) = unbounded();
     let (telemetry_tx, telemetry_rx) = TripleBuffer::split(TelemetrySnapshot::default());
     let (preview_tx, preview_rx) = TripleBuffer::split(None);
     (
         UiBridge {
-            input_tx,
+            engine: Arc::downgrade(&connection),
             cmd_tx,
             telemetry_rx,
             preview_rx,
         },
         EngineBridgeEnd {
-            input_rx,
+            _connection: connection,
             cmd_rx,
             telemetry_tx,
             preview_tx,
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timeline_history_bounds_capacity_and_flags_hitches() {
-        let mut h = FrameTimelineHistory::default();
-        for i in 1..=130u64 {
-            let ms = if i == 50 { 42.0 } else { 8.0 };
-            h.push(FrameTimingSample {
-                frame_ms: ms,
-                hitch: false,
-            });
-        }
-        assert_eq!(h.samples.len(), FrameTimelineHistory::CAPACITY);
-        assert_eq!(h.hitch_count, 1);
-        assert_eq!(h.samples.iter().filter(|s| s.hitch).count(), 1);
-        assert!(h.p99_frame_ms >= 8.0);
-
-        h.update_rdg_summary(RdgTelemetrySummary {
-            transient_physical_bytes: 64 * 1024 * 1024,
-            transient_saved_bytes: 64 * 1024 * 1024,
-            executed_passes: 82,
-            cross_queue_forks: 2,
-            barriers_input: 372,
-            barriers_submitted: 110,
-            ..Default::default()
-        });
-        assert!((h.transient_saved_percent() - 50.0).abs() < 0.01);
-        assert_eq!(h.barriers_folded(), 262);
-    }
 }

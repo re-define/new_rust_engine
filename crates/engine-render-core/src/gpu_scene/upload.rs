@@ -1,6 +1,100 @@
 //! Mesh GPU upload (paged `.ndag` + traditional VS/FS), cold CPU compaction, and geometry revision publishing.
 
 use super::*;
+use anyhow::{Context, ensure};
+use engine_assets::{MeshCpuRetention, PagedDagMetadata, paged_dag_cache_filename};
+
+#[cfg(test)]
+mod tests;
+
+type MeshKey = (AssetId, bool, bool);
+
+pub(super) fn mesh_key(
+    id: AssetId,
+    policy: ClusterGeometryComponent,
+    supports_dag: bool,
+) -> MeshKey {
+    let dag = supports_dag && policy.mode != GeometryMode::Traditional;
+    (id, dag, dag && policy.allow_voxel_fallback)
+}
+
+/// Source data required when a GPU slot is first allocated or reallocated after eviction.
+struct MeshSource {
+    mesh: Arc<MeshAsset>,
+    backface_cullable: bool,
+    count: u32,
+    dag: Option<(PagedDagMetadata, bool)>,
+}
+
+impl MeshSource {
+    fn load(
+        key: MeshKey,
+        assets: &AssetRegistry,
+        cache: Option<&std::path::Path>,
+    ) -> Result<Option<Self>> {
+        let Some(snapshot) = assets.mesh_snapshot(key.0) else {
+            return Ok(None);
+        };
+        Self::resolve(key, &snapshot, cache)
+    }
+
+    fn resolve(
+        key: MeshKey,
+        snapshot: &engine_assets::MeshSnapshot,
+        cache: Option<&std::path::Path>,
+    ) -> Result<Option<Self>> {
+        let mesh = &snapshot.mesh;
+        let (id, dag, voxels) = key;
+        let voxel_mesh = is_voxel_dag_mesh(mesh);
+        if mesh.is_cpu_geometry_released() {
+            // The registry fingerprints the original mesh *before* compaction. Hashing the
+            // current empty arrays would identify a different asset.
+            ensure!(
+                dag && (voxels || !voxel_mesh),
+                "mesh {id:?} requires its original CPU data for this geometry policy"
+            );
+            let record = snapshot
+                .recovery
+                .as_ref()
+                .context("missing compact mesh record")?;
+            let hash = record.dag_hash.context("missing compact mesh DAG hash")?;
+            let path = cache
+                .context("missing compact mesh cache")?
+                .join(paged_dag_cache_filename(hash));
+            let meta = PagedDagMetadata::load_from_file(&path).with_context(|| {
+                format!("cannot reload compact mesh {id:?} from {}", path.display())
+            })?;
+            return Ok(Some(Self {
+                mesh: Arc::clone(mesh),
+                backface_cullable: mesh.is_backface_cullable(),
+                count: record.cached_triangles * 3,
+                dag: Some((meta, true)),
+            }));
+        }
+        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            mesh: Arc::clone(mesh),
+            backface_cullable: mesh.is_backface_cullable(),
+            count: mesh.indices.len() as u32,
+            dag: if dag && is_dag_eligible_mesh(mesh) {
+                load_or_bake_paged_dag_metadata(mesh, voxels && voxel_mesh, cache)
+            } else {
+                None
+            },
+        }))
+    }
+}
+
+/// Keep source arrays for memory-only DAGs, traditional draws, and voxel variants.
+/// A voxel-only root cannot restore the KHR triangle representation on all devices.
+fn can_compact(mesh: &MeshAsset, meta: &PagedDagMetadata) -> bool {
+    mesh.cpu_retention() == MeshCpuRetention::ReleaseAfterGpuUpload
+        && !mesh.is_cpu_geometry_released()
+        && !is_voxel_dag_mesh(mesh)
+        && meta.file_path.is_some()
+}
 
 impl GpuSceneCache {
     pub(super) fn next_geometry_revision(&mut self) -> u32 {
@@ -14,77 +108,103 @@ impl GpuSceneCache {
         policy: ClusterGeometryComponent,
         assets: &AssetRegistry,
     ) -> Result<Option<MeshDrawInfo>> {
-        let dag =
-            self.shared.device.supports_mesh_shader && policy.mode != GeometryMode::Traditional;
-        let key = (id, dag, dag && policy.allow_voxel_fallback);
+        let key = mesh_key(id, policy, self.shared.device.supports_mesh_shader);
         if let Some(m) = self.world.meshes.get_mut(&key) {
             m.touched = self.world.frame_stamp;
             return Ok(Some(m.draw_info()));
         }
-        let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
+        let Some(source) = MeshSource::load(key, assets, self.shared.dag_cache_dir.as_deref())?
+        else {
             return Ok(None);
         };
-        if mesh.positions.is_empty() || mesh.indices.is_empty() {
-            return Ok(None);
+        self.upload_mesh_source(key, source).map(Some)
+    }
+
+    /// Decode only missing meshes. Publish in the same order as the page walk so slot
+    /// allocation, root residency, and fallback decisions remain deterministic.
+    pub(super) fn prepare_static_meshes(
+        &mut self,
+        frame: &engine_assets::StaticFrame,
+        assets: &AssetRegistry,
+        workers: &engine_jobs::WorkerPool,
+    ) -> Result<()> {
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        for page in frame
+            .pages
+            .iter()
+            .chain(&frame.prewarm)
+            .chain(&frame.fast_geo_pages)
+        {
+            let key = mesh_key(
+                page.mesh,
+                page.policy,
+                self.shared.device.supports_mesh_shader,
+            );
+            if !self.world.meshes.contains_key(&key) && seen.insert(key) {
+                keys.push(key);
+            }
         }
-        anyhow::ensure!(
+        if keys.len() < 2 {
+            return Ok(());
+        }
+        // Bound decoded pages and simultaneous bakes by the existing worker count.
+        for batch in keys.chunks_mut(workers.total_slots()) {
+            let cache = self.shared.dag_cache_dir.as_deref();
+            let sources =
+                workers.try_map_mut(batch, |key, _| MeshSource::load(*key, assets, cache))?;
+            for (&key, source) in batch.iter().zip(sources) {
+                if let Some(source) = source {
+                    self.upload_mesh_source(key, source)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn upload_mesh_source(&mut self, key: MeshKey, source: MeshSource) -> Result<MeshDrawInfo> {
+        let id = key.0;
+        ensure!(
             self.world.meshes.len() < Self::MAX_MESHES,
             "mesh table exhausted ({} variants)",
             Self::MAX_MESHES
         );
 
-        let revision = self.next_geometry_revision();
-        let dag_eligible = dag && is_dag_eligible_mesh(&mesh);
-        let allow_voxels = policy.allow_voxel_fallback && is_voxel_dag_mesh(&mesh);
-        let count = mesh.indices.len() as u32;
-        let backface_cullable = mesh.is_backface_cullable();
-        let cull_flag = if backface_cullable {
-            MESH_FLAG_BACKFACE_CULLABLE
-        } else {
-            0
-        };
-
-        if dag_eligible
+        let mesh = source.mesh;
+        if let Some((meta, hit)) = source.dag
             && let Some(info) = self.try_upload_dag_mesh(
-                id,
                 key,
                 &mesh,
-                allow_voxels,
-                revision,
-                count,
-                backface_cullable,
-                cull_flag,
+                meta,
+                hit,
+                source.count,
+                source.backface_cullable,
             )?
         {
-            return Ok(Some(info));
+            return Ok(info);
         }
 
-        self.upload_traditional_mesh(key, &mesh, revision, count, backface_cullable, cull_flag)
-            .map(Some)
+        ensure!(
+            !mesh.is_cpu_geometry_released(),
+            "insufficient DAG residency capacity for compacted mesh {id:?}"
+        );
+        self.upload_traditional_mesh(key, &mesh, source.backface_cullable)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn try_upload_dag_mesh(
         &mut self,
-        id: AssetId,
-        key: (AssetId, bool, bool),
-        mesh: &MeshAsset,
-        allow_voxels: bool,
-        revision: u32,
+        key: MeshKey,
+        mesh: &Arc<MeshAsset>,
+        meta: PagedDagMetadata,
+        cache_hit: bool,
         count: u32,
         backface_cullable: bool,
-        cull_flag: u32,
     ) -> Result<Option<MeshDrawInfo>> {
-        let Some((meta, cache_hit)) = load_or_bake_paged_dag_metadata(
-            mesh,
-            allow_voxels,
-            self.shared.dag_cache_dir.as_deref(),
-        ) else {
-            return Ok(None);
-        };
+        let id = key.0;
+        let release = can_compact(mesh, &meta);
         let bvh_depth = meta.bvh_depth.max(1);
         let Some((runtime_aid, ca_bda)) =
-            self.world.geom_streaming.register_asset(&mesh.name, meta)?
+            self.world.geom_streaming.queue_asset(&mesh.name, meta)?
         else {
             return Ok(None);
         };
@@ -104,37 +224,15 @@ impl GpuSceneCache {
         } else {
             (None, None, IndexType::Uint32, 0, 0, 0)
         };
-        let mesh_idx = self
-            .world
-            .free_mesh_indices
-            .pop()
-            .unwrap_or(self.world.meshes.len() as u32);
-        self.world.pending_mesh_uploads.insert(
-            mesh_idx,
-            GpuMeshTableEntry {
-                vertex_bda: v_bda,
-                skin_verts_bda: 0,
-                index_bda: i_bda,
-                cluster_asset_bda: ca_bda,
-                mesh_flags: cull_flag | idx_flag,
-                index_count: count,
-            },
-        );
-        if (mesh_idx as usize) >= self.world.mesh_index_info.len() {
+        self.world.set_ray_dag(id, Some(runtime_aid));
+        if release {
             self.world
-                .mesh_index_info
-                .resize(mesh_idx as usize + 1, None);
+                .pending_cold_mesh_release
+                .insert(id, Arc::downgrade(mesh));
         }
-        self.world.mesh_index_info[mesh_idx as usize] =
-            index_buf.as_ref().map(|ib| (ib.handle, index_type, count));
-        if (mesh_idx as usize) >= self.world.mesh_dag_handles.len() {
-            self.world
-                .mesh_dag_handles
-                .resize(mesh_idx as usize + 1, None);
-        }
-        self.world.mesh_dag_handles[mesh_idx as usize] = Some(runtime_aid);
-        self.world.asset_dag_id.insert(id, runtime_aid);
-        self.world.meshes.insert(
+        let revision = self.next_geometry_revision();
+        let mesh_idx = self.next_mesh_index();
+        Ok(Some(self.publish_mesh(
             key,
             GpuMeshBuffers {
                 touched: self.world.frame_stamp,
@@ -149,14 +247,53 @@ impl GpuSceneCache {
                 dag_asset_id: Some(runtime_aid),
                 backface_cullable,
             },
-        );
-        self.world.mesh_edits = self.world.mesh_edits.wrapping_add(1);
-        if mesh.cpu_retention() == engine_assets::MeshCpuRetention::ReleaseAfterGpuUpload {
-            self.world
-                .pending_cold_mesh_release
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            GpuMeshTableEntry {
+                vertex_bda: v_bda,
+                skin_verts_bda: 0,
+                index_bda: i_bda,
+                cluster_asset_bda: ca_bda,
+                mesh_flags: idx_flag,
+                index_count: count,
+            },
+        )))
+    }
+
+    fn next_mesh_index(&mut self) -> u32 {
+        self.world
+            .free_mesh_indices
+            .pop()
+            .unwrap_or(self.world.meshes.len() as u32)
+    }
+
+    /// The slot, draw metadata and GPU table entry are published together on both paths.
+    fn publish_mesh(
+        &mut self,
+        key: MeshKey,
+        buffers: GpuMeshBuffers,
+        mut entry: GpuMeshTableEntry,
+    ) -> MeshDrawInfo {
+        let slot = buffers.mesh_idx as usize;
+        if buffers.backface_cullable {
+            entry.mesh_flags |= MESH_FLAG_BACKFACE_CULLABLE;
         }
-        Ok(Some(self.world.meshes[&key].draw_info()))
+        self.world
+            .pending_mesh_uploads
+            .insert(buffers.mesh_idx, entry);
+        if slot >= self.world.mesh_index_info.len() {
+            self.world.mesh_index_info.resize(slot + 1, None);
+            self.world.mesh_dag_handles.resize(slot + 1, None);
+        }
+        self.world.mesh_index_info[slot] = buffers
+            .index_buf
+            .as_ref()
+            .map(|ib| (ib.handle, buffers.index_type, buffers.index_count));
+        self.world.mesh_dag_handles[slot] = buffers.dag_asset_id;
+        let draw = buffers.draw_info();
+        // Fresh slots cannot invalidate other cached bindings. Retirement bumps
+        // mesh_edits before a slot can be recycled or its source replaced.
+        let old = self.world.meshes.insert(key, buffers);
+        debug_assert!(old.is_none());
+        draw
     }
 
     fn stage_base_vertex_index_buffers(
@@ -231,12 +368,9 @@ impl GpuSceneCache {
 
     fn upload_traditional_mesh(
         &mut self,
-        key: (AssetId, bool, bool),
+        key: MeshKey,
         mesh: &MeshAsset,
-        revision: u32,
-        count: u32,
         backface_cullable: bool,
-        cull_flag: u32,
     ) -> Result<MeshDrawInfo> {
         let has_skin =
             mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len();
@@ -266,35 +400,10 @@ impl GpuSceneCache {
             self.stage_base_vertex_index_buffers(mesh, "MeshV", "MeshI")?;
         let s_bda = skin_buf.as_ref().map(|b| b.device_address).unwrap_or(0);
 
-        let mesh_idx = self
-            .world
-            .free_mesh_indices
-            .pop()
-            .unwrap_or(self.world.meshes.len() as u32);
-        self.world.pending_mesh_uploads.insert(
-            mesh_idx,
-            GpuMeshTableEntry {
-                vertex_bda: v_bda,
-                skin_verts_bda: s_bda,
-                index_bda: i_bda,
-                cluster_asset_bda: 0,
-                mesh_flags: idx_flag | cull_flag,
-                index_count: count,
-            },
-        );
-        if (mesh_idx as usize) >= self.world.mesh_index_info.len() {
-            self.world
-                .mesh_index_info
-                .resize(mesh_idx as usize + 1, None);
-        }
-        self.world.mesh_index_info[mesh_idx as usize] = Some((index_buf.handle, index_type, count));
-        if (mesh_idx as usize) >= self.world.mesh_dag_handles.len() {
-            self.world
-                .mesh_dag_handles
-                .resize(mesh_idx as usize + 1, None);
-        }
-        self.world.mesh_dag_handles[mesh_idx as usize] = None;
-        self.world.meshes.insert(
+        let count = mesh.indices.len() as u32;
+        let revision = self.next_geometry_revision();
+        let mesh_idx = self.next_mesh_index();
+        Ok(self.publish_mesh(
             key,
             GpuMeshBuffers {
                 touched: self.world.frame_stamp,
@@ -309,58 +418,42 @@ impl GpuSceneCache {
                 dag_asset_id: None,
                 backface_cullable,
             },
-        );
-        self.world.mesh_edits = self.world.mesh_edits.wrapping_add(1);
-        if mesh.cpu_retention() == engine_assets::MeshCpuRetention::ReleaseAfterGpuUpload {
-            self.world
-                .pending_cold_mesh_release
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(self.world.meshes[&key].draw_info())
+            GpuMeshTableEntry {
+                vertex_bda: v_bda,
+                skin_verts_bda: s_bda,
+                index_bda: i_bda,
+                cluster_asset_bda: 0,
+                mesh_flags: idx_flag,
+                index_count: count,
+            },
+        ))
     }
 
-    /// Compact cold CPU geometry arrays on static resident meshes opted into
-    /// [`engine_assets::MeshCpuRetention::ReleaseAfterGpuUpload`].
-    /// When `ray_tracing_active` is true, waits until the mesh's static BLAS is resident in
-    /// `RayScene` before releasing CPU geometry so lazy RT builds never lose source vertices.
-    pub fn release_cold_mesh_cpu_geometry(
-        &self,
+    /// Compact disk-backed DAGs after upload and any pending static BLAS builds.
+    pub(crate) fn release_cold_mesh_cpu_geometry(
+        &mut self,
         assets: &AssetRegistry,
         ray_tracing_active: bool,
-    ) -> usize {
-        if !self
-            .world
-            .pending_cold_mesh_release
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return 0;
+    ) {
+        let world = &mut self.world;
+        if world.pending_cold_mesh_release.is_empty() {
+            return;
         }
-        let mut freed = 0usize;
-        let mut still_pending = false;
-        for &(id, _, _) in self.world.meshes.keys() {
-            let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
-                continue;
-            };
-            if mesh.cpu_retention() != engine_assets::MeshCpuRetention::ReleaseAfterGpuUpload
-                || mesh.is_cpu_geometry_released()
+        world.pending_cold_mesh_release.retain(|&id, uploaded| {
+            if !world.asset_dag_id.contains_key(&id)
+                || world.meshes.contains_key(&(id, false, false))
+                || uploaded.strong_count() == 0
             {
-                continue;
+                return false;
             }
-            if ray_tracing_active
-                && !self.world.asset_dag_id.contains_key(&id)
-                && !self.world.rays.has_static_blas(id)
-            {
-                still_pending = true;
-                continue;
+            if ray_tracing_active && !world.rays.has_static_blas(id) {
+                return true;
             }
-            freed += assets.release_mesh_cpu_geometry(id);
-        }
-        if !still_pending {
-            self.world
-                .pending_cold_mesh_release
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-        freed
+            if let Some(mesh) = uploaded.upgrade() {
+                assets.release_mesh_cpu_geometry(id, &mesh);
+            }
+            false
+        });
     }
 
     /// Publish per-asset page revisions to the shadow cache and refresh streaming bank BDAs

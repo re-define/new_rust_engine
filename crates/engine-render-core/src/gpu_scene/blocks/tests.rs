@@ -6,11 +6,7 @@ use glam::{Mat4, Vec3};
 fn make_page(id: u32, size: usize) -> Arc<StaticPage> {
     let rows = (0..size)
         .map(|i| {
-            let p = Vec3::new(
-                ((id & !FAST_GEO_PAGE_BIT) * 100 + i as u32) as f32,
-                0.,
-                0.,
-            );
+            let p = Vec3::new(((id & !FAST_GEO_PAGE_BIT) * 100 + i as u32) as f32, 0., 0.);
             StaticRow {
                 model: mat4_to_rows3(Mat4::from_translation(p)),
                 bounds: p.extend(1.).to_array(),

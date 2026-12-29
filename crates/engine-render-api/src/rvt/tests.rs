@@ -183,3 +183,43 @@ fn invalidate_world_rect_evicts_stale_tile_from_lru_cleanly() {
         "LRU must match exact live non-root page count"
     );
 }
+
+#[test]
+fn static_addition_evicts_oldest_dynamic_stamp_and_preserves_other_volume_masks() {
+    use crate::layout::rvt::MAX_STAMPS;
+
+    let mut world = RvtWorld::new();
+    let a = world.register_volume(RvtVolumeDesc::default());
+    let b = world.register_volume(RvtVolumeDesc::default());
+    let make = |x: u32| GpuRvtStamp::grass_trample(a, [x as f32, 0.0], [0.0, 1.0], 1.0, 0.5);
+    for x in 0..MAX_STAMPS {
+        world.add_dynamic_stamp(a, make(x));
+    }
+    world.drain_frame_packet(DVec3::ZERO);
+
+    let mut shared = make(MAX_STAMPS);
+    shared.meta[1] = 3.0;
+    world.add_static_stamp(a, shared);
+    let packet = world.drain_frame_packet(DVec3::ZERO);
+    assert_eq!(packet.stamps.len(), MAX_STAMPS as usize);
+    assert_eq!(packet.stamps[1], make(1));
+    assert_eq!(packet.stamps.last(), Some(&make(MAX_STAMPS - 1)));
+    assert_eq!(
+        packet.dirty_rects,
+        [
+            (a, make(0).world_dirty_rect()),
+            (a, shared.world_dirty_rect()),
+            (b, shared.world_dirty_rect()),
+        ]
+    );
+
+    world.clear_static_stamps(a);
+    let packet = world.drain_frame_packet(DVec3::ZERO);
+    assert_eq!(packet.dirty_rects, [(a, shared.world_dirty_rect())]);
+    shared.meta[1] = 2.0;
+    assert_eq!(packet.stamps[0], shared);
+    world.clear_static_stamps(b);
+    let packet = world.drain_frame_packet(DVec3::ZERO);
+    assert_eq!(packet.stamps[0], make(1));
+    assert_eq!(packet.dirty_rects, [(b, shared.world_dirty_rect())]);
+}

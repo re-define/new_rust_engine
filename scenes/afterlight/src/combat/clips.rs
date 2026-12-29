@@ -1,7 +1,8 @@
 //! Procedural glowing plasma greatsword meshes and 30-fps 15-bone keyframe combat clips.
 
-use engine_assets::{MeshAsset, MeshFlags};
-use engine_uaf::{MotionBank, MotionPose};
+use engine_sim::authoring::{
+    MeshAsset, MeshCpuRetention, MeshFlags, MotionBank, MotionPose, smoothstep,
+};
 use glam::{Quat, Vec2, Vec3};
 // =============================================================================
 
@@ -58,7 +59,7 @@ impl MeshBuilder {
             bake_surface: None,
         };
         mesh.compute_bounds();
-        mesh.set_cpu_retention(engine_assets::MeshCpuRetention::ReleaseAfterGpuUpload);
+        mesh.set_cpu_retention(MeshCpuRetention::ReleaseAfterGpuUpload);
         mesh
     }
 }
@@ -66,13 +67,22 @@ impl MeshBuilder {
 pub(super) fn build_sword_hilt_mesh() -> MeshAsset {
     let mut mb = MeshBuilder::default();
     // Grip handle along Z (-0.24 .. +0.06)
-    mb.push_box(Vec3::new(-0.022, -0.022, -0.24), Vec3::new(0.022, 0.022, 0.06));
+    mb.push_box(
+        Vec3::new(-0.022, -0.022, -0.24),
+        Vec3::new(0.022, 0.022, 0.06),
+    );
     // Pommel cap
-    mb.push_box(Vec3::new(-0.032, -0.032, -0.28), Vec3::new(0.032, 0.032, -0.23));
+    mb.push_box(
+        Vec3::new(-0.032, -0.032, -0.28),
+        Vec3::new(0.032, 0.032, -0.23),
+    );
     // Angular cyber crossguard
     mb.push_box(Vec3::new(-0.032, -0.13, 0.05), Vec3::new(0.032, 0.13, 0.12));
     // Dark metallic spine running partway up the blade
-    mb.push_box(Vec3::new(-0.015, -0.028, 0.11), Vec3::new(0.015, 0.028, 0.95));
+    mb.push_box(
+        Vec3::new(-0.015, -0.028, 0.11),
+        Vec3::new(0.015, 0.028, 0.95),
+    );
     mb.finish("CyberBlade_Hilt", 1.0)
 }
 
@@ -176,8 +186,6 @@ fn deg_quat([x, y, z]: [f32; 3]) -> Quat {
         * Quat::from_rotation_z(z.to_radians())
 }
 
-use engine_core::smoothstep;
-
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [
         a[0] + (b[0] - a[0]) * t,
@@ -192,7 +200,10 @@ fn bake_combat_clip(
     keys: &[BoneFrame],
     ground_vel: Vec2,
 ) -> (Vec<MotionPose>, Vec<Quat>) {
-    let base_hip = bank.poses.first().map_or(Vec3::new(0.0, 0.65, 0.0), |p| p.hip);
+    let base_hip = bank
+        .poses
+        .first()
+        .map_or(Vec3::new(0.0, 0.65, 0.0), |p| p.hip);
     let n_bones = bank.bone_names.len();
     let idx = |name: &str| bank.bank_bone_index(name);
     let b_pelvis = idx("pelvis");

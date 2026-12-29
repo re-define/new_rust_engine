@@ -1,10 +1,52 @@
-//! Compare equal-flux emitters behind the camera with and without visibility
-//! sampling. The receiver is outside every light sphere.
+//! Indirect light transport, cache ownership and secondary emitter sampling.
 use super::*;
 use engine_render_core::{
-    SecondaryRays,
+    RadianceMode, SecondaryRays,
     layout::draw_flags::{WORLD_LIGHT_ANCHORS, WORLD_LIGHT_TAIL},
 };
+
+// Hold the WorldCache layer constant across both transitions. Mega still
+// traces misses in hardware even though its initial lookup is screen-first.
+pub(super) fn check_world_gi_switches(
+    engine: &mut EngineRuntime,
+    camera: &CameraSnapshot,
+    phase: &str,
+) -> Result<()> {
+    for rays in [
+        SecondaryRays::Mega,
+        SecondaryRays::Screen,
+        SecondaryRays::Mega,
+    ] {
+        engine.render_config.options = RenderOptions {
+            rays,
+            indirect: IndirectMode::Gi12,
+            radiance_cache: RadianceMode::World,
+            ..Default::default()
+        };
+        let hardware = rays != SecondaryRays::Screen;
+        for reuse in [false, true] {
+            let result =
+                engine.step_frame(camera.clone(), FrameInput::WARMUP, false, None, phase)?;
+            let graph = result.metrics.rdg.graph.as_ref().unwrap();
+            let reads = |name: &str, prefix: &str| {
+                let pass = graph
+                    .gpu
+                    .nodes
+                    .iter()
+                    .find(|p| p.name == name && !p.skipped)
+                    .unwrap_or_else(|| panic!("missing {name} in {rays:?}"));
+                pass.reads.iter().any(|label| label.starts_with(prefix))
+            };
+            for pass in ["TraceWorldCache", "GiTraceBounces"] {
+                assert_eq!(reads(pass, "sky_prefilter [I"), hardware, "{pass} {rays:?}");
+            }
+            assert_eq!(reads("Gi12Resolve", "sky_sh_buf [B"), hardware, "{rays:?}");
+            assert_eq!(reads("Gi12Resolve", "GiPixels"), reuse, "{rays:?}");
+            assert_eq!(reads("GiScheduleRays", "GiAtlas"), reuse, "{rays:?}");
+        }
+    }
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires Vulkan NV clusters and Afterlight assets"]

@@ -177,6 +177,21 @@ impl PageWrites {
         self.slices.insert(key, bytes);
     }
 
+    /// A group buffer has one kind of patch, the physical page link. Fold
+    /// those writes into a new table instead of racing two transfer commands.
+    pub(super) fn merge_initial_links(
+        &mut self,
+        buffer: BufferHandle,
+        groups: &mut [GpuPagedClusterGroup],
+    ) {
+        let addresses = (buffer, 0)..=(buffer, u64::MAX);
+        for ((_, offset), link) in self.words.extract_if(addresses, |_, _| true) {
+            let stride = size_of::<GpuPagedClusterGroup>();
+            debug_assert_eq!(offset as usize % stride, RESIDENT);
+            groups[offset as usize / stride].resident_page_cluster = link;
+        }
+    }
+
     fn patch_flag(&mut self, slot: Slot, offset: usize, value: u32) {
         let base = self.address(slot);
         if let Some(bytes) = self.pages.get_mut(&base) {
@@ -251,7 +266,8 @@ impl PageWrites {
         staging: &mut StagingRingBuffer,
         timeline: u64,
     ) -> Result<Vec<StagingCopyCmd>> {
-        let mut copies = Vec::with_capacity(self.pages.len() + self.slices.len() + self.words.len());
+        let mut copies =
+            Vec::with_capacity(self.pages.len() + self.slices.len() + self.words.len());
         let mut copy = |(dst_buffer, dst_offset), data: &[u8]| -> Result<()> {
             let alloc = staging
                 .allocate_and_write(data, 16)?
@@ -304,11 +320,7 @@ mod tests {
         ];
         let original = (0xf73a << 16) | MESHLET_FLAG_VOXEL_BRICKS | MESHLET_FLAG_STREAMING_LEAF;
         let mesh = |vertex_offset, vertex_count| GpuMeshlet {
-            vertex_off_and_cnt: GpuMeshlet::pack_vertex_off_and_cnt(
-                vertex_offset,
-                vertex_count,
-                0,
-            ),
+            vertex_off_and_cnt: GpuMeshlet::pack_vertex_off_and_cnt(vertex_offset, vertex_count, 0),
             flags: original,
             ..Default::default()
         };

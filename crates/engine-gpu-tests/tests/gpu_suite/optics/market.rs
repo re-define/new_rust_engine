@@ -96,11 +96,9 @@ enum Scenario {
 fn check_neon_floor(scenario: Scenario) -> Result<()> {
     let resample = scenario == Scenario::Reflection;
     let interactive = scenario == Scenario::Interactive;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let path = root.join("scenes/afterlight");
-    let mut scene = packages::catalog()?.open(&path)?;
+    let mut scene = packages::afterlight()?;
     scene.set_camera(serde_json::from_slice(&std::fs::read(
-        path.join("cameras/neon-floor.json"),
+        scene.directory().join("cameras/neon-floor.json"),
     )?)?)?;
     let run = packages::StudioRun {
         size: EXTENT,
@@ -112,7 +110,7 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
         },
         ..Default::default()
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
+    let (mut engine, mut clock) = run.load_offscreen(&scene)?;
     engine.synchronous_streaming = true;
     engine.studio.use_scene_camera = true;
     let view = scene.sample_camera(0.);

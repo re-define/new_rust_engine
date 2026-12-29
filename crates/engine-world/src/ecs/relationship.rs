@@ -75,9 +75,130 @@ pub trait RelationshipTarget: Component + Default {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChildOf(pub EntityId);
 
-/// Automatically maintained list of hierarchy children on a parent entity (`StoragePolicy::Sparse`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Children(pub Vec<EntityId>);
+// Most parents have a handful of direct children. Keep those lists dense and
+// allocate a reverse lookup only when fan-out exceeds four 64-byte cache lines.
+// Never iterate the map: callers observe append order with swap removal.
+const LINEAR_LIMIT: usize = 32;
+
+#[derive(Clone, Debug)]
+enum Sources {
+    Small(Vec<EntityId>),
+    Indexed(Box<IndexedSources>),
+}
+
+#[derive(Clone, Debug)]
+struct IndexedSources {
+    ids: Vec<EntityId>,
+    slots: std::collections::HashMap<EntityId, usize>,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl PartialEq for Sources {
+    fn eq(&self, other: &Self) -> bool {
+        self.ids() == other.ids()
+    }
+}
+
+impl Eq for Sources {}
+
+impl Sources {
+    fn ids(&self) -> &[EntityId] {
+        match self {
+            Self::Small(ids) => ids,
+            Self::Indexed(index) => &index.ids,
+        }
+    }
+
+    fn insert(&mut self, source: EntityId) {
+        match self {
+            Self::Small(ids) => {
+                if ids.contains(&source) {
+                    return;
+                }
+                ids.push(source);
+                if ids.len() > LINEAR_LIMIT {
+                    let slots = ids
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(i, id)| (id, i))
+                        .collect();
+                    *self = Self::Indexed(Box::new(IndexedSources {
+                        ids: std::mem::take(ids),
+                        slots,
+                    }));
+                }
+            }
+            Self::Indexed(index) => {
+                if let std::collections::hash_map::Entry::Vacant(slot) = index.slots.entry(source) {
+                    slot.insert(index.ids.len());
+                    index.ids.push(source);
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, source: EntityId) -> bool {
+        match self {
+            Self::Small(ids) => {
+                let Some(i) = ids.iter().position(|&id| id == source) else {
+                    return false;
+                };
+                ids.swap_remove(i);
+            }
+            Self::Indexed(index) => {
+                let Some(i) = index.slots.remove(&source) else {
+                    return false;
+                };
+                index.ids.swap_remove(i);
+                if let Some(moved) = index.ids.get(i) {
+                    *index.slots.get_mut(moved).unwrap() = i;
+                }
+                // Hysteresis avoids rebuilding the index on repeated boundary crossings.
+                if index.ids.len() <= LINEAR_LIMIT / 2 {
+                    let mut ids = std::mem::take(&mut index.ids);
+                    ids.shrink_to(LINEAR_LIMIT);
+                    *self = Self::Small(ids);
+                }
+            }
+        }
+        true
+    }
+}
+
+// Keep distinct ECS type IDs for hierarchy, socket and pose-source edges.
+macro_rules! inverse_component {
+    ($target:ident, $edge:ty) => {
+        #[doc = concat!("Automatically maintained inverse edges for ", stringify!($edge), ".")]
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        pub struct $target(Sources);
+
+        impl RelationshipTarget for $target {
+            type Relationship = $edge;
+
+            fn add_source(&mut self, source: EntityId) {
+                self.0.insert(source);
+            }
+
+            fn remove_source(&mut self, source: EntityId) -> bool {
+                self.0.remove(source)
+            }
+
+            fn sources(&self) -> &[EntityId] {
+                self.0.ids()
+            }
+        }
+    };
+}
+
+inverse_component!(Children, ChildOf);
+inverse_component!(BoneSocketChildren, BoneSocketAttachment);
+inverse_component!(SkinChildren, SkinComponent);
 
 impl Relationship for ChildOf {
     type Target = Children;
@@ -89,34 +210,6 @@ impl Relationship for ChildOf {
     const ACYCLIC: bool = true;
 }
 
-impl RelationshipTarget for Children {
-    type Relationship = ChildOf;
-
-    fn add_source(&mut self, source: EntityId) {
-        if !self.0.contains(&source) {
-            self.0.push(source);
-        }
-    }
-
-    fn remove_source(&mut self, source: EntityId) -> bool {
-        if let Some(pos) = self.0.iter().position(|&id| id == source) {
-            self.0.swap_remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    #[inline]
-    fn sources(&self) -> &[EntityId] {
-        &self.0
-    }
-}
-
-/// Automatically maintained inverse index of entities socket-attached to a skeleton parent.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BoneSocketChildren(pub Vec<EntityId>);
-
 impl Relationship for BoneSocketAttachment {
     type Target = BoneSocketChildren;
     #[inline]
@@ -127,34 +220,6 @@ impl Relationship for BoneSocketAttachment {
     const ACYCLIC: bool = true;
 }
 
-impl RelationshipTarget for BoneSocketChildren {
-    type Relationship = BoneSocketAttachment;
-
-    fn add_source(&mut self, source: EntityId) {
-        if !self.0.contains(&source) {
-            self.0.push(source);
-        }
-    }
-
-    fn remove_source(&mut self, source: EntityId) -> bool {
-        if let Some(pos) = self.0.iter().position(|&id| id == source) {
-            self.0.swap_remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    #[inline]
-    fn sources(&self) -> &[EntityId] {
-        &self.0
-    }
-}
-
-/// Automatically maintained inverse index of entities sharing `pose_source` via `SkinComponent`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SkinChildren(pub Vec<EntityId>);
-
 impl Relationship for SkinComponent {
     type Target = SkinChildren;
     #[inline]
@@ -163,30 +228,6 @@ impl Relationship for SkinComponent {
     }
     const CASCADE_DESPAWN: bool = false;
     const ACYCLIC: bool = false;
-}
-
-impl RelationshipTarget for SkinChildren {
-    type Relationship = SkinComponent;
-
-    fn add_source(&mut self, source: EntityId) {
-        if !self.0.contains(&source) {
-            self.0.push(source);
-        }
-    }
-
-    fn remove_source(&mut self, source: EntityId) -> bool {
-        if let Some(pos) = self.0.iter().position(|&id| id == source) {
-            self.0.swap_remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    #[inline]
-    fn sources(&self) -> &[EntityId] {
-        &self.0
-    }
 }
 
 /// Returns `true` if attaching `source -> target` via `R` would form a cycle (including self-loop).
@@ -343,8 +384,7 @@ impl World {
             .on_remove(move |world, ctx: HookContext, queue: &mut HookQueue| {
                 if let Some(target_comp) = world.component::<T>(ctx.entity) {
                     let target_id = ctx.entity;
-                    let sources: Vec<EntityId> = target_comp.sources().to_vec();
-                    for source in sources {
+                    for &source in target_comp.sources() {
                         queue.enqueue(move |w| {
                             if !w.is_alive(source) {
                                 return;
@@ -415,8 +455,7 @@ impl World {
             .on_remove(|world, ctx: HookContext, queue: &mut HookQueue| {
                 if let Some(target_comp) = world.component::<R::Target>(ctx.entity) {
                     let target_id = ctx.entity;
-                    let sources: Vec<EntityId> = target_comp.sources().to_vec();
-                    for source in sources {
+                    for &source in target_comp.sources() {
                         queue.enqueue(move |w| {
                             if !w.is_alive(source) {
                                 return;

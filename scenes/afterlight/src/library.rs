@@ -1,11 +1,11 @@
 //! Import Blender's prototype libraries once. Every placement shares the same
 //! mesh, wind data, material and set of virtual textures.
 use anyhow::{Context, Result, ensure};
-use engine_assets::{
-    AssetRegistry, MaterialFlags, MeshAsset, MeshFlags, ShadingModel, SkeletonAsset, TextureAsset,
-    gltf_loader::load_image_texture, load_gltf_scene, skin_foliage_mesh_in_bounds,
+use engine_sim::authoring::{
+    AssetHandle, AssetId, AssetRegistry, EntityTags as T, MaterialAsset, MaterialFlags,
+    MaterialGraph, MeshAsset, MeshFlags, OpticalLayers, ShadingModel, SkeletonAsset, TextureAsset,
+    bake_coverage_pair, load_gltf_scene, load_image_texture, skin_foliage_mesh_in_bounds,
 };
-use engine_core::{AssetHandle, AssetId, EntityTags as T};
 use glam::Mat4;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
@@ -15,7 +15,6 @@ use std::{collections::BTreeMap, path::Path};
 pub struct Source {
     horizon: bool,
     wind: bool,
-    indexed: bool,
     cast: bool,
     /// Layered static details may use voxel cuts independently of wind skinning.
     #[serde(default)]
@@ -37,8 +36,8 @@ pub struct Surface {
     surface: Option<String>,
     radiance: Option<[f32; 3]>,
     water: Option<[f32; 4]>,
-    optics: Option<engine_assets::OpticalLayers>,
-    graph: Option<engine_assets::MaterialGraph>,
+    optics: Option<OpticalLayers>,
+    graph: Option<MaterialGraph>,
     parameter: Option<[f32; 4]>,
 }
 
@@ -84,7 +83,7 @@ fn filter_pair(
     };
     let (i, detail) = lookup(&layers.detail)?;
     let (j, backing) = lookup(&layers.backing)?;
-    let variants = engine_assets::bake_coverage_pair(&detail, &backing, layers.pitch)?;
+    let variants = bake_coverage_pair(&detail, &backing, layers.pitch)?;
     for (index, mut mat) in [i, j].into_iter().zip(variants) {
         let key = format!("afterlight/coverage/{name}/{}", mat.name);
         mat.name = key.clone();
@@ -269,7 +268,6 @@ pub fn load(
                 );
                 tags |= T::HAS_SKELETON;
             }
-            let _ = source.indexed;
             if water {
                 tags |= T::TRADITIONAL_MESH;
                 mesh.flags = MeshFlags::WATER;
@@ -279,7 +277,7 @@ pub fn load(
             }
             let paintable = mat.name == "Postal";
             let authored = assets
-                .get(engine_core::AssetHandle::<engine_assets::MaterialAsset>::new(material))
+                .get(AssetHandle::<MaterialAsset>::new(material))
                 .context("missing resolved surface")?;
             mesh.bind_bake_surface(&authored, assets);
             let name = mesh.name.clone();

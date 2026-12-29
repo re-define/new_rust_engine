@@ -1,11 +1,7 @@
 //! Single-source-of-truth Rust <-> Slang GPU struct ABI schema.
 //!
-//! Generates two synchronized artifacts into `OUT_DIR` during build:
-//! 1. `engine_structs.slang` — included by `shaders/core/common.slang` so shaders never hand-copy
-//!    host struct layouts.
-//! 2. `engine_struct_checks.rs` — included by `engine-render-core/src/snapshot.rs`, enforcing
-//!    compile-time `std::mem::size_of` and `std::mem::offset_of!` assertions for every field
-//!    of every shared struct so any host/shader ABI drift fails the build immediately.
+//! For each of the engine, VFX and HUD tables, generate both the Slang declarations
+//! and Rust field-offset / size assertions. Checks are compiled in the owning crate.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -365,11 +361,11 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             ),
         ],
     },
-    // 12. 128-byte global world surface parameters
+    // 12. Global world surface parameters, including the dry palette transform.
     StructSpec {
         slang_name: "GpuWorldSurfaceParams",
         rust_path: "engine_assets::GpuWorldSurfaceParams",
-        expected_size: 128,
+        expected_size: engine_gpu_abi::WORLD_SURFACE_BYTES,
         fields: &[
             F::same("triplanar_scales", T::Float4),
             F::same("coat_altitude", T::Float4),
@@ -379,6 +375,10 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("ground_mask_params", T::Float4),
             F::same("ground_tint_prop_alt", T::Float4),
             F::same("weather_and_globals", T::Float4),
+            F::same("palette_r", T::Float3),
+            F::same("palette_g", T::Float3),
+            F::same("palette_b", T::Float3),
+            F::same("palette_weight", T::F32),
         ],
     },
     // 13. 200-byte per-frame visibility & shading-bin address descriptor
@@ -679,23 +679,47 @@ const VFX_STRUCTS: &[StructSpec] = &[
     },
 ];
 
-/// Generate `engine_structs.slang`, `vfx_structs.slang`, and optionally Rust ABI check files into `out_dir`.
-pub(crate) fn write_engine_structs(
-    out_dir: &Path,
-    emit_core_checks: bool,
-    emit_vfx_checks: bool,
-) {
-    let (slang, checks) = render_struct_table(SHARED_STRUCTS);
-    fs::write(out_dir.join("engine_structs.slang"), slang).expect("write engine_structs.slang");
-    if emit_core_checks {
-        fs::write(out_dir.join("engine_struct_checks.rs"), checks)
-            .expect("write engine_struct_checks.rs");
-    }
-    let (vfx_slang, vfx_checks) = render_struct_table(VFX_STRUCTS);
-    fs::write(out_dir.join("vfx_structs.slang"), vfx_slang).expect("write vfx_structs.slang");
-    if emit_vfx_checks {
-        fs::write(out_dir.join("vfx_struct_checks.rs"), vfx_checks)
-            .expect("write vfx_struct_checks.rs");
+const HUD_STRUCTS: &[StructSpec] = &[
+    StructSpec {
+        slang_name: "GpuHudPrimitive",
+        rust_path: "engine_hud::GpuHudPrimitive",
+        expected_size: 32,
+        fields: &[
+            F::same("x", T::U32),
+            F::same("y", T::U32),
+            F::same("width", T::U32),
+            F::same("height", T::U32),
+            F::same("rgba", T::U32),
+            F::same("mask_lo", T::U32),
+            F::same("mask_hi", T::U32),
+            F::same("glyph_scale", T::U32),
+        ],
+    },
+    StructSpec {
+        slang_name: "GpuHudTile",
+        rust_path: "engine_hud::GpuHudTile",
+        expected_size: 16,
+        fields: &[
+            F::same("x", T::U32),
+            F::same("y", T::U32),
+            F::same("first", T::U32),
+            F::same("count", T::U32),
+        ],
+    },
+];
+
+/// Emit matching headers and assertions together. Each ABI owner includes its own checks.
+pub(crate) fn write_engine_structs(out_dir: &Path) {
+    for (name, table) in [
+        ("engine", SHARED_STRUCTS),
+        ("vfx", VFX_STRUCTS),
+        ("hud", HUD_STRUCTS),
+    ] {
+        let (slang, checks) = render_struct_table(table);
+        fs::write(out_dir.join(format!("{name}_structs.slang")), slang)
+            .expect("write Slang ABI header");
+        fs::write(out_dir.join(format!("{name}_struct_checks.rs")), checks)
+            .expect("write Rust ABI assertions");
     }
 }
 
@@ -792,12 +816,23 @@ mod tests {
         ));
 
         let (vfx_slang, vfx_checks) = render_struct_table(VFX_STRUCTS);
+        let (hud, hud_checks) = render_struct_table(HUD_STRUCTS);
+        assert!(hud.contains("struct GpuHudTile {"));
+        assert!(
+            hud_checks
+                .contains("std::mem::offset_of!(engine_hud::GpuHudPrimitive, glyph_scale) == 28")
+        );
+        assert!(hud_checks.contains("std::mem::size_of::<engine_hud::GpuHudTile>() == 16"));
         assert_eq!(VFX_STRUCTS.len(), 4);
         assert!(vfx_slang.contains("struct GpuVfxParticle {"));
         assert!(vfx_slang.contains("struct GpuVfxEmitterDesc {"));
         assert!(vfx_slang.contains("struct GpuVfxSpawnBatch {"));
         assert!(vfx_slang.contains("struct GpuVfxRibbonQuad {"));
         assert!(vfx_checks.contains("std::mem::size_of::<engine_vfx::GpuVfxParticle>() == 64"));
-        assert!(vfx_checks.contains("std::mem::offset_of!(engine_vfx::GpuVfxEmitterDesc, color_stops) == 128"));
+        assert!(
+            vfx_checks.contains(
+                "std::mem::offset_of!(engine_vfx::GpuVfxEmitterDesc, color_stops) == 128"
+            )
+        );
     }
 }

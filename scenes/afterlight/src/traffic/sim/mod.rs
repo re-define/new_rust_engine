@@ -8,7 +8,7 @@ pub(super) use spawn::{build_initial_segments, register_vehicle_assemblies};
 pub(super) use step::{TrafficSimScratch, step_fleet};
 
 use super::{BLOCK_PITCH_M, Dir, GRID_HALF, LANE_OFFSET_M, junction_xz};
-use engine_core::EntityId;
+use engine_sim::authoring::EntityId;
 use glam::{DVec3, Quat, Vec2, Vec3};
 
 #[derive(Clone, Copy, Debug)]

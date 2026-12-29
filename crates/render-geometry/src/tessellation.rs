@@ -25,6 +25,40 @@ const SPLIT_NAMES_P2: [&str; tess::MAX_PATCH_SPLIT_LEVELS as usize] = [
 ];
 
 impl Geometry<'_> {
+    // All three stages consume the same two lookup buffers. Raster stages additionally
+    // sample the material VT/SVT tables and current frame's RVT atlases.
+    fn tess_inputs(&mut self) -> Vec<(RdgBufferId, RdgBufferUsage)> {
+        let scene = self.scene;
+        let table = &scene.shared.tess_table;
+        let mut buffers = Vec::with_capacity(13);
+        buffers.push(self.compute_camera_read());
+        for buffer in [
+            &scene.world.instances_gpu_buf,
+            &self.fb.skins_gpu_buf,
+            &table.offsets_buf,
+            &table.verts_and_indices_buf,
+        ] {
+            buffers.push((self.gpu.track_buffer(buffer.handle), ComputeStorageRead));
+        }
+        buffers
+    }
+
+    fn tess_surface_reads(
+        &mut self,
+        buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
+    ) -> Vec<RdgImageAccess> {
+        self.scene.material_reads(self.gpu, buffers);
+        let mut images = Vec::new();
+        self.scene.rvt_read_accesses(
+            self.env.frame_slot(),
+            self.gpu,
+            &mut images,
+            buffers,
+            ComputeStorageRead,
+        );
+        images
+    }
+
     fn tess_split_queue(&mut self, phase: Phase) -> Result<(ComputeBuffer, u32)> {
         let cap = phase.choose(
             tess::MAX_CANDIDATE_PATCHES_P1,
@@ -49,7 +83,7 @@ impl Geometry<'_> {
 
     /// Immediate Dice (`max(TessFactors) <= 8`) + `FClusterSplitTask` coarse patch seeding.
     /// In Recovery (Pass 2), first seeds `tess_split_queue_p2` from Pass-1 HZB-occluded patches.
-    pub(super) fn tess_clusters(&mut self, phase: Phase, frame_slot: usize) -> Result<()> {
+    pub(super) fn tess_clusters(&mut self, phase: Phase) -> Result<()> {
         let tess_pipes = crate::pipelines::TessPipelines::get(self.env)?;
         let (split_queue, max_split_patches) = self.tess_split_queue(phase)?;
 
@@ -57,25 +91,13 @@ impl Geometry<'_> {
         // newly-recovered Pass-2 clusters!
         if phase == Phase::Recovery {
             let occluded = self.tess_occluded_patches()?;
-            let (fb, scene) = (self.fb, self.scene);
+            let fb = self.fb;
             let seed_pc = PatchSplitPush {
-                camera_bda: fb.camera_buf.device_address,
-                instances_bda: scene.world.instances_gpu_buf.device_address,
-                materials_bda: scene.world.material_table_buf.device_address,
-                skin_mats_bda: fb.skins_gpu_buf.device_address,
-                soft_tri_p1_bda: fb.cluster_soft_tri_pass1_buf.device_address,
-                soft_tri_p2_bda: fb.cluster_soft_tri_pass2_buf.device_address,
                 split_queue_bda: split_queue.address,
                 occluded_patches_bda: occluded.address,
-                visible_patches_bda: 0,
-                hiz_bda: scene.viewport.targets.hiz_pyramid_buf.device_address,
                 cluster_args_bda: fb.cluster_args_buf.device_address,
-                hiz_width: scene.viewport.targets.hiz_layout.mip0_width,
-                hiz_height: scene.viewport.targets.hiz_layout.mip0_height,
-                hiz_footer_offset: scene.viewport.targets.hiz_layout.footer_offset,
-                level_pass_flags: 1 << 9,
                 max_split_patches,
-                max_visible_patches: 0,
+                ..bytemuck::Zeroable::zeroed()
             };
             let buffers = vec![
                 (occluded.id, ComputeStorageRead),
@@ -116,29 +138,8 @@ impl Geometry<'_> {
             _pad0: 0,
         };
 
-        let mut images: Vec<RdgImageAccess> = Vec::new();
-        let mut buffers = vec![
-            (
-                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(scene.world.material_table_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(fb.skins_gpu_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(scene.shared.tess_table.offsets_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu
-                    .track_buffer(scene.shared.tess_table.verts_and_indices_buf.handle),
-                ComputeStorageRead,
-            ),
+        let mut buffers = self.tess_inputs();
+        buffers.extend([
             (
                 self.gpu.track_buffer(lists.soft_triangles.handle),
                 ComputeStorageRead,
@@ -149,17 +150,12 @@ impl Geometry<'_> {
                 ComputeStorageReadWrite,
             ),
             (
-                self.gpu.track_buffer(scene.viewport.targets.vis64_buf.handle),
+                self.gpu
+                    .track_buffer(scene.viewport.targets.vis64_buf.handle),
                 ComputeAtomicOverlap,
             ),
-        ];
-        scene.rvt_read_accesses(
-            frame_slot,
-            self.gpu,
-            &mut images,
-            &mut buffers,
-            ComputeStorageRead,
-        );
+        ]);
+        let images = self.tess_surface_reads(&mut buffers);
         self.emit_raw(
             phase.choose("ClusterTessRastPass1", "ClusterTessRastPass2"),
             tess_pipes.cluster_tess_rast,
@@ -214,73 +210,60 @@ impl Geometry<'_> {
             [(&fb.cluster_args_buf, ComputeStorageReadWrite)],
         );
 
+        let mut buffers = self.tess_inputs();
+        buffers.extend([
+            (
+                self.gpu.track_buffer(scene.world.material_table_buf.handle),
+                ComputeStorageRead,
+            ),
+            (
+                self.gpu.track_buffer(fb.cluster_soft_tri_pass1_buf.handle),
+                ComputeStorageRead,
+            ),
+            (
+                self.gpu.track_buffer(fb.prev_models_buf.handle),
+                ComputeStorageRead,
+            ),
+            (
+                self.gpu.track_buffer(t.hiz_pyramid_buf.handle),
+                ComputeStorageRead,
+            ),
+            (split_queue.id, ComputeStorageReadWrite),
+            (visible_patches.id, ComputeStorageWrite),
+            (
+                self.gpu.track_buffer(fb.cluster_args_buf.handle),
+                ComputeStorageReadWrite,
+            ),
+        ]);
+        if phase == Phase::Main {
+            buffers.push((occluded.id, ComputeStorageWrite));
+        } else {
+            buffers.push((
+                self.gpu.track_buffer(fb.cluster_soft_tri_pass2_buf.handle),
+                ComputeStorageRead,
+            ));
+        }
         let names = phase.choose(&SPLIT_NAMES_P1, &SPLIT_NAMES_P2);
         let levels = tess::MAX_PATCH_SPLIT_LEVELS;
-        for level in 0..levels {
+        for (level, accesses) in (0..levels).zip(std::iter::repeat_n(buffers, names.len())) {
             let is_last = u32::from(level + 1 == levels);
             let mut pc = base_pc;
             pc.level_pass_flags = level | (is_last << 8) | (phase.bit() << 9);
             let args_word = split_args_base + level * tess::PATCH_SPLIT_ARG_COUNT;
-
-            let mut buffers = vec![
-                (
-                    self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
-                    ComputeStorageRead,
-                ),
-                (
-                    self.gpu.track_buffer(scene.world.material_table_buf.handle),
-                    ComputeStorageRead,
-                ),
-                (
-                    self.gpu.track_buffer(fb.skins_gpu_buf.handle),
-                    ComputeStorageRead,
-                ),
-                (
-                    self.gpu.track_buffer(scene.shared.tess_table.offsets_buf.handle),
-                    ComputeStorageRead,
-                ),
-                (
-                    self.gpu
-                        .track_buffer(scene.shared.tess_table.verts_and_indices_buf.handle),
-                    ComputeStorageRead,
-                ),
-                (
-                    self.gpu.track_buffer(fb.cluster_soft_tri_pass1_buf.handle),
-                    ComputeStorageRead,
-                ),
-                (
-                    self.gpu.track_buffer(t.hiz_pyramid_buf.handle),
-                    ComputeStorageRead,
-                ),
-                (split_queue.id, ComputeStorageReadWrite),
-                (visible_patches.id, ComputeStorageWrite),
-                (
-                    self.gpu.track_buffer(fb.cluster_args_buf.handle),
-                    ComputeStorageReadWrite,
-                ),
-            ];
-            if phase == Phase::Main {
-                buffers.push((occluded.id, ComputeStorageWrite));
-            } else {
-                buffers.push((
-                    self.gpu.track_buffer(fb.cluster_soft_tri_pass2_buf.handle),
-                    ComputeStorageRead,
-                ));
-            }
 
             self.emit_ids(
                 names[level as usize],
                 tess_pipes.tess_patch_split,
                 pc,
                 Indirect(args_word),
-                buffers,
+                accesses,
             );
         }
         Ok(())
     }
 
     /// UE6 `PatchRasterize`: 1 workgroup (64 threads) per visible leaf patch from `VisiblePatches`.
-    pub(super) fn tess_patch_rasterize(&mut self, phase: Phase, frame_slot: usize) -> Result<()> {
+    pub(super) fn tess_patch_rasterize(&mut self, phase: Phase) -> Result<()> {
         let tess_pipes = crate::pipelines::TessPipelines::get(self.env)?;
         let (split_queue, _) = self.tess_split_queue(phase)?;
         let (visible_patches, max_visible_patches) = self.tess_visible_patches(phase)?;
@@ -306,29 +289,8 @@ impl Geometry<'_> {
             max_visible_patches,
         };
 
-        let mut images: Vec<RdgImageAccess> = Vec::new();
-        let mut buffers = vec![
-            (
-                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(scene.world.material_table_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(fb.skins_gpu_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(scene.shared.tess_table.offsets_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu
-                    .track_buffer(scene.shared.tess_table.verts_and_indices_buf.handle),
-                ComputeStorageRead,
-            ),
+        let mut buffers = self.tess_inputs();
+        buffers.extend([
             (
                 self.gpu.track_buffer(fb.cluster_soft_tri_pass1_buf.handle),
                 ComputeStorageRead,
@@ -340,23 +302,18 @@ impl Geometry<'_> {
                 ComputeStorageRead,
             ),
             (
-                self.gpu.track_buffer(scene.viewport.targets.vis64_buf.handle),
+                self.gpu
+                    .track_buffer(scene.viewport.targets.vis64_buf.handle),
                 ComputeAtomicOverlap,
             ),
-        ];
+        ]);
         if phase == Phase::Recovery {
             buffers.push((
                 self.gpu.track_buffer(fb.cluster_soft_tri_pass2_buf.handle),
                 ComputeStorageRead,
             ));
         }
-        scene.rvt_read_accesses(
-            frame_slot,
-            self.gpu,
-            &mut images,
-            &mut buffers,
-            ComputeStorageRead,
-        );
+        let images = self.tess_surface_reads(&mut buffers);
         self.emit_raw(
             phase.choose("TessPatchRasterizePass1", "TessPatchRasterizePass2"),
             tess_pipes.tess_patch_rasterize,

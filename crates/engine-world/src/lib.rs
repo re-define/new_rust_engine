@@ -57,11 +57,11 @@ pub use engine_core::{GameplayTag, GameplayTagContainer, GameplayTagRegistry};
 pub use light::{LightComponent, LightKind};
 pub use scene_graph::{LocalTransform, SceneGraph};
 pub use streaming::{
-    ActivationBand, ChunkBlueprint, ChunkResidency, ChunkSource, ElevatedHorizon,
+    ActivationBand, CellFileInfo, ChunkBlueprint, ChunkResidency, ChunkSource, ElevatedHorizon,
     SimulationDomain, SlowStreamingPolicy, SlowStreamingState, StreamSources, StreamView,
     StreamingConfig, StreamingSource, StreamingStats, SystemActivity, ViewCoverage,
 };
 pub use world::{
     BoneSocketAttachment, EntityLocation, EntitySpawnDesc, MigrationRequest, SimulationOrigins,
-    SpatialChunk, StreamingSources, World,
+    SpatialChunk, SpatialSample, StreamingSources, World,
 };

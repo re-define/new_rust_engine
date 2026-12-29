@@ -30,6 +30,23 @@ impl World {
         true
     }
 
+    /// Components present in the live world, independent of the simulation domains.
+    /// Whole pages owned by staged cells are skipped before touching their columns.
+    /// Sparse pools can mix owners, so their rows need individual residency checks.
+    pub fn query_activated<T: Component>(&self) -> impl Iterator<Item = (EntityId, &T)> {
+        let dense = self
+            .matching_pages(TypeId::of::<T>())
+            .filter(|page| {
+                page.owner
+                    .is_none_or(|c| self.chunk_residency(c) == crate::ChunkResidency::Activated)
+            })
+            .flat_map(|page| page.ids.iter().copied().zip(page.get::<T>().unwrap()));
+        dense.chain(
+            self.query_sparse::<T>()
+                .filter(|&(id, _)| self.is_entity_activated(id)),
+        )
+    }
+
     pub fn query_active<T: Component>(&self) -> impl Iterator<Item = (EntityId, &T)> {
         self.query_domain(crate::SimulationDomain::Any)
     }

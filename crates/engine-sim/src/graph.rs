@@ -128,19 +128,24 @@ impl WorldSystemGraph {
         let compiled = &module.events()[idx];
         match compiled.kind.tick_group() {
             engine_uaf::TickGroup::PrePhysics => {
-                self.graph.constrain(wsys::CharacterQueries::NAME, node_name);
-                self.graph.constrain(node_name, wsys::PhysicsSimulation::NAME);
+                self.graph
+                    .constrain(wsys::CharacterQueries::NAME, node_name);
+                self.graph
+                    .constrain(node_name, wsys::PhysicsSimulation::NAME);
             }
             engine_uaf::TickGroup::StartPhysics => {
                 self.graph.constrain(wsys::BoneQueries::NAME, node_name);
-                self.graph.constrain(node_name, wsys::PhysicsSimulation::NAME);
+                self.graph
+                    .constrain(node_name, wsys::PhysicsSimulation::NAME);
             }
             engine_uaf::TickGroup::DuringPhysics => {
-                self.graph.constrain(wsys::PhysicsSimulation::NAME, node_name);
+                self.graph
+                    .constrain(wsys::PhysicsSimulation::NAME, node_name);
                 self.graph.constrain(node_name, wsys::ExtractSnapshot::NAME);
             }
             engine_uaf::TickGroup::EndPhysics | engine_uaf::TickGroup::PostPhysics => {
-                self.graph.constrain(wsys::PhysicsSimulation::NAME, node_name);
+                self.graph
+                    .constrain(wsys::PhysicsSimulation::NAME, node_name);
                 self.graph.constrain(node_name, wsys::BoneSockets::NAME);
             }
         }
@@ -396,7 +401,8 @@ impl WorldSystemGraph {
         g.edges.push(GraphEdge {
             from: id(wsys::PhysicsSimulation::NAME),
             to: id(wsys::PhysicsReceive::NAME),
-            label: <wprod::PhysicsOutput as engine_core::system_graph::GraphProduct>::NAME.to_owned(),
+            label: <wprod::PhysicsOutput as engine_core::system_graph::GraphProduct>::NAME
+                .to_owned(),
             next_frame: true,
         });
         g.recompute_levels()?;
@@ -462,7 +468,12 @@ impl WorldSystemGraph {
     }
 
     /// Record elapsed milliseconds on node `index` and accumulate into the matching [`FrameTimings`] bucket.
-    pub fn record_node_elapsed(&mut self, index: usize, elapsed_ms: f32, timings: &mut FrameTimings) {
+    pub fn record_node_elapsed(
+        &mut self,
+        index: usize,
+        elapsed_ms: f32,
+        timings: &mut FrameTimings,
+    ) {
         let node = self.graph.task_mut(index);
         node.elapsed = elapsed_ms;
         match node.stage {

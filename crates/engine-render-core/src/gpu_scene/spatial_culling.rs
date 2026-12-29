@@ -582,7 +582,11 @@ mod tests {
         }
 
         assert_eq!(inc.instance_count, fresh.instance_count);
-        let view = CullViewFrustum::from_aabb(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(90.0, 20.0, 90.0), 0);
+        let view = CullViewFrustum::from_aabb(
+            Vec3::new(-10.0, -10.0, -10.0),
+            Vec3::new(90.0, 20.0, 90.0),
+            0,
+        );
         let collect_visible = |idx: &SpatialHashSceneIndex| -> Vec<u32> {
             let mut ids = Vec::new();
             for item in idx.cull_multi_view(&[view]) {

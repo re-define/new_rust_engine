@@ -63,7 +63,7 @@ pub fn add_environment_systems(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("SkyPrefilter")
-            .reads(&[prod::SkyView::NAME])
+            .reads(&[prod::View::NAME, prod::SkyView::NAME])
             .writes(&[prod::SkyPrefilter::NAME]),
         SkyLut::Prefilter,
     );
@@ -259,6 +259,7 @@ fn world_cache(g: &mut RenderSystemGraph) {
     g.add(
         S::new("DirectWorldCache")
             .reads(&[
+                prod::SkySH::NAME,
                 prod::View::NAME,
                 prod::WorldPaths::NAME,
                 prod::WorldReservations::NAME,
@@ -362,11 +363,21 @@ const fn pick<const IRRADIANCE: bool>(r: &'static str, i: &'static str) -> &'sta
     if IRRADIANCE { i } else { r }
 }
 
+pub(super) struct ProbeVolume<const IRRADIANCE: bool>;
+
+impl<const IRRADIANCE: bool> GraphProduct for ProbeVolume<IRRADIANCE> {
+    const NAME: &str = pick::<IRRADIANCE>(prod::RadianceVolume::NAME, prod::IrradianceVolume::NAME);
+    const ASYNC_COMPUTE: bool = if IRRADIANCE {
+        prod::IrradianceVolume::ASYNC_COMPUTE
+    } else {
+        prod::RadianceVolume::ASYNC_COMPUTE
+    };
+}
+
 fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
     struct Specs<const IRRADIANCE: bool>;
     impl<const IRRADIANCE: bool> Specs<IRRADIANCE> {
-        const VOLUME: &str =
-            pick::<IRRADIANCE>(prod::RadianceVolume::NAME, prod::IrradianceVolume::NAME);
+        const VOLUME: &str = ProbeVolume::<IRRADIANCE>::NAME;
         const DEMAND: &str =
             pick::<IRRADIANCE>(prod::RadianceDemand::NAME, prod::IrradianceDemand::NAME);
         const PRIORITIES: &str = pick::<IRRADIANCE>(
@@ -522,6 +533,7 @@ fn gather_probes(g: &mut RenderSystemGraph) {
     g.add(
         S::new("GiTrace")
             .reads(&[
+                prod::SkySH::NAME,
                 prod::View::NAME,
                 prod::HiZ::NAME,
                 prod::CloudDensity::NAME,
@@ -544,6 +556,7 @@ fn gather_probes(g: &mut RenderSystemGraph) {
     g.add(
         S::new("GiBounce")
             .reads(&[
+                prod::SkySH::NAME,
                 prod::View::NAME,
                 prod::CloudDensity::NAME,
                 prod::SkyPrefilter::NAME,
@@ -607,6 +620,8 @@ fn gather_probes(g: &mut RenderSystemGraph) {
     g.add(
         S::new("GiResolve")
             .reads(&[
+                prod::SkySH::NAME,
+                prod::View::NAME,
                 prod::WorldCache::NAME,
                 prod::WorldLightGrid::NAME,
                 prod::GiResources::NAME,
@@ -657,6 +672,7 @@ fn irradiance_field(g: &mut RenderSystemGraph) {
     g.add(
         S::new("IrradianceResolve")
             .reads(&[
+                prod::SkySH::NAME,
                 prod::View::NAME,
                 prod::FieldSamples::NAME,
                 prod::FieldIrradiance::NAME,

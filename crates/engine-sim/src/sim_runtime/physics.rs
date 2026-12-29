@@ -206,8 +206,12 @@ impl SimRuntime {
             self.receive_physics(frame)?;
             self.publish_feedback(frame)?;
             for sample in &self.last_physics_output.bodies {
-                self.world
-                    .set_world_transform(sample.entity, sample.position, sample.rotation, None);
+                self.world.set_world_transform(
+                    sample.entity,
+                    sample.position,
+                    sample.rotation,
+                    None,
+                );
                 self.extraction_cache
                     .display
                     .insert(sample.entity, (sample.position, sample.rotation));

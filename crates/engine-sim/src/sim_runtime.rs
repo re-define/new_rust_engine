@@ -11,10 +11,10 @@ mod physics;
 #[cfg(test)]
 mod tests;
 mod types;
+pub use types::NpcMoverSystem;
 use types::{
     ActorInput, AnimationScratch, ControllerJob, MovementResult, RigBinding, pose_interval,
 };
-pub use types::NpcMoverSystem;
 
 use crate::agent::{
     AgentBehavior, AgentController, AgentMotion, AgentUpdate, AgentView, AnimationEvents,
@@ -349,7 +349,7 @@ impl SimRuntime {
     pub fn agent_ids(&self) -> &[EntityId] {
         self.world
             .resource::<simulation::AgentRoster>()
-            .map_or(&[], |r| r.0.as_slice())
+            .map_or(&[], |r| r.ids())
     }
 
     pub fn npcs(&self) -> impl Iterator<Item = AgentView<'_>> {

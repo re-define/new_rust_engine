@@ -106,10 +106,9 @@ pub struct TransientTargetPool {
     heaps: Vec<Arc<TransientMemoryHeap>>,
     cache: PlacedResourceCache<PlacedImageKey, AllocatedTransient>,
     mem_req_cache: HashMap<ImageReqKey, CachedMemReq>,
-    observed_intervals: HashMap<&'static str, TransientInterval>,
+    pub(in crate::gpu_scene) observed_intervals: HashMap<&'static str, TransientInterval>,
     packed_intervals: HashMap<&'static str, TransientInterval>,
     last_config_hash: u64,
-    last_extend: bool,
     needs_repack: bool,
     epoch: u64,
     pub physical_bytes: u64,
@@ -135,7 +134,6 @@ impl TransientTargetPool {
             observed_intervals: HashMap::new(),
             packed_intervals: HashMap::new(),
             last_config_hash: 0,
-            last_extend: false,
             needs_repack: false,
             epoch: 0,
             physical_bytes: 0,
@@ -156,78 +154,44 @@ impl TransientTargetPool {
         Ok(pool)
     }
 
-    /// Clear cached Pass-level observed intervals when the logical system topology changes.
-    pub fn reset_observed_intervals(&mut self) {
-        self.observed_intervals.clear();
-        self.packed_intervals.clear();
-        self.last_config_hash = 0;
-        self.needs_repack = false;
-    }
-
-    /// Refine transient image heap packing using exact Pass-level intervals observed from
-    /// the compiled `GpuPlan` (monotonically unioned per config hash to guard intermittent passes).
-    #[allow(clippy::too_many_arguments)]
-    pub fn observe_and_repack(
+    /// A configuration switch must discard the *previous* refinement before recording
+    /// any new passes. A different topology also changes the logical descriptor set.
+    pub(in crate::gpu_scene) fn prepare_plan(
         &mut self,
-        device: &Arc<VulkanDevice>,
-        bindless: &BindlessHeap,
-        deletions: &DeferredDeletionQueue,
-        input_extent: [u32; 2],
-        display_extent: [u32; 2],
-        descs: &[TransientImageDesc],
-        base_plan: &TransientLifetimePlan,
-        retire_tl: u64,
+        base: &TransientLifetimePlan,
         config_hash: u64,
-        observed: &ObservedPassLifetimes,
-    ) -> Result<()> {
-        let extend_lifetimes = base_plan.extend_lifetimes;
-        let mode_changed =
-            self.last_config_hash != config_hash || self.last_extend != extend_lifetimes;
-        if mode_changed {
+    ) -> bool {
+        if self.last_config_hash != config_hash {
+            self.needs_repack =
+                self.topology_hash != base.topology_hash || !self.observed_intervals.is_empty();
             self.observed_intervals.clear();
             self.last_config_hash = config_hash;
-            self.last_extend = extend_lifetimes;
-            self.needs_repack = true;
         }
-        if extend_lifetimes {
-            self.needs_repack = false;
-            return Ok(());
-        }
-        for desc in descs {
-            if let Some(&obs) = observed.image_intervals.get(desc.name) {
-                let obs = TransientInterval {
-                    external_output: obs.external_output || desc.external_output,
-                    ..obs
-                };
-                let merged = match self.observed_intervals.get(desc.name).copied() {
-                    Some(prev) => prev.union(obs),
-                    None => obs,
-                };
-                if self.observed_intervals.get(desc.name).copied() != Some(merged) {
-                    self.observed_intervals.insert(desc.name, merged);
-                    if self.packed_intervals.get(desc.name).copied() != Some(merged) {
-                        self.needs_repack = true;
-                    }
-                }
+        self.needs_repack
+    }
+
+    /// Collect observations only. The packet still references the current descriptors
+    /// through readback, parallel recording and queue submission.
+    pub(crate) fn observe(&mut self, observed: &ObservedPassLifetimes) {
+        for item in &self.items {
+            let name = item.name;
+            let Some(&pass) = observed.image_intervals.get(name) else {
+                continue;
+            };
+            let packed = self.packed_intervals[name];
+            let current = TransientInterval {
+                external_output: pass.external_output || packed.external_output,
+                ..pass
+            };
+            let merged = self
+                .observed_intervals
+                .get(name)
+                .map_or(current, |prev| prev.union(current));
+            if self.observed_intervals.get(name).copied() != Some(merged) {
+                self.observed_intervals.insert(name, merged);
+                self.needs_repack |= packed != merged;
             }
         }
-        if !self.needs_repack || self.observed_intervals.is_empty() {
-            return Ok(());
-        }
-        let mut refined = base_plan.clone();
-        refined.pass_image_intervals = self.observed_intervals.clone();
-        self.repack(
-            device,
-            bindless,
-            deletions,
-            input_extent,
-            display_extent,
-            descs,
-            Some(&refined),
-            retire_tl,
-        )?;
-        self.needs_repack = false;
-        Ok(())
     }
 
     /// Repack transient images in place using persistent pooled physical heaps and
@@ -269,7 +233,8 @@ impl TransientTargetPool {
             let (req, pending_img) = if let Some(&cached) = self.mem_req_cache.get(&req_key) {
                 (cached, None)
             } else {
-                let img = TransientImage::color_2d(device, desc.name, ext, desc.format, usage, mips)?;
+                let img =
+                    TransientImage::color_2d(device, desc.name, ext, desc.format, usage, mips)?;
                 let req = CachedMemReq {
                     size: img.size_bytes(),
                     alignment: img.alignment_bytes(),
@@ -448,6 +413,7 @@ impl TransientTargetPool {
             self.packed_intervals.insert(desc.name, spec.interval);
         }
         self.items = items;
+        self.needs_repack = false;
         self.physical_bytes = selected_heaps.iter().map(|h| h.size_bytes).sum();
         self.saved_bytes = packed.unaliased_bytes.saturating_sub(self.physical_bytes);
         self.gantt = gantt;

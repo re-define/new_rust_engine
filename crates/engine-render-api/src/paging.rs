@@ -8,19 +8,17 @@ pub const FEEDBACK_BYTES: usize = (FEEDBACK_SLOTS + 1) * 8;
 pub const FEEDBACK_MASK: u32 = (FEEDBACK_SLOTS - 1) as u32;
 const _: () = assert!(FEEDBACK_SLOTS.is_power_of_two());
 
-/// Decode a retired request table, preserving stable order for equal priorities.
-/// The first pair is reserved for diagnostics, not a page.
+/// Decode a retired request table in descending priority, then ascending key order.
+/// The first pair is reserved for diagnostics. The backing byte slice may be unaligned.
 pub fn read_feedback(bytes: &[u8], requests: &mut Vec<(u32, u32)>) -> u32 {
     requests.clear();
-    let table: &[[u32; 2]] = bytemuck::cast_slice(&bytes[..FEEDBACK_BYTES]);
-    requests.extend(
-        table[1..]
-            .iter()
-            .filter(|p| p[0] != 0)
-            .map(|p| (p[0], p[1])),
-    );
+    let mut table = bytes[..FEEDBACK_BYTES]
+        .chunks_exact(8)
+        .map(bytemuck::pod_read_unaligned::<[u32; 2]>);
+    let [failed, _] = table.next().unwrap();
+    requests.extend(table.filter_map(|[key, priority]| (key != 0).then_some((key, priority))));
     requests.sort_unstable_by_key(|&(key, priority)| (std::cmp::Reverse(priority), key));
-    table[0][0]
+    failed
 }
 
 /// Per-frame limits. Pinned roots take precedence over optional detail.
@@ -151,7 +149,11 @@ mod tests {
         table[300] = [11, 5];
         table[FEEDBACK_SLOTS] = [8, 30];
         let mut out = vec![(1, 1)];
-        assert_eq!(read_feedback(bytemuck::cast_slice(&table), &mut out), 42);
+        // A byte offset into a readback allocation need not align to a u32.
+        let mut words = vec![0u32; FEEDBACK_BYTES / 4 + 1];
+        let buffer = &mut bytemuck::cast_slice_mut::<_, u8>(&mut words)[1..1 + FEEDBACK_BYTES];
+        buffer.copy_from_slice(bytemuck::cast_slice(&table));
+        assert_eq!(read_feedback(buffer, &mut out), 42);
         assert_eq!(out, [(8, 30), (11, 5), (16, 5)]);
     }
 

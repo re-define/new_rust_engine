@@ -63,19 +63,10 @@ pub struct EffectOverrides {
 
 /// Lightweight UI launch options decoupled from `engine-ui` so headless builds
 /// (`--no-default-features`) can parse CLI flags without compiling `gpui`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UiLaunchConfig {
     pub auto_close_after_frames: Option<u64>,
-    pub initial_tab: &'static str,
-}
-
-impl Default for UiLaunchConfig {
-    fn default() -> Self {
-        Self {
-            auto_close_after_frames: None,
-            initial_tab: "chunks",
-        }
-    }
+    pub initial_tab: Option<&'static str>,
 }
 
 #[derive(Clone, Default)]
@@ -85,6 +76,7 @@ pub struct StudioRun {
     pub hour: Option<f32>,
     pub render: engine_render_api::RenderOptions,
     pub debug_view: engine_runtime::telemetry::DebugViewId,
+    pub hud: bool,
     pub overrides: EffectOverrides,
     pub rdg: engine_render_api::RdgDebugConfig,
     #[cfg(feature = "ui")]
@@ -126,6 +118,7 @@ impl StudioRun {
             engine.studio.day_cycle_enabled = false;
         }
         engine.render_config.debug_view = self.debug_view;
+        engine.studio.hud.visible = self.hud;
         engine.studio.environment_controls.debug_view = self.debug_view;
         // Apply explicit CLI effect overrides on top of scene-authored defaults.
         let opts = &mut engine.render_config.options;

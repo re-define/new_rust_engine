@@ -36,6 +36,15 @@ impl RenderSystem for LightGrid {
         use engine_render_core::layout::{LIGHT_GRID, LIGHT_PARENT_WIDTH, LIGHT_PARENTS};
         let fb = env.frame_buffers();
         let grid = rdg.track_buffer(fb.light_grid_buf.handle);
+        let camera = rdg.track_buffer(fb.camera_buf.handle);
+        let lights = rdg.track_buffer(fb.lights_buf.handle);
+        let accesses = |usage| {
+            vec![
+                (camera, RdgBufferUsage::ComputeStorageRead),
+                (lights, RdgBufferUsage::ComputeStorageRead),
+                (grid, usage),
+            ]
+        };
         let pipeline = crate::pipelines::DirectPipelines::get(env)?.light_grid_cull;
         let two_level = env.gpu_scene.world.active_light_count > 128;
         let pc = LightGridPush {
@@ -49,7 +58,7 @@ impl RenderSystem for LightGrid {
                 "ClusteredLightGridParents",
                 RdgQueue::AsyncCompute,
                 vec![],
-                vec![(grid, ComputeStorageWrite)],
+                accesses(ComputeStorageWrite),
                 GpuCommand::compute(
                     pipeline,
                     &LightGridPush {
@@ -70,7 +79,7 @@ impl RenderSystem for LightGrid {
             "ClusteredLightGridCullPass",
             RdgQueue::AsyncCompute,
             vec![],
-            vec![(grid, usage)],
+            accesses(usage),
             GpuCommand::compute(pipeline, &pc, LIGHT_GRID),
             false,
         );

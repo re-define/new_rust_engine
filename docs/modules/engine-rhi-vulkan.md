@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 2 — 渲染硬件接口与图编译层（Modern Vulkan 1.3 Production Backend）
 - **Crate 路径**：`crates/engine-rhi-vulkan`
-- **工作区依赖**：`engine-core`、`engine-rhi`、`engine-telemetry`（外部依赖 `ash 0.38`、`gpu-allocator 0.28`、`raw-window-handle 0.6`、`crossbeam-channel`、`serde`、`serde_json`）。
+- **工作区依赖**：`engine-core`、`engine-rhi`、`engine-telemetry`（外部依赖 `anyhow`、`bytemuck`、`ash 0.38`、`gpu-allocator 0.28`、`raw-window-handle 0.6`、`crossbeam-channel`、`serde`、`serde_json`）。
 
 ---
 
@@ -25,17 +25,22 @@
 crates/engine-rhi-vulkan/src/
 ├── lib.rs                      # 公共导出门面与 MAX_FRAMES_IN_FLIGHT = 2
 ├── device/                     # VulkanDevice (mod.rs)、实例/设备/队列探针 (probe.rs) 与生产 VulkanRhiDevice: RhiDevice 适配器 (rhi_adapter.rs)
-├── batch_pool.rs               # 按 (queue_family, frame_slot) 管理的 Primary CB 与 32 槽 DEVICE_ONLY Event 池
-├── memory.rs & inventory.rs    # 单锁 DeviceMemory (gpu-allocator)、VK_EXT_memory_budget 与 MemoryClass 统计账单
+├── batch_pool.rs               # 按 (queue_family, frame_slot) 管理的 Primary CB 与按实际批次需求增长的 DEVICE_ONLY Event 池
+├── memory.rs & memory/inventory.rs    # 单锁 DeviceMemory (gpu-allocator)、VK_EXT_memory_budget 与 MemoryClass 统计账单
 ├── pipelines.rs                # PipelinePool (Vertex/Task+Mesh, 4B Specialization, 原子重命名磁盘 .vkcache)
 ├── swapchain.rs                # 跨平台 Surface、SDR/HDR10 交换链与 100ms 有界超时 acquire_next_image
 ├── profiler.rs                 # GpuProfiler Isolated/Overlap 双模式与三队列独立时钟原点校准
 ├── resources/                  # GpuBuffer(buffer.rs), GpuImage & TransientMemoryHeap(images.rs), BindlessHeap(bindless.rs), StagingRingBuffer(staging.rs), DeferredDeletionQueue(deletion.rs)
 ├── commands/                   # WorkerCommandPools 无锁二维池、SecondaryRecorder 与 ImmediateCommands
-├── convert.rs & barriers.rs    # RHI <-> ash::vk 映射与 Sync2 全局单 VkMemoryBarrier2 折叠器
-├── rhi_thread/                 # 独立提交线程（含 into_swapchain 优雅回收活体交换链以支持无闪烁场景热切换）、4-Timeline 同步状态机、双路径纹理上传、状态去重与 Present
+├── convert.rs & convert/barriers.rs    # RHI <-> ash::vk 映射与 Sync2 全局单 VkMemoryBarrier2 折叠器
+├── rhi_thread.rs & rhi_thread/ # 独立提交线程与帧生命周期
+│   ├── frame_slot.rs           # FrameSlot、FrameTimelines 与多队列联合等待
+│   ├── submit.rs               # 四条时间线提交与 GPU 排空
+│   ├── record.rs & uploads.rs  # 批次命令录制与纹理上传
+│   ├── present.rs              # 交换链重建、获取、拷贝与呈现
+│   └── tests.rs                # 分配回绕、跨队列提交与在途帧回归
 ├── validation/                 # ResourceValidation 代际资源存活账本、BDA 区间树、audit_pass 预折叠校验、别名与 BC 块边界逐帧审计
-├── ray_tracing.rs              # VK_KHR_acceleration_structure RayBottomLevel 与 64B RayInstance
+├── ray_tracing.rs              # VK_KHR_acceleration_structure 设备探测、KhrBlasIndices、KhrBlas 与构建和更新命令
 ├── mega/                       # VK_NV_cluster_acceleration_structure rev 4 全原语 (abi/build) + VK_NV_partitioned_acceleration_structure rev 1 (ptlas.rs) 与 RayTopLevel
 └── vulkan_interop.rs           # 供 render-ngx 原生 SDK 使用的窄原始句柄桥接层
 ```
@@ -52,6 +57,9 @@ crates/engine-rhi-vulkan/src/
   2. `compute_timeline` 与 `transfer_timeline` 承担异步队列向其他队列的通知；
   3. 当一帧包含多个 Graphics 批次并在帧中段向 `AsyncCompute` 或 `Transfer` 分叉（Fork）时，**中间 Graphics 批次绝不提前 Signal `graphics_timeline`**，而是递增并 Signal `RhiThread` 专有的第 4 个时间线信号量 **`fork_timeline`**，严防 CPU 侧误判整帧提前完结而销毁后半帧仍在使用的资源。
 
+- **帧槽与交换链图像的独立生命周期**。每个 `FrameSlot` 拥有三套命令池、时间戳、图像可用信号量和上次提交的三条时间线目标。复用该槽或同步提交时通过一次 `vkWaitSemaphores` 等待三条时间线，未参与的队列目标为零。刷新时汇总各队列最大目标，待完成后按图形时间线顺序解析时间戳。`VulkanDevice::completed_graphics_timeline` 返回 `Result<u64>`，查询失败时向调用者报告错误，避免回收逻辑把失败解释成已完成帧。
+- **呈现与重建**。每个 `SwapchainImage` 独占一个呈现完成信号量，随该代交换链共同释放。窗口最小化时暂停呈现，单次获取图像最多等 100 ms，遇到 `ERROR_OUT_OF_DATE_KHR` 最多立即重建并重试一次。重建时先等待旧队列空闲，调用 Vulkan 创建函数后统一回收已退役的旧交换链。新图像枚举或信号量创建失败时释放部分构建的资源，设备丢失、表面丢失和分配错误向上返回。
+
 ### 3.2 全局唯一 `BindlessHeap` + 64-bit BDA 管线布局
 
 全引擎所有 Graphics 与 Compute 管线共享同一个 `VkPipelineLayout`：
@@ -62,9 +70,10 @@ crates/engine-rhi-vulkan/src/
   - `Binding 2`：`SAMPLER[64]`（固定预绑 4 个全局采样器：`0 = Linear+Repeat+8xAniso`、`1 = Nearest+Clamp`、`2 = Linear+Clamp+8xAniso` [SVT 带边框图集专用]、`3 = Linear+Clamp`）。
 - **共享模式与硬件 DCC 保护**：所有 `GpuBuffer` 强制开启 `SHADER_DEVICE_ADDRESS` 与跨唯一队列族 `CONCURRENT`；非深度采样/存储图像开启 `CONCURRENT`，**唯独 Depth/Stencil 图像强制保持 `EXCLUSIVE`** 以保留 GPU 硬件 Hi-Z / Delta Depth Compression 压缩率。
 
-### 3.3 单调无回绕 `StagingRingBuffer` 与双路径图像上传
+### 3.3 单调游标的 `StagingRingBuffer` 与双路径图像上传
 
-- **`StagingRingBuffer`**：维护永不取模回绕的单调 `u64` `head` 与 `tail` 游标（仅在计算物理地址 `aligned_head % capacity` 时取模，彻底消除 `head == tail` 满/空二义性）；尾部跨界自动垫高至下一环起点，空间不足时无阻塞返回 `Ok(None)` 交由流式系统背压节流。
+- **`StagingRingBuffer`** 保留单调 `u64` 的 `head` 和 `tail` 游标。先取 `head % capacity` 再对齐物理偏移，剩余连续空间不足时回绕。空环可以立即回收本次对齐和跨界产生的空隙，从任意空闲位置都能写入整环大小的单个请求。活跃数据仍受时间线保护，可用空间不足时返回 `Ok(None)`。同一个图形时间线目标的多次提交合并到最后一个游标，回收时对有序目标二分查找。
+- `stage_required` 用于已发布地址的网格和 DAG 元数据。环空间不足时单独分配上传缓冲，交给 `DeferredDeletionQueue` 在同一帧目标值之后回收。可延期的几何页和纹理请求仍受预算限制。真机测试填满环后再提交第二笔必需数据，检查传输源不同、时间线未到时不可回收，并直接读回第二个目的缓冲。
 - **Transfer / Graphics 双路径纹理上传**：全新图像（`old_layout == Undefined`）走 `transfer_queue` 异步 DMA 并在首个 Graphics 批次序言完成 `SHADER_READ_ONLY_OPTIMAL` 收尾转换；常驻图集原地瓦片更新（如 SVT 物理页写入）直接在首个 Graphics 批次序言等待上帧时间线后原地拷贝，杜绝异步 DMA 并发写正在被上帧采样的图集。
 
 ### 3.4 Sync2 全局内存屏障折叠（`convert/barriers.rs`）
@@ -75,7 +84,20 @@ crates/engine-rhi-vulkan/src/
 
 - 手写 `VK_NV_cluster_acceleration_structure` (rev 4, 基址 `1_000_569_000`) 完整间接构建描述符：`TriangleClusterInfo` (`op = 2`, **64 B**)、`Template` (`op = 3`, **72 B**)、`Instantiate` (`op = 4`, **32 B**)、`Bottom` (`op = 1`, **16 B**)、`MoveObjectsInfo` (`op = 0`, **8 B**)，通过 `NvIndirectBuild` 完整支持 `IMPLICIT_DESTINATIONS` / `EXPLICIT_DESTINATIONS`、紧缩搬移 `MOVE_OBJECTS`、自定义 32-bit `clusterID` 与 GPU 间接 `count_address`。
 - 手写 `VK_NV_partitioned_acceleration_structure` (rev 1, 基址 `1_000_570_000`) 设备探针与 `PtlasTopLevel`（`PtlasIndirectCommand` **24 B**、`PtlasWriteInstance` **104 B**、`PTLAS_PARTITION_GLOBAL = u32::MAX`），通过 `prepare_indirect_from` 同时支持单缓冲原地增量更新（`src_as = dst_as`）与双缓冲异地 Ping-Pong 更新（`src_as = prev -> dst_as = cur`），其 `address` 直接由 `RayQuery` 零改动消费。
+- 渲染核心按需扩大 **PTLAS 容量**，峰值为 131,072 个静态槽与 65,536 个动态槽，共 196,608 个实例。静态实例可以集中在同一个空间分区，单分区上限随静态配额增长。首次分配或扩容前，`PtlasDevice::build_sizes` 按 [Vulkan VUID-10535](https://docs.vulkan.org/refpages/latest/refpages/source/VkPartitionedAccelerationStructureInstancesInputNV.html) 校验 `partition_count + max_instance_in_global_partition <= maxPartitionCount`。峰值配置要求设备的 `maxPartitionCount` 至少为 256 + 65,536 = 65,792。已有缓冲容量足够时直接复用。
+- 运行 `cargo test -p engine-rhi-vulkan ptlas_ -- --nocapture` 可在支持 PTLAS 的设备上通过 [Vulkan 显存需求查询](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetPartitionedAccelerationStructuresBuildSizesNV.html) 对比原始容量、仅扩大总容量、同时扩大总容量和单分区容量时的存储与临时缓冲需求。探针不为这三组配置分配显存。支持 NV CLAS 的设备还会在小规模 PTLAS 上验证初建、原地更新和异地更新后均能读回最高静态槽 ID `196607`。
 - 所有静态与变形（蒙皮/风场）MegaGeometry 簇构建、模板编译、实例化与 Cluster-BLAS 组装统一通过零冗余 `NvIndirectBuild` 执行；`RayTopLevel::prepare_from_gpu_buffer` 为非 PTLAS 硬件保留 GPU 压紧 `RayInstance` 直驱与 `ALLOW_UPDATE` 跨帧 TLAS Refit 回退。
+- [NV 簇构建](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBuildClusterAccelerationStructureIndirectNV.html) 的 `srcInfosArray` 与 [NV 分区构建](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBuildPartitionedAccelerationStructuresNV.html) 的 `srcInfos` 连同各自的 `srcInfosCount`，必须在 `ACCELERATION_STRUCTURE_BUILD_KHR` 阶段按 `INDIRECT_COMMAND_READ` 读取。临时区使用加速结构读写访问，结果使用加速结构写访问。[簇命令结构](https://docs.vulkan.org/refpages/latest/refpages/source/VkClusterAccelerationStructureCommandsInfoNV.html) 的 `dstAddressesArray` 在隐式目标模式下输出地址，在显式搬移模式下提供目标地址。
+
+### 3.6 标准 KHR 三角形 BLAS 与姿态共享（`ray_tracing.rs`）
+
+- 静态网格用 `KhrBlas::build_static(device, positions, indices, opaque)` 上传三角形并按 `PREFER_FAST_TRACE` 构建。首次构建所需的临时缓冲可由 `take_static_scratch` 交给时间线退役队列。
+- 动态网格通过 `KhrBlasIndices::new(device, indices)` 上传一份只读 `u32` 索引，校验非空三元组并记录最大索引。`KhrBlasTemplate::new(&indices, vertex_count, opaque)` 按网格及不透明标志创建模板，校验顶点范围并查询一次[驱动要求的构建尺寸](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetAccelerationStructureBuildSizesKHR.html)。每个模板保留一份满足设备对齐要求的临时缓冲，容量覆盖构建和更新两种操作。
+- `KhrBlas::build_dynamic(&template, positions)` 为每份姿态分配独立的顶点与加速结构存储。姿态通过 `Arc` 保留模板中的索引和临时缓冲，最后一个持有者退役后才释放。共享临时缓冲的构建必须分成独立命令，禁止在同一条命令的多个 `pInfos` 中使用重叠区间。[Vulkan 构建与同步约束](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBuildAccelerationStructuresKHR.html)
+- `AccelerationBuild::record` 在每条命令后发出 `ACCELERATION_STRUCTURE_BUILD_KHR` 阶段的加速结构读写屏障。源访问掩码覆盖加速结构读写和传输写入，`SHADER_WRITE` 只用于包含 `COMPUTE_SHADER` 的目标阶段，符合 [Vulkan 同步规则 03909](https://docs.vulkan.org/spec/latest/chapters/synchronization.html#VUID-VkMemoryBarrier2-srcAccessMask-03909)。
+- [RDG](engine-rdg.md) 依次调度构建和光追查询，跨队列依赖由批次信号与等待连接。下一帧的首批工作等待前一帧的 `graphics_timeline`，避免在途提交同时写入模板的临时缓冲。
+- 动态构建启用 `PREFER_FAST_BUILD | ALLOW_UPDATE`。`refit(positions)` 仅更新原顶点数量的坐标，复用原拓扑与不透明标志。表面、顶点和索引缓冲采用 `CpuToGpu` 映射内存（`HOST_VISIBLE | HOST_COHERENT`），调用方须确认前次读取该姿态的提交已完成，才可写入其顶点。
+- 资源校验开启时，`KhrBlasPool::declare` 为本帧使用的动态网格调用一次 `KhrBlasIndices::declare`，仅对实际构建或更新的模板调用 `KhrBlasTemplate::declare`。`KhrBlas::declare` 审计每份 BLAS 的顶点与存储，并包含静态网格的独占索引和未退役的临时缓冲。`KhrBlasBuild::validate` 在提交时另行检查命令引用的设备地址、完整临时缓冲范围和加速结构句柄。
 
 ---
 

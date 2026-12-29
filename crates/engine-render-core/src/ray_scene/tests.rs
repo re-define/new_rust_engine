@@ -6,6 +6,36 @@ use super::static_emit::static_row_transform;
 use super::*;
 
 #[test]
+fn ray_page_tables_read_the_packet_that_contains_both_bank_arrays() {
+    use crate::snapshot::CameraPacket;
+    use bytemuck::Zeroable;
+
+    let packet = CameraPacket::zeroed();
+    let handle = BufferHandle::from_raw(9);
+    let camera = crate::BufferRef::new(handle, std::ptr::from_ref(&packet).addr() as u64);
+    let mut graph = GpuSystemGraph::new();
+    let tables = RayPageTables::bind(&mut graph, camera);
+    let mut reads = Vec::new();
+    let (root, stream) = tables.read(&mut reads);
+
+    assert_eq!(
+        root,
+        std::ptr::from_ref(&packet.root_addresses).addr() as u64
+    );
+    assert_eq!(
+        stream,
+        std::ptr::from_ref(&packet.stream_addresses).addr() as u64
+    );
+    assert_eq!(
+        reads,
+        [(
+            graph.track_buffer(handle),
+            RdgBufferUsage::ComputeStorageRead
+        )]
+    );
+}
+
+#[test]
 fn indirect_blas_tags_and_wind_strength_are_disjoint_and_monotonic() {
     let static_tag = DagBlasPool::encode_indirect_blas(42);
     let deform_tag = DeformedMegaPool::encode_indirect_blas(42);
@@ -13,7 +43,10 @@ fn indirect_blas_tags_and_wind_strength_are_disjoint_and_monotonic() {
     assert_eq!(static_tag & DEFORM_BLAS_TAG_BIT, 0);
     assert_ne!(deform_tag & DEFORM_BLAS_TAG_BIT, 0);
     assert_eq!(deform_tag & DAG_BLAS_TAG_BIT, 0);
-    assert_eq!(DeformedMegaPool::pose_header_bda(0x1000, 3), 0x1000 + 3 * 32);
+    assert_eq!(
+        DeformedMegaPool::pose_header_bda(0x1000, 3),
+        0x1000 + 3 * 32
+    );
 
     assert_eq!(wind_strength(0.0), 1.0);
     assert_eq!(wind_strength(WIND_INNER_M), 1.0);

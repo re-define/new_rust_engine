@@ -25,26 +25,33 @@ fn build() {
         return;
     };
     let crt_static = env::var("CARGO_CFG_TARGET_FEATURE")
-        .unwrap_or_default()
-        .split(',')
-        .any(|f| f == "crt-static");
+        .is_ok_and(|features| features.split(',').any(|f| f == "crt-static"));
     let name = if crt_static {
         "nvsdk_ngx_s"
     } else {
         "nvsdk_ngx_d"
     };
+    // Watch the include directory for transitive headers. A partially installed
+    // SDK must not send a missing directly included header to the C++ compiler.
+    if headers.is_dir() {
+        println!("cargo:rerun-if-changed={}", headers.display());
+    }
     for path in [
-        &headers,
-        &lib.join(format!("{name}.lib")),
-        &vk.join("vulkan/vulkan.h"),
+        headers.join("nvsdk_ngx_helpers_vk.h"),
+        headers.join("nvsdk_ngx_helpers_dlssd_vk.h"),
+        headers.join("nvsdk_ngx_helpers_dlssd_d3d.h"),
+        lib.join(format!("{name}.lib")),
+        vk.join("vulkan/vulkan.h"),
     ] {
-        println!("cargo:rerun-if-changed={}", path.display());
-        if !path.exists() {
+        if !path.is_file() {
             println!(
                 "cargo:warning={} missing. Building without NGX support.",
                 path.display()
             );
             return;
+        }
+        if !path.starts_with(&headers) {
+            println!("cargo:rerun-if-changed={}", path.display());
         }
     }
     cc::Build::new()

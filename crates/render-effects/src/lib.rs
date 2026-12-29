@@ -63,6 +63,8 @@ impl RenderSystem for Atmosphere {
         let pipes = SkyEffectsPipelines::get(env)?;
 
         let vis64_buf = rdg.track_buffer(env.gpu_scene.viewport.targets.vis64_buf.handle);
+        let camera = rdg.track_buffer(fb.camera_buf.handle);
+        let atmosphere = rdg.track_buffer(fb.atmosphere_buf.handle);
         let styl_buf = rdg.track_buffer(fb.stylized_buf.handle);
         let pc = EffectsPush {
             camera_bda: cam_bda,
@@ -84,12 +86,14 @@ impl RenderSystem for Atmosphere {
             RdgImageAccess::all(aer_id, RdgUsage::ShaderSampledRead),
         ];
         env.read_clouds(bb, &mut images);
-        let sh = rdg.track_buffer(sky.sky_sh_handle);
+        let sh = sky.sky_sh_id;
         rdg.add_system(
             "AtmosphereComposite",
             RdgQueue::Graphics,
             images,
             vec![
+                (camera, RdgBufferUsage::ComputeStorageRead),
+                (atmosphere, RdgBufferUsage::ComputeStorageRead),
                 (vis64_buf, RdgBufferUsage::ComputeStorageRead),
                 (sh, RdgBufferUsage::ComputeStorageRead),
                 (styl_buf, RdgBufferUsage::ComputeStorageRead),

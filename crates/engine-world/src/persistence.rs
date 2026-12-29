@@ -7,14 +7,16 @@
 //!
 //! When a chunk unloads and later reloads, `World::prepare_row` automatically:
 //! - skips destroyed authored slots so they stay gone;
-//! - patches mutated authored slots with their persisted transform, tags, and custom state;
-//! - supports full SaveGame binary (`postcard`) and JSON serialization.
+//! - patches surviving authored slots with their persisted transform and tags.
+//!
+//! Gameplay reads opaque bytes through `World::persisted_custom_state`. Save files use `postcard`.
 
 use crate::EntitySpawnDesc;
 use anyhow::Result;
 use engine_core::EntityTags;
 use glam::{DVec3, IVec3, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 /// Identifies which immutable `.wcell` blueprint layer an authored entity came from.
 #[derive(
@@ -87,7 +89,9 @@ impl ChunkDelta {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct WorldPersistenceStore {
-    chunks: HashMap<IVec3, ChunkDelta>,
+    // A staged cell observes its delta by allocation identity. Serde writes only
+    // the wrapped ChunkDelta, so existing save files have the same wire format.
+    chunks: HashMap<IVec3, Arc<ChunkDelta>>,
 }
 
 impl WorldPersistenceStore {
@@ -102,11 +106,21 @@ impl WorldPersistenceStore {
     }
 
     pub fn chunk_delta(&self, coord: IVec3) -> Option<&ChunkDelta> {
-        self.chunks.get(&coord)
+        self.chunks.get(&coord).map(Arc::as_ref)
+    }
+
+    pub(crate) fn watch_delta(&self, coord: IVec3) -> Option<Weak<ChunkDelta>> {
+        self.chunks.get(&coord).map(Arc::downgrade)
+    }
+
+    fn edit_delta(&mut self, coord: IVec3) -> &mut ChunkDelta {
+        // A lone weak observer is detached without cloning the delta. Writes to
+        // another cell never invalidate an in-progress build.
+        Arc::make_mut(self.chunks.entry(coord).or_default())
     }
 
     pub fn mark_destroyed(&mut self, coord: IVec3, slot: AuthoredSlotKey) {
-        let delta = self.chunks.entry(coord).or_default();
+        let delta = self.edit_delta(coord);
         delta.mutated_slots.remove(&slot);
         delta.destroyed_slots.insert(slot);
     }
@@ -123,7 +137,7 @@ impl WorldPersistenceStore {
         slot: AuthoredSlotKey,
         state: PersistedEntityState,
     ) {
-        let delta = self.chunks.entry(coord).or_default();
+        let delta = self.edit_delta(coord);
         delta.destroyed_slots.remove(&slot);
         delta.mutated_slots.insert(slot, state);
     }
@@ -142,9 +156,7 @@ impl WorldPersistenceStore {
         desc: EntitySpawnDesc,
         custom_state: Vec<u8>,
     ) {
-        self.chunks
-            .entry(coord)
-            .or_default()
+        self.edit_delta(coord)
             .runtime_entities
             .push(PersistedRuntimeEntity { desc, custom_state });
     }
@@ -174,6 +186,75 @@ impl WorldPersistenceStore {
 mod tests {
     use super::*;
     use crate::{ChunkBlueprint, EntitySpawnDesc, StreamSources, World};
+
+    #[test]
+    fn promoted_authored_state_cannot_target_a_replaced_blueprint() -> Result<()> {
+        let mut w = World::new(Default::default(), 1)?;
+        let bp = ChunkBlueprint {
+            detail_entities: vec![EntitySpawnDesc {
+                name: "crate".into(),
+                tags: EntityTags::MOVABLE,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        w.register_chunk_blueprint(bp.clone());
+        w.update_streaming(DVec3::ZERO)?;
+        let id = w.query::<crate::NameComponent>().next().unwrap().0;
+        let key = w.authored_slot_key(id).unwrap();
+        let pos = DVec3::X * (f64::from(w.config().chunk_size_m) + 30.);
+        w.set_world_transform(id, pos, Quat::IDENTITY, None);
+        assert_eq!(w.migrate_dirty()?, 1);
+        assert_eq!(w.authored_cell(id), None);
+        assert_eq!(w.authored_slot_key(id), Some(key));
+        assert!(w.record_authored_state(id, vec![12]));
+        assert_eq!(w.persisted_custom_state(id), Some([12].as_slice()));
+        w.register_chunk_blueprint(bp);
+        assert!(w.is_alive(id));
+        assert_eq!(w.authored_slot_key(id), None);
+        assert!(!w.record_authored_destroyed(id));
+        assert!(!w.persistence().is_destroyed(key.0, key.1));
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_render_flags_follow_live_components_instead_of_spatial_tags() -> Result<()> {
+        use crate::{ClusterGeometryComponent, GeometryMode, MeshComponent, ShadowComponent};
+        let mut w = World::new(Default::default(), 1)?;
+        w.register_chunk_blueprint(ChunkBlueprint {
+            detail_entities: vec![EntitySpawnDesc {
+                mesh: engine_core::AssetId(23),
+                tags: EntityTags::VISIBLE | EntityTags::CAST_SHADOW | EntityTags::CLUSTER_LOD,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        w.update_streaming(DVec3::ZERO)?;
+        for visible in [true, false] {
+            let id = w.query::<MeshComponent>().next().unwrap().0;
+            assert!(w.set_visible(id, visible));
+            w.component_mut::<ShadowComponent>(id).unwrap().cast = visible;
+            let mode = if visible {
+                GeometryMode::ClusterLod
+            } else {
+                GeometryMode::Traditional
+            };
+            w.component_mut::<ClusterGeometryComponent>(id)
+                .unwrap()
+                .mode = mode;
+            assert!(w.record_authored_state(id, vec![1]));
+            w.unload_chunk(IVec3::ZERO);
+            w.update_streaming(DVec3::ZERO)?;
+            let id = w.query::<MeshComponent>().next().unwrap().0;
+            assert_eq!(w.is_visible(id), visible);
+            assert_eq!(w.component::<ShadowComponent>(id).unwrap().cast, visible);
+            assert_eq!(
+                w.component::<ClusterGeometryComponent>(id).unwrap().mode,
+                mode
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn persistence_deltas_survive_chunk_unload_reload_and_savegame_roundtrip() -> Result<()> {

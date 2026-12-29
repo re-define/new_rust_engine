@@ -2,9 +2,14 @@
 
 use super::MeshAcc;
 use crate::det_rand;
-use engine_assets::{MeshAsset, MeshFlags};
+use engine_sim::authoring::{MeshAsset, MeshFlags};
 use glam::Vec3;
 use std::f32::consts::{PI, TAU};
+
+pub(crate) fn clothesline_point(pole_top: Vec3, anchor: Vec3, t: f32) -> Vec3 {
+    let sag = 4.0 * t * (1.0 - t) * 0.42;
+    pole_top.lerp(anchor, t) - Vec3::Y * sag
+}
 
 /// Tilted wooden clothesline pole + catenary rope connecting left meadow to Diving Bell collar.
 pub fn build_clothesline_pole_and_rope_mesh(pole_top: Vec3, anchor: Vec3) -> MeshAsset {
@@ -18,10 +23,7 @@ pub fn build_clothesline_pole_and_rope_mesh(pole_top: Vec3, anchor: Vec3) -> Mes
         5,
     );
     let segs = 12u32;
-    let rope_pt = |t: f32| -> Vec3 {
-        let sag = 4.0 * t * (1.0 - t) * 0.42;
-        pole_top.lerp(anchor, t) - Vec3::Y * sag
-    };
+    let rope_pt = |t| clothesline_point(pole_top, anchor, t);
     for i in 0..segs {
         let t0 = i as f32 / segs as f32;
         let t1 = (i + 1) as f32 / segs as f32;
@@ -35,12 +37,24 @@ pub fn build_garment_mesh(is_pants: bool) -> MeshAsset {
     let mut acc = MeshAcc::default();
     if is_pants {
         acc.push_box(Vec3::new(-0.22, -0.30, -0.03), Vec3::new(0.22, 0.0, 0.03));
-        acc.push_box(Vec3::new(-0.21, -0.82, -0.025), Vec3::new(-0.03, -0.28, 0.025));
-        acc.push_box(Vec3::new(0.03, -0.82, -0.025), Vec3::new(0.21, -0.28, 0.025));
+        acc.push_box(
+            Vec3::new(-0.21, -0.82, -0.025),
+            Vec3::new(-0.03, -0.28, 0.025),
+        );
+        acc.push_box(
+            Vec3::new(0.03, -0.82, -0.025),
+            Vec3::new(0.21, -0.28, 0.025),
+        );
     } else {
         acc.push_box(Vec3::new(-0.24, -0.68, -0.03), Vec3::new(0.24, 0.0, 0.03));
-        acc.push_box(Vec3::new(-0.46, -0.26, -0.025), Vec3::new(-0.22, -0.02, 0.025));
-        acc.push_box(Vec3::new(0.22, -0.26, -0.025), Vec3::new(0.46, -0.02, 0.025));
+        acc.push_box(
+            Vec3::new(-0.46, -0.26, -0.025),
+            Vec3::new(-0.22, -0.02, 0.025),
+        );
+        acc.push_box(
+            Vec3::new(0.22, -0.26, -0.025),
+            Vec3::new(0.46, -0.02, 0.025),
+        );
     }
     acc.finish(if is_pants {
         "Meadow_Garment_Pants"
@@ -75,7 +89,13 @@ pub fn build_sign_plate_mesh(size: f32) -> MeshAsset {
 /// Tilted weathered steel signpost mounting both foreground warning signs.
 pub fn build_sign_post_mesh() -> MeshAsset {
     let mut acc = MeshAcc::default();
-    acc.push_cylinder(Vec3::new(0.0, -0.4, 0.0), Vec3::new(0.0, 2.35, 0.0), 0.048, 0.042, 8);
+    acc.push_cylinder(
+        Vec3::new(0.0, -0.4, 0.0),
+        Vec3::new(0.0, 2.35, 0.0),
+        0.048,
+        0.042,
+        8,
+    );
     acc.finish("Meadow_SignPost")
 }
 
@@ -83,12 +103,48 @@ pub fn build_sign_post_mesh() -> MeshAsset {
 pub fn build_fence_segment_meshes(width: f32, height: f32) -> (MeshAsset, MeshAsset) {
     let mut frame = MeshAcc::default();
     let hw = width * 0.5;
-    frame.push_cylinder(Vec3::new(-hw, -0.35, 0.0), Vec3::new(-hw, height, 0.0), 0.042, 0.038, 6);
-    frame.push_cylinder(Vec3::new(0.0, -0.35, 0.0), Vec3::new(0.0, height - 0.06, 0.05), 0.036, 0.034, 6);
-    frame.push_cylinder(Vec3::new(hw, -0.35, 0.0), Vec3::new(hw, height - 0.14, 0.0), 0.042, 0.038, 6);
-    frame.push_cylinder(Vec3::new(-hw, height - 0.04, 0.0), Vec3::new(0.0, height - 0.10, 0.05), 0.032, 0.032, 6);
-    frame.push_cylinder(Vec3::new(0.0, height - 0.10, 0.05), Vec3::new(hw, height - 0.18, 0.0), 0.032, 0.032, 6);
-    frame.push_cylinder(Vec3::new(-hw, 0.12, 0.0), Vec3::new(hw, 0.08, 0.0), 0.028, 0.028, 6);
+    frame.push_cylinder(
+        Vec3::new(-hw, -0.35, 0.0),
+        Vec3::new(-hw, height, 0.0),
+        0.042,
+        0.038,
+        6,
+    );
+    frame.push_cylinder(
+        Vec3::new(0.0, -0.35, 0.0),
+        Vec3::new(0.0, height - 0.06, 0.05),
+        0.036,
+        0.034,
+        6,
+    );
+    frame.push_cylinder(
+        Vec3::new(hw, -0.35, 0.0),
+        Vec3::new(hw, height - 0.14, 0.0),
+        0.042,
+        0.038,
+        6,
+    );
+    frame.push_cylinder(
+        Vec3::new(-hw, height - 0.04, 0.0),
+        Vec3::new(0.0, height - 0.10, 0.05),
+        0.032,
+        0.032,
+        6,
+    );
+    frame.push_cylinder(
+        Vec3::new(0.0, height - 0.10, 0.05),
+        Vec3::new(hw, height - 0.18, 0.0),
+        0.032,
+        0.032,
+        6,
+    );
+    frame.push_cylinder(
+        Vec3::new(-hw, 0.12, 0.0),
+        Vec3::new(hw, 0.08, 0.0),
+        0.028,
+        0.028,
+        6,
+    );
 
     let mut wire = MeshAcc::default();
     wire.push_quad(
@@ -107,7 +163,10 @@ pub fn build_fence_segment_meshes(width: f32, height: f32) -> (MeshAsset, MeshAs
         [0.0, 0.0],
         [width * 0.55, height * 0.9],
     );
-    (frame.finish("Meadow_FenceFrame"), wire.finish("Meadow_FenceWire"))
+    (
+        frame.finish("Meadow_FenceFrame"),
+        wire.finish("Meadow_FenceWire"),
+    )
 }
 
 /// Watertight smooth-normal stylized boulder (`DAG_ELIGIBLE`) built for crack-free
@@ -226,8 +285,18 @@ pub(crate) fn build_stylized_boulder_mesh(seed_in: u32) -> MeshAsset {
 /// Cute Winter-only Snowman (snow body + crimson scarf + carrot nose/twig arms) & Traveler Backpack!
 pub fn build_winter_snowman_and_backpack_meshes() -> (MeshAsset, MeshAsset, MeshAsset) {
     let mut body = MeshAcc::default();
-    body.push_sphere(Vec3::new(0.0, 0.34, 0.0), Vec3::new(0.38, 0.34, 0.38), 10, 14);
-    body.push_sphere(Vec3::new(0.0, 0.84, 0.0), Vec3::new(0.25, 0.24, 0.25), 10, 14);
+    body.push_sphere(
+        Vec3::new(0.0, 0.34, 0.0),
+        Vec3::new(0.38, 0.34, 0.38),
+        10,
+        14,
+    );
+    body.push_sphere(
+        Vec3::new(0.0, 0.84, 0.0),
+        Vec3::new(0.25, 0.24, 0.25),
+        10,
+        14,
+    );
 
     let mut scarf = MeshAcc::default();
     for s in 0..14 {
@@ -242,7 +311,13 @@ pub fn build_winter_snowman_and_backpack_meshes() -> (MeshAsset, MeshAsset, Mesh
         );
     }
     scarf.push_box(Vec3::new(0.14, 0.36, 0.16), Vec3::new(0.24, 0.64, 0.24));
-    scarf.push_cylinder(Vec3::new(0.0, 0.86, 0.22), Vec3::new(0.0, 0.84, 0.42), 0.042, 0.008, 6);
+    scarf.push_cylinder(
+        Vec3::new(0.0, 0.86, 0.22),
+        Vec3::new(0.0, 0.84, 0.42),
+        0.042,
+        0.008,
+        6,
+    );
 
     let mut pack = MeshAcc::default();
     pack.push_box(Vec3::new(-0.26, 0.0, -0.18), Vec3::new(0.26, 0.64, 0.18));

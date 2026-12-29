@@ -1,5 +1,5 @@
 //! Data-driven scene project folders (`builder: "project"`), local/external asset reference
-//! resolution, live asset import/copy/placement, and manifest scaffolding.
+//! resolution, reference import and authored instance loading, and manifest scaffolding.
 
 use super::{SceneBuilder, SceneClock, SceneRegistry};
 use crate::scene::CelestialFrame;
@@ -8,7 +8,7 @@ use engine_assets::{
     AssetRegistry, GltfSceneData, MaterialAsset, MeshAsset, MeshFlags, ShadingModel, TextureAsset,
     gltf_loader::load_image_texture, load_gltf_scene, primitives,
 };
-use engine_core::{AssetHandle, AssetId, EntityId, EntityTags as T};
+use engine_core::{AssetHandle, AssetId, EntityTags as T};
 use engine_physics::{BodyKind, PhysicsBodySpawn};
 use engine_telemetry::AssetOriginKind;
 use engine_world::{EntitySpawnDesc, LightComponent, World};
@@ -90,33 +90,12 @@ pub enum LoadedProjectAsset {
     },
     Texture {
         handle: AssetHandle<TextureAsset>,
-        /// Auto-created textured showcase material so imported textures can also be placed on a card.
-        preview_material: AssetHandle<MaterialAsset>,
-        preview_mesh: AssetHandle<MeshAsset>,
+        /// Materialized only if an existing manifest instance uses this texture.
+        card: Option<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>,
     },
 }
 
-impl LoadedProjectAsset {
-    pub fn owns_asset_id(&self, id: AssetId) -> bool {
-        match self {
-            Self::Model { scene } => {
-                scene.instances.iter().any(|inst| {
-                    inst.mesh.id == id
-                        || inst.material.id == id
-                        || inst.skeleton.is_some_and(|s| s.id == id)
-                }) || scene.skeletons.iter().any(|s| s.id == id)
-            }
-            Self::Texture {
-                handle,
-                preview_material,
-                preview_mesh,
-            } => handle.id == id || preview_material.id == id || preview_mesh.id == id,
-        }
-    }
-}
-
-/// World resource holding live loaded handles for declared project assets so the Studio UI
-/// can spawn new placements or query manifest bindings at runtime.
+/// Live handles for manifest references, independent of authored scene placements.
 #[derive(Default)]
 pub struct ProjectAssetBindings {
     pub entries: HashMap<String, LoadedProjectAsset>,
@@ -220,8 +199,8 @@ fn clean_lexical(path: &Path) -> PathBuf {
 /// Normalize an asset file path for writing into `scene.json`:
 /// inside `scene_dir` -> clean relative path; outside `scene_dir` -> canonical external path.
 pub fn normalize_manifest_path(path: &Path, scene_dir: &Path) -> PathBuf {
-    let canon_dir = std::fs::canonicalize(scene_dir).unwrap_or_else(|_| clean_lexical(scene_dir));
-    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| clean_lexical(path));
+    let canon_dir = canonicalize_base(scene_dir);
+    let canon_path = canonicalize_base(path);
     if let Ok(rel) = canon_path.strip_prefix(&canon_dir) {
         PathBuf::from(display_path_string(rel))
     } else {
@@ -231,10 +210,7 @@ pub fn normalize_manifest_path(path: &Path, scene_dir: &Path) -> PathBuf {
 
 /// Derive a clean logical asset ID from a file stem (ASCII alphanumerics + `_`).
 pub fn infer_asset_id(path: &Path) -> String {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asset");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("asset");
     let mut out = String::with_capacity(stem.len());
     for ch in stem.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
@@ -251,95 +227,8 @@ pub fn infer_asset_id(path: &Path) -> String {
     }
 }
 
-/// Copy an external asset file into `<scene_dir>/assets/` (returning the scene-relative path).
-/// If the file is already inside `scene_dir`, returns its existing relative path without copying.
-/// For `.gltf` JSON assets, sibling relative `.bin`/image URIs are copied alongside it.
-pub fn copy_asset_into_project(src: &Path, scene_dir: &Path) -> Result<PathBuf> {
-    ensure!(src.is_file(), "asset file does not exist: {}", src.display());
-    let canon_dir = std::fs::canonicalize(scene_dir).unwrap_or_else(|_| clean_lexical(scene_dir));
-    let canon_src = std::fs::canonicalize(src).unwrap_or_else(|_| clean_lexical(src));
-    if let Ok(rel) = canon_src.strip_prefix(&canon_dir) {
-        return Ok(PathBuf::from(display_path_string(rel)));
-    }
-
-    let assets_dir = scene_dir.join("assets");
-    std::fs::create_dir_all(&assets_dir)
-        .with_context(|| format!("create {}", assets_dir.display()))?;
-    let file_name = src
-        .file_name()
-        .context("asset path has no file name")?
-        .to_os_string();
-    let mut dst = assets_dir.join(&file_name);
-    if dst.exists() {
-        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("asset");
-        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
-        for idx in 1u32..1000 {
-            let candidate = if ext.is_empty() {
-                assets_dir.join(format!("{stem}_{idx}"))
-            } else {
-                assets_dir.join(format!("{stem}_{idx}.{ext}"))
-            };
-            if !candidate.exists() {
-                dst = candidate;
-                break;
-            }
-        }
-    }
-    std::fs::copy(src, &dst)
-        .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
-
-    // Copy sibling relative buffer/image URIs referenced by JSON `.gltf` files.
-    if src
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gltf"))
-        && let (Some(src_parent), Ok(raw)) = (src.parent(), std::fs::read(src))
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
-    {
-        for section in ["buffers", "images"] {
-            if let Some(items) = val.get(section).and_then(|v| v.as_array()) {
-                for item in items {
-                    if let Some(uri) = item.get("uri").and_then(|u| u.as_str())
-                        && !uri.starts_with("data:")
-                        && !uri.contains("://")
-                    {
-                        let rel_uri = Path::new(uri);
-                        ensure!(
-                            !rel_uri.is_absolute()
-                                && rel_uri
-                                    .components()
-                                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
-                            "refusing unsafe glTF sibling URI {:?} in {}",
-                            uri,
-                            src.display()
-                        );
-                        let dep_src = src_parent.join(rel_uri);
-                        let dep_dst = assets_dir.join(rel_uri);
-                        if dep_src.is_file() && !dep_dst.exists() {
-                            if let Some(parent) = dep_dst.parent() {
-                                std::fs::create_dir_all(parent).with_context(|| {
-                                    format!("create glTF asset dir {}", parent.display())
-                                })?;
-                            }
-                            std::fs::copy(&dep_src, &dep_dst).with_context(|| {
-                                format!(
-                                    "copy glTF dependency {} -> {}",
-                                    dep_src.display(),
-                                    dep_dst.display()
-                                )
-                            })?;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let rel = dst
-        .strip_prefix(scene_dir)
-        .unwrap_or(&dst);
-    Ok(PathBuf::from(display_path_string(rel)))
-}
+mod import;
+pub use import::copy_asset_into_project;
 
 /// Load one declared [`SceneAssetEntry`] into [`AssetRegistry`] (recording exact source path).
 pub fn load_declared_asset(
@@ -364,8 +253,13 @@ pub fn load_declared_asset(
                 .as_deref()
                 .and_then(ShadingModel::from_name)
                 .unwrap_or(ShadingModel::PBR);
-            let scene = load_gltf_scene(registry, &format!("project::{}", entry.id), &resolved, shading)
-                .with_context(|| format!("load model asset '{}'", entry.id))?;
+            let scene = load_gltf_scene(
+                registry,
+                &format!("project::{}", entry.id),
+                &resolved,
+                shading,
+            )
+            .with_context(|| format!("load model asset '{}'", entry.id))?;
             Ok(LoadedProjectAsset::Model {
                 scene: std::sync::Arc::new(scene),
             })
@@ -374,40 +268,48 @@ pub fn load_declared_asset(
             let key = format!("project::tex::{}", entry.id);
             let handle = load_image_texture(registry, &key, &resolved, entry.srgb)
                 .with_context(|| format!("load texture asset '{}'", entry.id))?;
-            let mat = registry.insert_named_from_path(
-                &format!("project::tex_mat::{}", entry.id),
-                &resolved,
-                MaterialAsset {
-                    name: format!("{}_card", entry.id),
-                    shading: ShadingModel::PBR,
-                    base_color: [1.0, 1.0, 1.0, 1.0],
-                    roughness: 0.45,
-                    metallic: 0.0,
-                    albedo_tex: Some(handle),
-                    flags: engine_assets::MaterialFlags::DOUBLE_SIDED,
-                    ..Default::default()
-                },
-            );
-            let mut quad = primitives::unit_cube();
-            quad.name = format!("{}_card_mesh", entry.id);
-            quad.flags = MeshFlags::DAG_ELIGIBLE;
-            let mesh = registry.insert_named(&format!("project::tex_mesh::{}", entry.id), quad);
-            Ok(LoadedProjectAsset::Texture {
-                handle,
-                preview_material: mat,
-                preview_mesh: mesh,
-            })
+            Ok(LoadedProjectAsset::Texture { handle, card: None })
         }
     }
 }
 
+fn texture_card(
+    registry: &AssetRegistry,
+    id: &str,
+    handle: AssetHandle<TextureAsset>,
+) -> (AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>) {
+    let resolved = registry
+        .record::<TextureAsset>(handle.id)
+        .and_then(|record| record.source_path)
+        .expect("project texture loaded from a registered path");
+    let mat = registry.insert_named_from_path(
+        &format!("project::tex_mat::{}", id),
+        &resolved,
+        MaterialAsset {
+            name: format!("{}_card", id),
+            shading: ShadingModel::PBR,
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            roughness: 0.45,
+            metallic: 0.0,
+            albedo_tex: Some(handle),
+            flags: engine_assets::MaterialFlags::DOUBLE_SIDED,
+            ..Default::default()
+        },
+    );
+    let mut quad = primitives::unit_cube();
+    quad.name = format!("{}_card_mesh", id);
+    quad.flags = MeshFlags::DAG_ELIGIBLE;
+    let mesh = registry.insert_named(&format!("project::tex_mesh::{}", id), quad);
+    (mesh, mat)
+}
+
 /// Spawn world entities for a [`ScenePlacement`] from its [`LoadedProjectAsset`].
-pub fn spawn_placement(
+pub(super) fn spawn_placement(
     world: &mut World,
     assets: &AssetRegistry,
     placement: &ScenePlacement,
-    loaded: &LoadedProjectAsset,
-) -> Result<Vec<EntityId>> {
+    loaded: &mut LoadedProjectAsset,
+) -> Result<()> {
     let base_pos = DVec3::from_array(placement.position);
     let base_rot = Quat::from_euler(
         EulerRot::XYZ,
@@ -421,9 +323,8 @@ pub fn spawn_placement(
         tags |= T::CAST_SHADOW;
     }
 
-    let mut spawned = Vec::new();
     match loaded {
-        LoadedProjectAsset::Model { scene, .. } => {
+        LoadedProjectAsset::Model { scene } => {
             for (idx, inst) in scene.instances.iter().enumerate() {
                 let (s, r, t) = inst.transform.to_scale_rotation_translation();
                 let world_pos = base_pos + (base_rot * (base_scale * t)).as_dvec3();
@@ -438,7 +339,7 @@ pub fn spawn_placement(
                 } else {
                     format!("{}::{}#{}", placement.name, inst.name, idx)
                 };
-                let id = world.spawn(EntitySpawnDesc {
+                world.spawn(EntitySpawnDesc {
                     name,
                     world_position: world_pos,
                     rotation: world_rot,
@@ -450,73 +351,25 @@ pub fn spawn_placement(
                     bounds_radius,
                     ..Default::default()
                 })?;
-                spawned.push(id);
             }
         }
-        LoadedProjectAsset::Texture {
-            preview_material,
-            preview_mesh,
-            ..
-        } => {
-            let id = world.spawn(EntitySpawnDesc {
+        LoadedProjectAsset::Texture { handle, card } => {
+            let (mesh, material) =
+                card.get_or_insert_with(|| texture_card(assets, &placement.asset, *handle));
+            world.spawn(EntitySpawnDesc {
                 name: placement.name.clone(),
                 world_position: base_pos + DVec3::new(0.0, 1.0, 0.0),
                 rotation: base_rot,
                 scale: Vec3::new(base_scale.x * 2.0, base_scale.y * 2.0, base_scale.z * 0.08),
-                mesh: preview_mesh.id,
-                material: preview_material.id,
+                mesh: mesh.id,
+                material: material.id,
                 tags,
                 bounds_radius: 2.0 * base_scale.abs().max_element().max(0.25),
                 ..Default::default()
             })?;
-            spawned.push(id);
         }
     }
-    Ok(spawned)
-}
-
-/// Spawn one standalone mesh asset directly into the live world (e.g. from the Studio Asset Manager).
-pub fn spawn_single_mesh_instance(
-    world: &mut World,
-    assets: &AssetRegistry,
-    mesh_id: AssetId,
-    material_id: Option<AssetId>,
-    name: String,
-    world_position: DVec3,
-) -> Result<EntityId> {
-    let mesh = assets
-        .get(AssetHandle::<MeshAsset>::new(mesh_id))
-        .context("mesh asset not found")?;
-    let mat_id = match material_id {
-        Some(id) if assets.get(AssetHandle::<MaterialAsset>::new(id)).is_some() => id,
-        _ => assets
-            .insert_named(
-                "project::default_placed_mat",
-                MaterialAsset {
-                    name: "StudioPlacedDefault".into(),
-                    base_color: [0.78, 0.80, 0.84, 1.0],
-                    roughness: 0.48,
-                    metallic: 0.05,
-                    ..Default::default()
-                },
-            )
-            .id,
-    };
-    let mut tags = T::VISIBLE | T::PERSISTENT | T::CAST_SHADOW;
-    if mesh.flags.contains(MeshFlags::DAG_ELIGIBLE) {
-        tags |= T::CLUSTER_LOD;
-    }
-    world.spawn(EntitySpawnDesc {
-        name,
-        world_position,
-        rotation: Quat::IDENTITY,
-        scale: Vec3::ONE,
-        mesh: mesh_id,
-        material: mat_id,
-        tags,
-        bounds_radius: mesh.bounds_radius.max(0.5),
-        ..Default::default()
-    })
+    Ok(())
 }
 
 fn sample_project_sky(hour: f32) -> CelestialFrame {
@@ -607,8 +460,7 @@ fn build_generic_project(
         tags: T::PERSISTENT | T::LIGHT,
         rotation: LightComponent::aiming_rotation(-sun_dir),
         light: Some(
-            LightComponent::directional([1.0, 0.96, 0.90], 8.5, 0.55, 0.0)
-                .with_casts_shadows(true),
+            LightComponent::directional([1.0, 0.96, 0.90], 8.5, 0.55, 0.0).with_casts_shadows(true),
         ),
         ..Default::default()
     })?;

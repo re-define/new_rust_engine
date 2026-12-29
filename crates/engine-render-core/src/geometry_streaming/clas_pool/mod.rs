@@ -129,7 +129,9 @@ pub(crate) struct ClasPagePool {
 impl ClasPagePool {
     #[inline]
     pub(crate) fn root_clas_bda(&self) -> u64 {
-        self.root_clas_table.as_ref().map_or(0, |b| b.device_address)
+        self.root_clas_table
+            .as_ref()
+            .map_or(0, |b| b.device_address)
     }
 
     #[inline]

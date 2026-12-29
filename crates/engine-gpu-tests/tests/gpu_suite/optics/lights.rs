@@ -565,10 +565,108 @@ fn glossy_receiver_follows_a_small_light_in_a_crowd() -> Result<()> {
     Ok(())
 }
 
+// Check actual captured buffer accesses, including indirect BDA loads. A clear
+// or a screen-only pass must not acquire the dependencies of a ray hit shader.
+fn assert_frame_reads(nodes: &[engine_core::system_graph::GraphNode]) {
+    // Both fixtures install an indexed receiver. Only the final dispatch in
+    // each Hi-Z chain stores the camera in the pyramid's history footer.
+    for prefix in ["HiZBuildMid_", "HiZBuildFinal_"] {
+        let mut chunks = nodes
+            .iter()
+            .filter(|p| !p.skipped && p.name.starts_with(prefix))
+            .peekable();
+        assert!(chunks.peek().is_some(), "missing {prefix} passes");
+        while let Some(chunk) = chunks.next() {
+            let camera = chunk.reads.iter().any(|s| s.starts_with("camera_buf [B"));
+            assert_eq!(camera, chunks.peek().is_none(), "{}", chunk.name);
+        }
+    }
+    for node in nodes.iter().filter(|p| !p.skipped) {
+        let reads = |label: &str| node.reads.iter().any(|s| s.starts_with(label));
+        let (camera, atmosphere, shadow) = match node.name.as_str() {
+            "AtmosphereComposite" | "HybridReflectionsShade" | "HybridTransmission" => {
+                (true, true, false)
+            }
+            "VisibilityGeometryPass1" | "VisibilityGeometryPass2_Recovered" => {
+                let draws = reads("indirect_main_buf [B") || reads("indirect_pass2_buf [B");
+                (draws, false, false)
+            }
+            "DagBlasSelectClusters"
+            | "DeformSelectClusters"
+            | "GpuCullPass1_FrustumAndPrevHiZ"
+            | "GpuCullPass2_RecoverDisoccluded"
+            | "ClusterInstancesSeedPass"
+            | "ClusterOcclusionPass1"
+            | "ClusterOcclusionPass2_Recover"
+            | "ClusterVisPass1"
+            | "ClusterVisPass2"
+            | "ClusterSoftRastPass1"
+            | "ClusterSoftRastPass2_Recovered"
+            | "BrickSoftRastPass1"
+            | "BrickSoftRastPass2_Recovered"
+            | "ClusterTessRastPass1"
+            | "ClusterTessRastPass2"
+            | "TessPatchRasterizePass1"
+            | "TessPatchRasterizePass2"
+            | "MegaGeometryRayShadows"
+            | "ReflectionClassify"
+            | "HybridReflections"
+            | "ResampledHybridReflections"
+            | "ScreenReflections"
+            | "ResampledScreenReflections"
+            | "TransmissionClassify"
+            | "ScreenTransmission"
+            | "PcgGrid"
+            | "PcgScatter"
+            | "ParticleSimulateAndSplat"
+            | "ParticleComposite"
+            | "NiagaraRenderHDR" => (true, false, false),
+            "VsmAllocatePhysicalPagesPass" => {
+                assert!(reads("vsm_wanted_buf [B"));
+                (false, false, true)
+            }
+            "VsmMarkVisiblePagesPass"
+            | "VsmInvalidateDynamicPass"
+            | "IndexedShadowCull"
+            | "ShadowInstanceSeed"
+            | "ShadowCullClipmapsAndHorizon"
+            | "ShadowRetryRootCut"
+            | "ShadowMaskResolvePass" => (true, false, true),
+            "VsmRasterDirtyPages" | "ShadowDepthPass_Far" => {
+                let draws = reads("cluster_args_buf [B")
+                    || reads("indirect_near_buf [B")
+                    || reads("indirect_far_buf [B");
+                (draws, false, draws && node.name == "VsmRasterDirtyPages")
+            }
+            "TessSeedOccludedPatchesP2"
+            | "TessInitSplitArgsP1"
+            | "TessInitSplitArgsP2"
+            | "ClearVsmWantedBuf"
+            | "ShadowCheckQueues"
+            | "ShadowCheckRootCut"
+            | "ParticleClear"
+            | "ReflectionComposite" => (false, false, false),
+            name if name.starts_with("ClusterBvh") || name.starts_with("TessPatchSplitP") => {
+                (true, false, false)
+            }
+            name if name.starts_with("ShadowBvhLevel") => (true, false, true),
+            _ => continue,
+        };
+        assert_eq!(reads("camera_buf [B"), camera, "{} camera", node.name);
+        assert_eq!(
+            reads("atmosphere_buf [B"),
+            atmosphere,
+            "{} atmosphere",
+            node.name
+        );
+        assert_eq!(reads("vsm_frame_buf [B"), shadow, "{} clipmaps", node.name);
+    }
+}
+
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn consumers_request_the_world_grid_and_vsm_owns_its_clear() -> Result<()> {
-    use engine_render_core::SecondaryRays;
+    use engine_render_core::{PcgMode, SecondaryRays};
     let base = RenderOptions {
         direct: DirectMode::Clustered,
         indirect: IndirectMode::Ibl,
@@ -617,6 +715,8 @@ fn consumers_request_the_world_grid_and_vsm_owns_its_clear() -> Result<()> {
         (
             RenderOptions {
                 shadow: ShadowMode::Vsm,
+                pcg: PcgMode::Scatter,
+                particles: ParticleMode::Fireflies,
                 ..base
             },
             false,
@@ -628,6 +728,13 @@ fn consumers_request_the_world_grid_and_vsm_owns_its_clear() -> Result<()> {
         let result = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
         let graph = result.metrics.rdg.graph.as_ref().unwrap();
         let ran = |name: &str| graph.gpu.nodes.iter().any(|p| p.name == name && !p.skipped);
+        assert_frame_reads(&graph.gpu.nodes);
+        assert!(ran("AtmosphereComposite"));
+        assert!(ran("GpuCullPass1_FrustumAndPrevHiZ") && ran("VisibilityGeometryPass1"));
+        assert_eq!(
+            ran("ScreenReflections"),
+            options.reflections == SurfaceMode::Screen
+        );
         assert_eq!(ran("WorldLightGridReset"), lights, "{options:?}");
         assert_eq!(ran("WorldOccluders"), revisions, "{options:?}");
         let wanted = graph
@@ -639,6 +746,10 @@ fn consumers_request_the_world_grid_and_vsm_owns_its_clear() -> Result<()> {
             let clear = wanted.expect("VSM has to initialize its own request mask");
             assert_eq!(clear.group, "VsmMark");
             assert!(!clear.skipped && ran("VsmMarkVisiblePagesPass"));
+            assert!(ran("VsmAllocatePhysicalPagesPass") && ran("ShadowMaskResolvePass"));
+            assert!(
+                ran("PcgScatter") && ran("ParticleSimulateAndSplat") && ran("ParticleComposite")
+            );
         } else {
             assert!(wanted.is_none());
         }
@@ -765,9 +876,14 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
         let result = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
         let graph = result.metrics.rdg.graph.as_ref().unwrap();
         let ran = |name: &str| graph.gpu.nodes.iter().any(|p| p.name == name && !p.skipped);
+        assert_frame_reads(&graph.gpu.nodes);
+        let hybrid = opts.reflections == SurfaceMode::Hybrid && opts.rays != SecondaryRays::Screen;
+        assert_eq!(ran("HybridReflectionsShade"), hybrid, "{opts:?}");
         assert_eq!(ran("PublishWorldCache"), surface, "{opts:?}");
+        assert_eq!(ran("TraceWorldCache"), surface, "{opts:?}");
         assert_eq!(ran("RadianceMark"), far, "{opts:?}");
         assert_eq!(ran("RadianceTrace"), far, "{opts:?}");
+        assert_eq!(ran("RadianceDecodeHits"), far, "{opts:?}");
         let gather = opts.indirect == IndirectMode::Gi12;
         assert_eq!(ran("Gi12TraceProbes"), gather);
         let field = opts.indirect == IndirectMode::Irradiance;
@@ -775,6 +891,7 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
             "IrradianceMark",
             "IrradianceRelocate",
             "IrradianceTrace",
+            "IrradianceDecodeHits",
             "IrradianceIntegrate",
             "IrradianceOcclusion",
             "IrradianceInterpolate",
@@ -789,19 +906,21 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
             .iter()
             .any(|n| !n.skipped && n.writes.iter().any(|s| s.starts_with("DiffuseExitance ")));
         assert_eq!(produced, surface || far || gather || field);
-        for node in graph.gpu.nodes.iter().filter(|p| {
-            !p.skipped
-                && matches!(
-                    p.name.as_str(),
-                    "TraceWorldCache"
-                        | "RadianceTrace"
-                        | "IrradianceTrace"
-                        | "Gi12TraceProbes"
-                        | "GiTraceBounces"
-                )
-        }) {
-            assert!(node.reads.iter().any(|s| s.starts_with("DiffuseExitance ")));
-            assert!(!node.reads.iter().any(|s| s.starts_with("raw_direct ")));
+        for node in graph.gpu.nodes.iter().filter(|p| !p.skipped) {
+            // The split ray pass only finds hits. Screen lighting is looked up
+            // during decode, while the other consumers sample it directly.
+            let reads_exitance = match node.name.as_str() {
+                "RadianceTrace" | "IrradianceTrace" => false,
+                "TraceWorldCache"
+                | "RadianceDecodeHits"
+                | "IrradianceDecodeHits"
+                | "Gi12TraceProbes"
+                | "GiTraceBounces" => true,
+                _ => continue,
+            };
+            let reads = |label: &str| node.reads.iter().any(|s| s.starts_with(label));
+            assert_eq!(reads("DiffuseExitance "), reads_exitance, "{}", node.name);
+            assert!(!reads("RawDirect "), "{}", node.name);
         }
         let stats = result.metrics.gpu_stream;
         assert_eq!(stats.directional[0] > 0, far, "{opts:?}");
@@ -871,7 +990,7 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
             assert_eq!(stats.directional[8], 0);
         }
     }
-    Ok(())
+    indirect::check_world_gi_switches(&mut e, &cam, phase)
 }
 
 #[test]

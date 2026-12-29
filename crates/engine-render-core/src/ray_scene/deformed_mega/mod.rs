@@ -140,22 +140,27 @@ pub(crate) struct WindRequests {
 }
 
 impl WindRequests {
+    /// Return whether this instance may use the pose. Other, more distant
+    /// instances can share the same phase without qualifying for deformation.
     pub(crate) fn observe(
         &mut self,
         id: AssetId,
         offset: u32,
         previous: u32,
         count: u32,
-        distance: f32,
-    ) {
-        if count == 0 || offset == u32::MAX || !distance.is_finite() || distance >= WIND_OUTER_M {
-            return;
+        distance_sq: f32,
+    ) -> bool {
+        if distance_sq >= WIND_OUTER_M * WIND_OUTER_M {
+            return false;
         }
+        debug_assert!(count > 0 && offset != u32::MAX && distance_sq.is_finite());
+        let distance = distance_sq.sqrt();
         let e = self
             .entries
             .entry((id, offset))
             .or_insert((distance, count, previous));
         e.0 = e.0.min(distance);
+        true
     }
 
     /// Select up to `MAX_WIND_POSES` wind poses within cluster budget.

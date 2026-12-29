@@ -6,11 +6,10 @@ use super::{
 use crate::library;
 use crate::traffic::{Dir, GRID_HALF};
 use anyhow::{Context, Result};
-use engine_assets::{
-    AssemblyPartPlacement, MaterialAsset, MeshAsset, MeshFlags, NaniteAssemblyAsset,
-    NaniteAssemblyPart,
+use engine_sim::authoring::{
+    AssemblyPartPlacement, AssetHandle, AssetId, MaterialAsset, MeshAsset, MeshFlags,
+    NaniteAssemblyAsset, NaniteAssemblyPart,
 };
-use engine_core::{AssetHandle, AssetId};
 use engine_sim::scene::SceneBuilder;
 use glam::{DVec3, Mat4, Vec2};
 use std::collections::HashMap;

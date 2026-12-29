@@ -36,19 +36,16 @@ impl ExtractionCache {
         let mut candidates = 0;
         let mut dir_lights = Vec::new();
         let mut local_lights = Vec::new();
-        for (id, light) in world.query::<engine_world::LightComponent>() {
-            // Staged `Loaded` cells must not contribute lights until promoted to `Activated`.
-            if !world.is_entity_activated(id) {
-                continue;
-            }
-            let Some(row) = world.get_row(id) else {
-                continue;
-            };
-            let (world_pos, rotation) = self
-                .display
-                .get(&id)
-                .copied()
-                .unwrap_or_else(|| (world.world_position(id).unwrap(), row.transform.rot()));
+        for (id, light) in world.query_activated::<engine_world::LightComponent>() {
+            let engine_world::SpatialSample {
+                position: pos,
+                rotation: rot,
+                tags,
+                ..
+            } = world
+                .spatial_sample(id)
+                .expect("live light has a spatial row");
+            let (world_pos, rotation) = self.display.get(&id).copied().unwrap_or((pos, rot));
             candidates += 1;
             let rel_pos = (world_pos - camera.world_pos).as_vec3();
             let infinite = light.kind.is_infinite();
@@ -118,7 +115,7 @@ impl ExtractionCache {
             if light.casts_shadows {
                 shape_params[3] += 2.0;
             }
-            if row.tags.contains(engine_core::EntityTags::MOVABLE) {
+            if tags.contains(engine_core::EntityTags::MOVABLE) {
                 shape_params[3] += 4.0;
             }
             // Upper 21 exact integer bits (bits 3..23) are a stable proposal key.
@@ -151,14 +148,14 @@ impl ExtractionCache {
             if infinite {
                 let caster =
                     matches!(light.kind, LightKind::Directional { .. }) && light.casts_shadows;
-                dir_lights.push((row.id, gpu_l, caster));
+                dir_lights.push((id, gpu_l, caster));
             } else {
                 // Reuse the membership lookup. Entity generation survives
                 // sorting and prevents a recycled index inheriting a light.
                 let previous = self.retained_lights.get(&id).copied();
                 let keep = if previous.is_some() { 1.15 } else { 1. };
                 local_lights.push((
-                    row.id,
+                    id,
                     gpu_l,
                     keep * contribution(&gpu_l, rel_pos, reach),
                     previous,
@@ -173,7 +170,8 @@ impl ExtractionCache {
                 }
                 let rel_pos = (DVec3::from_array(dl.position) - camera.world_pos).as_vec3();
                 let reach = dl.range;
-                let in_view = view.intersects(rel_pos, reach.max(0.1), LIGHT_GRID_FAR_METRES as f32);
+                let in_view =
+                    view.intersects(rel_pos, reach.max(0.1), LIGHT_GRID_FAR_METRES as f32);
                 let nearby = (rel_pos.abs() - half).max(Vec3::ZERO).length_squared()
                     <= (reach + WORLD_LIGHT_CELL as f32).powi(2);
                 if !in_view && !nearby {
@@ -181,10 +179,20 @@ impl ExtractionCache {
                 }
                 candidates += 1;
                 // Bit 2 (`4.0`) = `LIGHT_FLAG_MOVABLE` so VFX flashes never wipe static GI/Cache history.
-                let key = ((0x7F00_0000u32 ^ (vi as u32).wrapping_mul(0x9e37_79b9)) & 0x1fffff) << 3;
+                let key =
+                    ((0x7F00_0000u32 ^ (vi as u32).wrapping_mul(0x9e37_79b9)) & 0x1fffff) << 3;
                 let gpu_l = GpuLight {
                     pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, reach],
-                    dir_and_type: [0.0, -1.0, 0.0, LightKind::Point { range: reach, radius: dl.radius }.type_code() as f32],
+                    dir_and_type: [
+                        0.0,
+                        -1.0,
+                        0.0,
+                        LightKind::Point {
+                            range: reach,
+                            radius: dl.radius,
+                        }
+                        .type_code() as f32,
+                    ],
                     color_and_power: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
                     shape_params: [dl.radius.max(0.05), 0.0, 0.0, 4.0 + key as f32],
                 };

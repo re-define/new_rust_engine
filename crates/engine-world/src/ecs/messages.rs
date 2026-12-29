@@ -346,10 +346,6 @@ impl ObserverRegistry {
         }
     }
 
-    pub(crate) fn pop_pending(&mut self) -> Option<(TypeId, Box<dyn Any + Send + Sync>)> {
-        self.pending.pop_front()
-    }
-
     pub(crate) fn callbacks(&self, ty: TypeId) -> Option<Vec<ErasedObserverFn>> {
         self.by_event
             .get(&ty)
@@ -434,8 +430,9 @@ impl World {
         self.observers.enqueue(event);
     }
 
-    pub(crate) fn flush_observers_inner(&mut self) {
-        while let Some((ty, boxed)) = self.observers.pop_pending() {
+    pub(crate) fn flush_observer_wave(&mut self) {
+        for _ in 0..self.observers.pending.len() {
+            let (ty, boxed) = self.observers.pending.pop_front().unwrap();
             let Some(callbacks) = self.observers.callbacks(ty) else {
                 continue;
             };

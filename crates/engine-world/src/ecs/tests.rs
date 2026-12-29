@@ -3,11 +3,24 @@ use crate::{ChunkBlueprint, ChunkResidency, StreamSources};
 use glam::IVec3;
 
 #[test]
+#[should_panic(expected = "ECS deferred hook or observer cycle")]
+fn cyclic_deferred_hooks_fail_instead_of_retaining_unflushed_edits() {
+    struct Recurring;
+    let mut world = World::new(Default::default(), 1).unwrap();
+    let id = world.spawn(Default::default()).unwrap();
+    world
+        .register_component::<Recurring>()
+        .on_insert(|_, ctx, queue| {
+            queue.insert(ctx.entity, Recurring);
+        });
+    world.insert_component(id, Recurring);
+}
+
+#[test]
 fn bundle_locations_and_change_cursors_survive_moves() -> anyhow::Result<()> {
     let mut w = World::new(Default::default(), 2)?;
     assert_eq!(w.query2::<i32, String>().count(), 0);
-    let ids =
-        w.spawn_batch((0..8).map(|i| (EntitySpawnDesc::default(), (i, i.to_string()))))?;
+    let ids = w.spawn_batch((0..8).map(|i| (EntitySpawnDesc::default(), (i, i.to_string()))))?;
     assert_eq!(w.query2::<i32, String>().count(), 8);
     let tick = w.change_tick();
     let a = ids[0];
@@ -265,8 +278,7 @@ fn packed_queries_survive_swap_remove_and_join_in_either_order() -> anyhow::Resu
 }
 
 #[test]
-fn schedules_commit_once_and_stale_commands_cannot_edit_recycled_entities() -> anyhow::Result<()>
-{
+fn schedules_commit_once_and_stale_commands_cannot_edit_recycled_entities() -> anyhow::Result<()> {
     let mut w = World::new(Default::default(), 2)?;
     let old = w.spawn(Default::default())?;
     w.insert_component(old, 2_i32);
@@ -387,7 +399,11 @@ fn failed_deferred_spawn_releases_its_handle_and_discards_the_tail() -> anyhow::
     cmd.apply(&mut w)?;
     assert_eq!(w.component::<i32>(ids[0]), Some(&10));
     assert_eq!(
-        w.registry.slots().iter().filter(|loc| loc.is_alive()).count(),
+        w.registry
+            .slots()
+            .iter()
+            .filter(|loc| loc.is_alive())
+            .count(),
         16
     );
     assert_eq!(w.chunk_count(), 16);
@@ -402,8 +418,7 @@ fn failed_deferred_spawn_releases_its_handle_and_discards_the_tail() -> anyhow::
 }
 
 #[test]
-fn indexed_candidates_match_full_scan_on_teleport_and_source_separation() -> anyhow::Result<()>
-{
+fn indexed_candidates_match_full_scan_on_teleport_and_source_separation() -> anyhow::Result<()> {
     let mut w = World::new(Default::default(), 2)?;
     let mut expected = Vec::new();
     for x in -60..60 {
@@ -507,8 +522,8 @@ fn paged_changes_active_bits_and_independent_cursors() -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
-fn unloading_pages_drops_values_and_preserves_neighbors_and_dynamic_addresses()
--> anyhow::Result<()> {
+fn unloading_pages_drops_values_and_preserves_neighbors_and_dynamic_addresses() -> anyhow::Result<()>
+{
     use std::sync::Arc;
     let mut world = World::new(Default::default(), 4)?;
     for x in 0..2 {
@@ -762,7 +777,10 @@ fn commands_byte_tape_reuses_capacity_appends_and_drops_unapplied_without_leaks(
     assert_eq!(a.len(), 4);
     a.apply(&mut w)?;
     assert_eq!(w.component::<i32>(e), Some(&42));
-    assert_eq!(w.component::<String>(e).map(String::as_str), Some("byte-tape"));
+    assert_eq!(
+        w.component::<String>(e).map(String::as_str),
+        Some("byte-tape")
+    );
     let cap = a.tape_capacity_bytes();
     assert!(cap > 0);
     for _ in 0..8 {
@@ -770,6 +788,10 @@ fn commands_byte_tape_reuses_capacity_appends_and_drops_unapplied_without_leaks(
         a.insert(e, 77i32);
         a.apply(&mut w)?;
     }
-    assert_eq!(a.tape_capacity_bytes(), cap, "tape must reuse capacity across frames");
+    assert_eq!(
+        a.tape_capacity_bytes(),
+        cap,
+        "tape must reuse capacity across frames"
+    );
     Ok(())
 }

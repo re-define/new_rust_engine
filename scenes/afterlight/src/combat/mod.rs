@@ -13,25 +13,20 @@
 
 use super::{Inventory, library};
 use anyhow::{Context, Result};
-use engine_assets::{MaterialAsset, ShadingModel};
-use engine_core::{AssetHandle, AssetId, EntityId, EntityTags as T};
-use engine_mover::{MoverComponent, MoverInputCmd};
-use engine_physics::{BodyKind, PhysicsBodySpawn};
+use engine_sim::authoring::{
+    AssetHandle, AssetId, BodyKind, BoneSocketAttachment, ColliderShape, DrawDistance, EntityId,
+    EntitySpawnDesc, EntityTags as T, MaterialAsset, MotionBank, MoverComponent, MoverInputCmd,
+    Phase, PhysicsBodySpawn, ShadingModel, SkinComponent, TraitStack, UafInstance,
+    VfxAttachedRibbon, VfxBurstEvent, VfxLightningEvent, VfxRibbonStyle, VfxSystemId, VfxWorld,
+    World,
+};
 use engine_sim::{
     AgentBehavior, AgentMotion, AgentPart, AgentUpdate, NpcAgent, scene::SceneBuilder,
 };
-use engine_uaf::{MotionBank, TraitStack, UafInstance};
-use engine_vfx::{
-    VfxAttachedRibbon, VfxBurstEvent, VfxLightningEvent, VfxRibbonStyle, VfxSystemId, VfxWorld,
-};
-use engine_world::{BoneSocketAttachment, DrawDistance, EntitySpawnDesc, Phase, SkinComponent};
 use glam::{DVec3, Quat, Vec3};
 use std::{
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock},
 };
 
 /// Arena center on Port Meridian's rain-slicked asphalt avenue directly in front of `东岸商会 SAFFRON`.
@@ -47,27 +42,14 @@ mod vfx_presets;
 use clips::{append_combat_clips, build_sword_blade_mesh, build_sword_hilt_mesh};
 use vfx_presets as presets;
 
-
+#[derive(Default)]
 struct SharedClock {
-    start_s: AtomicU64,
+    start_s: OnceLock<f64>,
 }
 
 impl SharedClock {
-    fn new() -> Self {
-        Self {
-            start_s: AtomicU64::new(u64::MAX),
-        }
-    }
-
     fn cycle_time(&self, game_s: f64) -> (f64, u32) {
-        let bits = game_s.to_bits();
-        let _ = self.start_s.compare_exchange(
-            u64::MAX,
-            bits,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        let t0 = f64::from_bits(self.start_s.load(Ordering::Acquire));
+        let t0 = *self.start_s.get_or_init(|| game_s);
         let elapsed = (game_s - t0).max(0.0);
         let cycle = (elapsed / CYCLE_SECONDS).floor() as u32;
         (elapsed % CYCLE_SECONDS, cycle)
@@ -114,10 +96,18 @@ impl AgentBehavior for CombatHeroBehavior {
             ("combat_dash", target, 6.8)
         } else if t < 5.60 {
             // Reposition cleanly to center for Arcane Nova!
-            ("combat_stance", ARENA_CENTER + DVec3::new(0.0, 0.0, -0.4), 3.6)
+            (
+                "combat_stance",
+                ARENA_CENTER + DVec3::new(0.0, 0.0, -0.4),
+                3.6,
+            )
         } else if t < 7.05 {
             // Act 3A: Arcane Nova Charge
-            ("combat_charge", ARENA_CENTER + DVec3::new(0.0, 0.0, -0.4), 2.5)
+            (
+                "combat_charge",
+                ARENA_CENTER + DVec3::new(0.0, 0.0, -0.4),
+                2.5,
+            )
         } else if t < 8.65 {
             // Act 3B: Airborne Leap & Ground Slam forward!
             let target = if t >= 7.25 {
@@ -178,9 +168,17 @@ impl AgentBehavior for CombatRivalBehavior {
         let (clip, desired_pos, speed) = if (1.05..2.05).contains(&t) {
             ("combat_guard", self.home + DVec3::new(0.0, 0.0, 0.25), 2.5)
         } else if (4.00..5.10).contains(&t) {
-            ("combat_stagger", self.home + DVec3::new(0.0, 0.0, 0.85), 3.4)
+            (
+                "combat_stagger",
+                self.home + DVec3::new(0.0, 0.0, 0.85),
+                3.4,
+            )
         } else if (7.52..8.65).contains(&t) {
-            ("combat_stagger", self.home + DVec3::new(0.0, 0.0, 1.15), 4.0)
+            (
+                "combat_stagger",
+                self.home + DVec3::new(0.0, 0.0, 1.15),
+                4.0,
+            )
         } else if (9.30..10.60).contains(&t) {
             ("combat_guard", self.home + DVec3::new(0.0, 0.0, 0.55), 2.6)
         } else {
@@ -229,7 +227,7 @@ struct CombatVfxDirector {
 }
 
 impl CombatVfxDirector {
-    fn tick(&mut self, world: &mut engine_world::World, game_s: f64) {
+    fn tick(&mut self, world: &mut World, game_s: f64) {
         let (t, cycle) = self.clock.cycle_time(game_s);
         if cycle != self.last_cycle {
             self.last_cycle = cycle;
@@ -303,7 +301,9 @@ impl CombatVfxDirector {
         }
 
         // Crackling lightning arcs during electric dash charge & impact!
-        if (3.10..4.70).contains(&t) && (t - self.last_lightning_t >= 0.08 || self.last_lightning_t < 0.0) {
+        if (3.10..4.70).contains(&t)
+            && (t - self.last_lightning_t >= 0.08 || self.last_lightning_t < 0.0)
+        {
             self.last_lightning_t = t;
             let seed = ((t * 1000.0) as u32).wrapping_mul(2654435761);
             // Main hero-blade -> rival chain lightning
@@ -452,8 +452,18 @@ impl CombatVfxDirector {
             let y_base = 0.45 + (phase * 1.1).sin().abs() * 0.9;
             let r_in = 1.25;
             let r_out = 2.15;
-            let base = hero_pos + DVec3::new((ang.cos() * r_in) as f64, y_base as f64, (ang.sin() * r_in) as f64);
-            let tip = hero_pos + DVec3::new((ang.cos() * r_out) as f64, (y_base + 0.55) as f64, (ang.sin() * r_out) as f64);
+            let base = hero_pos
+                + DVec3::new(
+                    (ang.cos() * r_in) as f64,
+                    y_base as f64,
+                    (ang.sin() * r_in) as f64,
+                );
+            let tip = hero_pos
+                + DVec3::new(
+                    (ang.cos() * r_out) as f64,
+                    (y_base + 0.55) as f64,
+                    (ang.sin() * r_out) as f64,
+                );
             vfx.push_ribbon_sample(
                 103,
                 base,
@@ -638,7 +648,7 @@ pub(super) fn install(
         position: DVec3::new(ARENA_CENTER.x, -0.25, ARENA_CENTER.z),
         rotation: Quat::IDENTITY,
         kind: BodyKind::Static,
-        shape: engine_assets::ColliderShape::Box {
+        shape: ColliderShape::Box {
             half_extents: [120.0, 0.25, 120.0],
         }
         .into(),
@@ -661,7 +671,7 @@ pub(super) fn install(
     let bank = Arc::new(bank);
     builder.set_locomotion_for_skeleton(rig, Arc::clone(&bank), TraitStack::default());
 
-    let clock = Arc::new(SharedClock::new());
+    let clock = Arc::new(SharedClock::default());
 
     // 1. Spawn Hero Cyber-Blademaster (Crimson-Gold Armor + Molten Gold/Orange Plasma Blade)
     let (hero_ent, hero_sword) = spawn_combat_warrior(

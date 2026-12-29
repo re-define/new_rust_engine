@@ -8,6 +8,7 @@ use engine_world::{
 use glam::{DVec3, IVec3};
 use std::{
     fs,
+    hint::black_box,
     io::BufWriter,
     time::{Duration, Instant},
 };
@@ -39,8 +40,10 @@ fn main() -> Result<()> {
     };
     let blocks = (count / N).div_ceil(BLOCK_ENTITY_CAPACITY) * N;
     let mut w = World::new(cfg, blocks.div_ceil(16) as u32 + 1)?;
-    let dir = std::env::temp_dir().join(format!("partition-bench-{}", std::process::id()));
-    fs::create_dir(&dir)?;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("partition-bench-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
     let mut files = vec![];
     let mut size = 0;
     for i in 0..N {
@@ -62,15 +65,16 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         let mut out = BufWriter::new(fs::File::create_new(&path)?);
-        if format == "json" {
+        let info = if format == "json" {
             serde_json::to_writer(&mut out, &bp)?;
+            None
         } else {
-            bp.write_binary(&mut out)?;
-        }
+            Some(bp.write_binary(&mut out)?)
+        };
         std::io::Write::flush(&mut out)?;
         drop(out);
         size += fs::metadata(&path)?.len();
-        w.register_chunk_file(coord, path.clone());
+        w.register_chunk_file(coord, path.clone(), info)?;
         files.push(path);
     }
     let start = Instant::now();
@@ -126,6 +130,20 @@ fn main() -> Result<()> {
                 .count()
                 == count
         );
+        bench_activation(&w, count)?;
+        w.insert_resource(StreamingConfig {
+            loading_range_m: 36.0,
+            preload_margin_m: 200.0,
+            ring_hysteresis_m: 0.0,
+            ..cfg
+        });
+        let mixed = w.update_streaming(DVec3::ZERO)?;
+        ensure!(
+            mixed.loaded_chunks > 0
+                && mixed.activated_chunks > 0
+                && mixed.total_entities as usize == count
+        );
+        bench_activation(&w, count)?;
         let tick = w.change_tick();
         ensure!(w.delta::<MeshComponent>(0).added().count() == count);
         // Exercise unloading independently of hierarchy insertion order.
@@ -182,5 +200,47 @@ fn main() -> Result<()> {
         fs::remove_file(path)?;
     }
     fs::remove_dir(dir)?;
+    Ok(())
+}
+
+/// Run both paths in alternating order over identical mesh rows. Compare the
+/// actual id sequence once before timing the same checksum on each iteration.
+fn bench_activation(w: &World, count: usize) -> Result<()> {
+    use engine_world::MeshComponent;
+    let by_page = || w.query_activated::<MeshComponent>();
+    let by_row = || {
+        w.query::<MeshComponent>()
+            .filter(|(id, _)| w.is_entity_activated(*id))
+    };
+    ensure!(by_page().map(|(id, _)| id).eq(by_row().map(|(id, _)| id)));
+    let sample = |page: bool| {
+        let start = Instant::now();
+        let key = |(id, mesh): (engine_core::EntityId, &MeshComponent)| id.to_u64() ^ mesh.0.0;
+        let checksum: u64 = if page {
+            by_page().map(key).fold(0, u64::wrapping_add)
+        } else {
+            by_row().map(key).fold(0, u64::wrapping_add)
+        };
+        black_box(checksum);
+        start.elapsed()
+    };
+    let [mut rows, mut pages] = [[Duration::ZERO; 31]; 2];
+    for (n, (row, page)) in rows.iter_mut().zip(&mut pages).enumerate() {
+        if n % 2 == 0 {
+            *row = sample(false);
+            *page = sample(true);
+        } else {
+            *page = sample(true);
+            *row = sample(false);
+        }
+    }
+    let [row, page] = [rows, pages].map(|mut t| {
+        t.sort_unstable();
+        t[15].as_secs_f64() * 1e6
+    });
+    println!(
+        "activation rows={count} active={} row_us={row:.2} page_us={page:.2}",
+        by_page().count()
+    );
     Ok(())
 }

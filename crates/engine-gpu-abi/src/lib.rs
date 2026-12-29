@@ -25,9 +25,13 @@ pub const GPU_MAX_INSTANCES: u32 = 131_072;
 pub const GPU_MAX_MESHES: usize = 4_096;
 /// Maximum GPU skin palette matrices uploaded per frame slot.
 pub const GPU_MAX_SKIN_MATRICES: usize = 262_144;
+/// Eight float4 surface controls, three linear-RGB palette rows and one blend weight.
+pub const WORLD_SURFACE_BYTES: usize = 168;
 /// Minimum world bounding radius for Far Shadow Cascade casters (consistent across CPU & GPU).
 pub const FAR_SHADOW_MIN_RADIUS_M: f32 = 5.0;
-/// Square atlas of 32x32 slices. The 8x8 frame layout covers a full Sobol net.
+/// Edge length in display pixels shared by the CPU binning step and one HUD workgroup.
+pub const HUD_TILE_SIZE: u32 = 16;
+/// Each 128×128 slice occupies one frame of an 8×8 Sobol atlas.
 pub const NOISE_TILE_SIDE: u32 = 128;
 pub const NOISE_FRAMES_PER_ROW: u32 = 8;
 pub const NOISE_ATLAS_SIDE: u32 = NOISE_TILE_SIDE * NOISE_FRAMES_PER_ROW;
@@ -69,9 +73,9 @@ pub const DAG_ROW_GROUPS: u32 = 32_768;
 /// VisBuffer64 reserves 21 bits per triangle queue (pass and HW/SW are separate).
 pub const DAG_TRI_LIMIT: u32 = 1 << 21;
 pub const DAG_BRICK_LIMIT: u32 = 524_288;
-pub const DAG_FANOUT: u32 = dag_limits::MAX_BVH_FANOUT as u32;
-pub const DAG_MAX_VERTICES: u32 = dag_limits::MAX_MESHLET_VERTS as u32;
-pub const DAG_MAX_TRIANGLES: u32 = dag_limits::MAX_MESHLET_TRIS as u32;
+pub const DAG_FANOUT: u32 = layout_word(dag_limits::MAX_BVH_FANOUT);
+pub const DAG_MAX_VERTICES: u32 = layout_word(dag_limits::MAX_MESHLET_VERTS);
+pub const DAG_MAX_TRIANGLES: u32 = layout_word(dag_limits::MAX_MESHLET_TRIS);
 const _: () = assert!(DAG_FANOUT * DAG_FANOUT == 64 && 64u32.is_multiple_of(DAG_RANGE_WIDTH));
 
 pub const GEOM_ROOT_BANK_PAGES: u32 = 512;
@@ -84,6 +88,12 @@ const _: () = assert!(
 pub const MATERIAL_MODEL_COUNT: usize = 6;
 pub const MATERIAL_PBR_EXTENDED: usize = MATERIAL_MODEL_COUNT;
 pub const MATERIAL_BIN_COUNT: usize = MATERIAL_MODEL_COUNT + 1;
+
+// Narrow host array dimensions only after checking the Slang uint range.
+const fn layout_word(value: usize) -> u32 {
+    assert!(value <= u32::MAX as usize);
+    value as u32
+}
 
 // Keep Rust index types (usize) and GPU fields (u32) while generating one Slang header.
 macro_rules! shared_constants {
@@ -104,6 +114,7 @@ pub const TOP_LEVEL_SLANG: &[(&str, u32)] = &[
     ("VIS_DIRECT_PRIM_BITS", VIS_DIRECT_PRIM_BITS),
     ("VIS_INDEXED_PRIM_BITS", VIS_INDEXED_PRIM_BITS),
     ("GPU_MAX_INSTANCES", GPU_MAX_INSTANCES),
+    ("HUD_TILE_SIZE", HUD_TILE_SIZE),
     ("NOISE_TILE_SIDE", NOISE_TILE_SIDE),
     ("NOISE_FRAMES_PER_ROW", NOISE_FRAMES_PER_ROW),
     ("LG_FAR_METRES", LIGHT_GRID_FAR_METRES),
@@ -114,11 +125,11 @@ pub const TOP_LEVEL_SLANG: &[(&str, u32)] = &[
     ("LG_INDEX_BITS", LIGHT_INDEX_BITS),
     ("LG_MAX_LIGHTS", MAX_LIGHTS),
     ("LG_GLOBAL_WORDS", GLOBAL_LIGHT_WORDS),
-    ("VSM_LEVELS", VSM_PAGE_WIDTHS.len() as u32),
+    ("VSM_LEVELS", layout_word(VSM_PAGE_WIDTHS.len())),
     ("FAR_RECEIVER_SIDE", FAR_RECEIVER_SIDE),
-    ("MATERIAL_MODEL_COUNT", MATERIAL_MODEL_COUNT as u32),
-    ("MATERIAL_PBR_EXTENDED", MATERIAL_PBR_EXTENDED as u32),
-    ("MATERIAL_BIN_COUNT", MATERIAL_BIN_COUNT as u32),
+    ("MATERIAL_MODEL_COUNT", layout_word(MATERIAL_MODEL_COUNT)),
+    ("MATERIAL_PBR_EXTENDED", layout_word(MATERIAL_PBR_EXTENDED)),
+    ("MATERIAL_BIN_COUNT", layout_word(MATERIAL_BIN_COUNT)),
     ("GEOM_ROOT_BANK_PAGES", GEOM_ROOT_BANK_PAGES),
     ("GEOM_STREAM_BANK_PAGES", GEOM_STREAM_BANK_PAGES),
     ("GEOM_MAX_STREAM_PAGES", GEOM_MAX_STREAM_PAGES),
@@ -388,6 +399,9 @@ pub mod cluster_args {
     pub const BVH_LEVELS: usize = 8;
     pub const BVH_MAIN: [u32; BVH_LEVELS] = [0, 4, 8, 12, 104, 108, 132, 136];
     pub const BVH_RECOVERY: [u32; BVH_LEVELS] = [112, 120, 124, 144, 148, 152, 156, 160];
+    // The last split dispatch still writes a terminal record at level + 1.
+    const SPLIT_WORDS: u32 =
+        (super::tess::MAX_PATCH_SPLIT_LEVELS + 1) * super::tess::PATCH_SPLIT_ARG_COUNT;
 
     shared_constants! {
         "CARGS_";
@@ -462,10 +476,8 @@ pub mod cluster_args {
         TESS_VISIBLE_PATCHES_P1: u32 = TESS_CLUSTER_PASS2 + 4;
         TESS_VISIBLE_PATCHES_P2: u32 = TESS_VISIBLE_PATCHES_P1 + 4;
         TESS_SPLIT_ARGS_P1: u32 = TESS_VISIBLE_PATCHES_P2 + 4;
-        TESS_SPLIT_ARGS_P2: u32 = TESS_SPLIT_ARGS_P1
-            + (super::tess::MAX_PATCH_SPLIT_LEVELS + 1) * super::tess::PATCH_SPLIT_ARG_COUNT;
-        TESS_QUEUE_STATE: u32 = TESS_SPLIT_ARGS_P2
-            + (super::tess::MAX_PATCH_SPLIT_LEVELS + 1) * super::tess::PATCH_SPLIT_ARG_COUNT;
+        TESS_SPLIT_ARGS_P2: u32 = TESS_SPLIT_ARGS_P1 + SPLIT_WORDS;
+        TESS_QUEUE_STATE: u32 = TESS_SPLIT_ARGS_P2 + SPLIT_WORDS;
         STAT_TESS_CLUSTERS: usize = (TESS_QUEUE_STATE + 4) as usize;
         STAT_TESS_IMMEDIATE_TRIS: usize = STAT_TESS_CLUSTERS + 1;
         STAT_TESS_SPLIT_PATCHES: usize = STAT_TESS_IMMEDIATE_TRIS + 1;

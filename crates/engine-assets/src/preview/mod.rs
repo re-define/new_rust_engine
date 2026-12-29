@@ -65,7 +65,7 @@ pub fn render_mesh_preview(
     light: PreviewLightPreset,
     show_grid: bool,
 ) -> Option<PreviewOutput> {
-    let mesh = registry.get(AssetHandle::<MeshAsset>::new(mesh_id))?;
+    let crate::MeshSnapshot { mesh, recovery } = registry.mesh_snapshot(mesh_id)?;
     let unpacked: Arc<UnpackedPageTriangles>;
     let (positions, normals, uvs, indices, unpacked_from_ndag) =
         if !mesh.positions.is_empty() && mesh.indices.len() >= 3 {
@@ -76,7 +76,9 @@ pub fn render_mesh_preview(
                 mesh.indices.as_slice(),
                 false,
             )
-        } else if let Some(tris) = unpack_compacted_mesh_from_ndag(registry, mesh_id, dag_cache_dir)
+        } else if let Some(tris) = recovery
+            .as_ref()
+            .and_then(|record| unpack_compacted_mesh_from_ndag(record, dag_cache_dir))
         {
             unpacked = tris;
             (
@@ -114,12 +116,7 @@ pub fn render_mesh_preview(
         );
     }
 
-    let rec = registry.record::<MeshAsset>(mesh_id);
-    let (disp_verts, disp_tris) = if !mesh.positions.is_empty() {
-        (mesh.positions.len(), mesh.indices.len() / 3)
-    } else if let Some(r) = &rec
-        && r.cached_triangles > 0
-    {
+    let (disp_verts, disp_tris) = if let Some(r) = recovery {
         (r.cached_vertices as usize, r.cached_triangles as usize)
     } else {
         (positions.len(), indices.len() / 3)
@@ -197,11 +194,7 @@ pub fn render_material_preview(
     let stats_lines = vec![
         format!(
             "Shading: {:?} · BaseColor ({:.2}, {:.2}, {:.2}, {:.2})",
-            mat.shading,
-            mat.base_color[0],
-            mat.base_color[1],
-            mat.base_color[2],
-            mat.base_color[3]
+            mat.shading, mat.base_color[0], mat.base_color[1], mat.base_color[2], mat.base_color[3]
         ),
         format!(
             "Roughness: {:.2} · Metallic: {:.2} · Emissive: ({:.2}, {:.2}, {:.2})",
@@ -269,9 +262,8 @@ pub fn render_texture_preview(
                 let (or, og, ob) = match channel {
                     TextureChannelMode::Rgba => {
                         let af = a as f32 / 255.0;
-                        let blend = |c: u8| {
-                            (c as f32 * af + checker as f32 * (1.0 - af)).round() as u8
-                        };
+                        let blend =
+                            |c: u8| (c as f32 * af + checker as f32 * (1.0 - af)).round() as u8;
                         (blend(r), blend(g), blend(b))
                     }
                     TextureChannelMode::Rgb => (r, g, b),
@@ -420,10 +412,7 @@ pub fn render_skeleton_preview(
         .collect::<Vec<_>>()
         .join(", ");
     let stats_lines = vec![
-        format!(
-            "Skeleton: {} · {} joints · {} root(s)",
-            skel.name, n, roots
-        ),
+        format!("Skeleton: {} · {} joints · {} root(s)", skel.name, n, roots),
         format!("Sample Joints: {sample_names}"),
     ];
     Some(PreviewOutput {
@@ -449,12 +438,12 @@ fn cached_material_shape(shape: MaterialShapeMode) -> &'static MeshAsset {
 }
 
 fn unpack_compacted_mesh_from_ndag(
-    registry: &AssetRegistry,
-    mesh_id: AssetId,
+    record: &crate::AssetRecord,
     dag_cache_dir: Option<&Path>,
 ) -> Option<Arc<UnpackedPageTriangles>> {
     let dir = dag_cache_dir?;
-    let hash = registry.record::<MeshAsset>(mesh_id)?.dag_hash?;
+    let mesh_id = record.id;
+    let hash = record.dag_hash?;
     if let Some((cached_id, cached_hash, ref tris)) = *NDAG_PREVIEW_CACHE.lock()
         && cached_id == mesh_id
         && cached_hash == hash

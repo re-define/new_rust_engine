@@ -74,15 +74,7 @@ pub(super) fn print_summary(
     cpu: &mut CpuSimAccum,
     params: SummaryParams,
 ) {
-    let [width, height] = params.size;
-    let frames = params.frames;
-    let warmup_s = params.warmup_s;
-    let wall_s = params.wall_s;
-    let sc = engine.world.config();
-    let last_stream = &last.gpu_stream;
-    let last_rdg = &last.rdg;
-    let last_skel_foliage = last.skeletal_foliage_entities;
-
+    let n = f64::from(params.frames);
     crate::memory_report::summary(&last.gpu_memory);
     for (lane, stats) in engine.io.stats() {
         println!(
@@ -97,8 +89,16 @@ pub(super) fn print_summary(
             stats.reserved_bytes
         );
     }
-    let n = frames.max(1) as f64;
-    if params.raster_audit {
+    print_workload(r, cpu, n, params.raster_audit);
+    print_world(engine, cpu, params.frames);
+    print_timings(last, r, cpu, &params, n);
+    print_geometry(&last.gpu_stream, r, &params, n);
+    print_lighting_summary(r, n);
+    print_residency(engine, last, r, cpu, n);
+}
+
+fn print_workload(r: &RenderAccum, cpu: &mut CpuSimAccum, n: f64, raster_audit: bool) {
+    if raster_audit {
         let [
             tris,
             boxes,
@@ -170,7 +170,7 @@ pub(super) fn print_summary(
         r.dag_overflow_frames, r.dag_worst_overflow
     );
     print!("NDAG totals    ");
-    for (name, counter) in r.traversal {
+    for (name, counter) in r.traversal() {
         print!(" {name}={counter}");
     }
     println!();
@@ -189,39 +189,48 @@ pub(super) fn print_summary(
             engine_runtime::format_visited_anim_states(&cpu.visited)
         );
     }
+}
+
+fn print_world(engine: &engine_runtime::EngineRuntime, cpu: &mut CpuSimAccum, frames: u32) {
+    let sc = engine.world.config();
+    let n = f64::from(frames);
     println!(
         "Agent sets      : full/reduced/background/dormant, checked/cold/background ticks, physics/animation/mover/AI per frame {:.1?}",
         cpu.agents.map(|v| v as f64 / frames as f64)
     );
     println!(
         "World partition : HLOD horizon {:.1}..{:.1} m | activated {}..{} cells | skipped_scans {} | hlod_warmup_held {} | FastGeo {}p/{}c/{}i ({} compressed) | peak blocks {}/{}",
-        cpu.horizon.0,
-        cpu.horizon.1,
-        cpu.activated_cells.0,
-        cpu.activated_cells.1,
-        cpu.skipped_updates,
-        cpu.hlod_warmup_held,
+        cpu.stream.horizon.0,
+        cpu.stream.horizon.1,
+        cpu.stream.activated_cells.0,
+        cpu.stream.activated_cells.1,
+        cpu.stream.skipped_updates,
+        cpu.stream.hlod_warmup_held,
         engine.world.fast_geo_page_count(),
         engine.world.fast_geo_cluster_count(),
         engine.world.fast_geo_instance_count(),
         engine.world.fast_geo_compressed_cluster_count(),
-        cpu.peak_blocks,
+        cpu.stream.peak_blocks,
         engine.world.arena().total_blocks()
     );
     println!(
         "World streaming : workers {} | peak reads {} | peak rows {}/{} | staged {} | unfinished build frames {}",
         sc.io_workers,
-        cpu.peak_reads,
-        cpu.peak_rows,
+        cpu.stream.peak_reads,
+        cpu.stream.peak_rows,
         sc.max_spawns_per_frame,
-        cpu.staged,
-        cpu.building_frames
+        cpu.stream.staged,
+        cpu.stream.building_frames
+    );
+    println!(
+        "World cell IO   peak_pending_read_bytes={} peak_ready_bytes={}",
+        cpu.stream.peak_pending_read_bytes, cpu.stream.peak_ready_bytes
     );
     println!(
         "World cache     : Static items reused {}/f | async chunks {} | peak deferred {} | pending {}",
         cpu.reused / frames as u64,
-        cpu.prepared,
-        cpu.max_deferred,
+        cpu.stream.prepared,
+        cpu.stream.max_deferred,
         engine.world.last_streaming_stats.deferred_transitions
     );
     println!(
@@ -246,30 +255,28 @@ pub(super) fn print_summary(
     .into_iter()
     .zip(&mut cpu.stages)
     {
-        samples.sort_unstable_by(f32::total_cmp);
         let mean = samples.iter().sum::<f32>() / n as f32;
-        let p95 = samples
-            .get(p95_index(samples.len()))
-            .copied()
-            .unwrap_or_default();
+        let rank = p95_index(samples.len());
+        let p95 = *samples.select_nth_unstable_by(rank, f32::total_cmp).1;
         println!("CPU {label:<24} mean={mean:.3} ms p95={p95:.3} ms");
     }
+}
+
+fn print_timings(
+    last: &engine_runtime::RenderThreadMetrics,
+    r: &RenderAccum,
+    cpu: &CpuSimAccum,
+    params: &SummaryParams,
+    n: f64,
+) {
+    let frames = params.frames;
+    let wall_s = params.wall_s;
+    let last_rdg = &last.rdg;
     let wall_fps = n / wall_s;
     let avg_gt = cpu.sum_gt / n;
     let avg_rt = r.sum_rt / n;
     let avg_rhi = r.sum_rhi / n;
     let avg_gpu_wait = r.sum_gpu_wait / n;
-    let net_hiz_culled = r.sum_hiz_culled.saturating_sub(r.sum_hiz_recovered);
-    let hiz_cull_pct = if r.sum_frustum_vis > 0 {
-        (net_hiz_culled as f64 * 100.0) / r.sum_frustum_vis as f64
-    } else {
-        0.0
-    };
-    let vsm_hit_pct = if r.sum_vsm_req > 0 {
-        (r.sum_vsm_hits as f64 * 100.0) / r.sum_vsm_req as f64
-    } else {
-        0.0
-    };
     println!(
         "=== Benchmark Results ({frames} frames, pipelined GT||RT||RHI||GPU, zero readback) ==="
     );
@@ -316,6 +323,22 @@ pub(super) fn print_summary(
             String::new()
         },
     );
+}
+
+fn print_geometry(
+    last_stream: &engine_runtime::GpuStreamStats,
+    r: &RenderAccum,
+    params: &SummaryParams,
+    n: f64,
+) {
+    let [width, height] = params.size;
+    let warmup_s = params.warmup_s;
+    let net_hiz_culled = r.sum_hiz_culled.saturating_sub(r.sum_hiz_recovered);
+    let hiz_cull_pct = if r.sum_frustum_vis > 0 {
+        (net_hiz_culled as f64 * 100.0) / r.sum_frustum_vis as f64
+    } else {
+        0.0
+    };
     println!(
         "GPU candidates  : {:.3}M tris/f after HLOD (NDAG {:.3}M + indexed {:.3}M)",
         (r.clustered_candidates + r.indexed_candidates) as f64 / n / 1e6,
@@ -447,7 +470,22 @@ pub(super) fn print_summary(
         last_stream.pooled_materials,
         last_stream.virtual_textures_registered,
     );
-    print_lighting_summary(r, n);
+}
+
+fn print_residency(
+    engine: &engine_runtime::EngineRuntime,
+    last: &engine_runtime::RenderThreadMetrics,
+    r: &RenderAccum,
+    cpu: &CpuSimAccum,
+    n: f64,
+) {
+    let last_stream = &last.gpu_stream;
+    let last_skel_foliage = last.skeletal_foliage_entities;
+    let vsm_hit_pct = if r.sum_vsm_req > 0 {
+        (r.sum_vsm_hits as f64 * 100.0) / r.sum_vsm_req as f64
+    } else {
+        0.0
+    };
     println!(
         "VSM Clipmaps    : Req {:.1}/f | Cache Hit {:.1}% | Dirty Updates {:.1}/f | Physical Pool {}/256",
         r.sum_vsm_req as f64 / n,
@@ -507,7 +545,10 @@ pub(super) fn print_summary(
     );
     println!(
         "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",
-        cpu.sum_migrations, cpu.sum_chunks_loaded, cpu.sum_chunks_unloaded, cpu.sum_contacts
+        cpu.stream.sum_migrations,
+        cpu.stream.sum_chunks_loaded,
+        cpu.stream.sum_chunks_unloaded,
+        cpu.sum_contacts
     );
     let hg = engine.higen_stats();
     println!(
@@ -590,6 +631,10 @@ fn print_lighting_summary(r: &RenderAccum, n: f64) {
             "GI hit lighting   receivers={receivers:.1}/f candidates={candidates:.1} sampled_tail={overflow:.1} shadowed={eligible:.1} selected={selected:.1}"
         );
     }
+    print_world_cache(r, n);
+}
+
+fn print_world_cache(r: &RenderAccum, n: f64) {
     if r.world_cache[15] != 0 || r.world_cache[0] != 0 {
         let [
             lookups,

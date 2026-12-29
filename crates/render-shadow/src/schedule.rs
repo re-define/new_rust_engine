@@ -23,6 +23,7 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("VsmInvalidate")
             .reads(&[
+                prod::View::NAME,
                 prod::Instances::NAME,
                 prod::ShadowView::NAME,
                 prod::SkinBuffer::NAME,
@@ -34,20 +35,30 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("VsmMark")
-            .after(&["HiZFinal"])
-            .reads(&[prod::Visibility::NAME, prod::ShadowView::NAME])
+            .after(&["HiZFinal", "VsmClearMask"])
+            .reads(&[
+                prod::View::NAME,
+                prod::Visibility::NAME,
+                prod::ShadowView::NAME,
+            ])
             .writes(&[prod::WantedPages::NAME]),
         Vsm::Mark,
     );
     g.add(
         S::new("VsmAllocate")
-            .reads(&[prod::WantedPages::NAME, prod::DynamicMask::NAME])
+            .reads(&[
+                prod::ShadowView::NAME,
+                prod::WantedPages::NAME,
+                prod::DynamicMask::NAME,
+            ])
             .writes(&[prod::VsmMapping::NAME, prod::DirtyPages::NAME]),
         Vsm::Allocate,
     );
     g.add(
         S::new("ShadowTraversal")
             .reads(&[
+                prod::View::NAME,
+                prod::ShadowView::NAME,
                 prod::GeometryPages::NAME,
                 prod::VsmMapping::NAME,
                 prod::WantedPages::NAME,
@@ -65,8 +76,11 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("ShadowCull")
             .reads(&[
+                prod::View::NAME,
+                prod::ShadowView::NAME,
                 prod::GeometryPages::NAME,
                 prod::VsmMapping::NAME,
+                prod::WantedPages::NAME,
                 prod::Candidates::NAME,
                 prod::Instances::NAME,
                 prod::Materials::NAME,
@@ -91,6 +105,8 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("ShadowRetry")
             .reads(&[
+                prod::View::NAME,
+                prod::ShadowView::NAME,
                 prod::GeometryPages::NAME,
                 prod::VsmMapping::NAME,
                 prod::WantedPages::NAME,
@@ -117,6 +133,8 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("IndexedShadowCull")
             .reads(&[
+                prod::View::NAME,
+                prod::ShadowView::NAME,
                 prod::Instances::NAME,
                 prod::VsmMapping::NAME,
                 prod::WantedPages::NAME,
@@ -134,6 +152,8 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("VsmRasterNear")
             .reads(&[
+                prod::View::NAME,
+                prod::ShadowView::NAME,
                 prod::VsmMapping::NAME,
                 prod::NodeQueue::NAME,
                 prod::ShadowJobs::NAME,
@@ -146,6 +166,7 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("VsmRasterFar")
             .reads(&[
+                prod::View::NAME,
                 prod::NodeQueue::NAME,
                 prod::ShadowJobs::NAME,
                 prod::IndexedShadowLists::NAME,
@@ -163,6 +184,8 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("VsmResolve")
             .reads(&[
+                prod::View::NAME,
+                prod::ShadowView::NAME,
                 prod::FarDepth::NAME,
                 prod::VsmPool::NAME,
                 prod::GBuffer::NAME,

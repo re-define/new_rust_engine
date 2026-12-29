@@ -48,6 +48,7 @@ fn source_replacement_precedes_render_tile_extraction() -> Result<()> {
         &[ExternalChunk {
             coord: [1, 0, -1],
             file: "empty.json".into(),
+            info: None,
         }],
     )?;
     let pages = w.resource::<StaticScene>().unwrap().pages();
@@ -140,6 +141,7 @@ fn build_cpu_and_cook_cells_run_without_vulkan() -> Result<()> {
             .id;
         b.publish_cells([ChunkBlueprint {
             coord: glam::IVec3::ZERO,
+            content_bounds: Some([DVec3::ZERO, DVec3::new(680., 12., 20.)]),
             detail_entities: vec![engine_world::EntitySpawnDesc {
                 mesh,
                 world_position: DVec3::new(2.0, 0.0, 2.0),
@@ -164,16 +166,29 @@ fn build_cpu_and_cook_cells_run_without_vulkan() -> Result<()> {
     assert_eq!(ctx.world.blueprints().len(), 1);
     assert!(ctx.assets.type_revision::<engine_assets::MeshAsset>() >= 1);
 
-    let dir = std::env::temp_dir().join(format!(
-        "new_rust_engine_cpu_cook_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("cooked");
     let cooked = pkg.cook_cells(&ctx.world, &ctx.assets, &dir, 3)?;
     assert_eq!(cooked, 1);
-    assert!(dir.join("scene.json").is_file());
-    assert!(dir.join("cell_0_0.wcell").is_file());
-    let _ = std::fs::remove_dir_all(&dir);
+    let cooked = r.open(&dir)?;
+    let info = cooked.manifest.chunks[0].info.unwrap();
+    assert_eq!(
+        info.file_bytes,
+        dir.join("cell_0_0.wcell").metadata()?.len()
+    );
+    let (mut loaded, _) = cooked.build_cpu(tmp.path(), 3, None)?;
+    assert_eq!(
+        loaded.world.blueprints()[&glam::IVec3::ZERO].content_bounds(),
+        ctx.world.blueprints()[&glam::IVec3::ZERO].content_bounds()
+    );
+    // Contact the far end of a landmark whose authoring cell is outside the loading ring.
+    assert_eq!(
+        loaded
+            .world
+            .update_streaming(DVec3::X * 680.)?
+            .activated_chunks,
+        1
+    );
     Ok(())
 }
 
@@ -196,22 +211,52 @@ fn scene_project_folder_resolves_local_and_external_assets_and_saves_manifest() 
     assert_eq!(pkg.builder_name(), "project");
 
     let local_rel = copy_asset_into_project(&local_src_path, pkg.directory())?;
-    let local_id = pkg.add_declared_asset(SceneAssetEntry {
-        id: infer_asset_id(&local_rel),
-        path: local_rel,
+    let (mut initial, _) = pkg.build_cpu(tmp.path(), 0, None)?;
+    let bindings = initial
+        .world
+        .resource_mut::<ProjectAssetBindings>()
+        .unwrap();
+    let texture = |path| SceneAssetEntry {
+        id: "albedo".to_owned(),
+        path,
         kind: SceneAssetKind::Texture,
         shading: None,
         srgb: true,
-    });
+    };
+    let (local_id, added) = pkg.link_asset(
+        bindings,
+        &initial.assets,
+        tmp.path(),
+        texture(local_rel.clone()),
+    )?;
+    assert!(added);
+    assert!(
+        !pkg.link_asset(bindings, &initial.assets, tmp.path(), texture(local_rel))?
+            .1
+    );
     let ext_norm = normalize_manifest_path(&ext_tex_path, pkg.directory());
-    let ext_id = pkg.add_declared_asset(SceneAssetEntry {
-        id: infer_asset_id(&ext_tex_path),
-        path: ext_norm,
-        kind: SceneAssetKind::Texture,
-        shading: None,
-        srgb: true,
-    });
-    pkg.add_placement(ScenePlacement {
+    let (ext_id, _) = pkg.link_asset(bindings, &initial.assets, tmp.path(), texture(ext_norm))?;
+    assert_ne!(local_id, ext_id, "distinct files with colliding names");
+    assert!(pkg.placements().is_empty());
+    assert!(
+        bindings
+            .entries
+            .values()
+            .all(|asset| matches!(asset, LoadedProjectAsset::Texture { card: None, .. }))
+    );
+    assert!(
+        pkg.link_asset(
+            bindings,
+            &initial.assets,
+            tmp.path(),
+            texture("missing.png".into())
+        )
+        .is_err()
+    );
+    assert_eq!(pkg.declared_assets().len(), 2);
+    assert_eq!(bindings.entries.len(), 2);
+    // Simulate a placement authored in an existing project.
+    pkg.manifest.placements.push(ScenePlacement {
         name: "LocalCard".into(),
         asset: local_id.clone(),
         position: [0.0, 0.0, 0.0],
@@ -219,6 +264,8 @@ fn scene_project_folder_resolves_local_and_external_assets_and_saves_manifest() 
         scale: [1.0; 3],
         cast_shadow: true,
     });
+    assert!(pkg.unlink_asset(bindings, &local_id).is_err());
+    assert!(bindings.entries.contains_key(&local_id));
     pkg.save_manifest()?;
 
     let reloaded = reg.open(&proj_dir)?;
@@ -245,7 +292,58 @@ fn scene_project_folder_resolves_local_and_external_assets_and_saves_manifest() 
                 && a.category == engine_telemetry::AssetCategory::Texture
         })
         .expect("external texture in inventory");
+    assert!(
+        inv.iter()
+            .any(|a| a.manifest_asset_id.as_deref() == Some(&local_id)
+                && a.category == engine_telemetry::AssetCategory::Mesh)
+    );
+    assert!(
+        !inv.iter()
+            .any(|a| a.manifest_asset_id.as_deref() == Some(&ext_id)
+                && a.category == engine_telemetry::AssetCategory::Mesh)
+    );
     assert_eq!(local_row.origin, engine_telemetry::AssetOriginKind::Local);
     assert_eq!(ext_row.origin, engine_telemetry::AssetOriginKind::External);
+    Ok(())
+}
+
+#[test]
+fn import_isolates_sibling_files_and_rejects_incomplete_models() -> Result<()> {
+    use std::fs;
+    let tmp = tempfile::tempdir()?;
+    let project = tmp.path().join("scene");
+    let src = tmp.path().join("model.gltf");
+    let image = tmp.path().join("base color.png");
+    fs::write(
+        &src,
+        r#"{"images":[{"uri":"base%20color.png"},{"uri":"base%20color.png"}]}"#,
+    )?;
+    assert!(copy_asset_into_project(&src, &project).is_err());
+    assert_eq!(fs::read_dir(project.join("assets"))?.count(), 0);
+    let mut paths = Vec::new();
+    for bytes in [b"first".as_slice(), b"second"] {
+        fs::write(&image, bytes)?;
+        let model = project.join(copy_asset_into_project(&src, &project)?);
+        paths.push(model.with_file_name("base color.png"));
+        paths.push(project.join(copy_asset_into_project(&image, &project)?));
+    }
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(
+            fs::read(path)?,
+            if i < 2 {
+                b"first".as_slice()
+            } else {
+                b"second"
+            }
+        );
+    }
+    fs::write(&src, r#"{"buffers":[{"uri":"%2e%2e/nested.bin"}]}"#)?;
+    assert!(
+        copy_asset_into_project(&src, &project)
+            .unwrap_err()
+            .root_cause()
+            .to_string()
+            .contains("invalid relative")
+    );
     Ok(())
 }

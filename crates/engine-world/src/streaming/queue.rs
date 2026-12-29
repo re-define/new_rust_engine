@@ -8,9 +8,11 @@ use glam::IVec3;
 use std::collections::HashMap;
 
 const MAX_PENDING: usize = 32;
+const MAX_PAYLOAD_BYTES: u64 = 512 << 20;
 struct Pending {
-    ticket: IoTicket<CellRows>,
+    ticket: IoTicket<(CellRows, u64)>,
     requested: bool,
+    bytes: u64,
     priority: u16,
     rows: Option<Result<CellRows>>,
 }
@@ -25,11 +27,18 @@ pub(crate) struct StreamQueue {
 
 impl StreamQueue {
     pub fn use_pool(&mut self, pool: &IoPool) {
-        self.lane = Some(pool.lane("WorldCell", MAX_PENDING + 1, 512 << 20));
+        self.lane = Some(pool.lane("WorldCell", MAX_PENDING + 1, MAX_PAYLOAD_BYTES));
     }
 
-    pub fn waiting(&self) -> usize {
-        self.pending.values().filter(|p| p.rows.is_none()).count()
+    pub fn collect_stats(&self, stats: &mut super::StreamingStats) {
+        for p in self.pending.values() {
+            if p.rows.is_some() {
+                stats.ready_bytes += p.bytes;
+            } else {
+                stats.pending_reads += 1;
+                stats.pending_read_bytes += p.bytes;
+            }
+        }
     }
 
     pub fn has_pending(&self) -> bool {
@@ -40,7 +49,8 @@ impl StreamQueue {
         for p in self.pending.values_mut().filter(|p| p.rows.is_none()) {
             if let Some(value) = p.ticket.poll() {
                 p.ticket.receipt().finish("CellReceived", self.frame);
-                p.rows = Some(value);
+                p.bytes = value.as_ref().map_or(0, |(_, bytes)| *bytes);
+                p.rows = Some(value.map(|(rows, _)| rows));
             }
         }
     }
@@ -69,40 +79,30 @@ impl StreamQueue {
             p.requested = true;
             return Ok(());
         }
-        if self.pending.len() >= MAX_PENDING {
-            if let Some((&victim, _)) = self
+        // Keep the reservation through publication. A completed I/O ticket has already
+        // released the lane quota but its decoded vectors still occupy queue memory.
+        let estimated_bytes = source.reservation();
+        anyhow::ensure!(
+            estimated_bytes <= MAX_PAYLOAD_BYTES,
+            "cell {coord:?} exceeds the streaming queue budget"
+        );
+        let mut used = self.pending.values().map(|p| p.bytes).sum::<u64>();
+        while self.pending.len() >= MAX_PENDING || used + estimated_bytes > MAX_PAYLOAD_BYTES {
+            let Some((&victim, entry)) = self
                 .pending
                 .iter()
                 .filter(|(_, p)| p.priority < priority && !p.requested)
                 .min_by_key(|(_, p)| (p.priority, std::cmp::Reverse(p.ticket.receipt().id)))
-            {
-                self.cancel(victim);
-            } else {
+            else {
                 return Ok(());
-            }
+            };
+            used -= entry.bytes;
+            self.cancel(victim);
         }
         if self.lane.is_none() {
             self.use_pool(&IoPool::new(workers, Default::default())?)
         }
         self.generation += 1;
-        let estimated_bytes = match source {
-            ChunkSource::Memory(bp) => {
-                (std::mem::size_of_val(bp.detail_entities.as_slice())
-                    + std::mem::size_of_val(bp.shared_entities.as_slice())
-                    + bp.fast_geo.as_ref().map_or(0, |fg| {
-                        std::mem::size_of_val(fg.instances.as_slice())
-                            + fg.clusters
-                                .iter()
-                                .map(|c| {
-                                    c.len()
-                                        * std::mem::size_of::<crate::FastGeoCompressedInstance>()
-                                })
-                                .sum::<usize>()
-                            + std::mem::size_of_val(fg.colliders.as_slice())
-                    })) as u64
-            }
-            ChunkSource::File(_) => 64 << 10,
-        };
         let spec = IoRequest {
             frame: self.frame,
             generation: self.generation,
@@ -119,7 +119,18 @@ impl StreamQueue {
                     &[],
                 );
             }
-            source.read_on(coord, Some(ctx))
+            let rows = source.read_on(coord, Some(ctx))?;
+            // Count file-owned vectors on the I/O worker while they are hot.
+            // Memory blueprints share their FastGeo Arc and already know the row cost.
+            let bytes = match source {
+                ChunkSource::Memory { row_bytes, .. } => row_bytes,
+                ChunkSource::File { .. } => super::source::payload_bytes(
+                    &rows.detail,
+                    &rows.shared,
+                    rows.fast_geo.as_deref(),
+                ),
+            };
+            Ok((rows, bytes))
         })?;
         if let Some(ticket) = ticket {
             self.pending.insert(
@@ -127,12 +138,19 @@ impl StreamQueue {
                 Pending {
                     ticket,
                     requested: true,
+                    bytes: estimated_bytes,
                     priority,
                     rows: None,
                 },
             );
         }
         Ok(())
+    }
+
+    pub fn keep(&mut self, coord: IVec3) {
+        if let Some(p) = self.pending.get_mut(&coord) {
+            p.requested = true;
+        }
     }
 
     pub fn discard_unrequested(&mut self) {
@@ -145,16 +163,27 @@ impl StreamQueue {
         });
     }
 
+    pub fn finish_pending(&mut self, coord: IVec3) -> Result<Option<(CellRows, IoReceipt)>> {
+        let Some(pending) = self.pending.remove(&coord) else {
+            return Ok(None);
+        };
+        let receipt = pending.ticket.receipt().clone();
+        let rows = match pending.rows {
+            Some(result) => result?,
+            None => {
+                pending.ticket.promote(u16::MAX);
+                let (rows, _) = pending.ticket.wait()?;
+                receipt.finish("CellReceived", self.frame);
+                rows
+            }
+        };
+        Ok(Some((rows, receipt)))
+    }
+
     pub fn ready(&self, coord: IVec3) -> Option<CellCounts> {
         self.pending.get(&coord)?.rows.as_ref().map(|r| {
             r.as_ref()
                 .map_or_else(|_| CellCounts::default(), CellRows::counts)
         })
-    }
-
-    pub fn take(&mut self, coord: IVec3) -> Result<(CellRows, IoReceipt)> {
-        let pending = self.pending.remove(&coord).expect("pending cell");
-        let rows = pending.rows.expect("ready checked before commit")?;
-        Ok((rows, pending.ticket.receipt().clone()))
     }
 }

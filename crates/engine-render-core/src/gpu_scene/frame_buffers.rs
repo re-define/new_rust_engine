@@ -90,7 +90,7 @@ pub struct DynamicFrameBuffers {
     pub mat_args_buf: GpuBuffer,
     /// Address table shared by visibility, shading, and screen traces.
     pub vis_frame_buf: GpuBuffer,
-    /// Double-buffered 128-byte scene-agnostic `GpuWorldSurfaceParams` uniform buffer.
+    /// Per-slot `GpuWorldSurfaceParams`, including the live palette and surface weather.
     pub world_surface_buf: GpuBuffer,
     /// Double-buffered data-driven `AtmosphereFrame` uniform buffer.
     pub atmosphere_buf: GpuBuffer,

@@ -1,8 +1,8 @@
 //! Compacted Cluster-BLAS arena slabs and transient build scratch buffers.
 
 use super::{
-    BLAS_FIRST_SLAB_BYTES, BLAS_SLAB_BYTES, MAX_BLAS_BATCH, MAX_CLUSTERS_PER_SINGLE_BLAS,
-    MAX_CLUSTER_REFS_PER_BATCH,
+    BLAS_FIRST_SLAB_BYTES, BLAS_SLAB_BYTES, MAX_BLAS_BATCH, MAX_CLUSTER_REFS_PER_BATCH,
+    MAX_CLUSTERS_PER_SINGLE_BLAS,
 };
 use anyhow::{Context, Result};
 use engine_rhi::{BufferUsage, ResourceAuditFrame, ResourceSiteDesc};

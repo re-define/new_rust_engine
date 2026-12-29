@@ -22,6 +22,6 @@ pub use gpu_types::{
     GpuVfxRibbonQuad, GpuVfxSpawnBatch, VfxDynamicLight, VfxFramePacket,
 };
 pub use runtime::{
-    VfxAttachedRibbon, VfxBurstEvent, VfxDataChannel, VfxEmitterState, VfxInstanceHandle,
-    VfxLightningEvent, VfxRibbonStyle, VfxSystemInstance, VfxWorld,
+    VfxAttachedRibbon, VfxBurstEvent, VfxDataChannel, VfxInstanceHandle, VfxLightningEvent,
+    VfxRibbonStyle, VfxWorld,
 };

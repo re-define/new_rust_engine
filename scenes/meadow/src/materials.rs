@@ -1,12 +1,14 @@
 //! Procedural texture & material registration for Stylized Diving Bell Meadow.
 
-use crate::season::SeasonalMaterials;
+use crate::season::palette;
 use crate::textures;
-use engine_assets::{AssetRegistry, MaterialAsset, MaterialFlags, ShadingModel};
-use engine_core::AssetId;
+use engine_sim::authoring::{AssetId, AssetRegistry, MaterialAsset, MaterialFlags, ShadingModel};
 
 pub(crate) struct MeadowMaterials {
-    pub seasonal: SeasonalMaterials,
+    pub terrain_id: AssetId,
+    pub grass_id: AssetId,
+    pub canopy_id: AssetId,
+    pub bush_id: AssetId,
     pub bell_mat: AssetId,
     pub cavity_mat: AssetId,
     pub glass_mat: AssetId,
@@ -24,12 +26,22 @@ pub(crate) struct MeadowMaterials {
 }
 
 pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMaterials {
-    let rust_tex = assets.insert_named("meadow/tex/rust_metal", textures::build_rusted_metal_texture());
-    let warn_tex = assets.insert_named("meadow/tex/warn_sign", textures::build_warning_sign_texture());
-    let nowalk_tex =
-        assets.insert_named("meadow/tex/nowalk_sign", textures::build_no_walk_sign_texture());
-    let fence_tex =
-        assets.insert_named("meadow/tex/chainlink", textures::build_chainlink_fence_texture());
+    let rust_tex = assets.insert_named(
+        "meadow/tex/rust_metal",
+        textures::build_rusted_metal_texture(),
+    );
+    let warn_tex = assets.insert_named(
+        "meadow/tex/warn_sign",
+        textures::build_warning_sign_texture(),
+    );
+    let nowalk_tex = assets.insert_named(
+        "meadow/tex/nowalk_sign",
+        textures::build_no_walk_sign_texture(),
+    );
+    let fence_tex = assets.insert_named(
+        "meadow/tex/chainlink",
+        textures::build_chainlink_fence_texture(),
+    );
     let leaf_cluster_tex = assets.insert_named(
         "meadow/tex/leaf_sdf",
         textures::build_leaf_cluster_alpha_texture(),
@@ -42,8 +54,8 @@ pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMateria
     let terrain_base = MaterialAsset {
         name: "MeadowTerrainMat".into(),
         shading: ShadingModel::TOON,
-        base_color: [0.13, 0.36, 0.07, 1.0],
-        vertex_palette_secondary: [0.34, 0.50, 0.08],
+        base_color: palette::GROUND,
+        vertex_palette_secondary: palette::PATCH,
         vertex_palette_tip: [0.48, 0.64, 0.12],
         vertex_palette_tip_blend: 0.25,
         vertex_palette_variation: 0.92,
@@ -63,13 +75,13 @@ pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMateria
         tessellation_dice_rate: 2.0,
         ..Default::default()
     };
-    let terrain_mat = assets.insert_named("meadow/mat/terrain", terrain_base.clone());
+    let terrain_mat = assets.insert_named("meadow/mat/terrain", terrain_base);
 
     let grass_base = MaterialAsset {
         name: "MeadowGrassMat".into(),
         shading: ShadingModel::TOON,
-        base_color: [0.13, 0.36, 0.07, 1.0],
-        vertex_palette_secondary: [0.34, 0.50, 0.08],
+        base_color: palette::GROUND,
+        vertex_palette_secondary: palette::PATCH,
         vertex_palette_tip: [0.48, 0.64, 0.12],
         vertex_palette_tip_blend: 0.58,
         vertex_palette_variation: 0.92,
@@ -83,12 +95,12 @@ pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMateria
         coat_strength: 1.0,
         ..Default::default()
     };
-    let grass_mat = assets.insert_named("meadow/mat/grass", grass_base.clone());
+    let grass_mat = assets.insert_named("meadow/mat/grass", grass_base);
 
     let canopy_base = MaterialAsset {
         name: "MeadowCanopyMat".into(),
         shading: ShadingModel::TOON,
-        base_color: [0.24, 0.56, 0.14, 1.0],
+        base_color: palette::LEAF_BASE,
         albedo_tex: Some(leaf_cluster_tex),
         alpha_cutoff: 0.48,
         roughness: 0.82,
@@ -97,12 +109,12 @@ pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMateria
         coat_strength: 0.0,
         ..Default::default()
     };
-    let canopy_mat = assets.insert_named("meadow/mat/canopy", canopy_base.clone());
+    let canopy_mat = assets.insert_named("meadow/mat/canopy", canopy_base);
 
     let bush_base = MaterialAsset {
         name: "MeadowBushMat".into(),
         shading: ShadingModel::TOON,
-        base_color: [0.16, 0.44, 0.11, 1.0],
+        base_color: palette::LEAF_BASE,
         albedo_tex: Some(leaf_cluster_tex),
         alpha_cutoff: 0.48,
         roughness: 0.84,
@@ -111,7 +123,7 @@ pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMateria
         coat_strength: 0.0,
         ..Default::default()
     };
-    let bush_mat = assets.insert_named("meadow/mat/bush", bush_base.clone());
+    let bush_mat = assets.insert_named("meadow/mat/bush", bush_base);
 
     let bell_mat = assets
         .insert_named(
@@ -322,16 +334,10 @@ pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMateria
         .id;
 
     MeadowMaterials {
-        seasonal: SeasonalMaterials {
-            terrain_id: terrain_mat.id,
-            terrain_base,
-            grass_id: grass_mat.id,
-            grass_base,
-            canopy_id: canopy_mat.id,
-            canopy_base,
-            bush_id: bush_mat.id,
-            bush_base,
-        },
+        terrain_id: terrain_mat.id,
+        grass_id: grass_mat.id,
+        canopy_id: canopy_mat.id,
+        bush_id: bush_mat.id,
         bell_mat,
         cavity_mat,
         glass_mat,

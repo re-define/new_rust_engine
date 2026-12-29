@@ -242,6 +242,38 @@ impl PersistentRayPool {
         Ok((tlas_id, bindings_id, motion_len))
     }
 
+    /// Growing the global partition changes static PTLAS indices. Rebuild once on either
+    /// capacity increase and keep both bounds stable across smaller streaming cuts.
+    pub(super) fn update_ptlas_config(&mut self) -> PtlasConfig {
+        let need_dyn_cap = self
+            .dyn_count
+            .max(self.prev_dyn_count)
+            .max(1024)
+            .next_power_of_two()
+            .min(RAY_DYN_RESERVED) as u32;
+        let need_static_cap = (self.static_high_water - RAY_DYN_RESERVED)
+            .max(2048)
+            .next_power_of_two()
+            .min(RAY_STATIC_CAPACITY) as u32;
+        if need_dyn_cap > self.ptlas_dyn_cap || need_static_cap > self.ptlas_static_cap {
+            self.ptlas_dyn_cap = self.ptlas_dyn_cap.max(need_dyn_cap);
+            self.ptlas_static_cap = self.ptlas_static_cap.max(need_static_cap);
+            self.ptlas_initialized = false;
+        }
+        PtlasConfig {
+            instance_count: self.ptlas_dyn_cap + self.ptlas_static_cap,
+            // The wrapped 128 m grid does not impose a density bound on any one cell.
+            max_instance_per_partition: self.ptlas_static_cap,
+            partition_count: if self.ptlas_static_cap > 4096 {
+                256
+            } else {
+                64
+            },
+            max_instance_in_global_partition: self.ptlas_dyn_cap,
+            fast_build: false,
+        }
+    }
+
     /// Upload dirty patches/clears/motion and emit 128m spatial-partitioned PTLAS writes/commands
     /// (`VK_NV_partitioned_acceleration_structure`). Steady frames touch ONLY `PTLAS_PARTITION_GLOBAL`
     /// plus the dirty static slots' 128m partitions!
@@ -260,43 +292,18 @@ impl PersistentRayPool {
         let prev_dyn = self.prev_dyn_count;
         let (tlas_id, bindings_id, motion_len) =
             self.flush_patches_and_motion(d, rdg, frame_slot, pipelines)?;
+        let config = self.update_ptlas_config();
+        let partition_shift = config.partition_count.ilog2() / 2;
+        let partition_mask = (1 << partition_shift) - 1;
         self.prev_dyn_count = self.dyn_count;
         self.prev_dyn_blas_hash = self.dyn_blas_hash;
 
         let (clod_anchor_pos, clod_tier_shifted) =
             self.resolve_clod_anchor(asset_blas_table, cam_in_origin);
 
-        let static_count = self.static_high_water.saturating_sub(RAY_DYN_RESERVED) as u32;
+        let static_count = (self.static_high_water - RAY_DYN_RESERVED) as u32;
         let dyn_count = self.dyn_count as u32;
-        let need_dyn_cap = dyn_count
-            .max(prev_dyn as u32)
-            .max(1024)
-            .next_power_of_two()
-            .min(RAY_DYN_RESERVED as u32);
-        let need_static_cap = static_count
-            .max(2048)
-            .next_power_of_two()
-            .min((MAX_RAY_INSTANCES - RAY_DYN_RESERVED) as u32);
-        let cap_grew = need_dyn_cap > self.ptlas_dyn_cap || need_static_cap > self.ptlas_static_cap;
-        if cap_grew {
-            self.ptlas_dyn_cap = self.ptlas_dyn_cap.max(need_dyn_cap);
-            self.ptlas_static_cap = self.ptlas_static_cap.max(need_static_cap);
-        }
-        let (partition_count, partition_mask, partition_shift) = if self.ptlas_static_cap > 4096 {
-            (256u32, 15u32, 4u32)
-        } else {
-            (64u32, 7u32, 3u32)
-        };
-        let config = PtlasConfig {
-            instance_count: self.ptlas_dyn_cap + self.ptlas_static_cap,
-            max_instance_per_partition: self.ptlas_static_cap.min(16_384),
-            partition_count,
-            max_instance_in_global_partition: self.ptlas_dyn_cap,
-            fast_build: false,
-        };
-
-        let force_rebuild =
-            !self.ptlas_initialized || force_full_rebuild || clod_tier_shifted || cap_grew;
+        let force_rebuild = !self.ptlas_initialized || force_full_rebuild || clod_tier_shifted;
         self.ptlas_initialized = true;
 
         let (dyn_emit_count, static_emit_count, dirty_static_buf) = if force_rebuild {
@@ -495,7 +502,7 @@ impl PersistentRayPool {
         let (clod_anchor_pos, clod_tier_shifted) =
             self.resolve_clod_anchor(asset_blas_table, cam_in_origin);
 
-        let static_count = self.static_high_water.saturating_sub(RAY_DYN_RESERVED) as u32;
+        let static_count = (self.static_high_water - RAY_DYN_RESERVED) as u32;
         let dyn_count = self.dyn_count as u32;
         let total_count = dyn_count + static_count;
 

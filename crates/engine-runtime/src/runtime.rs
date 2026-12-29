@@ -279,7 +279,31 @@ impl EngineRuntime {
 
     /// Wait until all pipelined RenderThread + RhiThread + GPU frames have completed.
     pub fn flush_gpu(&mut self) -> Result<()> {
+        self.finish_async_feedback()?;
         self.render_thread.flush()
+    }
+
+    // A flush has no FrameOutcome, and a synchronous request returns the new
+    // frame only. In both cases apply the older reply before it is overwritten.
+    fn finish_async_feedback(&mut self) -> Result<()> {
+        if self.render_thread.collect_pending()?.is_some() {
+            apply_static_feedback(&mut self.sim.world, self.render_thread.latest_metrics());
+        }
+        Ok(())
+    }
+
+    /// Preserve the swapchain on failure at any stage before publishing a new scene.
+    pub fn recover_scene_switch(self, error: anyhow::Error) -> SceneSwitchError {
+        match self.into_prepared_surface() {
+            Ok(surface) => SceneSwitchError {
+                error,
+                surface: Some(Box::new(surface)),
+            },
+            Err(recovery) => SceneSwitchError {
+                error: error.context(format!("surface recovery also failed: {recovery:#}")),
+                surface: None,
+            },
+        }
     }
 
     /// Cleanly tear down the current scene's simulation and GPU caches while preserving the live
@@ -313,7 +337,7 @@ impl EngineRuntime {
         let wind_strength = camera.wind_strength;
         let recycled_buffers = self.render_thread.take_buffers();
         let reconstruction = &self.reconstruction;
-        let sim_out = self.sim.step_frame(
+        let mut sim_out = self.sim.step_frame(
             camera,
             input,
             SimStepOptions {
@@ -324,6 +348,13 @@ impl EngineRuntime {
             |cam, frame_id| reconstruction.prepare_camera(cam, frame_id),
         )?;
 
+        if bridge.is_some() || self.studio.hud.visible {
+            self.studio.sample_wall_time();
+        }
+        if self.studio.hud.visible {
+            self.compose_hud(&mut sim_out);
+        }
+
         let rendered_view = (
             sim_out.snapshot.camera.world_pos,
             sim_out.snapshot.camera.target,
@@ -331,6 +362,7 @@ impl EngineRuntime {
         let active_lights = sim_out.snapshot.scene.lights.len() as u32;
 
         let mut render_config = self.sim.render_config;
+        render_config.capture_timeline |= self.studio.panel == Some("timeline");
         if let Some(cov) = self.studio.cloud_override {
             render_config.atmosphere.cloud_layer[2] = cov;
             render_config.options.clouds = if cov > 0.01 {
@@ -343,21 +375,15 @@ impl EngineRuntime {
             }
         }
 
-        // Readback waits for this frame. Interactive frames can overlap the renderer.
+        if readback_rgba || render_config.capture_graph {
+            self.finish_async_feedback()?;
+        }
         let (metrics, rgba8) =
             self.render_thread
                 .render_frame(sim_out.snapshot, render_config, readback_rgba)?;
 
-        // Close the GT <-> RT HLOD GPU residency feedback loop incrementally (UE 5.10 5-frame warmup),
-        // strictly gated on `fresh_delivery` so stale cached metrics are never applied twice after flush.
-        if metrics.fresh_delivery
-            && metrics.frame_id > 0
-            && let Some(index) = self.sim.world.representation_index_mut()
-        {
-            index.apply_resident_page_deltas(
-                &metrics.resident_static_entered,
-                &metrics.resident_static_exited,
-            );
+        if metrics.fresh_delivery {
+            apply_static_feedback(&mut self.sim.world, &metrics);
         }
 
         let outcome = FrameOutcome {
@@ -386,6 +412,42 @@ impl EngineRuntime {
         // Advance message retention epoch once per frame (2-frame double-buffered retention).
         self.sim.world.advance_message_epoch();
         Ok(outcome)
+    }
+
+    /// Preserve custom artwork from WorldExtractor producers. Cloning happens only
+    /// when a producer still shares the frame, never for diagnostics alone.
+    fn compose_hud(&self, frame: &mut SimFrameOutcome) {
+        let stream = &frame.stream;
+        let frame_ms = self.studio.smoothed_wall_ms;
+        let data = crate::HudReadout {
+            fps: 1000. / frame_ms,
+            frame_ms,
+            entities: stream.total_entities,
+            total_agents: self.sim.agent_ids().len() as u32,
+            active_agents: self.sim.agent_counts().active as u32,
+            activated: stream.activated_chunks,
+            loaded: stream.loaded_chunks,
+            unloaded: stream.unloaded_blueprints,
+            pending_reads: stream.pending_reads,
+            pending_bytes: stream.pending_read_bytes,
+            ready_bytes: stream.ready_bytes,
+            deferred: stream.deferred_transitions,
+        };
+        let packets = &mut frame.snapshot.extensions;
+        let mut hud = packets.remove::<crate::HudFrame>().unwrap_or_default();
+        Arc::make_mut(&mut hud).draw_diagnostics(self.reconstruction.output, self.studio.hud, data);
+        if !hud.is_empty() {
+            packets.insert_arc(hud);
+        }
+    }
+}
+
+fn apply_static_feedback(world: &mut World, metrics: &RenderThreadMetrics) {
+    if let Some(index) = world.representation_index_mut() {
+        index.apply_resident_page_deltas(
+            &metrics.resident_static_entered,
+            &metrics.resident_static_exited,
+        );
     }
 }
 
@@ -451,12 +513,23 @@ pub fn load_scene<S>(
         let _scope = startup.span("Startup", "CreateRuntime");
         create(config)?
     };
+    let state = build_scene(&mut runtime, package, assets, npcs, &trace)?;
+    Ok((runtime, state))
+}
+
+fn build_scene<S>(
+    runtime: &mut EngineRuntime,
+    package: &crate::scene::ScenePackage<S>,
+    assets: &Path,
+    npcs: usize,
+    trace: &crate::Trace,
+) -> Result<S> {
     let io = runtime.io.clone();
-    let state = package.load_into(&mut runtime, &io, assets, npcs, Some(&trace))?;
+    let state = package.load_into(runtime, &io, assets, npcs, Some(trace))?;
     runtime
         .validate_systems()
         .with_context(|| format!("compiling scene {}", package.label()))?;
-    Ok((runtime, state))
+    Ok(state)
 }
 
 /// Recoverable error returned by [`load_scene_with_surface`], preserving the live
@@ -492,20 +565,8 @@ pub fn load_scene_with_surface<S>(
             });
         }
     };
-    let io = runtime.io.clone();
-    let state = match package.load_into(&mut runtime, &io, assets, npcs, Some(&trace)) {
-        Ok(state) => state,
-        Err(error) => {
-            let surface = runtime.into_prepared_surface().ok().map(Box::new);
-            return Err(SceneSwitchError { error, surface });
-        }
-    };
-    if let Err(error) = runtime
-        .validate_systems()
-        .with_context(|| format!("compiling scene {}", package.label()))
-    {
-        let surface = runtime.into_prepared_surface().ok().map(Box::new);
-        return Err(SceneSwitchError { error, surface });
+    match build_scene(&mut runtime, package, assets, npcs, &trace) {
+        Ok(state) => Ok((runtime, state)),
+        Err(error) => Err(runtime.recover_scene_switch(error)),
     }
-    Ok((runtime, state))
 }

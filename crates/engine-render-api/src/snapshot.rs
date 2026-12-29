@@ -99,6 +99,15 @@ pub enum RenderBatchRef<'a> {
     Transient(&'a RenderColumns, std::ops::Range<usize>),
 }
 
+impl<'a> RenderBatchRef<'a> {
+    fn rows(self) -> (&'a RenderColumns, std::ops::Range<usize>) {
+        match self {
+            Self::Shared(page) => (page, 0..page.len()),
+            Self::Transient(columns, range) => (columns, range),
+        }
+    }
+}
+
 impl RenderScene {
     /// All GPU input rows, including blocks without entity handles.
     pub fn instance_count(&self) -> usize {
@@ -117,19 +126,16 @@ impl RenderScene {
     }
 
     pub fn instance_batches(&self) -> impl Iterator<Item = RenderView<'_>> {
-        self.batches.iter().map(|b| match b {
-            RenderBatch::Shared(p) => p.view(0..p.len()),
-            RenderBatch::Transient(r) => self.transient.view(r.clone()),
+        self.batch_refs().map(|batch| {
+            let (columns, range) = batch.rows();
+            columns.view(range)
         })
     }
 
-    /// Entity-backed instances only. Static blocks are in `static_frame.pages`.
+    /// Entity-backed instances only. Static blocks are in the static frame.
     pub fn instances(&self) -> impl Iterator<Item = RenderItem<'_>> {
-        self.batches.iter().flat_map(|b| {
-            let (columns, range) = match b {
-                RenderBatch::Shared(page) => (page.as_ref(), 0..page.len()),
-                RenderBatch::Transient(r) => (&self.transient, r.clone()),
-            };
+        self.batch_refs().flat_map(|batch| {
+            let (columns, range) = batch.rows();
             range.map(move |i| columns.item(i))
         })
     }

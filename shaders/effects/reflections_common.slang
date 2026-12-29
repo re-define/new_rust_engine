@@ -63,7 +63,7 @@ bool loadReflSurface(GpuCamera cam, uint2 pixel, out ReflSurface s) {
         return false;
     Lobes l = pixelLobes(cam, pixel);
     s.width = l.coat > 0 ? min(s.rough, l.coatRough) : s.rough;
-    if (s.width >= 0.38) return false;
+    if (s.width >= TRACE_ROUGHNESS_LIMIT) return false;
     unpackGbufAlbedo(gTextures[reflAlbedo()].Load(int3(pixel, 0)), color, shading, metal);
     if (shading != SHADING_PBR && shading != SHADING_WATER && shading != SHADING_TERRAIN) return false;
     if (!reconstructWorldPosFromVis64(cam, pc.visibility, pixel, cam.screen_and_counts.xy, s.p)) return false;

@@ -50,7 +50,10 @@ impl SurfacePool {
 
     #[inline]
     pub(super) fn is_cutout(&self, slot: u32) -> bool {
-        self.slot_cutout.get(slot as usize).copied().unwrap_or(false)
+        self.slot_cutout
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     #[inline]
@@ -337,7 +340,10 @@ impl GpuSceneCache {
             (encoded.extra_slots[3] & engine_assets::MaterialFlags::DOUBLE_SIDED.0) != 0;
         let s_idx = slot as usize;
         if self.world.surfaces.slot_double_sided.len() <= s_idx {
-            self.world.surfaces.slot_double_sided.resize(s_idx + 1, false);
+            self.world
+                .surfaces
+                .slot_double_sided
+                .resize(s_idx + 1, false);
         }
         self.world.surfaces.slot_double_sided[s_idx] = double_sided;
         let is_cutout = m.alpha_cutoff > 0.;

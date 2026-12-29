@@ -21,24 +21,47 @@ float adaptTo(float previous, float target,float dt,bool reset) {
     return lerp(previous,target,1-exp(-max(0.0,dt)*rate));
 }
 
-// A stochastic hit/miss or a jittered silhouette is weak evidence for a
-// change in the reflected scene. A coherent change can still reject all
-// history on a stationary surface in one frame. Reuse the existing 3x3
-// footprint in perceptual space, before adding stationary edge slack.
-float resolveChange(float alpha, float changeSum, float3 previous, float3 low, float3 high) {
-    float3 residual = abs(previous - clamp(previous, low, high));
-    float error = max(residual.x, max(residual.y, residual.z));
-    float agreement = smoothstep(3.5, 7.5, changeSum);
-    return saturate(alpha - 1.0) * agreement * smoothstep(0.035, 0.21, error);
+// HDR alpha stays below 0.5 for all sky. Subpixel light sources keep their
+// history across jitter phases. RGB-only Niagara draws preserve this tag.
+static const float SKY_LIGHT_ALPHA = 0.25;
+
+// Current-frame 3x3 footprint in perceptual space.
+struct DisplayFootprint {
+    float3 current;
+    float3 low;
+    float3 high;
+    float changeSum;
+    float maxAlpha;
+};
+
+bool openSky(DisplayFootprint f) {
+    return f.maxAlpha == 0.0;
 }
 
-// Alpha in native RGBA16F history is point sampled. The six positive
-// half-float exponents [1,64) hold 32 surface buckets, three directions
-// and 64 levels of contrast. Sky stays below 0.5. An invalid tag cannot
-// confirm a match. The bucket only gates a one-frame clamp deferral.
+float resolveChange(float alpha, float3 previous, DisplayFootprint f, float stationaryDetail) {
+    // The sky ray cannot reproject a moving sprite. A new or departing
+    // sprite must respond even if one adjacent pixel still contains it.
+    bool skyOnly = openSky(f);
+    float3 residual = abs(previous - (skyOnly ? f.current : clamp(previous, f.low, f.high)));
+    float error = max(residual.x, max(residual.y, residual.z));
+    // A single stochastic hit or jittered silhouette is weak evidence of
+    // a new reflection. Require coherent agreement on opaque surfaces.
+    // A high-contrast stationary footprint can change every hit together
+    // under subpixel jitter. Respect the same detail bound as history clipping.
+    float agreement = skyOnly ? 1.0
+        : saturate(alpha - 1.0) * smoothstep(3.5, 7.5, f.changeSum) * (1.0 - stationaryDetail);
+    return agreement * smoothstep(0.035, 0.21, error);
+}
+
+// Eight FP16 exponents [1,256) encode 32 surface buckets, four states
+// and 64 contrast levels. The history tag is point sampled. Sky stays below
+// 0.5 and a surface without a valid tag stores exactly 0.5.
+static const uint DISPLAY_CLAMP_UP = 1u;
+static const uint DISPLAY_CLAMP_DOWN = 2u;
+static const uint DISPLAY_SURFACE_SWITCH = 3u;
 struct DisplayHistory {
     uint surface;
-    uint direction;
+    uint state;
     float contrast;
 };
 uint displaySurface(float motionTag) {
@@ -47,7 +70,7 @@ uint displaySurface(float motionTag) {
 float packDisplayHistory(bool sky, DisplayHistory h) {
     if (sky) return 0.25 * saturate(h.contrast);
     if (h.surface == 0u) return 0.5;
-    uint key = (h.surface - 1u) * 3u + h.direction;
+    uint key = (h.surface - 1u) * 4u + h.state;
     uint range = uint(round(63.0 * saturate(h.contrast)));
     // Normalized fp16 values are exactly representable in fp32 with the
     // bottom 13 mantissa bits clear. No native 16-bit arithmetic required.
@@ -55,15 +78,26 @@ float packDisplayHistory(bool sky, DisplayHistory h) {
 }
 DisplayHistory unpackDisplayHistory(float alpha) {
     DisplayHistory h = (DisplayHistory)0;
-    if (alpha >= 1 && alpha < 64) {
+    if (alpha >= 1 && alpha < 256) {
         uint bits = (asuint(alpha) - asuint(1.0)) >> 13;
-        h.surface = (bits >> 6) / 3u + 1u;
-        h.direction = (bits >> 6) % 3u;
+        h.surface = (bits >> 6) / 4u + 1u;
+        h.state = (bits >> 6) % 4u;
         h.contrast = float(bits & 63u) / 63.0;
     } else if (alpha < 0.5) {
         h.contrast = saturate(alpha * 4);
     }
     return h;
+}
+
+// At a subpixel boundary, jitter can alternate the two stationary surfaces
+// under a pixel. The first change is still a disocclusion. Only a second
+// consecutive switch of valid tags can preserve coverage across that edge.
+float displayCoverage(DisplayHistory prior, inout DisplayHistory next,
+                      float speed, bool jittered) {
+    if (!jittered || next.surface == 0u || prior.surface == 0u ||
+        next.surface == prior.surface || speed >= 0.09) return 0;
+    next.state = DISPLAY_SURFACE_SWITCH;
+    return prior.state == DISPLAY_SURFACE_SWITCH ? 1 - smoothstep(0.01, 0.09, speed) : 0;
 }
 
 // One jitter phase can line up a row of subpixel bevels across all nine
@@ -76,7 +110,7 @@ float deferDisplayClamp(DisplayHistory prior, inout DisplayHistory next,
     float jump = max(up, down);
     if (!jittered || next.surface == 0u || prior.surface != next.surface ||
         speed >= 0.09 || reactive >= 1.0 || jump <= 0.005) return 0;
-    next.direction = up > down ? 1u : 2u;
-    if (next.direction == prior.direction) return 0;
-    return (1 - smoothstep(0.01, 0.09, speed)) * (1 - reactive);
+    next.state = up > down ? DISPLAY_CLAMP_UP : DISPLAY_CLAMP_DOWN;
+    if (next.state == prior.state) return 0;
+    return 1 - smoothstep(0.01, 0.09, speed);
 }

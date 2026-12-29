@@ -9,9 +9,9 @@
 use super::abi::storage;
 #[cfg(test)]
 use super::abi::upload;
-use super::build::{AccelerationBuild, Build};
 #[cfg(test)]
 use super::build::BuildResources;
+use super::build::{AccelerationBuild, Build};
 use crate::device::has_extension;
 use crate::{GpuBuffer, VulkanDevice};
 use anyhow::{Context, Result, ensure};
@@ -193,6 +193,23 @@ impl PtlasDevice {
             ),
         })
     }
+
+    /// Query storage and reusable build/update scratch without allocating either buffer.
+    pub(super) fn build_sizes(&self, d: &VulkanDevice, cfg: PtlasConfig) -> Result<(u64, u64)> {
+        cfg.validate_partition_limit(self.max_partition_count)?;
+        let input = cfg.to_vk();
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe { (self.sizes)(d.device.handle(), &input, &mut sizes) };
+        ensure!(
+            sizes.acceleration_structure_size > 0,
+            "driver returned empty PTLAS size for {cfg:?}"
+        );
+        let scratch_bytes = sizes
+            .build_scratch_size
+            .max(sizes.update_scratch_size)
+            .max(self.scratch_alignment);
+        Ok((sizes.acceleration_structure_size, scratch_bytes))
+    }
 }
 
 /// Partitioning dimensions for one `PtlasTopLevel` instance.
@@ -206,6 +223,19 @@ pub struct PtlasConfig {
 }
 
 impl PtlasConfig {
+    pub(super) fn validate_partition_limit(self, limit: u32) -> Result<()> {
+        // VUID-VkPartitionedAccelerationStructureInstancesInputNV-partitionCount-10535.
+        let required =
+            u64::from(self.partition_count) + u64::from(self.max_instance_in_global_partition);
+        ensure!(
+            required <= u64::from(limit),
+            "PTLAS requires {} spatial partitions + {} global instances, exceeding maxPartitionCount {limit}",
+            self.partition_count,
+            self.max_instance_in_global_partition
+        );
+        Ok(())
+    }
+
     fn to_vk(self) -> PtlasInstancesInput {
         let flags = if self.fast_build {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
@@ -300,12 +330,6 @@ impl PtlasTopLevel {
             .ptlas
             .as_ref()
             .context("VK_NV_partitioned_acceleration_structure unavailable")?;
-        ensure!(
-            cfg.partition_count <= ext.max_partition_count,
-            "PTLAS partition_count {} exceeds device limit {}",
-            cfg.partition_count,
-            ext.max_partition_count
-        );
         let fits = slot.as_ref().is_some_and(|s| {
             s.config.instance_count >= cfg.instance_count
                 && s.config.max_instance_per_partition >= cfg.max_instance_per_partition
@@ -316,23 +340,8 @@ impl PtlasTopLevel {
         if fits {
             return Ok(());
         }
-        let input = cfg.to_vk();
-        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        unsafe { (ext.sizes)(d.device.handle(), &input, &mut sizes) };
-        ensure!(
-            sizes.acceleration_structure_size > 0,
-            "driver returned empty PTLAS size"
-        );
-        let scratch_bytes = sizes
-            .build_scratch_size
-            .max(sizes.update_scratch_size)
-            .max(ext.scratch_alignment);
-        let storage_buf = storage(
-            d,
-            sizes.acceleration_structure_size,
-            "PtlasStorage",
-            Self::PTLAS_ALIGN,
-        )?;
+        let (storage_bytes, scratch_bytes) = ext.build_sizes(d, cfg)?;
+        let storage_buf = storage(d, storage_bytes, "PtlasStorage", Self::PTLAS_ALIGN)?;
         let scratch = storage(d, scratch_bytes, "PtlasScratch", ext.scratch_alignment)?;
         let address = storage_buf
             .device_address
@@ -341,7 +350,7 @@ impl PtlasTopLevel {
             storage: storage_buf,
             scratch,
             address,
-            storage_bytes: sizes.acceleration_structure_size,
+            storage_bytes,
             scratch_bytes,
             config: cfg,
             initialized: false,

@@ -4,8 +4,8 @@
 //! StaticFrame::fast_geo_pages (O(1) GPU persistent Blocks slots + parallel RayScene emit),
 //! while NaniteAssembly clusters emit into cached RenderColumns for GPU zero-flatten slots.
 
-use super::{ExtractionCache, FAST_GEO_GEN_BIT};
 use super::geometry::Source;
+use super::{ExtractionCache, FAST_GEO_GEN_BIT};
 use engine_assets::{
     AssetRegistry, ClusterGeometryComponent, MaterialKey, MeshAsset,
     foliage::{FOLIAGE_BONE_COUNT, foliage_wind_variant},
@@ -127,7 +127,8 @@ impl FastGeoPageIdAllocator {
 
     fn free_all(&mut self, ids: &[u32]) {
         for &id in ids {
-            self.free.push(id & !engine_world::static_scene::FAST_GEO_PAGE_BIT);
+            self.free
+                .push(id & !engine_world::static_scene::FAST_GEO_PAGE_BIT);
         }
     }
 }
@@ -157,7 +158,8 @@ impl ExtractionCache {
         prev_foliage_skin_base: Option<u32>,
         batches: &mut Vec<RenderBatch>,
     ) -> (Vec<Arc<engine_world::static_scene::StaticPage>>, usize) {
-        let mut fast_geo_static_pages: Vec<Arc<engine_world::static_scene::StaticPage>> = Vec::new();
+        let mut fast_geo_static_pages: Vec<Arc<engine_world::static_scene::StaticPage>> =
+            Vec::new();
         let mut fast_geo_static_rows = 0usize;
         let world_switched = self.fast_geo_world != world.world_id();
         let missed_fg = world.messages_missed(&self.fast_geo_cursor);

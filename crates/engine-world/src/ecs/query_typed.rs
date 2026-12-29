@@ -309,10 +309,6 @@ pub trait WorldFetch<'a> {
         row: usize,
         id: EntityId,
     ) -> Option<Self::Item>;
-    /// Optional single-type `TypeId` when fetching a single component (enables transparent Sparse fast-path).
-    fn single_component_type() -> Option<TypeId> {
-        None
-    }
     fn fetch_entity(world: &'a World, id: EntityId) -> Option<Self::Item>;
 }
 
@@ -567,28 +563,49 @@ impl World {
         Q::collect_required(&mut required);
         F::collect_types(&mut required, &mut excluded);
 
-        // If any required type lives in SparseStorage, iterate the smallest sparse set and
-        // validate remaining components & filters directly per entity.
-        if let Some(&sparse_ty) = required.iter().find(|&&ty| self.meta.is_sparse(ty)) {
-            let mut out = Vec::new();
-            if let Some(ids_and_ticks) = self.sparse.ids_and_ticks_erased(sparse_ty) {
-                for (id, ticks) in ids_and_ticks {
-                    if !self.is_alive(id) {
-                        continue;
-                    }
-                    if !F::matches_sparse_entity(self, id, ticks, since) {
-                        continue;
-                    }
-                    if let Some(item) = Q::fetch_entity(self, id) {
+        // No required columns: empty archetypes and sparse-only entities have
+        // no table row. Spatial blocks contain exactly the published live IDs.
+        let mut out = Vec::new();
+        if required.is_empty() {
+            self.for_each_block(|bid, _, _, _| {
+                for &id in crate::block_soa::ids(self.arena().block_bytes(bid)) {
+                    let ticks = ComponentTicks {
+                        added: 0,
+                        changed: 0,
+                    };
+                    if F::matches_sparse_entity(self, id, ticks, since)
+                        && let Some(item) = Q::fetch_entity(self, id)
+                    {
                         out.push((id, item));
                     }
+                }
+            });
+            return out;
+        }
+
+        // If any required type lives in SparseStorage, iterate the smallest sparse set and
+        // validate remaining components & filters directly per entity.
+        if let Some(set) = required
+            .iter()
+            .filter(|&&ty| self.meta.is_sparse(ty))
+            .map(|ty| self.sparse.sets.get(ty))
+            .min_by_key(|set| set.map_or(0, |s| s.len_erased()))
+        {
+            let Some(set) = set else {
+                return out;
+            };
+            let (ids, ticks) = set.ids_and_ticks_erased();
+            for (&id, &ticks) in ids.iter().zip(ticks) {
+                if F::matches_sparse_entity(self, id, ticks, since)
+                    && let Some(item) = Q::fetch_entity(self, id)
+                {
+                    out.push((id, item));
                 }
             }
             return out;
         }
 
         // Pure Table fast path: filter at archetype -> page -> row granularity.
-        let mut out = Vec::new();
         let plan = self.components.plan_filtered(&required, &excluded);
         for &arch_idx in plan.iter() {
             if !F::matches_archetype(self, arch_idx, since) {
@@ -664,11 +681,10 @@ pub(crate) fn sparse_changed_iter<T: Component>(
     } else {
         set.last_tick() <= since
     };
-    set.iter_with_ticks().filter_map(move |(id, val, ticks)| {
-        if skip {
-            return None;
-        }
-        let stamp = if added { ticks.added } else { ticks.changed };
-        (stamp > since).then_some((id, val))
-    })
+    set.iter_with_ticks()
+        .take(if skip { 0 } else { set.len() })
+        .filter_map(move |(id, val, ticks)| {
+            let stamp = if added { ticks.added } else { ticks.changed };
+            (stamp > since).then_some((id, val))
+        })
 }

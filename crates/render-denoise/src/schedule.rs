@@ -24,6 +24,7 @@ pub fn add_diffuse_filter(g: &mut RenderSystemGraph) {
                 prod::Direct::NAME,
                 prod::Indirect::NAME,
                 prod::GBuffer::NAME,
+                prod::View::NAME,
                 prod::Visibility::NAME,
                 prod::SkySpecular::NAME,
             ])

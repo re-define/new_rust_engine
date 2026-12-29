@@ -3,11 +3,11 @@
 //! Anchors all TLAS instances in 1024m quantized `scene_origin` space so static HLOD
 //! and `FastGeoStaticCluster` pages stay bit-identical across camera motion.
 //!
-//! Layout (`MAX_RAY_INSTANCES = 131_072`):
+//! Layout (`MAX_RAY_INSTANCES = RAY_DYN_RESERVED + RAY_STATIC_CAPACITY`):
 //! - `[0 .. RAY_DYN_RESERVED)` (`0 .. 65_536`): dynamic rigid, articulated, skinned, and
 //!   dynamic wind entities written per frame via compact staging patches.
 //! - `[RAY_DYN_RESERVED .. static_high_water)`: persistent static/FastGeo ray slots
-//!   allocated per `StaticPage` with O(1) free-range reuse. Steady frames emit ZERO
+//!   allocated per `StaticPage` with free-range reuse. Steady frames emit ZERO
 //!   static transforms and ZERO static `RayPatch`es (only ~100 near-field wind overrides).
 //!
 //! On the GPU, `cs_patch_slots` + `cs_clear_slots` update persistent `GpuOnly` VRAM in place,
@@ -31,8 +31,12 @@ use glam::{DVec3, Mat4};
 use std::ops::Range;
 use std::sync::Arc;
 
-pub(crate) const MAX_RAY_INSTANCES: usize = crate::layout::GPU_MAX_INSTANCES as usize;
 pub(crate) const RAY_DYN_RESERVED: usize = 65_536;
+// A raster assembly occupies one GPUScene row but can expand into several ray instances.
+// Keep its dynamic slots separate from the full static page budget and keep slot IDs stable.
+const RAY_STATIC_CAPACITY: usize = crate::layout::GPU_MAX_INSTANCES as usize;
+const MAX_RAY_INSTANCES: usize = RAY_DYN_RESERVED + RAY_STATIC_CAPACITY;
+const _: () = assert!(MAX_RAY_INSTANCES <= 1 << 24);
 const MOTION_TAIL_OFFSET: u64 = ((MAX_RAY_INSTANCES + 1) * std::mem::size_of::<Binding>()) as u64;
 const MOTION_TAIL_CAPACITY: u64 = (RAY_DYN_RESERVED * (4 + 48) + 64) as u64;
 const BINDINGS_TOTAL_BYTES: u64 = MOTION_TAIL_OFFSET + MOTION_TAIL_CAPACITY;
@@ -46,7 +50,6 @@ pub(super) struct RayPatch {
     pub(super) bind: Binding,
 }
 const _: () = assert!(std::mem::size_of::<RayPatch>() == 80);
-
 
 mod gpu_ops;
 mod static_sync;
@@ -150,15 +153,16 @@ pub(super) struct PersistentRayPool {
     lookup: Vec<u32>,
     fast_geo_lookup: Vec<u32>,
     residents: Vec<RayResidentPage>,
+    /// Stage only changed pages until the full resident row count has been validated.
+    pending_pages: Vec<(Arc<StaticPage>, Blas)>,
     free_ranges: Vec<Range<usize>>,
     free_dirty: bool,
     static_high_water: usize,
     sync_epoch: u64,
     static_coverage_pages: u32,
     static_non_fixed_pages: u32,
-    /// Previously wind-overridden static slots `(slot, base_inst, base_bind)` restored on next frame.
-    prev_wind_overrides: Vec<(u32, RayInstance, Binding)>,
-    next_wind_overrides: Vec<(u32, RayInstance, Binding)>,
+    /// Original static patches restored before the next frame’s wind overrides.
+    wind_restores: Vec<RayPatch>,
     prev_dyn_count: usize,
     prev_dyn_blas_hash: u64,
     prev_tlas_count: u32,
@@ -184,7 +188,8 @@ pub(super) struct PersistentRayPool {
     motion: Vec<u32>,
     deltas: Vec<[f32; 12]>,
     emit_indices: Vec<usize>,
-    wind_check_indices: Vec<usize>,
+    /// Eligible (page ID, row) pairs, stable across resident swap-removals.
+    wind_rows: Vec<(u32, usize)>,
     dyn_count: usize,
     dyn_dropped: u32,
     dyn_blas_hash: u64,
@@ -203,14 +208,14 @@ impl Default for PersistentRayPool {
             lookup: Vec::new(),
             fast_geo_lookup: Vec::new(),
             residents: Vec::new(),
+            pending_pages: Vec::new(),
             free_ranges: Vec::new(),
             free_dirty: false,
             static_high_water: RAY_DYN_RESERVED,
             sync_epoch: 0,
             static_coverage_pages: 0,
             static_non_fixed_pages: 0,
-            prev_wind_overrides: Vec::new(),
-            next_wind_overrides: Vec::new(),
+            wind_restores: Vec::new(),
             prev_dyn_count: 0,
             prev_dyn_blas_hash: 0,
             prev_tlas_count: 0,
@@ -228,7 +233,7 @@ impl Default for PersistentRayPool {
             motion: Vec::new(),
             deltas: Vec::new(),
             emit_indices: Vec::new(),
-            wind_check_indices: Vec::new(),
+            wind_rows: Vec::new(),
             dyn_count: 0,
             dyn_dropped: 0,
             dyn_blas_hash: 0,
@@ -305,7 +310,6 @@ impl PersistentRayPool {
         self.dyn_blas_hash = 0;
         self.dyn_needs_coverage = false;
         self.dyn_fixed_opaque = true;
-        self.next_wind_overrides.clear();
     }
 
     #[inline]
@@ -337,7 +341,7 @@ impl PersistentRayPool {
             if prev == ABSENT {
                 return;
             }
-            // Supersede any earlier patch on this slot (e.g. a `prev_wind_overrides`
+            // Supersede any earlier patch on this slot (e.g. a `wind_restores`
             // restore for a static page that was evicted later in this same frame).
             let idx = prev as usize;
             self.patches.swap_remove(idx);

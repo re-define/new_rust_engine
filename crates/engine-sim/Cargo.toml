@@ -8,19 +8,22 @@ license.workspace = true
 anyhow.workspace = true
 engine-assets.workspace = true
 engine-core.workspace = true
+engine-hud.workspace = true
+engine-input.workspace = true
 engine-jobs.workspace = true
 engine-mover.workspace = true
 engine-physics.workspace = true
 engine-procgen.workspace = true
 engine-render-api.workspace = true
-engine-telemetry = { workspace = true, features = ["bridge"] }
+engine-telemetry = { workspace = true, features = ["catalog"] }
 engine-uaf.workspace = true
 engine-vfx.workspace = true
 engine-world.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
+urlencoding.workspace = true
 
 [dev-dependencies]
 image.workspace = true
-tempfile.workspace = true

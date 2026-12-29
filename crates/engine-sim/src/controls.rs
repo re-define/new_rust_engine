@@ -8,6 +8,9 @@ use glam::{DVec3, Vec2, Vec3};
 pub struct PlayerInput {
     down: u32,
     pressed: u32,
+    /// Right/forward stick position and signed elevation, retained until neutral or reset.
+    pub movement: Vec2,
+    pub lift: f32,
     pub drag: Vec2,
     pub wheel: f32,
     /// Optional scene-defined movement basis. Zero follows the camera.
@@ -52,6 +55,10 @@ impl SceneControls {
                     input.down &= !bit;
                 }
             }
+            InputEvent::Axes { movement, lift } => {
+                input.movement = Vec2::from_array(movement);
+                input.lift = lift;
+            }
             InputEvent::MouseDelta { dx, dy } if dx.is_finite() && dy.is_finite() => {
                 input.drag += Vec2::new(dx, dy)
             }
@@ -89,7 +96,7 @@ impl SceneControls {
 
 #[test]
 fn short_presses_survive_pause_and_focus_loss_releases_buttons() {
-    use crate::telemetry::input_keys::KEY_SPACE;
+    use crate::input_keys::KEY_SPACE;
     let mut controls = SceneControls::new(EntityId::new(0, 1), (DVec3::ZERO, DVec3::X), [""; 3]);
     for pressed in [true, false] {
         controls.event(InputEvent::KeyState {

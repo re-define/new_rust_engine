@@ -16,6 +16,7 @@ engine_render_core::define_compute_pipelines! {
             post_taa_aces => shaders::POST_TAA_ACES_COMP,
             post_tonemap => shaders::POST_TONEMAP_COMP,
             debug_view => shaders::DEBUG_VIEW_COMP,
+            hud => shaders::HUD_COMP,
         }
     }
 }

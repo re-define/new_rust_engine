@@ -302,8 +302,9 @@ impl LodBucketScheduler {
         let jitter_frac = self.config.tick_jitter_fraction.clamp(0.0, 0.5);
 
         for sample in &self.scratch {
-            let is_new = !self.states.contains_key(&sample.entity);
-            let entry = self.states.entry(sample.entity).or_default();
+            let slot = self.states.entry(sample.entity);
+            let is_new = matches!(slot, std::collections::hash_map::Entry::Vacant(_));
+            let entry = slot.or_default();
             entry.prev_tier = if is_new { LodTier::Off } else { entry.tier };
             entry.visibility = sample.visibility;
             entry.closest_dist = sample.dist;

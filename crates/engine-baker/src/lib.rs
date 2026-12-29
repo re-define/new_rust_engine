@@ -3,15 +3,14 @@
 
 use anyhow::{Context, Result};
 use engine_assets::{
-    AssetRegistry, MaterialAsset, MeshAsset, TextureAsset, TextureUsage, bake_texture,
-    compute_paged_dag_hash, is_dag_eligible_mesh, is_voxel_dag_mesh,
+    AssetRegistry, MaterialAsset, MeshAsset, PageStreamingState, TextureBake,
+    compute_paged_dag_hash, crc32, is_dag_eligible_mesh, is_voxel_dag_mesh,
     load_or_bake_paged_dag_metadata, unpack_group_count_and_page,
 };
 use engine_jobs::{JobPriority, WorkerPool};
 use std::collections::HashSet;
-use std::fmt::Write as _;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
 
 /// Summary produced by baking all eligible meshes and material textures in one [`AssetRegistry`].
 #[derive(Clone, Debug, Default)]
@@ -28,13 +27,13 @@ pub struct BakeSceneReport {
     pub csv_rows: Vec<String>,
 }
 
-/// Stateful cross-scene offline baker sharing `.ndag` content-hash and `.vtex` `(asset_id, usage)`
+/// Stateful cross-scene offline baker sharing archive content-key
 /// deduplication sets across multiple scene registries so shared assets/textures bake at most once.
 pub struct OfflineBaker {
     baked_dir: PathBuf,
     vtex_dir: PathBuf,
-    seen_hashes: HashSet<u64>,
-    seen_tex_usage: HashSet<(u64, TextureUsage)>,
+    seen_dags: HashSet<u64>,
+    seen_vtex: HashSet<u128>,
     csv_rows: Vec<String>,
     pub total_baked: u32,
     pub total_hits: u32,
@@ -52,8 +51,8 @@ impl OfflineBaker {
         Ok(Self {
             baked_dir,
             vtex_dir,
-            seen_hashes: HashSet::new(),
-            seen_tex_usage: HashSet::new(),
+            seen_dags: HashSet::new(),
+            seen_vtex: HashSet::new(),
             csv_rows: Vec::new(),
             total_baked: 0,
             total_hits: 0,
@@ -70,14 +69,62 @@ impl OfflineBaker {
         assets: &AssetRegistry,
         workers: &WorkerPool,
     ) -> Result<BakeSceneReport> {
-        let mut report = bake_assets_for_registry_inner(
-            assets,
-            workers,
-            &self.baked_dir,
-            &self.vtex_dir,
-            &mut self.seen_hashes,
-            &mut self.seen_tex_usage,
+        let mut pending_dags = HashSet::new();
+        let mut meshes = assets.iter::<MeshAsset>();
+        // Keep the lexicographically first alias for a shared mesh.
+        meshes.sort_unstable_by(|(id_a, a), (id_b, b)| {
+            a.name.cmp(&b.name).then_with(|| id_a.id.cmp(&id_b.id))
+        });
+        let mut work: Vec<_> = meshes
+            .into_iter()
+            .filter_map(|(_, mesh)| {
+                if !is_dag_eligible_mesh(&mesh) {
+                    return None;
+                }
+                let voxels = is_voxel_dag_mesh(&mesh);
+                let hash = compute_paged_dag_hash(&mesh, voxels);
+                (!self.seen_dags.contains(&hash) && pending_dags.insert(hash))
+                    .then_some((mesh, voxels))
+            })
+            .collect();
+        let mut textures = texture_jobs(assets, workers)?;
+        let mut pending_vtex = HashSet::new();
+        textures
+            .retain(|job| !self.seen_vtex.contains(&job.key()) && pending_vtex.insert(job.key()));
+
+        let costs = workers.try_map_mut_with_priority(
+            JobPriority::Background,
+            &mut work,
+            |(mesh, voxels), _| bake_mesh(mesh, *voxels, &self.baked_dir),
         )?;
+        let hits = workers.try_map_mut_with_priority(
+            JobPriority::Background,
+            &mut textures,
+            |job, _| job.bake(&self.vtex_dir),
+        )?;
+        let mut report = BakeSceneReport {
+            unique_dags: costs.len(),
+            vtex_total: hits.len(),
+            csv_rows: Vec::with_capacity(costs.len()),
+            ..Default::default()
+        };
+        for cost in costs {
+            report.baked_dags += u32::from(!cost.hit);
+            report.hit_dags += u32::from(cost.hit);
+            report.voxel_dags += u32::from(cost.voxel);
+            report.root_pages += u64::from(cost.roots);
+            report.stream_pages += u64::from(cost.streams);
+            report.csv_rows.push(cost.row);
+        }
+        for hit in hits {
+            report.vtex_baked += u32::from(!hit);
+            report.vtex_hits += u32::from(hit);
+        }
+
+        // A failed batch may have written some valid files. Leave the in-memory
+        // index untouched so retrying will audit those files as cache hits.
+        self.seen_dags.extend(pending_dags);
+        self.seen_vtex.extend(pending_vtex);
         self.total_baked += report.baked_dags;
         self.total_hits += report.hit_dags;
         self.total_voxel_dags += report.voxel_dags;
@@ -85,7 +132,7 @@ impl OfflineBaker {
         self.total_stream_pages += report.stream_pages;
         self.total_vtex_baked += report.vtex_baked;
         self.total_vtex_hits += report.vtex_hits;
-        self.csv_rows.append(&mut report.csv_rows);
+        self.csv_rows.extend_from_slice(&report.csv_rows);
         Ok(report)
     }
 
@@ -94,109 +141,69 @@ impl OfflineBaker {
     }
 }
 
-fn bake_assets_for_registry_inner(
-    assets: &AssetRegistry,
-    workers: &WorkerPool,
-    baked_dir: &Path,
-    vtex_dir: &Path,
-    seen_hashes: &mut HashSet<u64>,
-    seen_tex_usage: &mut HashSet<(u64, TextureUsage)>,
-) -> Result<BakeSceneReport> {
-    std::fs::create_dir_all(baked_dir)?;
-    std::fs::create_dir_all(vtex_dir)?;
-
-    let mut report = BakeSceneReport::default();
-    let mut work: Vec<(Arc<MeshAsset>, bool)> = Vec::new();
-    // Identical geometry may have several material/mesh names. Choose the
-    // same representative for the inventory regardless of hash table order.
-    let mut meshes = assets.iter::<MeshAsset>();
-    meshes.sort_unstable_by(|(_, a), (_, b)| a.name.cmp(&b.name));
-    for (_, mesh) in meshes {
-        if !is_dag_eligible_mesh(&mesh) {
-            continue;
-        }
-        let allow_vox = is_voxel_dag_mesh(&mesh);
-        let hash = compute_paged_dag_hash(&mesh, allow_vox);
-        if seen_hashes.insert(hash) {
-            work.push((mesh, allow_vox));
-        }
-    }
-
-    report.unique_dags = work.len();
-    let results: Vec<_> = (0..work.len()).map(|_| OnceLock::new()).collect();
-    workers.parallel_for_with_priority(JobPriority::Background, work.len(), 1, |idx, _| {
-        let (ref mesh, allow_vox) = work[idx];
-        results[idx].get_or_init(|| bake_mesh(mesh, allow_vox, baked_dir));
-    });
-
-    for result in results {
-        let cost = result.into_inner().context("missing worker result")??;
-        report.baked_dags += u32::from(!cost.hit);
-        report.hit_dags += u32::from(cost.hit);
-        report.voxel_dags += u32::from(cost.voxel);
-        report.root_pages += u64::from(cost.roots);
-        report.stream_pages += u64::from(cost.streams);
-        report.csv_rows.push(cost.row);
-    }
-
-    // Pre-bake the material texture set with its declared usage in parallel on `workers`.
-    let mut tex_jobs: Vec<(Arc<TextureAsset>, TextureUsage)> = Vec::new();
-    for (_, mat) in assets.iter::<MaterialAsset>() {
-        for (opt_h, usage) in mat.texture_slots() {
-            if let Some(th) = opt_h
-                && seen_tex_usage.insert((th.id.0, usage))
-                && let Some(tex) = assets.get(th)
+/// Deduplicate bindings within the registry before hashing the texture data.
+/// IDs are stable names and cannot identify content shared across registries.
+fn texture_jobs(assets: &AssetRegistry, workers: &WorkerPool) -> Result<Vec<TextureBake>> {
+    let mut seen = HashSet::new();
+    let mut bindings = Vec::new();
+    let mut materials = assets.iter::<MaterialAsset>();
+    materials.sort_unstable_by_key(|(handle, _)| handle.id);
+    for (_, mat) in materials {
+        for (handle, usage) in mat.texture_slots() {
+            if let Some(handle) = handle
+                && seen.insert((handle, usage))
             {
-                tex_jobs.push((tex, usage));
+                bindings.push((handle, usage));
             }
         }
     }
-    report.vtex_total = tex_jobs.len();
-    let tex_results: Vec<_> = (0..tex_jobs.len()).map(|_| OnceLock::new()).collect();
-    workers.parallel_for_with_priority(JobPriority::Background, tex_jobs.len(), 1, |idx, _| {
-        let (ref tex, usage) = tex_jobs[idx];
-        tex_results[idx].get_or_init(|| bake_texture(tex, usage, true, vtex_dir));
-    });
-    for result in tex_results {
-        let hit = result.into_inner().context("missing vtex worker result")??;
-        if hit {
-            report.vtex_hits += 1;
-        } else {
-            report.vtex_baked += 1;
-        }
-    }
-
-    Ok(report)
+    workers.try_map_mut_with_priority(
+        JobPriority::Background,
+        &mut bindings,
+        |(handle, usage), _| {
+            let texture = assets
+                .get(*handle)
+                .with_context(|| format!("missing texture {:?} for {usage:?}", handle.id))?;
+            Ok(TextureBake::new(texture, *usage, true))
+        },
+    )
 }
 
 /// Write a sorted `mesh_costs.csv` inventory file into `baked_dir` and return its path.
 pub fn write_mesh_cost_inventory(baked_dir: &Path, reports: &mut [String]) -> Result<PathBuf> {
     reports.sort_unstable();
     let index = baked_dir.join("mesh_costs.csv");
-    let mut table = String::from(
-        "mesh,archive,triangles,lod_levels,bvh_depth,root_clusters,stored_clusters,voxel_clusters,root_pages,stream_pages,file_bytes,triangle_parents,voxel_parents,voxel_rejections,retained_cuts,root_disk_bytes,stream_disk_bytes,decoded_page_bytes\n",
-    );
+    let mut table = BufWriter::new(std::fs::File::create(&index)?);
+    table.write_all(
+        b"mesh,archive,triangles,lod_levels,bvh_depth,root_clusters,stored_clusters,voxel_clusters,root_pages,stream_pages,file_bytes,triangle_parents,voxel_parents,voxel_rejections,retained_cuts,root_disk_bytes,stream_disk_bytes,decoded_page_bytes\n",
+    )?;
     for row in reports.iter() {
         writeln!(&mut table, "{row}")?;
     }
-    std::fs::write(&index, table)?;
+    table.flush()?;
     Ok(index)
 }
 
-/// Count regular files with extension `ext` in `dir` and return `(file_count, total_bytes)`.
+/// Best-effort CLI footprint statistics. Report incomplete scans explicitly.
+/// The success of each individual bake is validated before this summary.
 pub fn count_cached_ext(dir: &Path, ext: &str) -> (usize, u64) {
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            if let Ok(meta) = entry.metadata()
-                && meta.is_file()
-                && entry.path().extension().and_then(|e| e.to_str()) == Some(ext)
-            {
-                files += 1;
-                bytes += meta.len();
+    let mut files = 0;
+    let mut bytes = 0;
+    let scan = (|| -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.path().extension().is_some_and(|e| e == ext) {
+                let meta = entry.metadata()?;
+                if meta.is_file() {
+                    files += 1;
+                    bytes += meta.len();
+                }
             }
         }
+        Ok(())
+    })();
+    if let Err(error) = scan {
+        eprintln!("incomplete .{ext} inventory in {}: {error}", dir.display());
     }
     (files, bytes)
 }
@@ -228,6 +235,8 @@ fn bake_mesh(mesh: &MeshAsset, voxels: bool, dir: &Path) -> Result<MeshCost> {
     let start = dag.root_group_start as usize;
     let roots = dag.num_root_pages;
     let streams = dag.num_streaming_pages;
+    audit_streaming_pages(file, &dag.page_states[roots as usize..])
+        .with_context(|| format!("checking streaming pages of {}", file.display()))?;
     let root_clusters: u64 = dag
         .groups
         .get(start..start + dag.root_group_count as usize)
@@ -267,61 +276,26 @@ fn bake_mesh(mesh: &MeshAsset, voxels: bool, dir: &Path) -> Result<MeshCost> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inventory_sorting_and_extension_counting_work() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("a.ndag"), b"12345")?;
-        std::fs::write(dir.path().join("b.ndag"), b"678")?;
-        std::fs::write(dir.path().join("ignore.txt"), b"hello")?;
-        assert_eq!(count_cached_ext(dir.path(), "ndag"), (2, 8));
-
-        let mut rows = vec!["\"b\",b.ndag,1".to_owned(), "\"a\",a.ndag,2".to_owned()];
-        let csv_path = write_mesh_cost_inventory(dir.path(), &mut rows)?;
-        let content = std::fs::read_to_string(csv_path)?;
-        let lines: Vec<_> = content.lines().collect();
-        assert_eq!(lines.len(), 3);
-        assert!(lines[1].starts_with("\"a\""));
-        assert!(lines[2].starts_with("\"b\""));
-        Ok(())
-    }
-
-    #[test]
-    fn bake_assets_includes_eighth_displacement_texture_slot_in_parallel() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let baked_dir = dir.path().join("baked");
-        let vtex_dir = dir.path().join("vtex");
-        let assets = AssetRegistry::new();
-        let albedo = assets.insert_named(
-            "albedo",
-            TextureAsset::new("albedo", 4, 4, true, vec![200u8; 4 * 4 * 4]),
+/// The interactive loader verifies the directory and pinned root pages only.
+/// The validated directory guarantees that remaining blobs are contiguous.
+fn audit_streaming_pages(path: &Path, pages: &[PageStreamingState]) -> Result<()> {
+    let Some(first) = pages.first() else {
+        return Ok(());
+    };
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(first.bulk_offset))?;
+    let mut blob = Vec::new();
+    for page in pages {
+        blob.resize(page.bulk_size as usize, 0);
+        file.read_exact(&mut blob)?;
+        anyhow::ensure!(
+            crc32(&blob) == page.page_crc32,
+            "streaming page checksum mismatch at byte {}",
+            page.bulk_offset
         );
-        let disp = assets.insert_named(
-            "disp",
-            TextureAsset::new("disp", 4, 4, false, vec![128u8; 4 * 4 * 4]),
-        );
-        let mat = MaterialAsset {
-            albedo_tex: Some(albedo),
-            displacement_tex: Some(disp),
-            ..Default::default()
-        };
-        assets.insert_named("test_mat", mat);
-
-        let workers = WorkerPool::new("baker-test", 2);
-        let mut baker1 = OfflineBaker::new(baked_dir.clone(), vtex_dir.clone())?;
-        let rep1 = baker1.bake_registry(&assets, &workers)?;
-        assert_eq!(rep1.vtex_total, 2, "must bake both albedo and displacement_tex");
-        assert_eq!(rep1.vtex_baked, 2);
-        assert_eq!(rep1.vtex_hits, 0);
-
-        let mut baker2 = OfflineBaker::new(baked_dir, vtex_dir)?;
-        let rep2 = baker2.bake_registry(&assets, &workers)?;
-        assert_eq!(rep2.vtex_total, 2);
-        assert_eq!(rep2.vtex_baked, 0);
-        assert_eq!(rep2.vtex_hits, 2);
-        Ok(())
     }
+    Ok(())
 }
+
+#[cfg(test)]
+mod tests;

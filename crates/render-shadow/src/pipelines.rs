@@ -1,6 +1,6 @@
 //! Crate-local shaders and lazily compiled pipelines for `render-shadow`.
 //! Split into standalone `RayShadowPipeline` (1 compute shader) and lazy `VsmPipelines`
-//! (18 VSM shaders) so hardware ray-traced shadow mode compiles zero unused VSM pipelines.
+//! (19 VSM shader targets) so hardware ray-traced shadow mode compiles zero unused VSM pipelines.
 
 use anyhow::{Context, Result};
 use engine_render_core::RenderContext;

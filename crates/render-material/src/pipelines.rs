@@ -30,6 +30,12 @@ engine_render_core::define_compute_pipelines! {
     }
 }
 
+pub(super) const RVT_COLOR_FORMATS: [Format; 3] = [
+    Format::R8G8B8A8Unorm,
+    Format::R8G8B8A8Unorm,
+    Format::R16G16B16A16Sfloat,
+];
+
 /// Lazily compiled Runtime Virtual Texture baking pipelines (skipped in non-RVT scenes).
 pub(crate) struct RvtPipelines {
     pub rvt_raster: PipelineHandle,
@@ -43,13 +49,11 @@ impl RvtPipelines {
                 .gpu_scene
                 .shared
                 .pipeline_registry
-                .compile_compute_batch(env.workers, &[("rvt_finalize", shaders::RVT_FINALIZE_COMP)])?;
-            let rvt_formats = [
-                Format::R8G8B8A8Unorm,
-                Format::R8G8B8A8Unorm,
-                Format::R16G16B16A16Sfloat,
-            ];
-            let rvt_blends = [ColorBlendAttachment::opaque(); 3];
+                .compile_compute_batch(
+                    env.workers,
+                    &[("rvt_finalize", shaders::RVT_FINALIZE_COMP)],
+                )?;
+            let rvt_blends = [ColorBlendAttachment::opaque(); RVT_COLOR_FORMATS.len()];
             let rvt_raster = env
                 .gpu_scene
                 .shared
@@ -61,7 +65,7 @@ impl RvtPipelines {
                             fragment: Some(shaders::RVT_BAKE_FRAG),
                         },
                         entry_point: "main",
-                        color_formats: &rvt_formats,
+                        color_formats: &RVT_COLOR_FORMATS,
                         color_blends: &rvt_blends,
                         depth_format: Format::D32Sfloat,
                         depth_test: true,

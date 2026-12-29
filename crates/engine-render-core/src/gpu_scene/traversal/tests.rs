@@ -1,4 +1,4 @@
-use crate::layout::{MATERIAL_BIN_COUNT, cluster_args, feedback};
+use crate::layout::{MATERIAL_BIN_COUNT, cluster_args, feedback, tess};
 
 fn reserve(occupied: &mut [bool], word: usize, width: usize, name: &str) {
     for (i, field) in occupied[word..word + width].iter_mut().enumerate() {
@@ -15,6 +15,15 @@ fn indirect_dispatches_use_distinct_argument_ranges() {
     for &(name, word) in SLANG {
         let width = match word {
             DAG_SHADOW_NODES => 4 * BVH_LEVELS,
+            TESS_SPLIT_ARGS_P1 | TESS_SPLIT_ARGS_P2 => {
+                // cs_init_args writes dispatch XYZ, count and base for every
+                // level, including the terminal record of cs_patch_split.
+                for level in 0..=tess::MAX_PATCH_SPLIT_LEVELS {
+                    let start = word + level * tess::PATCH_SPLIT_ARG_COUNT;
+                    reserve(&mut occupied, start as usize, 5, name);
+                }
+                continue;
+            }
             _ if word as usize == STAT_MAT_BIN_PIXELS_BASE => MATERIAL_BIN_COUNT,
             _ if name.starts_with("CARGS_STAT_") => 1,
             _ => 4,
@@ -32,7 +41,10 @@ fn feedback_retains_first_demand_and_uses_each_queue_limit() {
     let mut packet = crate::GpuFeedbackPacket::default();
     let mut occupied = packet.raw.map(|_| false);
     for &(name, word) in SLANG {
-        let width = if word as usize == SHADOW_DEMAND { 4 } else { 1 };
+        let width = match word as usize {
+            SHADOW_DEMAND | RESAMPLE_REFLECTION => 4,
+            _ => 1,
+        };
         reserve(&mut occupied, word as usize, width, name);
     }
     assert_eq!(packet.shadow_pressure(), 0.);

@@ -1,7 +1,7 @@
 //! Broad, smooth rolling Ghibli meadow terrain with analytic height & normal evaluation.
 //! Minimal micro-bump noise keeps directional shadows clean and painterly like a 2D background.
 
-use engine_assets::{MeshAsset, MeshFlags};
+use engine_sim::authoring::{MeshAsset, MeshFlags};
 use glam::Vec3;
 
 /// Smooth painterly rolling hillside heightfield (`y` in meters) matching the reference artwork:
@@ -33,10 +33,8 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
     // Distant sweeping painterly horizon hills (kept sleek & rolling so towering cumulus sky shines!)
     let far_t = ((-z - 22.0) / 85.0).clamp(0.0, 1.0);
     let far_smooth = far_t * far_t * (3.0 - 2.0 * far_t);
-    let far_ridge = far_smooth
-        * (3.2
-            + 2.3 * (x * 0.022 + 0.55).sin()
-            + 1.3 * (x * 0.048 - z * 0.015).cos());
+    let far_ridge =
+        far_smooth * (3.2 + 2.3 * (x * 0.022 + 0.55).sin() + 1.3 * (x * 0.048 - z * 0.015).cos());
 
     // Subtle side flanks so horizon stays wide and panoramic
     let side_t = ((x.abs() - 38.0) / 60.0).clamp(0.0, 1.0);

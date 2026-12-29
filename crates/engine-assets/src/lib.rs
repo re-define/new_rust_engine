@@ -27,9 +27,10 @@ pub mod types;
 pub use assembly::{AssemblyPartPlacement, NaniteAssemblyAsset, NaniteAssemblyPart};
 pub use bcn::{
     CompressedFormat, CompressedMipLevel, CompressedTexture, SVT_MAX_DIMENSION, SVT_TILE_BORDER,
-    SVT_TILE_INNER, SVT_TILE_STRIDE, SvtMipDesc, SvtTiledData, TextureUsage, TileBlock, VTEX_MAGIC,
-    VTEX_VERSION, bake_texture, compress_rgba8_to_bc5, compress_rgba8_to_bc7, encode_bc5_block,
-    encode_bc7_mode6_block, generate_rgba8_mip_chain, linear_to_srgb_u8, load_or_compress_texture,
+    SVT_TILE_INNER, SVT_TILE_STRIDE, SvtMipDesc, SvtTiledData, TextureBake, TextureUsage,
+    TileBlock, VTEX_MAGIC, VTEX_VERSION, compress_rgba8_to_bc5, compress_rgba8_to_bc7,
+    encode_bc5_block, encode_bc7_mode6_block, generate_rgba8_mip_chain, linear_to_srgb_u8,
+    load_or_compress_texture,
 };
 pub use crc32fast::hash as crc32;
 pub use dag_bvh::{
@@ -55,7 +56,7 @@ pub use foliage::{
     skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
 pub use gltf_loader::{GltfSceneData, load_gltf_scene};
-pub use registry::{Asset, AssetCursor, AssetRecord, AssetRegistry, TypedAssetDelta};
+pub use registry::{Asset, AssetCursor, AssetRecord, AssetRegistry, MeshSnapshot, TypedAssetDelta};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use static_page::{
     ClusterGeometryComponent, FAST_GEO_PAGE_BIT, GeometryMode, RepresentationStats, StaticFrame,
@@ -63,7 +64,7 @@ pub use static_page::{
 };
 pub use types::{
     ColliderShape, GpuSkinVertex, GpuVertex, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags,
-    MeshCpuRetention,
-    MaterialSchemaRegistry, MeshAsset, MeshFlags, PhysicsProxyAsset, ShadingModel, SkeletonAsset,
-    TextureAsset, material_schema_registry, pack_oct_normal_snorm16x2, pack_skin_vertex,
+    MaterialSchemaRegistry, MeshAsset, MeshCpuRetention, MeshFlags, PhysicsProxyAsset,
+    ShadingModel, SkeletonAsset, TextureAsset, material_schema_registry, pack_oct_normal_snorm16x2,
+    pack_skin_vertex,
 };

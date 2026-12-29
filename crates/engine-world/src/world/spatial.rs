@@ -1,8 +1,27 @@
-//! Spatial block allocation and migration. ECS rows never move with spatial rows.
+//! Spatial migration. Leaving an authored cell promotes component rows once;
+//! subsequent migrations only relocate the spatial row.
 use super::*;
+
+// Include runtime-only chunks. The streaming index covers authored cells only.
+#[derive(Default)]
+pub(super) struct ResidentCounts {
+    pub(super) activated: u32,
+    pub(super) loaded: u32,
+}
+
+impl ResidentCounts {
+    fn transition(&mut self, prev: ChunkResidency, next: ChunkResidency) {
+        use ChunkResidency::{Activated, Loaded};
+        self.activated =
+            self.activated - u32::from(prev == Activated) + u32::from(next == Activated);
+        self.loaded = self.loaded - u32::from(prev == Loaded) + u32::from(next == Loaded);
+    }
+}
+
 pub(super) struct SpatialStore {
     pub(super) arena: WorldMemoryArena,
     pub(super) chunks: HashMap<IVec3, SpatialChunk>,
+    pub(super) counts: ResidentCounts,
     pub(super) persistent: SpatialChunk,
     pub(super) persistent_positions: HashMap<EntityId, DVec3>,
     pub(super) migration_dirty: HashSet<EntityId>,
@@ -13,6 +32,7 @@ impl SpatialStore {
         Ok(Self {
             arena: WorldMemoryArena::with_megabytes(arena_mib)?,
             chunks: HashMap::new(),
+            counts: ResidentCounts::default(),
             persistent: SpatialChunk::new(
                 IVec3::ZERO,
                 PERSISTENT_CHUNK_SLOT,
@@ -23,22 +43,30 @@ impl SpatialStore {
             next_chunk_slot: 1,
         })
     }
+    pub(super) fn take_chunk(&mut self, coord: IVec3) -> SpatialChunk {
+        let chunk = self.chunks.remove(&coord).unwrap();
+        self.counts
+            .transition(chunk.residency, ChunkResidency::Unloaded);
+        chunk
+    }
+
+    pub(super) fn set_residency(
+        &mut self,
+        coord: IVec3,
+        desired: ChunkResidency,
+    ) -> (ChunkResidency, &mut SpatialChunk) {
+        let chunk = self.chunks.entry(coord).or_insert_with(|| {
+            let slot = self.next_chunk_slot;
+            self.next_chunk_slot += 1;
+            SpatialChunk::new(coord, slot, ChunkResidency::Unloaded)
+        });
+        let prev = std::mem::replace(&mut chunk.residency, desired);
+        self.counts.transition(prev, desired);
+        (prev, chunk)
+    }
 }
 
 impl World {
-    pub(super) fn ensure_chunk(
-        &mut self,
-        coord: IVec3,
-        default_residency: ChunkResidency,
-    ) -> &mut SpatialChunk {
-        let next_slot = &mut self.spatial.next_chunk_slot;
-        self.spatial.chunks.entry(coord).or_insert_with(|| {
-            let slot = *next_slot;
-            *next_slot += 1;
-            SpatialChunk::new(coord, slot, default_residency)
-        })
-    }
-
     pub(super) fn insert_into_chunk_blocks(
         arena: &mut WorldMemoryArena,
         chunk: &mut SpatialChunk,
@@ -93,6 +121,9 @@ impl World {
                     owner,
                 )?;
                 self.spatial.next_chunk_slot += 1;
+                self.spatial
+                    .counts
+                    .transition(ChunkResidency::Unloaded, initial);
                 entry.insert(chunk);
                 Ok(location)
             }
@@ -114,7 +145,7 @@ impl World {
                 && (chunk.residency == ChunkResidency::Unloaded
                     || !self.partition.blueprints.contains_key(&loc.chunk_coord()))
             {
-                self.spatial.chunks.remove(&loc.chunk_coord());
+                self.spatial.take_chunk(loc.chunk_coord());
             }
         }
         self.spatial.arena.free_block(loc.block_id);
@@ -133,7 +164,15 @@ impl World {
                 continue;
             }
             let p = row.transform.pos();
-            if p.x >= -h && p.x < size + h && p.z >= -h && p.z < size + h {
+            if p.x >= -h
+                && p.x < size + h
+                && p.z >= -h
+                && p.z < size + h
+                && self
+                    .config
+                    .chunk_height_m
+                    .is_none_or(|height| p.y >= -h && p.y < height + h)
+            {
                 continue;
             }
             let from_chunk = self.registry.locations[entity.index as usize].chunk_coord();
@@ -186,27 +225,22 @@ impl World {
                 // Clear `authored` BEFORE `insert_component` so the one promotion transition
                 // relocates the optional ECS columns out of the source cell's page.
                 self.registry.locations[req.entity.index as usize].set_authored(false);
-                if crate::AuthoredLayerKind::from_u8(src_loc.source_layer()).is_some() {
-                    let layer = if self.spatial.arena.header(src_loc.block_id).archetype_id == SHARED
-                    {
-                        Layer::Shared
-                    } else {
-                        Layer::Detail
-                    };
-                    let slot = (layer, src_loc.source_row() as usize);
-                    self.partition
-                        .promoted
-                        .entry(req.from_chunk)
-                        .or_default()
-                        .insert(slot, req.entity);
-                    self.insert_component(
-                        req.entity,
-                        PromotedActor {
-                            source: req.from_chunk,
-                            slot,
-                        },
-                    );
-                }
+                let slot = (
+                    Layer::from_source(src_loc.source_layer()),
+                    src_loc.source_row() as usize,
+                );
+                self.partition
+                    .promoted
+                    .entry(req.from_chunk)
+                    .or_default()
+                    .insert(slot, req.entity);
+                self.insert_component(
+                    req.entity,
+                    PromotedActor {
+                        source: req.from_chunk,
+                        slot,
+                    },
+                );
             }
             // Swap-remove from source 64 KiB block
             let moved_tail = block_soa::swap_remove_row(

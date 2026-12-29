@@ -93,7 +93,8 @@ fn cold_cpu_geometry_release_preserves_bounds_and_cullability_without_bumping_re
     let rev_before = reg.revision();
     let mesh_rev_before = reg.type_revision::<MeshAsset>();
 
-    let freed = reg.release_mesh_cpu_geometry(handle.id);
+    let uploaded = reg.get(handle).unwrap();
+    let freed = reg.release_mesh_cpu_geometry(handle.id, &uploaded);
     assert!(freed > 0);
     assert_eq!(reg.revision(), rev_before);
     assert_eq!(reg.type_revision::<MeshAsset>(), mesh_rev_before);
@@ -105,7 +106,7 @@ fn cold_cpu_geometry_release_preserves_bounds_and_cullability_without_bumping_re
     assert_eq!(compacted.bounds_radius, cube.bounds_radius);
     assert!(compacted.is_backface_cullable());
     // Second call is an idempotent no-op.
-    assert_eq!(reg.release_mesh_cpu_geometry(handle.id), 0);
+    assert_eq!(reg.release_mesh_cpu_geometry(handle.id, &compacted), 0);
 
     // Skinned meshes and default Keep meshes must never be compacted.
     let mut skinned = unit_cube(false);
@@ -114,5 +115,42 @@ fn cold_cpu_geometry_release_preserves_bounds_and_cullability_without_bumping_re
     skinned.set_cpu_retention(MeshCpuRetention::ReleaseAfterGpuUpload);
     assert_eq!(skinned.cpu_retention(), MeshCpuRetention::Keep);
     let sh = reg.insert_named("skinned_cube", skinned);
-    assert_eq!(reg.release_mesh_cpu_geometry(sh.id), 0);
+    assert_eq!(
+        reg.release_mesh_cpu_geometry(sh.id, &reg.get(sh).unwrap()),
+        0
+    );
+}
+
+#[test]
+fn delayed_upload_cannot_compact_a_replacement_or_publish_stale_archive_metadata() {
+    let reg = crate::AssetRegistry::new();
+    let mut cube = unit_cube(false);
+    cube.set_cpu_retention(MeshCpuRetention::ReleaseAfterGpuUpload);
+    let handle = reg.insert_named_from_path("cube", "cube.glb", cube.clone());
+    let obsolete = reg.get(handle).unwrap();
+    cube.positions[0][0] += 0.2;
+    reg.insert_with_id(handle.id, cube.clone());
+    assert_eq!(reg.release_mesh_cpu_geometry(handle.id, &obsolete), 0);
+    let current = reg.get(handle).unwrap();
+    assert_eq!(current.positions, cube.positions);
+    assert!(
+        reg.record::<MeshAsset>(handle.id)
+            .unwrap()
+            .dag_hash
+            .is_none()
+    );
+    assert!(reg.release_mesh_cpu_geometry(handle.id, &current) > 0);
+    let compact = reg.mesh_snapshot(handle.id).unwrap();
+    reg.insert_with_id(handle.id, unit_cube(true));
+    let record = reg.record::<MeshAsset>(handle.id).unwrap();
+    assert_eq!(
+        record.source_path.unwrap(),
+        std::path::Path::new("cube.glb")
+    );
+    assert_eq!((record.dag_hash, record.cached_triangles), (None, 0));
+    assert!(compact.mesh.is_cpu_geometry_released());
+    assert_eq!(
+        compact.recovery.unwrap().dag_hash,
+        Some(crate::compute_paged_dag_hash(&cube, false))
+    );
 }

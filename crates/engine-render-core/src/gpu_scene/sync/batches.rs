@@ -119,7 +119,8 @@ impl GpuSceneCache {
 
             let (is_dag, mesh_idx, mat_idx, revision, group, asm_offset, asm_count) =
                 if geometry.assembly.is_valid() {
-                    let Some(assembly) = self.ensure_assembly_uploaded(geometry.assembly, assets)?
+                    let Some(assembly) =
+                        self.ensure_assembly_uploaded(geometry.assembly, assets)?
                     else {
                         continue;
                     };
@@ -264,6 +265,12 @@ impl GpuSceneCache {
         acc.tri_sum += c_tris;
         self.world.sync_entities.extend_from_slice(&entities);
         self.world.sync_rows.extend_from_slice(&rows);
+        // A missing mesh or assembly can arrive without invalidating existing slots.
+        // Never replay a partial page as though it covered every source row.
+        if rows.len() != n {
+            self.world.shared_page_cache.remove(&ptr_key);
+            return Ok(());
+        }
         self.world.shared_page_cache.insert(
             ptr_key,
             CachedSharedPage {
@@ -356,11 +363,7 @@ impl GpuSceneCache {
                     inst.prev_skin_offset = spo;
                     let invalid = sc.min(255) != sk.count || spo != sk.previous;
                     let base = (inst.flags_and_skin & !(0x00FF_0000 | INST_FLAG_MOTION_INVALID))
-                        | if invalid {
-                            INST_FLAG_MOTION_INVALID
-                        } else {
-                            0
-                        };
+                        | if invalid { INST_FLAG_MOTION_INVALID } else { 0 };
                     inst.flags_and_skin = base | (sc.min(255) << 16);
                 }
                 w.sync_rows.push((is_dag, inst));
@@ -390,7 +393,8 @@ impl GpuSceneCache {
 
             let (is_dag, mesh_idx, mat_idx, revision, group, asm_offset, asm_count) =
                 if geometry.assembly.is_valid() {
-                    let Some(assembly) = self.ensure_assembly_uploaded(geometry.assembly, assets)?
+                    let Some(assembly) =
+                        self.ensure_assembly_uploaded(geometry.assembly, assets)?
                     else {
                         continue;
                     };
@@ -469,20 +473,19 @@ impl GpuSceneCache {
 
             let (safe_skin_off, safe_prev_skin_off, safe_skin_cnt) =
                 resolve_skin_slice(item.skin(), ctx.uploaded_skin_count);
-            let prev_model_idx = if item.dynamic()
-                && self.world.sync_motion.len() < Self::MAX_DYNAMIC_PREV_MODELS
-            {
-                let pm_idx = self.world.sync_motion.len() as u32;
-                let pr = mat4_to_rows3(item.previous_model_at(ctx.cam_wp));
-                self.world.sync_motion.push(GpuPrevModel {
-                    row0: pr[0],
-                    row1: pr[1],
-                    row2: pr[2],
-                });
-                pm_idx
-            } else {
-                PREV_MODEL_NONE
-            };
+            let prev_model_idx =
+                if item.dynamic() && self.world.sync_motion.len() < Self::MAX_DYNAMIC_PREV_MODELS {
+                    let pm_idx = self.world.sync_motion.len() as u32;
+                    let pr = mat4_to_rows3(item.previous_model_at(ctx.cam_wp));
+                    self.world.sync_motion.push(GpuPrevModel {
+                        row0: pr[0],
+                        row1: pr[1],
+                        row2: pr[2],
+                    });
+                    pm_idx
+                } else {
+                    PREV_MODEL_NONE
+                };
             let m_rows = mat4_to_rows3(item.model_at(ctx.scene_origin));
             let bc_scene = item.bounds_center_at(ctx.scene_origin);
             let motion_invalid = !item.motion_valid()

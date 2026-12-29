@@ -197,6 +197,34 @@ fn loaded_staged_cell_never_activates_physics_until_promoted_to_activated() -> a
     bindings.refresh_activity(&mut w, DVec3::new(440.0, 0.0, 64.0), &phys_cfg);
     bindings.sync(&mut w, &assets, &prev, &mut packet);
     assert_eq!(packet.remove_bodies.len(), 1);
+    assert!(bindings.tracked.is_empty());
+
+    // A delayed consumer may observe several residency changes in one tick.
+    // Keep a single final registration and recover it even across a cursor gap.
+    let near = DVec3::new(120., 0., 64.);
+    let far = DVec3::new(440., 0., 64.);
+    for missed in [false, true] {
+        for origin in [near, far, near] {
+            w.update_streaming(origin)?;
+        }
+        if missed {
+            for _ in 0..4 {
+                w.advance_message_epoch();
+            }
+        }
+        packet.clear();
+        bindings.refresh_activity(&mut w, near, &phys_cfg);
+        bindings.sync(&mut w, &assets, &prev, &mut packet);
+        assert_eq!(bindings.tracked.len(), 1);
+        assert_eq!(packet.spawn_bodies.len(), 1);
+
+        w.update_streaming(far)?;
+        packet.clear();
+        bindings.refresh_activity(&mut w, far, &phys_cfg);
+        bindings.sync(&mut w, &assets, &prev, &mut packet);
+        assert!(bindings.tracked.is_empty());
+        assert_eq!(packet.remove_bodies.len(), 1);
+    }
     Ok(())
 }
 
@@ -226,8 +254,8 @@ fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Resul
         ));
     }
     let sim_cfg = SimulationActivationConfig::default();
-    let id = w.resource::<AgentRoster>().unwrap().0[0];
-    let other = w.resource::<AgentRoster>().unwrap().0[2047];
+    let id = w.resource::<AgentRoster>().unwrap().ids()[0];
+    let other = w.resource::<AgentRoster>().unwrap().ids()[2047];
     let child = w.spawn(Default::default())?;
     w.insert_component(child, AgentPart(id));
     let mut phys_cursor = engine_world::MessageCursor::<engine_world::PhysicsActivityEvent>::new();
@@ -242,6 +270,11 @@ fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Resul
     sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
     assert_eq!(sets.work, [0]);
     assert_eq!(sets.counts.checked, 1);
+    let since = w.change_tick();
+    sets.tick_background(&mut w, 0.1, 0.1);
+    sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
+    assert!(!w.is_resource_changed::<AgentRoster>(since));
+    assert_eq!(sets.lod_buckets.stats().total_entities, 1);
     w.set_simulation_origins(&[w.component::<MoverComponent>(other).unwrap().state.position])?;
     sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
     assert_eq!(sets.work, [0, 2047]);
@@ -262,6 +295,9 @@ fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Resul
     assert_eq!(sets.counts.background, 1);
     sets.tick_background(&mut w, 0.25, 0.25);
     assert_eq!(sets.counts.background_ticks, 1);
+    assert_eq!(sets.lod_buckets.stats().total_entities, 2);
+    sets.tick_background(&mut w, 0.25, 0.0);
+    assert_eq!(sets.counts.background_ticks, 0);
     w.despawn(id);
     let replacement = w.spawn(Default::default())?;
     assert_eq!(id.index, replacement.index);
@@ -269,6 +305,7 @@ fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Resul
     assert!(!w.is_alive(child));
     assert!(w.is_alive(replacement));
     assert_eq!(sets.work, [2046]);
+    assert!(sets.lod_buckets.state(id).is_none());
     assert_eq!(w.component::<AgentActivity>(other).unwrap().slot, 2046);
     Ok(())
 }
@@ -319,7 +356,7 @@ fn streamed_agent_joins_at_commit_and_leaves_with_its_generation() -> anyhow::Re
         assert!(!actor(id).install(&mut w));
         assert!(submit(&mut w).spawn_bodies.is_empty());
         sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
-        assert_eq!(w.resource::<AgentRoster>().unwrap().0, [id]);
+        assert_eq!(w.resource::<AgentRoster>().unwrap().ids(), [id]);
         assert_eq!(sets.work, [0]);
         let input = submit(&mut w);
         assert_eq!(input.spawn_bodies.len(), 1);
@@ -330,7 +367,7 @@ fn streamed_agent_joins_at_commit_and_leaves_with_its_generation() -> anyhow::Re
         w.remove_component::<AgentActivity>(id);
         assert!(bind_agent(&mut w, actor(id)));
         sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
-        assert_eq!(w.resource::<AgentRoster>().unwrap().0, [id]);
+        assert_eq!(w.resource::<AgentRoster>().unwrap().ids(), [id]);
         assert_eq!(sets.work, [0]);
         let rebound = submit(&mut w);
         assert_eq!(rebound.remove_bodies, [id]);
@@ -339,7 +376,7 @@ fn streamed_agent_joins_at_commit_and_leaves_with_its_generation() -> anyhow::Re
         w.update_streaming(DVec3::Z * 4000.)?;
         sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
         assert!(!w.is_alive(id));
-        assert!(w.resource::<AgentRoster>().unwrap().0.is_empty());
+        assert!(w.resource::<AgentRoster>().unwrap().ids().is_empty());
         assert!(sets.work.is_empty());
         assert_eq!(submit(&mut w).remove_bodies, [id]);
         retired = Some(id);
@@ -454,7 +491,7 @@ fn npc_sleep_and_resume_unify_pose_body_and_trigger_lifetime() -> anyhow::Result
     assert!(submit(&mut w, 1).spawn_bodies.is_empty());
     w.despawn(id);
     sets.refresh(&mut w, feet, &sim_cfg);
-    assert!(w.resource::<AgentRoster>().unwrap().0.is_empty());
+    assert!(w.resource::<AgentRoster>().unwrap().ids().is_empty());
     assert_eq!(submit(&mut w, 0).remove_bodies, vec![id]);
     Ok(())
 }
@@ -760,8 +797,8 @@ fn runtime_relationships_cascade_despawn_and_resource_ticks_wake_sleeping_agents
 }
 
 #[test]
-fn large_static_ground_slab_remains_query_active_when_viewer_moves_across_city() -> anyhow::Result<()>
-{
+fn large_static_ground_slab_remains_query_active_when_viewer_moves_across_city()
+-> anyhow::Result<()> {
     let mut w = World::new(Default::default(), 2)?;
     crate::simulation::register_runtime_ecs_metadata(&mut w);
     let mut bindings = BodyBindings::default();

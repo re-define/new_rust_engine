@@ -63,6 +63,11 @@ struct LightProposals {
     colors: Option<PixelHistory>,
 }
 
+impl engine_render_core::BlackboardSlot for LightProposals {
+    type Product = engine_render_core::prod::LightProposals;
+    type Value = Self;
+}
+
 impl LightProposals {
     fn allocate(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<Self> {
         let t = &env.gpu_scene.viewport.targets;
@@ -84,7 +89,14 @@ impl LightProposals {
         };
         let packets = env.transient_buffer_typed(rdg, packet_key, cells)?;
         let queue = env.transient_queue_bytes(rdg, queue_key, 16 + cells * 4)?;
-        rdg.fill_buffer_range("ResetMegaLightWork", RdgQueue::AsyncCompute, queue.id, 0, 16, 0);
+        rdg.fill_buffer_range(
+            "ResetMegaLightWork",
+            RdgQueue::AsyncCompute,
+            queue.id,
+            0,
+            16,
+            0,
+        );
         let tiles = u64::from(t.width.div_ceil(8)) * u64::from(t.height.div_ceil(8));
         let bytes = tiles * lighting_stride::VISIBILITY_TILE;
         let votes = env.transient_buffer_typed(
@@ -195,6 +207,7 @@ impl RenderSystem for DirectLighting {
         let (w, h) = (t.width, t.height);
         let pixels = u64::from(w) * u64::from(h);
         let mut buffers = vec![
+            (rdg.track_buffer(fb.camera_buf.handle), Read),
             (rdg.track_buffer(t.vis64_buf.handle), Read),
             (rdg.track_buffer(fb.lights_buf.handle), Read),
             (
@@ -223,7 +236,10 @@ impl RenderSystem for DirectLighting {
         if cutouts == 0 {
             buffers.push((rdg.track_buffer(fb.vis_frame_buf.handle), Read));
             if !matches!(self, Visibility) {
-                buffers.push((rdg.track_buffer(scene.world.material_table_buf.handle), Read));
+                buffers.push((
+                    rdg.track_buffer(scene.world.material_table_buf.handle),
+                    Read,
+                ));
             }
         }
         let mut light_grid_bda = 0;
@@ -241,13 +257,10 @@ impl RenderSystem for DirectLighting {
 
         let resources = if matches!(self, Generate) {
             let cells = LightProposals::allocate(env, rdg)?;
-            bb.insert_custom(cells);
+            bb.insert_slot::<LightProposals>(cells);
             Some(cells)
         } else if sampled {
-            Some(
-                *bb.get_custom::<LightProposals>()
-                    .context("missing MegaLights proposals")?,
-            )
+            Some(*bb.require_slot::<LightProposals>()?)
         } else {
             None
         };
@@ -307,7 +320,8 @@ impl RenderSystem for DirectLighting {
                     RdgImageAccess::all(bb.raw_indirect, ComputeStorageWrite),
                 ]);
                 env.read_clouds(bb, &mut images);
-                buffers.push((rdg.track_buffer(sky_res.sky_sh_handle), Read));
+                buffers.push((rdg.track_buffer(fb.atmosphere_buf.handle), Read));
+                buffers.push((sky_res.sky_sh_id, Read));
                 let mut shadow = 0;
                 if let Some(&FilteredShadow(filtered)) = bb.slot::<FilteredShadow>() {
                     buffers.push((filtered.id, Read));
@@ -343,7 +357,7 @@ impl RenderSystem for DirectLighting {
                     )?;
                     buffers.push((samples.id, Write));
                     pc.direct_samples = samples.address;
-                    bb.insert_custom(DirectSamples {
+                    bb.insert_slot::<DirectSamples>(DirectSamples {
                         samples,
                         history,
                         stride,
@@ -412,11 +426,10 @@ impl RenderSystem for FilterLightVisibility {
             votes: raw,
             hashes: history,
             ..
-        } = *bb
-            .get_custom::<LightProposals>()
-            .context("missing MegaLights observations")?;
+        } = *bb.require_slot::<LightProposals>()?;
         let scene = env.gpu_scene;
         let t = &scene.viewport.targets;
+        let camera = rdg.track_buffer(env.frame_buffers().camera_buf.handle);
         let pc = FilterLightVisibilityPush {
             camera: env.frame_buffers().camera_buf.device_address,
             votes: raw.address,
@@ -428,6 +441,7 @@ impl RenderSystem for FilterLightVisibility {
             RdgQueue::AsyncCompute,
             vec![],
             vec![
+                (camera, RdgBufferUsage::ComputeStorageRead),
                 (raw.id, RdgBufferUsage::ComputeStorageRead),
                 (history.current.id, RdgBufferUsage::ComputeStorageWrite),
             ],

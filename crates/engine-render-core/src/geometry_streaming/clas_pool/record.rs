@@ -136,7 +136,10 @@ impl ClasPagePool {
         };
 
         let batch_cap = all_jobs.len().min(max_batch);
-        if arena.scratch.as_ref().is_none_or(|s| s.capacity < batch_cap)
+        if arena
+            .scratch
+            .as_ref()
+            .is_none_or(|s| s.capacity < batch_cap)
             && let Some(old) = arena.scratch.replace(ScratchBuffers::new(
                 d,
                 batch_cap.next_power_of_two().min(max_batch),
@@ -284,13 +287,13 @@ impl ClasPagePool {
             for &bid in bank_ids {
                 build_deps.push((bid, RdgBufferUsage::AccelerationInput));
             }
-            build_deps.push((infos_id, RdgBufferUsage::AccelerationInput));
+            build_deps.push((infos_id, RdgBufferUsage::AccelerationIndirectInput));
             build_deps.push((scratch_idx_id, RdgBufferUsage::AccelerationInput));
-            build_deps.push((counters_id, RdgBufferUsage::AccelerationInput));
-            build_deps.push((implicit_id, RdgBufferUsage::ComputeStorageWrite));
-            build_deps.push((scratch_id, RdgBufferUsage::ComputeStorageWrite));
-            build_deps.push((tmp_addrs_id, RdgBufferUsage::ComputeStorageWrite));
-            build_deps.push((tmp_sizes_id, RdgBufferUsage::ComputeStorageWrite));
+            build_deps.push((counters_id, RdgBufferUsage::AccelerationIndirectInput));
+            build_deps.push((implicit_id, RdgBufferUsage::AccelerationOutput));
+            build_deps.push((scratch_id, RdgBufferUsage::AccelerationScratch));
+            build_deps.push((tmp_addrs_id, RdgBufferUsage::AccelerationOutput));
+            build_deps.push((tmp_sizes_id, RdgBufferUsage::AccelerationOutput));
 
             let build_cmd = AccelerationBuild::clusters_indirect(NvIndirectBuild {
                 limits: build_limits,
@@ -407,12 +410,12 @@ impl ClasPagePool {
                 RdgQueue::AsyncCompute,
                 vec![],
                 vec![
-                    (counters_id, RdgBufferUsage::AccelerationInput),
-                    (move_srcs_id, RdgBufferUsage::AccelerationInput),
+                    (counters_id, RdgBufferUsage::AccelerationIndirectInput),
+                    (move_srcs_id, RdgBufferUsage::AccelerationIndirectInput),
                     (move_dsts_id, RdgBufferUsage::AccelerationInput),
                     (implicit_id, RdgBufferUsage::AccelerationInput),
-                    (scratch_id, RdgBufferUsage::ComputeStorageWrite),
-                    (slab_buf_id, RdgBufferUsage::ComputeStorageWrite),
+                    (scratch_id, RdgBufferUsage::AccelerationScratch),
+                    (slab_buf_id, RdgBufferUsage::AccelerationOutput),
                 ],
                 GpuCommand::acceleration(move_cmd),
                 true,

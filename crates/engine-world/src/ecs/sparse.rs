@@ -45,8 +45,8 @@ impl PagedSparseIndex {
         if page_idx >= self.pages.len() {
             self.pages.resize_with(page_idx + 1, || None);
         }
-        let page = self.pages[page_idx]
-            .get_or_insert_with(|| Box::new([EMPTY_SLOT; SPARSE_PAGE_SIZE]));
+        let page =
+            self.pages[page_idx].get_or_insert_with(|| Box::new([EMPTY_SLOT; SPARSE_PAGE_SIZE]));
         page[idx & SPARSE_PAGE_MASK] = slot;
     }
 
@@ -333,7 +333,7 @@ pub(crate) trait TypeErasedSparse: Any + Send + Sync {
     fn last_added_tick_erased(&self) -> u64;
     fn remove_erased(&mut self, id: EntityId) -> bool;
     fn len_erased(&self) -> usize;
-    fn ids_and_ticks_erased(&self) -> Vec<(EntityId, ComponentTicks)>;
+    fn ids_and_ticks_erased(&self) -> (&[EntityId], &[ComponentTicks]);
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
@@ -357,12 +357,8 @@ impl<T: Component> TypeErasedSparse for SparseSet<T> {
     fn len_erased(&self) -> usize {
         self.len()
     }
-    fn ids_and_ticks_erased(&self) -> Vec<(EntityId, ComponentTicks)> {
-        self.ids
-            .iter()
-            .copied()
-            .zip(self.ticks.iter().copied())
-            .collect()
+    fn ids_and_ticks_erased(&self) -> (&[EntityId], &[ComponentTicks]) {
+        (&self.ids, &self.ticks)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -388,14 +384,7 @@ impl SparseStorage {
         value: T,
         tick: u64,
     ) -> (bool, Option<T>) {
-        let set = self
-            .sets
-            .entry(TypeId::of::<T>())
-            .or_insert_with(|| Box::new(SparseSet::<T>::default()))
-            .as_any_mut()
-            .downcast_mut::<SparseSet<T>>()
-            .unwrap();
-        let (is_new, prev) = set.insert_at_tick(id, value, tick);
+        let (is_new, prev) = self.ensure_set::<T>().insert_at_tick(id, value, tick);
         if is_new {
             self.attached_counts.inc(id.index as usize);
         }
@@ -480,29 +469,16 @@ impl SparseStorage {
             .unwrap()
     }
 
-    pub(crate) fn ids_and_ticks_erased(
-        &self,
-        ty: TypeId,
-    ) -> Option<Vec<(EntityId, ComponentTicks)>> {
-        Some(self.sets.get(&ty)?.ids_and_ticks_erased())
+    pub(super) fn has_attachments(&self, id: EntityId) -> bool {
+        self.attached_counts.get(id.index as usize) != 0
     }
 
     /// Collect all sparse component `TypeId`s currently attached to `id` (empty fast-path when count == 0).
-    pub(crate) fn attached_types_for(&self, id: EntityId) -> Vec<TypeId> {
-        let count = self.attached_counts.get(id.index as usize);
-        if count == 0 {
-            return Vec::new();
-        }
-        let mut types = Vec::with_capacity(count as usize);
-        for (&ty, set) in &self.sets {
-            if set.contains_erased(id) {
-                types.push(ty);
-                if types.len() == count as usize {
-                    break;
-                }
-            }
-        }
-        types
+    pub(crate) fn attached_types_for(&self, id: EntityId) -> impl Iterator<Item = TypeId> + '_ {
+        self.sets
+            .iter()
+            .filter_map(move |(&ty, set)| set.contains_erased(id).then_some(ty))
+            .take(self.attached_counts.get(id.index as usize) as usize)
     }
 
     /// Remove all sparse components belonging to `id` and return removed `TypeId`s.
@@ -600,6 +576,10 @@ impl World {
     /// Attach or overwrite a zero-migration sparse component or tag on `id`.
     /// Never moves `id` between archetype tables or 64 KiB arena blocks.
     pub fn insert_sparse<T: Component>(&mut self, id: EntityId, value: T) -> bool {
+        if !self.meta.is_sparse(TypeId::of::<T>()) {
+            self.register_component::<T>()
+                .storage(super::StoragePolicy::Sparse);
+        }
         self.insert_sparse_internal(id, value)
     }
 
@@ -661,6 +641,8 @@ impl World {
 
     /// Ensure an empty `SparseSet<T>` exists (useful before scheduling sparse readers).
     pub fn register_sparse<T: Component>(&mut self) {
+        self.register_component::<T>()
+            .storage(super::StoragePolicy::Sparse);
         self.sparse.ensure_set::<T>();
     }
 }

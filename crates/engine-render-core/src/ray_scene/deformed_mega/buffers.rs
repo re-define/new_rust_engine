@@ -161,8 +161,7 @@ impl DeformedSlotBuffers {
         let deformed_verts = gpu_buf(
             "DeformVertices",
             (cv as u64) * DEFORMED_VERTEX_BYTES,
-            BufferUsage::STORAGE_BUFFER
-                | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
+            BufferUsage::STORAGE_BUFFER | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
             MemoryLocation::GpuOnly,
         )?;
         let clas_implicit = gpu_buf(

@@ -117,7 +117,6 @@ fn rdg_buffer_culling_read_read_elision_and_per_mip_bloom() {
     );
 }
 
-
 #[test]
 fn capture_tracks_live_mips_and_disabled_compute_without_phantom_edges() {
     let mut graph = GpuSystemGraph::new();
@@ -171,7 +170,6 @@ fn capture_tracks_live_mips_and_disabled_compute_without_phantom_edges() {
     assert!(snapshot.gpu.nodes.iter().all(|n| n.group == "MipTest"));
     assert!(snapshot.gpu.nodes[3].skipped && snapshot.gpu.nodes[3].name == "Dead");
 }
-
 
 #[test]
 fn p1_overwrite_culling_and_transfer_queue() {
@@ -240,4 +238,3 @@ fn p1_overwrite_culling_and_transfer_queue() {
         "expected AsyncFeedbackCopy on Transfer queue"
     );
 }
-

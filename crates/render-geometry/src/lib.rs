@@ -103,6 +103,13 @@ enum Dispatch {
 }
 use Dispatch::*;
 impl Geometry<'_> {
+    fn compute_camera_read(&mut self) -> (RdgBufferId, RdgBufferUsage) {
+        (
+            self.gpu.track_buffer(self.fb.camera_buf.handle),
+            ComputeStorageRead,
+        )
+    }
+
     fn transient<T: 'static>(&mut self, key: BufferKey<T>, count: u64) -> Result<ComputeBuffer> {
         self.env.transient_buffer_typed(self.gpu, key, count)
     }

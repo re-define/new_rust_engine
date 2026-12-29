@@ -2,19 +2,18 @@
 //! RenderPass merging with Prologue barrier hoisting & Epilogue sinking, and per-subresource
 //! cross-queue epilogue transitions.
 
-use super::LowerMetrics;
-use super::images::SplitEvents;
+use super::{LowerMetrics, SplitEvents};
 use crate::batches::BatchPlan;
 use crate::*;
 use engine_rhi::DynamicRenderingPassDesc;
 
-/// Lowered pass paired with its written handles so `MergeRenderPasses` can safely hoist
+/// Lowered pass paired with all its graphics access handles so `MergeRenderPasses` can safely hoist
 /// conflict-free Prologue barriers across consecutive compatible `GraphicsSecondary` passes.
 pub(super) struct LoweredPass {
-    pub(super) cmd: CompiledPassSubmit,
-    pub(super) clobbers: Vec<CompiledPassSubmit>,
-    pub(super) written_images: Vec<engine_rhi::ImageHandle>,
-    pub(super) written_buffers: Vec<BufferHandle>,
+    cmd: CompiledPassSubmit,
+    clobbers: Vec<CompiledPassSubmit>,
+    accessed_images: Vec<engine_rhi::ImageHandle>,
+    accessed_buffers: Vec<BufferHandle>,
 }
 
 pub(super) fn lower_command(
@@ -28,16 +27,23 @@ pub(super) fn lower_command(
 ) -> LoweredPass {
     let pass_imgs = pass.image_slice(pass_images);
     let pass_bufs = pass.buffer_slice(pass_buffers);
-    let written_images: Vec<engine_rhi::ImageHandle> = pass_imgs
-        .iter()
-        .filter(|a| a.usage.is_write())
-        .map(|a| images[a.id.0 as usize].res.image)
-        .collect();
-    let written_buffers: Vec<BufferHandle> = pass_bufs
-        .iter()
-        .filter(|b| b.usage.is_write())
-        .map(|b| buffers[b.id.0 as usize].handle)
-        .collect();
+    // Only dynamic render passes can merge. Track reads as well as writes:
+    // hoisting a WAR barrier above the preceding reader loses the dependency.
+    let (accessed_images, accessed_buffers) =
+        if matches!(&pass.kind, GpuCommand::GraphicsSecondary { .. }) {
+            (
+                pass_imgs
+                    .iter()
+                    .map(|a| images[a.id.0 as usize].res.image)
+                    .collect(),
+                pass_bufs
+                    .iter()
+                    .map(|b| buffers[b.id.0 as usize].handle)
+                    .collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
     let cmd = match pass.kind {
         GpuCommand::External(dispatch) => CompiledPassSubmit::External {
@@ -142,8 +148,8 @@ pub(super) fn lower_command(
     LoweredPass {
         cmd,
         clobbers,
-        written_images,
-        written_buffers,
+        accessed_images,
+        accessed_buffers,
     }
 }
 
@@ -151,11 +157,8 @@ pub(super) fn lower_command(
 /// between two consecutive compatible `GraphicsSecondary` passes being fused into ONE
 /// `vkCmdBeginRendering` (Vulkan rasterization order guarantees attachment coherency).
 #[inline]
-fn is_elidable_rp_attachment_barrier(
-    prev_written_images: &[engine_rhi::ImageHandle],
-    ib: &ImageBarrierDesc,
-) -> bool {
-    if ib.old_layout != ib.new_layout || !prev_written_images.contains(&ib.image) {
+fn is_rp_attachment_barrier(ib: &ImageBarrierDesc) -> bool {
+    if ib.old_layout != ib.new_layout {
         return false;
     }
     let rop_color = StageFlags::COLOR_ATTACHMENT_OUTPUT;
@@ -173,26 +176,27 @@ fn is_elidable_rp_attachment_barrier(
 
 /// True iff `cur_bar` can be merged with `prev`'s RenderPass:
 /// - Redundant shared ROP attachment WAW barriers are elided upon fusion.
-/// - All remaining image/buffer barriers touch ZERO resources written by `prev`, so they can be
+/// - All remaining image/buffer barriers touch ZERO resources accessed by `prev`, so they can be
 ///   safely hoisted BEFORE `prev`'s `vkCmdBeginRendering`!
 fn can_hoist_barriers(
-    prev_written_images: &[engine_rhi::ImageHandle],
-    prev_written_buffers: &[BufferHandle],
+    prev_accessed_images: &[engine_rhi::ImageHandle],
+    prev_accessed_buffers: &[BufferHandle],
     cur_bar: &BarrierPlan,
 ) -> bool {
     if !cur_bar.memory_barriers.is_empty() {
         return false;
     }
-    if cur_bar.image_barriers.iter().any(|ib| {
-        prev_written_images.contains(&ib.image)
-            && !is_elidable_rp_attachment_barrier(prev_written_images, ib)
-    }) {
+    if cur_bar
+        .image_barriers
+        .iter()
+        .any(|ib| prev_accessed_images.contains(&ib.image) && !is_rp_attachment_barrier(ib))
+    {
         return false;
     }
     if cur_bar
         .buffer_barriers
         .iter()
-        .any(|bb| prev_written_buffers.contains(&bb.buffer))
+        .any(|bb| prev_accessed_buffers.contains(&bb.buffer))
     {
         return false;
     }
@@ -210,20 +214,19 @@ pub(super) fn splice_and_merge_passes(
     metrics: &mut LowerMetrics,
 ) -> Vec<CompiledPassSubmit> {
     let mut batch_passes: Vec<CompiledPassSubmit> =
-        Vec::with_capacity(local_compiled.len() + (splits.next_event_idx as usize) * 2);
-    // Track written resources and deferred epilogue split-sets for the active merged RenderPass.
-    let mut prev_rp_written_images: Vec<engine_rhi::ImageHandle> = Vec::new();
-    let mut prev_rp_written_buffers: Vec<BufferHandle> = Vec::new();
-    let mut pending_rp_epilogue_sets: Vec<(u32, BarrierPlan)> = Vec::new();
+        Vec::with_capacity(local_compiled.len() + splits.len() * 2);
+    // Track all accessed resources and deferred epilogue split-sets for the active merged RenderPass.
+    let mut prev_rp_accessed_images: Vec<engine_rhi::ImageHandle> = Vec::new();
+    let mut prev_rp_accessed_buffers: Vec<BufferHandle> = Vec::new();
+    let mut pending_sets = 0;
 
     for (local_pos, lowered) in local_compiled.into_iter().enumerate() {
-        let mut prologue_waits = std::mem::take(&mut splits.prologue_waits[local_pos]);
-        let mut epilogue_sets = std::mem::take(&mut splits.epilogue_sets[local_pos]);
+        let events = splits.pass(local_pos);
 
         let can_try_merge = enable_merge
             && queue == RhiQueueKind::Graphics
             && lowered.clobbers.is_empty()
-            && prologue_waits.is_empty();
+            && events.waits == 0;
 
         let mut merged = false;
         if can_try_merge
@@ -241,12 +244,12 @@ pub(super) fn splice_and_merge_passes(
             }) = batch_passes.last_mut()
             && can_merge_dynamic_rendering(prev_ren, cur_ren)
             && (cur_bar.is_empty()
-                || can_hoist_barriers(&prev_rp_written_images, &prev_rp_written_buffers, cur_bar))
+                || can_hoist_barriers(&prev_rp_accessed_images, &prev_rp_accessed_buffers, cur_bar))
         {
             if !cur_bar.is_empty() {
                 let mut hoisted_any = false;
                 for ib in &cur_bar.image_barriers {
-                    if is_elidable_rp_attachment_barrier(&prev_rp_written_images, ib) {
+                    if prev_rp_accessed_images.contains(&ib.image) && is_rp_attachment_barrier(ib) {
                         metrics.generated_image_barriers =
                             metrics.generated_image_barriers.saturating_sub(1);
                     } else {
@@ -279,59 +282,34 @@ pub(super) fn splice_and_merge_passes(
             prev_name.to_mut().push_str(" + ");
             prev_name.to_mut().push_str(cur_name);
             prev_cmds.extend_from_slice(cur_cmds);
-            prev_rp_written_images.extend_from_slice(&lowered.written_images);
-            prev_rp_written_buffers.extend_from_slice(&lowered.written_buffers);
-            pending_rp_epilogue_sets.append(&mut epilogue_sets);
+            prev_rp_accessed_images.extend_from_slice(&lowered.accessed_images);
+            prev_rp_accessed_buffers.extend_from_slice(&lowered.accessed_buffers);
+            pending_sets |= events.sets;
             metrics.merged_render_passes += 1;
             merged = true;
         }
 
         if !merged {
             // Flush any sunk epilogue split-sets from the previous RenderPass before starting a new pass.
-            for (ev, sp) in pending_rp_epilogue_sets.drain(..) {
-                batch_passes.push(CompiledPassSubmit::SetSplitEvent {
-                    name: "RdgSplitBarrierSet",
-                    event_idx: ev,
-                    barriers: sp,
-                });
-            }
-            for (ev, sp) in prologue_waits.drain(..) {
-                batch_passes.push(CompiledPassSubmit::WaitSplitEvent {
-                    name: "RdgSplitBarrierWait",
-                    event_idx: ev,
-                    barriers: sp,
-                });
-            }
-            for clob in lowered.clobbers {
-                batch_passes.push(clob);
-            }
+            splits.emit_sets(pending_sets, &mut batch_passes);
+            splits.emit_waits(events.waits, &mut batch_passes);
+            batch_passes.extend(lowered.clobbers);
             let is_gfx_rp = matches!(lowered.cmd, CompiledPassSubmit::GraphicsSecondary { .. });
             batch_passes.push(lowered.cmd);
             if is_gfx_rp {
-                prev_rp_written_images = lowered.written_images;
-                prev_rp_written_buffers = lowered.written_buffers;
-                pending_rp_epilogue_sets = epilogue_sets;
+                prev_rp_accessed_images = lowered.accessed_images;
+                prev_rp_accessed_buffers = lowered.accessed_buffers;
+                pending_sets = events.sets;
             } else {
-                prev_rp_written_images.clear();
-                prev_rp_written_buffers.clear();
-                for (ev, sp) in epilogue_sets {
-                    batch_passes.push(CompiledPassSubmit::SetSplitEvent {
-                        name: "RdgSplitBarrierSet",
-                        event_idx: ev,
-                        barriers: sp,
-                    });
-                }
+                prev_rp_accessed_images.clear();
+                prev_rp_accessed_buffers.clear();
+                pending_sets = 0;
+                splits.emit_sets(events.sets, &mut batch_passes);
             }
         }
     }
 
-    for (ev, sp) in pending_rp_epilogue_sets {
-        batch_passes.push(CompiledPassSubmit::SetSplitEvent {
-            name: "RdgSplitBarrierSet",
-            event_idx: ev,
-            barriers: sp,
-        });
-    }
+    splits.emit_sets(pending_sets, &mut batch_passes);
     batch_passes
 }
 
@@ -448,7 +426,8 @@ pub(super) fn emit_cross_queue_epilogue(
     let mut epi_bar = BarrierPlan::default();
     for tr in &bplan.epilogue_read_images {
         let img = &images[tr.id.0 as usize];
-        let (dst_layout, epi_img_stage, epi_img_access) = tr.target_usage.rhi_state_for_queue(queue);
+        let (dst_layout, epi_img_stage, epi_img_access) =
+            tr.target_usage.rhi_state_for_queue(queue);
         transition_image_epilogue_range(
             img,
             subresources,

@@ -30,6 +30,11 @@ impl StudioView {
         t: &TelemetrySnapshot,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let hints = t.scene_hints.filter(|_| self.tour_on).unwrap_or([
+            "LMB/RMB: Look · MMB: Pan",
+            "WASD: Fly · E/Space: Up · Q/Ctrl: Down",
+            "Shift: 3x Boost · Wheel: Fly Speed",
+        ]);
         let toggle_btn = |id: &'static str,
                           label: &'static str,
                           active: bool,
@@ -48,6 +53,15 @@ impl StudioView {
             .flex_col()
             .gap(px(6.0))
             .child(div().text_color(rgb(0x7cc4fa)).child("GPU & SIMULATION"))
+            .child(format!("{}   ·   {:.1} FPS", t.gpu_name, t.fps))
+            .child(format!(
+                "GT {:.1}   RT {:.1}   RHI {:.1}   Phys {:.1} ms",
+                t.gt_ms, t.rt_ms, t.rhi_ms, t.phys_ms
+            ))
+            .child(format!(
+                "Entities {}   ·   Agents {}/{}",
+                t.total_entities, t.active_agents, t.total_agents
+            ))
             .child(format!(
                 "SVT BC7/BC5 Tiles: {} Res · {} Up/f",
                 t.svt_tiles_resident, t.svt_tiles_uploaded
@@ -86,26 +100,20 @@ impl StudioView {
                         }
                     )),
             )
-            .child(
-                div().text_size(px(11.0)).text_color(rgb(0x9fb2c8)).child(
-                    t.scene_hints
-                        .filter(|_| self.tour_on)
-                        .map_or("LMB/RMB: Look · MMB: Pan", |lines| lines[0]),
-                ),
-            )
-            .child(
-                div().text_size(px(11.0)).text_color(rgb(0x9fb2c8)).child(
-                    t.scene_hints
-                        .filter(|_| self.tour_on)
-                        .map_or("WASD: Fly · E/Space: Up · Q/Ctrl: Down", |lines| lines[1]),
-                ),
-            )
-            .child(
-                div().text_size(px(11.0)).text_color(rgb(0x9fb2c8)).child(
-                    t.scene_hints
-                        .filter(|_| self.tour_on)
-                        .map_or("Shift: 3x Boost · Wheel: Fly Speed", |lines| lines[2]),
-                ),
+            .children(
+                hints
+                    .into_iter()
+                    .chain([
+                        "F  Tour     P  Pause     N  Step     V  Debug view",
+                        "Gamepad   Left stick to move, right stick to look",
+                        "Triggers   Lift     Y  Tour     Start  Pause",
+                    ])
+                    .map(|line| {
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0x9fb2c8))
+                            .child(line)
+                    }),
             )
             .child(
                 div()

@@ -49,7 +49,10 @@ impl BvhPass {
             "unsupported scene BVH depth {depth}"
         );
         if matches!(self, Self::Recovery) {
-            ensure!(deferred.is_some(), "Recovery BVH pass requires deferred queue");
+            ensure!(
+                deferred.is_some(),
+                "Recovery BVH pass requires deferred queue"
+            );
         }
         let names: [&'static str; BVH_LEVELS] = match self {
             Self::Main => labels!("ClusterBvhLevel"),

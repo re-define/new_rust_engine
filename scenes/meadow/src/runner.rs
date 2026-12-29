@@ -5,12 +5,12 @@ use crate::season::{MeadowClock, MeadowRunnerBehavior};
 use crate::spawn_prop;
 use crate::terrain::terrain_height;
 use anyhow::{Context, Result};
-use engine_assets::{AssetRegistry, MaterialAsset, MaterialFlags, ShadingModel, load_gltf_scene};
-use engine_core::{EntityId, EntityTags as T};
-use engine_mover::MoverComponent;
+use engine_sim::authoring::{
+    AssetRegistry, BoneSocketAttachment, DrawDistance, EntityId, EntitySpawnDesc, EntityTags as T,
+    MaterialAsset, MaterialFlags, MotionBank, MoverComponent, ShadingModel, SkinComponent,
+    TraitStack, UafInstance, load_gltf_scene,
+};
 use engine_sim::{AgentPart, NpcAgent, scene::SceneBuilder};
-use engine_uaf::{MotionBank, TraitStack, UafInstance};
-use engine_world::{BoneSocketAttachment, DrawDistance, EntitySpawnDesc, SkinComponent};
 use glam::{DVec3, Mat4, Quat, Vec3};
 use std::{path::Path, sync::Arc};
 pub(crate) fn spawn_stylized_runner(
@@ -32,7 +32,8 @@ pub(crate) fn spawn_stylized_runner(
         .joint_names
         .iter()
         .position(|n| n == "spine")
-        .unwrap_or(1) as u16;
+        .context("runner skeleton is missing the spine socket")?;
+    let spine_idx = u16::try_from(spine_idx).context("spine socket exceeds the rig index range")?;
     let rig = assets.insert_named("meadow/runner/skeleton", (*rig_skel).clone());
 
     let bank = Arc::new(MotionBank::load_from_dir(
@@ -42,7 +43,11 @@ pub(crate) fn spawn_stylized_runner(
 
     let start_x = 5.6_f32;
     let start_z = 3.2_f32;
-    let start_pos = DVec3::new(start_x as f64, terrain_height(start_x, start_z) as f64, start_z as f64);
+    let start_pos = DVec3::new(
+        start_x as f64,
+        terrain_height(start_x, start_z) as f64,
+        start_z as f64,
+    );
     let draw = DrawDistance::new(200.0, 300.0).unwrap();
 
     // Spawn all skinned parts of the explorer character with stylized TOON shading!

@@ -15,14 +15,9 @@ const CENTER: DVec3 = DVec3::new(4., 310., 4.);
 const DIRECTION: DVec3 = DVec3::new(0., 0.8, 0.6);
 
 fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
+    let scene = packages::afterlight()?;
     let run = packages::StudioRun {
-        hour: None,
-        trace: Default::default(),
-        validation: Default::default(),
         size: SIZE,
-        npcs: 0,
         render: RenderOptions {
             shadow: ShadowMode::Vsm,
             rays: engine_render_core::SecondaryRays::Screen,
@@ -38,7 +33,7 @@ fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
         },
         ..Default::default()
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
+    let (mut engine, mut clock) = run.load_offscreen(&scene)?;
     engine.synchronous_streaming = true;
     engine.studio.use_scene_camera = true;
     engine.world.update_streaming(scene.sample_camera(0.).0)?;

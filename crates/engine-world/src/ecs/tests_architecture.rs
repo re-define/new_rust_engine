@@ -109,6 +109,67 @@ fn p0_1_component_metadata_storage_policy_transitive_requires_and_hook_order() -
 }
 
 #[test]
+fn registration_rejects_requirement_cycles_and_storage_reinterpretation() -> anyhow::Result<()> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut w = World::new(Default::default(), 1)?;
+    w.register_component::<i32>().require::<i64>();
+    w.register_component::<i64>().require::<i16>();
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            w.register_component::<i16>().require::<i32>();
+        }))
+        .is_err()
+    );
+    let e = w.spawn(Default::default())?;
+    assert!(w.insert_component(e, 1i32));
+    assert_eq!(w.component::<i16>(e), Some(&0));
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            w.register_component::<i32>().storage(StoragePolicy::Sparse);
+        }))
+        .is_err()
+    );
+    assert_eq!(w.component::<i32>(e), Some(&1));
+    assert!(w.insert_sparse(e, 2u32));
+    assert_eq!(w.component::<u32>(e), Some(&2));
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            w.register_component::<u32>().storage(StoragePolicy::Table);
+        }))
+        .is_err()
+    );
+    assert!(w.insert_component(e, 3u32));
+    assert_eq!(w.query::<u32>().collect::<Vec<_>>(), vec![(e, &3)]);
+    Ok(())
+}
+
+#[test]
+fn optional_only_queries_visit_tableless_and_sparse_only_entities_once() -> anyhow::Result<()> {
+    let mut w = World::new(Default::default(), 1)?;
+    let empty = w.spawn(Default::default())?;
+    let table = w.spawn(Default::default())?;
+    let sparse = w.spawn(Default::default())?;
+    let retired = w.spawn(Default::default())?;
+    w.insert_component(table, 99u32);
+    w.insert_sparse(sparse, 32i16);
+    w.despawn(retired);
+    let mut entities = w.query_filtered::<EntityId, ()>(0);
+    entities.sort_unstable_by_key(|(id, _)| id.index);
+    assert_eq!(
+        entities,
+        vec![(empty, empty), (table, table), (sparse, sparse)]
+    );
+    let mut hits = w.query_filtered::<Option<&u32>, Without<i16>>(0);
+    hits.sort_unstable_by_key(|(id, _)| id.index);
+    assert_eq!(hits, vec![(empty, None), (table, Some(&99))]);
+    assert_eq!(
+        w.query_filtered::<Option<&i16>, (Without<u32>, With<i16>)>(0),
+        vec![(sparse, Some(&32))]
+    );
+    Ok(())
+}
+
+#[test]
 fn p0_2_generic_relationships_hierarchy_bone_socket_and_cascade_despawn() -> anyhow::Result<()> {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct OwnedAttachment(EntityId);
@@ -164,7 +225,7 @@ fn p0_2_generic_relationships_hierarchy_bone_socket_and_cascade_despawn() -> any
     assert_eq!(w.component::<ChildOf>(weapon), Some(&ChildOf(parent_a)));
     assert_eq!(
         w.component::<BoneSocketChildren>(parent_a)
-            .map(|c| c.0.as_slice()),
+            .map(RelationshipTarget::sources),
         Some(&[weapon][..])
     );
 
@@ -175,7 +236,8 @@ fn p0_2_generic_relationships_hierarchy_bone_socket_and_cascade_despawn() -> any
     assert!(w.component::<BoneSocketChildren>(parent_a).is_none());
     assert!(w.component::<Children>(parent_a).is_none());
     assert_eq!(
-        w.component::<Children>(parent_b).map(|c| c.0.as_slice()),
+        w.component::<Children>(parent_b)
+            .map(RelationshipTarget::sources),
         Some(&[weapon][..])
     );
 
@@ -515,7 +577,8 @@ fn skin_children_spatial_indexed_and_partition_origin_resources_sync_automatical
     assert!(w.component::<SkinChildren>(root).is_none());
     w.insert_component(armor, SkinComponent { pose_source: root });
     assert_eq!(
-        w.component::<SkinChildren>(root).map(|c| c.0.as_slice()),
+        w.component::<SkinChildren>(root)
+            .map(RelationshipTarget::sources),
         Some(&[armor][..])
     );
     w.despawn(root);

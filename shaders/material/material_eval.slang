@@ -3,6 +3,20 @@
 #include "core/surface.slang"
 #include "core/noise.slang"
 
+// Only simple ground palettes can defer weather to sampling. A custom
+// material program or base scale must still see the authored color order.
+bool liveGroundPalette(GpuMaterial mat) {
+    uint flags = MAT_FLAG_VERTEX_PALETTE | MAT_FLAG_TOP_COAT;
+    return mat.program == 0 && mat.emissive_and_coat.w <= 1.0
+        && (mat.extra_slots.w & (flags | MAT_FLAG_BASE_SCALE)) == flags;
+}
+
+float paletteCoatMask(float3 world, float normalY, GpuWorldSurfaceParams ws) {
+    float noise = vnoise2(world.xz * 0.14 + float2(world.y * 0.12, 0.0));
+    return smoothstep(0.46, 0.74, normalY + (noise - 0.5) * 0.24)
+        * smoothstep(ws.ground_tint_prop_alt.w, ws.weather_and_globals.y, world.y);
+}
+
 float3 perturbNormalAnalytic(float3 N, float3 dp1, float3 dp2, float2 duv1, float2 duv2, float3 mapN) {
     // Schuler cotangent frame: `dp2perp*duv1 + dp1perp*duv2 = det_area * grad_S(uv)` where
     // `det_area = dot(N, cross(dp1, dp2))` is negative under Vulkan Y-down primary raster and
@@ -65,7 +79,7 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
             == (MAT_FLAG_RVT_WRITER | MAT_FLAG_RVT_SAMPLE_SURFACE)
         && cam.rvt_table_bda != 0)
     {
-        RvtSurfaceSample rvt = rvtSampleSurface<!PROBE_FAST>(cam, vf, abs_wp.xz, ddx_wp.xz, ddy_wp.xz, px);
+        RvtSurfaceSample rvt = rvtSampleSurface<!PROBE_FAST>(cam, vf, ws, abs_wp.xz, ddx_wp.xz, ddy_wp.xz, px);
         if (rvt.valid) {
             albedo = rvt.albedo;
             wn = rvt.normal;
@@ -173,14 +187,22 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
             float patch_w = smoothstep(0.24, 0.76, patch_n) * var_str;
             float3 base_patch = lerp(primary_c, secondary_c, patch_w);
             bool sampled_rvt_grass = false;
+            float grade = 0.0;
 #ifndef RVT_BAKE_PASS
+            if (ws.palette_weight > 0.0 && (mat_flags & (MAT_FLAG_RVT_WRITER | MAT_FLAG_RVT_SAMPLE_SURFACE)) != 0u
+                && liveGroundPalette(mat))
+                grade = saturate(ws.palette_weight) * mat.emissive_and_coat.w;
             // Case 2 (UE6 RVT Grass-to-Terrain Fusion): grass blades sample baked RVT terrain albedo
             // underneath them (inheriting grass patches, dirt footpaths, mud tracks, & snow seamlessly!)
             if ((mat_flags & MAT_FLAG_RVT_SAMPLE_SURFACE) != 0u && (mat_flags & MAT_FLAG_RVT_WRITER) == 0u && cam.rvt_table_bda != 0) {
-                RvtSurfaceSample rvt_g = rvtSampleSurface<!PROBE_FAST>(cam, vf, abs_wp.xz, ddx_wp.xz, ddy_wp.xz, px);
+                RvtSurfaceSample rvt_g = rvtSampleSurface<!PROBE_FAST>(cam, vf, ws, abs_wp.xz, ddx_wp.xz, ddy_wp.xz, px);
                 if (rvt_g.valid) {
                     base_patch = rvt_g.albedo;
                     sampled_rvt_grass = true;
+                    if ((mat_flags & MAT_FLAG_TOP_COAT) != 0u) {
+                        tip_c = gradeGroundPalette(tip_c, rvt_g.paletteMask * grade, ws);
+                        tip_c = lerp(tip_c, ws.coat_tint_rough.rgb, saturate(rvt_g.coatCoverage * mat.emissive_and_coat.w));
+                    }
                 }
             }
 #endif
@@ -188,13 +210,12 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
             float3 col = lerp(base_patch, tip_eff, smoothstep(0.45, 0.98, cls_v) * saturate(mat.custom_vec0.w));
             albedo = col * ao_v;
             float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
-            if (!sampled_rvt_grass && (mat_flags & MAT_FLAG_TOP_COAT) != 0u && coat_cov > 0.001) {
-                float coat_n = vnoise2(abs_wp.xz * 0.14 + float2(abs_wp.y * 0.12, 0.0));
-                float top_coat = smoothstep(0.46, 0.74, wn.y + (coat_n - 0.5) * 0.24)
-                    * smoothstep(ws.ground_tint_prop_alt.w, ws.weather_and_globals.y, abs_wp.y)
-                    * coat_cov;
-                albedo = lerp(albedo, ws.coat_tint_rough.rgb, top_coat * 0.94);
-                roughness = lerp(roughness, ws.coat_tint_rough.w, top_coat * 0.94);
+            if (!sampled_rvt_grass && (mat_flags & MAT_FLAG_TOP_COAT) != 0u && (coat_cov > 0.001 || grade > 0.0)) {
+                float mask = paletteCoatMask(abs_wp, wn.y, ws);
+                albedo = gradeGroundPalette(albedo, mask * grade, ws);
+                float4 coated = coatPaletteSurface(float4(albedo, roughness), mask * coat_cov, ws);
+                albedo = coated.rgb;
+                roughness = coated.w;
             }
             metallic = 0.0;
         } else {
@@ -301,7 +322,7 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         if (rvt_h.valid && blend_h > 0.01) {
             float above = abs_wp.y - (rvt_h.world_height + rvt_h.disp_delta);
             if (above < blend_h) {
-                RvtSurfaceSample rvt_s = rvtSampleSurface<true>(cam, vf, abs_wp.xz, ddx_wp.xz, ddy_wp.xz, px);
+                RvtSurfaceSample rvt_s = rvtSampleSurface<true>(cam, vf, ws, abs_wp.xz, ddx_wp.xz, ddy_wp.xz, px);
                 if (rvt_s.valid) {
                     float h_mask = 1.0 - smoothstep(-0.08, blend_h, above);
                     float up_mask = smoothstep(-0.20, 0.65, wn.y);

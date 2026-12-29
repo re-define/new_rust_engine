@@ -7,7 +7,7 @@ use mp4::{AvcConfig, MediaConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig, 
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, RateControlMode};
 use openh264::formats::YUVBuffer;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const SAMPLE_DURATION: u32 = 1000;
@@ -101,21 +101,30 @@ impl Mp4VideoRecorder {
             .add_track(&track_cfg)
             .context("mp4 add_track failed")?;
 
-        for pending in self.pending_pre_header.drain(..) {
-            let idx = self.frame_count;
-            let sample = Mp4Sample {
-                start_time: u64::from(idx) * u64::from(SAMPLE_DURATION),
-                duration: SAMPLE_DURATION,
-                rendering_offset: 0,
-                is_sync: pending.is_sync,
-                bytes: pending.avcc_bytes.into(),
-            };
-            mp4_writer
-                .write_sample(1, &sample)
-                .with_context(|| format!("mp4 write_sample frame {idx} failed"))?;
-            self.frame_count += 1;
-        }
         self.mp4_writer = Some(mp4_writer);
+        for pending in std::mem::take(&mut self.pending_pre_header) {
+            self.write_frame(pending)?;
+        }
+        Ok(())
+    }
+
+    fn write_frame(&mut self, frame: EncodedFrame) -> Result<()> {
+        let Some(writer) = &mut self.mp4_writer else {
+            self.pending_pre_header.push(frame);
+            return Ok(());
+        };
+        let idx = self.frame_count;
+        let sample = Mp4Sample {
+            start_time: u64::from(idx) * u64::from(SAMPLE_DURATION),
+            duration: SAMPLE_DURATION,
+            rendering_offset: 0,
+            is_sync: frame.is_sync,
+            bytes: frame.avcc_bytes.into(),
+        };
+        writer
+            .write_sample(1, &sample)
+            .with_context(|| format!("mp4 write_sample frame {idx} failed"))?;
+        self.frame_count += 1;
         Ok(())
     }
 
@@ -131,117 +140,58 @@ impl Mp4VideoRecorder {
             anyhow::anyhow!("OpenH264 encode frame {} failed: {e:?}", self.frame_count)
         })?;
 
-        let mut annex_b = Vec::new();
-        bitstream.write_vec(&mut annex_b);
-
-        let mut avcc_bytes = Vec::with_capacity(annex_b.len() + 16);
-        let mut is_sync = false;
-        for nal in split_annex_b_nals(&annex_b) {
-            if nal.is_empty() {
-                continue;
-            }
-            let nal_type = nal[0] & 0x1F;
-            match nal_type {
-                7 => {
-                    if self.sps.is_empty() {
-                        self.sps = nal.to_vec();
+        // The encoder already exposes NAL boundaries. Consume each slice directly
+        // instead of flattening an Annex-B stream and finding the same boundaries again.
+        let mut frame = EncodedFrame {
+            avcc_bytes: Vec::new(),
+            is_sync: false,
+        };
+        for index in 0..bitstream.num_layers() {
+            let layer = bitstream.layer(index).unwrap();
+            for i in 0..layer.nal_count() {
+                let unit = layer.nal_unit(i).unwrap();
+                let nal = unit
+                    .strip_prefix(&[0, 0, 0, 1])
+                    .or_else(|| unit.strip_prefix(&[0, 0, 1]))
+                    .context("OpenH264 NAL missing Annex-B start code")?;
+                let kind = nal.first().context("empty OpenH264 NAL")? & 0x1f;
+                match kind {
+                    7 if self.sps.is_empty() => self.sps.extend_from_slice(nal),
+                    8 if self.pps.is_empty() => self.pps.extend_from_slice(nal),
+                    7..=9 => {} // Parameter sets live in avcC, delimiters are omitted.
+                    _ => {
+                        frame.is_sync |= kind == 5;
+                        let len = u32::try_from(nal.len()).context("oversized H.264 NAL unit")?;
+                        frame.avcc_bytes.extend_from_slice(&len.to_be_bytes());
+                        frame.avcc_bytes.extend_from_slice(nal);
                     }
-                }
-                8 => {
-                    if self.pps.is_empty() {
-                        self.pps = nal.to_vec();
-                    }
-                }
-                9 => {} // Access Unit Delimiter omitted in AVCC sample payload
-                _ => {
-                    if nal_type == 5 {
-                        is_sync = true;
-                    }
-                    let len = nal.len() as u32;
-                    avcc_bytes.extend_from_slice(&len.to_be_bytes());
-                    avcc_bytes.extend_from_slice(nal);
                 }
             }
         }
-
         self.ensure_writer_started()?;
-
-        if !avcc_bytes.is_empty() {
-            if let Some(mp4_writer) = &mut self.mp4_writer {
-                let idx = self.frame_count;
-                let sample = Mp4Sample {
-                    start_time: u64::from(idx) * u64::from(SAMPLE_DURATION),
-                    duration: SAMPLE_DURATION,
-                    rendering_offset: 0,
-                    is_sync,
-                    bytes: avcc_bytes.into(),
-                };
-                mp4_writer
-                    .write_sample(1, &sample)
-                    .with_context(|| format!("mp4 write_sample frame {idx} failed"))?;
-                self.frame_count += 1;
-            } else {
-                self.pending_pre_header.push(EncodedFrame {
-                    avcc_bytes,
-                    is_sync,
-                });
-            }
+        if !frame.avcc_bytes.is_empty() {
+            self.write_frame(frame)?;
         }
         Ok(())
     }
 
     /// Finalize the MP4 container (`moov` atom) and return `(encoded_frames, file_bytes)`.
     pub fn finish(mut self) -> Result<(u32, usize)> {
-        self.ensure_writer_started()?;
-        ensure!(self.frame_count > 0, "no video frames encoded");
         ensure!(
             !self.sps.is_empty() && !self.pps.is_empty(),
             "H.264 stream missing SPS/PPS parameter sets"
         );
+        ensure!(self.frame_count > 0, "no video frames encoded");
         let mut mp4_writer = self
             .mp4_writer
             .take()
             .ok_or_else(|| anyhow::anyhow!("MP4 writer not initialized"))?;
         mp4_writer.write_end().context("mp4 write_end failed")?;
-        drop(mp4_writer);
-
-        let bytes = std::fs::metadata(&self.output_path)?.len() as usize;
+        let mut writer = mp4_writer.into_writer();
+        writer.flush().context("flush completed MP4")?;
+        let bytes = usize::try_from(writer.get_ref().metadata()?.len())?;
         Ok((self.frame_count, bytes))
     }
-}
-
-/// Split an H.264 Annex-B byte stream (`00 00 01` or `00 00 00 01` start codes) into raw NAL units.
-fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0usize;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                starts.push((i, i + 4));
-                i += 4;
-                continue;
-            } else if data[i + 2] == 1 {
-                starts.push((i, i + 3));
-                i += 3;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    let mut out = Vec::with_capacity(starts.len());
-    for idx in 0..starts.len() {
-        let payload_start = starts[idx].1;
-        let payload_end = if idx + 1 < starts.len() {
-            starts[idx + 1].0
-        } else {
-            data.len()
-        };
-        if payload_end > payload_start {
-            out.push(&data[payload_start..payload_end]);
-        }
-    }
-    out
 }
 
 pub fn validate_format(width: u32, height: u32, fps: u32) -> Result<()> {
@@ -264,10 +214,12 @@ mod tests {
 
     #[test]
     fn streams_frames_directly_to_disk_in_constant_memory() -> Result<()> {
-        let out_path = std::env::temp_dir().join(format!(
-            "engine_harness_streaming_mp4_{}.mp4",
-            std::process::id()
-        ));
+        let out_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!(
+                "engine_harness_streaming_mp4_{}.mp4",
+                std::process::id()
+            ));
         let mut rec = Mp4VideoRecorder::new(&out_path, 64, 64, 30, 16_000_000)?;
         let mut rgba = vec![0u8; 64 * 64 * 4];
         for f in 0..4u8 {
@@ -284,8 +236,30 @@ mod tests {
         }
         let (frames, bytes) = rec.finish()?;
         assert_eq!(frames, 4);
-        assert!(bytes > 100);
-        let _ = std::fs::remove_file(&out_path);
+        let mut reader = mp4::Mp4Reader::read_header(File::open(&out_path)?, bytes as u64)?;
+        assert_eq!(reader.sample_count(1)?, frames);
+        for id in 1..=frames {
+            let sample = reader.read_sample(1, id)?.expect("missing video frame");
+            assert_eq!(sample.duration, SAMPLE_DURATION);
+            assert_eq!(
+                sample.start_time,
+                u64::from(id - 1) * u64::from(SAMPLE_DURATION)
+            );
+            if id == 1 {
+                assert!(sample.is_sync);
+            }
+            let mut payload = &sample.bytes[..];
+            let mut has_slice = false;
+            while !payload.is_empty() {
+                let len = u32::from_be_bytes(payload[..4].try_into()?) as usize;
+                let nal = &payload[4..4 + len];
+                has_slice |= matches!(nal[0] & 0x1f, 1 | 5);
+                payload = &payload[4 + len..];
+            }
+            assert!(has_slice);
+        }
+        drop(reader);
+        std::fs::remove_file(&out_path)?;
         Ok(())
     }
 }

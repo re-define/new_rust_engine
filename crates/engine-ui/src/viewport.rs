@@ -1,8 +1,7 @@
 //! Platform-neutral Vulkan `ViewportSurface` embedded inside a `gpui` window.
-//! The Win32 Vulkan popup owns pointer capture. The GPUI owner keeps keyboard focus.
+//! Only hosts and positions the surface. The application attaches its input backend separately.
 
 use anyhow::Result;
-use engine_telemetry::InputEvent;
 use gpui::{AnyElement, Window, canvas, prelude::*};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::rc::Rc;
@@ -33,8 +32,6 @@ pub trait ViewportSurface {
     fn diagnostic_label(&self) -> &'static str {
         self.platform().label()
     }
-    fn bind_pointer(&self, _send: Box<dyn Fn(InputEvent)>) {}
-    fn cancel_drag(&self) {}
     fn element(self: Rc<Self>) -> AnyElement;
 }
 
@@ -76,83 +73,19 @@ impl ViewportSurface for HeadlessViewport {
 #[cfg(target_os = "windows")]
 mod win32 {
     use super::*;
-    use anyhow::ensure;
+    use anyhow::Context as _;
     use raw_window_handle::{HasWindowHandle, Win32WindowHandle, WindowsDisplayHandle};
     use std::cell::Cell;
+    use std::io;
     use std::num::NonZeroIsize;
     use windows_sys::Win32::{
         Foundation::{HWND, POINT},
         Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT},
         System::LibraryLoader::GetModuleHandleW,
-        UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
         UI::WindowsAndMessaging::*,
     };
 
     const CLASS: *const u16 = windows_sys::w!("NewRustEngineVulkanViewport");
-
-    // The owned popup and its GPUI window are dispatched on the same UI thread.
-    // Clone before SetCapture/ReleaseCapture, which can synchronously re-enter the window proc.
-    thread_local! {
-        static POINTERS: std::cell::RefCell<std::collections::HashMap<HWND, Rc<Pointer>>> =
-            std::cell::RefCell::default();
-    }
-
-    struct Pointer {
-        send: Box<dyn Fn(InputEvent)>,
-        drag: Cell<Option<(u32, i32, i32)>>,
-        scale: Cell<f32>,
-    }
-
-    impl Pointer {
-        fn event(&self, msg: u32, keys: usize, pos: isize) -> bool {
-            // Captured mouse coordinates can be negative outside the client area.
-            let (x, y) = (pos as i16 as i32, (pos >> 16) as i16 as i32);
-            match msg {
-                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-                    self.drag.set(Some((msg, x, y)))
-                }
-                WM_MOUSEMOVE => {
-                    if let Some((button, last_x, last_y)) = self.drag.get() {
-                        let mask = match button {
-                            WM_LBUTTONDOWN => 1,
-                            WM_RBUTTONDOWN => 2,
-                            _ => 16,
-                        };
-                        if keys & mask == 0 {
-                            self.drag.set(None);
-                        } else if (x, y) != (last_x, last_y) {
-                            self.drag.set(Some((button, x, y)));
-                            let dx = (x - last_x) as f32 / self.scale.get();
-                            let dy = (y - last_y) as f32 / self.scale.get();
-                            (self.send)(if button == WM_MBUTTONDOWN {
-                                InputEvent::Pan { dx, dy }
-                            } else {
-                                InputEvent::MouseDelta { dx, dy }
-                            });
-                        }
-                    }
-                }
-                WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
-                    if self.drag.get().is_some_and(|(down, _, _)| {
-                        matches!(
-                            (down, msg),
-                            (WM_LBUTTONDOWN, WM_LBUTTONUP)
-                                | (WM_RBUTTONDOWN, WM_RBUTTONUP)
-                                | (WM_MBUTTONDOWN, WM_MBUTTONUP)
-                        )
-                    }) {
-                        self.drag.set(None);
-                    }
-                }
-                WM_CANCELMODE | WM_CAPTURECHANGED => self.drag.set(None),
-                WM_MOUSEWHEEL => (self.send)(InputEvent::Scroll {
-                    delta: (keys >> 16) as i16 as f32 / 120.0,
-                }),
-                _ => {}
-            }
-            self.drag.get().is_some()
-        }
-    }
 
     unsafe extern "system" fn viewport_proc(
         hwnd: HWND,
@@ -163,23 +96,6 @@ mod win32 {
         unsafe {
             match msg {
                 WM_NCHITTEST => HTCLIENT as isize,
-                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP
-                | WM_MBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_CAPTURECHANGED
-                | WM_CANCELMODE => {
-                    if let Some(pointer) = POINTERS.with(|p| p.borrow().get(&hwnd).cloned()) {
-                        let dragging = pointer.event(msg, wparam, lparam);
-                        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
-                            let owner = GetWindow(hwnd, GW_OWNER);
-                            if !owner.is_null() && GetForegroundWindow() != owner {
-                                SetForegroundWindow(owner);
-                            }
-                            SetCapture(hwnd);
-                        } else if !dragging && msg != WM_CAPTURECHANGED && GetCapture() == hwnd {
-                            ReleaseCapture();
-                        }
-                    }
-                    0
-                }
                 WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
                 WM_ERASEBKGND => 1,
                 WM_PAINT => {
@@ -210,8 +126,11 @@ mod win32 {
             let owner = parent_w32.hwnd.get() as HWND;
             let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
 
-            static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let _ = REGISTERED.get_or_init(|| unsafe {
+            if hinstance.is_null() {
+                return Err(io::Error::last_os_error()).context("GetModuleHandleW");
+            }
+            static REGISTERED: std::sync::OnceLock<io::Result<()>> = std::sync::OnceLock::new();
+            if let Err(error) = REGISTERED.get_or_init(|| unsafe {
                 let wc = WNDCLASSW {
                     style: CS_OWNDC,
                     lpfnWndProc: Some(viewport_proc),
@@ -220,8 +139,14 @@ mod win32 {
                     lpszClassName: CLASS,
                     ..std::mem::zeroed()
                 };
-                RegisterClassW(&wc) != 0
-            });
+                if RegisterClassW(&wc) == 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }) {
+                anyhow::bail!("RegisterClassW for Vulkan viewport failed: {error}");
+            }
 
             // Owned WS_POPUP sits cleanly above gpui's DirectComposition visual and moves with owner!
             let hwnd = unsafe {
@@ -240,10 +165,10 @@ mod win32 {
                     std::ptr::null(),
                 )
             };
-            ensure!(
-                !hwnd.is_null(),
-                "CreateWindowExW failed for Vulkan Viewport"
-            );
+            if hwnd.is_null() {
+                return Err(io::Error::last_os_error())
+                    .context("CreateWindowExW for Vulkan viewport");
+            }
             Ok(Self {
                 hwnd,
                 owner,
@@ -252,71 +177,54 @@ mod win32 {
             })
         }
 
-        fn place(&self, mut origin: POINT, w: i32, h: i32) {
+        fn place(&self, mut origin: POINT, w: i32, h: i32) -> Result<()> {
             unsafe {
                 if w <= 0 || h <= 0 || IsIconic(self.owner) != 0 {
                     if self.rect.replace([0; 4]) != [0; 4] {
                         ShowWindow(self.hwnd, SW_HIDE);
                     }
-                    return;
+                    return Ok(());
                 }
                 if ClientToScreen(self.owner, &mut origin) == 0 {
-                    return;
+                    return Err(io::Error::last_os_error()).context("ClientToScreen");
                 }
                 let next = [origin.x, origin.y, w, h];
-                if self.rect.get() != next
-                    && SetWindowPos(
-                        self.hwnd,
-                        std::ptr::null_mut(),
-                        origin.x,
-                        origin.y,
-                        w,
-                        h,
-                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-                    ) != 0
-                {
-                    self.rect.set(next);
+                if self.rect.get() == next {
+                    return Ok(());
                 }
+                if SetWindowPos(
+                    self.hwnd,
+                    std::ptr::null_mut(),
+                    origin.x,
+                    origin.y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error()).context("SetWindowPos");
+                }
+                self.rect.set(next);
+                Ok(())
             }
         }
     }
 
     impl Drop for Win32Viewport {
         fn drop(&mut self) {
-            if !self.hwnd.is_null() {
-                POINTERS.with(|p| p.borrow_mut().remove(&self.hwnd));
-                unsafe { DestroyWindow(self.hwnd) };
+            // The owner can already have destroyed its popup during shutdown.
+            unsafe {
+                if IsWindow(self.hwnd) != 0 && DestroyWindow(self.hwnd) == 0 {
+                    eprintln!(
+                        "[Studio UI] DestroyWindow failed: {}",
+                        io::Error::last_os_error()
+                    );
+                }
             }
         }
     }
 
     impl ViewportSurface for Win32Viewport {
-        fn bind_pointer(&self, send: Box<dyn Fn(InputEvent)>) {
-            POINTERS.with(|p| {
-                p.borrow_mut().insert(
-                    self.hwnd,
-                    Rc::new(Pointer {
-                        send,
-                        drag: Cell::new(None),
-                        scale: Cell::new(1.0),
-                    }),
-                )
-            });
-        }
-
-        fn cancel_drag(&self) {
-            POINTERS.with(|p| {
-                if let Some(pointer) = p.borrow().get(&self.hwnd) {
-                    pointer.drag.set(None);
-                }
-            });
-            unsafe {
-                if GetCapture() == self.hwnd {
-                    ReleaseCapture();
-                }
-            }
-        }
-
         fn raw_window_handle(&self) -> Option<RawWindowHandle> {
             let mut h = Win32WindowHandle::new(NonZeroIsize::new(self.hwnd as isize)?);
             h.hinstance = NonZeroIsize::new(self.hinstance);
@@ -342,54 +250,22 @@ mod win32 {
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     let scale = window.scale_factor();
-                    POINTERS.with(|p| {
-                        if let Some(ptr) = p.borrow().get(&vp.hwnd) {
-                            ptr.scale.set(scale);
-                        }
-                    });
-                    let x = (f32::from(bounds.origin.x) * scale).round() as i32;
-                    let y = (f32::from(bounds.origin.y) * scale).round() as i32;
-                    let w = (f32::from(bounds.size.width) * scale).round() as i32;
-                    let h = (f32::from(bounds.size.height) * scale).round() as i32;
-                    vp.place(POINT { x, y }, w, h);
+                    // Round shared edges once so the popup cannot cover the first
+                    // console or panel pixel on fractional-DPI displays.
+                    let snap = |offset: gpui::Pixels| (f32::from(offset) * scale).round() as i32;
+                    let x = snap(bounds.left());
+                    let y = snap(bounds.top());
+                    let w = snap(bounds.right()) - x;
+                    let h = snap(bounds.bottom()) - y;
+                    if let Err(error) = vp.place(POINT { x, y }, w, h) {
+                        eprintln!("[Studio UI] Cannot position viewport: {error:#}");
+                    }
                 },
             )
             .flex_1()
             .h_full()
             .min_w_0()
             .into_any_element()
-        }
-    }
-
-    #[test]
-    fn captured_drag_reaches_camera_and_stops_on_capture_loss() {
-        use engine_sim::camera::CameraController;
-        let (ui, game) = engine_telemetry::create_ui_bridge();
-        let p = Pointer {
-            send: Box::new(move |e| ui.input_tx.send(e).unwrap()),
-            drag: Cell::new(None),
-            scale: Cell::new(2.0),
-        };
-        let pos = |x: i16, y: i16| (x as u16 as isize) | ((y as u16 as isize) << 16);
-        let mut camera = CameraController::new((Default::default(), [0., 0., 1.].into()), 10.);
-        for (button, mask) in [
-            (WM_LBUTTONDOWN, 1),
-            (WM_RBUTTONDOWN, 2),
-            (WM_MBUTTONDOWN, 16),
-        ] {
-            assert!(p.event(button, mask, pos(20, 50)));
-            assert!(p.event(WM_MOUSEMOVE, mask, pos(-20, 60)));
-            let event = game.input_rx.try_recv().unwrap();
-            if button == WM_MBUTTONDOWN {
-                assert!(matches!(event, InputEvent::Pan { dx: -20., dy: 5. }));
-            } else {
-                assert!(matches!(event, InputEvent::MouseDelta { dx: -20., dy: 5. }));
-            }
-            camera.input(event);
-            assert!(!camera.touring());
-            assert!(!p.event(WM_CAPTURECHANGED, 0, 0));
-            assert!(!p.event(WM_MOUSEMOVE, mask, pos(300, 0)));
-            assert!(game.input_rx.is_empty());
         }
     }
 }

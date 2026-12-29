@@ -6,14 +6,13 @@ use glam::{DVec3, Vec3};
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn afterlight_delivery_motion() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
+    let scene = packages::afterlight()?;
     let run = packages::StudioRun {
         size: [704, 396],
         npcs: 48,
         ..Default::default()
     };
-    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
+    let (mut engine, mut sky) = run.load_offscreen(&scene)?;
     assert_eq!(engine.agent_ids().len(), run.npcs);
     let id = engine.agent_ids()[0];
     let start = engine.agent(id).unwrap().mover.state.position;
@@ -47,7 +46,8 @@ fn afterlight_delivery_motion() -> Result<()> {
     let mut max_dy = 0f32;
     let mut furthest = 0f64;
     let mut slip = 0.0f32;
-    let mut contacts = 0;
+    let mut contacts = [0, 0];
+    let mut steady_frames = 0;
     let mut high_support = 0f32;
     let mut airborne = 0;
     let mut turns = 0;
@@ -58,7 +58,12 @@ fn afterlight_delivery_motion() -> Result<()> {
         } else {
             FrameInput::offline(30)?
         };
-        let cel = sky.publish_daylight(&mut engine.sim.world, engine.studio.hour_override, false, input);
+        let cel = sky.publish_daylight(
+            &mut engine.sim.world,
+            engine.studio.hour_override,
+            false,
+            input,
+        );
         let camera = make_camera(scene.camera(), view, run.size, run.size, &cel, [0.; 2]);
         let out = engine.step_frame(camera, input, false, None, cel.phase)?;
         assert_eq!(out.metrics.gpu_stream.static_blocks.skipped_transitions, 0);
@@ -92,7 +97,18 @@ fn afterlight_delivery_motion() -> Result<()> {
         let support = height[0].min(height[1]);
         high_support = high_support.max(support);
         airborne += usize::from(support > 0.015);
-        if (15..220).contains(&frame) {
+        // The authored walk covers 0.8 m in 24 samples at 30 Hz. Measure
+        // both directions after half a second at cruising speed. Avoidance,
+        // braking and pivots intentionally release the horizontal IK anchor.
+        steady_frames = if state.velocity.z.abs() >= 1.0 {
+            steady_frames + 1
+        } else {
+            0
+        };
+        if steady_frames >= 15 {
+            // IK and skinning use the interpolated display root. The latest
+            // physics root leads it by up to one full 60 Hz step.
+            let (display, facing) = agent.mover.display_pose(out.time.steps.alpha).unwrap();
             for (slot, (i, bind)) in feet.into_iter().rev().enumerate() {
                 if agent.uaf.foot_lock_blend[slot] < 0.999 {
                     continue;
@@ -101,10 +117,10 @@ fn afterlight_delivery_motion() -> Result<()> {
                     continue;
                 };
                 let ankle = agent.uaf.palette[i].transform_point3(bind);
-                let point = p + (state.orientation * ankle).as_dvec3();
+                let point = display + (facing * ankle).as_dvec3();
                 let d = (point - anchor).as_vec3();
                 slip = slip.max(d.x.hypot(d.z));
-                contacts += 1;
+                contacts[usize::from(state.velocity.z < 0.)] += 1;
             }
         }
         previous = Some(height);
@@ -113,9 +129,9 @@ fn afterlight_delivery_motion() -> Result<()> {
         "Pico walked {walk:.3}m grounded={grounded} turns={turns} return={returned:.3} far={furthest:.3} step={max_step:.4}m ankle=[{low:.4}, {high:.4}] peak change={max_dy:.4}"
     );
     println!(
-        "Pico peak support lift={high_support:.5} airborne={airborne} locked={contacts} horizontal drift={slip:.6}"
+        "Pico peak support lift={high_support:.5} airborne={airborne} locked={contacts:?} horizontal drift={slip:.6}"
     );
-    assert!(contacts > 110 && slip < 0.004);
+    assert!(contacts[0] > 110 && contacts[1] > 0 && slip < 0.004);
     assert!(airborne == 0);
     assert!(grounded >= 388 && max_step < 0.05 && walk > 10.);
     assert!(furthest > 7. && returned > 2.);
@@ -130,23 +146,27 @@ fn afterlight_delivery_motion() -> Result<()> {
 fn afterlight_mixed_graph_clocks_count_actual_work() -> Result<()> {
     use engine_uaf::{GraphDrive, UafInstance};
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
+    let scene = packages::afterlight()?;
     let run = packages::StudioRun {
         size: [448, 252],
         npcs: 48,
         ..Default::default()
     };
-    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
+    let (mut engine, mut sky) = run.load_offscreen(&scene)?;
     engine.synchronous_streaming = true;
-    let [lead, other] = [0, 2].map(|i| engine.agent_ids()[i]);
+    let lead = engine.agent_ids()[0];
     let start = engine.agent(lead).unwrap().mover.state.position;
     let view = (start + DVec3::new(0.45, 1.43, 5.), start + DVec3::Y * 0.74);
     crate::camera::prime_view(&mut engine.world, scene.camera(), view, run.size)?;
     let mut advance =
         |engine: &mut engine_runtime::EngineRuntime, input: FrameInput| -> Result<_> {
             let before: u64 = engine.npcs().map(|a| a.uaf.last_evaluation.revision).sum();
-            let cel = sky.publish_daylight(&mut engine.sim.world, engine.studio.hour_override, false, input);
+            let cel = sky.publish_daylight(
+                &mut engine.sim.world,
+                engine.studio.hour_override,
+                false,
+                input,
+            );
             let camera = make_camera(scene.camera(), view, run.size, run.size, &cel, [0.; 2]);
             let out = engine.step_frame(camera, input, false, None, cel.phase)?;
             let after: u64 = engine.npcs().map(|a| a.uaf.last_evaluation.revision).sum();
@@ -156,9 +176,21 @@ fn afterlight_mixed_graph_clocks_count_actual_work() -> Result<()> {
     for _ in 0..8 {
         advance(&mut engine, FrameInput::WARMUP)?;
     }
-    advance(&mut engine, FrameInput::BENCHMARK)?;
-    // Change authority while the scene is running. The two fixed actors
-    // are separated by an ordinary controller in registration order.
+    let initial = advance(&mut engine, FrameInput::BENCHMARK)?;
+    // Registration order also contains sleeping, distant pedestrians. Choose
+    // three movers that actually ran, with an ordinary one between the two
+    // fixed-step actors. None of them may stop advancing during the test.
+    let (ordinary, other) = {
+        let mut active = engine
+            .npcs()
+            .filter(|a| a.mover.last_step_id() == Some(initial.last_step))
+            .map(|a| a.entity);
+        assert_eq!(active.next(), Some(lead));
+        (
+            active.next().expect("active ordinary controller"),
+            active.next().expect("second active fixed-step controller"),
+        )
+    };
     for id in [lead, other] {
         engine
             .world
@@ -183,14 +215,9 @@ fn afterlight_mixed_graph_clocks_count_actual_work() -> Result<()> {
             assert_eq!(agent.mover.last_step_id(), Some(plan.last_step));
             assert!(agent.uaf.palette.iter().all(|p| p.is_finite()));
         }
-        assert!(
-            engine
-                .agent(engine.agent_ids()[1])
-                .unwrap()
-                .uaf
-                .simulation()
-                .is_none()
-        );
+        let actor = engine.agent(ordinary).unwrap();
+        assert!(actor.uaf.simulation().is_none());
+        assert_eq!(actor.mover.last_step_id(), Some(plan.last_step));
     }
     for id in [lead, other] {
         engine

@@ -12,6 +12,7 @@ fn main() {
             .output_stem("post_taa"),
         ShaderTarget::cs_entry("post_tonemap", "post/post_taa_aces", "cs_tonemap"),
         ShaderTarget::cs_entry("debug_view", "post/debug_view", "cs_main"),
+        ShaderTarget::cs_entry("hud", "post/hud", "cs_main"),
     ];
     compile_crate_shaders(&targets);
 }

@@ -1,23 +1,23 @@
-//! Lock-free shared citywide vehicle and pedestrian spatial awareness board (TrafficBoard).
+//! Spatial snapshots for parallel readers and double-buffered crosswalk occupancy.
 
-use super::{Dir, GRID_DIM, GRID_HALF};
-use engine_core::EntityId;
+use super::{Dir, GRID_DIM, GRID_HALF, sim::VehicleAgent};
+use engine_sim::authoring::EntityId;
 use glam::{DVec3, Vec2};
 use std::collections::HashMap;
 use std::sync::{
     RwLock,
     atomic::{AtomicU64, Ordering},
 };
+
 /// Lightweight snapshot of one active moving vehicle used by pedestrians for awareness/dodging.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct VehicleProbe {
-    pub x: f32,
-    pub z: f32,
-    pub vx: f32,
-    pub vz: f32,
+struct VehicleProbe {
+    x: f32,
+    z: f32,
+    vx: f32,
+    vz: f32,
 }
 
-/// Lightweight snapshot of one active pedestrian used for parallel social-force crowd avoidance.
+/// Lightweight snapshot of one pedestrian (including stationary bystanders) used for parallel social-force crowd avoidance.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PedProbe {
     pub id: EntityId,
@@ -27,16 +27,53 @@ pub(crate) struct PedProbe {
     pub vz: f32,
 }
 
-/// Spatial hash grid over `PedProbe`s and `VehicleProbe`s rebuilt once per frame on GT before
-/// parallel `NpcMover` worker execution.
-#[derive(Default)]
-struct SpatialSnapshot {
-    peds: Vec<PedProbe>,
-    ped_cells: HashMap<(i32, i32), Vec<u32>>,
-    vehicles: Vec<VehicleProbe>,
-    vehicle_cells: HashMap<(i32, i32), Vec<u32>>,
+/// Cell keys live for a single publication. Dense buckets retain capacity
+/// as the city moves, without keeping a map entry for every cell ever visited.
+struct ProbeGrid<T> {
+    cells: HashMap<(i32, i32), usize>,
+    buckets: Vec<Vec<T>>,
 }
 
+impl<T> Default for ProbeGrid<T> {
+    fn default() -> Self {
+        Self {
+            cells: HashMap::new(),
+            buckets: Vec::new(),
+        }
+    }
+}
+
+impl<T> ProbeGrid<T> {
+    fn rebuild(&mut self, probes: impl IntoIterator<Item = T>, cell_of: impl Fn(&T) -> (i32, i32)) {
+        self.cells.clear();
+        for probe in probes {
+            let next = self.cells.len();
+            let index = *self.cells.entry(cell_of(&probe)).or_insert_with(|| {
+                if next == self.buckets.len() {
+                    self.buckets.push(Vec::new());
+                } else {
+                    self.buckets[next].clear();
+                }
+                next
+            });
+            self.buckets[index].push(probe);
+        }
+    }
+
+    fn bucket(&self, cell: (i32, i32)) -> &[T] {
+        self.cells
+            .get(&cell)
+            .map_or(&[], |&i| self.buckets[i].as_slice())
+    }
+}
+
+#[derive(Default)]
+struct SpatialSnapshot {
+    peds: ProbeGrid<PedProbe>,
+    vehicles: ProbeGrid<VehicleProbe>,
+}
+
+const CROSSWALK_WORDS: usize = (GRID_DIM * GRID_DIM * 4).div_ceil(64);
 const CROWD_CELL_M: f32 = 4.0;
 const VEHICLE_CELL_M: f32 = 12.0;
 
@@ -45,14 +82,14 @@ fn cell_of(x: f32, z: f32, size: f32) -> (i32, i32) {
     ((x / size).floor() as i32, (z / size).floor() as i32)
 }
 
-/// Shared lock-free / read-mostly coordination board bridging traffic signals, vehicle positions,
+/// Shared read-mostly coordination board bridging traffic signals, vehicle positions,
 /// pedestrian crowd separation, and crosswalk occupancy.
 pub(crate) struct TrafficBoard {
     snapshot: RwLock<SpatialSnapshot>,
     /// Per-junction crosswalk occupancy bits written atomically by parallel pedestrians and
     /// consumed by vehicles approaching crosswalks (`4` bits per junction: N/E/S/W crosswalks).
     /// Double-buffered by frame parity so parallel readers/writers never race or flicker.
-    crosswalk_bits: [[AtomicU64; 8]; 2],
+    crosswalk_bits: [[AtomicU64; CROSSWALK_WORDS]; 2],
 }
 
 impl Default for TrafficBoard {
@@ -67,15 +104,12 @@ impl Default for TrafficBoard {
 impl TrafficBoard {
     #[inline]
     fn crosswalk_slot(ix: i32, iz: i32, side: Dir) -> Option<(usize, u64)> {
-        if ix.abs() > GRID_HALF || iz.abs() > GRID_HALF {
+        if !(-GRID_HALF..=GRID_HALF).contains(&ix) || !(-GRID_HALF..=GRID_HALF).contains(&iz) {
             return None;
         }
         let j = ((iz + GRID_HALF) as usize) * GRID_DIM + (ix + GRID_HALF) as usize;
         let bit_idx = j * 4 + (side as usize);
         let word = bit_idx / 64;
-        if word >= 8 {
-            return None;
-        }
         Some((word, 1u64 << (bit_idx % 64)))
     }
 
@@ -105,41 +139,26 @@ impl TrafficBoard {
         }
     }
 
-    /// Publish fresh vehicle positions for pedestrian awareness (zero-clone, retains bucket Vecs).
-    pub(crate) fn publish_vehicles(&self, probes: &[VehicleProbe]) {
-        let mut guard = self.snapshot.write().unwrap();
-        let SpatialSnapshot {
-            vehicles,
-            vehicle_cells,
-            ..
-        } = &mut *guard;
-        vehicles.clear();
-        vehicles.extend_from_slice(probes);
-        for bucket in vehicle_cells.values_mut() {
-            bucket.clear();
-        }
-        for (idx, v) in vehicles.iter().enumerate() {
-            let cell = cell_of(v.x, v.z, VEHICLE_CELL_M);
-            vehicle_cells.entry(cell).or_default().push(idx as u32);
-        }
+    pub(super) fn publish_vehicles(&self, fleet: &[VehicleAgent]) {
+        let probes = fleet.iter().map(|v| VehicleProbe {
+            x: v.pos.x as f32,
+            z: v.pos.z as f32,
+            vx: v.heading.x * v.speed as f32,
+            vz: v.heading.y * v.speed as f32,
+        });
+        self.snapshot
+            .write()
+            .unwrap()
+            .vehicles
+            .rebuild(probes, |v| cell_of(v.x, v.z, VEHICLE_CELL_M));
     }
 
-    /// Publish fresh pedestrian positions from ECS `MoverComponent`s for parallel crowd avoidance
-    /// (zero-clone, retains spatial hash bucket capacities across frames).
-    pub(crate) fn publish_pedestrians(&self, probes: &[PedProbe]) {
-        let mut guard = self.snapshot.write().unwrap();
-        let SpatialSnapshot {
-            peds, ped_cells, ..
-        } = &mut *guard;
-        peds.clear();
-        peds.extend_from_slice(probes);
-        for bucket in ped_cells.values_mut() {
-            bucket.clear();
-        }
-        for (idx, p) in peds.iter().enumerate() {
-            let cell = cell_of(p.x, p.z, CROWD_CELL_M);
-            ped_cells.entry(cell).or_default().push(idx as u32);
-        }
+    pub(crate) fn publish_pedestrians(&self, probes: impl IntoIterator<Item = PedProbe>) {
+        self.snapshot
+            .write()
+            .unwrap()
+            .peds
+            .rebuild(probes, |p| cell_of(p.x, p.z, CROWD_CELL_M));
     }
 
     /// Compute smooth social-force crowd separation + vehicle avoidance impulse in XZ for one
@@ -153,9 +172,7 @@ impl TrafficBoard {
     ) -> (Vec2, f32) {
         let px = pos.x as f32;
         let pz = pos.z as f32;
-        let Ok(guard) = self.snapshot.read() else {
-            return (Vec2::ZERO, 0.0);
-        };
+        let guard = self.snapshot.read().unwrap();
 
         // 1. Pedestrian-pedestrian Helbing social-force separation (radius 2.0 m).
         let mut steer = Vec2::ZERO;
@@ -163,11 +180,7 @@ impl TrafficBoard {
         let mut neighbors = 0u32;
         for dz in -1..=1 {
             for dx in -1..=1 {
-                let Some(bucket) = guard.ped_cells.get(&(cx + dx, cz + dz)) else {
-                    continue;
-                };
-                for &idx in bucket {
-                    let other = guard.peds[idx as usize];
+                for other in guard.peds.bucket((cx + dx, cz + dz)) {
                     if other.id == self_id {
                         continue;
                     }
@@ -206,11 +219,7 @@ impl TrafficBoard {
         let (vcx, vcz) = cell_of(px, pz, VEHICLE_CELL_M);
         for dz in -1..=1 {
             for dx in -1..=1 {
-                let Some(bucket) = guard.vehicle_cells.get(&(vcx + dx, vcz + dz)) else {
-                    continue;
-                };
-                for &idx in bucket {
-                    let v = guard.vehicles[idx as usize];
+                for v in guard.vehicles.bucket((vcx + dx, vcz + dz)) {
                     let rx = px - v.x;
                     let rz = pz - v.z;
                     let d2 = rx * rx + rz * rz;

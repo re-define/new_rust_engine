@@ -13,9 +13,12 @@ use std::collections::{HashMap, HashSet};
 const AUTHORED: u32 = 1;
 const SHARED: u32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 enum Layer {
-    Detail,
-    Shared,
+    Detail = crate::AuthoredLayerKind::Detail as u8,
+    Shared = crate::AuthoredLayerKind::Shared as u8,
+    // Persisted runtime rows occupy detail blocks but have their own slot namespace.
+    Runtime = 4,
 }
 impl Layer {
     fn owner(self) -> u32 {
@@ -25,10 +28,12 @@ impl Layer {
             AUTHORED
         }
     }
-    fn kind(self) -> crate::persistence::AuthoredLayerKind {
-        match self {
-            Self::Detail => crate::persistence::AuthoredLayerKind::Detail,
-            Self::Shared => crate::persistence::AuthoredLayerKind::Shared,
+    fn from_source(value: u8) -> Self {
+        match crate::AuthoredLayerKind::from_u8(value) {
+            Some(crate::AuthoredLayerKind::Detail) => Self::Detail,
+            Some(crate::AuthoredLayerKind::Shared) => Self::Shared,
+            None if value == Self::Runtime as u8 => Self::Runtime,
+            None => unreachable!("invalid streaming source layer {value}"),
         }
     }
 }
@@ -147,6 +152,17 @@ pub struct BoneSocketAttachment {
     pub local_transform: glam::Mat4,
 }
 
+/// Spatial fields needed by CPU consumers, resolved from one generation-checked
+/// location. Persistent positions keep their original double precision.
+#[derive(Clone, Copy)]
+pub struct SpatialSample {
+    pub position: DVec3,
+    pub rotation: Quat,
+    pub radius: f32,
+    pub tags: EntityTags,
+    pub activity: SystemActivity,
+}
+
 /// Chunk-partitioned open World backed by a pre-allocated 64 KiB `WorldMemoryArena`.
 pub struct World {
     pub(crate) components: crate::ecs::Components,
@@ -179,8 +195,6 @@ struct Activity {
 fn is_foliage_entity(tags: EntityTags) -> bool {
     tags.intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE)
 }
-
-pub(super) const RUNTIME_PERSISTED_SOURCE_LAYER: u8 = 4;
 
 impl World {
     pub fn new(config: StreamingConfig, arena_mib: u32) -> Result<Self> {
@@ -351,12 +365,9 @@ impl World {
     /// Return the stable authored chunk coordinate and slot key for a streamed entity.
     pub fn authored_slot_key(&self, id: EntityId) -> Option<(IVec3, crate::AuthoredSlotKey)> {
         let loc = self.registry.location(id)?;
-        if !loc.is_authored() || loc.is_persistent() {
-            return None;
-        }
         let layer = crate::AuthoredLayerKind::from_u8(loc.source_layer())?;
         Some((
-            loc.chunk_coord(),
+            self.source_coord(id, loc)?,
             crate::AuthoredSlotKey {
                 layer,
                 index: loc.source_row(),
@@ -385,6 +396,26 @@ impl World {
         let Some(row) = self.get_row(id) else {
             return false;
         };
+        // make_row strips presentation flags. Persist their live component values
+        // so a later spawn decodes the same visibility, shadow and geometry policy.
+        let mut tags = row.tags;
+        if self.is_visible(id) {
+            tags.insert(EntityTags::VISIBLE);
+        }
+        if self
+            .component::<crate::ShadowComponent>(id)
+            .is_some_and(|s| s.cast)
+        {
+            tags.insert(EntityTags::CAST_SHADOW);
+        }
+        if let Some(geometry) = self.component::<crate::ClusterGeometryComponent>(id) {
+            tags.remove(EntityTags::TRADITIONAL_MESH);
+            match geometry.mode {
+                crate::GeometryMode::Auto => {}
+                crate::GeometryMode::Traditional => tags.insert(EntityTags::TRADITIONAL_MESH),
+                crate::GeometryMode::ClusterLod => tags.insert(EntityTags::CLUSTER_LOD),
+            }
+        }
         self.persistence.record_mutation(
             coord,
             key,
@@ -392,11 +423,24 @@ impl World {
                 world_position: pos,
                 rotation: row.transform.rot(),
                 scale: row.transform.scl(),
-                tags: Some(row.tags),
+                tags: Some(tags),
                 custom_state,
             },
         );
         true
+    }
+
+    // Promotion detaches live pages from the streaming cell. Save data still
+    // belongs to the immutable source slot, even after later migrations.
+    fn source_coord(&self, id: EntityId, loc: &EntityLocation) -> Option<IVec3> {
+        if loc.is_authored() {
+            Some(loc.chunk_coord())
+        } else {
+            let actor = self.component::<PromotedActor>(id)?;
+            // Replacing the source blueprint invalidates its prior slot identities.
+            let slots = self.partition.promoted.get(&actor.source)?;
+            (slots.get(&actor.slot) == Some(&id)).then_some(actor.source)
+        }
     }
 
     /// Retrieve persisted custom gameplay state bytes for an authored or persisted runtime entity.
@@ -410,10 +454,10 @@ impl World {
             );
         }
         let loc = self.registry.location(id)?;
-        if loc.source_layer() == RUNTIME_PERSISTED_SOURCE_LAYER {
+        if loc.source_layer() == Layer::Runtime as u8 {
             return self
                 .persistence
-                .chunk_delta(loc.chunk_coord())?
+                .chunk_delta(self.source_coord(id, loc)?)?
                 .runtime_entities
                 .get(loc.source_row() as usize)
                 .map(|r| r.custom_state.as_slice());
@@ -487,8 +531,7 @@ impl World {
     /// Cell that owns this streamed entity. Direct spawns and promoted
     /// runtime entities have no dependency on an authored layer.
     pub fn authored_cell(&self, id: EntityId) -> Option<IVec3> {
-        let loc = self.registry.locations.get(id.index as usize)?;
-        (loc.is_alive() && loc.generation == id.generation && !loc.is_persistent() && loc.is_authored())
-            .then_some(loc.chunk_coord())
+        let loc = self.registry.location(id)?;
+        loc.is_authored().then_some(loc.chunk_coord())
     }
 }

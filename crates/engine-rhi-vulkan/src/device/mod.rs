@@ -126,8 +126,7 @@ impl VulkanDevice {
         validation: crate::ResourceValidation,
         mut request: Option<&mut dyn ExtensionRequest>,
     ) -> Result<Arc<Self>> {
-        let (entry, instance) =
-            probe::create_instance(enable_surface, request.as_deref_mut())?;
+        let (entry, instance) = probe::create_instance(enable_surface, request.as_deref_mut())?;
         let (physical_device, device_name) = probe::select_physical_device(&instance)?;
         let (queues, unique_families) = probe::probe_queue_families(&instance, physical_device)?;
 
@@ -338,20 +337,6 @@ impl VulkanDevice {
             self.device
                 .get_semaphore_counter_value(self.graphics_timeline)
         }?)
-    }
-
-    pub(crate) fn wait_timeline(&self, semaphore: vk::Semaphore, value: u64) -> Result<()> {
-        if value == 0 {
-            return Ok(());
-        }
-        let sems = [semaphore];
-        let vals = [value];
-        let info = vk::SemaphoreWaitInfo::default()
-            .semaphores(&sems)
-            .values(&vals);
-        unsafe { self.device.wait_semaphores(&info, u64::MAX) }
-            .context("wait Vulkan timeline semaphore")?;
-        Ok(())
     }
 
     pub fn wait_idle(&self) -> Result<()> {

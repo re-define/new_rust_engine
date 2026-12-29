@@ -2,9 +2,10 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DenoiseMode, FilteredShadow, GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer,
-    RdgImageAccess as Image, RdgQueue, RdgUsage as Access, RenderBlackboard, RenderConfig,
-    RenderContext, RenderRequests, RenderSystem, SpecularSignal, SurfaceMode,
+    DenoiseMode, FilteredShadow, GpuCommand, GpuSystemGraph, HistorySignal,
+    RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Access,
+    RenderBlackboard, RenderConfig, RenderContext, RenderRequests, RenderSystem, SpecularSignal,
+    SurfaceMode,
 };
 
 #[repr(C)]
@@ -34,11 +35,12 @@ pub(crate) enum Temporal {
 
 impl Temporal {
     fn enabled(&self, c: &RenderConfig) -> bool {
+        if c.denoiser() == DenoiseMode::Off {
+            return false;
+        }
         match self {
-            Self::Shadow => c.denoiser() != DenoiseMode::Off && c.shadows_enabled(),
-            Self::Reflection => {
-                c.denoiser() != DenoiseMode::Off && c.options.reflections != SurfaceMode::Off
-            }
+            Self::Shadow => c.shadows_enabled(),
+            Self::Reflection => c.options.reflections != SurfaceMode::Off,
         }
     }
 }
@@ -54,7 +56,8 @@ impl RenderSystem for Temporal {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         self.enabled(env.config)
             && (!matches!(self, Self::Shadow)
-                || env.snapshot.scene.primary_shadow_light_idx < env.gpu_scene.world.active_light_count)
+                || env.snapshot.scene.primary_shadow_light_idx
+                    < env.gpu_scene.world.active_light_count)
     }
 
     fn record(
@@ -63,77 +66,66 @@ impl RenderSystem for Temporal {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let scene = env.gpu_scene;
         let frame = env.frame_buffers();
-        let t = &scene.viewport.targets;
-        let mut images = vec![
+        let t = &env.gpu_scene.viewport.targets;
+        let mut images = Vec::with_capacity(3);
+        images.extend([
             Image::all(bb.motion_vectors, Access::ShaderSampledRead),
             Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
-        ];
-        let mut buffers = vec![(
-            rdg.track_buffer(t.vis64_buf.handle),
-            Buffer::ComputeStorageRead,
-        )];
-        if !matches!(self, Self::Shadow) {
-            buffers.push((
-                rdg.track_buffer(frame.world_light_grid.handle),
-                Buffer::ComputeStorageRead,
-            ));
-        }
+        ]);
+        let mut buffers = Vec::with_capacity(8);
+        buffers.extend(crate::receiver_buffers(env, rdg));
         let pipes = crate::pipelines::DenoisePipelines::get(env)?;
-        let mut paths = [0; 2];
-        let (pass, pipeline, keys, source, image) = match self {
+        let mut pc = Push {
+            camera: frame.camera_buf.device_address,
+            vis: t.vis64_buf.device_address,
+            motion: rdg.image_info(bb.motion_vectors).sampled_slot,
+            normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
+            ..Push::zeroed()
+        };
+        let (pass, pipeline, history) = match self {
             Self::Shadow => {
                 images.push(Image::all(bb.shadow_mask, Access::ShaderSampledRead));
+                pc.image = rdg.image_info(bb.shadow_mask).sampled_slot;
                 (
                     "TemporalShadow",
                     pipes.temporal_shadow,
-                    engine_render_core::buf::SHADOW_HISTORY,
-                    0,
-                    rdg.image_info(bb.shadow_mask).sampled_slot,
+                    env.pixel_history_typed(
+                        rdg,
+                        HistorySignal::Shadow,
+                        engine_render_core::buf::SHADOW_HISTORY,
+                    )?,
                 )
             }
             Self::Reflection => {
-                let Some(&SpecularSignal {
-                    samples,
-                    paths: path_data,
-                    ..
-                }) = bb.slot::<SpecularSignal>()
-                else {
-                    return Ok(());
-                };
-                if let Some(pair) = path_data {
-                    paths = pair.read_pair(&mut buffers);
+                let signal = bb.require_slot::<SpecularSignal>()?;
+                debug_assert!(
+                    !signal.temporal,
+                    "reflection filter consumes raw uint2 samples"
+                );
+                buffers.push((
+                    rdg.track_buffer(frame.world_light_grid.handle),
+                    Buffer::ComputeStorageRead,
+                ));
+                buffers.push((signal.samples.id, Buffer::ComputeStorageRead));
+                pc.source = signal.samples.address;
+                if let Some(pair) = signal.paths {
+                    pc.paths = pair.read_pair(&mut buffers);
                 }
-                buffers.push((samples.id, Buffer::ComputeStorageRead));
                 (
                     "TemporalReflections",
                     pipes.temporal_specular,
-                    engine_render_core::buf::REFLECTION_HISTORY,
-                    samples.address,
-                    0,
+                    env.pixel_history_typed(
+                        rdg,
+                        HistorySignal::Reflection,
+                        engine_render_core::buf::REFLECTION_HISTORY,
+                    )?,
                 )
             }
         };
-        use engine_render_core::HistorySignal;
-        let signal = match self {
-            Self::Shadow => HistorySignal::Shadow,
-            Self::Reflection => HistorySignal::Reflection,
-        };
-        let history = env.pixel_history_typed(rdg, signal, keys)?;
         history.declare(rdg, &mut buffers);
-        let pc = Push {
-            camera: frame.camera_buf.device_address,
-            vis: t.vis64_buf.device_address,
-            previous: history.previous_address(),
-            current: history.current.address,
-            source,
-            paths,
-            motion: rdg.image_info(bb.motion_vectors).sampled_slot,
-            normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
-            image,
-            _pad: 0,
-        };
+        pc.previous = history.previous_address();
+        pc.current = history.current.address;
         rdg.add_system(
             pass,
             RdgQueue::Graphics,
@@ -155,5 +147,38 @@ impl RenderSystem for Temporal {
             }),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_render_core::{RenderOptions, ShadowMode, reconstruction::ReconstructionMode};
+
+    #[test]
+    fn changing_reconstruction_transfers_both_histories_without_coupling_their_switches() {
+        let mut config = RenderConfig {
+            options: RenderOptions {
+                shadow: ShadowMode::Vsm,
+                reflections: SurfaceMode::Screen,
+                denoise: DenoiseMode::RelaxAtrous,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let enabled =
+            |c: &RenderConfig| [Temporal::Shadow.enabled(c), Temporal::Reflection.enabled(c)];
+        config.options.reconstruction.mode = ReconstructionMode::SuperResolution;
+        assert_eq!(enabled(&config), [true, true]);
+        config.options.reconstruction.mode = ReconstructionMode::RayReconstruction;
+        assert_eq!(enabled(&config), [false, false]);
+        config.options.reconstruction.mode = ReconstructionMode::Native;
+        config.options.shadow = ShadowMode::Off;
+        assert_eq!(enabled(&config), [false, true]);
+        config.options.shadow = ShadowMode::Mega;
+        config.options.reflections = SurfaceMode::Off;
+        assert_eq!(enabled(&config), [true, false]);
+        config.options.denoise = DenoiseMode::Off;
+        assert_eq!(enabled(&config), [false, false]);
     }
 }

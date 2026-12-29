@@ -1,22 +1,127 @@
 use super::*;
 
 #[test]
+fn indirect_build_preserves_command_scope_scratch_and_result_dependencies() {
+    use RdgBufferUsage::*;
+    struct Build;
+    impl engine_rhi::AccelerationKernel for Build {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let mut graph = GpuSystemGraph::new();
+    let [commands, vertices, scratch, clusters, addresses] =
+        [1, 2, 3, 4, 5].map(|id| graph.track_buffer(BufferHandle::from_raw(id)));
+    graph.add_system(
+        "prepare",
+        RdgQueue::Graphics,
+        vec![],
+        vec![
+            (commands, ComputeStorageWrite),
+            (vertices, ComputeStorageWrite),
+        ],
+        dispatch(),
+        false,
+    );
+    graph.add_system(
+        "build clusters",
+        RdgQueue::Graphics,
+        vec![],
+        vec![
+            (commands, AccelerationIndirectInput),
+            (vertices, AccelerationInput),
+            (scratch, AccelerationScratch),
+            (clusters, AccelerationOutput),
+        ],
+        GpuCommand::acceleration(Build),
+        false,
+    );
+    graph.add_system(
+        "build instances",
+        RdgQueue::Graphics,
+        vec![],
+        vec![
+            (clusters, AccelerationInput),
+            (scratch, AccelerationScratch),
+            (addresses, AccelerationOutput),
+        ],
+        GpuCommand::acceleration(Build),
+        false,
+    );
+    graph.add_system(
+        "publish",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(addresses, ComputeStorageRead)],
+        dispatch(),
+        true,
+    );
+    let (packet, _) = graph.compile_in_place(1, vec![]).unwrap();
+    let [
+        CompiledPassSubmit::ComputeDispatch { .. },
+        CompiledPassSubmit::Acceleration {
+            barriers: first, ..
+        },
+        CompiledPassSubmit::Acceleration {
+            barriers: second, ..
+        },
+        CompiledPassSubmit::ComputeDispatch {
+            barriers: publish, ..
+        },
+    ] = &packet.batches[0].passes[..]
+    else {
+        panic!("the live output must retain both builds and their input producer");
+    };
+    let barrier = |plan: &BarrierPlan, id: RdgBufferId| {
+        *plan
+            .buffer_barriers
+            .iter()
+            .find(|b| b.buffer == graph.buffers[id.0 as usize].handle)
+            .unwrap()
+    };
+    let build = StageFlags::ACCELERATION_STRUCTURE_BUILD;
+    let write = AccessFlags::ACCELERATION_STRUCTURE_WRITE;
+    let cmd = barrier(first, commands);
+    assert_eq!(cmd.src_access, AccessFlags::SHADER_STORAGE_WRITE);
+    assert_eq!(cmd.dst_stage, build);
+    assert_eq!(cmd.dst_access, AccessFlags::INDIRECT_COMMAND_READ);
+    let direct = barrier(first, vertices);
+    assert!(direct.dst_access.contains(AccessFlags::SHADER_READ));
+    assert!(
+        !direct
+            .dst_access
+            .contains(AccessFlags::INDIRECT_COMMAND_READ)
+    );
+    let reuse = barrier(second, scratch);
+    assert_eq!((reuse.src_stage, reuse.dst_stage), (build, build));
+    assert_eq!(
+        reuse.dst_access,
+        AccessFlags::ACCELERATION_STRUCTURE_READ | write
+    );
+    assert_eq!(reuse.src_access, reuse.dst_access);
+    assert_eq!(barrier(second, clusters).src_access, write);
+    let output = barrier(publish, addresses);
+    assert_eq!((output.src_stage, output.src_access), (build, write));
+    assert_eq!(output.dst_access, AccessFlags::SHADER_STORAGE_READ);
+}
+
+fn graphics_pass() -> GpuCommand {
+    GpuCommand::GraphicsSecondary {
+        rendering: DynamicRenderingPassDesc {
+            render_area: Rect2D::default(),
+            color_attachments: Vec::new(),
+            depth_attachment: None,
+        },
+        secondary_cmds: Vec::new(),
+    }
+}
+
+#[test]
 fn merged_gpu_scope_preserves_all_executed_names() {
     let mut rdg = GpuSystemGraph::new();
     for (name, pinned) in [("first", true), ("unused", false), ("second", true)] {
-        rdg.add_image_system(
-            name,
-            vec![],
-            GpuCommand::GraphicsSecondary {
-                rendering: DynamicRenderingPassDesc {
-                    render_area: Rect2D::default(),
-                    color_attachments: Vec::new(),
-                    depth_attachment: None,
-                },
-                secondary_cmds: Vec::new(),
-            },
-            pinned,
-        );
+        rdg.add_image_system(name, vec![], graphics_pass(), pinned);
     }
     let (packet, report) = rdg.compile(1, vec![]).unwrap();
     assert_eq!(report.merged_render_passes, 1);
@@ -27,44 +132,103 @@ fn merged_gpu_scope_preserves_all_executed_names() {
 }
 
 #[test]
-fn rdg_split_barriers_and_renderpass_merging() {
+fn render_pass_cannot_hoist_a_write_above_its_reader() {
+    let mut rdg = GpuSystemGraph::new();
+    let handle = BufferHandle::from_raw(18);
+    let buffer = rdg.track_buffer(handle);
+    for (name, usage) in [
+        ("read", RdgBufferUsage::GraphicsStorageRead),
+        ("modify", RdgBufferUsage::GraphicsStorageReadWrite),
+    ] {
+        rdg.add_system(
+            name,
+            RdgQueue::Graphics,
+            vec![],
+            vec![(buffer, usage)],
+            graphics_pass(),
+            true,
+        );
+    }
+    let (packet, report) = rdg.compile(1, vec![]).unwrap();
+    assert_eq!(report.merged_render_passes, 0);
+    assert!(matches!(&packet.batches[0].passes[..],
+        [CompiledPassSubmit::GraphicsSecondary { .. }, CompiledPassSubmit::GraphicsSecondary { barriers, .. }]
+        if barriers.buffer_barriers.iter().any(|barrier| barrier.buffer == handle)
+    ));
+}
+
+#[test]
+fn merged_graphics_pass_sinks_one_set_for_both_image_transitions() {
     let mut rdg = GpuSystemGraph::new();
     let a = rdg.register_image(dummy_img(30, 1), ImageLayout::Undefined);
     let b = rdg.register_image(dummy_img(31, 1), ImageLayout::Undefined);
-    let out = rdg.register_image(dummy_img(32, 1), ImageLayout::Undefined);
-
-    // Pass 0 writes `a`, Pass 1 does independent work on `b`, Pass 2 reads `a` -> Split Barrier!
     rdg.add_image_system(
-        "p0",
-        vec![(a, RdgUsage::ComputeStorageWrite)],
-        dispatch(),
+        "produce",
+        vec![
+            (a, RdgUsage::ColorAttachmentWrite),
+            (b, RdgUsage::ColorAttachmentWrite),
+        ],
+        graphics_pass(),
         false,
     );
+    rdg.add_image_system("independent", vec![], graphics_pass(), true);
     rdg.add_image_system(
-        "p1_independent",
-        vec![(b, RdgUsage::ComputeStorageWrite)],
-        dispatch(),
-        false,
-    );
-    rdg.add_image_system(
-        "p2_consumer",
+        "consume",
         vec![
             (a, RdgUsage::ShaderSampledRead),
             (b, RdgUsage::ShaderSampledRead),
-            (out, RdgUsage::ComputeStorageWrite),
         ],
         dispatch(),
-        false,
+        true,
     );
-    rdg.mark_external_output(out);
-
-    let (_pkt, rep) = rdg.compile(1, vec![]).unwrap();
-    assert_eq!(
-        rep.split_barrier_events, 1,
-        "a's P0->P2 RAW barrier should split across P1!"
-    );
+    let (mut packet, report) = rdg.compile(1, vec![]).unwrap();
+    packet.prepare_submission().unwrap();
+    assert_eq!(report.merged_render_passes, 1);
+    assert_eq!(report.split_barrier_events, 1);
+    let [
+        CompiledPassSubmit::GraphicsSecondary { .. },
+        CompiledPassSubmit::SetSplitEvent { barriers: set, .. },
+        CompiledPassSubmit::WaitSplitEvent { barriers: wait, .. },
+        CompiledPassSubmit::ComputeDispatch { .. },
+    ] = &packet.batches[0].passes[..]
+    else {
+        panic!("split events must stay between producer and consumer")
+    };
+    for plan in [set, wait] {
+        assert_eq!(
+            plan.image_barriers
+                .iter()
+                .map(|barrier| barrier.image)
+                .collect::<Vec<_>>(),
+            [ImageHandle::from_raw(30), ImageHandle::from_raw(31)]
+        );
+    }
 }
 
+#[test]
+fn saturated_split_budget_keeps_later_pairs_inline() {
+    let mut rdg = GpuSystemGraph::new();
+    let mut reads = Vec::new();
+    for i in 0..=MAX_SPLIT_BARRIER_EVENTS {
+        let img = rdg.register_image(dummy_img(i as u64 + 1, 1), ImageLayout::Undefined);
+        rdg.add_image_system(
+            "produce",
+            vec![(img, RdgUsage::ComputeStorageWrite)],
+            dispatch(),
+            false,
+        );
+        reads.push((img, RdgUsage::ShaderSampledRead));
+    }
+    rdg.add_image_system("gap", vec![], dispatch(), true);
+    rdg.add_image_system("consume", reads, dispatch(), true);
+    let (mut packet, report) = rdg.compile(1, vec![]).unwrap();
+    packet.prepare_submission().unwrap();
+    assert_eq!(report.split_barrier_events, MAX_SPLIT_BARRIER_EVENTS);
+    assert!(
+        matches!(packet.batches[0].passes.last(), Some(CompiledPassSubmit::ComputeDispatch { barriers, .. })
+        if barriers.image_barriers.len() == 1 && barriers.image_barriers[0].image == ImageHandle::from_raw(MAX_SPLIT_BARRIER_EVENTS as u64 + 1))
+    );
+}
 
 #[test]
 fn p1_merge_render_passes_with_prologue_barrier_hoisting() {
@@ -174,7 +338,6 @@ fn p1_merge_render_passes_with_prologue_barrier_hoisting() {
         );
     }
 }
-
 
 #[test]
 fn rdg_headless_mock_rhi_multi_queue_audit() {
@@ -398,7 +561,11 @@ fn wave_a_graphics_atomic_overlap_preserves_producer_and_overlap_images_skip_waw
     g.mark_external_output(out);
 
     let plan = g.schedule().unwrap();
-    assert_eq!(plan.systems.len(), 6, "ClearVis must survive GraphicsAtomicOverlap");
+    assert_eq!(
+        plan.systems.len(),
+        6,
+        "ClearVis must survive GraphicsAtomicOverlap"
+    );
     // ShadeBin0 (idx 3) and ShadeBin1 (idx 4) both depend on ClearGBuf (idx 2), NOT on each other!
     assert!(!plan.dependencies.predecessors(4).contains(&3));
     assert!(plan.dependencies.predecessors(3).contains(&2));

@@ -11,6 +11,7 @@ use std::{
 #[derive(Default)]
 struct Samples {
     count: usize,
+    sum_ms: f64,
     values: Vec<f64>,
 }
 
@@ -18,12 +19,13 @@ impl Samples {
     fn add(&mut self, ms: Option<f64>) {
         self.count += 1;
         if let Some(ms) = ms {
+            self.sum_ms += ms;
             self.values.push(ms);
         }
     }
 
     fn mean(&self) -> f64 {
-        self.values.iter().sum::<f64>() / self.values.len().max(1) as f64
+        self.sum_ms / self.values.len().max(1) as f64
     }
 
     fn summary(&mut self) -> String {
@@ -31,12 +33,16 @@ impl Samples {
         if n == 0 {
             return format!("N/A (0/{})", self.count);
         }
-        self.values.sort_unstable_by(f64::total_cmp);
+        let (_, p95, greater) = self
+            .values
+            .select_nth_unstable_by(crate::p95_index(n), f64::total_cmp);
+        let p95 = *p95;
+        let max = greater.iter().copied().fold(p95, f64::max);
         format!(
             "{:.4} / {:.4} / {:.4} ms ({n}/{})",
             self.mean(),
-            self.values[crate::p95_index(n)],
-            self.values[n - 1],
+            p95,
+            max,
             self.count
         )
     }

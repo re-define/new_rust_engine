@@ -6,7 +6,7 @@
 //! - Nine-petal organic scalloped SDF foliage cluster cutout (`Meadow_LeafCluster_SDF`)
 
 use crate::lerp3;
-use engine_assets::TextureAsset;
+use engine_sim::authoring::TextureAsset;
 
 #[inline]
 fn hash2(x: i32, y: i32) -> f32 {
@@ -145,7 +145,11 @@ pub fn build_warning_sign_texture() -> TextureAsset {
             }
             // Painterly rust chips along edges
             if border < 0.08 && grime > 0.62 {
-                col = lerp3(col, [0.46, 0.24, 0.16], ((grime - 0.62) * 3.2).clamp(0.0, 0.85));
+                col = lerp3(
+                    col,
+                    [0.46, 0.24, 0.16],
+                    ((grime - 0.62) * 3.2).clamp(0.0, 0.85),
+                );
             }
             let patina = 0.88 + 0.18 * (grime - 0.5);
             rgba8[idx] = to_u8(col[0] * patina);
@@ -182,8 +186,10 @@ pub fn build_no_walk_sign_texture() -> TextureAsset {
             // Simple stylized walking pedestrian silhouette inside circle
             let head = ((px - 0.02).powi(2) + (py + 0.42).powi(2)).sqrt() < 0.11;
             let torso = px.abs() < 0.10 && py > -0.30 && py < 0.14;
-            let leg_l = ((px + 0.14 * ((py - 0.10) / 0.45)).abs() < 0.065) && (0.08..0.56).contains(&py);
-            let leg_r = ((px - 0.18 * ((py - 0.10) / 0.45)).abs() < 0.065) && (0.08..0.56).contains(&py);
+            let leg_l =
+                ((px + 0.14 * ((py - 0.10) / 0.45)).abs() < 0.065) && (0.08..0.56).contains(&py);
+            let leg_r =
+                ((px - 0.18 * ((py - 0.10) / 0.45)).abs() < 0.065) && (0.08..0.56).contains(&py);
             let arm_l = ((py + 0.14) - (px + 0.04) * 0.7).abs() < 0.06 && px > -0.30 && px < 0.02;
             let arm_r = ((py + 0.14) + (px - 0.04) * 0.6).abs() < 0.06 && px > -0.02 && px < 0.30;
             if head || torso || leg_l || leg_r || arm_l || arm_r {
@@ -199,7 +205,11 @@ pub fn build_no_walk_sign_texture() -> TextureAsset {
 
             // Weathering rust specks around rim
             if r > 0.72 && grime > 0.60 {
-                col = lerp3(col, [0.42, 0.24, 0.18], ((grime - 0.60) * 2.8).clamp(0.0, 0.8));
+                col = lerp3(
+                    col,
+                    [0.42, 0.24, 0.18],
+                    ((grime - 0.60) * 2.8).clamp(0.0, 0.8),
+                );
             }
             let shade = 0.88 + 0.18 * (grime - 0.5);
             rgba8[idx] = to_u8(col[0] * shade);
@@ -232,7 +242,11 @@ pub fn build_chainlink_fence_texture() -> TextureAsset {
             let idx = ((y * w + x) * 4) as usize;
             if wire < 0.115 {
                 let rust = value_noise(u * 14.0, v * 14.0);
-                let col = lerp3([0.34, 0.36, 0.39], [0.48, 0.30, 0.22], (rust - 0.45).clamp(0.0, 1.0));
+                let col = lerp3(
+                    [0.34, 0.36, 0.39],
+                    [0.48, 0.30, 0.22],
+                    (rust - 0.45).clamp(0.0, 1.0),
+                );
                 rgba8[idx] = to_u8(col[0]);
                 rgba8[idx + 1] = to_u8(col[1]);
                 rgba8[idx + 2] = to_u8(col[2]);

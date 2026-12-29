@@ -5,8 +5,8 @@
 //! that do not register an `RvtWorld` resource.
 
 use super::rvt::{
-    GpuRvtVolume, GpuRvtVolumeTable, RuntimeVirtualTexture, RvtBakeJob, RvtFramePacket,
-    RvtPageKey, RvtStats, RvtVolumeDesc,
+    GpuRvtVolume, GpuRvtVolumeTable, RuntimeVirtualTexture, RvtBakeJob, RvtFramePacket, RvtPageKey,
+    RvtStats, RvtVolumeDesc,
 };
 use crate::layout::rvt::{FEEDBACK_SLOT_BASE, MAX_STAMPS, MAX_VOLUMES};
 use crate::{
@@ -199,7 +199,10 @@ impl RvtGpuVolume {
 
         let (color_atlas, normal_atlas) = if desc.material_type.has_surface() {
             let ca = make_atlas(&format!("RvtAtlas_Color_{idx}"), Format::R8G8B8A8Unorm)?;
-            let na = make_atlas(&format!("RvtAtlas_NormalRough_{idx}"), Format::R8G8B8A8Unorm)?;
+            let na = make_atlas(
+                &format!("RvtAtlas_NormalRough_{idx}"),
+                Format::R8G8B8A8Unorm,
+            )?;
             (Some(ca), Some(na))
         } else {
             (None, None)
@@ -414,13 +417,8 @@ impl RvtGpuRuntime {
             return;
         };
         for (img, s_slot, u_slot) in vol.atlases().into_iter().flatten() {
-            let id = Self::track_gpu_image(
-                rdg,
-                img,
-                s_slot,
-                u_slot,
-                ImageLayout::ShaderReadOnlyOptimal,
-            );
+            let id =
+                Self::track_gpu_image(rdg, img, s_slot, u_slot, ImageLayout::ShaderReadOnlyOptimal);
             images.push(RdgImageAccess::all(id, RdgUsage::ComputeStorageWrite));
             rdg.mark_external_output_with_usage(id, RdgUsage::ShaderSampledRead);
         }
@@ -617,8 +615,12 @@ impl RvtGpuRuntime {
         }
         for preload in &packet.preloads {
             if let Some(vol) = self.volumes.get_mut(preload.volume.0 as usize) {
-                vol.cpu
-                    .request_preload(preload.center_xz, preload.radius_m, preload.min_mip, frame_id);
+                vol.cpu.request_preload(
+                    preload.center_xz,
+                    preload.radius_m,
+                    preload.min_mip,
+                    frame_id,
+                );
             }
         }
 

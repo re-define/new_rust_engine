@@ -2,7 +2,8 @@
 //! `engine-render-core`, `engine-rhi-vulkan`, and the 7 core `render-*` feature crates
 //! into the pipelined multi-thread `EngineRuntime`.
 
-pub use engine_sim::camera;
+pub use engine_assets as assets;
+pub use engine_hud::{HudFrame, HudReadout, HudSettings};
 pub use engine_sim::controls;
 pub use engine_sim::extractor;
 pub use engine_sim::higen;
@@ -10,7 +11,7 @@ pub use engine_sim::inventory;
 pub use engine_sim::physical;
 pub use engine_sim::scene;
 pub use engine_sim::simulation;
-pub use engine_assets as assets;
+pub use engine_sim::{InputEvent, camera, input_keys};
 pub use engine_telemetry as telemetry;
 
 pub use engine_sim::{
@@ -49,6 +50,5 @@ pub use runtime::{
 };
 pub use telemetry::{
     ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, GpuBatch, GpuFrame, GpuPass,
-    GpuPassKind, GpuProfileMode, GpuQueue, InputEvent, MemoryClass, TelemetrySnapshot, UiBridge,
-    UiCommand,
+    GpuPassKind, GpuProfileMode, GpuQueue, MemoryClass, TelemetrySnapshot, UiBridge, UiCommand,
 };

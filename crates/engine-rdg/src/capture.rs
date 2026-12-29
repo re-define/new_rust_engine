@@ -22,49 +22,21 @@ pub struct QueueBatch {
     pub signal: bool,
 }
 
-pub(super) struct Capture {
-    pub systems: GraphSnapshot,
-    images: HashMap<RdgImageId, &'static str>,
-    buffers: HashMap<RdgBufferId, &'static str>,
-}
-impl Capture {
-    pub fn new(systems: GraphSnapshot) -> Self {
-        Self {
-            systems,
-            images: HashMap::new(),
-            buffers: HashMap::new(),
-        }
-    }
-}
-
 impl GpuSystemGraph {
     pub fn name_buffer(&mut self, handle: BufferHandle, label: &'static str) {
         if let Some(&id) = self.buffer_lookup.get(&handle) {
             self.buffers[id.0 as usize].label = Some(label);
-            if let Some(capture) = &mut self.capture {
-                capture.buffers.insert(id, label);
-            }
         }
     }
     pub fn name_image(&mut self, id: RdgImageId, label: &'static str) {
         if let Some(img) = self.images.get_mut(id.0 as usize) {
             img.label = Some(label);
         }
-        if let Some(capture) = &mut self.capture {
-            capture.images.insert(id, label);
-        }
     }
 }
 
 impl GpuSystem {
-    fn describe(
-        &self,
-        images: &[ImageStateTrack],
-        pass_images: &[RdgImageAccess],
-        pass_buffers: &[RdgBufferRange],
-        capture: &Capture,
-        skipped: bool,
-    ) -> GraphNode {
+    fn describe(&self, resources: &GpuSystemGraph, skipped: bool) -> GraphNode {
         let op = match self.kind {
             GpuCommand::External(_) => "External",
             GpuCommand::Acceleration(_) => "Acceleration",
@@ -108,13 +80,13 @@ impl GpuSystem {
             } => access("Acceleration structures".into(), false, true),
             _ => {}
         }
-        for &a in self.image_slice(pass_images) {
-            let img = &images[a.id.0 as usize];
+        for &a in self.image_slice(&resources.pass_images) {
+            let img = &resources.images[a.id.0 as usize];
             let (lo, hi) = a.resolved_mip_range(img.res.mip_levels);
             let (llo, lhi) = a.resolved_layer_range(img.res.array_layers);
             for layer in llo..lhi {
                 for mip in lo..hi {
-                    let key = match capture.images.get(&a.id) {
+                    let key = match img.label {
                         Some(name) if img.res.array_layers > 1 => {
                             format!("{name} [I{}:L{layer}:M{mip}]", a.id.0)
                         }
@@ -129,17 +101,12 @@ impl GpuSystem {
                 }
             }
         }
-        for br in self.buffer_slice(pass_buffers) {
-            let read = !br.usage.is_write()
-                || !matches!(
-                    br.usage,
-                    RdgBufferUsage::ComputeStorageWrite | RdgBufferUsage::TransferDst
-                );
-            let name = match capture.buffers.get(&br.id) {
+        for br in self.buffer_slice(&resources.pass_buffers) {
+            let name = match resources.buffers[br.id.0 as usize].label {
                 Some(name) => format!("{name} [B{}]", br.id.0),
                 None => format!("Buffer {}", br.id.0),
             };
-            access(name, br.usage.is_write(), read);
+            access(name, br.usage.is_write(), !br.usage.is_write_only());
         }
         node
     }
@@ -149,23 +116,14 @@ impl GpuPlan {
     pub(super) fn describe(
         &self,
         frame_index: u64,
-        capture: Capture,
-        images: &[ImageStateTrack],
-        pass_images: &[RdgImageAccess],
-        pass_buffers: &[RdgBufferRange],
-        gantt: &[RdgGanttBar],
+        systems: GraphSnapshot,
+        resources: &GpuSystemGraph,
     ) -> RenderGraphCapture {
         let mut gpu = GraphSnapshot::default();
-        gpu.nodes.extend(
-            self.systems
-                .iter()
-                .map(|s| s.describe(images, pass_images, pass_buffers, &capture, false)),
-        );
-        gpu.nodes.extend(
-            self.culled
-                .iter()
-                .map(|s| s.describe(images, pass_images, pass_buffers, &capture, true)),
-        );
+        gpu.nodes
+            .extend(self.systems.iter().map(|s| s.describe(resources, false)));
+        gpu.nodes
+            .extend(self.culled.iter().map(|s| s.describe(resources, true)));
         for to in 0..self.systems.len() {
             for &from in self.dependencies.predecessors(to) {
                 let a = &gpu.nodes[from];
@@ -212,10 +170,10 @@ impl GpuPlan {
             .collect();
         RenderGraphCapture {
             frame_index,
-            systems: capture.systems,
+            systems,
             gpu,
             batches,
-            transient_gantt: gantt.to_vec(),
+            transient_gantt: resources.gantt_bars.clone(),
         }
     }
 }

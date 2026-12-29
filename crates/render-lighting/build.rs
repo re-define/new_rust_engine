@@ -25,9 +25,21 @@ fn main() {
         ShaderTarget::cs_entry("gtao_blur", "lighting/gtao_pass", "cs_blur"),
         ShaderTarget::cs("lighting/direct/light_grid_cull"),
         ShaderTarget::cs("lighting/world_cache/world_light_grid"),
-        ShaderTarget::cs_entry("wc_begin", "lighting/world_cache/world_cache_update", "cs_begin"),
-        ShaderTarget::cs_entry("wc_retire", "lighting/world_cache/world_cache_update", "cs_retire"),
-        ShaderTarget::cs_entry("wc_defrag", "lighting/world_cache/world_cache_update", "cs_defrag"),
+        ShaderTarget::cs_entry(
+            "wc_begin",
+            "lighting/world_cache/world_cache_update",
+            "cs_begin",
+        ),
+        ShaderTarget::cs_entry(
+            "wc_retire",
+            "lighting/world_cache/world_cache_update",
+            "cs_retire",
+        ),
+        ShaderTarget::cs_entry(
+            "wc_defrag",
+            "lighting/world_cache/world_cache_update",
+            "cs_defrag",
+        ),
         ShaderTarget::cs_entry(
             "wc_propagate",
             "lighting/world_cache/world_cache_update",
@@ -38,42 +50,90 @@ fn main() {
             "lighting/world_cache/world_cache_update",
             "cs_resolve",
         ),
-        ShaderTarget::cs_entry("wc_place", "lighting/world_cache/world_cache_trace", "cs_place"),
-        ShaderTarget::cs_entry("wc_direct", "lighting/world_cache/world_cache_trace", "cs_direct"),
+        ShaderTarget::cs_entry(
+            "wc_place",
+            "lighting/world_cache/world_cache_trace",
+            "cs_place",
+        ),
+        ShaderTarget::cs_entry(
+            "wc_direct",
+            "lighting/world_cache/world_cache_trace",
+            "cs_direct",
+        ),
         ShaderTarget::cs_entry("gi_place", "lighting/gi/gi", "cs_place"),
         ShaderTarget::cs_entry("gi_mark", "lighting/gi/gi", "cs_mark"),
         ShaderTarget::cs_entry("gi_spawn", "lighting/gi/gi", "cs_spawn"),
         ShaderTarget::cs_entry("gi_brdf", "lighting/gi/gi", "cs_brdf"),
         ShaderTarget::cs_entry("gi_schedule", "lighting/gi/gi", "cs_schedule"),
         ShaderTarget::cs_entry("gi_scatter", "lighting/gi/gi", "cs_scatter"),
-        ShaderTarget::cs_entry("gi_filter_integrate", "lighting/gi/gi", "cs_filter_integrate"),
+        ShaderTarget::cs_entry(
+            "gi_filter_integrate",
+            "lighting/gi/gi",
+            "cs_filter_integrate",
+        ),
         ShaderTarget::cs_entry("rc_begin", "lighting/radiance/radiance_update", "cs_begin"),
         ShaderTarget::cs_entry("rc_mark", "lighting/radiance/radiance_update", "cs_mark"),
         ShaderTarget::cs_entry("rc_rank", "lighting/radiance/radiance_update", "cs_rank"),
-        ShaderTarget::cs_entry("rc_budget", "lighting/radiance/radiance_update", "cs_budget"),
-        ShaderTarget::cs_entry("rc_compact", "lighting/radiance/radiance_update", "cs_compact"),
-        ShaderTarget::cs_entry("rc_scatter", "lighting/radiance/radiance_update", "cs_scatter"),
+        ShaderTarget::cs_entry(
+            "rc_budget",
+            "lighting/radiance/radiance_update",
+            "cs_budget",
+        ),
+        ShaderTarget::cs_entry(
+            "rc_compact",
+            "lighting/radiance/radiance_update",
+            "cs_compact",
+        ),
+        ShaderTarget::cs_entry(
+            "rc_scatter",
+            "lighting/radiance/radiance_update",
+            "cs_scatter",
+        ),
         ShaderTarget::cs_entry("rc_tiles", "lighting/radiance/radiance_update", "cs_tiles"),
-        ShaderTarget::cs_entry("rc_filter", "lighting/radiance/radiance_filter", "cs_filter"),
-        ShaderTarget::cs_entry("field_begin", "lighting/radiance/radiance_update", "cs_begin")
-            .define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry(
+            "rc_filter",
+            "lighting/radiance/radiance_filter",
+            "cs_filter",
+        ),
+        ShaderTarget::cs_entry(
+            "field_begin",
+            "lighting/radiance/radiance_update",
+            "cs_begin",
+        )
+        .define("IRRADIANCE_FIELD", "1"),
         ShaderTarget::cs_entry("field_mark", "lighting/radiance/radiance_update", "cs_mark")
             .define("IRRADIANCE_FIELD", "1"),
         ShaderTarget::cs_entry("field_rank", "lighting/radiance/radiance_update", "cs_rank")
             .define("IRRADIANCE_FIELD", "1"),
-        ShaderTarget::cs_entry("field_budget", "lighting/radiance/radiance_update", "cs_budget")
-            .define("IRRADIANCE_FIELD", "1"),
-        ShaderTarget::cs_entry("field_compact", "lighting/radiance/radiance_update", "cs_compact")
-            .define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry(
+            "field_budget",
+            "lighting/radiance/radiance_update",
+            "cs_budget",
+        )
+        .define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry(
+            "field_compact",
+            "lighting/radiance/radiance_update",
+            "cs_compact",
+        )
+        .define("IRRADIANCE_FIELD", "1"),
         ShaderTarget::cs_entry(
             "field_relocate",
             "lighting/radiance/radiance_update",
             "cs_relocate",
         )
         .define("IRRADIANCE_FIELD", "1"),
-        ShaderTarget::cs_entry("field_tiles", "lighting/radiance/radiance_update", "cs_tiles")
-            .define("IRRADIANCE_FIELD", "1"),
-        ShaderTarget::cs_entry("field_filter", "lighting/radiance/irradiance_filter", "cs_filter"),
+        ShaderTarget::cs_entry(
+            "field_tiles",
+            "lighting/radiance/radiance_update",
+            "cs_tiles",
+        )
+        .define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry(
+            "field_filter",
+            "lighting/radiance/irradiance_filter",
+            "cs_filter",
+        ),
         ShaderTarget::cs_entry(
             "field_integrate",
             "lighting/radiance/irradiance_filter",
@@ -89,7 +149,11 @@ fn main() {
             "lighting/radiance/irradiance_gather",
             "cs_interpolate",
         ),
-        ShaderTarget::cs_entry("field_resolve", "lighting/radiance/irradiance_gather", "cs_resolve"),
+        ShaderTarget::cs_entry(
+            "field_resolve",
+            "lighting/radiance/irradiance_gather",
+            "cs_resolve",
+        ),
         ShaderTarget::cs("lighting/world_cache/world_occluders"),
         ShaderTarget::cs_entry(
             "occlusion_scan",
@@ -100,7 +164,11 @@ fn main() {
         ShaderTarget::cs_entry("gi_filter", "lighting/gi/gi", "cs_filter"),
         ShaderTarget::cs_entry("gi_resolve", "lighting/gi/gi", "cs_resolve"),
         ShaderTarget::cs("lighting/direct/filter_light_visibility"),
-        ShaderTarget::cs_entry("temporal_direct", "lighting/direct/mega_filter", "cs_direct"),
+        ShaderTarget::cs_entry(
+            "temporal_direct",
+            "lighting/direct/mega_filter",
+            "cs_direct",
+        ),
         ShaderTarget::cs_entry(
             "spatial_direct",
             "lighting/direct/mega_filter",
@@ -118,8 +186,12 @@ fn main() {
         ),
         ShaderTarget::cs("lighting/direct/lighting_direct"),
         // Ray-query shaders (instantiated only when ray queries are supported).
-        ShaderTarget::cs_entry("wc_place_rt", "lighting/world_cache/world_cache_trace", "cs_place")
-            .define("USE_RAY_QUERY", "1"),
+        ShaderTarget::cs_entry(
+            "wc_place_rt",
+            "lighting/world_cache/world_cache_trace",
+            "cs_place",
+        )
+        .define("USE_RAY_QUERY", "1"),
         ShaderTarget::cs_entry(
             "wc_direct_rt",
             "lighting/world_cache/world_cache_trace",

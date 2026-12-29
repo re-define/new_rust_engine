@@ -11,8 +11,8 @@ fn dispatch_test_ray(device: &Arc<VulkanDevice>, tlas_bda: u64) -> Result<[u32; 
         std::process::id(),
         tlas_bda & 0xffff
     ));
-    let shader_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../shaders/tests/test_ray.slang");
+    let shader_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/tests/test_ray.slang");
     let status = std::process::Command::new(std::env::var_os("SLANGC").unwrap_or("slangc".into()))
         .arg(&shader_path)
         .args([
@@ -182,9 +182,13 @@ fn build_two_test_blases(
     let bottom_buf = super::abi::upload(device, "TestBottomInfos", &bottom_infos)?;
     let c1 = AccelerationBuild::clusters_indirect(NvIndirectBuild {
         limits: build_limits,
-        implicit: clas_imp.device_address.next_multiple_of(ext.cluster_alignment),
+        implicit: clas_imp
+            .device_address
+            .next_multiple_of(ext.cluster_alignment),
         implicit_bytes: build_sizes.acceleration_structure_size,
-        scratch: scratch.device_address.next_multiple_of(ext.scratch_alignment),
+        scratch: scratch
+            .device_address
+            .next_multiple_of(ext.scratch_alignment),
         scratch_bytes,
         dst_addresses: clas_addrs.device_address,
         dst_addresses_stride: 8,
@@ -202,7 +206,9 @@ fn build_two_test_blases(
         limits: blas_limits,
         implicit: blas_imp.device_address.next_multiple_of(ext.blas_alignment),
         implicit_bytes: blas_sizes.acceleration_structure_size,
-        scratch: scratch.device_address.next_multiple_of(ext.scratch_alignment),
+        scratch: scratch
+            .device_address
+            .next_multiple_of(ext.scratch_alignment),
         scratch_bytes,
         dst_addresses: blas_addrs.device_address,
         dst_addresses_stride: 8,
@@ -471,10 +477,57 @@ fn triangle_cluster_implicit_move_objects_and_cluster_id_roundtrip() -> Result<(
     Ok(())
 }
 
+// Mirror PersistentRayPool's peak dimensions without making the RHI depend on the renderer.
+const PEAK_PTLAS: PtlasConfig = PtlasConfig {
+    instance_count: 131_072 + 65_536,
+    max_instance_per_partition: 131_072,
+    partition_count: 256,
+    max_instance_in_global_partition: 65_536,
+    fast_build: false,
+};
+
+#[test]
+fn ptlas_partition_limit_includes_global_instances() -> Result<()> {
+    PEAK_PTLAS.validate_partition_limit(65_792)?;
+    assert!(PEAK_PTLAS.validate_partition_limit(65_791).is_err());
+    let overflowing = PtlasConfig {
+        partition_count: u32::MAX,
+        ..PEAK_PTLAS
+    };
+    assert!(overflowing.validate_partition_limit(u32::MAX).is_err());
+    Ok(())
+}
+
+fn probe_ptlas_sizes(device: &VulkanDevice, ext: &PtlasDevice) -> Result<()> {
+    // Isolate the cost of the larger instance pool from that of a dense spatial partition.
+    let previous = PtlasConfig {
+        instance_count: 131_072,
+        max_instance_per_partition: 16_384,
+        ..PEAK_PTLAS
+    };
+    let larger_pool = PtlasConfig {
+        instance_count: PEAK_PTLAS.instance_count,
+        ..previous
+    };
+    for cfg in [previous, larger_pool, PEAK_PTLAS] {
+        let (storage, scratch) = ext.build_sizes(device, cfg)?;
+        println!(
+            "PTLAS {cfg:?} storage={:.2} MiB scratch={:.2} MiB",
+            storage as f64 / (1024.0 * 1024.0),
+            scratch as f64 / (1024.0 * 1024.0),
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn ptlas_partitioned_build_update_and_ray_query_hit() -> Result<()> {
     let device = VulkanDevice::new(false)?;
-    if device.mega_device().is_none() || device.ptlas_device().is_none() {
+    let Some(ext) = device.ptlas_device() else {
+        return Ok(());
+    };
+    probe_ptlas_sizes(&device, ext)?;
+    if device.mega_device().is_none() {
         return Ok(());
     }
     let mut temp = BuildResources::default();
@@ -488,11 +541,13 @@ fn ptlas_partitioned_build_update_and_ray_query_hit() -> Result<()> {
         fast_build: false,
     };
     let identity = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
+    // The shader reads the persistent slot ID, independent of the compact PTLAS index.
+    let slot = PEAK_PTLAS.instance_count - 1;
     let init_writes = [
         PtlasWriteInstance {
             transform: identity,
             explicit_aabb: [0.; 6],
-            instance_id: 0x1111,
+            instance_id: slot,
             instance_mask: 0x02,
             sbt_offset: 0,
             instance_flags: 0,
@@ -522,26 +577,21 @@ fn ptlas_partitioned_build_update_and_ray_query_hit() -> Result<()> {
     let deletions = crate::DeferredDeletionQueue::default();
     let mut ptlas = None;
     let (build_cmd, incremental) = PtlasTopLevel::prepare_host_commands(
-        &device,
-        &mut ptlas,
-        cfg,
-        &init_cmds,
-        &mut temp,
-        true,
-        &deletions,
-        0,
+        &device, &mut ptlas, cfg, &init_cmds, &mut temp, true, &deletions, 0,
     )?;
     assert!(!incremental);
     device.immediate_submit_raw(|cmd| build_cmd.record(&device, cmd))?;
 
-    let ptlas_addr = ptlas.as_ref().unwrap().address;
-    let hits1 = dispatch_test_ray(&device, ptlas_addr)?;
-    assert_eq!(
-        hits1,
+    let allocation = |p: &PtlasTopLevel| (p.address, p.storage_bytes(), p.scratch_bytes());
+    let original = allocation(ptlas.as_ref().unwrap());
+    let ptlas_addr = original.0;
+    let expected_hits = |id| {
         [
-            0x1111, 0, 0, 0x4040, 0x1111, 0, 1, 0x8040, 0, 0, 0, 0, 0x2222, 1, 0, 0x4040
-        ],
-    );
+            slot, 0, 0, 0x4040, slot, 0, 1, 0x8040, 0, 0, 0, 0, id, 1, 0, 0x4040,
+        ]
+    };
+    let hits1 = dispatch_test_ray(&device, ptlas_addr)?;
+    assert_eq!(hits1, expected_hits(0x2222));
 
     let update_writes = [PtlasWriteInstance {
         transform: identity,
@@ -562,25 +612,14 @@ fn ptlas_partitioned_build_update_and_ray_query_hit() -> Result<()> {
         arg_stride_bytes: size_of::<PtlasWriteInstance>() as u64,
     }];
     let (upd_cmd, incremental) = PtlasTopLevel::prepare_host_commands(
-        &device,
-        &mut ptlas,
-        cfg,
-        &upd_cmds,
-        &mut temp,
-        false,
-        &deletions,
-        0,
+        &device, &mut ptlas, cfg, &upd_cmds, &mut temp, false, &deletions, 0,
     )?;
     assert!(incremental);
+    assert_eq!(allocation(ptlas.as_ref().unwrap()), original);
     device.immediate_submit_raw(|cmd| upd_cmd.record(&device, cmd))?;
 
     let hits2 = dispatch_test_ray(&device, ptlas_addr)?;
-    assert_eq!(
-        hits2,
-        [
-            0x1111, 0, 0, 0x4040, 0x1111, 0, 1, 0x8040, 0, 0, 0, 0, 0x3333, 1, 0, 0x4040
-        ],
-    );
+    assert_eq!(hits2, expected_hits(0x3333));
 
     // Verify double-buffered ping-pong out-of-place incremental update (`src_as = ptlas_a -> dst_as = ptlas_b`)!
     let mut ptlas_b = None;
@@ -621,32 +660,8 @@ fn ptlas_partitioned_build_update_and_ray_query_hit() -> Result<()> {
     let hits3 = dispatch_test_ray(&device, ptlas_b.as_ref().unwrap().address)?;
     assert_eq!(
         hits3,
-        [
-            0x1111, 0, 0, 0x4040, 0x1111, 0, 1, 0x8040, 0, 0, 0, 0, 0x4444, 1, 0, 0x4040
-        ],
+        expected_hits(0x4444),
         "PTLAS ping-pong out-of-place incremental update failed"
-    );
-
-    // Measure production 131k-instance 256-partition PTLAS storage & scratch size on this GPU.
-    let mut prod = None;
-    PtlasTopLevel::ensure_allocated(
-        &device,
-        &mut prod,
-        PtlasConfig {
-            instance_count: 131_072,
-            max_instance_per_partition: 16_384,
-            partition_count: 256,
-            max_instance_in_global_partition: 65_536,
-            fast_build: false,
-        },
-        &deletions,
-        0,
-    )?;
-    let p = prod.as_ref().unwrap();
-    println!(
-        "PTLAS 131k/256-part storage={:.2} MiB scratch={:.2} MiB",
-        p.storage_bytes() as f64 / (1024.0 * 1024.0),
-        p.scratch_bytes() as f64 / (1024.0 * 1024.0),
     );
     Ok(())
 }

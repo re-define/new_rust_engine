@@ -1,6 +1,6 @@
 //! Non-blocking `gpui 0.2.2` Studio UI and native Vulkan viewport surface host.
-//! Communicates exclusively through lock-free `UiBridge` (InputRingBuffer + UiCommandQueue
-//! + TripleBuffered `TelemetrySnapshot`) so UI rendering never stalls GT, RT, or RHI threads.
+//! Sends typed commands over `UiBridge` and reads triple-buffered telemetry and previews.
+//! The host attaches gameplay input directly to the native surface.
 
 pub mod studio;
 pub mod viewport;

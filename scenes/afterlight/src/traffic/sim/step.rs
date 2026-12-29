@@ -5,7 +5,7 @@ use super::{
     intersection_arc_len, intersection_pose, parked_overtake_shift, straight_pose,
 };
 use crate::traffic::{
-    Dir, STOP_LINE_DIST_M, SignalPhase, TrafficBoard, VehicleProbe, paths_conflict, vehicle_signal,
+    Dir, STOP_LINE_DIST_M, SignalPhase, TrafficBoard, paths_conflict, vehicle_signal,
 };
 use glam::DVec3;
 use std::collections::HashMap;
@@ -26,7 +26,6 @@ pub(in crate::traffic) struct TrafficSimScratch {
     positions: Vec<DVec3>,
     accels: Vec<f64>,
     legit_red_wait: Vec<bool>,
-    pub(in crate::traffic) probes: Vec<VehicleProbe>,
 }
 
 impl TrafficSimScratch {
@@ -38,7 +37,6 @@ impl TrafficSimScratch {
             positions: Vec::with_capacity(n),
             accels: Vec::with_capacity(n),
             legit_red_wait: Vec::with_capacity(n),
-            probes: Vec::with_capacity(n),
         }
     }
 }
@@ -91,7 +89,9 @@ fn eval_straight_gap(
     let dist_to_stop = (STRAIGHT_LEN_M - (STOP_LINE_DIST_M - INTERSECTION_HALF_M) - s).max(0.0);
     let sig = vehicle_signal(to.0, to.1, dir, ctx.now);
     let ped_in_crosswalk = dist_to_stop > 0.35
-        && ctx.board.is_crosswalk_occupied(ctx.frame_id, to.0, to.1, dir.opposite());
+        && ctx
+            .board
+            .is_crosswalk_occupied(ctx.frame_id, to.0, to.1, dir.opposite());
     let must_stop_signal = match sig {
         SignalPhase::Green => false,
         SignalPhase::Yellow => dist_to_stop > 3.5,
@@ -106,9 +106,7 @@ fn eval_straight_gap(
     }
 
     let green_creep_override = !must_stop_signal && v.stall_s > 2.4;
-    if !green_creep_override
-        && let Some(occ) = scratch.junction_busy.get(&to)
-    {
+    if !green_creep_override && let Some(occ) = scratch.junction_busy.get(&to) {
         for &(other_idx, other_in, other_out, other_u) in occ {
             if other_u >= 0.88 || !paths_conflict(dir, next_out, other_in, other_out) {
                 continue;
@@ -175,8 +173,10 @@ fn eval_intersection_gap(
     let mut same_lane_gap = 1.0e9_f64;
 
     let clearing_box = v.stall_s > 1.2;
-    let exit_ped =
-        !clearing_box && ctx.board.is_crosswalk_occupied(ctx.frame_id, at.0, at.1, out_dir);
+    let exit_ped = !clearing_box
+        && ctx
+            .board
+            .is_crosswalk_occupied(ctx.frame_id, at.0, at.1, out_dir);
     if exit_ped && u < 0.72 {
         let remain = ((0.76 - u) * arc_len).max(0.35);
         if remain < best_gap {
@@ -330,7 +330,6 @@ pub(in crate::traffic) fn step_fleet(
         scratch.accels[idx] = accel;
     }
 
-    scratch.probes.clear();
     for (idx, v) in fleet.iter_mut().enumerate() {
         let a = scratch.accels[idx];
         v.speed = (v.speed + a * dt).clamp(0.0, v.desired_speed);
@@ -426,12 +425,5 @@ pub(in crate::traffic) fn step_fleet(
         let susp_alpha = (dt as f32 * 8.0).min(1.0);
         v.pitch_rad += (target_pitch - v.pitch_rad) * susp_alpha;
         v.roll_rad += (target_roll - v.roll_rad) * susp_alpha;
-
-        scratch.probes.push(VehicleProbe {
-            x: wx as f32,
-            z: wz as f32,
-            vx: heading.x * v.speed as f32,
-            vz: heading.y * v.speed as f32,
-        });
     }
 }

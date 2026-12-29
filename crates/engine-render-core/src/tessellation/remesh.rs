@@ -148,11 +148,7 @@ fn pre_flip_chords(verts: &[[f64; 3]], tris: &mut [[u32; 3]], metric: &PatchMetr
     }
 }
 
-fn relax_interior_vertices(
-    verts: &mut [[f64; 3]],
-    is_boundary: &[bool],
-    tris: &[[u32; 3]],
-) -> f64 {
+fn relax_interior_vertices(verts: &mut [[f64; 3]], is_boundary: &[bool], tris: &[[u32; 3]]) -> f64 {
     let mut neighbors: Vec<Vec<u32>> = vec![Vec::new(); verts.len()];
     let mut incident_tris: Vec<Vec<usize>> = vec![Vec::new(); verts.len()];
     for (ti, &[a, b, c]) in tris.iter().enumerate() {

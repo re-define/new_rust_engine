@@ -5,7 +5,8 @@ use super::*;
 mod tests;
 use engine_assets::MeshAsset;
 use engine_world::{
-    AssemblyComponent, BoneSocketAttachment, MeshComponent, SkeletonComponent, SkinComponent,
+    AssemblyComponent, BoneSocketAttachment, MeshComponent, RelationshipTarget, SkeletonComponent,
+    SkinComponent,
 };
 use std::collections::HashSet;
 
@@ -207,7 +208,7 @@ fn collect(
         for &id in ids {
             part(id, id);
             if let Some(children) = world.component::<engine_world::SkinChildren>(id) {
-                for &child in &children.0 {
+                for &child in children.sources() {
                     part(child, id);
                 }
             }

@@ -6,17 +6,27 @@ use engine_rhi::{AcquireStatus, Extent2D, SwapchainConfig};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::sync::Arc;
 
+/// A presentation semaphore follows a swapchain image, never a frame slot.
+/// Its next signal is legal once we have reacquired the same image.
+#[derive(Clone, Copy)]
+pub(crate) struct SwapchainImage {
+    pub index: u32,
+    pub image: vk::Image,
+    pub extent: vk::Extent2D,
+    pub render_done: vk::Semaphore,
+}
+
 /// Vulkan Swapchain owned exclusively by the RHI Thread, created cross-platform
 /// from `raw-window-handle` (Win32, Xlib, Xcb, Wayland, AppKit) with configurable HDR/PresentMode.
 pub struct VulkanSwapchain {
     device: Arc<VulkanDevice>,
     surface_loader: ash::khr::surface::Instance,
     swapchain_loader: ash::khr::swapchain::Device,
-    pub(crate) surface: vk::SurfaceKHR,
+    surface: vk::SurfaceKHR,
     pub(crate) swapchain: vk::SwapchainKHR,
     pub config: SwapchainConfig,
     pub extent: Extent2D,
-    pub(crate) vk_images: Vec<vk::Image>,
+    pub(crate) images: Vec<SwapchainImage>,
 }
 
 fn create_platform_surface(
@@ -137,7 +147,7 @@ impl VulkanSwapchain {
                 width: extent[0].max(1),
                 height: extent[1].max(1),
             },
-            vk_images: Vec::new(),
+            images: Vec::new(),
         };
         sc.recreate(extent)?;
         Ok(sc)
@@ -189,11 +199,8 @@ impl VulkanSwapchain {
         }
     }
 
-    fn try_create_swapchain(
-        &mut self,
-        desired_extent: [u32; 2],
-        old: vk::SwapchainKHR,
-    ) -> Result<Option<(vk::SwapchainKHR, vk::Extent2D)>> {
+    /// Returns false when the surface is minimized or changed during recreation.
+    pub fn recreate(&mut self, desired_extent: [u32; 2]) -> Result<bool> {
         let caps = unsafe {
             self.surface_loader
                 .get_physical_device_surface_capabilities(self.device.physical_device, self.surface)
@@ -211,13 +218,17 @@ impl VulkanSwapchain {
             }
         };
         if extent.width == 0 || extent.height == 0 {
-            return Ok(None);
+            return Ok(false);
         }
 
         let formats = unsafe {
             self.surface_loader
                 .get_physical_device_surface_formats(self.device.physical_device, self.surface)
         }?;
+        anyhow::ensure!(
+            !formats.is_empty(),
+            "surface exposes no Vulkan image formats"
+        );
         let chosen = self.choose_format(&formats);
 
         let mut image_count = (caps.min_image_count + 1).max(3);
@@ -234,6 +245,10 @@ impl VulkanSwapchain {
         }?;
         let present_mode = self.choose_present_mode(&present_modes);
 
+        let old = self.swapchain;
+        if old != vk::SwapchainKHR::null() {
+            self.device.wait_idle()?;
+        }
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(image_count)
@@ -249,102 +264,102 @@ impl VulkanSwapchain {
             .clipped(true)
             .old_swapchain(old);
 
-        let swapchain = unsafe { self.swapchain_loader.create_swapchain(&info, None) }
-            .context("create VkSwapchainKHR")?;
-        Ok(Some((swapchain, extent)))
-    }
-
-    pub fn recreate(&mut self, desired_extent: [u32; 2]) -> Result<bool> {
-        let caps = unsafe {
-            self.surface_loader
-                .get_physical_device_surface_capabilities(self.device.physical_device, self.surface)
-        }?;
-        if caps.current_extent.width == 0 || caps.current_extent.height == 0 {
-            return Ok(false);
-        }
-
-        let _ = self.device.wait_idle();
-        self.vk_images.clear();
-
-        let old = self.swapchain;
-        // Take ownership of `old` before creation: Vulkan retires `old` even if create_swapchain fails
-        // mid-drag during a live resize!
-        self.swapchain = vk::SwapchainKHR::null();
-
-        let result = self.try_create_swapchain(desired_extent, old);
-        if old != vk::SwapchainKHR::null() {
-            unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
-        }
-        let created = match result {
-            Ok(res) => res,
-            Err(_) => {
-                // `old` is now retired and destroyed; retry once with fresh surface caps
-                self.try_create_swapchain(desired_extent, vk::SwapchainKHR::null())?
-            }
+        let created = unsafe { self.swapchain_loader.create_swapchain(&info, None) };
+        // Supplying oldSwapchain retires it even if the Vulkan call fails.
+        self.release();
+        self.swapchain = match created {
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(false),
+            result => result.context("create VkSwapchainKHR")?,
         };
-
-        let Some((swapchain, extent)) = created else {
-            return Ok(false);
-        };
-
-        let vk_images = unsafe { self.swapchain_loader.get_swapchain_images(swapchain) }?;
-
-        self.swapchain = swapchain;
+        // The new handle is already owned here. Clean up even a partially created
+        // set of image semaphores if enumeration or allocation fails.
+        if let Err(error) = self.load_images(extent) {
+            self.release();
+            return Err(error);
+        }
         self.extent = from_vk_extent2d(extent);
-        self.vk_images = vk_images;
         Ok(true)
     }
 
-    pub(crate) fn acquire_next_image(&self, signal_sem: vk::Semaphore) -> AcquireStatus {
-        if self.swapchain == vk::SwapchainKHR::null() {
-            return AcquireStatus::OutOfDate;
-        }
-        // Bounded 100 ms timeout prevents live resize deadlocks on the RHI thread.
-        match unsafe {
-            self.swapchain_loader.acquire_next_image(
-                self.swapchain,
-                100_000_000,
-                signal_sem,
-                vk::Fence::null(),
-            )
-        } {
-            Ok((index, suboptimal)) => AcquireStatus::Image { index, suboptimal },
-            Err(vk::Result::ERROR_DEVICE_LOST) => AcquireStatus::DeviceLost,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
-                AcquireStatus::OutOfDate
+    fn load_images(&mut self, extent: vk::Extent2D) -> Result<()> {
+        let images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain) }
+            .context("enumerate swapchain images")?;
+        self.images.reserve(images.len());
+        for (index, image) in images.into_iter().enumerate() {
+            let render_done = unsafe {
+                self.device
+                    .device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
             }
-            Err(vk::Result::TIMEOUT) | Err(vk::Result::NOT_READY) => AcquireStatus::Timeout,
-            Err(_) => AcquireStatus::OutOfDate,
+            .context("create swapchain presentation semaphore")?;
+            self.images.push(SwapchainImage {
+                index: index as u32,
+                image,
+                extent,
+                render_done,
+            });
         }
+        Ok(())
     }
 
-    pub(crate) fn present(
-        &self,
-        queue: vk::Queue,
-        wait_sem: vk::Semaphore,
-        image_index: u32,
-    ) -> Result<bool> {
-        let wait = [wait_sem];
-        let swapchains = [self.swapchain];
-        let indices = [image_index];
-        let info = vk::PresentInfoKHR::default()
-            .wait_semaphores(&wait)
-            .swapchains(&swapchains)
-            .image_indices(&indices);
-        let suboptimal = unsafe { self.swapchain_loader.queue_present(queue, &info) }?;
-        Ok(suboptimal)
-    }
-}
-
-impl Drop for VulkanSwapchain {
-    fn drop(&mut self) {
-        let _ = self.device.wait_idle();
+    fn release(&mut self) {
+        for image in self.images.drain(..) {
+            unsafe {
+                self.device
+                    .device
+                    .destroy_semaphore(image.render_done, None)
+            };
+        }
         if self.swapchain != vk::SwapchainKHR::null() {
             unsafe {
                 self.swapchain_loader
                     .destroy_swapchain(self.swapchain, None)
             };
+            self.swapchain = vk::SwapchainKHR::null();
         }
+    }
+
+    pub(crate) fn acquire_next_image(&self, signal_sem: vk::Semaphore) -> Result<AcquireStatus> {
+        // Bounded 100 ms timeout prevents live resize deadlocks on the RHI thread.
+        Ok(
+            match unsafe {
+                self.swapchain_loader.acquire_next_image(
+                    self.swapchain,
+                    100_000_000,
+                    signal_sem,
+                    vk::Fence::null(),
+                )
+            } {
+                Ok((index, suboptimal)) => AcquireStatus::Image { index, suboptimal },
+                Err(vk::Result::ERROR_DEVICE_LOST) => AcquireStatus::DeviceLost,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => AcquireStatus::OutOfDate,
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => AcquireStatus::Timeout,
+                Err(error) => return Err(error).context("acquire swapchain image"),
+            },
+        )
+    }
+
+    pub(crate) fn present(
+        &self,
+        queue: vk::Queue,
+        image: SwapchainImage,
+    ) -> Result<bool, vk::Result> {
+        let wait = [image.render_done];
+        let swapchains = [self.swapchain];
+        let indices = [image.index];
+        let info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&wait)
+            .swapchains(&swapchains)
+            .image_indices(&indices);
+        unsafe { self.swapchain_loader.queue_present(queue, &info) }
+    }
+}
+
+impl Drop for VulkanSwapchain {
+    fn drop(&mut self) {
+        // Best effort on shutdown, including device loss.
+        let _ = self.device.wait_idle();
+        self.release();
         unsafe { self.surface_loader.destroy_surface(self.surface, None) };
     }
 }

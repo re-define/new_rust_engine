@@ -4,9 +4,9 @@ use crate::PostPush;
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgImageId,
-    RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext, RenderRequests, RenderSystem,
-    SpecularSignal,
+    BlackboardSlot, GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image,
+    RdgImageId, RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext, RenderRequests,
+    RenderSystem, SpecularSignal,
     reconstruction::{RayGuides, ReconstructionFrame, ReconstructionMode},
 };
 
@@ -36,9 +36,29 @@ struct Inputs {
     rays: Option<[RdgImageId; 6]>,
 }
 
-pub(super) fn external_or_scaled(env: &RenderContext) -> bool {
+impl BlackboardSlot for Inputs {
+    type Product = engine_render_core::prod::ReconstructionInputs;
+    type Value = Self;
+}
+
+pub(super) fn uses_provider(env: &RenderContext) -> bool {
+    env.config.options.reconstruction.mode != ReconstructionMode::Native
+}
+
+// PostPush::enable_taa is shared by the native resolve and display kernels.
+// A provider uses the spatial entry only as its recorded fallback.
+pub(super) const TEMPORAL: u32 = 1;
+pub(super) const SPATIAL: u32 = 2;
+
+pub(super) fn resolve_mode(env: &RenderContext) -> u32 {
     let r = &env.gpu_scene.viewport.reconstruction;
-    env.config.options.reconstruction.mode != ReconstructionMode::Native || r.input != r.output
+    if uses_provider(env) || r.input != r.output {
+        SPATIAL
+    } else if env.config.enable_taa {
+        TEMPORAL
+    } else {
+        0
+    }
 }
 
 pub(crate) struct ReconstructionGuides;
@@ -50,7 +70,7 @@ impl RenderSystem for ReconstructionGuides {
     }
 
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.config.options.reconstruction.mode != ReconstructionMode::Native
+        uses_provider(env)
     }
     fn record(
         &self,
@@ -70,10 +90,13 @@ impl RenderSystem for ReconstructionGuides {
             Image::all(depth, Access::ComputeStorageWrite),
             Image::all(motion, Access::ComputeStorageWrite),
         ];
-        let mut buffers = vec![(
-            rdg.track_buffer(t.vis64_buf.handle),
-            Buffer::ComputeStorageRead,
-        )];
+        let mut buffers = vec![
+            crate::camera_read(env, rdg),
+            (
+                rdg.track_buffer(t.vis64_buf.handle),
+                Buffer::ComputeStorageRead,
+            ),
+        ];
         let mut pc = GuidePush {
             camera: env.frame_buffers().camera_buf.device_address,
             visibility: t.vis64_buf.device_address,
@@ -128,7 +151,7 @@ impl RenderSystem for ReconstructionGuides {
             ),
             false,
         );
-        bb.insert_custom(Inputs {
+        bb.insert_slot::<Inputs>(Inputs {
             depth,
             motion,
             rays,
@@ -148,31 +171,22 @@ pub(super) fn resolve(
     let input = &env.snapshot;
     let camera = &input.camera;
     let resolve = &gpu.viewport.reconstruction;
-    let taa_next = bb.require_slot::<engine_render_core::TaaHistorySlot>()?.next;
+    let taa_next = bb
+        .require_slot::<engine_render_core::TaaHistorySlot>()?
+        .next;
     let mut images = vec![
-        (bb.hdr_color, Access::ShaderSampledRead),
-        (taa_next, Access::ExternalWrite),
+        Image::all(bb.hdr_color, Access::ShaderSampledRead),
+        Image::all(taa_next, Access::ExternalWrite),
     ];
     let groups = [pc.width.div_ceil(8), pc.height.div_ceil(8), 1];
-    if env.config.options.reconstruction.mode == ReconstructionMode::Native {
-        rdg.add_image_system(
-            "SpatialResolve",
-            images,
-            GpuCommand::compute(fallback_pipeline, &pc, groups),
-            false,
-        );
-        return Ok(());
-    }
     let Inputs {
         depth,
         motion,
         rays,
-    } = *bb
-        .get_custom::<Inputs>()
-        .context("missing reconstruction inputs")?;
-    images.extend([depth, motion].map(|id| (id, Access::ShaderSampledRead)));
+    } = *bb.require_slot::<Inputs>()?;
+    images.extend([depth, motion].map(|id| Image::all(id, Access::ShaderSampledRead)));
     let guides = rays.map(|ids| {
-        images.extend(ids.map(|id| (id, Access::ShaderSampledRead)));
+        images.extend(ids.map(|id| Image::all(id, Access::ShaderSampledRead)));
         let [
             diffuse,
             specular,
@@ -216,6 +230,15 @@ pub(super) fn resolve(
         engine_rhi::PushConstants::from_pod(&pc),
         groups,
     )?;
-    rdg.add_image_system(name, images, command, false);
+    // The provider's fallback is a native compute dispatch using the frame camera.
+    let camera_read = crate::camera_read(env, rdg);
+    rdg.add_system(
+        name,
+        RdgQueue::Graphics,
+        images,
+        vec![camera_read],
+        command,
+        false,
+    );
     Ok(())
 }

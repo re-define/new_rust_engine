@@ -9,15 +9,18 @@ mod sections;
 
 use super::{StudioView, UiCommand};
 use engine_telemetry::{
-    AssetCategory, AssetOriginKind, SceneProjectSnapshot, TelemetrySnapshot,
+    AssetCategory, AssetOriginKind, ProjectSessionId, SceneProjectSnapshot, TelemetrySnapshot,
 };
-use gpui::{Context, IntoElement, PathPromptOptions, div, prelude::*, px, rgb};
+use gpui::{
+    App, ClickEvent, Context, IntoElement, PathPromptOptions, Window, div, prelude::*, px, rgb,
+};
+use std::{path::PathBuf, sync::Arc};
 
 pub(super) struct Panel {
-    pub(super) category: Option<AssetCategory>,
-    pub(super) origin: Option<AssetOriginKind>,
-    pub(super) used_only: bool,
-    pub(super) scenes_expanded: bool,
+    category: Option<AssetCategory>,
+    origin: Option<AssetOriginKind>,
+    used_only: bool,
+    scenes_expanded: bool,
 }
 
 impl Panel {
@@ -49,104 +52,137 @@ pub(super) fn category_color(cat: AssetCategory) -> u32 {
 }
 
 impl StudioView {
-    pub(super) fn prompt_open_scene_folder(&mut self, directories: bool, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: !directories,
-            directories,
-            multiple: false,
-            prompt: Some(
-                if directories {
-                    "Select Scene Project Folder (containing scene.json)"
-                } else {
-                    "Select Scene Manifest (.json)"
-                }
-                .into(),
-            ),
-        });
+    // Keep the exact catalog behind the clicked row. Clone metadata only when clicked.
+    pub(super) fn preview_click(
+        proj: &SceneProjectSnapshot,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let catalog = Arc::clone(&proj.assets);
+        let session = proj.session;
+        cx.listener(move |this, _, _, cx| {
+            this.open_asset_preview(session, catalog[index].clone(), cx)
+        })
+    }
+
+    fn prompt_paths(
+        options: PathPromptOptions,
+        command: impl Fn(PathBuf) -> UiCommand + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(options);
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |this, cx| {
-                    this.command(UiCommand::load_scene_folder(path), cx);
-                });
-            }
+            let paths = match rx.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    eprintln!("[Studio UI] Cannot open file picker: {error:#}");
+                    return;
+                }
+            };
+            // The picker may outlive the Studio window.
+            let _ = this.update(cx, |this, cx| {
+                for path in paths {
+                    this.command(command(path), cx);
+                }
+            });
         })
         .detach();
     }
 
-    pub(super) fn prompt_new_scene_project(
-        &mut self,
-        scenes_root: std::path::PathBuf,
+    fn prompt_open_scene_folder(
+        session: ProjectSessionId,
+        directories: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = if directories {
+            "Select Scene Project Folder (containing scene.json)"
+        } else {
+            "Select Scene Manifest (.json)"
+        };
+        Self::prompt_paths(
+            PathPromptOptions {
+                files: !directories,
+                directories,
+                multiple: false,
+                prompt: Some(prompt.into()),
+            },
+            move |path| session.load_scene_folder(path),
+            cx,
+        );
+    }
+
+    fn prompt_new_scene_project(
+        session: ProjectSessionId,
+        scenes_root: PathBuf,
         cx: &mut Context<Self>,
     ) {
         let dir = if scenes_root.is_dir() {
             scenes_root
         } else {
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+            match std::env::current_dir() {
+                Ok(current) => current,
+                Err(error) => {
+                    eprintln!("[Studio UI] Cannot resolve project directory: {error}");
+                    return;
+                }
+            }
         };
         let rx = cx.prompt_for_new_path(&dir, Some("new_scene_project"));
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(path))) = rx.await {
-                let title = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("New Scene Project")
-                    .to_owned();
-                let _ = this.update(cx, |this, cx| {
-                    this.command(UiCommand::create_scene_project(path, title), cx);
-                });
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn prompt_add_asset(&mut self, copy_into_project: bool, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(
-                if copy_into_project {
-                    "Import Asset Into Project Folder (.glb, .gltf, .png, .jpg)"
-                } else {
-                    "Link External Asset Reference (.glb, .gltf, .png, .jpg)"
+            let path = match rx.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    eprintln!("[Studio UI] Cannot open project picker: {error:#}");
+                    return;
                 }
-                .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    for path in paths {
-                        this.command(
-                            UiCommand::add_asset_reference(path, copy_into_project, true),
-                            cx,
-                        );
-                    }
-                });
-            }
+            };
+            let title = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("New Scene Project")
+                .to_owned();
+            let _ = this.update(cx, |this, cx| {
+                this.command(session.create_scene_project(path, title), cx);
+            });
         })
         .detach();
     }
 
-    pub(super) fn prompt_add_asset_root(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Mount External Asset Search Folder".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |this, cx| {
-                    this.command(UiCommand::add_asset_search_root(dir), cx);
-                });
-            }
-        })
-        .detach();
+    fn prompt_add_asset(
+        session: ProjectSessionId,
+        copy_into_project: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = if copy_into_project {
+            "Import Asset Into Project Folder (.glb, .gltf, .png, .jpg)"
+        } else {
+            "Link External Asset Reference (.glb, .gltf, .png, .jpg)"
+        };
+        Self::prompt_paths(
+            PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some(prompt.into()),
+            },
+            move |path| session.add_asset_reference(path, copy_into_project),
+            cx,
+        );
+    }
+
+    fn prompt_add_asset_root(session: ProjectSessionId, cx: &mut Context<Self>) {
+        Self::prompt_paths(
+            PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Mount External Asset Search Folder".into()),
+            },
+            move |path| session.add_asset_search_root(path),
+            cx,
+        );
     }
 
     pub(super) fn render_scenes_assets_panel(
@@ -163,6 +199,10 @@ impl StudioView {
                 .text_color(rgb(0x8899ae))
                 .child("Waiting for Scene Project & Asset inventory...");
         };
+
+        if let Some(target) = &proj.pending_switch {
+            return Self::render_switch_prompt(proj, target, cx);
+        }
 
         div()
             .flex()

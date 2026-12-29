@@ -47,8 +47,7 @@ use engine_core::{AssetHandle, AssetId};
 use engine_rhi::{BufferUsage, Extent3D, Format, ImageAspect, ImageLayout, ImageUsage};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MemoryClass, MemoryLocation,
-    StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer,
-    VulkanDevice,
+    StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer, VulkanDevice,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, VecDeque};

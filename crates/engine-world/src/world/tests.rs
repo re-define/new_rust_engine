@@ -2,6 +2,215 @@ use super::*;
 use glam::Mat4;
 
 #[test]
+fn cell_retire_runs_hooks_once_while_the_full_entity_is_still_readable() -> Result<()> {
+    use crate::{NameComponent, SkinChildren, SkinComponent};
+    let mut world = World::new(Default::default(), 1)?;
+    let parent = world.spawn(EntitySpawnDesc {
+        tags: EntityTags::PERSISTENT,
+        ..Default::default()
+    })?;
+    world.register_chunk_blueprint(ChunkBlueprint {
+        detail_entities: vec![
+            EntitySpawnDesc {
+                name: "socket".into(),
+                world_position: DVec3::X * 21.,
+                ..Default::default()
+            };
+            2
+        ],
+        ..Default::default()
+    });
+    world.update_streaming(DVec3::ZERO)?;
+    let ids: Vec<_> = world.query::<NameComponent>().map(|(id, _)| id).collect();
+    for &id in &ids {
+        world.insert_component(
+            id,
+            SkinComponent {
+                pose_source: parent,
+            },
+        );
+        world.insert_sparse(id, 9u32);
+    }
+    assert!(world.component::<SkinChildren>(parent).is_some());
+    let neighbors = [ids[0], ids[1]];
+    world
+        .register_component::<NameComponent>()
+        .on_remove(move |w, ctx, queue| {
+            assert_eq!(w.name(ctx.entity), Some("socket"));
+            assert_eq!(w.sparse::<u32>(ctx.entity), Some(&9));
+            assert_eq!(w.world_position(ctx.entity), Some(DVec3::X * 21.));
+            assert!(w.is_entity_activated(ctx.entity));
+            assert!(neighbors.iter().all(|&id| w.name(id) == Some("socket")));
+            queue.enqueue(move |w| {
+                assert!(neighbors.iter().all(|&id| !w.is_alive(id)));
+                w.send_message((ctx.entity, false));
+            });
+        });
+    world
+        .register_component::<u32>()
+        .on_remove(|w, ctx, queue| {
+            assert_eq!(w.name(ctx.entity), Some("socket"));
+            queue.send_message((ctx.entity, true));
+        });
+    world.unload_chunk(IVec3::ZERO);
+    assert!(
+        world
+            .read_messages(&mut crate::MessageCursor::<(EntityId, bool)>::new())
+            .copied()
+            .eq(ids.iter().flat_map(|&id| [(id, false), (id, true)]))
+    );
+    assert!(world.component::<SkinChildren>(parent).is_none());
+    Ok(())
+}
+
+#[test]
+fn replacement_and_unload_select_sparse_and_promoted_rows_in_the_right_cell() -> Result<()> {
+    use crate::{MeshComponent, NameComponent};
+    let mut w = World::new(Default::default(), 2)?;
+    w.register_chunk_blueprint(ChunkBlueprint {
+        detail_entities: vec![
+            EntitySpawnDesc {
+                name: "traveler".into(),
+                tags: EntityTags::MOVABLE,
+                ..Default::default()
+            };
+            2
+        ],
+        ..Default::default()
+    });
+    w.register_chunk_blueprint(ChunkBlueprint {
+        coord: IVec3::X,
+        detail_entities: vec![EntitySpawnDesc {
+            mesh: AssetId(11),
+            world_position: w.chunk_origin(IVec3::X) + DVec3::ONE,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    w.update_streaming(DVec3::ZERO)?;
+    let actors: Vec<_> = w.query::<NameComponent>().map(|(id, _)| id).collect();
+    let authored = w.query::<MeshComponent>().next().unwrap().0;
+    w.insert_sparse(authored, 7u32);
+    for (&id, cell) in actors.iter().zip([IVec3::X, IVec3::Z]) {
+        let pos = w.chunk_origin(cell) + DVec3::splat(20.);
+        w.set_world_transform(id, pos, Quat::IDENTITY, None);
+    }
+    assert_eq!(w.migrate_dirty()?, 2);
+    // Register after both actors have moved to the same runtime page.
+    w.register_component::<NameComponent>()
+        .on_remove(|w, ctx, queue| {
+            assert_eq!(w.name(ctx.entity), Some("traveler"));
+            queue.send_message(ctx.entity);
+        });
+    w.register_component::<u32>().on_remove(|w, ctx, queue| {
+        assert_eq!(w.sparse::<u32>(ctx.entity), Some(&7));
+        queue.send_message(ctx.entity);
+    });
+    let mut cursor = crate::MessageCursor::<EntityId>::new();
+    w.register_chunk_blueprint(ChunkBlueprint {
+        coord: IVec3::X,
+        ..Default::default()
+    });
+    assert!(w.read_messages(&mut cursor).copied().eq([authored]));
+    assert!(w.is_alive(actors[0]));
+    w.unload_chunk(IVec3::X);
+    assert!(w.read_messages(&mut cursor).copied().eq([actors[0]]));
+    assert!(w.is_alive(actors[1]));
+    Ok(())
+}
+
+#[test]
+fn retiring_a_wide_sibling_set_keeps_the_survivors_and_no_stale_inverse_edges() -> Result<()> {
+    use crate::{Children, MeshComponent, RelationshipTarget};
+    // Every ChildOf removal emits two deferred actions. Cross the former
+    // 65,536-action boundary inside one real partition retirement.
+    const COUNT: usize = 32_769;
+    let mut w = World::new(Default::default(), 4)?;
+    let persistent = || EntitySpawnDesc {
+        tags: EntityTags::PERSISTENT,
+        ..Default::default()
+    };
+    let root = w.spawn(persistent())?;
+    w.register_chunk_blueprint(ChunkBlueprint {
+        detail_entities: vec![
+            EntitySpawnDesc {
+                mesh: engine_core::AssetId(11),
+                ..Default::default()
+            };
+            COUNT
+        ],
+        ..Default::default()
+    });
+    w.stream_sync(StreamSources::camera(DVec3::ZERO))?;
+    let rows: Vec<_> = w.query::<MeshComponent>().map(|(id, _)| id).collect();
+    assert_eq!(rows.len(), COUNT);
+    let mut survivors = Vec::new();
+    for (i, &child) in rows.iter().enumerate() {
+        assert!(w.attach(child, root));
+        if i % 800 == 0 {
+            let other = w.spawn(persistent())?;
+            survivors.push(other);
+            assert!(w.attach(other, root));
+        }
+    }
+    w.unload_chunk(IVec3::ZERO);
+    assert!(w.children(root).eq(survivors.iter().rev().copied()));
+    let mut remaining = w.component::<Children>(root).unwrap().sources().to_vec();
+    remaining.sort_unstable();
+    assert_eq!(remaining, survivors);
+
+    let replacement = w.spawn(persistent())?;
+    let stale = rows
+        .iter()
+        .find(|id| id.index == replacement.index)
+        .unwrap();
+    assert_ne!(stale.generation, replacement.generation);
+    assert!(w.attach(replacement, root));
+    assert!(w.attach(replacement, root));
+    w.detach(*stale);
+    assert_eq!(w.parent(replacement), Some(root));
+    assert_eq!(
+        w.component::<Children>(root).unwrap().sources().len(),
+        survivors.len() + 1
+    );
+    for child in survivors {
+        w.detach(child);
+    }
+    assert_eq!(
+        w.component::<Children>(root).unwrap().sources(),
+        &[replacement]
+    );
+    w.despawn(root);
+    assert!(w.is_alive(replacement));
+    assert_eq!(w.parent(replacement), None);
+    Ok(())
+}
+
+#[test]
+fn vertical_only_migration_respects_chunk_height_and_hysteresis() -> Result<()> {
+    let cfg = StreamingConfig {
+        chunk_height_m: Some(30.),
+        migration_hysteresis_m: 2.,
+        ..Default::default()
+    };
+    let mut world = World::new(cfg, 1)?;
+    let id = world.spawn(EntitySpawnDesc {
+        tags: EntityTags::MOVABLE | EntityTags::SPATIALLY_LOADED,
+        ..Default::default()
+    })?;
+    world.set_world_transform(id, DVec3::Y * 31., Quat::IDENTITY, None);
+    assert_eq!(world.migrate_dirty()?, 0);
+    for (height, y) in [(33., 1), (-3., -1)] {
+        let pos = DVec3::Y * height;
+        world.set_world_transform(id, pos, Quat::IDENTITY, None);
+        assert_eq!(world.migrate_dirty()?, 1);
+        assert_eq!(world.location(id).unwrap().chunk_coord().y, y);
+        assert_eq!(world.world_position(id), Some(pos));
+    }
+    Ok(())
+}
+
+#[test]
 fn despawn_or_reparent_clears_socket_without_reusing_parent() -> Result<()> {
     let mut w = World::new(Default::default(), 1)?;
     let parent = w.spawn(Default::default())?;
@@ -173,11 +382,24 @@ fn quantized_pose_hash_skips_redundant_streaming_scans() -> Result<()> {
     assert_eq!(s1.skipped_updates, 1);
     assert_eq!(s1.activated_chunks, 1);
 
+    // Runtime-only cells change the count even when the streaming pose is unchanged.
+    let runtime = w.spawn(EntitySpawnDesc {
+        tags: EntityTags::SPATIALLY_LOADED,
+        world_position: DVec3::X * 1_000.,
+        ..Default::default()
+    })?;
+    let still = StreamSources::camera(DVec3::new(10.5, 0.0, 10.2));
+    let during = w.stream_frame_view(still, view, 2, Some(0.016))?;
+    assert_eq!((during.skipped_updates, during.activated_chunks), (1, 2));
+    w.despawn(runtime);
+    let after = w.stream_frame_view(still, view, 3, Some(0.016))?;
+    assert_eq!((after.skipped_updates, after.activated_chunks), (1, 1));
+
     // Crossing the 4.0m bucket boundary re-runs the streaming policy!
     let s2 = w.stream_frame_view(
         StreamSources::camera(DVec3::new(16.0, 0.0, 10.0)),
         view,
-        2,
+        4,
         Some(0.016),
     )?;
     assert_eq!(s2.skipped_updates, 0);
@@ -226,7 +448,7 @@ fn streamed_layers_never_own_runtime_actors_or_lose_precision() {
 }
 
 #[test]
-fn file_streaming_is_bounded_cancellable_and_toggles_loaded_to_activated_in_o1() {
+fn file_streaming_is_bounded_cancellable_and_toggles_loaded_to_activated_without_io() {
     let cfg = StreamingConfig {
         chunk_size_m: 128.0,
         loading_range_m: 256.0,
@@ -245,7 +467,8 @@ fn file_streaming_is_bounded_cancellable_and_toggles_loaded_to_activated_in_o1()
         ..Default::default()
     };
     std::fs::write(&path, serde_json::to_vec(&cell).unwrap()).unwrap();
-    w.register_chunk_file(IVec3::ZERO, path.clone());
+    w.register_chunk_file(IVec3::ZERO, path.clone(), None)
+        .unwrap();
     w.register_chunk_blueprint(ChunkBlueprint {
         coord: IVec3::X,
         ..cell.clone()
@@ -271,7 +494,7 @@ fn file_streaming_is_bounded_cancellable_and_toggles_loaded_to_activated_in_o1()
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    // Delete the file on disk! Loaded -> Activated MUST succeed in O(1) without touching disk!
+    // Delete the file on disk! Loaded -> Activated MUST succeed without touching disk!
     std::fs::remove_file(path).unwrap();
     let near = StreamSources::camera(DVec3::new(128.0, 0.0, 64.0));
     assert_eq!(w.stream_frame(near).unwrap().activated_chunks, 1);

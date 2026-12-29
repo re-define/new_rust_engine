@@ -52,7 +52,10 @@ pub enum RdgUsage {
 impl RdgUsage {
     /// Queue-aware synchronization state: strips graphics-only stages (`FRAGMENT_SHADER`, etc.)
     /// when executing on a dedicated `AsyncCompute` or `Transfer` queue.
-    pub fn rhi_state_for_queue(self, queue: RhiQueueKind) -> (ImageLayout, StageFlags, AccessFlags) {
+    pub fn rhi_state_for_queue(
+        self,
+        queue: RhiQueueKind,
+    ) -> (ImageLayout, StageFlags, AccessFlags) {
         let is_async = queue == RhiQueueKind::AsyncCompute;
         let is_transfer = queue == RhiQueueKind::Transfer;
         match self {
@@ -141,7 +144,14 @@ impl RdgUsage {
 /// First-class GPU buffer access states tracked automatically by the RDG compiler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RdgBufferUsage {
+    /// Geometry, instance data, or other structures read directly by a build.
     AccelerationInput,
+    /// Build commands and counts consumed by the build stage, not a draw or dispatch.
+    AccelerationIndirectInput,
+    /// Built structures and auxiliary outputs such as addresses or sizes.
+    AccelerationOutput,
+    /// Build workspace accessed for both reads and writes within a command.
+    AccelerationScratch,
     ComputeStorageRead,
     ComputeStorageWrite,
     ComputeStorageReadWrite,
@@ -173,6 +183,19 @@ impl RdgBufferUsage {
             Self::AccelerationInput => (
                 StageFlags::ACCELERATION_STRUCTURE_BUILD,
                 AccessFlags::SHADER_READ | AccessFlags::ACCELERATION_STRUCTURE_READ,
+            ),
+            Self::AccelerationIndirectInput => (
+                StageFlags::ACCELERATION_STRUCTURE_BUILD,
+                AccessFlags::INDIRECT_COMMAND_READ,
+            ),
+            Self::AccelerationOutput => (
+                StageFlags::ACCELERATION_STRUCTURE_BUILD,
+                AccessFlags::ACCELERATION_STRUCTURE_WRITE,
+            ),
+            Self::AccelerationScratch => (
+                StageFlags::ACCELERATION_STRUCTURE_BUILD,
+                AccessFlags::ACCELERATION_STRUCTURE_READ
+                    | AccessFlags::ACCELERATION_STRUCTURE_WRITE,
             ),
             Self::ComputeStorageRead => {
                 (StageFlags::COMPUTE_SHADER, AccessFlags::SHADER_STORAGE_READ)
@@ -244,17 +267,25 @@ impl RdgBufferUsage {
     }
 
     #[inline]
-    pub fn is_write(self) -> bool {
+    pub(super) fn is_write_only(self) -> bool {
         matches!(
             self,
-            Self::ComputeStorageWrite
-                | Self::ComputeStorageReadWrite
-                | Self::ComputeAtomicOverlap
-                | Self::IndirectAndComputeReadWrite
-                | Self::GraphicsStorageReadWrite
-                | Self::GraphicsAtomicOverlap
-                | Self::TransferDst
+            Self::ComputeStorageWrite | Self::AccelerationOutput | Self::TransferDst
         )
+    }
+
+    #[inline]
+    pub fn is_write(self) -> bool {
+        self.is_write_only()
+            || matches!(
+                self,
+                Self::AccelerationScratch
+                    | Self::ComputeStorageReadWrite
+                    | Self::ComputeAtomicOverlap
+                    | Self::IndirectAndComputeReadWrite
+                    | Self::GraphicsStorageReadWrite
+                    | Self::GraphicsAtomicOverlap
+            )
     }
 }
 

@@ -1,5 +1,5 @@
-//! Camera and VSM cuts run in separate phases, so the two breadth-first
-//! traversals share both ping-pong buffers and the primary range queue.
+//! Shadow traversal uses dedicated transient queues. The RDG can alias them
+//! with camera work when their scheduled lifetimes do not overlap.
 use super::*;
 use RdgBufferUsage::{
     ComputeStorageRead as Read, ComputeStorageReadWrite as Update, ComputeStorageWrite as Write,
@@ -41,17 +41,16 @@ pub(super) fn indexed(
     let vsm = &ctx.vsm;
     let pipes = &ctx.pipes;
     let fb = env.frame_buffers();
-    if !s.world.draw_batches.is_empty() {
-        let byte_len =
-            (s.world.draw_batches.len() * std::mem::size_of::<DrawIndexedIndirectCmd>()) as u64;
-        let tmpl = rdg.track_buffer(fb.indirect_template_buf.handle);
-        for (name, dst) in [
-            ("ResetIndirectNear", &fb.indirect_near_buf),
-            ("ResetIndirectFar", &fb.indirect_far_buf),
-        ] {
-            let dst_id = rdg.track_buffer(dst.handle);
-            rdg.copy_buffer(name, tmpl, dst_id, byte_len);
-        }
+    // Vsm::Indexed is enabled only when at least one indexed caster exists.
+    let byte_len =
+        (s.world.draw_batches.len() * std::mem::size_of::<DrawIndexedIndirectCmd>()) as u64;
+    let tmpl = rdg.track_buffer(fb.indirect_template_buf.handle);
+    for (name, dst) in [
+        ("ResetIndirectNear", &fb.indirect_near_buf),
+        ("ResetIndirectFar", &fb.indirect_far_buf),
+    ] {
+        let dst_id = rdg.track_buffer(dst.handle);
+        rdg.copy_buffer(name, tmpl, dst_id, byte_len);
     }
     let far_slots = GpuSceneCache::INDEXED_DRAW_SLOT_BYTES / 4;
     let near_slots = far_slots * engine_render_core::layout::VSM_PAGE_WIDTHS.len() as u64;
@@ -72,19 +71,18 @@ pub(super) fn indexed(
         dyn_count: s.world.active_dyn_span,
         static_low: s.world.active_static_low,
     };
-    let mut buffers: Vec<_> = [
-        (s.world.instances_gpu_buf.handle, Read),
-        (vsm.mapping_buf.handle, Read),
-        (vsm.wanted_buf.handle, Read),
-        (fb.indirect_near_buf.handle, Update),
-        (fb.indirect_far_buf.handle, Update),
-        (fb.draw_groups_buf.handle, Read),
-    ]
-    .into_iter()
-    .map(|(h, usage)| (rdg.track_buffer(h), usage))
-    .collect();
-    buffers.push((visible_near.id, Write));
-    buffers.push((visible_far.id, Write));
+    let buffers = vec![
+        (ctx.camera, Read),
+        (ctx.frame, Read),
+        (rdg.track_buffer(s.world.instances_gpu_buf.handle), Read),
+        (ctx.mapping, Read),
+        (ctx.wanted, Read),
+        (rdg.track_buffer(fb.indirect_near_buf.handle), Update),
+        (rdg.track_buffer(fb.indirect_far_buf.handle), Update),
+        (rdg.track_buffer(fb.draw_groups_buf.handle), Read),
+        (visible_near.id, Write),
+        (visible_far.id, Write),
+    ];
     rdg.add_system(
         "IndexedShadowCull",
         RdgQueue::Graphics,
@@ -144,10 +142,15 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
     let levels = BvhPass::Shadow.levels([bvh_a, bvh_b], None, scene.world.max_scene_bvh_depth)?;
     let args = rdg.track_buffer(fb.cluster_args_buf.handle);
     let common = [
+        (ctx.camera, Read),
+        (ctx.frame, Read),
         (rdg.track_buffer(scene.world.instances_gpu_buf.handle), Read),
-        (rdg.track_buffer(scene.world.material_table_buf.handle), Read),
+        (
+            rdg.track_buffer(scene.world.material_table_buf.handle),
+            Read,
+        ),
         (rdg.track_buffer(fb.skins_gpu_buf.handle), Read),
-        (rdg.track_buffer(vsm.mapping_buf.handle), Read),
+        (ctx.mapping, Read),
         (args, Update),
     ];
     let mut pc = ShadowWalkPush {
@@ -168,9 +171,10 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
         out_word: cluster_args::DAG_SHADOW_NODES,
         padding: 0,
     };
-    let mut seed = common.to_vec();
+    let mut seed = Vec::with_capacity(common.len() + 3);
+    seed.extend(common);
     seed.extend([
-        (rdg.track_buffer(vsm.wanted_buf.handle), Read),
+        (ctx.wanted, Read),
         (rdg.track_buffer(fb.dag_indices_buf.handle), Read),
         (bvh_a.id, Write),
     ]);
@@ -187,7 +191,8 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
         pc.output_bda = level.output.map_or(0, |out| out.address);
         pc.in_word = level.in_word;
         pc.out_word = level.out_word;
-        let mut access = common.to_vec();
+        let mut access = Vec::with_capacity(common.len() + 3);
+        access.extend(common);
         access.push((level.input.id, Read));
         access.push((candidates.id, Update));
         if let Some(output) = level.output {
@@ -237,6 +242,23 @@ engine_render_core::assert_push_abi!(ShadowCullPush =>
     crate::pipelines::shaders::VSM_CULL_COMP_PUSH_BYTES,
 );
 
+impl ShadowCullPush {
+    /// Both validation passes compare job counts against the exact limits used by
+    /// their producer. The check kernel never dereferences either output list.
+    fn for_stage(stage: &Vsm, limit: u32, has_voxels: bool) -> Self {
+        Self {
+            retry: u32::from(matches!(stage, Vsm::Retry | Vsm::CheckRetry)),
+            max_shadow_clusters: limit.min(GpuSceneCache::MAX_SHADOW_CLUSTERS as u32),
+            max_shadow_brick_jobs: if has_voxels {
+                limit.min(GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u32)
+            } else {
+                0
+            },
+            ..Self::zeroed()
+        }
+    }
+}
+
 pub(super) fn resolve(
     stage: &Vsm,
     env: &RenderContext,
@@ -248,85 +270,23 @@ pub(super) fn resolve(
     let pipes = &ctx.pipes;
     let fb = env.frame_buffers();
     let args = rdg.track_buffer(fb.cluster_args_buf.handle);
-    let mapping = rdg.track_buffer(vsm.mapping_buf.handle);
     let stats = rdg.track_buffer(fb.feedback_buf.handle);
-    let retry = matches!(stage, Vsm::Retry | Vsm::CheckRetry);
-    let check = matches!(stage, Vsm::Check | Vsm::CheckRetry);
-    let (near_clusters, far_clusters) = if check {
-        (None, None)
-    } else {
-        (
-            Some(env.transient_buffer_typed(
-                rdg,
-                buf::VSM_NEAR_TRIANGLES,
-                GpuSceneCache::MAX_SHADOW_CLUSTERS as u64,
-            )?),
-            Some(env.transient_buffer_typed(
-                rdg,
-                buf::VSM_FAR_TRIANGLES,
-                GpuSceneCache::MAX_SHADOW_CLUSTERS as u64,
-            )?),
-        )
-    };
-    // Queue validation and direct root retries need the number of instances.
-    // Only the indirect full cut indexes the compact candidate ranges.
-    let (work_id, work_bda, work_count) = if retry || check {
-        (
-            rdg.track_buffer(fb.dag_indices_buf.handle),
-            fb.dag_indices_buf.device_address,
-            scene.world.active_dag_instance_count,
-        )
-    } else {
-        let candidates = env.transient_buffer_typed(
-            rdg,
-            buf::VSM_CLUSTER_CANDIDATES,
-            GpuSceneCache::MAX_CLUSTERS as u64,
-        )?;
-        (
-            candidates.id,
-            candidates.address,
-            GpuSceneCache::MAX_CLUSTERS as u32,
-        )
-    };
-    let has_voxels = !check && scene.has_voxel_bricks();
-    let (near_bricks, far_bricks) = if has_voxels {
-        let cap = GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u64;
-        (
-            Some(env.transient_buffer_typed(rdg, buf::VSM_NEAR_BRICKS, cap)?),
-            Some(env.transient_buffer_typed(rdg, buf::VSM_FAR_BRICKS, cap)?),
-        )
-    } else {
-        (None, None)
-    };
-    let limit = env.config.page_budgets.shadow_job_limit;
-    let cull = ShadowCullPush {
-        camera_bda: fb.camera_buf.device_address,
-        instances_bda: scene.world.instances_gpu_buf.device_address,
-        skin_mats_bda: fb.skins_gpu_buf.device_address,
-        shadow_near_buf_bda: near_clusters.map_or(0, |b| b.address),
-        shadow_far_buf_bda: far_clusters.map_or(0, |b| b.address),
-        shadow_near_bricks_bda: near_bricks.map_or(0, |b| b.address),
-        shadow_far_bricks_bda: far_bricks.map_or(0, |b| b.address),
-        cluster_args_bda: fb.cluster_args_buf.device_address,
-        frame_bda: fb.vsm_frame_buf.device_address,
-        mapping_bda: vsm.mapping_buf.device_address,
-        work_count,
-        max_shadow_clusters: limit.min(GpuSceneCache::MAX_SHADOW_CLUSTERS as u32),
-        max_shadow_brick_jobs: if scene.has_voxel_bricks() {
-            limit.min(GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u32)
-        } else {
-            0
-        },
-        retry: u32::from(retry),
-        tags_bda: vsm.tags_buf.device_address,
-        stats_bda: fb.feedback_buf.device_address,
-        wanted_bda: vsm.wanted_buf.device_address,
-        work_bda,
-    };
-    let mut buffers = vec![(args, Update), (stats, Update)];
-    if check {
-        buffers.push((mapping, Update));
-        buffers.push((rdg.track_buffer(vsm.tags_buf.handle), Update));
+    let has_voxels = scene.has_voxel_bricks();
+    let mut cull =
+        ShadowCullPush::for_stage(stage, env.config.page_budgets.shadow_job_limit, has_voxels);
+    cull.cluster_args_bda = fb.cluster_args_buf.device_address;
+    cull.mapping_bda = vsm.mapping_buf.device_address;
+    cull.stats_bda = fb.feedback_buf.device_address;
+    cull.work_count = scene.world.active_dag_instance_count;
+    let retry = cull.retry != 0;
+    if matches!(stage, Vsm::Check | Vsm::CheckRetry) {
+        cull.tags_bda = vsm.tags_buf.device_address;
+        let buffers = vec![
+            (args, Update),
+            (stats, Update),
+            (ctx.mapping, Update),
+            (ctx.tags, Update),
+        ];
         rdg.add_system(
             if retry {
                 "ShadowCheckRootCut"
@@ -341,24 +301,60 @@ pub(super) fn resolve(
         );
         return Ok(());
     }
-    let (near_clusters, far_clusters) = (near_clusters.unwrap(), far_clusters.unwrap());
+
+    cull.camera_bda = fb.camera_buf.device_address;
+    cull.instances_bda = scene.world.instances_gpu_buf.device_address;
+    cull.skin_mats_bda = fb.skins_gpu_buf.device_address;
+    cull.frame_bda = fb.vsm_frame_buf.device_address;
+    cull.wanted_bda = vsm.wanted_buf.device_address;
+    let work_id = if retry {
+        cull.work_bda = fb.dag_indices_buf.device_address;
+        rdg.track_buffer(fb.dag_indices_buf.handle)
+    } else {
+        let candidates = env.transient_buffer_typed(
+            rdg,
+            buf::VSM_CLUSTER_CANDIDATES,
+            GpuSceneCache::MAX_CLUSTERS as u64,
+        )?;
+        cull.work_count = GpuSceneCache::MAX_CLUSTERS as u32;
+        cull.work_bda = candidates.address;
+        candidates.id
+    };
+    // A retry keeps the untruncated cascade, so its lists must remain live.
     let list_access = if retry { Update } else { Write };
+    let capacity = GpuSceneCache::MAX_SHADOW_CLUSTERS as u64;
+    let near = env.transient_buffer_typed(rdg, buf::VSM_NEAR_TRIANGLES, capacity)?;
+    let far = env.transient_buffer_typed(rdg, buf::VSM_FAR_TRIANGLES, capacity)?;
+    cull.shadow_near_buf_bda = near.address;
+    cull.shadow_far_buf_bda = far.address;
+    let mut buffers = Vec::with_capacity(16);
     buffers.extend([
+        (args, Update),
+        (stats, Update),
+        (ctx.camera, Read),
+        (ctx.frame, Read),
         (rdg.track_buffer(scene.world.instances_gpu_buf.handle), Read),
         (work_id, Read),
-        (rdg.track_buffer(vsm.wanted_buf.handle), Read),
+        (ctx.wanted, Read),
         (rdg.track_buffer(fb.skins_gpu_buf.handle), Read),
-        (rdg.track_buffer(scene.world.material_table_buf.handle), Read),
-        (mapping, Read),
-        (near_clusters.id, list_access),
-        (far_clusters.id, list_access),
+        (
+            rdg.track_buffer(scene.world.material_table_buf.handle),
+            Read,
+        ),
+        (ctx.mapping, Read),
+        (near.id, list_access),
+        (far.id, list_access),
+        (rdg.track_buffer(fb.geom_feedback_buf.handle), Update),
+        (rdg.track_buffer(fb.geom_page_used_bits_buf.handle), Update),
     ]);
-    if let (Some(nb), Some(fb_bricks)) = (near_bricks, far_bricks) {
-        buffers.push((nb.id, list_access));
-        buffers.push((fb_bricks.id, list_access));
+    if has_voxels {
+        let capacity = GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u64;
+        let near = env.transient_buffer_typed(rdg, buf::VSM_NEAR_BRICKS, capacity)?;
+        let far = env.transient_buffer_typed(rdg, buf::VSM_FAR_BRICKS, capacity)?;
+        cull.shadow_near_bricks_bda = near.address;
+        cull.shadow_far_bricks_bda = far.address;
+        buffers.extend([(near.id, list_access), (far.id, list_access)]);
     }
-    buffers.push((rdg.track_buffer(fb.geom_feedback_buf.handle), Update));
-    buffers.push((rdg.track_buffer(fb.geom_page_used_bits_buf.handle), Update));
     let (name, pipeline, word) = if retry {
         (
             "ShadowRetryRootCut",
@@ -385,4 +381,28 @@ pub(super) fn resolve(
         false,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_passes_validate_voxel_jobs_even_without_binding_output_lists() {
+        for (producer, check) in [(Vsm::Cull, Vsm::Check), (Vsm::Retry, Vsm::CheckRetry)] {
+            for limit in [17, u32::MAX] {
+                let emit = ShadowCullPush::for_stage(&producer, limit, true);
+                let validate = ShadowCullPush::for_stage(&check, limit, true);
+                assert!(validate.max_shadow_brick_jobs > 0);
+                assert_eq!(validate.max_shadow_brick_jobs, emit.max_shadow_brick_jobs);
+                assert_eq!(validate.max_shadow_clusters, emit.max_shadow_clusters);
+                assert_eq!(validate.retry, emit.retry);
+                assert_eq!(validate.shadow_near_bricks_bda, 0);
+                assert_eq!(validate.shadow_far_bricks_bda, 0);
+            }
+            let without_bricks = ShadowCullPush::for_stage(&check, 17, false);
+            assert_eq!(without_bricks.max_shadow_brick_jobs, 0);
+            assert_eq!(without_bricks.max_shadow_clusters, 17);
+        }
+    }
 }

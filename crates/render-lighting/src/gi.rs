@@ -1,8 +1,8 @@
 //! Directional screen gather. Placement, visibility, filtering and
 //! integration are independent graph nodes and have separate timings.
-use crate::dispatch::dispatch_groups;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
+use engine_render_core::dispatch::dispatch_groups;
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DirectionalCache, DispatchSize,
@@ -60,6 +60,11 @@ const _: () = assert!(PROBE_SPACING == 16 && RAYS == 64);
 #[derive(Clone, Copy)]
 pub(crate) struct ScreenBrdf(pub(crate) ComputeBuffer);
 
+impl engine_render_core::BlackboardSlot for ScreenBrdf {
+    type Product = engine_render_core::prod::GiSeeds;
+    type Value = Self;
+}
+
 #[derive(Clone, Copy)]
 struct GiResources {
     seeds: ScreenProbeSeeds,
@@ -72,6 +77,11 @@ struct GiResources {
     bounces: ComputeBuffer,
     shade_jobs: ComputeBuffer,
     rays: ComputeBuffer,
+}
+
+impl engine_render_core::BlackboardSlot for GiResources {
+    type Product = engine_render_core::prod::GiResources;
+    type Value = Self;
 }
 
 #[derive(Clone, Copy)]
@@ -161,7 +171,7 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
         16 + jobs * lighting_stride::GI_SHADE_JOB,
     )?;
     let rays = env.transient_buffer_typed(rdg, engine_render_core::buf::GI_RAY_LIGHTS, jobs)?;
-    bb.insert_custom(GiResources {
+    bb.insert_slot::<GiResources>(GiResources {
         seeds: ScreenProbeSeeds { samples, count },
         brdf,
         atlas,
@@ -223,9 +233,7 @@ impl RenderSystem for Gi12 {
             bounces,
             shade_jobs,
             rays,
-        } = *bb
-            .get_custom::<GiResources>()
-            .context("missing GiResources from GiPrepare")?;
+        } = *bb.require_slot::<GiResources>()?;
         let ScreenProbeSeeds {
             samples: probes,
             count,
@@ -266,7 +274,7 @@ impl RenderSystem for Gi12 {
             phase: 0,
         };
         let mut images = vec![];
-        let mut buffers = vec![];
+        let mut buffers = vec![(rdg.track_buffer(fb.camera_buf.handle), Read)];
         let ray_query = matches!(self, Trace | Bounce) && pc.tlas != 0;
         if matches!(self, Place | Mark | ProjectBrdf | Trace | Bounce | Resolve) {
             if !matches!(self, Place | Mark) {
@@ -279,7 +287,10 @@ impl RenderSystem for Gi12 {
             buffers.push((rdg.track_buffer(t.vis64_buf.handle), Read));
             buffers.push((rdg.track_buffer(t.surface_buf.handle), Read));
             if !ray_query {
-                buffers.push((rdg.track_buffer(scene.world.material_table_buf.handle), Read));
+                buffers.push((
+                    rdg.track_buffer(scene.world.material_table_buf.handle),
+                    Read,
+                ));
             }
         }
         if matches!(
@@ -344,7 +355,7 @@ impl RenderSystem for Gi12 {
                     buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
                 }
                 bb.insert_slot::<ScreenProbeSeeds>(seeds);
-                bb.insert_custom(ScreenBrdf(brdf));
+                bb.insert_slot::<ScreenBrdf>(ScreenBrdf(brdf));
                 (
                     "GiProjectBrdf",
                     pipes.gi_brdf,
@@ -368,7 +379,7 @@ impl RenderSystem for Gi12 {
                     buffers.push((c.id, Read));
                 }
                 let is_bounce = matches!(self, Bounce);
-                if is_bounce {
+                if is_bounce && ray_query {
                     let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
                     pc.sky = rdg.image_info(sky.prefilter).sampled_slot;
                     images.push(Image::all(sky.prefilter, Usage::ShaderSampledRead));
@@ -417,6 +428,9 @@ impl RenderSystem for Gi12 {
                     let mut shade_imgs = Vec::new();
                     env.read_clouds(bb, &mut shade_imgs);
                     let mut shade_bufs = vec![
+                        (rdg.track_buffer(fb.camera_buf.handle), Read),
+                        (rdg.track_buffer(fb.atmosphere_buf.handle), Read),
+                        crate::sky_sh_read(env, rdg, bb)?,
                         (shade_jobs.id, Read),
                         (rays.id, Both),
                         (
@@ -495,6 +509,10 @@ impl RenderSystem for Gi12 {
             }
             Resolve => {
                 if let Some(c) = cache {
+                    // Only a WorldCache populated by hardware rays can include sky misses.
+                    if pc.tlas != 0 {
+                        buffers.push(crate::sky_sh_read(env, rdg, bb)?);
+                    }
                     buffers.push((c.id, Read));
                 }
                 buffers.extend([(probes.id, Read), (scratch.id, Read)]);

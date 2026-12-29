@@ -1,6 +1,6 @@
 //! UE 5.10 / 6.0-aligned 3-state World Partition streaming (`Unloaded / Loaded / Activated`).
 //!
-//! Spatial cells exclusively manage residency, async I/O staging, O(1) activation toggles,
+//! Spatial cells exclusively manage residency, async I/O staging, zero-I/O warm transitions,
 //! `FastGeoPage` mounting, and HLOD distant representation selection. Simulation module
 //! activation (Physics, UAF, Mover, AI) is completely decoupled from `World::stream`.
 
@@ -9,17 +9,50 @@ mod build;
 mod stream;
 use crate::streaming::{CellCounts, CellRows, StreamView, Transition};
 
+type LayerRows = std::iter::Enumerate<std::vec::IntoIter<EntitySpawnDesc>>;
+
+// Preserve per-layer slot indices while sharing the input buffers between the
+// synchronous and staged publishers. Runtime rows share detail blocks.
+struct SourceRows {
+    detail: LayerRows,
+    runtime: LayerRows,
+    shared: LayerRows,
+}
+
+impl SourceRows {
+    fn new(rows: CellRows, delta: Option<&crate::ChunkDelta>) -> Self {
+        let runtime: Vec<_> = delta
+            .into_iter()
+            .flat_map(|d| &d.runtime_entities)
+            .map(|rt| rt.desc.clone())
+            .collect();
+        Self {
+            detail: rows.detail.into_iter().enumerate(),
+            runtime: runtime.into_iter().enumerate(),
+            shared: rows.shared.into_iter().enumerate(),
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.detail.len() + self.runtime.len() + self.shared.len()
+    }
+}
+
+impl Iterator for SourceRows {
+    type Item = ((Layer, usize), EntitySpawnDesc);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.detail
+            .next()
+            .map(|(i, d)| ((Layer::Detail, i), d))
+            .or_else(|| self.runtime.next().map(|(i, d)| ((Layer::Runtime, i), d)))
+            .or_else(|| self.shared.next().map(|(i, d)| ((Layer::Shared, i), d)))
+    }
+}
+
 impl CellCounts {
     fn blocks(self) -> usize {
         self.detail.div_ceil(BLOCK_ENTITY_CAPACITY) + self.shared.div_ceil(BLOCK_ENTITY_CAPACITY)
-    }
-    // Original indices are stable within a layer, including after actor promotions.
-    fn slot(self, i: usize) -> (Layer, usize) {
-        if i < self.detail {
-            (Layer::Detail, i)
-        } else {
-            (Layer::Shared, i - self.detail)
-        }
     }
     // Physical rows are dense and exclude actors that already left the cell.
     fn location(self, i: usize) -> (usize, usize) {
@@ -44,13 +77,12 @@ enum Retire {
 #[derive(Default)]
 pub(super) struct WorldPartition {
     pub(super) blueprints: HashMap<IVec3, ChunkSource>,
-    // Authored slot -> live actor promoted out of its original layer.
+    // Authored or runtime-delta slot -> live actor promoted out of its original layer.
     pub(super) promoted: HashMap<IVec3, HashMap<(Layer, usize), EntityId>>,
     stream_index: crate::streaming::StreamIndex,
     stream_queue: StreamQueue,
     changes: Vec<Transition>,
-    /// Reusable sorted `(z, x)` unready cell list for zero-alloc HLOD handoff queries.
-    unready_scratch: Vec<(i32, i32, i32)>,
+    frame_sources: Vec<crate::StreamingSource>,
     representations: Option<crate::RepresentationIndex>,
     building: Option<build::Build>,
     last_stream_hash: Option<u64>,
@@ -101,6 +133,12 @@ impl World {
             origins.iter().all(|p| p.is_finite()),
             "non-finite streaming anchor origin"
         );
+        if self
+            .resource::<SimulationOrigins>()
+            .is_some_and(|res| res.0 == origins)
+        {
+            return Ok(());
+        }
         if let Some(res) = self.resource_mut::<SimulationOrigins>() {
             res.0.clear();
             res.0.extend_from_slice(origins);
@@ -126,6 +164,12 @@ impl World {
                     && s.sector_half_angle_rad >= 0.0,
                 "invalid StreamingSource"
             );
+        }
+        if self
+            .resource::<StreamingSources>()
+            .is_some_and(|res| res.0 == sources)
+        {
+            return Ok(());
         }
         if let Some(res) = self.resource_mut::<StreamingSources>() {
             res.0.clear();
@@ -158,7 +202,6 @@ impl World {
     pub fn unload_chunk(&mut self, coord: IVec3) {
         self.partition.stream_index.reset(coord);
         self.retire_blocks(coord, Retire::All);
-        self.unmount_fast_geo_page(coord, 0);
         self.cancel_build(coord);
         self.partition.stream_queue.cancel(coord);
         self.partition.bump_structural_epoch();
@@ -166,9 +209,27 @@ impl World {
 
     fn retire_blocks(&mut self, coord: IVec3, scope: Retire) {
         self.unmount_fast_geo_page(coord, 0);
-        let Some(mut chunk) = self.spatial.chunks.remove(&coord) else {
+        let Some(chunk) = self.spatial.chunks.get(&coord) else {
             return;
         };
+        // Hooks may inspect neighbors and enqueue cascades. Read the old chunk as
+        // one snapshot and execute deferred mutations only after page retirement.
+        let tick = self.components.changes.advance();
+        let blocks = chunk.blocks.iter().filter_map(|&bid| {
+            let owner = self.spatial.arena.header(bid).archetype_id;
+            let authored = matches!(owner, AUTHORED | SHARED);
+            if !authored && matches!(scope, Retire::Authored) {
+                return None;
+            }
+            Some((
+                authored,
+                block_soa::ids(self.spatial.arena.block_bytes(bid)),
+            ))
+        });
+        let queue = self.collect_cell_remove_hooks(coord, blocks, tick);
+        self.begin_structural_scope();
+        self.events.enqueue_hooks(queue);
+        let mut chunk = self.spatial.take_chunk(coord);
         let was_activated = chunk.residency == ChunkResidency::Activated;
         chunk.staged_fast_geo = None;
         self.components.retire_cell(coord, &mut self.registry);
@@ -192,14 +253,21 @@ impl World {
             chunk.residency = ChunkResidency::Unloaded;
             self.spatial.chunks.insert(coord, chunk);
         }
+        self.end_structural_scope();
     }
 
     pub fn register_chunk_blueprint(&mut self, bp: ChunkBlueprint) {
-        self.register_source(bp.coord, ChunkSource::Memory(std::sync::Arc::new(bp)));
+        self.register_source(bp.coord, ChunkSource::from_memory(bp));
     }
 
-    pub fn register_chunk_file(&mut self, coord: IVec3, file: std::path::PathBuf) {
-        self.register_source(coord, ChunkSource::File(file));
+    pub fn register_chunk_file(
+        &mut self,
+        coord: IVec3,
+        file: std::path::PathBuf,
+        info: Option<crate::CellFileInfo>,
+    ) -> Result<()> {
+        self.register_source(coord, ChunkSource::from_file(file, info)?);
+        Ok(())
     }
 
     fn register_source(&mut self, coord: IVec3, source: ChunkSource) {
@@ -286,98 +354,84 @@ impl World {
         self.stream(primary_src, budget_frame, primary_view, dt, &extra_views)
     }
 
-    /// O(1) toggle between `Loaded` (staged hidden) and `Activated` (live in world).
-    /// Performs zero disk I/O, zero entity allocation, and never activates simulation tags.
+    /// Zero-I/O toggle between `Loaded` (staged hidden) and `Activated` (live in world).
+    /// No respawn. Residency hooks and revoking active simulation masks still touch each authored row.
     fn toggle_residency(&mut self, coord: IVec3, desired: ChunkResidency) {
-        let prev = self
-            .spatial
-            .chunks
-            .get(&coord)
-            .map_or(ChunkResidency::Unloaded, |c| c.residency);
-        let chunk = self.ensure_chunk(coord, desired);
-        chunk.residency = desired;
+        let (prev, chunk) = self.spatial.set_residency(coord, desired);
         if prev == desired {
             return;
         }
-        let staged_fg = chunk.staged_fast_geo.clone();
-        if desired == ChunkResidency::Activated {
-            if let Some(page) = staged_fg {
+        let activated = desired == ChunkResidency::Activated;
+        if activated {
+            if let Some(page) = chunk.staged_fast_geo.clone() {
                 self.mount_fast_geo_page(page);
             }
-            let mut entered_ids = Vec::new();
-            let chunk = &self.spatial.chunks[&coord];
-            for &bid in &chunk.blocks {
-                let owner = self.spatial.arena.header(bid).archetype_id;
-                if !matches!(owner, AUTHORED | SHARED) {
-                    continue;
-                }
-                let bytes = self.spatial.arena.block_bytes(bid);
-                entered_ids.extend_from_slice(block_soa::ids(bytes));
-            }
-            if !entered_ids.is_empty() {
-                self.emit_residency_batch(&entered_ids, true);
-            } else {
-                self.events.residency_epoch = self.events.residency_epoch.wrapping_add(1);
-            }
-        } else if desired == ChunkResidency::Loaded {
+        } else {
             self.unmount_fast_geo_page(coord, 0);
-            let mut exited_ids = Vec::new();
-            let mut physics_exited = Vec::new();
-            let chunk = &self.spatial.chunks[&coord];
-            for &bid in &chunk.blocks {
-                let owner = self.spatial.arena.header(bid).archetype_id;
-                if !matches!(owner, AUTHORED | SHARED) {
+            for &bid in &self.spatial.chunks[&coord].blocks {
+                if !matches!(
+                    self.spatial.arena.header(bid).archetype_id,
+                    AUTHORED | SHARED
+                ) {
                     continue;
                 }
                 let bytes = self.spatial.arena.block_metadata_mut(bid);
-                let (ids, tags_col) = block_soa::ids_and_tags_mut(bytes);
-                for (&id, tags) in ids.iter().zip(tags_col.iter_mut()) {
-                    // Leaving Activated revokes eligibility for all simulation modules immediately.
-                    self.components.set_active(
-                        &mut self.registry.locations[id.index as usize],
-                        SystemActivity::NONE,
-                    );
-                    if tags.contains(EntityTags::PHYSICS_ACTIVE) {
-                        tags.remove(EntityTags::PHYSICS_ACTIVE);
-                        physics_exited.push(id);
-                    }
-                    tags.remove(EntityTags::UAF_ACTIVE);
-                    exited_ids.push(id);
-                }
-            }
-            if !physics_exited.is_empty() {
-                self.emit_physics_activity_batch(&physics_exited, false);
-            }
-            if !exited_ids.is_empty() {
-                self.emit_residency_batch(&exited_ids, false);
-            } else {
-                self.events.residency_epoch = self.events.residency_epoch.wrapping_add(1);
+                let (ids, tags) = block_soa::ids_and_tags_mut(bytes);
+                let registry = &mut self.registry;
+                let components = &mut self.components;
+                self.messages
+                    .send_batch(ids.iter().zip(tags).filter_map(|(&entity, tags)| {
+                        let loc = &mut registry.locations[entity.index as usize];
+                        if loc.activity().any() {
+                            components.set_active(loc, SystemActivity::NONE);
+                        }
+                        let active = tags.contains(EntityTags::PHYSICS_ACTIVE);
+                        tags.remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
+                        active.then_some(crate::PhysicsActivityEvent {
+                            entity,
+                            active: false,
+                        })
+                    }));
             }
         }
+        self.notify_residency(coord, activated);
+    }
+
+    fn notify_residency(&mut self, coord: IVec3, activated: bool) {
+        let arena = &self.spatial.arena;
+        let ids = self.spatial.chunks[&coord]
+            .blocks
+            .iter()
+            .filter(|&&bid| matches!(arena.header(bid).archetype_id, AUTHORED | SHARED))
+            .flat_map(|&bid| block_soa::ids(arena.block_bytes(bid)).iter().copied());
+        self.events
+            .emit_residency_batch(&mut self.messages, ids, activated);
     }
 
     fn spawn_count(&self, coord: IVec3, total: CellCounts) -> CellCounts {
         let mut count = total;
         let promoted = self.partition.promoted.get(&coord);
+        let delta = self.persistence.chunk_delta(coord);
+        let runtime_len = delta.map_or(0, |d| d.runtime_entities.len());
+        count.detail += runtime_len;
         if let Some(slots) = promoted {
             for (&(layer, index), &id) in slots {
                 if self.is_alive(id) {
                     if layer == Layer::Shared && index < total.shared {
                         count.shared -= 1;
                     }
-                    if layer == Layer::Detail && index < total.detail {
+                    if (layer == Layer::Detail && index < total.detail)
+                        || (layer == Layer::Runtime && index < runtime_len)
+                    {
                         count.detail -= 1;
                     }
                 }
             }
         }
-        if let Some(delta) = self.persistence.chunk_delta(coord) {
+        if let Some(delta) = delta {
             for &key in &delta.destroyed_slots {
                 let idx = key.index as usize;
-                let layer = match key.layer {
-                    crate::AuthoredLayerKind::Detail => Layer::Detail,
-                    crate::AuthoredLayerKind::Shared => Layer::Shared,
-                };
+                let layer = Layer::from_source(key.layer as u8);
                 if promoted
                     .and_then(|s| s.get(&(layer, idx)))
                     .is_some_and(|&id| self.is_alive(id))
@@ -391,7 +445,6 @@ impl World {
                     count.detail = count.detail.saturating_sub(1);
                 }
             }
-            count.detail += delta.runtime_entities.len();
         }
         count
     }
@@ -433,9 +486,11 @@ impl World {
         {
             return false;
         }
-        if !self.persistence.is_empty() {
+        if !self.persistence.is_empty()
+            && let Some(layer) = crate::AuthoredLayerKind::from_u8(slot.0 as u8)
+        {
             let key = crate::AuthoredSlotKey {
-                layer: slot.0.kind(),
+                layer,
                 index: slot.1 as u32,
             };
             if self.persistence.is_destroyed(coord, key) {
@@ -464,55 +519,67 @@ impl World {
         budget: Option<std::time::Instant>,
     ) -> Result<bool> {
         let Transition { coord, .. } = change;
-        let rows = if let Some(start) = budget {
-            let staging = self
-                .partition
-                .building
-                .as_ref()
-                .is_some_and(|b| b.change.coord == coord);
-            if !staging {
-                let Some(total) = self.partition.stream_queue.ready(coord) else {
-                    return Ok(false);
+        let staging = self
+            .partition
+            .building
+            .as_ref()
+            .is_some_and(|b| b.change.coord == coord);
+        if !staging {
+            if budget.is_none() {
+                let pending = self.partition.stream_queue.finish_pending(coord)?;
+                let (rows, receipt) = match pending {
+                    Some((rows, receipt)) => (rows, Some(receipt)),
+                    None => (
+                        self.partition.blueprints[&coord].read_on(coord, None)?,
+                        None,
+                    ),
                 };
-                let count = self.spawn_count(coord, total);
-                let len = count.total();
-                if !self.has_room(coord, count.blocks()) {
-                    return Ok(false);
-                }
-                let large = len > self.config.max_spawns_per_frame.min(256);
-                if large && self.partition.building.is_some()
-                    || !large
-                        && stats.committed_entities as usize + len
-                            > self.config.max_spawns_per_frame
-                {
-                    return Ok(false);
-                }
-                let (rows, receipt) = self.partition.stream_queue.take(coord)?;
-                if large {
-                    self.partition.building =
-                        Some(build::Build::new(self, change, rows, count, receipt)?);
-                } else {
-                    self.publish_rows(change, rows, stats)?;
+                anyhow::ensure!(
+                    self.has_room(coord, self.spawn_count(coord, rows.counts()).blocks()),
+                    "no space for chunk {coord:?}"
+                );
+                self.publish_rows(change, rows, stats)?;
+                if let Some(receipt) = receipt {
                     receipt.finish("CellPublished", self.partition.stream_queue.frame);
-                    return Ok(true);
                 }
+                return Ok(true);
             }
-            let mut building = self.partition.building.take().unwrap();
-            building.change.desired = change.desired;
-            if !building.step(self, stats, start) {
-                self.partition.building = Some(building);
+            let Some(total) = self.partition.stream_queue.ready(coord) else {
+                return Ok(false);
+            };
+            let count = self.spawn_count(coord, total);
+            let len = count.total();
+            let large = len > self.config.max_spawns_per_frame.min(256);
+            if !self.has_room(coord, count.blocks())
+                || large && self.partition.building.is_some()
+                || !large
+                    && stats.committed_entities as usize + len > self.config.max_spawns_per_frame
+            {
                 return Ok(false);
             }
-            building.publish(self);
-            return Ok(true);
-        } else {
-            self.partition.blueprints[&coord].read_on(coord, None)?
-        };
-        anyhow::ensure!(
-            self.has_room(coord, self.spawn_count(coord, rows.counts()).blocks()),
-            "no space for chunk {coord:?}"
-        );
-        self.publish_rows(change, rows, stats)?;
+            let (rows, receipt) = self
+                .partition
+                .stream_queue
+                .finish_pending(coord)?
+                .expect("ready cell");
+            if !large {
+                self.publish_rows(change, rows, stats)?;
+                receipt.finish("CellPublished", self.partition.stream_queue.frame);
+                return Ok(true);
+            }
+            self.partition.building = Some(build::Build::new(self, change, rows, count, receipt)?);
+        }
+        let mut building = self.partition.building.take().unwrap();
+        building.change.desired = change.desired;
+        if !building.step(self, stats, budget) {
+            if budget.is_none() {
+                building.cancel(self);
+                anyhow::bail!("no space to publish chunk {coord:?}");
+            }
+            self.partition.building = Some(building);
+            return Ok(false);
+        }
+        building.publish(self);
         Ok(true)
     }
 }

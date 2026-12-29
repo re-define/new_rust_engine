@@ -37,7 +37,7 @@ impl SnapshotExtensions {
 
     /// Insert or replace a typed immutable frame payload `T`.
     pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) {
-        self.entries.insert(TypeId::of::<T>(), Arc::new(value));
+        self.insert_arc(Arc::new(value));
     }
 
     /// Insert a pre-wrapped `Arc<T>` payload without extra allocation.
@@ -48,16 +48,18 @@ impl SnapshotExtensions {
     /// Borrow a typed immutable payload if extracted this frame.
     #[inline]
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.entries
-            .get(&TypeId::of::<T>())
-            .and_then(|arc| arc.downcast_ref::<T>())
+        self.entries.get(&TypeId::of::<T>()).map(|arc| {
+            arc.downcast_ref::<T>()
+                .expect("snapshot packet type must match its key")
+        })
     }
 
     /// Remove and return the `Arc<T>` payload if present.
     pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
-        self.entries
-            .remove(&TypeId::of::<T>())
-            .and_then(|arc| arc.downcast::<T>().ok())
+        self.entries.remove(&TypeId::of::<T>()).map(|arc| {
+            arc.downcast::<T>()
+                .expect("snapshot packet type must match its key")
+        })
     }
 
     #[inline]
@@ -78,4 +80,20 @@ impl SnapshotExtensions {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+}
+
+#[test]
+fn replacing_a_packet_preserves_the_in_flight_snapshot() {
+    let packet = Arc::new(DynamicLightPacket(vec![DynamicPointLight::default()]));
+    let mut next = SnapshotExtensions::new();
+    next.insert_arc(packet.clone());
+    let mut in_flight = next.clone();
+    next.insert(DynamicLightPacket::default());
+    assert!(next.get::<DynamicLightPacket>().unwrap().0.is_empty());
+    assert!(Arc::ptr_eq(
+        &in_flight.remove::<DynamicLightPacket>().unwrap(),
+        &packet
+    ));
+    assert!(in_flight.is_empty());
+    assert!(next.contains::<DynamicLightPacket>());
 }

@@ -25,7 +25,7 @@ mod validation;
 pub mod vulkan_interop;
 
 pub use engine_rhi::*;
-pub use ray_tracing::{KhrBlas, KhrBlasInput};
+pub use ray_tracing::{KhrBlas, KhrBlasIndices, KhrBlasTemplate};
 pub use validation::{ResourceFrame, ResourceSite, ResourceValidation, ValidationStats};
 
 pub use commands::{SecondaryRecorder, VulkanImmediateEncoder, WorkerCommandPools};
@@ -38,8 +38,8 @@ pub use profiler::{
     GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuProfiler, GpuQueue,
 };
 pub use resources::{
-    BindlessHeap, DeferredDeletionQueue, DeletionStats, GpuBuffer, GpuImage,
-    StagingAllocation, StagingRingBuffer, TransientBuffer, TransientImage, TransientMemoryHeap,
+    BindlessHeap, DeferredDeletionQueue, DeletionStats, GpuBuffer, GpuImage, StagingAllocation,
+    StagingRingBuffer, TransientBuffer, TransientImage, TransientMemoryHeap,
 };
 pub use rhi_thread::{RhiStats, RhiThread, record_parallel_secondary_slice};
 pub use swapchain::VulkanSwapchain;

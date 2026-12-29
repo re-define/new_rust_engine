@@ -14,10 +14,7 @@ impl RenderSystemGraph {
         self.transient_lifetimes_for(false)
     }
 
-    pub fn transient_lifetimes_for(
-        &self,
-        extend_lifetimes: bool,
-    ) -> Result<TransientLifetimePlan> {
+    pub fn transient_lifetimes_for(&self, extend_lifetimes: bool) -> Result<TransientLifetimePlan> {
         let plan = self.graph.plan()?;
         Ok((*self.cached_lifetime_plan(&plan.order, extend_lifetimes)).clone())
     }

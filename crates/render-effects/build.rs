@@ -1,4 +1,4 @@
-use engine_shader_build::{ShaderTarget, compile_crate_shaders_with_vfx_struct_checks};
+use engine_shader_build::{ShaderTarget, compile_crate_shaders};
 
 fn main() {
     let targets = [
@@ -9,30 +9,58 @@ fn main() {
         ShaderTarget::cs_entry("restir_reflections", "effects/reflections", "cs_resampled"),
         ShaderTarget::cs_entry("reflections_classify", "effects/reflections", "cs_classify"),
         ShaderTarget::cs("effects/transmission"),
-        ShaderTarget::cs_entry("transmission_classify", "effects/transmission", "cs_classify"),
-        ShaderTarget::cs_entry("reflections_composite", "effects/reflections", "cs_composite"),
+        ShaderTarget::cs_entry(
+            "transmission_classify",
+            "effects/transmission",
+            "cs_classify",
+        ),
+        ShaderTarget::cs_entry(
+            "reflections_composite",
+            "effects/reflections",
+            "cs_composite",
+        ),
         ShaderTarget::cs("effects/sky_effects"),
-        ShaderTarget::cs_entry("reflections_rt_trace", "effects/reflections_rt_trace", "cs_trace"),
+        ShaderTarget::cs_entry(
+            "reflections_rt_trace",
+            "effects/reflections_rt_trace",
+            "cs_trace",
+        ),
         ShaderTarget::cs_entry(
             "restir_reflections_rt_trace",
             "effects/reflections_rt_trace",
             "cs_trace_resampled",
         ),
-        ShaderTarget::cs_entry("reflections_rt_shade", "effects/reflections_rt_shade", "cs_shade"),
+        ShaderTarget::cs_entry(
+            "reflections_rt_shade",
+            "effects/reflections_rt_shade",
+            "cs_shade",
+        ),
         ShaderTarget::cs_entry("transmission_rt", "effects/transmission", "cs_compacted")
             .define("USE_RAY_QUERY", "1"),
         // UE6 Niagara GPU VFX Compute & Hardware HDR Rasterization
         ShaderTarget::cs_entry("niagara_reset", "effects/niagara_sim", "cs_reset"),
         ShaderTarget::cs_entry("niagara_spawn", "effects/niagara_sim", "cs_spawn"),
-        ShaderTarget::cs_entry("niagara_clear_indirect", "effects/niagara_sim", "cs_clear_indirect"),
+        ShaderTarget::cs_entry(
+            "niagara_clear_indirect",
+            "effects/niagara_sim",
+            "cs_clear_indirect",
+        ),
         ShaderTarget::cs_entry(
             "niagara_finalize_sim_args",
             "effects/niagara_sim",
             "cs_finalize_sim_args",
         ),
         ShaderTarget::cs_entry("niagara_simulate", "effects/niagara_sim", "cs_simulate"),
-        ShaderTarget::cs_entry("niagara_alpha_prefix", "effects/niagara_sim", "cs_alpha_prefix"),
-        ShaderTarget::cs_entry("niagara_alpha_scatter", "effects/niagara_sim", "cs_alpha_scatter"),
+        ShaderTarget::cs_entry(
+            "niagara_alpha_prefix",
+            "effects/niagara_sim",
+            "cs_alpha_prefix",
+        ),
+        ShaderTarget::cs_entry(
+            "niagara_alpha_scatter",
+            "effects/niagara_sim",
+            "cs_alpha_scatter",
+        ),
         ShaderTarget::raster(
             "NIAGARA_SPRITE_VERT",
             "effects/niagara_render",
@@ -66,5 +94,5 @@ fn main() {
             &[],
         ),
     ];
-    compile_crate_shaders_with_vfx_struct_checks(&targets);
+    compile_crate_shaders(&targets);
 }

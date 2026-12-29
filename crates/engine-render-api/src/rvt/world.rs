@@ -40,82 +40,56 @@ impl RvtWorld {
         id
     }
 
-    /// Add a persistent world-space decal/stamp (dirt path, plaza border, moss patch) and dirty its footprint.
+    /// Reserve a slot for either kind of stamp. A static addition also shrinks
+    /// the dynamic ring, so resolve eviction here, never by truncating a packet.
+    fn reserve_stamp(&mut self, vol: RvtVolumeId, stamp: &GpuRvtStamp) {
+        debug_assert!((vol.0 as usize) < self.volumes.len());
+        debug_assert_ne!(stamp_mask(stamp) & (1 << vol.0), 0);
+        if self.static_stamps.len() + self.dynamic_stamps.len() == MAX_STAMPS as usize {
+            // Static stamps occupy at most half the pool.
+            let oldest = self.dynamic_stamps.pop_front().unwrap();
+            self.mark_stamp_dirty(&oldest);
+        }
+        self.mark_stamp_dirty(stamp);
+    }
+
+    fn mark_stamp_dirty(&mut self, stamp: &GpuRvtStamp) {
+        let mask = stamp_mask(stamp);
+        let rect = stamp.world_dirty_rect();
+        for i in 0..self.volumes.len() {
+            if mask & (1 << i) != 0 {
+                self.pending_dirty.push((RvtVolumeId(i as u16), rect));
+            }
+        }
+    }
+
+    /// Add a persistent world-space decal/stamp and dirty its footprint.
     pub fn add_static_stamp(&mut self, vol: RvtVolumeId, stamp: GpuRvtStamp) {
         if self.static_stamps.len() < (MAX_STAMPS as usize / 2) {
-            self.pending_dirty.push((vol, stamp.world_dirty_rect()));
+            self.reserve_stamp(vol, &stamp);
             self.static_stamps.push(stamp);
         }
     }
 
-    /// Add a dynamic interactive stamp (snow footprint, hoof print, crater) in a bounded ring buffer
-    /// and automatically mark overlapping RVT tiles dirty for zero-flicker in-place rebaking.
+    /// Add a dynamic stamp, evicting the oldest dynamic stamp when full.
     pub fn add_dynamic_stamp(&mut self, vol: RvtVolumeId, stamp: GpuRvtStamp) {
-        let cap = (MAX_STAMPS as usize)
-            .saturating_sub(self.static_stamps.len())
-            .max(1);
-        while self.dynamic_stamps.len() >= cap {
-            if let Some(evicted) = self.dynamic_stamps.pop_front() {
-                let rect = evicted.world_dirty_rect();
-                let mask = (evicted.meta[1] + 0.5) as u32;
-                let mut matched = false;
-                for v in 0..self.volumes.len() {
-                    if (mask & (1u32 << (v & 3))) != 0 {
-                        self.pending_dirty.push((RvtVolumeId(v as u16), rect));
-                        matched = true;
-                    }
-                }
-                if !matched {
-                    self.pending_dirty.push((vol, rect));
-                }
-            }
-        }
-        self.pending_dirty.push((vol, stamp.world_dirty_rect()));
+        self.reserve_stamp(vol, &stamp);
         self.dynamic_stamps.push_back(stamp);
     }
 
-    /// Clear all static stamps targeting `vol` (e.g. winter snow blanketing summer dirt decals)
-    /// and dirty their world footprints.
+    /// Clear only the requested volume, preserving any other targets of a shared stamp.
     pub fn clear_static_stamps(&mut self, vol: RvtVolumeId) {
-        let bit = 1u32 << (vol.0 & 3);
-        let mut removed = Vec::new();
-        self.static_stamps.retain(|st| {
-            let mask = (st.meta[1] + 0.5) as u32;
-            if (mask & bit) != 0 {
-                removed.push(st.world_dirty_rect());
-                false
-            } else {
-                true
-            }
-        });
-        for rect in removed {
-            self.pending_dirty.push((vol, rect));
-        }
+        self.static_stamps
+            .retain_mut(clear_target(vol, &mut self.pending_dirty));
     }
 
-    /// Clear all dynamic stamps targeting `vol` (e.g. on season reset) and dirty their footprints
-    /// so snow/trails reset cleanly without disturbing unrelated RVT volumes.
     pub fn clear_dynamic_stamps(&mut self, vol: RvtVolumeId) {
-        if self.dynamic_stamps.is_empty() {
-            return;
-        }
-        let bit = 1u32 << (vol.0 & 3);
-        let mut removed = Vec::new();
-        self.dynamic_stamps.retain(|st| {
-            let mask = (st.meta[1] + 0.5) as u32;
-            if (mask & bit) != 0 {
-                removed.push(st.world_dirty_rect());
-                false
-            } else {
-                true
-            }
-        });
-        for rect in removed {
-            self.pending_dirty.push((vol, rect));
-        }
+        self.dynamic_stamps
+            .retain_mut(clear_target(vol, &mut self.pending_dirty));
     }
 
-    /// Mark all resident tiles in `vol` dirty (e.g. seasonal palette or global top-coat snow shift).
+    /// Refresh baked inputs such as the elevation limits of a palette coating mask.
+    /// The live coverage and tint of this mask are evaluated by the sampler.
     pub fn invalidate_all(&mut self, vol: RvtVolumeId) {
         if !self.pending_full_invalidations.contains(&vol) {
             self.pending_full_invalidations.push(vol);
@@ -168,12 +142,9 @@ impl RvtWorld {
             }
         }
 
-        let mut stamps = Vec::with_capacity(
-            (self.static_stamps.len() + self.dynamic_stamps.len()).min(MAX_STAMPS as usize),
-        );
+        let mut stamps = Vec::with_capacity(self.static_stamps.len() + self.dynamic_stamps.len());
         stamps.extend_from_slice(&self.static_stamps);
-        let rem = (MAX_STAMPS as usize).saturating_sub(stamps.len());
-        stamps.extend(self.dynamic_stamps.iter().copied().take(rem));
+        stamps.extend(self.dynamic_stamps.iter().copied());
 
         RvtFramePacket {
             volumes: self.volumes.clone(),
@@ -182,6 +153,27 @@ impl RvtWorld {
             preloads,
             stamps,
         }
+    }
+}
+
+fn stamp_mask(stamp: &GpuRvtStamp) -> u32 {
+    (stamp.meta[1] + 0.5) as u32
+}
+
+fn clear_target(
+    vol: RvtVolumeId,
+    dirty: &mut Vec<(RvtVolumeId, RvtDirtyRect)>,
+) -> impl FnMut(&mut GpuRvtStamp) -> bool + '_ {
+    let bit = 1u32 << vol.0;
+    move |stamp| {
+        let mask = stamp_mask(stamp);
+        if mask & bit == 0 {
+            return true;
+        }
+        dirty.push((vol, stamp.world_dirty_rect()));
+        let remaining = mask & !bit;
+        stamp.meta[1] = remaining as f32;
+        remaining != 0
     }
 }
 

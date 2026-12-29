@@ -25,6 +25,10 @@ pub(crate) struct Resources {
 }
 
 impl Resources {
+    pub(crate) fn resource<R: Component>(&self) -> Option<&R> {
+        self.get(&TypeId::of::<R>())?.value.downcast_ref()
+    }
+
     #[inline]
     pub(crate) fn contains_key(&self, ty: &TypeId) -> bool {
         self.slots.contains_key(ty)
@@ -154,7 +158,7 @@ impl World {
     /// Read singleton resource `R` without marking it changed.
     #[inline]
     pub fn resource<R: Component>(&self) -> Option<&R> {
-        self.resources.get(&TypeId::of::<R>())?.value.downcast_ref()
+        self.resources.resource()
     }
 
     /// Borrow singleton resource `R` mutably, conservatively advancing its `changed` tick.

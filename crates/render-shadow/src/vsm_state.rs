@@ -1,13 +1,13 @@
-//! Lazy feature-owned VSM shadow resources stored in `FeatureStorage`.
+//! Lazy per-viewport VSM shadow resources and frame-local bindings.
 //!
 //! When hardware ray-traced primary shadows are active, `VsmShadowState` is never
-//! initialized, saving ~118 MiB of GPU VRAM (`vsm_depth_buf`, `vsm_pool`, `shadow_map_far`,
-//! per-frame brick/visibility queues, and page metadata buffers) across all scenes.
+//! initialized. Only the immutable pipeline handles are shared across views.
 
+use crate::pipelines::VsmPipelines;
 use anyhow::Result;
 use engine_render_core::{
-    GpuSystemGraph, MemoryClass, RdgImageId, RenderBlackboard, RenderBuffer, RenderContext,
-    RenderImage,
+    BlackboardSlot, GpuSystemGraph, MemoryClass, RdgBufferId, RdgImageId, RenderBuffer,
+    RenderContext, RenderImage, prod,
 };
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferUsage, Format, ImageAspect, ImageBarrierDesc, ImageLayout,
@@ -15,11 +15,27 @@ use engine_rhi::{
 };
 use std::sync::Arc;
 
-/// Frame-local RDG handles owned privately by `render-shadow` when VSM is active.
-#[derive(Clone, Copy)]
-pub(crate) struct VsmResources {
+/// Bound once by VsmClearMask. The frame graph audits the producer, and
+/// every later VSM stage borrows the same resource and pipeline handles.
+pub(super) struct VsmContext {
+    pub vsm: Arc<VsmShadowState>,
+    pub pipes: Arc<VsmPipelines>,
     pub pool: RdgImageId,
     pub far_map: RdgImageId,
+    pub camera: RdgBufferId,
+    pub frame: RdgBufferId,
+    pub depth: RdgBufferId,
+    pub tags: RdgBufferId,
+    pub mapping: RdgBufferId,
+    pub dirty: RdgBufferId,
+    pub args: RdgBufferId,
+    pub wanted: RdgBufferId,
+    pub dynamic_mask: RdgBufferId,
+}
+
+impl BlackboardSlot for VsmContext {
+    type Product = prod::DynamicMask;
+    type Value = Self;
 }
 
 pub(crate) struct VsmShadowState {
@@ -38,10 +54,10 @@ pub(crate) struct VsmShadowState {
 }
 
 impl VsmShadowState {
-    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
+    fn get(env: &RenderContext) -> Result<Arc<Self>> {
         let scene = env.gpu_scene;
         let rhi = Arc::clone(&scene.shared.rhi);
-        scene.shared.features.get_or_init_with_retire(
+        scene.viewport.features.get_or_init_with_retire(
             || {
                 let buf = |name, size, usage| {
                     scene.create_buffer(
@@ -56,7 +72,8 @@ impl VsmShadowState {
                 let storage_dst = storage | BufferUsage::TRANSFER_DST;
                 let depth_buf = buf("VsmStaticDynamicDepth", 2 * 256 * 128 * 128 * 4, storage)?;
                 let tags_buf = buf("VsmPersistentTags256", 256 * (16 + 8), storage_dst)?;
-                let mapping_buf = buf("VsmMapping320", (320 + 30) * 4, storage_dst)?;
+                // Allocation overwrites the entire page table and all 30 footprint words.
+                let mapping_buf = buf("VsmMapping320", (320 + 30) * 4, storage)?;
                 let dirty_buf = buf("VsmDirtyList256", 256 * 8, storage)?;
                 let args_buf = buf(
                     "VsmDispatchArgs",
@@ -93,7 +110,6 @@ impl VsmShadowState {
 
                 scene.immediate_submit(|enc| {
                     enc.fill_buffer(tags_buf.handle, 0, WHOLE_SIZE, 0);
-                    enc.fill_buffer(mapping_buf.handle, 0, WHOLE_SIZE, 0);
                     enc.pipeline_barrier(&BarrierPlan {
                         image_barriers: vec![ImageBarrierDesc {
                             image: vsm_pool.handle,
@@ -141,36 +157,50 @@ impl VsmShadowState {
             },
         )
     }
+}
 
-    /// Lazily allocate VSM state and idempotently register its frame images in RDG + Blackboard.
-    pub(crate) fn bind(
-        env: &RenderContext,
-        rdg: &mut GpuSystemGraph,
-        bb: &mut RenderBlackboard,
-    ) -> Result<(Arc<Self>, VsmResources)> {
-        let state = Self::get(env)?;
-        if let Some(&res) = bb.get_custom::<VsmResources>() {
-            return Ok((state, res));
-        }
+impl VsmContext {
+    pub(super) fn bind(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<Self> {
+        let state = VsmShadowState::get(env)?;
+        let pipes = VsmPipelines::get(env)?;
         let far_map = rdg.register_image(
-            state.shadow_map_far.as_rdg_resource(state.shadow_map_far_s, u32::MAX),
+            state
+                .shadow_map_far
+                .as_rdg_resource(state.shadow_map_far_s, u32::MAX),
             ImageLayout::Undefined,
         );
         let pool = rdg.register_image(
-            state.vsm_pool.as_rdg_resource(state.vsm_pool_s, state.vsm_pool_u),
+            state
+                .vsm_pool
+                .as_rdg_resource(state.vsm_pool_s, state.vsm_pool_u),
             ImageLayout::ShaderReadOnlyOptimal,
         );
         rdg.name_image(far_map, "shadow_map_far");
         rdg.name_image(pool, "vsm_pool");
-        rdg.name_buffer(state.depth_buf.handle, "vsm_depth_buf");
-        rdg.name_buffer(state.tags_buf.handle, "vsm_tags_buf");
-        rdg.name_buffer(state.mapping_buf.handle, "vsm_mapping_buf");
-        rdg.name_buffer(state.dirty_buf.handle, "vsm_dirty_buf");
-        rdg.name_buffer(state.args_buf.handle, "vsm_args_buf");
-        rdg.name_buffer(state.wanted_buf.handle, "vsm_wanted_buf");
-        rdg.name_buffer(state.dynamic_mask_buf.handle, "vsm_dynamic_mask_buf");
-        let res = VsmResources { pool, far_map };
-        bb.insert_custom(res);
-        Ok((state, res))
+        let fb = env.frame_buffers();
+        let camera = rdg.track_buffer(fb.camera_buf.handle);
+        let frame = rdg.track_buffer(fb.vsm_frame_buf.handle);
+        let mut bind = |buffer: &RenderBuffer, name| {
+            let id = rdg.track_buffer(buffer.handle);
+            if env.config.capture_graph {
+                rdg.name_buffer(buffer.handle, name);
+            }
+            id
+        };
+        Ok(Self {
+            camera,
+            frame,
+            depth: bind(&state.depth_buf, "vsm_depth_buf"),
+            tags: bind(&state.tags_buf, "vsm_tags_buf"),
+            mapping: bind(&state.mapping_buf, "vsm_mapping_buf"),
+            dirty: bind(&state.dirty_buf, "vsm_dirty_buf"),
+            args: bind(&state.args_buf, "vsm_args_buf"),
+            wanted: bind(&state.wanted_buf, "vsm_wanted_buf"),
+            dynamic_mask: bind(&state.dynamic_mask_buf, "vsm_dynamic_mask_buf"),
+            vsm: state,
+            pipes,
+            pool,
+            far_map,
+        })
     }
 }

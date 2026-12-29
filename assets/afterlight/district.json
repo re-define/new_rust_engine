@@ -1,35 +1,30 @@
 {
-  "version": 1,
+  "version": 2,
   "libraries": {
   "botanics": {
     "PhoenixCanariensis": {
       "horizon": true,
       "wind": true,
-      "indexed": false,
       "cast": true
     },
     "AcerPalmatum": {
       "horizon": true,
       "wind": true,
-      "indexed": false,
       "cast": true
     },
     "BirdOfParadise": {
       "horizon": false,
       "wind": true,
-      "indexed": false,
       "cast": true
     },
     "SwordFern": {
       "horizon": false,
       "wind": true,
-      "indexed": false,
       "cast": true
     },
     "ReedBank": {
       "horizon": false,
       "wind": true,
-      "indexed": false,
       "cast": true
     }
   },
@@ -37,13 +32,11 @@
     "FlutedTerrazzo": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "StreetPlanter": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -51,37 +44,31 @@
     "Salix": {
       "horizon": true,
       "wind": true,
-      "indexed": false,
       "cast": true
     },
     "LotusShoal": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "ReflectionPool": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Tide": {
       "horizon": true,
       "wind": false,
-      "indexed": true,
       "cast": false
     },
     "MoonBridge": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "TeaPavilion": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -89,13 +76,11 @@
     "KohakuKite": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "KiteRig": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -103,31 +88,26 @@
     "Quay": {
       "horizon": true,
       "wind": false,
-      "indexed": true,
       "cast": true
     },
     "CurbRun": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "AccessPort": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "GuidePost": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "BentLamp": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -135,31 +115,26 @@
     "LanternTerrace": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Breakwater": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Exchange": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "KeelObservatory": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "MeridianGate": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -167,13 +142,11 @@
     "Astrolabe": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Armillary": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -181,7 +154,6 @@
     "GlassOrchid": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true,
       "voxel_surfaces": [
         "Jade",
@@ -193,19 +165,16 @@
     "LotusCrown": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "JadeDome": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "CloudRadar": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -213,19 +182,16 @@
     "Viaduct": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Wishbone": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "SeriesSeven": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -233,7 +199,6 @@
     "FireflyEV": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -241,25 +206,21 @@
     "SpiralHotel": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "HangingGalerie": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "CryogenicWorks": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "SkyRescue": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -267,43 +228,36 @@
     "MarinaMall": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "SaffronMall": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "IndigoMall": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "ArborMall": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Compressor": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "PodiumBay": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "MaintenanceCore": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -311,67 +265,56 @@
     "LuckyRelay": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "FirstService": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "TurnerStool": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Banquette": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "DiningTable": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "RamenSet": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Carafes": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Pendant": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "ShioKitchen": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Screen": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Noren": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -379,103 +322,86 @@
     "ShioBlade": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "ShioFascia": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "TransitBlade": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "TransitFascia": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "HaloBlade": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "HaloFascia": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "TeaHouseBlade": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "TeaHouseFascia": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "ClinicBlade": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "ClinicFascia": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "HotelBlade": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "HotelFascia": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "SpliceBlade": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "SpliceFascia": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "DocksBlade": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "DocksFascia": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false
     },
     "RibbedLamp": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": false,
       "coverage": {
         "detail": "Red",
@@ -486,7 +412,6 @@
     "MastBracket": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -494,37 +419,31 @@
     "VendingCabinet": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "ArcadeUnit": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Portal": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "StationDoors": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "RollUp": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "Laneway": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -532,13 +451,11 @@
     "ExchangeStack": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     },
     "DragonRelay": {
       "horizon": true,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   },
@@ -546,7 +463,6 @@
     "Pico": {
       "horizon": false,
       "wind": false,
-      "indexed": false,
       "cast": true
     }
   }

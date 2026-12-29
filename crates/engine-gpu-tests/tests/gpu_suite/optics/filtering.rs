@@ -203,14 +203,23 @@ fn hot_material_edits_match_interpreted_pixels_and_release_the_program() -> Resu
 }
 
 #[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+#[ignore = "requires Vulkan hardware ray tracing"]
 fn offscreen_non_casters_select_the_required_probe_material_path() -> Result<()> {
+    use engine_render_core::RayAccelBackend;
+    for backend in [RayAccelBackend::Auto, RayAccelBackend::StandardKhr] {
+        check_probe_material(backend)?;
+    }
+    Ok(())
+}
+
+fn check_probe_material(backend: engine_render_core::RayAccelBackend) -> Result<()> {
     use engine_assets::{
         MaterialGraph,
         material_graph::{Input, Node},
     };
     use engine_render_core::{RadianceMode, SecondaryRays};
-    let (mut e, cam, phase) = fixture(RenderOptions {
+    let (mut e, cam, validation) = ray_fixture::isolated(RenderOptions {
+        ray_backend: backend,
         rays: SecondaryRays::Hardware,
         indirect: IndirectMode::Gi12,
         radiance_cache: RadianceMode::Off,
@@ -234,9 +243,10 @@ fn offscreen_non_casters_select_the_required_probe_material_path() -> Result<()>
     let sample = |e: &mut EngineRuntime, m, fixed| -> Result<[f32; 3]> {
         assets.insert_with_id(emitter.id, m);
         for _ in 0..32 {
-            e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?;
+            e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, "Night")?;
         }
-        let frame = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
+        let frame = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Night")?;
+        assert_eq!(frame.metrics.gpu_stream.ray_dyn_instances[0], 2);
         assert_eq!(frame.metrics.gpu_stream.fixed_opaque_surfaces, fixed);
         Ok(center_mean(&frame.rgba8.unwrap(), 20))
     };
@@ -277,5 +287,7 @@ fn offscreen_non_casters_select_the_required_probe_material_path() -> Result<()>
     );
     assert!((fixed[0] - interpreted[0]).abs() < 8. && (fixed[0] - rebound[0]).abs() < 8.);
     assert!(fixed[0] > cutout[0] + 15.);
-    Ok(())
+    e.flush_gpu()?;
+    drop(e);
+    validation.finish()
 }

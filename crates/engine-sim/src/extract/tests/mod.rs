@@ -32,7 +32,6 @@ pub(super) fn test_camera() -> CameraSnapshot {
     }
 }
 
-
 mod dynamic;
 mod lights;
 mod static_and_fast_geo;

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use std::{fs::File, io::BufWriter};
 
-pub(super) fn add_u32<const N: usize>(dst: &mut [u64; N], src: [u32; N]) {
+fn add_u32<const N: usize>(dst: &mut [u64; N], src: [u32; N]) {
     for (sum, count) in dst.iter_mut().zip(src) {
         *sum += u64::from(count);
     }
@@ -26,6 +26,7 @@ fn traversal_counters(dag: engine_runtime::DagTraversalStats) -> [(&'static str,
     ]
 }
 
+#[derive(Default)]
 pub(super) struct RenderAccum {
     pub(super) sum_rt: f64,
     pub(super) sum_rhi: f64,
@@ -89,7 +90,7 @@ pub(super) struct RenderAccum {
     pub(super) sum_sh_near_cl: u64,
     pub(super) sum_sh_far_cl: u64,
     pub(super) sum_shadow_bricks: u64,
-    pub(super) traversal: [(&'static str, u64); 14],
+    traversal: [u64; 14],
     pub(super) dag_peaks: [[u32; 2]; 6],
     pub(super) dag_overflow_frames: u32,
     pub(super) dag_worst_overflow: u32,
@@ -112,97 +113,14 @@ pub(super) struct RenderAccum {
     pub(super) sum_bin_pixels: [u64; engine_render_api::layout::MATERIAL_BIN_COUNT],
 }
 
-impl Default for RenderAccum {
-    fn default() -> Self {
-        Self {
-            sum_rt: 0.0,
-            sum_rhi: 0.0,
-            sum_gpu_wait: 0.0,
-            clustered_candidates: 0,
-            indexed_candidates: 0,
-            indexed_main: 0,
-            sum_frustum_vis: 0,
-            sum_hiz_culled: 0,
-            sum_hiz_recovered: 0,
-            world_cache: [0; 16],
-            specular_reuse: [0; 4],
-            direct_history: [0; 4],
-            gather_history: [0; 4],
-            mega_work: [0; 4],
-            mega_traversal: [0; 4],
-            mega_guidance: [0; 4],
-            directional: [0; 9],
-            peak_radiance_pages: [0; 2],
-            radiance_pages: [0; 4],
-            irradiance: [0; 15],
-            probe_directions: [0; 7],
-            gi_traversal: [0; 8],
-            hit_lighting: [0; 5],
-            probe_recovery: [0; 2],
-            adaptive_allocation: [0; 3],
-            probe_coverage: [0; 3],
-            radiance: [0; 6],
-            merged: 0,
-            disoccluded: 0,
-            light_work: [0; 4],
-            sum_vsm_req: 0,
-            sum_vsm_hits: 0,
-            sum_vsm_dirty: 0,
-            sum_bvh_nodes: 0,
-            sum_dag_groups: 0,
-            sum_tri_cl_p1: 0,
-            sum_tri_cl_hiz: 0,
-            sum_tri_cl_rec: 0,
-            sum_soft_tri_cl: 0,
-            sum_bvh_hiz_culled: 0,
-            sum_instances: 0,
-            blocks: [0; 11],
-            wind: [0; 3],
-            ray_dyn_sum: 0,
-            ray_dyn_peak: 0,
-            ray_dyn_cap: 0,
-            ray_dyn_dropped: 0,
-            light_sum: [0; 3],
-            peak_lights: [0; 3],
-            peak_traditional: 0,
-            sum_dirty_patches: 0,
-            sum_voxel_bricks: 0,
-            sum_soft_bricks: 0,
-            sum_voxel_clusters: 0,
-            sum_root_early_term: 0,
-            sum_sw_early_z_rej: 0,
-            sum_sw_traced_px: 0,
-            sum_eff_tris_main: 0,
-            sum_eff_tris_shadow: 0,
-            sum_sh_near_cl: 0,
-            sum_sh_far_cl: 0,
-            sum_shadow_bricks: 0,
-            traversal: traversal_counters(Default::default()).map(|(name, _)| (name, 0u64)),
-            dag_peaks: [[0; 2]; 6],
-            dag_overflow_frames: 0,
-            dag_worst_overflow: 0,
-            shadow_peaks: [0; 4],
-            shadow_drops: [0; 4],
-            overflow_frames: 0,
-            shadow_requests: 0,
-            prefetched: 0,
-            shadow_installs: 0,
-            probe_failures: 0,
-            vt_probe_failures: 0,
-            peak_bias: 0.0,
-            page_peaks: [0; 8],
-            page_sums: [0; 8],
-            sum_mat_pixels: 0,
-            raster_work: [0; 14],
-            fixed_opaque_frames: 0,
-            peak_tiles: 0,
-            peak_ready: 0,
-            sum_bin_pixels: [0; engine_render_api::layout::MATERIAL_BIN_COUNT],
-        }
-    }
-}
-
 impl RenderAccum {
+    pub(super) fn traversal(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        traversal_counters(Default::default())
+            .into_iter()
+            .map(|(label, _)| label)
+            .zip(self.traversal)
+    }
+
     /// Feed the same render result to all consumers. With one outstanding
     /// frame this excludes the final warm-up and includes the reply at flush.
     pub(super) fn record(
@@ -226,7 +144,12 @@ impl RenderAccum {
         self.sum_rt += metrics.rt_ms as f64;
         self.sum_rhi += metrics.rhi.last_submit_ms as f64;
         self.sum_gpu_wait += metrics.gpu_wait_ms as f64;
-        let gs = metrics.gpu_stream;
+        self.record_visibility(&metrics.gpu_stream);
+        self.record_streaming(&metrics.gpu_stream, raster_audit);
+        Ok(())
+    }
+
+    fn record_visibility(&mut self, gs: &engine_runtime::GpuStreamStats) {
         self.clustered_candidates += gs.candidate_triangles.clustered;
         self.indexed_candidates += gs.candidate_triangles.indexed;
         self.indexed_main += u64::from(gs.effective_indexed_tris_main);
@@ -263,13 +186,10 @@ impl RenderAccum {
         self.sum_vsm_req += gs.vsm_pages_requested as u64;
         self.sum_vsm_hits += gs.vsm_cache_hits as u64;
         self.sum_vsm_dirty += gs.vsm_dirty_updates as u64;
-        for ((_, total), (_, value)) in self
-            .traversal
-            .iter_mut()
-            .zip(traversal_counters(gs.traversal))
-        {
-            *total += u64::from(value);
-        }
+        add_u32(
+            &mut self.traversal,
+            traversal_counters(gs.traversal).map(|(_, value)| value),
+        );
         self.sum_bvh_nodes += gs.bvh_nodes_visited as u64;
         self.sum_dag_groups += gs.dag_groups_selected as u64;
         self.sum_tri_cl_p1 += gs.tri_clusters_pass1 as u64;
@@ -305,9 +225,10 @@ impl RenderAccum {
                 b.skipped_transitions,
             ],
         );
-        self.peak_traditional = self
-            .peak_traditional
-            .max(gs.gpu_scene_instances.saturating_sub(gs.dag_instances_active));
+        self.peak_traditional = self.peak_traditional.max(
+            gs.gpu_scene_instances
+                .saturating_sub(gs.dag_instances_active),
+        );
         self.sum_dirty_patches += gs.gpu_scene_dirty_patches as u64;
         self.sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
         self.sum_soft_bricks += gs.soft_bricks_rendered as u64;
@@ -320,6 +241,9 @@ impl RenderAccum {
         self.sum_sh_near_cl += gs.shadow_near_clusters as u64;
         self.sum_sh_far_cl += gs.shadow_far_clusters as u64;
         self.sum_shadow_bricks += gs.shadow_bricks as u64;
+    }
+
+    fn record_streaming(&mut self, gs: &engine_runtime::GpuStreamStats, raster_audit: bool) {
         for (peak, load) in self.dag_peaks.iter_mut().zip(gs.traversal.queue_demand) {
             for (high, current) in peak.iter_mut().zip(load) {
                 *high = (*high).max(current);
@@ -360,10 +284,10 @@ impl RenderAccum {
             add_u32(&mut self.raster_work, gs.raster_work);
         }
         add_u32(&mut self.sum_bin_pixels, gs.material_bin_pixels);
-        Ok(())
     }
 }
 
+#[derive(Default)]
 pub(super) struct CpuSimAccum {
     pub(super) stages: [Vec<f32>; 9],
     pub(super) poses: u64,
@@ -373,23 +297,10 @@ pub(super) struct CpuSimAccum {
     pub(super) joints: [u64; 2],
     pub(super) agents: [usize; 11],
     pub(super) pages: [usize; 4],
-    pub(super) peak_rows: u32,
-    pub(super) staged: u64,
-    pub(super) peak_reads: u32,
-    pub(super) building_frames: u32,
+    pub(super) stream: StreamAccum,
     pub(super) reused: u64,
-    pub(super) prepared: u64,
-    pub(super) max_deferred: u32,
-    pub(super) horizon: (f32, f32),
-    pub(super) activated_cells: (u32, u32),
-    pub(super) skipped_updates: u64,
-    pub(super) hlod_warmup_held: u64,
-    pub(super) peak_blocks: u32,
     pub(super) sum_gt: f64,
     pub(super) sum_contacts: u64,
-    pub(super) sum_migrations: u64,
-    pub(super) sum_chunks_loaded: u64,
-    pub(super) sum_chunks_unloaded: u64,
     actor_rows: engine_render_api::FrameColumn<usize>,
     pub(super) visited: Vec<(u16, u64, u64)>,
     pub(super) animation_events: usize,
@@ -414,42 +325,29 @@ impl CpuSimAccum {
             ));
         }
         Self {
-            stages: [const { Vec::new() }; 9],
-            poses: 0,
+            stages: std::array::from_fn(|_| Vec::with_capacity(frames as usize)),
             pose_counts: Vec::with_capacity(frames as usize),
-            display_age: (0.0, 0, 0.0),
-            publication: [0; 4],
-            joints: [0; 2],
-            agents: [0; 11],
-            pages: [0; 4],
-            peak_rows: 0,
-            staged: 0,
-            peak_reads: 0,
-            building_frames: 0,
-            reused: 0,
-            prepared: 0,
-            max_deferred: 0,
-            horizon: (f32::MAX, 0.0),
-            activated_cells: (u32::MAX, 0),
-            skipped_updates: 0,
-            hlod_warmup_held: 0,
-            peak_blocks: 0,
-            sum_gt: 0.0,
-            sum_contacts: 0,
-            sum_migrations: 0,
-            sum_chunks_loaded: 0,
-            sum_chunks_unloaded: 0,
             actor_rows,
             visited,
-            animation_events: 0,
-            tasks: 0,
-            samples: 0,
-            cache_hits: 0,
-            max_depth: 0,
+            stream: StreamAccum::new(),
+            ..Default::default()
         }
     }
 
     pub(super) fn record_frame(
+        &mut self,
+        engine: &engine_runtime::EngineRuntime,
+        out: &engine_runtime::FrameOutcome,
+    ) {
+        self.record_animation(engine, out);
+        self.record_stages(engine, out);
+        self.stream.record(
+            &engine.world.last_streaming_stats,
+            engine.world.arena().used_blocks_count(),
+        );
+    }
+
+    fn record_animation(
         &mut self,
         engine: &engine_runtime::EngineRuntime,
         out: &engine_runtime::FrameOutcome,
@@ -496,7 +394,13 @@ impl CpuSimAccum {
                 *mask |= 1 << 15;
             }
         }
+    }
 
+    fn record_stages(
+        &mut self,
+        engine: &engine_runtime::EngineRuntime,
+        out: &engine_runtime::FrameOutcome,
+    ) {
         let t = out.timings;
         for (samples, value) in self.stages.iter_mut().zip([
             t.physics_receive,
@@ -551,7 +455,41 @@ impl CpuSimAccum {
         {
             *sum += value;
         }
-        let stream = engine.world.last_streaming_stats;
+    }
+}
+
+/// Aggregated at the end of each measured simulation frame, including frames
+/// with an empty queue. In-flight reservations and decoded data can peak apart.
+#[derive(Default)]
+pub(super) struct StreamAccum {
+    pub(super) peak_rows: u32,
+    pub(super) staged: u64,
+    pub(super) peak_reads: u32,
+    pub(super) peak_pending_read_bytes: u64,
+    pub(super) peak_ready_bytes: u64,
+    pub(super) building_frames: u32,
+    pub(super) prepared: u64,
+    pub(super) max_deferred: u32,
+    pub(super) horizon: (f32, f32),
+    pub(super) activated_cells: (u32, u32),
+    pub(super) skipped_updates: u64,
+    pub(super) hlod_warmup_held: u64,
+    pub(super) peak_blocks: u32,
+    pub(super) sum_migrations: u64,
+    pub(super) sum_chunks_loaded: u64,
+    pub(super) sum_chunks_unloaded: u64,
+}
+
+impl StreamAccum {
+    fn new() -> Self {
+        Self {
+            horizon: (f32::MAX, 0.0),
+            activated_cells: (u32::MAX, 0),
+            ..Default::default()
+        }
+    }
+
+    fn record(&mut self, stream: &engine_world::StreamingStats, used_blocks: u32) {
         self.horizon = (
             self.horizon.0.min(stream.hlod_horizon_m),
             self.horizon.1.max(stream.hlod_horizon_m),
@@ -562,17 +500,50 @@ impl CpuSimAccum {
         );
         self.skipped_updates += u64::from(stream.skipped_updates);
         self.hlod_warmup_held += u64::from(stream.hlod_warmup_held);
-        self.peak_blocks = self
-            .peak_blocks
-            .max(engine.world.arena().used_blocks_count());
+        self.peak_blocks = self.peak_blocks.max(used_blocks);
         self.peak_rows = self.peak_rows.max(stream.committed_entities);
         self.staged += u64::from(stream.staged_entities);
         self.peak_reads = self.peak_reads.max(stream.pending_reads);
+        self.peak_pending_read_bytes = self.peak_pending_read_bytes.max(stream.pending_read_bytes);
+        self.peak_ready_bytes = self.peak_ready_bytes.max(stream.ready_bytes);
         self.building_frames += stream.pending_builds;
         self.prepared += stream.prepared_chunks as u64;
         self.max_deferred = self.max_deferred.max(stream.deferred_transitions);
         self.sum_migrations += stream.migrations_this_frame as u64;
         self.sum_chunks_loaded += stream.chunks_loaded_this_frame as u64;
         self.sum_chunks_unloaded += stream.chunks_unloaded_this_frame as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StreamAccum;
+    use engine_world::StreamingStats;
+
+    #[test]
+    fn stream_peaks_use_independent_measured_frames_even_after_drain() {
+        let mut totals = StreamAccum::new();
+        let mut frame = StreamingStats {
+            pending_reads: 4,
+            pending_read_bytes: 40_000,
+            ready_bytes: 200,
+            activated_chunks: 7,
+            hlod_horizon_m: 384.0,
+            ..Default::default()
+        };
+        totals.record(&frame, 9);
+        frame.pending_reads = 1;
+        frame.pending_read_bytes = 600;
+        frame.ready_bytes = 19_000;
+        frame.activated_chunks = 3;
+        totals.record(&frame, 12);
+        frame.pending_reads = 0;
+        frame.pending_read_bytes = 0;
+        frame.ready_bytes = 0;
+        totals.record(&frame, 5);
+        assert_eq!(totals.peak_pending_read_bytes, 40_000);
+        assert_eq!(totals.peak_ready_bytes, 19_000);
+        assert_eq!(totals.activated_cells, (3, 7));
+        assert_eq!(totals.horizon, (384.0, 384.0));
     }
 }

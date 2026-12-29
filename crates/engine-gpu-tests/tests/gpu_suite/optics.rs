@@ -26,21 +26,21 @@ fn fixture_sized(
     hour: f32,
     size: [u32; 2],
 ) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
+    let scene = packages::afterlight()?;
     let run = packages::StudioRun {
         hour: Some(hour),
-        trace: Default::default(),
         validation: engine_runtime::ResourceValidation::capture(),
         size,
-        npcs: 0,
         render: RenderOptions {
             particles: ParticleMode::Off,
             ..options
         },
         ..Default::default()
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
+    let (mut engine, mut clock) = run.load_offscreen(&scene)?;
+    // Scene installation supplies its own weather, particles and scatter. These
+    // controlled measurements must start with the exact options under test.
+    engine.render_config.options = run.render;
     engine.synchronous_streaming = true;
     engine.studio.use_scene_camera = true;
     engine.render_config.enable_taa = false;
@@ -63,9 +63,12 @@ fn fixture_sized(
 }
 
 mod filtering;
+mod hud;
 mod lights;
 mod market;
+mod ray_fixture;
 mod reconstruction;
+mod rvt;
 
 fn image(
     e: &mut EngineRuntime,
@@ -768,17 +771,38 @@ fn reflection_replaces_sky_even_for_an_offscreen_black_wall() -> Result<()> {
     );
     let restored = capture(&mut e, &cam, phase, 1)?;
     assert!((restored[0] - prior[0]).abs() < 5.);
+
+    // A fixed projection bypasses TAA's one-frame clamp deferral. Advance
+    // the Halton sequence across both transform changes on the same mirror.
     e.render_config.enable_taa = true;
-    let with_aa = capture(&mut e, &cam, phase, 18)?;
+    let jittered = |frame| {
+        let mut view = cam.clone();
+        view.jitter_ndc = jitter(frame, SIZE[0], SIZE[1]);
+        view
+    };
+    const PRE: u32 = 17;
+    for f in 0..PRE {
+        e.step_frame(jittered(f), FrameInput::WARMUP, false, None, phase)?;
+    }
+    let with_aa = capture(&mut e, &jittered(PRE), phase, 1)?;
+    assert!(with_aa[0] > miss[0] + 90.);
     e.world.set_world_transform(
         id,
         cam.world_pos + DVec3::new(32., 0., -3.),
         glam::Quat::IDENTITY,
         None,
     );
-    let aa_after = capture(&mut e, &cam, phase, 1)?;
-    println!("Moving mirror with TAA {with_aa:?} -> {aa_after:?}");
+    let aa_after = capture(&mut e, &jittered(PRE + 1), phase, 1)?;
+    e.world.set_world_transform(
+        id,
+        cam.world_pos - DVec3::Z * 3.,
+        glam::Quat::IDENTITY,
+        None,
+    );
+    let aa_restored = capture(&mut e, &jittered(PRE + 2), phase, 1)?;
+    println!("Moving mirror with TAA {with_aa:?} -> {aa_after:?} -> {aa_restored:?}");
     assert!((aa_after[0] - miss[0]).abs() < 6.);
+    assert!((aa_restored[0] - with_aa[0]).abs() < 6.);
     println!(
         "Rear panel red {red:?} blue {blue:?} screen {screen:?} sky {sky:?} black {black:?} miss {miss:?}"
     );
@@ -789,11 +813,24 @@ fn reflection_replaces_sky_even_for_an_offscreen_black_wall() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+#[ignore = "requires Vulkan NV clusters"]
 fn moving_leaf_reflection_uses_the_uploaded_pose_not_the_bind_pose() -> Result<()> {
+    use engine_render_core::RayAccelBackend;
+    for backend in [
+        RayAccelBackend::Auto,
+        RayAccelBackend::KhrTlas,
+        RayAccelBackend::StandardKhr,
+    ] {
+        check_leaf_reflection(backend)?;
+    }
+    Ok(())
+}
+
+fn check_leaf_reflection(backend: engine_render_core::RayAccelBackend) -> Result<()> {
     use engine_core::EntityTags as T;
-    use engine_render_core::{RayWind, SecondaryRays};
-    let (mut e, mut cam, phase) = fixture(RenderOptions {
+    use engine_render_core::{RayAccelBackend, RayWind, SecondaryRays};
+    let (mut e, mut cam, validation) = ray_fixture::isolated(RenderOptions {
+        ray_backend: backend,
         shadow: ShadowMode::Off,
         indirect: IndirectMode::Ibl,
         reflections: SurfaceMode::Hybrid,
@@ -819,6 +856,7 @@ fn moving_leaf_reflection_uses_the_uploaded_pose_not_the_bind_pose() -> Result<(
     }
     leaf.joints = vec![[4, 3, 0, 0]; leaf.positions.len()];
     leaf.weights = vec![[0.75, 0.25, 0., 0.]; leaf.positions.len()];
+    leaf.flags |= engine_assets::MeshFlags::DAG_ELIGIBLE;
     leaf.compute_bounds();
     let mesh = e.assets.insert_named("wind/leaf", leaf);
     let mat = e.assets.insert_named(
@@ -829,9 +867,10 @@ fn moving_leaf_reflection_uses_the_uploaded_pose_not_the_bind_pose() -> Result<(
             ..Default::default()
         },
     );
+    let eye = cam.world_pos;
     let row = e.world.spawn(EntitySpawnDesc {
-        tags: T::PERSISTENT | T::VISIBLE | T::WIND_ANIMATED | T::TRADITIONAL_MESH,
-        world_position: cam.world_pos - DVec3::Z * 10.,
+        tags: T::PERSISTENT | T::VISIBLE | T::WIND_ANIMATED | T::CLUSTER_LOD,
+        world_position: eye - DVec3::Z * 10.,
         mesh: mesh.id,
         material: mat.id,
         bounds_radius: 11.,
@@ -842,19 +881,25 @@ fn moving_leaf_reflection_uses_the_uploaded_pose_not_the_bind_pose() -> Result<(
         (
             ShadowComponent { cast: false },
             ClusterGeometryComponent {
-                mode: GeometryMode::Traditional,
+                mode: GeometryMode::ClusterLod,
                 ..Default::default()
             },
         ),
     ));
-    let mut measure = |mode, strength| -> Result<glam::Vec2> {
+    let mut measure = |e: &mut EngineRuntime, mode, strength, poses| -> Result<glam::Vec2> {
         e.render_config.options.ray_wind = mode;
         cam.wind_strength = strength;
-        let _ = capture(&mut e, &cam, phase, 4)?;
-        let frame = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
-        if mode == RayWind::Near {
-            assert!(frame.metrics.gpu_stream.ray_wind[2] > 0);
+        for _ in 0..4 {
+            e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, "Night")?;
         }
+        let frame = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Night")?;
+        let stats = &frame.metrics.gpu_stream;
+        assert_eq!(
+            stats.ray_dyn_instances[0], 2,
+            "mirror and leaf must survive"
+        );
+        assert_eq!(stats.ray_wind[0], poses);
+        assert_eq!(stats.ray_wind[2], poses);
         let mut center = glam::Vec2::ZERO;
         let mut count = 0;
         for (i, px) in frame.rgba8.unwrap().chunks_exact(4).enumerate() {
@@ -866,14 +911,54 @@ fn moving_leaf_reflection_uses_the_uploaded_pose_not_the_bind_pose() -> Result<(
         assert!(count > 20);
         Ok(center / count as f32)
     };
-    let rest = measure(RayWind::Near, 0.)?;
-    let moved = measure(RayWind::Near, 3.)?;
-    let fixed = measure(RayWind::Static, 3.)?;
-    let restored = measure(RayWind::Near, 0.)?;
-    println!("Wind reflection {rest:?} => {moved:?}, static {fixed:?}, restored {restored:?}");
-    assert!(rest.distance(moved) > 2.);
+    let poses = u32::from(backend != RayAccelBackend::StandardKhr);
+    let rest = measure(&mut e, RayWind::Near, 0., poses)?;
+    let moved = measure(&mut e, RayWind::Near, 3., poses)?;
+    let fixed = measure(&mut e, RayWind::Static, 3., 0)?;
+    let restored = measure(&mut e, RayWind::Near, 0., poses)?;
+    println!("Wind {backend:?}: {rest:?} => {moved:?}, static {fixed:?}, restored {restored:?}");
+    if backend == RayAccelBackend::StandardKhr {
+        // Standard KHR builds plant BLASes from the original triangle stream.
+        assert!(rest.distance(moved) < 1.);
+    } else {
+        assert!(rest.distance(moved) > 2.);
+    }
     assert!(rest.distance(fixed) < 1. && rest.distance(restored) < 1.);
-    Ok(())
+    // Beyond the deformation cutoff the emitter must remain in the TLAS at rest.
+    let far = eye - DVec3::Z * 26.;
+    e.world
+        .set_world_transform(row, far, glam::Quat::IDENTITY, None);
+    let distant = measure(&mut e, RayWind::Near, 3., 0)?;
+    assert!(rest.distance(distant) < 1.);
+
+    // Switching this same asset to explicit indexed geometry must bypass the
+    // resident DAG pose, even while the underlying mesh is still eligible.
+    e.world
+        .set_world_transform(row, eye - DVec3::Z * 10., glam::Quat::IDENTITY, None);
+    assert!(e.world.insert_component(
+        row,
+        ClusterGeometryComponent {
+            mode: GeometryMode::Traditional,
+            ..Default::default()
+        },
+    ));
+    let indexed = measure(&mut e, RayWind::Near, 3., 0)?;
+    assert!(rest.distance(indexed) < 1.);
+    // A backend switch would reuse incompatible page tables and BLAS addresses.
+    // Reject it before the first upload and leave the original scene usable.
+    if backend == RayAccelBackend::Auto {
+        e.render_config.options.ray_backend = RayAccelBackend::StandardKhr;
+        let rejected = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Night");
+        let Err(error) = rejected else {
+            anyhow::bail!("accepted a live switch to an incompatible acceleration backend");
+        };
+        assert!(format!("{error:#}").contains("requires a new GPU scene"));
+        e.render_config.options.ray_backend = backend;
+        e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Night")?;
+    }
+    e.flush_gpu()?;
+    drop(e);
+    validation.finish()
 }
 
 fn display(x: f32) -> f32 {

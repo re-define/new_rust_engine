@@ -41,8 +41,7 @@ fn afterlight_hlod_without_sampled_local_shadows() -> Result<()> {
 }
 
 fn compare_hlod_cuts(local_shadows: LocalShadows) -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
+    let scene = packages::afterlight()?;
     let run = packages::StudioRun {
         size: [1280, 720],
         render: RenderOptions {
@@ -56,7 +55,7 @@ fn compare_hlod_cuts(local_shadows: LocalShadows) -> Result<()> {
         },
         ..Default::default()
     };
-    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
+    let (mut engine, mut sky) = run.load_offscreen(&scene)?;
     engine.synchronous_streaming = true;
     engine.render_config.enable_taa = false;
     let near = engine.world.config().representation.unwrap();
@@ -87,7 +86,12 @@ fn compare_hlod_cuts(local_shadows: LocalShadows) -> Result<()> {
             } else {
                 FrameInput::WARMUP
             };
-            let cel = sky.publish_daylight(&mut engine.sim.world, engine.studio.hour_override, false, input);
+            let cel = sky.publish_daylight(
+                &mut engine.sim.world,
+                engine.studio.hour_override,
+                false,
+                input,
+            );
             let camera = make_camera(scene.camera(), view, run.size, run.size, &cel, [0.; 2]);
             let out = engine.step_frame(camera, input, step >= -1, None, cel.phase)?;
             if step < -1 {
@@ -143,8 +147,7 @@ fn compare_hlod_cuts(local_shadows: LocalShadows) -> Result<()> {
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn afterlight_offline_and_interactive_views_select_the_same_hlod_pages() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
+    let scene = packages::afterlight()?;
     let run = packages::StudioRun {
         size: [480, 270],
         render: RenderOptions {
@@ -157,7 +160,7 @@ fn afterlight_offline_and_interactive_views_select_the_same_hlod_pages() -> Resu
         },
         ..Default::default()
     };
-    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
+    let (mut engine, mut sky) = run.load_offscreen(&scene)?;
     engine.render_config.enable_shadows = false;
     let mut reference = Vec::new();
     let mut switches = 0;
@@ -178,6 +181,23 @@ fn afterlight_offline_and_interactive_views_select_the_same_hlod_pages() -> Resu
             let cel = sky.publish_daylight(&mut engine.world, Some(20.65), false, input);
             let camera = make_camera(scene.camera(), view, run.size, run.size, &cel, [0.; 2]);
             engine.step_frame(camera, input, false, None, cel.phase)?;
+            if blocking && sample == 0 {
+                // A synchronous world load still submits an asynchronous render frame.
+                // Draining that first frame must enable the GPU residency gate exactly once.
+                let version = |engine: &engine_runtime::EngineRuntime| {
+                    engine
+                        .world
+                        .representation_index()
+                        .unwrap()
+                        .residency_version()
+                };
+                let before = version(&engine);
+                engine.flush_gpu()?;
+                let after = version(&engine);
+                assert!(after > before, "flush lost the first GPU residency report");
+                engine.flush_gpu()?;
+                assert_eq!(version(&engine), after, "empty flush replayed a report");
+            }
             let cut = engine.world.representation_selection().unwrap();
             if sample == 0 {
                 assert_eq!(cut.stats.switches, 0);

@@ -13,8 +13,7 @@ impl World {
         self.retire_blocks(coord, Retire::Authored);
         let fast_geo = rows.fast_geo.take();
         {
-            let chunk = self.ensure_chunk(coord, desired);
-            chunk.residency = desired;
+            let (_, chunk) = self.spatial.set_residency(coord, desired);
             chunk.staged_fast_geo = fast_geo.clone();
         }
         if desired == ChunkResidency::Activated
@@ -22,65 +21,27 @@ impl World {
         {
             self.mount_fast_geo_page(page);
         }
-        let total = rows.counts();
-        let mut entered_ids = Vec::new();
-        for (index, mut d) in rows.into_rows().into_iter().enumerate() {
-            let slot = total.slot(index);
+        for (slot, mut d) in SourceRows::new(rows, self.persistence.chunk_delta(coord)) {
             if !self.prepare_row(coord, slot, &mut d) {
                 continue;
             }
             let id = self.spawn_inner(d, Some((coord, slot.0)))?;
             let loc = &mut self.registry.locations[id.index as usize];
-            loc.set_source(slot.1 as u32, slot.0.kind() as u8);
-            if desired == ChunkResidency::Activated {
-                entered_ids.push(id);
-            }
+            loc.set_source(slot.1 as u32, slot.0 as u8);
             stats.committed_entities += 1;
         }
-        let runtime_descs: Vec<EntitySpawnDesc> = self
-            .persistence
-            .chunk_delta(coord)
-            .map(|delta| {
-                delta
-                    .runtime_entities
-                    .iter()
-                    .map(|rt| rt.desc.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (rt_idx, mut d) in runtime_descs.into_iter().enumerate() {
-            d.tags.insert(EntityTags::SPATIALLY_LOADED);
-            d.tags
-                .remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
-            let id = self.spawn_inner(d, Some((coord, Layer::Detail)))?;
-            let loc = &mut self.registry.locations[id.index as usize];
-            loc.set_source(rt_idx as u32, RUNTIME_PERSISTED_SOURCE_LAYER);
-            if desired == ChunkResidency::Activated {
-                entered_ids.push(id);
-            }
-            stats.committed_entities += 1;
-        }
-        if !entered_ids.is_empty() {
-            self.emit_residency_batch(&entered_ids, true);
-        } else if desired == ChunkResidency::Activated {
-            self.events.residency_epoch = self.events.residency_epoch.wrapping_add(1);
+        if desired == ChunkResidency::Activated {
+            self.notify_residency(coord, true);
         }
         Ok(())
     }
 
     pub(super) fn collect_resident_stats(&self, stats: &mut StreamingStats) {
-        stats.activated_chunks = 0;
-        stats.loaded_chunks = 0;
-        for chunk in self.spatial.chunks.values() {
-            match chunk.residency {
-                ChunkResidency::Activated => stats.activated_chunks += 1,
-                ChunkResidency::Loaded => stats.loaded_chunks += 1,
-                ChunkResidency::Unloaded => {}
-            }
-        }
+        stats.activated_chunks = self.spatial.counts.activated;
+        stats.loaded_chunks = self.spatial.counts.loaded;
         stats.unloaded_blueprints = self.partition.stream_index.unloaded();
         stats.pending_builds = u32::from(self.partition.building.is_some());
-        stats.pending_reads = self.partition.stream_queue.waiting() as u32;
+        self.partition.stream_queue.collect_stats(stats);
         stats.total_entities = self.activity.entity_count;
         stats.fast_geo_pages = self.fast_geo.page_count() as u32;
         stats.fast_geo_instances = self.fast_geo.instance_count() as u32;
@@ -101,7 +62,6 @@ impl World {
         dt: Option<f32>,
         transient_sources: &[crate::StreamingSource],
     ) -> Result<StreamingStats> {
-        use ChunkResidency::*;
         anyhow::ensure!(
             dt.is_none_or(|s| s.is_finite() && s >= 0.),
             "invalid view delta"
@@ -178,38 +138,47 @@ impl World {
             return Ok(stats);
         }
 
-        let active_sources: Vec<crate::StreamingSource> = if transient_sources.is_empty() {
-            self.streaming_sources().to_vec()
-        } else {
-            let base = self.streaming_sources();
-            let mut combined = Vec::with_capacity(base.len() + transient_sources.len());
-            combined.extend_from_slice(base);
-            combined.extend_from_slice(transient_sources);
-            combined
-        };
-        let active_origins: Vec<DVec3> = self.simulation_origins().to_vec();
-
+        let mut active_sources = std::mem::take(&mut self.partition.frame_sources);
+        active_sources.clear();
+        active_sources.extend_from_slice(self.streaming_sources());
+        active_sources.extend_from_slice(transient_sources);
+        let active_origins = self
+            .resources
+            .resource::<SimulationOrigins>()
+            .map_or(&[][..], |origins| origins.0.as_slice());
         let mut changes = std::mem::take(&mut self.partition.changes);
         changes.clear();
         self.partition
             .stream_index
-            .visit(&plan, dt, &active_origins, &active_sources, |change| {
+            .visit(&plan, dt, active_origins, &active_sources, |change| {
                 changes.push(change)
             });
-        if let Some((b_coord, b_total, b_count)) = self
-            .partition
-            .building
-            .as_ref()
-            .map(|b| (b.change.coord, b.total, b.count))
-        {
-            let matching = changes
+        self.prepare_transitions(&mut changes, budgeted)?;
+        self.apply_transitions(&changes, budgeted, &mut stats)?;
+        if budgeted && stats.deferred_transitions > 0 {
+            self.check_slow_streaming(cfg, sources, &active_sources, &changes, &mut stats)?;
+        }
+        self.partition.frame_sources = active_sources;
+        self.resolve_hlod_representations(cfg, &plan, dt);
+
+        self.partition.changes = changes;
+        self.partition.last_stream_hash = Some(pose_hash);
+        self.partition.last_deferred = stats.deferred_transitions;
+        self.collect_resident_stats(&mut stats);
+        self.last_streaming_stats = stats;
+        Ok(stats)
+    }
+
+    fn prepare_transitions(&mut self, changes: &mut [Transition], budgeted: bool) -> Result<()> {
+        use ChunkResidency::*;
+        let cfg = self.config;
+        if let Some(build) = &self.partition.building {
+            let coord = build.change.coord;
+            let requested = changes
                 .iter()
-                .find(|c| c.coord == b_coord && c.desired >= Loaded)
-                .copied();
-            if !budgeted || matching.is_none() || self.spawn_count(b_coord, b_total) != b_count {
-                self.cancel_build(b_coord);
-            } else if let Some(m) = matching {
-                self.partition.building.as_mut().unwrap().change.desired = m.desired;
+                .any(|c| c.coord == coord && c.desired >= Loaded);
+            if !requested || !build.can_resume(self) {
+                self.cancel_build(coord);
             }
         }
         if budgeted {
@@ -224,12 +193,12 @@ impl World {
                     .then_with(|| a.distance.total_cmp(&b.distance))
                     .then_with(|| a.index.cmp(&b.index))
             });
-            for &change in &changes {
+            for &change in changes.iter() {
                 if !change.cold() {
                     continue;
                 }
                 let source = &self.partition.blueprints[&change.coord];
-                if change.needs_rows(source)
+                if self.needs_payload(change)
                     && self
                         .partition
                         .building
@@ -241,15 +210,28 @@ impl World {
                         .request(change, source, cfg.io_workers)?;
                 }
             }
-        } else if changes.iter().any(|c| c.desired == Unloaded) {
+        } else {
             changes.sort_by_key(|c| c.desired != Unloaded);
+            for change in changes.iter().filter(|c| c.cold()) {
+                self.partition.stream_queue.keep(change.coord);
+            }
         }
         self.partition.stream_queue.discard_unrequested();
+        Ok(())
+    }
+
+    fn apply_transitions(
+        &mut self,
+        changes: &[Transition],
+        budgeted: bool,
+        stats: &mut StreamingStats,
+    ) -> Result<()> {
+        use ChunkResidency::*;
+        let cfg = self.config;
         let start = std::time::Instant::now();
         let mut committed = 0;
-        let mut committed_flags = vec![false; changes.len()];
         stats.deferred_transitions = changes.len() as u32;
-        for (ci, &change) in changes.iter().enumerate() {
+        for &change in changes {
             let Transition {
                 coord,
                 current,
@@ -270,7 +252,7 @@ impl World {
             } else if change.toggle() {
                 self.toggle_residency(coord, desired);
             } else {
-                if !change.needs_rows(&self.partition.blueprints[&coord]) {
+                if !self.needs_payload(change) {
                     let rt_count = self.spawn_count(coord, CellCounts::default());
                     if !self.has_room(coord, rt_count.blocks()) {
                         if budgeted {
@@ -278,9 +260,9 @@ impl World {
                         }
                         anyhow::bail!("no space for chunk {coord:?}");
                     }
-                    self.publish_rows(change, CellRows::default(), &mut stats)?;
+                    self.publish_rows(change, CellRows::default(), stats)?;
                 } else {
-                    if !self.commit_layer(change, &mut stats, budgeted.then_some(start))? {
+                    if !self.commit_layer(change, stats, budgeted.then_some(start))? {
                         continue;
                     }
                     stats.prepared_chunks += u32::from(budgeted);
@@ -292,28 +274,18 @@ impl World {
             self.partition.stream_index.set(index, desired);
             stats.deferred_transitions -= 1;
             committed += 1;
-            committed_flags[ci] = true;
         }
 
-        if budgeted {
-            self.check_slow_streaming(
-                cfg,
-                sources,
-                &active_sources,
-                &changes,
-                &committed_flags,
-                &mut stats,
-            );
-        }
+        Ok(())
+    }
 
-        self.resolve_hlod_representations(cfg, &plan, dt);
-
-        self.partition.changes = changes;
-        self.partition.last_stream_hash = Some(pose_hash);
-        self.partition.last_deferred = stats.deferred_transitions;
-        self.collect_resident_stats(&mut stats);
-        self.last_streaming_stats = stats;
-        Ok(stats)
+    // An empty authored layer may still own a large persisted population.
+    fn needs_payload(&self, change: Transition) -> bool {
+        change.needs_rows(&self.partition.blueprints[&change.coord])
+            || self
+                .persistence
+                .chunk_delta(change.coord)
+                .is_some_and(|d| !d.runtime_entities.is_empty())
     }
 
     fn check_slow_streaming(
@@ -322,31 +294,35 @@ impl World {
         sources: StreamSources,
         active_sources: &[crate::StreamingSource],
         changes: &[Transition],
-        committed_flags: &[bool],
         stats: &mut StreamingStats,
-    ) {
+    ) -> Result<()> {
         use ChunkResidency::Activated;
         let active_r = f64::from(cfg.loading_range_m);
         let warn_r = active_r * f64::from(cfg.slow_streaming.warning_ratio);
         let block_r = active_r * f64::from(cfg.slow_streaming.block_ratio);
         let size = f64::from(cfg.chunk_size_m);
-        let half = glam::DVec2::splat(0.5 * size);
-        let cell_edge_dist = |coord: IVec3, pos: DVec3| -> f64 {
-            let center = (glam::DVec2::new(f64::from(coord.x), f64::from(coord.z))
-                + glam::DVec2::splat(0.5))
-                * size;
-            let delta = center - glam::DVec2::new(pos.x, pos.z);
-            (delta.abs() - half).max(glam::DVec2::ZERO).length()
-        };
-
-        for (ci, &change) in changes.iter().enumerate() {
-            if committed_flags[ci] || change.desired != Activated || change.current == Activated {
+        let edge = DVec3::new(size, cfg.chunk_height_m.map_or(0., f64::from), size);
+        for &change in changes {
+            if change.desired != Activated
+                || self.partition.stream_index.state(change.index) == Activated
+            {
                 continue;
             }
-            let mut dist = cell_edge_dist(change.coord, sources.authority);
+            let min = change.coord.as_dvec3() * edge;
+            let [min, max] = self.partition.blueprints[&change.coord]
+                .content_bounds()
+                .unwrap_or([min, min + edge]);
+            let distance = |pos: DVec3| {
+                let mut delta = pos - pos.clamp(min, max);
+                if cfg.chunk_height_m.is_none() {
+                    delta.y = 0.;
+                }
+                delta.length()
+            };
+            let mut dist = distance(sources.authority);
             for &src in active_sources {
                 if src.target_state == Activated && src.priority <= 64 {
-                    dist = dist.min(cell_edge_dist(change.coord, src.position));
+                    dist = dist.min(distance(src.position));
                 }
             }
             if dist <= block_r {
@@ -354,22 +330,13 @@ impl World {
                 if cfg.slow_streaming.block_on_collision_miss {
                     if change.toggle() {
                         self.toggle_residency(change.coord, Activated);
-                        self.partition.stream_index.set(change.index, Activated);
-                        stats.deferred_transitions = stats.deferred_transitions.saturating_sub(1);
-                        stats.blocking_flushes += 1;
                     } else {
-                        self.cancel_build(change.coord);
-                        self.partition.stream_queue.cancel(change.coord);
-                        if self.commit_layer(change, stats, None).is_ok() {
-                            self.partition
-                                .stream_index
-                                .set(change.index, change.desired);
-                            stats.deferred_transitions =
-                                stats.deferred_transitions.saturating_sub(1);
-                            stats.chunks_loaded_this_frame += 1;
-                            stats.blocking_flushes += 1;
-                        }
+                        self.commit_layer(change, stats, None)?;
+                        stats.chunks_loaded_this_frame += 1;
                     }
+                    self.partition.stream_index.set(change.index, Activated);
+                    stats.deferred_transitions -= 1;
+                    stats.blocking_flushes += 1;
                 }
             } else if dist <= warn_r {
                 stats.slow_streaming_state = stats
@@ -377,6 +344,7 @@ impl World {
                     .max(crate::SlowStreamingState::Warning);
             }
         }
+        Ok(())
     }
 
     fn resolve_hlod_representations(
@@ -385,65 +353,12 @@ impl World {
         plan: &crate::streaming::StreamPlan,
         dt: Option<f32>,
     ) {
-        if self.partition.representations.is_none() {
-            return;
-        }
-        let mut unready = std::mem::take(&mut self.partition.unready_scratch);
-        unready.clear();
-        for &coord in self.partition.blueprints.keys() {
-            if self
-                .spatial
-                .chunks
-                .get(&coord)
-                .is_none_or(|c| c.residency != ChunkResidency::Activated)
-            {
-                unready.push((coord.y, coord.z, coord.x));
-            }
-        }
-        unready.sort_unstable();
+        let cells = &self.partition.stream_index;
         if let Some(index) = &mut self.partition.representations {
-            let cell_size = cfg.chunk_size_m;
-            let cell_height = cfg.chunk_height_m;
-            index.resolve_with_cells(plan, dt, |bmin, bmax| {
-                if unready.is_empty() {
-                    return false;
-                }
-                let cmin = crate::streaming::chunk_coord_3d(bmin, cell_size, cell_height);
-                let cmax = crate::streaming::chunk_coord_3d(bmax, cell_size, cell_height);
-                if cmin.x > cmax.x || cmin.y > cmax.y || cmin.z > cmax.z {
-                    return false;
-                }
-                let layer_span = (cmax.y - cmin.y + 1) as usize;
-                let row_span = (cmax.z - cmin.z + 1) as usize;
-                if layer_span.saturating_mul(row_span) <= 8 {
-                    for cy in cmin.y..=cmax.y {
-                        for cz in cmin.z..=cmax.z {
-                            let pos = unready
-                                .partition_point(|&(y, z, x)| (y, z, x) < (cy, cz, cmin.x));
-                            if let Some(&(y, z, x)) = unready.get(pos)
-                                && y == cy
-                                && z == cz
-                                && x <= cmax.x
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                    false
-                } else {
-                    let start = unready.partition_point(|&(y, _, _)| y < cmin.y);
-                    for &(y, z, x) in &unready[start..] {
-                        if y > cmax.y {
-                            break;
-                        }
-                        if z >= cmin.z && z <= cmax.z && x >= cmin.x && x <= cmax.x {
-                            return true;
-                        }
-                    }
-                    false
-                }
-            });
+            let cell = |point| {
+                crate::streaming::chunk_coord_3d(point, cfg.chunk_size_m, cfg.chunk_height_m)
+            };
+            index.resolve_with_cells(plan, dt, |min, max| cells.has_unready(cell(min), cell(max)));
         }
-        self.partition.unready_scratch = unready;
     }
 }

@@ -117,7 +117,7 @@ class Catalog:
 
     def manifest(self):
         doc = {
-            "version": 1,
+            "version": 2,
             "libraries": self.libraries,
             "materials": self.palette,
             "assemblies": {k: vars(v) for k, v in self.groups.items()},

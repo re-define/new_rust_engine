@@ -7,6 +7,13 @@ mod static_blocks;
 use super::batches::IndexedBatches;
 use super::*;
 
+struct StaticBindings<'a> {
+    frame: &'a engine_assets::StaticFrame,
+    assets: &'a AssetRegistry,
+    /// Consumed on the first miss. A fully resident cut needs no second page walk.
+    pending: Option<&'a engine_jobs::WorkerPool>,
+}
+
 pub(super) struct CachedSharedGroup {
     pub(super) mesh: MeshDrawInfo,
     pub(super) flags: u32,
@@ -137,11 +144,11 @@ impl GpuSceneCache {
     }
 
     #[inline]
-    pub(super) fn resolve_mesh_l1(
+    fn resolve_mesh_l1(
         &mut self,
         id: AssetId,
         policy: ClusterGeometryComponent,
-        assets: &AssetRegistry,
+        bindings: &mut StaticBindings<'_>,
     ) -> Result<Option<MeshDrawInfo>> {
         let epoch = self.world.sync_epoch;
         let h = id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -152,7 +159,17 @@ impl GpuSceneCache {
         if entry.epoch == epoch && entry.id == id && entry.policy == policy {
             return Ok(Some(entry.info));
         }
-        let Some(info) = self.ensure_mesh_uploaded(id, policy, assets)? else {
+        if let Some(workers) = bindings.pending
+            && !self.world.meshes.contains_key(&upload::mesh_key(
+                id,
+                policy,
+                self.shared.device.supports_mesh_shader,
+            ))
+        {
+            bindings.pending = None;
+            self.prepare_static_meshes(bindings.frame, bindings.assets, workers)?;
+        }
+        let Some(info) = self.ensure_mesh_uploaded(id, policy, bindings.assets)? else {
             return Ok(None);
         };
         self.world.mesh_l1[idx] = MeshL1Entry {
@@ -195,6 +212,7 @@ impl GpuSceneCache {
         slot: usize,
         snapshot: &RenderSnapshot,
         assets: &AssetRegistry,
+        workers: &engine_jobs::WorkerPool,
     ) -> Result<()> {
         self.world.sync_epoch = self.world.sync_epoch.wrapping_add(1).max(1);
         // Quantizing the origin preserves bit-identical transforms on static pages.
@@ -231,7 +249,8 @@ impl GpuSceneCache {
 
         let periodic_hint =
             self.world.force_full_instance_sync || snapshot.time.frame_id.is_multiple_of(32);
-        let (blocks, mut stats) = self.bind_static_blocks(&ctx, snapshot, assets, &mut acc)?;
+        let (blocks, mut stats) =
+            self.bind_static_blocks(&ctx, snapshot, assets, workers, &mut acc)?;
 
         let total = self.world.sync_entities.len() + stats.rows as usize;
         anyhow::ensure!(
@@ -241,14 +260,15 @@ impl GpuSceneCache {
         );
         {
             let world = &mut self.world;
-            world.instances.assign(
-                world.sync_entities.iter().copied(),
-                Self::MAX_INSTANCES,
-            )?;
+            world
+                .instances
+                .assign(world.sync_entities.iter().copied(), Self::MAX_INSTANCES)?;
             std::mem::swap(&mut world.instances.motion, &mut world.sync_motion);
         }
-        acc.indexed
-            .finish(&mut self.world.draw_batches, &mut self.world.instances.groups)?;
+        acc.indexed.finish(
+            &mut self.world.draw_batches,
+            &mut self.world.instances.groups,
+        )?;
         let force_full = self.world.force_full_instance_sync;
         {
             let world = &mut self.world;

@@ -1,5 +1,5 @@
 use engine_core::{AssetHandle, AssetId};
-use parking_lot::RwLock;
+use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard};
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -29,12 +29,20 @@ pub trait Asset: Send + Sync + 'static {
     const TYPE_NAME: &'static str;
 }
 
-trait ErasedStorage: Send + Sync {
-    fn as_any(&self) -> &dyn Any;
+/// Mesh and, only for compacted geometry, its recovery record from the same publication.
+pub struct MeshSnapshot {
+    pub mesh: Arc<crate::MeshAsset>,
+    pub recovery: Option<AssetRecord>,
+}
+
+/// A single lock covers both maps. Keep the hot handle lookup compact even for unnamed assets.
+struct Entries<T> {
+    items: HashMap<AssetId, Arc<T>>,
+    records: HashMap<AssetId, AssetRecord>,
 }
 
 struct TypedStorage<T: Asset> {
-    items: RwLock<HashMap<AssetId, Arc<T>>>,
+    entries: RwLock<Entries<T>>,
     revision: AtomicU64,
     journal: RwLock<VecDeque<AssetId>>,
     journal_capacity: usize,
@@ -43,10 +51,13 @@ struct TypedStorage<T: Asset> {
 impl<T: Asset> TypedStorage<T> {
     fn new(journal_capacity: usize) -> Self {
         Self {
-            items: RwLock::new(HashMap::new()),
+            entries: RwLock::new(Entries {
+                items: HashMap::new(),
+                records: HashMap::new(),
+            }),
             revision: AtomicU64::new(0),
             journal: RwLock::new(VecDeque::new()),
-            journal_capacity: journal_capacity.max(1),
+            journal_capacity,
         }
     }
 
@@ -74,21 +85,12 @@ impl<T: Asset> TypedStorage<T> {
         else {
             return TypedAssetDelta::Overflowed;
         };
-        if distance == 0 {
-            return TypedAssetDelta::Unchanged;
-        }
         TypedAssetDelta::Changed(
             journal
                 .range(journal.len() - distance as usize..)
                 .copied()
                 .collect(),
         )
-    }
-}
-
-impl<T: Asset> ErasedStorage for TypedStorage<T> {
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 
@@ -164,8 +166,7 @@ impl TypedAssetDelta {
 pub struct AssetRegistry {
     revision: AtomicU64,
     journal_capacity: usize,
-    storages: RwLock<HashMap<TypeId, Box<dyn ErasedStorage>>>,
-    records: RwLock<HashMap<(TypeId, AssetId), AssetRecord>>,
+    storages: RwLock<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
 }
 
 impl Default for AssetRegistry {
@@ -180,7 +181,6 @@ impl AssetRegistry {
             revision: AtomicU64::new(0),
             journal_capacity: journal_capacity.max(1),
             storages: RwLock::new(HashMap::new()),
-            records: RwLock::new(HashMap::new()),
         }
     }
 
@@ -192,8 +192,11 @@ impl AssetRegistry {
         Arc::new(Self::create_inner(journal_capacity))
     }
 
-    pub fn journal_capacity(&self) -> usize {
-        self.journal_capacity
+    fn storage<T: Asset>(&self) -> Option<MappedRwLockReadGuard<'_, TypedStorage<T>>> {
+        RwLockReadGuard::try_map(self.storages.read(), |map| {
+            map.get(&TypeId::of::<T>())?.downcast_ref()
+        })
+        .ok()
     }
 
     pub fn revision(&self) -> u64 {
@@ -202,14 +205,8 @@ impl AssetRegistry {
 
     /// Current monotonic change revision for asset type `T` only (`0` if never inserted).
     pub fn type_revision<T: Asset>(&self) -> u64 {
-        let map = self.storages.read();
-        let Some(storage) = map
-            .get(&TypeId::of::<T>())
-            .and_then(|s| s.as_any().downcast_ref::<TypedStorage<T>>())
-        else {
-            return 0;
-        };
-        storage.revision.load(Ordering::Acquire)
+        self.storage::<T>()
+            .map_or(0, |s| s.revision.load(Ordering::Acquire))
     }
 
     /// Capture an `AssetCursor` positioned at the current per-type revision for `T`.
@@ -221,27 +218,8 @@ impl AssetRegistry {
     /// Poll incremental insertions/replacements strictly for asset type `T`.
     /// Isolated from high-volume bursts of unrelated asset types.
     pub fn poll_changes_of<T: Asset>(&self, cursor: &mut AssetCursor) -> TypedAssetDelta {
-        let map = self.storages.read();
-        let Some(storage) = map
-            .get(&TypeId::of::<T>())
-            .and_then(|s| s.as_any().downcast_ref::<TypedStorage<T>>())
-        else {
-            return TypedAssetDelta::Unchanged;
-        };
-        storage.poll_changes(cursor)
-    }
-
-    fn register_asset_type<T: Asset>(&self) {
-        let mut map = self.storages.write();
-        let cap = self.journal_capacity;
-        map.entry(TypeId::of::<T>())
-            .or_insert_with(|| Box::new(TypedStorage::<T>::new(cap)));
-    }
-
-    fn ensure_storage<T: Asset>(&self) {
-        if !self.storages.read().contains_key(&TypeId::of::<T>()) {
-            self.register_asset_type::<T>();
-        }
+        self.storage::<T>()
+            .map_or(TypedAssetDelta::Unchanged, |s| s.poll_changes(cursor))
     }
 
     fn insert_named_inner<T: Asset>(
@@ -251,11 +229,10 @@ impl AssetRegistry {
         asset: T,
     ) -> AssetHandle<T> {
         let id = AssetId::from_path(key);
-        // Record fresh provenance BEFORE publishing into storage & change journal so concurrent
-        // readers never observe a newly published asset with missing or stale metadata.
-        self.records.write().insert(
-            (TypeId::of::<T>(), id),
-            AssetRecord {
+        self.publish(
+            id,
+            asset,
+            Some(AssetRecord {
                 id,
                 key: key.to_owned(),
                 type_name: T::TYPE_NAME,
@@ -263,9 +240,8 @@ impl AssetRegistry {
                 dag_hash: None,
                 cached_vertices: 0,
                 cached_triangles: 0,
-            },
-        );
-        self.insert_with_id(id, asset)
+            }),
+        )
     }
 
     /// Insert or replace an asset under a stable key/path and return its typed `AssetHandle<T>`.
@@ -285,114 +261,113 @@ impl AssetRegistry {
 
     /// Look up recorded provenance metadata for `(T, id)`.
     pub fn record<T: Asset>(&self, id: AssetId) -> Option<AssetRecord> {
-        self.records.read().get(&(TypeId::of::<T>(), id)).cloned()
+        self.storage::<T>()?
+            .entries
+            .read()
+            .records
+            .get(&id)
+            .cloned()
     }
 
     pub fn insert_with_id<T: Asset>(&self, id: AssetId, asset: T) -> AssetHandle<T> {
-        self.ensure_storage::<T>();
-        let map = self.storages.read();
-        let storage = map
-            .get(&TypeId::of::<T>())
-            .unwrap()
-            .as_any()
-            .downcast_ref::<TypedStorage<T>>()
-            .unwrap();
-        storage.items.write().insert(id, Arc::new(asset));
-        storage.record_change(id);
-        self.revision.fetch_add(1, Ordering::Release);
+        self.publish(id, asset, None)
+    }
+
+    fn publish<T: Asset>(
+        &self,
+        id: AssetId,
+        asset: T,
+        record: Option<AssetRecord>,
+    ) -> AssetHandle<T> {
+        let asset = Arc::new(asset);
+        let previous = {
+            let storage = self.storage::<T>().unwrap_or_else(|| {
+                self.storages
+                    .write()
+                    .entry(TypeId::of::<T>())
+                    .or_insert_with(|| Box::new(TypedStorage::<T>::new(self.journal_capacity)));
+                self.storage::<T>().expect("registered asset type")
+            });
+            let mut entries = storage.entries.write();
+            if let Some(record) = record {
+                entries.records.insert(id, record);
+            } else if let Some(record) = entries.records.get_mut(&id) {
+                // Hot replacement retains provenance, but never the old mesh's archive.
+                record.dag_hash = None;
+                record.cached_vertices = 0;
+                record.cached_triangles = 0;
+            }
+            let old = entries.items.insert(id, asset);
+            storage.record_change(id);
+            self.revision.fetch_add(1, Ordering::Release);
+            old
+        };
+        // An asset destructor may itself access the registry.
+        drop(previous);
         AssetHandle::new(id)
     }
 
     pub fn get<T: Asset>(&self, handle: AssetHandle<T>) -> Option<Arc<T>> {
-        let map = self.storages.read();
-        let storage = map
-            .get(&TypeId::of::<T>())?
-            .as_any()
-            .downcast_ref::<TypedStorage<T>>()?;
-        storage.items.read().get(&handle.id).cloned()
+        self.storage::<T>()?
+            .entries
+            .read()
+            .items
+            .get(&handle.id)
+            .cloned()
     }
 
-    /// Replace an existing asset's backing `Arc<T>` in-place WITHOUT advancing the global or
-    /// per-type change journals (used for cold CPU payload compaction after GPU upload).
-    pub fn compact_in_place<T: Asset>(&self, id: AssetId, f: impl FnOnce(&T) -> Option<T>) -> bool {
-        let map = self.storages.read();
-        let Some(storage) = map
-            .get(&TypeId::of::<T>())
-            .and_then(|s| s.as_any().downcast_ref::<TypedStorage<T>>())
-        else {
-            return false;
+    /// Read the archive key with its mesh so a concurrent replacement cannot mix generations.
+    pub fn mesh_snapshot(&self, id: AssetId) -> Option<MeshSnapshot> {
+        let storage = self.storage::<crate::MeshAsset>()?;
+        let entries = storage.entries.read();
+        let mesh = entries.items.get(&id)?.clone();
+        let recovery = if mesh.is_cpu_geometry_released() {
+            entries.records.get(&id).cloned()
+        } else {
+            None
         };
-        let mut items = storage.items.write();
-        let Some(existing) = items.get(&id) else {
-            return false;
-        };
-        let Some(replacement) = f(existing.as_ref()) else {
-            return false;
-        };
-        items.insert(id, Arc::new(replacement));
-        true
+        Some(MeshSnapshot { mesh, recovery })
     }
 
     /// Compact cold CPU geometry arrays on a static `MeshAsset` tagged with
-    /// [`crate::MeshCpuRetention::ReleaseAfterGpuUpload`]. Returns freed heap bytes without
-    /// advancing any asset change cursor, computing the hash and compacted copy outside the
-    /// storage write lock so concurrent `get::<MeshAsset>()` readers never stall.
-    pub fn release_mesh_cpu_geometry(&self, id: AssetId) -> usize {
-        let Some(existing) = self.get(AssetHandle::<crate::MeshAsset>::new(id)) else {
+    /// [`crate::MeshCpuRetention::ReleaseAfterGpuUpload`]. Only the exact uploaded allocation may
+    /// be compacted. Returns the reclaimable byte count without advancing change cursors.
+    pub fn release_mesh_cpu_geometry(
+        &self,
+        id: AssetId,
+        uploaded: &Arc<crate::MeshAsset>,
+    ) -> usize {
+        let Some((compacted, freed)) = uploaded.compacted_without_cpu_geometry() else {
             return 0;
         };
-        let Some((compacted, freed)) = existing.compacted_without_cpu_geometry() else {
+        let hash = crate::compute_paged_dag_hash(uploaded, crate::is_voxel_dag_mesh(uploaded));
+        let compacted = Arc::new(compacted);
+        let Some(storage) = self.storage::<crate::MeshAsset>() else {
             return 0;
         };
-        let allow_voxels = existing
-            .flags
-            .contains(crate::MeshFlags::ALLOW_VOXEL_FALLBACK);
-        let hash = crate::compute_paged_dag_hash(&existing, allow_voxels);
-        let verts = existing.positions.len() as u32;
-        let tris = (existing.indices.len() / 3) as u32;
-        let swapped = {
-            let map = self.storages.read();
-            let Some(storage) = map
-                .get(&TypeId::of::<crate::MeshAsset>())
-                .and_then(|s| s.as_any().downcast_ref::<TypedStorage<crate::MeshAsset>>())
-            else {
-                return 0;
-            };
-            let mut items = storage.items.write();
-            match items.get(&id) {
-                Some(current) if Arc::ptr_eq(current, &existing) => {
-                    items.insert(id, Arc::new(compacted));
-                    true
-                }
-                _ => false,
-            }
+        let mut entries = storage.entries.write();
+        let Entries { items, records } = &mut *entries;
+        let (Some(current), Some(record)) = (items.get_mut(&id), records.get_mut(&id)) else {
+            return 0;
         };
-        if !swapped {
+        if !Arc::ptr_eq(current, uploaded) {
             return 0;
         }
-        if let Some(rec) = self
-            .records
-            .write()
-            .get_mut(&(TypeId::of::<crate::MeshAsset>(), id))
-        {
-            rec.dag_hash = Some(hash);
-            rec.cached_vertices = verts;
-            rec.cached_triangles = tris;
-        }
+        record.dag_hash = Some(hash);
+        record.cached_vertices = uploaded.positions.len() as u32;
+        record.cached_triangles = (uploaded.indices.len() / 3) as u32;
+        *current = compacted;
         freed
     }
 
     pub fn iter<T: Asset>(&self) -> Vec<(AssetHandle<T>, Arc<T>)> {
-        let map = self.storages.read();
-        let Some(storage) = map
-            .get(&TypeId::of::<T>())
-            .and_then(|s| s.as_any().downcast_ref::<TypedStorage<T>>())
-        else {
+        let Some(storage) = self.storage::<T>() else {
             return Vec::new();
         };
         storage
-            .items
+            .entries
             .read()
+            .items
             .iter()
             .map(|(&id, arc)| (AssetHandle::new(id), Arc::clone(arc)))
             .collect()
@@ -444,7 +419,13 @@ mod tests {
         let rec_b = r.record::<B>(b.id).expect("B record preserved");
         assert_eq!(rec_a.type_name, "A");
         assert_eq!(rec_b.type_name, "B");
-        assert_eq!(rec_a.source_path.as_deref(), Some(std::path::Path::new("a.mesh")));
-        assert_eq!(rec_b.source_path.as_deref(), Some(std::path::Path::new("b.mat")));
+        assert_eq!(
+            rec_a.source_path.as_deref(),
+            Some(std::path::Path::new("a.mesh"))
+        );
+        assert_eq!(
+            rec_b.source_path.as_deref(),
+            Some(std::path::Path::new("b.mat"))
+        );
     }
 }

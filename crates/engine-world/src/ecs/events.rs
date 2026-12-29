@@ -103,7 +103,7 @@ pub(crate) struct StructuralEventBus {
 }
 
 const STRUCTURAL_JOURNAL_LIMIT: usize = 8192;
-const MAX_HOOK_FLUSH_ACTIONS: usize = 65_536;
+const MAX_DEFERRED_WAVES: usize = 65_536;
 
 impl StructuralEventBus {
     pub(crate) fn enqueue_hooks(&mut self, mut queue: HookQueue) {
@@ -163,21 +163,35 @@ impl World {
         }
     }
 
-    /// Drain all queued hook actions and pending observer triggers in FIFO order.
+    /// Each wave drains exactly the entries present at its start. Count causal
+    /// depth, not fan-out: one cell can legitimately retire >65,536 links.
     pub fn flush_deferred_hooks(&mut self) {
         if self.events.flush_depth > 0 {
             return;
         }
         self.events.flush_depth += 1;
-        let mut executed = 0usize;
-        while executed < MAX_HOOK_FLUSH_ACTIONS {
-            if let Some(action) = self.events.hook_queue.actions.pop_front() {
-                action(self);
-                executed += 1;
-            } else if self.observers.has_pending() {
-                self.flush_observers_inner();
-                executed += 1;
-            } else {
+        let mut waves = 0;
+        let mut advance = || {
+            waves += 1;
+            assert!(
+                waves <= MAX_DEFERRED_WAVES,
+                "ECS deferred hook or observer cycle exceeded {MAX_DEFERRED_WAVES} waves"
+            );
+        };
+        loop {
+            while !self.events.hook_queue.is_empty() {
+                advance();
+                for _ in 0..self.events.hook_queue.actions.len() {
+                    let action = self.events.hook_queue.actions.pop_front().unwrap();
+                    action(self);
+                }
+            }
+            // Preserve observer FIFO before returning to observer-generated hooks.
+            while self.observers.has_pending() {
+                advance();
+                self.flush_observer_wave();
+            }
+            if self.events.hook_queue.is_empty() {
                 break;
             }
         }
@@ -268,31 +282,21 @@ impl World {
             | StructuralEvent::ResourceRemoved { .. } => {}
         }
     }
+}
 
-    /// High-throughput batch residency emission for chunk `Loaded <-> Activated` toggles.
-    pub(crate) fn emit_residency_batch(&mut self, ids: &[EntityId], activated: bool) {
-        if ids.is_empty() {
-            return;
-        }
-        self.events.residency_epoch = self.events.residency_epoch.wrapping_add(1);
-        for &entity in ids {
-            self.events
-                .push_journal(StructuralEvent::ResidencyChanged { entity, activated });
-        }
-        self.messages.send_batch(
-            ids.iter()
-                .map(|&entity| ResidencyEvent { entity, activated }),
-        );
-    }
-
-    /// High-throughput batch physics deactivation emission (e.g. `Activated -> Loaded` cell unload).
-    pub(crate) fn emit_physics_activity_batch(&mut self, ids: &[EntityId], active: bool) {
-        if ids.is_empty() {
-            return;
-        }
-        self.messages.send_batch(
-            ids.iter()
-                .map(|&entity| PhysicsActivityEvent { entity, active }),
-        );
+impl StructuralEventBus {
+    /// One epoch per cell, including zero-entity visual pages. Deliver both journals
+    /// while visiting the existing block columns instead of materializing another ID list.
+    pub(crate) fn emit_residency_batch(
+        &mut self,
+        messages: &mut super::MessageBus,
+        ids: impl Iterator<Item = EntityId>,
+        activated: bool,
+    ) {
+        self.residency_epoch = self.residency_epoch.wrapping_add(1);
+        messages.send_batch(ids.map(|entity| {
+            self.push_journal(StructuralEvent::ResidencyChanged { entity, activated });
+            ResidencyEvent { entity, activated }
+        }));
     }
 }

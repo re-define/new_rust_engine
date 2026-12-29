@@ -51,7 +51,6 @@ impl RayScene {
         self.reads.push(prepared.bindings_handle);
         self.reads.extend(geom_streaming.root_bank_handles());
         self.reads.extend(geom_streaming.stream_bank_handles_live());
-        self.reads.extend(self.khr_pool.handles());
         if let Some(out) = deform_out {
             self.reads.extend(out.read_handles);
         }
@@ -68,7 +67,8 @@ impl RayScene {
             cur_tl + MAX_FRAMES_IN_FLIGHT as u64,
         )?;
         if let Some(frame) = rdg.resources_mut() {
-            let site = engine_rhi::ResourceSiteDesc::new("RayScene", "ClusterAddresses", "Graphics");
+            let site =
+                engine_rhi::ResourceSiteDesc::new("RayScene", "ClusterAddresses", "Graphics");
             self.slots[frame_slot].resources.declare(frame, site)?;
             self.clas_pool.declare(frame, site)?;
             self.dag_blas.declare(frame, site)?;
@@ -80,7 +80,7 @@ impl RayScene {
         let mut ptlas_deps = vec![
             (
                 rdg.track_buffer(prepared.cmds_handle),
-                RdgBufferUsage::AccelerationInput,
+                RdgBufferUsage::AccelerationIndirectInput,
             ),
             (
                 rdg.track_buffer(prepared.writes_handle),
@@ -152,12 +152,12 @@ impl RayScene {
         self.reads.push(prepared_gpu.bindings_handle);
         self.reads.extend(geom_streaming.root_bank_handles());
         self.reads.extend(geom_streaming.stream_bank_handles_live());
-        self.reads.extend(self.khr_pool.handles());
         if let Some(out) = deform_out {
             self.reads.extend(out.read_handles);
         }
         if let Some(frame) = rdg.resources_mut() {
-            let site = engine_rhi::ResourceSiteDesc::new("RayScene", "ClusterAddresses", "Graphics");
+            let site =
+                engine_rhi::ResourceSiteDesc::new("RayScene", "ClusterAddresses", "Graphics");
             self.slots[frame_slot].resources.declare(frame, site)?;
             self.clas_pool.declare(frame, site)?;
             self.dag_blas.declare(frame, site)?;

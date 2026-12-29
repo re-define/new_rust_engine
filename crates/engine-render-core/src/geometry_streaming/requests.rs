@@ -166,7 +166,9 @@ impl GeometryStreamingSystem {
             if let Some(a) = slot {
                 if a.has_voxel_bricks && self.frame_counter >= a.accept_requests_at {
                     for (s_idx, &pinned) in a.pinned_ray_pages.iter().enumerate() {
-                        if pinned && a.stream_to_phys[s_idx].is_none() && !a.stream_pending_io[s_idx]
+                        if pinned
+                            && a.stream_to_phys[s_idx].is_none()
+                            && !a.stream_pending_io[s_idx]
                         {
                             pinned_missing.push((aid as u32, a.num_root_pages + s_idx as u32));
                         }

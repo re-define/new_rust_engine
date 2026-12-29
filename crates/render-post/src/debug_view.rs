@@ -53,6 +53,7 @@ pub(crate) fn record_if_active(
         .into_iter()
         .map(|id| (id, RdgBufferUsage::ComputeStorageRead))
         .collect();
+    dv_buffers.push(crate::camera_read(env, rdg));
     dv_buffers.push((
         rdg.track_buffer(fb.vis_frame_buf.handle),
         RdgBufferUsage::ComputeStorageRead,

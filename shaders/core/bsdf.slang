@@ -104,6 +104,11 @@ float3 evalSkyLightSH(uint64_t sh_bda, float3 n) {
     return max(res, float3(0.008, 0.010, 0.016));
 }
 
+// Blend the traced lobe into the prefiltered sky in GGX width (alpha = r^2).
+// The compacted trace and world-cache proposals share the same support.
+static const float TRACE_ROUGHNESS_LIMIT = 0.38;
+
 float traceWeight(float r) {
-    return 1.0-smoothstep(0.18,0.38,r);
+    const float full = 0.18;
+    return 1.0 - smoothstep(full * full, TRACE_ROUGHNESS_LIMIT * TRACE_ROUGHNESS_LIMIT, r * r);
 }

@@ -139,19 +139,26 @@ impl RenderThread {
                         Arc::clone(&deletions),
                         swapchain,
                     )?;
-                    Ok((cmd_pools, gpu_scene, transfer, rhi, pipeline, bindless, deletions))
+                    Ok((
+                        cmd_pools, gpu_scene, transfer, rhi, pipeline, bindless, deletions,
+                    ))
                 })();
 
-                let (cmd_pools, gpu_scene, transfer, rhi, pipeline, bindless, deletions) = match init {
-                    Ok(v) => {
-                        let _ = init_tx.send(Ok(v.3.gpu_profiler.clone()));
-                        v
-                    }
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
-                        return;
-                    }
-                };
+                let (cmd_pools, gpu_scene, transfer, rhi, pipeline, bindless, deletions) =
+                    match init {
+                        Ok(v) => {
+                            init_tx
+                                .send(Ok(v.3.gpu_profiler.clone()))
+                                .expect("render thread startup waits for the profiler");
+                            v
+                        }
+                        Err(e) => {
+                            init_tx
+                                .send(Err(e))
+                                .expect("render thread startup waits for the failure");
+                            return;
+                        }
+                    };
 
                 let mut worker = RenderWorker {
                     assets,
@@ -178,59 +185,30 @@ impl RenderThread {
                         }
                         RtMsg::Flush { done } => {
                             let res = worker.rhi.flush();
-                            worker.slot_in_flight_tl = [0; MAX_FRAMES_IN_FLIGHT];
-                            let _ = done.send(res);
+                            if res.is_ok() {
+                                worker.slot_in_flight_tl.fill(0);
+                            }
+                            if done.send(res).is_err() {
+                                break;
+                            }
                         }
                         RtMsg::RenderFrame {
                             snapshot,
                             config,
                             readback_rgba,
                         } => {
-                            let req_reload =
-                                reload_clone.load(std::sync::atomic::Ordering::Acquire);
-                            if req_reload > worker.applied_reload_epoch {
-                                let retire_tl = device
-                                    .graphics_timeline_value
-                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                    + 1;
-                                worker.gpu_scene.reload_pipelines(retire_tl);
-                                worker.applied_reload_epoch = req_reload;
-                            }
-                            let mut resize_res = Ok(());
-                            if worker.has_swapchain {
-                                let packed = ext_clone.load(std::sync::atomic::Ordering::Acquire);
-                                let w = (packed >> 32) as u32;
-                                let h = (packed & 0xFFFF_FFFF) as u32;
-                                if w > 0 && h > 0 && [w, h] != worker.applied_extent {
-                                    // Synchronize RT targets + extent-dependent FeatureStorage +
-                                    // native reconstruction ONLY when extent actually changed!
-                                    let retire_tl = device
-                                        .graphics_timeline_value
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                        + 1;
-                                    resize_res = worker
-                                        .pipeline
-                                        .transient_lifetimes_for(config.rdg.extend_lifetimes)
-                                        .and_then(|plan| {
-                                            worker
-                                                .gpu_scene
-                                                .resize_active_viewport(
-                                                    [w, h],
-                                                    Some(&plan),
-                                                    retire_tl,
-                                                )
-                                                .map(|_| ())
-                                        });
-                                    if resize_res.is_ok() {
-                                        worker.rhi.resize_swapchain([w, h]);
-                                        worker.applied_extent = [w, h];
-                                    }
-                                }
-                            }
-                            let res = resize_res
-                                .and_then(|()| worker.execute_frame(&snapshot, &config, readback_rgba));
+                            let res = worker
+                                .apply_pending_changes(&device, &config, &reload_clone, &ext_clone)
+                                .and_then(|()| {
+                                    worker.execute_frame(&snapshot, &config, readback_rgba)
+                                });
                             // All CPU reads have ended. The RHI packet owns its upload data.
-                            let _ = reply.send(res.map(|out| (out, snapshot.into_buffers())));
+                            if reply
+                                .send(res.map(|out| (out, snapshot.into_buffers())))
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
@@ -332,7 +310,7 @@ impl RenderThread {
     }
 
     /// Returns `Ok(None)` when no frame was in flight, or `Ok(Some(pixels))` when a fresh reply arrived.
-    fn collect_pending(&mut self) -> Result<Option<Option<Vec<u8>>>> {
+    pub(crate) fn collect_pending(&mut self) -> Result<Option<Option<Vec<u8>>>> {
         let Some(frame) = self.in_flight.take() else {
             return Ok(None);
         };
@@ -414,6 +392,36 @@ struct RenderWorker {
 }
 
 impl RenderWorker {
+    fn apply_pending_changes(
+        &mut self,
+        device: &VulkanDevice,
+        config: &RenderConfig,
+        reload_epoch: &std::sync::atomic::AtomicU64,
+        desired_extent: &std::sync::atomic::AtomicU64,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let retire_at = || device.graphics_timeline_value.load(Ordering::Relaxed) + 1;
+        let reload = reload_epoch.load(Ordering::Acquire);
+        if reload > self.applied_reload_epoch {
+            self.gpu_scene.reload_pipelines(retire_at());
+            self.applied_reload_epoch = reload;
+        }
+        if self.has_swapchain {
+            let packed = desired_extent.load(Ordering::Acquire);
+            let extent = [(packed >> 32) as u32, packed as u32];
+            if !extent.contains(&0) && extent != self.applied_extent {
+                let plan = self
+                    .pipeline
+                    .transient_lifetimes_for(config.rdg.extend_lifetimes)?;
+                self.gpu_scene
+                    .resize_active_viewport(extent, Some(&plan), retire_at())?;
+                self.rhi.resize_swapchain(extent);
+                self.applied_extent = extent;
+            }
+        }
+        Ok(())
+    }
+
     fn execute_frame(
         &mut self,
         snapshot: &RenderSnapshot,
@@ -508,16 +516,16 @@ impl RenderWorker {
         let visibility = if readback_rgba
             && let Some(buffer) = &gpu_scene.viewport.targets.readback_visibility
         {
-                Some(
-                    buffer
-                        .read_mapped()?
-                        .chunks_exact(8)
-                        .map(|b| u64::from_ne_bytes(b.try_into().unwrap()))
-                        .collect(),
-                )
-            } else {
-                None
-            };
+            Some(
+                buffer
+                    .read_mapped()?
+                    .chunks_exact(8)
+                    .map(|b| u64::from_ne_bytes(b.try_into().unwrap()))
+                    .collect(),
+            )
+        } else {
+            None
+        };
         Ok((
             RenderThreadMetrics {
                 frame_id: snapshot.time.frame_id,

@@ -1,8 +1,8 @@
 use crate::device::VulkanDevice;
-use crate::resources::GpuBuffer;
+use crate::resources::{DeferredDeletionQueue, GpuBuffer};
 use crate::{MemoryClass, MemoryLocation};
 use anyhow::Result;
-use engine_rhi::{BufferHandle, BufferUsage};
+use engine_rhi::{BufferHandle, BufferUsage, StagingCopyCmd};
 use std::sync::Arc;
 
 /// Persistent host-mapped staging ring buffer for zero-allocation DMA uploads
@@ -46,17 +46,12 @@ impl StagingRingBuffer {
     }
 
     pub fn reclaim(&mut self, completed_timeline: u64) {
-        let mut i = 0;
-        while i < self.retirements.len() {
-            if self.retirements[i].0 <= completed_timeline {
-                self.tail = self.tail.max(self.retirements[i].1);
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        if i > 0 {
-            self.retirements.drain(0..i);
+        let count = self
+            .retirements
+            .partition_point(|&(tl, _)| tl <= completed_timeline);
+        if count > 0 {
+            self.tail = self.tail.max(self.retirements[count - 1].1);
+            self.retirements.drain(..count);
         }
     }
 
@@ -69,23 +64,29 @@ impl StagingRingBuffer {
         if size == 0 || size > self.capacity {
             return Ok(None);
         }
-        let align = align.max(16);
-        let aligned_head = self.head.next_multiple_of(align);
-        let mut phys_off = aligned_head % self.capacity;
-        let start = if phys_off + size > self.capacity {
-            let pad = self.capacity - phys_off;
-            phys_off = 0;
-            aligned_head + pad
-        } else {
-            aligned_head
+        // Vulkan offsets are physical. After wrapping at a non-aligned capacity,
+        // aligning the monotonic cursor itself can produce a misaligned offset.
+        let physical = self.head % self.capacity;
+        let aligned = physical.checked_next_multiple_of(align.max(16));
+        let (start, phys_off) = match aligned {
+            Some(a) if a <= self.capacity - size => (self.head + (a - physical), a),
+            _ => (self.head + (self.capacity - physical), 0),
         };
         let end = start + size;
-        if end.saturating_sub(self.tail) > self.capacity {
+        // In an empty ring, alignment and wrap padding have no outstanding owner.
+        // Retire that padding immediately so a capacity-sized write can make progress.
+        let tail = if self.head == self.tail {
+            start
+        } else {
+            self.tail
+        };
+        if end - tail > self.capacity {
             return Ok(None);
         }
 
         self.buffer.write_mapped(phys_off as usize, data)?;
         self.head = end;
+        self.tail = tail;
         Ok(Some(StagingAllocation {
             buffer: self.buffer.handle,
             offset: phys_off,
@@ -93,7 +94,54 @@ impl StagingRingBuffer {
         }))
     }
 
+    /// A required upload cannot be deferred when optional streaming fills the ring.
+    /// Keep any spill buffer alive until the same frame timeline as a ring allocation.
+    pub fn stage_required(
+        &mut self,
+        dst_buffer: BufferHandle,
+        bytes: &[u8],
+        timeline: u64,
+        deletions: &DeferredDeletionQueue,
+        copies: &mut Vec<StagingCopyCmd>,
+    ) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (src_buffer, src_offset) = if let Some(alloc) = self.allocate_and_write(bytes, 16)? {
+            self.mark_submitted(timeline);
+            (alloc.buffer, alloc.offset)
+        } else {
+            let mut spill = GpuBuffer::new(
+                Arc::clone(&self.buffer.device),
+                MemoryClass::Upload,
+                "RequiredUploadOverflow",
+                bytes.len() as u64,
+                BufferUsage::TRANSFER_SRC,
+                MemoryLocation::CpuToGpu,
+            )?;
+            spill.write_mapped(0, bytes)?;
+            let handle = spill.handle;
+            deletions.push(timeline, spill);
+            (handle, 0)
+        };
+        copies.push(StagingCopyCmd {
+            src_buffer,
+            src_offset,
+            dst_buffer,
+            dst_offset: 0,
+            size: bytes.len() as u64,
+        });
+        Ok(())
+    }
+
     pub fn mark_submitted(&mut self, timeline_value: u64) {
+        if let Some((timeline, end)) = self.retirements.last_mut() {
+            debug_assert!(timeline_value >= *timeline);
+            if timeline_value == *timeline {
+                *end = self.head;
+                return;
+            }
+        }
         self.retirements.push((timeline_value, self.head));
     }
 

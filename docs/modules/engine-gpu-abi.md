@@ -1,35 +1,31 @@
 # `engine-gpu-abi` 模块技术文档
 
-> **架构层级**：Layer 0 — 零依赖跨 CPU/GPU 布局常量与 Cluster DAG 硬限制单源底座  
-> **物理路径**：[`crates/engine-gpu-abi/`](../../crates/engine-gpu-abi/)
+`engine-gpu-abi` 位于第 0 层。[包清单](../../crates/engine-gpu-abi/Cargo.toml)没有外部依赖或其他工作区依赖。[src/lib.rs](../../crates/engine-gpu-abi/src/lib.rs) 集中定义烘焙、CPU 资源分配和 Slang 寻址共享的数值约束。
 
----
+## 1. 常量导出与使用方
 
-## 1. 模块定位与核心职责
+- `engine-assets` 通过 `dag_bvh` 重导出 `dag_limits`，每个网格簇最多 128 个顶点和 128 个三角形，BVH 分支数上限为 8。`engine-world` 使用 `GPU_MAX_MESHES` 控制合并资源数量。
+- `engine-render-api` 和 `engine-render-core` 将本包重导出为 `layout`。渲染特性通过这些接口访问常量。渲染内核的构建脚本也直接使用噪声尺寸生成 1024 × 1024 的 STBN 图集，其中有 8 × 8 张 128 × 128 的切片。
+- [engine-shader-build 的 write_engine_layout](../../crates/engine-shader-build/src/lib.rs) 按 `ALL_SLANG_TABLES` 的顺序遍历顶层 `TOP_LEVEL_SLANG` 和各领域的 `SLANG` 表，共从 14 张表中将 343 个数值常量写入 `OUT_DIR/engine_layout.slang`。`layout_word` 和 `shared_constants!` 在编译期检查主机常量能否用 32 位无符号数表示。共享结构定义与布局断言由 [structs.rs](../../crates/engine-shader-build/src/structs.rs) 生成。
 
-`engine-gpu-abi` 是工作区最底层的**零外部依赖纯常量 Crate**，作为 `engine-assets`、`engine-shader-build`、`engine-render-core` 以及全部 7 个核心 `render-*` 特性包的共享 ABI 单一真相源：
+## 2. 关键布局契约
 
-1. **彻底根除跨 Crate `#[path = "..."]` 源码偷渡**：取代历史遗留的 `engine-shader-build` 与 `engine-render-core/build.rs` 跨包 `#[path = "../../engine-render-core/src/layout.rs"]` 引用，使 Cargo 通过原生依赖 DAG 自动追踪常量变更并触发精确重编。
-2. **Cluster DAG 拓扑硬限制单源化（`dag_limits`）**：统一定义 `MAX_MESHLET_VERTS = 128`、`MAX_MESHLET_TRIS = 128` 与 `MAX_BVH_FANOUT = 8`，同步约束离线 `.ndag` 烘焙器、Mesh Shader 共享内存布局与 24.8 软光栅。
-3. **跨语言 GPU 缓冲区、间接参数、反馈表与标志位常量字典**：定义 `GPU_MAX_INSTANCES (131_072)`、`GEOM_STREAM_BANK_PAGES = 256`（支撑 `8 × 32 MiB` 按需 `.ndag` 流式页池 Bank 表寻址）、Froxel 光源网格、5 级 VSM 宽度、1,296 B `cluster_args` 间接字偏移表、`GpuFeedbackPacket`、开放寻址流式反馈哈希表 `FEEDBACK_BYTES (32,776 B)`、按域拆分的 6 组标志子模块（`camera_flags`/`world_light`/`world_cache`/`radiance_cache`/`irradiance_field`/`instance_flags`，并统一由 `draw_flags` 重导出）、`culling` 开关位、SVT/RVT、Nanite 细分查表，以及带编译期 `<= u32::MAX` 守卫的 `TOP_LEVEL_SLANG` 与 `ALL_SLANG_TABLES` 单源表（供 `engine-shader-build` 零手工镜像生成 `engine_layout.slang`）。
+| 数据 | 约束与使用方式 |
+| --- | --- |
+| GPU 场景 | `GPU_MAX_INSTANCES` 为 131,072。动态实例从低端增长，静态实例从高端增长。 |
+| 地表参数 | `WORLD_SURFACE_BYTES` 为 168 B，供 `engine-assets` 和 `engine-shader-build` 共同校验 `GpuWorldSurfaceParams`。原有八组四分量参数后连续存放三行 RGB 调色矩阵与一个混合权重。 |
+| 几何流送 | 根页每组 512 页，流送页每组 256 页，最多 2,048 个流送页。 |
+| 光照与材质 | 光源网格为 16 × 10 × 24，光源索引使用 11 位，最多 2,048 盏灯。材质按 6 个模型桶与 1 个扩展桶分箱。 |
+| `cluster_args` | 间接参数占 324 个 `u32`，共 1,296 B。两次光栅阶段各有独立的 PatchSplit 参数区。每区含 6 级分裂和 1 条终止记录，每条记录包含分派维度 XYZ、数量和起始位置，共 35 个字。 |
+| HUD 与二维派发 | `HUD_TILE_SIZE = 16` 同时决定 [CPU 分块](../../crates/engine-hud/src/batch.rs) 与 [GPU 线程组](../../shaders/post/hud.slang)的边长。`DISPATCH_ROW_GROUPS = 65535` 同时决定 [工作组排布](../../crates/engine-render-core/src/dispatch.rs) 和 [线性索引还原](../../shaders/sampling/dispatch_queue.slang)的行宽。 |
+| `feedback` | [GpuFeedbackPacket](../../crates/engine-render-api/src/abi.rs) 读取 142 个计数字，共 568 B。`SHADOW_DEMAND` 与 `RESAMPLE_REFLECTION` 各占连续 4 个字。流送请求单独使用 [paging.rs](../../crates/engine-render-api/src/paging.rs) 定义的 32,776 B 哈希表。 |
 
----
+`draw_flags` 统一重导出相机、世界光源、世界缓存、辐射缓存、辐照度场和实例标志。独立的 `culling`、`svt`、`rvt`、`tess` 和 `lighting_stride` 负责剔除、纹理、细分及照明记录步长。
 
-## 2. 依赖关系与真实源码布局
-
-- **`Cargo.toml` 依赖**：**无任何外部或工作区依赖**。
-- **下游消费方**：
-  - `engine-assets`：`src/dag_bvh.rs` 直接重导出 `engine_gpu_abi::dag_limits::*`；
-  - `engine-shader-build`：构建期调用 `engine_gpu_abi::emit_slang()` 生成 `OUT_DIR/engine_layout.slang` 并引用其数组维度常量校验 25 个 `SHARED_STRUCTS`；
-  - `engine-render-core`：`lib.rs` 通过 `pub use engine_gpu_abi as layout;` 透明公开，且 `build.rs` 通过 `[build-dependencies]` 直接使用 `NOISE_TILE_SIDE` 等常量烘焙 STBN 蓝噪声图集。
-
-| 源码文件 | 核心导出项 | 职责说明 |
-| :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-gpu-abi/src/lib.rs) | `dag_limits`、`cluster_args`、`feedback`、`draw_flags`、`culling`、`emit_slang()` 及全部 GPU 网格/阴影/细分/噪声布局常量 | 跨 Rust 与 Slang 的纯编译期常量真源与 `engine_layout.slang` 生成器 |
-
----
+修改间接参数和计数器时，应同步核对 [GPU 遍历的范围重叠检查](../../crates/engine-render-core/src/gpu_scene/traversal/tests.rs) 与着色器实际读写范围。检查覆盖所有 BVH 层、材质桶和两个阶段的 PatchSplit 终止记录。
 
 ## 3. 相关文档
 
-- 着色器构建与 25 结构体代码生成：[engine-shader-build.md](engine-shader-build.md)
-- 全引擎数据结构与跨语言 ABI 字典：[../data-structures-and-abi.md](../data-structures-and-abi.md)
+- [HUD 图元、分块及像素坐标](engine-hud.md)
+- [着色器构建与结构体生成](engine-shader-build.md)
+- [数据结构与跨语言 ABI 字典](../data-structures-and-abi.md)

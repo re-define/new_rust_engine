@@ -132,7 +132,7 @@ pub fn add_particle_systems(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("ParticleComposite")
-            .reads(&[prod::ParticleEnergy::NAME])
+            .reads(&[prod::View::NAME, prod::ParticleEnergy::NAME])
             .writes(&[prod::Hdr::NAME]),
         ParticleStage::Composite,
     );

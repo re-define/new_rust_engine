@@ -6,7 +6,7 @@ from geometry import Mesh, frame
 
 
 def paving(lib):
-    m = Mesh("Quay", horizon=True, indexed=True)
+    m = Mesh("Quay", horizon=True)
     m.quad("Asphalt", (-48, -48, 0), (48, -48, 0), (48, 48, 0), (-48, 48, 0))
     for side in range(4):
         m.transform = frame((0, 0, 0), side * pi / 2)

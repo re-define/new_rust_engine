@@ -44,6 +44,8 @@ pub(super) struct ExternalChunk {
     )]
     pub(super) coord: [i32; 3],
     pub(super) file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) info: Option<engine_world::CellFileInfo>,
 }
 
 #[derive(serde::Serialize, Deserialize)]

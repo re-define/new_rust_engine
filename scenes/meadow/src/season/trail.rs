@@ -1,8 +1,8 @@
 //! Runner ground trail stride tracker, UAF runner choreography, and RVT footpath stamps.
 
 use super::{MeadowClock, lerp};
-use engine_mover::MoverInputCmd;
 use engine_render_api::{GpuRvtStamp, RvtVolumeId};
+use engine_sim::authoring::MoverInputCmd;
 use engine_sim::{AgentBehavior, AgentMotion, AgentUpdate};
 use glam::{Vec2, Vec3};
 use std::sync::Arc;
@@ -112,16 +112,26 @@ impl AgentBehavior for MeadowRunnerBehavior {
 
 /// Curved worn-earth footpath decals baked with zero overdraw into Meadow's RVT Surface stack
 /// during Summer & Autumn (blanketed cleanly by snow in Winter).
-pub(crate) fn meadow_footpath_stamps(vol: RvtVolumeId) -> Vec<GpuRvtStamp> {
-    let mut out = Vec::with_capacity(6);
-    for &(cx, cz, dx, dz, hl, hw, blend) in &[
-        (-3.10_f32, 1.70_f32, 0.96_f32, 0.28_f32, 1.55_f32, 0.85_f32, 0.62_f32),
-        (-1.15_f32, 2.08_f32, 0.96_f32, 0.27_f32, 1.65_f32, 0.92_f32, 0.66_f32),
-        (0.75_f32, 2.76_f32, 0.91_f32, 0.42_f32, 1.75_f32, 0.98_f32, 0.68_f32),
-        (2.55_f32, 3.70_f32, 0.85_f32, 0.53_f32, 1.80_f32, 1.00_f32, 0.64_f32),
-        (4.15_f32, 4.78_f32, 0.80_f32, 0.60_f32, 1.75_f32, 0.96_f32, 0.54_f32),
-    ] {
-        out.push(GpuRvtStamp::color_decal(
+pub(crate) fn meadow_footpath_stamps(vol: RvtVolumeId) -> [GpuRvtStamp; 5] {
+    [
+        (
+            -3.10_f32, 1.70_f32, 0.96_f32, 0.28_f32, 1.55_f32, 0.85_f32, 0.62_f32,
+        ),
+        (
+            -1.15_f32, 2.08_f32, 0.96_f32, 0.27_f32, 1.65_f32, 0.92_f32, 0.66_f32,
+        ),
+        (
+            0.75_f32, 2.76_f32, 0.91_f32, 0.42_f32, 1.75_f32, 0.98_f32, 0.68_f32,
+        ),
+        (
+            2.55_f32, 3.70_f32, 0.85_f32, 0.53_f32, 1.80_f32, 1.00_f32, 0.64_f32,
+        ),
+        (
+            4.15_f32, 4.78_f32, 0.80_f32, 0.60_f32, 1.75_f32, 0.96_f32, 0.54_f32,
+        ),
+    ]
+    .map(|(cx, cz, dx, dz, hl, hw, blend)| {
+        GpuRvtStamp::color_decal(
             vol,
             [cx, cz],
             [dx, dz],
@@ -129,9 +139,8 @@ pub(crate) fn meadow_footpath_stamps(vol: RvtVolumeId) -> Vec<GpuRvtStamp> {
             hw,
             blend,
             0.78,
-            [0.30, 0.23, 0.12],
+            super::palette::FOOTPATH,
             0.94,
-        ));
-    }
-    out
+        )
+    })
 }

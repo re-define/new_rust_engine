@@ -3,24 +3,15 @@
 //! until the entire cell finishes staging and atomically publishes.
 
 use super::*;
-
-enum StagedRow {
-    Authored {
-        slot: (Layer, usize),
-        desc: EntitySpawnDesc,
-    },
-    Runtime {
-        index: u32,
-        desc: EntitySpawnDesc,
-    },
-}
+use std::sync::Weak;
 
 pub(super) struct Build {
     receipt: engine_jobs::io::IoReceipt,
     pub change: Transition,
-    pub total: CellCounts,
-    pub count: CellCounts,
-    rows: std::vec::IntoIter<StagedRow>,
+    total: CellCounts,
+    count: CellCounts,
+    delta: Option<Weak<crate::ChunkDelta>>,
+    rows: SourceRows,
     blocks: Vec<BlockId>,
     // Only the part that must reuse an existing layer's blocks needs a temporary arena.
     extra: Option<WorldMemoryArena>,
@@ -61,40 +52,13 @@ impl Build {
             .map(|_| allocate(&mut w.spatial.arena))
             .collect();
         let total = rows.counts();
-        let runtime_len = w
-            .persistence
-            .chunk_delta(change.coord)
-            .map_or(0, |d| d.runtime_entities.len());
-        let mut staged = Vec::with_capacity(total.total() + runtime_len);
-        let mut raw = rows.into_rows().into_iter();
-        for idx in 0..total.detail {
-            if let Some(desc) = raw.next() {
-                staged.push(StagedRow::Authored {
-                    slot: (Layer::Detail, idx),
-                    desc,
-                });
-            }
-        }
-        if let Some(delta) = w.persistence.chunk_delta(change.coord) {
-            for (idx, rt) in delta.runtime_entities.iter().enumerate() {
-                staged.push(StagedRow::Runtime {
-                    index: idx as u32,
-                    desc: rt.desc.clone(),
-                });
-            }
-        }
-        for (idx, desc) in raw.enumerate() {
-            staged.push(StagedRow::Authored {
-                slot: (Layer::Shared, idx),
-                desc,
-            });
-        }
         Ok(Self {
             receipt,
             change,
             total,
             count,
-            rows: staged.into_iter(),
+            delta: w.persistence.watch_delta(change.coord),
+            rows: SourceRows::new(rows, w.persistence.chunk_delta(change.coord)),
             blocks,
             extra,
             extra_blocks,
@@ -103,6 +67,18 @@ impl Build {
             foliage: 0,
             fast_geo,
         })
+    }
+
+    pub(super) fn can_resume(&self, w: &World) -> bool {
+        // Equal counts don't prove the same slots survived, or that the saved
+        // transforms of already staged rows are still current.
+        let coord = self.change.coord;
+        let unchanged = match (&self.delta, w.persistence.watch_delta(coord)) {
+            (None, None) => true,
+            (Some(before), Some(now)) => Weak::ptr_eq(before, &now),
+            _ => false,
+        };
+        unchanged && w.spawn_count(coord, self.total) == self.count
     }
 
     pub fn cancel(self, w: &mut World) {
@@ -122,32 +98,23 @@ impl Build {
         &mut self,
         w: &mut World,
         stats: &mut StreamingStats,
-        start: std::time::Instant,
+        budget: Option<std::time::Instant>,
     ) -> bool {
         let origin = w.chunk_origin(self.change.coord);
         let cfg = w.config;
-        while self.rows.len() > 0 {
-            if stats.committed_entities as usize >= cfg.max_spawns_per_frame
-                || (stats.committed_entities > 0
-                    && self.rows.len().is_multiple_of(32)
-                    && start.elapsed().as_secs_f32() * 1000. >= cfg.commit_budget_ms)
+        while self.rows.remaining() > 0 {
+            if let Some(start) = budget
+                && (stats.committed_entities as usize >= cfg.max_spawns_per_frame
+                    || (stats.committed_entities > 0
+                        && self.rows.remaining().is_multiple_of(32)
+                        && start.elapsed().as_secs_f32() * 1000. >= cfg.commit_budget_ms))
             {
                 return false;
             }
-            let (mut desc, source_row, source_layer) = match self.rows.next().unwrap() {
-                StagedRow::Authored { slot, mut desc } => {
-                    if !w.prepare_row(self.change.coord, slot, &mut desc) {
-                        continue;
-                    }
-                    (desc, slot.1 as u32, slot.0.kind() as u8)
-                }
-                StagedRow::Runtime { index, mut desc } => {
-                    desc.tags.insert(EntityTags::SPATIALLY_LOADED);
-                    desc.tags
-                        .remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
-                    (desc, index, RUNTIME_PERSISTED_SOURCE_LAYER)
-                }
-            };
+            let (slot, mut desc) = self.rows.next().unwrap();
+            if !w.prepare_row(self.change.coord, slot, &mut desc) {
+                continue;
+            }
             if desc.light.is_some() {
                 desc.tags.insert(EntityTags::LIGHT);
             }
@@ -162,7 +129,7 @@ impl Build {
                     .block_bytes_mut(self.extra_blocks[page - self.blocks.len()])
             };
             block_soa::push_row(bytes, World::make_row(id, &desc, origin)).expect("reserved row");
-            self.ids.push((id, source_row, source_layer));
+            self.ids.push((id, slot.1 as u32, slot.0 as u8));
             let loc = &mut w.registry.locations[id.index as usize];
             loc.set_authored(true);
             loc.set_chunk_coord(self.change.coord);
@@ -183,8 +150,7 @@ impl Build {
         w.retire_blocks(coord, Retire::Authored);
         let fast_geo = self.fast_geo.take();
         let slot = {
-            let chunk = w.ensure_chunk(coord, desired);
-            chunk.residency = desired;
+            let (_, chunk) = w.spatial.set_residency(coord, desired);
             chunk.staged_fast_geo = fast_geo.clone();
             chunk.slot_id
         };
@@ -211,7 +177,6 @@ impl Build {
                 header.archetype_id = SHARED;
             }
         }
-        let mut entered_ids = Vec::new();
         for (i, (id, source_row, source_layer)) in self.ids.into_iter().enumerate() {
             let loc = &mut w.registry.locations[id.index as usize];
             debug_assert!(!loc.is_alive() && loc.generation == id.generation);
@@ -224,9 +189,6 @@ impl Build {
             loc.block_id = self.blocks[page];
             loc.row_index = row as u16;
             loc.set_source(source_row, source_layer);
-            if desired == ChunkResidency::Activated {
-                entered_ids.push(id);
-            }
         }
         w.spatial
             .chunks
@@ -236,10 +198,8 @@ impl Build {
             .extend(self.blocks);
         w.components
             .publish_columns(self.components, &mut w.registry);
-        if !entered_ids.is_empty() {
-            w.emit_residency_batch(&entered_ids, true);
-        } else if desired == ChunkResidency::Activated {
-            w.events.residency_epoch = w.events.residency_epoch.wrapping_add(1);
+        if desired == ChunkResidency::Activated {
+            w.notify_residency(coord, true);
         }
         w.activity.active_foliage_count += self.foliage;
         w.activity.entity_count += self.count.total() as u32;
@@ -271,6 +231,122 @@ mod tests {
     }
 
     #[test]
+    fn promoted_runtime_delta_keeps_its_original_slot_across_sync_and_staged_reloads() -> Result<()>
+    {
+        let mut w = World::new(
+            StreamingConfig {
+                max_spawns_per_frame: 1,
+                ..Default::default()
+            },
+            2,
+        )?;
+        let near = StreamSources::camera(DVec3::ZERO);
+        w.register_chunk_blueprint(ChunkBlueprint {
+            detail_entities: vec![EntitySpawnDesc::default(); 3],
+            ..Default::default()
+        });
+        w.persistence_mut().add_runtime_entity(
+            IVec3::ZERO,
+            EntitySpawnDesc {
+                name: "loot".into(),
+                tags: EntityTags::MOVABLE,
+                ..Default::default()
+            },
+            vec![17],
+        );
+        w.persistence_mut()
+            .add_runtime_entity(IVec3::X, Default::default(), vec![88]);
+        assert_eq!(
+            wait(&mut w, near, |s| s.deferred_transitions == 0)?.total_entities,
+            4
+        );
+        let id = w.query::<crate::NameComponent>().next().unwrap().0;
+        let pos = DVec3::X * (f64::from(w.config.chunk_size_m) + 20.);
+        w.set_world_transform(id, pos, Quat::IDENTITY, None);
+        assert_eq!(w.migrate_dirty()?, 1);
+        assert_eq!(w.persisted_custom_state(id), Some([17].as_slice()));
+        assert!(w.authored_slot_key(id).is_none());
+        for staged in [false, true] {
+            w.unload_chunk(IVec3::ZERO);
+            assert_eq!(w.name(id), Some("loot"));
+            let s = if staged {
+                wait(&mut w, near, |s| s.deferred_transitions == 0)?
+            } else {
+                w.stream_sync(near)?
+            };
+            assert_eq!(s.total_entities, 4);
+            assert_eq!(w.query::<crate::NameComponent>().count(), 1);
+            assert_eq!(w.world_position(id), Some(pos));
+            assert_eq!(w.persisted_custom_state(id), Some([17].as_slice()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_saved_slots_restarts_only_the_affected_staged_cell() -> Result<()> {
+        let mut w = World::new(
+            StreamingConfig {
+                max_spawns_per_frame: 1,
+                ..Default::default()
+            },
+            1,
+        )?;
+        let coord = IVec3::ZERO;
+        let near = StreamSources::camera(DVec3::ZERO);
+        let key = |index| crate::AuthoredSlotKey {
+            layer: crate::AuthoredLayerKind::Detail,
+            index,
+        };
+        w.register_chunk_blueprint(ChunkBlueprint {
+            detail_entities: ["A", "B", "C"]
+                .map(|name| EntitySpawnDesc {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        });
+        w.persistence_mut().mark_destroyed(coord, key(2));
+        wait(&mut w, near, |s| s.staged_entities == 1)?;
+
+        // A is staged. The new save also has two live rows, but now they are B and C.
+        let mut save = crate::WorldPersistenceStore::default();
+        save.mark_destroyed(coord, key(0));
+        w.load_persistence(save);
+        assert_eq!(w.stream_sync(near)?.total_entities, 2);
+        let mut names: Vec<_> = w
+            .query::<crate::NameComponent>()
+            .map(|(_, n)| n.0.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["B", "C"]);
+
+        // An in-place edit of an already staged row must also reach asynchronous publication.
+        w.unload_chunk(coord);
+        wait(&mut w, near, |s| s.staged_entities == 1)?;
+        let pos = DVec3::X * 12.;
+        w.persistence_mut().record_mutation(
+            coord,
+            key(1),
+            crate::PersistedEntityState {
+                world_position: pos,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+                tags: None,
+                custom_state: Vec::new(),
+            },
+        );
+        let complete = wait(&mut w, near, |s| s.deferred_transitions == 0)?;
+        assert_eq!(complete.total_entities, 2);
+        let (id, _) = w
+            .query::<crate::NameComponent>()
+            .find(|(_, n)| n.0 == "B")
+            .unwrap();
+        assert_eq!(w.world_position(id), Some(pos));
+        Ok(())
+    }
+
+    #[test]
     fn oversized_cell_is_invisible_during_staging_and_cancel_reclaims_all_rows() -> Result<()> {
         let cfg = StreamingConfig {
             max_spawns_per_frame: 3,
@@ -296,7 +372,10 @@ mod tests {
         let stats = wait(&mut w, near, |s| s.pending_builds > 0)?;
         assert_eq!((stats.staged_entities, stats.total_entities), (3, 0));
         assert_eq!(w.query::<LightComponent>().count(), 0);
-        assert_eq!(w.registry.slots().iter().filter(|l| l.is_alive()).count(), 0);
+        assert_eq!(
+            w.registry.slots().iter().filter(|l| l.is_alive()).count(),
+            0
+        );
         assert!(w.query::<crate::AssemblyComponent>().next().is_none());
         assert!(w.peek_messages(&res_cursor).next().is_none());
         // Moving away cancels the staged build and reclaims every arena block.
@@ -329,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn loaded_to_activated_is_zero_io_o1_toggle_preserving_entities_and_components() -> Result<()> {
+    fn loaded_to_activated_is_zero_io_toggle_preserving_entities_and_components() -> Result<()> {
         let cfg = StreamingConfig {
             chunk_size_m: 128.0,
             loading_range_m: 256.0,

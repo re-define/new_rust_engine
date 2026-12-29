@@ -60,6 +60,7 @@ impl RenderSystem for WorldLightGrid {
         let count = env.snapshot.scene.secondary_lights.len() as u32;
         if count > 0 {
             let pipes = crate::pipelines::DirectPipelines::get(env)?;
+            let camera = rdg.track_buffer(fb.camera_buf.handle);
             let lights = rdg.track_buffer(fb.world_lights.handle);
             let push = WorldLightGridPush {
                 camera: cam_bda,
@@ -70,6 +71,7 @@ impl RenderSystem for WorldLightGrid {
                 RdgQueue::AsyncCompute,
                 vec![],
                 vec![
+                    (camera, RdgBufferUsage::ComputeStorageRead),
                     (lights, RdgBufferUsage::ComputeStorageRead),
                     (grid, RdgBufferUsage::ComputeStorageReadWrite),
                 ],
@@ -102,10 +104,11 @@ impl RenderSystem for WorldOccluders {
         let fb = env.frame_buffers();
         let grid = rdg.track_buffer(fb.world_light_grid.handle);
         let pipes = crate::pipelines::DirectPipelines::get(env)?;
+        let camera = rdg.track_buffer(fb.camera_buf.handle);
         if dispatch_span > 0 {
             let instances = rdg.track_buffer(scene.world.instances_gpu_buf.handle);
-            let packed_spans =
-                u64::from(scene.world.active_dyn_span) | (u64::from(scene.world.active_static_low) << 32);
+            let packed_spans = u64::from(scene.world.active_dyn_span)
+                | (u64::from(scene.world.active_static_low) << 32);
             let push = WorldOccludersPush {
                 camera: fb.camera_buf.device_address,
                 instances: scene.world.instances_gpu_buf.device_address,
@@ -116,6 +119,7 @@ impl RenderSystem for WorldOccluders {
                 RdgQueue::AsyncCompute,
                 vec![],
                 vec![
+                    (camera, RdgBufferUsage::ComputeStorageRead),
                     (instances, RdgBufferUsage::ComputeStorageRead),
                     (grid, RdgBufferUsage::ComputeStorageReadWrite),
                 ],
@@ -143,7 +147,10 @@ impl RenderSystem for WorldOccluders {
                 name,
                 RdgQueue::AsyncCompute,
                 vec![],
-                vec![(grid, RdgBufferUsage::ComputeStorageReadWrite)],
+                vec![
+                    (camera, RdgBufferUsage::ComputeStorageRead),
+                    (grid, RdgBufferUsage::ComputeStorageReadWrite),
+                ],
                 GpuCommand::compute(
                     pipes.occlusion_scan,
                     &scan,

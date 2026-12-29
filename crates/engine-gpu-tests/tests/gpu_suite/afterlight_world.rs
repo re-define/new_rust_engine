@@ -3,15 +3,11 @@ use super::*;
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Result<()> {
-    use engine_world::static_scene::StaticScene;
     use engine_render_core::{RenderOptions, ShadowMode};
+    use engine_world::static_scene::StaticScene;
     use std::collections::BTreeSet;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let package = packages::catalog()?.open(root.join("scenes/afterlight"))?;
+    let package = packages::afterlight()?;
     let run = packages::StudioRun {
-        hour: None,
-        trace: Default::default(),
-        validation: Default::default(),
         size: [640, 360],
         npcs: package.default_npcs(),
         render: RenderOptions {
@@ -20,7 +16,7 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
         },
         ..Default::default()
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), &run)?;
+    let (mut engine, mut clock) = run.load_offscreen(&package)?;
     let train = engine
         .world
         .query::<engine_world::LightComponent>()
@@ -124,34 +120,33 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
 
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
-fn afterlight_dense_district_exceeds_legacy_visibility_slots() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let package = packages::catalog()?.open(root.join("scenes/afterlight"))?;
+fn afterlight_dense_district_streams_a_mixed_skyline() -> Result<()> {
+    let package = packages::afterlight()?;
     let run = packages::StudioRun {
-        hour: None,
-        trace: Default::default(),
-        validation: Default::default(),
         size: [960, 540],
-        npcs: 0,
-        render: Default::default(),
         ..Default::default()
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), &run)?;
+    let (mut engine, mut clock) = run.load_offscreen(&package)?;
     let cel = clock.publish_daylight(&mut engine.world, None, false, FrameInput::WARMUP);
     let mut peak = 0;
-    // Stream the skyline. The conventional route includes windows, rails and signs.
+    // The district now bakes the buildings, windows and signs into clustered geometry.
+    // The direct indexed visibility limit is exercised independently in blocks.rs.
+    let mut mixed = false;
+    let cam = make_camera(
+        package.camera(),
+        (glam::DVec3::new(0., 198., 190.), glam::DVec3::ZERO),
+        run.size,
+        run.size,
+        &cel,
+        [0.; 2],
+    );
     for i in 0..72 {
-        let cam = make_camera(
-            package.camera(),
-            (glam::DVec3::new(0., 198., 190.), glam::DVec3::ZERO),
-            run.size,
-            run.size,
-            &cel,
-            [0.; 2],
-        );
-        let out = engine.step_frame(cam, FrameInput::BENCHMARK, i == 71, None, cel.phase)?;
+        let out =
+            engine.step_frame(cam.clone(), FrameInput::BENCHMARK, i == 71, None, cel.phase)?;
         let gs = out.metrics.gpu_stream;
-        peak = peak.max(gs.gpu_scene_instances - gs.dag_instances_active);
+        peak = peak.max(gs.dag_instances_active);
+        mixed |= gs.static_blocks.indexed_rows > 0
+            && gs.static_blocks.rows > gs.static_blocks.indexed_rows;
         if i == 71 {
             assert_eq!(
                 out.rgba8.unwrap().len(),
@@ -159,8 +154,8 @@ fn afterlight_dense_district_exceeds_legacy_visibility_slots() -> Result<()> {
             );
         }
     }
-    assert!(peak > 8192, "only {peak} traditional instances");
-    println!("Afterlight peak traditional instances {peak}");
+    assert!(peak > 8192, "only {peak} clustered instances");
+    assert!(mixed, "no mixed indexed and clustered static pages");
     Ok(())
 }
 
@@ -169,18 +164,12 @@ fn afterlight_dense_district_exceeds_legacy_visibility_slots() -> Result<()> {
 fn afterlight_shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
     use engine_world::Phase;
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
+    let scene = packages::afterlight()?;
     let run = packages::StudioRun {
-        hour: None,
-        trace: Default::default(),
-        validation: Default::default(),
         size: [320, 180],
-        npcs: 0,
-        render: Default::default(),
         ..Default::default()
     };
-    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
+    let (mut engine, mut sky) = run.load_offscreen(&scene)?;
     engine.synchronous_streaming = true;
     let actor = probe_actor(&mut engine)?;
     let eye = scene.sample_camera(0.);
@@ -256,39 +245,46 @@ fn afterlight_shared_clock_covers_pause_offline_and_single_step() -> Result<()> 
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Result<()> {
     use engine_render_core::layout::MAX_LIGHTS;
-    use engine_world::{LightComponent, LightKind};
+    use engine_world::{GeometryMode, LightComponent, LightKind, static_scene::StaticScene};
     use glam::DVec3;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let assets = root.join("assets");
-    let registry = packages::catalog()?;
-    let source = registry.open(root.join("scenes/afterlight"))?;
-    let tmp = tempfile::tempdir()?;
+    let assets = packages::assets();
+    let source = packages::afterlight()?;
+    let tmp = packages::scratch()?;
     let folder = tmp.path().join("cooked");
     let run = packages::StudioRun {
-        hour: None,
-        trace: Default::default(),
-        validation: Default::default(),
         size: [480, 270],
-        npcs: 0,
-        render: Default::default(),
         ..Default::default()
     };
-    {
+    let expected = {
         let (ctx, _) = source.build_cpu(&assets, 0, Some(assets.join("baked_dag")))?;
-        let info = *ctx
-            .world
-            .resource::<scene_afterlight::Inventory>()
-            .unwrap();
-        assert!(info.cells > 2000 && info.unique_triangles > 1_000_000);
+        let info = *ctx.world.resource::<scene_afterlight::Inventory>().unwrap();
+        // The 128 m district contains 374 source cells including geometry-only tiles.
+        assert_eq!(ctx.world.config().chunk_size_m, 128.);
+        assert_eq!(info.cells, 374);
+        assert!(info.unique_triangles > 1_000_000);
         assert!(info.instanced_triangles > 500_000_000 && info.lamps > 10000);
         let cells = source.cook_cells(&ctx.world, &ctx.assets, &folder, 0)?;
         // Geometry-only tiles are packed in static.rpack and need no ECS file.
         assert_eq!(cells, ctx.world.blueprints().len());
-        assert!(cells > 2000 && cells <= info.cells);
-    }
-    let scene = registry.open(&folder)?;
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, &assets, &run)?;
+        assert!(cells > 0 && cells <= info.cells);
+        ctx.world
+            .blueprints()
+            .iter()
+            .map(|(&coord, source)| (coord, source.content_bounds()))
+            .collect::<Vec<_>>()
+    };
+    let scene = packages::catalog()?.open(&folder)?;
+    let (mut engine, mut clock) = run.load_offscreen(&scene)?;
     assert!(!engine.synchronous_streaming);
+    let catalog = engine.world.blueprints();
+    assert_eq!(catalog.len(), expected.len());
+    for (coord, expected_bounds) in expected {
+        let engine_world::ChunkSource::File { path, info } = &catalog[&coord] else {
+            anyhow::bail!("cooked cell {coord:?} was regenerated in memory");
+        };
+        assert_eq!(info.file_bytes, path.metadata()?.len());
+        assert_eq!(info.content_bounds, expected_bounds);
+    }
     assert!(
         engine
             .world
@@ -340,11 +336,20 @@ fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Resul
                     gpu.geom_root_pages_resident > 512
                         && gpu.geom_root_pages_resident <= gpu.geom_root_pages_capacity
                 );
-                assert!(
-                    gpu.lights[1] > 20
-                        && gpu.static_blocks.indexed_rows > 0
-                        && gpu.dag_instances_active > 0
-                );
+                assert!(gpu.lights[1] > 20 && gpu.dag_instances_active > 0);
+                // Water uses indexed draws. Its pages leave the visible set on the
+                // inland leg, while the clustered district and its lamps remain.
+                let pages = engine.world.resource::<StaticScene>().unwrap();
+                let selected = engine.world.representation_selection().unwrap();
+                let indexed: u32 = selected
+                    .visible
+                    .iter()
+                    .map(|&id| pages.page(id))
+                    .filter(|page| page.policy.mode == GeometryMode::Traditional)
+                    .map(|page| page.rows.len() as u32)
+                    .sum();
+                assert_eq!(indexed > 0, segment != 1, "water cut in segment {segment}");
+                assert_eq!(gpu.static_blocks.indexed_rows, indexed, "segment {segment}");
                 break;
             }
         }
@@ -373,5 +378,8 @@ fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Resul
         }
     }
     assert!(totals[0] > 0 && totals[1] > 0);
+    engine.flush_gpu()?;
+    drop(engine);
+    tmp.close()?;
     Ok(())
 }

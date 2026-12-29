@@ -110,7 +110,6 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
     );
 }
 
-
 #[test]
 fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves() {
     use engine_core::system_graph::Dependencies;
@@ -395,4 +394,3 @@ fn reject_misaligned_dispatch_offset_before_submission() {
         );
     }
 }
-

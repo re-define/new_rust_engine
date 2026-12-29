@@ -141,7 +141,11 @@ impl AccelerationBuild {
                             b.dst_addresses_bytes,
                         ),
                         sizes: explicit_region(b.dst_sizes, b.dst_sizes_stride, b.dst_sizes_bytes),
-                        sources: explicit_region(b.src_infos, b.src_infos_stride, b.src_infos_bytes),
+                        sources: explicit_region(
+                            b.src_infos,
+                            b.src_infos_stride,
+                            b.src_infos_bytes,
+                        ),
                         count_address: b.count_address,
                         resolution: b.resolution_flags,
                     };
@@ -174,14 +178,14 @@ impl AccelerationBuild {
             }
             Build::Ptlas(b) => b.record(d, cmd),
         }
-        // Every stage consumes the previous stage's addresses, sizes, and compacted outputs.
+        // Serialize scratch reuse and expose build outputs. Only the destination
+        // includes compute work, so SHADER_WRITE belongs to that scope alone.
         let stage = vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR;
         let barrier = [vk::MemoryBarrier2::default()
             .src_stage_mask(stage)
             .src_access_mask(
                 vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
                     | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-                    | vk::AccessFlags2::SHADER_WRITE
                     | vk::AccessFlags2::TRANSFER_WRITE,
             )
             .dst_stage_mask(stage | vk::PipelineStageFlags2::COMPUTE_SHADER)

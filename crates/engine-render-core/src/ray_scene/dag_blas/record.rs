@@ -3,9 +3,10 @@
 use super::slab::{BlasScratch, BlasSlab};
 use super::{
     BlasPipelines, BlasPlanMovePush, BlasSelectJob, BlasSelectPush, DAG_CLOD_TIERS, DagBlasPool,
-    MAX_BLAS_BATCH, MAX_CLUSTERS_PER_SINGLE_BLAS, MAX_CLUSTER_REFS_PER_BATCH,
+    MAX_BLAS_BATCH, MAX_CLUSTER_REFS_PER_BATCH, MAX_CLUSTERS_PER_SINGLE_BLAS,
 };
 use crate::geometry_streaming::{ClasPagePool, GeometryStreamingSystem};
+use crate::ray_scene::RayPageTables;
 use crate::{GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue};
 use anyhow::{Context, Result};
 use engine_rhi::BufferUsage;
@@ -13,8 +14,8 @@ use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation,
     VulkanDevice,
     mega::{
-        AccelerationBuild, Bottom, ClusterBuildLimits, ClusterOpMode, ClusterType,
-        MoveObjectsInfo, NvIndirectBuild,
+        AccelerationBuild, Bottom, ClusterBuildLimits, ClusterOpMode, ClusterType, MoveObjectsInfo,
+        NvIndirectBuild,
     },
 };
 use std::sync::Arc;
@@ -65,7 +66,10 @@ impl DagBlasPool {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.has_room(upper_blocks))
-            .min_by_key(|(_, s)| s.capacity_blocks.saturating_sub(s.conservative_used_blocks()))
+            .min_by_key(|(_, s)| {
+                s.capacity_blocks
+                    .saturating_sub(s.conservative_used_blocks())
+            })
         {
             self.active_slab = Some(best_idx);
             return Ok(best_idx);
@@ -104,11 +108,13 @@ impl DagBlasPool {
         deferred: &DeferredDeletionQueue,
     ) {
         let idx = aid as usize;
-        if let Some(rev) = self.built_revisions.get_mut(idx) {
-            *rev = u32::MAX;
-        }
-        let base_slot = idx * (DAG_CLOD_TIERS as usize);
-        let end_slot = (base_slot + DAG_CLOD_TIERS as usize).min(self.slot_slab.len());
+        // Meshes can stream out before a ray consumer first allocates the table.
+        let Some(revision) = self.built_revisions.get_mut(idx) else {
+            return;
+        };
+        *revision = u32::MAX;
+        let base_slot = idx * DAG_CLOD_TIERS as usize;
+        let end_slot = base_slot + DAG_CLOD_TIERS as usize;
         let mut freed = false;
         for slot in &mut self.slot_slab[base_slot..end_slot] {
             if let Some(slab_id) = slot.take()
@@ -133,8 +139,7 @@ impl DagBlasPool {
         geom: &GeometryStreamingSystem,
         clas_pool: &ClasPagePool,
         active_aids: &[u32],
-        root_table_bda: u64,
-        stream_table_bda: u64,
+        page_tables: RayPageTables,
         pipes: BlasPipelines,
         frame_slot: usize,
         cur_tl: u64,
@@ -365,7 +370,8 @@ impl DagBlasPool {
                 0,
             );
 
-            let mut sel_deps = Vec::with_capacity(bank_ids.len() + 8);
+            let mut sel_deps = Vec::with_capacity(bank_ids.len() + 9);
+            let (root_table_bda, stream_table_bda) = page_tables.read(&mut sel_deps);
             for &bid in &bank_ids {
                 sel_deps.push((bid, RdgBufferUsage::ComputeStorageRead));
             }
@@ -409,13 +415,13 @@ impl DagBlasPool {
             for &sid in &clas_slab_ids {
                 build_deps.push((sid, RdgBufferUsage::AccelerationInput));
             }
-            build_deps.push((blas_infos_id, RdgBufferUsage::AccelerationInput));
+            build_deps.push((blas_infos_id, RdgBufferUsage::AccelerationIndirectInput));
             build_deps.push((refs_id, RdgBufferUsage::AccelerationInput));
-            build_deps.push((counters_id, RdgBufferUsage::AccelerationInput));
-            build_deps.push((implicit_id, RdgBufferUsage::ComputeStorageWrite));
-            build_deps.push((scratch_id, RdgBufferUsage::ComputeStorageWrite));
-            build_deps.push((tmp_addrs_id, RdgBufferUsage::ComputeStorageWrite));
-            build_deps.push((tmp_sizes_id, RdgBufferUsage::ComputeStorageWrite));
+            build_deps.push((counters_id, RdgBufferUsage::AccelerationIndirectInput));
+            build_deps.push((implicit_id, RdgBufferUsage::AccelerationOutput));
+            build_deps.push((scratch_id, RdgBufferUsage::AccelerationScratch));
+            build_deps.push((tmp_addrs_id, RdgBufferUsage::AccelerationOutput));
+            build_deps.push((tmp_sizes_id, RdgBufferUsage::AccelerationOutput));
 
             let build_cmd = AccelerationBuild::clusters_indirect(NvIndirectBuild {
                 limits: blas_limits,
@@ -513,12 +519,12 @@ impl DagBlasPool {
                 RdgQueue::AsyncCompute,
                 vec![],
                 vec![
-                    (counters_id, RdgBufferUsage::AccelerationInput),
-                    (move_srcs_id, RdgBufferUsage::AccelerationInput),
+                    (counters_id, RdgBufferUsage::AccelerationIndirectInput),
+                    (move_srcs_id, RdgBufferUsage::AccelerationIndirectInput),
                     (move_dsts_id, RdgBufferUsage::AccelerationInput),
                     (implicit_id, RdgBufferUsage::AccelerationInput),
-                    (scratch_id, RdgBufferUsage::ComputeStorageWrite),
-                    (slab_buf_id, RdgBufferUsage::ComputeStorageWrite),
+                    (scratch_id, RdgBufferUsage::AccelerationScratch),
+                    (slab_buf_id, RdgBufferUsage::AccelerationOutput),
                 ],
                 GpuCommand::acceleration(move_cmd),
                 true,

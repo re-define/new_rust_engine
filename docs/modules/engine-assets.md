@@ -26,7 +26,7 @@
 crates/engine-assets/src/
 ├── lib.rs                    # 公共 API 重导出门面
 ├── types/                    # 按域拆分的核心资产定义 (mod.rs 重导出, mesh.rs MeshAsset/GpuVertex/GpuSkinVertex/Skeleton/Collider, material.rs MaterialAsset/ShadingModel/GpuWorldSurfaceParams, texture.rs TextureAsset, tests.rs)
-├── registry.rs               # Asset trait, AssetRecord 按 (TypeId, AssetId) 隔离的溯源元数据（先写元数据后发布防并发缺口）, AssetRegistry (release_mesh_cpu_geometry 锁外哈希与压缩), 单类型隔离环形变更日志与 AssetCursor
+├── registry.rs               # Asset / AssetRecord / MeshSnapshot，按类型同锁发布资产与溯源元数据，变更环形日志与 AssetCursor
 ├── preview/                  # 纯 CPU Studio 资产子窗口预览渲染器（mod.rs 预览入口与缓存, raster.rs 相机/近裁剪/光栅循环, shading.rs PBR 布光/采样/ACES/BGRA8, tests.rs）
 ├── material.rs               # MaterialKey, MaterialParameters, TextureBinding, TextureSet 8 槽贴图覆写解析
 ├── material_graph.rs         # OpticalLayers, MaterialGraph -> SurfaceProgram 16 寄存器 SSA 字节码编译器与求值器
@@ -74,7 +74,8 @@ crates/engine-assets/src/
   - `WATER (1 << 3)` / `PROXY_HLOD (1 << 4)`（远景合并/简化 HLOD 代理标记，配合 `DAG_ELIGIBLE` 走统一 Cluster-LOD 光栅与 MegaGeometry CLAS）；
   - `UV_BAKED_VERTEX_ATTRS (1 << 5)`：`uv.xy` 烘焙 `(ao, surface_class)`；
   - `RETAIN_BASE_BUFFERS (1 << 6)`：在分页 NDAG 之外保留基础顶点/索引缓冲供 RVT 俯视烘焙使用；
-  - `RELEASE_CPU_AFTER_UPLOAD (1 << 7)` / `CPU_GEOMETRY_RELEASED (1 << 8)` / `BACKFACE_CULLABLE_HINT (1 << 9)`：静态非蒙皮网格冷 CPU 几何释放策略（`MeshCpuRetention::ReleaseAfterGpuUpload`）；在 GPU 与 `RayScene` 静态 BLAS 上传就绪后由 `AssetRegistry::release_mesh_cpu_geometry` 原地压缩 `Arc<MeshAsset>`（不推进变更游标），释放 `positions`/`normals`/`uvs`/`indices` 堆内存并保留包围球、标志与缓存的双面剔除判定。
+  - `RELEASE_CPU_AFTER_UPLOAD (1 << 7)` / `CPU_GEOMETRY_RELEASED (1 << 8)` / `BACKFACE_CULLABLE_HINT (1 << 9)` 控制静态网格的冷几何释放。渲染端仅为具有磁盘归档的非体素 DAG 排队，在 GPU 上传和必要的静态 BLAS 构建完成后，将当时上传的实例传给 `AssetRegistry::release_mesh_cpu_geometry(id, &uploaded)`。该函数在锁外计算哈希与剔除提示，进入对应类型的写锁后用 `Arc::ptr_eq` 验证当前实例，只有命名资源且身份仍匹配时才一同发布归档元数据和精简网格。变更游标保持不动。已有读者继续使用原始几何，最后一个强引用释放时收回内存。
+  - `mesh_snapshot(id)` 在一次读锁中取得 `MeshSnapshot`，包含 `Arc<MeshAsset>` 和仅在压缩后存在的恢复记录。资产预览和 GPU 槽位回访使用该快照中的同代归档哈希与顶点、三角形数量。`insert_with_id` 热替换保留命名资源来源，同时清除前一代哈希和几何计数。未登记来源的资源保留 CPU 几何。
 - **`GpuVertex`（24 B，`#[repr(C)]`）**：
   - `pos: [f32; 3]` (12 B) + `oct_normal: u32` (4 B，八面体投影 `snorm16x2`) + `uv: [f32; 2]` (8 B)。
 - **`GpuSkinVertex`（8 B，`#[repr(C)]`）**：仅对带骨骼网格分配侧流：`joints_u8x4: u32` + `weights_u8x4: u32`（4 路 `u8` 权重经 `quantize_weights_u8` 保证严格求和为 `255`）。
@@ -82,7 +83,7 @@ crates/engine-assets/src/
   - 内置 `ShadingModel`：`0 = PBR`, `1 = TOON`, `2 = FOLIAGE`, `3 = WATER`, `4 = EMITTER`, `5 = TERRAIN`；外部插件通过 `MaterialSchemaRegistry` 从 `FIRST_CUSTOM = 16` 起动态分配。
   - 含 8 个纹理槽（`albedo_tex`, `normal_tex`, `orm_tex`, `uv_lut_tex`, `detail_tex_a/b/c`, `displacement_tex`，统一通过单源真值 `MaterialAsset::texture_slots()` 枚举）、`OpticalLayers`（清漆、各向异性、折射率 `ior`、透射厚度与 Beer-Lambert 吸收系数）、装箱 `coverage: Option<Box<CoverageProxy>>`、可选 `Arc<SurfaceProgram>` 以及 Nanite 细分参数（`displacement_scale`, `displacement_center`, `max_tess_factor`）；`bcn` 编码器内置 256 项 `srgb_u8_to_linear` 查表加速。
   - `MaterialKey { base, parameters, textures }` 支持材质变体按稳定 `AssetId` 共享底层资产并写时复制覆写，实例 `tint` 独立传递而不派生新 GPU 材质。
-- **`GpuWorldSurfaceParams`（128 B，`#[repr(C)]`）**：8 个 `[f32; 4]` 承载三平面贴图缩放、海拔积雪/覆层、岩层坡度掩码、湿度、SVT Mip 偏移与帧步长。
+- **`GpuWorldSurfaceParams`（168 B，`#[repr(C)]`）**。前 128 B 的 8 个 `[f32; 4]` 承载三平面贴图缩放、海拔积雪及覆层、岩层坡度掩码、湿度、SVT Mip 偏移与帧步长。偏移 128、140、152 处各有一行 `[f32; 3]`，组成干地调色矩阵，偏移 164 处是 `palette_weight: f32`。默认单位矩阵且权重为零。仅对支持动态覆层的 RVT 调色板生效，先在线性 RGB 中调色，再覆盖积雪。
 
 ### 3.2 SSA 材质字节码 `SurfaceProgram`
 
@@ -107,6 +108,7 @@ crates/engine-assets/src/
 - **页载荷 4B $\to$ 3B 索引剥离 + LZ4 编码**：页内局部三角形字 `v0 | (v1<<8) | (v2<<16)` 的最高字节恒为 `0`，`dag_paging/codec.rs` 在 LZ4 块压缩前剥离该零字节；解码时在目标页缓冲区尾部原地逆向展开回 4 字节对齐布局。
 
 ### 3.4 `.vtex` v5 虚拟纹理与 BC5/BC7 格式
+- 烘焙器用 `TextureBake::new(Arc<TextureAsset>, usage, allow_bc)` 固定像素版本和编码布局。`key()` 与交互路径的归档键相同，`bake(dir)` 验证每个数据块并报告命中或重新烘焙。两条路径在编码前都会核对 RGBA8 数据长度。
 
 - **SVT 瓦片规格**：任一维 $> 128$ 且非 `LutPalette` 的贴图自动切分为 SVT 金字塔（上限 `16,384 × 16,384`）：逻辑内尺寸 `SVT_TILE_INNER = 128`，四边各加 `SVT_TILE_BORDER = 4` 纹素，物理步长 `SVT_TILE_STRIDE = 136`（`34 × 34` 个 BC 块 = **18,496 B/瓦片**；未压缩 RGBA8 为 **73,984 B/瓦片**）。
 - **`.vtex` v5 文件布局**：`Header` (**76 B**：`magic = *b"VTEX"`, `version = 5`, `format`, `width`, `height`, `tiles`, 16B SHA-256 `key`, `response: [u16; 16]`, `crc`) + `Record` 目录（`tiles.max(1) × 8 B`：`{ stored, crc }`）。**最粗 Mip 的 Root Tile 物理置顶在 `Record[0]`**，使启动时一次顺序读即可完成纹理占位注册，细节瓦片仅保留 16 B `TileBlock` 描述符按需异步读取解码。
@@ -118,6 +120,7 @@ crates/engine-assets/src/
 - **`AssetRegistry` 双层游标协议**：
   - 写入通过 `insert_named` / `insert_with_id` 发布不可变 `Arc<T>` 并原子递增 `revision: AtomicU64`（`Ordering::Release`）。
   - 消费者持有值类型 `AssetCursor`：调用 `poll_changes_of::<T>(&mut cursor)` 读取类型隔离日志（默认容量 `16,384`），避免海量网格导入冲刷掉材质或骨骼的变更窗口；若返回 `TypedAssetDelta::Overflowed`，消费者必须执行全量回退同步。
+- **资产预览**。`render_mesh_preview` 通过 `AssetRegistry::mesh_snapshot` 同时取得网格与恢复记录。CPU 顶点或索引已经释放时，预览器按 `(AssetId, dag_hash)` 查找最近一次解包结果，必要时从 `.ndag` 根页重建三角形。没有可用几何时，在 `PreviewOutput.stats_lines` 显示原因。`PreviewCamera` 的 `yaw`、`pitch`、`zoom` 和 `pan` 只改变预览，接口不接收 `World` 或物体变换写入权限。工程引用和既有 `placements` 由 [engine-sim](engine-sim.md) 处理。
 - **`.ndag` 水密割集（Valid Cut）安装契约**：
   - 页分配严格满足拓扑单调性 $\text{page}(\text{parent}) \le \text{page}(\text{child})$。
   - 安装流式页 $p$ 前必须确认其全部 `page_dependencies` 已驻留；安装时原子写入该页各 `GroupFixup` 的 `resident_page_cluster` 并清除父 Meshlet 的 `MESHLET_FLAG_STREAMING_LEAF` 位；驱逐时逆向恢复，保证 GPU 端在任意帧均不会出现几何裂缝或父子双重光栅化。

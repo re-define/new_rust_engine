@@ -1,14 +1,15 @@
 //! Lower the compiled multi-queue RDG plan to backend-agnostic barriers, split events,
 //! merged RenderPasses (with Prologue barrier hoisting), clobber poisons, and RHI batches.
 
+mod alias;
 mod buffers;
 mod finalize;
 mod images;
+mod split;
 
 use super::plan::GpuPlan;
 use super::*;
-use buffers::AliasBufferOccupant;
-use images::{AliasOccupant, SplitEvents};
+use split::SplitEvents;
 
 #[derive(Default)]
 struct LowerMetrics {
@@ -43,8 +44,8 @@ impl GpuSystemGraph {
         let executed = surviving.len();
         let mut surviving_opt: Vec<Option<GpuSystem>> = surviving.into_iter().map(Some).collect();
         let mut metrics = LowerMetrics::default();
-        let mut alias_occupants: Vec<AliasOccupant> = Vec::new();
-        let mut alias_buf_occupants: Vec<AliasBufferOccupant> = Vec::new();
+        let mut alias_occupants = Vec::new();
+        let mut alias_buf_occupants = Vec::new();
 
         let last_gfx_batch_idx = batch_plans
             .iter()
@@ -53,7 +54,7 @@ impl GpuSystemGraph {
 
         let mut compiled_batches: Vec<RhiSubmitBatch> = Vec::with_capacity(batch_plans.len());
 
-        for (b_idx, bplan) in batch_plans.iter().enumerate() {
+        for (b_idx, bplan) in batch_plans.into_iter().enumerate() {
             let queue = bplan.queue;
             let num_local = bplan.pass_indices.len();
             let mut local_compiled: Vec<finalize::LoweredPass> = Vec::with_capacity(num_local);
@@ -123,7 +124,7 @@ impl GpuSystemGraph {
                 &mut self.images,
                 &mut self.image_subresources,
                 &mut self.buffers,
-                bplan,
+                &bplan,
                 b_idx,
                 queue,
                 &mut batch_passes,
@@ -142,12 +143,13 @@ impl GpuSystemGraph {
                 );
             }
 
+            metrics.split_barrier_events += splits.len();
             compiled_batches.push(RhiSubmitBatch {
                 queue,
                 passes: batch_passes,
-                wait_batches: bplan.wait_batches.clone(),
+                wait_batches: bplan.wait_batches,
                 needs_signal: bplan.needs_signal,
-                used_split_events: splits.next_event_idx,
+                used_split_events: splits.len() as u32,
             });
         }
 

@@ -7,6 +7,7 @@
 #include <nvsdk_ngx_helpers_vk.h>
 #include <nvsdk_ngx_helpers_dlssd_vk.h>
 #include <nvsdk_ngx_helpers_dlssd_d3d.h> // Portable DLSSD optimal-size helper.
+#include <cstddef>
 #include <cstdint>
 #include <new>
 
@@ -50,6 +51,10 @@ struct Frame {
     unsigned reset;
 };
 static_assert(sizeof(Image) == 32 && sizeof(Frame) == 464);
+static_assert(offsetof(Image, format) == 16 && offsetof(Image, padding) == 28);
+static_assert(offsetof(Frame, diffuse) == 128 && offsetof(Frame, disocclusion) == 288);
+static_assert(offsetof(Frame, world_to_view) == 320 && offsetof(Frame, view_to_clip) == 384);
+static_assert(offsetof(Frame, jitter_x) == 448 && offsetof(Frame, reset) == 460);
 NVSDK_NGX_Resource_VK resource(const Image& i, bool write = false) {
     VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     return NVSDK_NGX_Create_ImageView_Resource_VK(i.view, i.image, all, i.format, i.width, i.height, write);

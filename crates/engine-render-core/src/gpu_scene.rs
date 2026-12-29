@@ -7,8 +7,8 @@ use crate::snapshot::{
     GpuInstancePatch, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuVertex, GpuVisFrameDesc,
     GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_MOTION_INVALID,
     INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_BACKFACE_CULLABLE, MESH_FLAG_INDEX_U16, PREV_MODEL_NONE,
-    RenderSnapshot, encode_material_gpu, mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex,
-    pack_unorm8x4,
+    RenderSnapshot, encode_material_gpu, mat4_to_rows3, pack_oct_normal_snorm16x2,
+    pack_skin_vertex, pack_unorm8x4,
 };
 use crate::virtual_texture::VirtualTextureSystem;
 use anyhow::Result;
@@ -17,6 +17,7 @@ use engine_assets::{
     AssetRegistry, MaterialAsset, MeshAsset, NaniteAssemblyAsset, TextureUsage,
     is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
 };
+use engine_assets::{ClusterGeometryComponent, GeometryMode};
 use engine_core::{AssetHandle, AssetId};
 use engine_rhi::{
     BufferHandle, BufferUsage, Format, ImageAspect, ImageLayout, ImageUsage, IndexType,
@@ -26,15 +27,13 @@ use engine_rhi_vulkan::{
     StagingRingBuffer, VulkanDevice,
 };
 use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
-use engine_assets::{ClusterGeometryComponent, GeometryMode};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Per-mesh GPU handle record:
-/// - Traditional VS/FS meshes (`dag_asset_id == None`) own `vertex_buf`, optional `skin_buf`, and `index_buf`.
-/// - Paged Virtual Geometry DAG meshes (`dag_asset_id == Some(id)`) own **ZERO** full-asset vertex/skin/index
-///   buffers — all cluster payloads stream on demand through `GeometryStreamingSystem` (64/128 KiB pools)!
+/// Traditional meshes own base vertex, skin (optional) and index buffers.
+/// Paged geometry streams through 64/128 KiB pools. A DAG mesh marked
+/// `RETAIN_BASE_BUFFERS` also owns the base geometry for passes such as RVT baking.
 pub struct GpuMeshBuffers {
     touched: u64,
     revision: u32,
@@ -128,10 +127,8 @@ mod targets;
 pub mod transient_pools;
 mod traversal;
 pub use frame_buffers::{DrawIndexedIndirectCmd, DynamicFrameBuffers};
-pub use targets::{
-    BuiltInTransient, FrameRenderTargets, HiZLayout, TargetBindlessSlots,
-};
 pub(crate) use targets::CachedComputeBuffer;
+pub use targets::{BuiltInTransient, FrameRenderTargets, HiZLayout, TargetBindlessSlots};
 pub use transient_pools::{AllocatedTransient, TransientBufferPool, TransientTargetPool};
 pub use traversal::{BvhLevel, BvhPass};
 
@@ -261,8 +258,8 @@ pub struct GpuWorldScene {
     sync_entities: Vec<engine_core::EntityId>,
     sync_rows: Vec<(bool, GpuDrawInstance)>,
     sync_motion: Vec<GpuPrevModel>,
-    /// Dirty hint guarding O(1) steady-state skip in `release_cold_mesh_cpu_geometry`.
-    pending_cold_mesh_release: std::sync::atomic::AtomicBool,
+    /// Only uploaded, disk-backed DAGs qualify. Weak references distinguish hot reloads.
+    pending_cold_mesh_release: HashMap<AssetId, std::sync::Weak<MeshAsset>>,
 }
 
 /// Per-in-flight-frame-slot (`MAX_FRAMES_IN_FLIGHT = 2`) staging/uniform rings and `N - 2`
@@ -442,10 +439,9 @@ impl GpuSceneCache {
         })?;
         let lighting_luts = tables.publish(&bindless);
 
-        let rhi: Arc<dyn engine_rhi::RhiDevice> = Arc::new(engine_rhi_vulkan::VulkanRhiDevice::new(
-            Arc::clone(&device),
-            Arc::clone(&bindless),
-        ));
+        let rhi: Arc<dyn engine_rhi::RhiDevice> = Arc::new(
+            engine_rhi_vulkan::VulkanRhiDevice::new(Arc::clone(&device), Arc::clone(&bindless)),
+        );
         Ok(Self {
             shared: RenderDeviceShared {
                 device,
@@ -519,7 +515,7 @@ impl GpuSceneCache {
                 sync_entities: Vec::new(),
                 sync_rows: Vec::new(),
                 sync_motion: Vec::new(),
-                pending_cold_mesh_release: std::sync::atomic::AtomicBool::new(false),
+                pending_cold_mesh_release: HashMap::new(),
             },
             slots: InFlightSlotPool {
                 frame_bufs,
@@ -546,11 +542,12 @@ impl GpuSceneCache {
         })
     }
 
-    /// Repack dynamic transient render targets whenever the system graph topology changes.
+    /// Apply feedback from the last packet before registering this viewport's resources.
     pub(crate) fn ensure_transient_targets(
         &mut self,
         plan: &crate::TransientLifetimePlan,
         retire_timeline: u64,
+        config_hash: u64,
     ) -> Result<()> {
         self.viewport.targets.ensure_transient_plan(
             &self.shared.device,
@@ -558,44 +555,26 @@ impl GpuSceneCache {
             &self.shared.deletions,
             plan,
             retire_timeline,
+            config_hash,
         )
     }
 
-    /// Update observed Pass-level lifetimes and repack both the transient image heap
-    /// (`TransientTargetPool`) and the shared linear transient buffer heap (`TransientBufferPool`).
-    pub(crate) fn update_transient_pools(
+    pub(crate) fn observe_transient_pools(
         &mut self,
-        retire_timeline: u64,
-        config_hash: u64,
-        base_plan: &crate::TransientLifetimePlan,
+        extend_lifetimes: bool,
         observed: &crate::ObservedPassLifetimes,
-    ) -> Result<()> {
-        self.viewport.targets.observe_transient_images(
-            &self.shared.device,
-            &self.shared.bindless,
-            &self.shared.deletions,
-            base_plan,
-            retire_timeline,
-            config_hash,
-            observed,
-        )?;
-        self.viewport
-            .targets
+    ) {
+        let targets = &mut self.viewport.targets;
+        if !extend_lifetimes {
+            targets.transient.observe(observed);
+        }
+        targets
             .transient_buffers
-            .lock()
+            .get_mut()
             .unwrap()
-            .observe_and_repack(
-                &self.shared.device,
-                &self.shared.deletions,
-                retire_timeline,
-                config_hash,
-                base_plan.extend_lifetimes,
-                observed,
-            )
+            .observe(observed);
     }
 
-    /// Identifies the content bound to an instance independently of table
-    /// indices, which can be recycled on the same frame as a hot reload.
     /// Mesh and texture tables contain indirect addresses not present as
     /// individual RDG resource handles. Conservatively protect their targets.
     pub(crate) fn declare_resources(

@@ -1,14 +1,14 @@
 //! Map a linear work list to two-dimensional dispatches (`shaders/sampling/dispatch_queue.slang`).
-use engine_render_core::layout::draw_flags::DISPATCH_ROW_GROUPS;
+use crate::layout::draw_flags::DISPATCH_ROW_GROUPS;
 
-pub(crate) fn dispatch_groups(groups: u32) -> [u32; 3] {
+pub fn dispatch_groups(groups: u32) -> [u32; 3] {
     [
         groups.min(DISPATCH_ROW_GROUPS),
         groups.div_ceil(DISPATCH_ROW_GROUPS).max(1),
         1,
     ]
 }
-pub(crate) fn dispatch_64(count: u32) -> [u32; 3] {
+pub fn dispatch_64(count: u32) -> [u32; 3] {
     dispatch_groups(count.div_ceil(64))
 }
 

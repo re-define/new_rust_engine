@@ -5,8 +5,8 @@
 //! `SkinSlices`, `SnapshotBuffers`) live in `engine-render-api::snapshot`.
 
 use bytemuck::{Pod, Zeroable};
-use engine_assets::{MaterialAsset, ShadingModel};
 pub use engine_assets::foliage_wind_variant;
+use engine_assets::{MaterialAsset, ShadingModel};
 pub use engine_render_api::abi::{
     CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart, GpuCamera,
     GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuMaterial, GpuMeshTableEntry,
@@ -33,6 +33,16 @@ pub(crate) struct CameraPacket {
     pub camera: GpuCamera,
     pub root_addresses: [u64; crate::geometry_streaming::GEOM_ROOT_BANKS],
     pub stream_addresses: [u64; crate::geometry_streaming::GEOM_STREAM_BANKS],
+}
+
+impl CameraPacket {
+    /// Both GpuCamera and the cluster selectors use the page-bank pointers in this packet.
+    pub(crate) fn geometry_table_addresses(base: u64) -> (u64, u64) {
+        (
+            base + std::mem::offset_of!(Self, root_addresses) as u64,
+            base + std::mem::offset_of!(Self, stream_addresses) as u64,
+        )
+    }
 }
 
 mod shadow;

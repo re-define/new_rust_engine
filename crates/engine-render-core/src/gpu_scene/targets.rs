@@ -259,7 +259,7 @@ impl FrameRenderTargets {
         let Self {
             compute_buffers,
             #[cfg(debug_assertions)]
-            compute_buffer_types: _,
+                compute_buffer_types: _,
             transient_buffers,
             width: _,
             height: _,
@@ -440,12 +440,23 @@ impl FrameRenderTargets {
         deletions: &DeferredDeletionQueue,
         plan: &TransientLifetimePlan,
         retire_timeline: u64,
+        config_hash: u64,
     ) -> Result<()> {
-        if self.transient.topology_hash == plan.topology_hash {
+        self.transient_buffers.get_mut().unwrap().prepare(
+            device,
+            deletions,
+            retire_timeline,
+            config_hash,
+            plan.extend_lifetimes,
+        )?;
+        if !self.transient.prepare_plan(plan, config_hash) {
             return Ok(());
         }
-        self.transient.reset_observed_intervals();
         let descs = Self::all_transient_descs(device, Some(plan));
+        let mut refined = plan.clone();
+        refined
+            .pass_image_intervals
+            .clone_from(&self.transient.observed_intervals);
         self.transient.repack(
             device,
             bindless,
@@ -453,38 +464,9 @@ impl FrameRenderTargets {
             [self.width, self.height],
             [self.display_width, self.display_height],
             &descs,
-            Some(plan),
+            Some(&refined),
             retire_timeline,
-        )?;
-        Ok(())
-    }
-
-    /// Refine transient target aliasing using exact Pass-level intervals observed from `GpuPlan`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn observe_transient_images(
-        &mut self,
-        device: &Arc<VulkanDevice>,
-        bindless: &BindlessHeap,
-        deletions: &DeferredDeletionQueue,
-        base_plan: &TransientLifetimePlan,
-        retire_timeline: u64,
-        config_hash: u64,
-        observed: &crate::ObservedPassLifetimes,
-    ) -> Result<()> {
-        let descs = Self::all_transient_descs(device, Some(base_plan));
-        self.transient.observe_and_repack(
-            device,
-            bindless,
-            deletions,
-            [self.width, self.height],
-            [self.display_width, self.display_height],
-            &descs,
-            base_plan,
-            retire_timeline,
-            config_hash,
-            observed,
-        )?;
-        Ok(())
+        )
     }
 
     pub fn new(

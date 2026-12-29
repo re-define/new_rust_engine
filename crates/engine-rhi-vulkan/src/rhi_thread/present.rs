@@ -1,7 +1,7 @@
 //! Coalesced swapchain resize, bounded-timeout acquisition, and final present blit.
 
-use crate::convert::{vk_extent2d, vk_image};
-use crate::swapchain::VulkanSwapchain;
+use crate::convert::vk_image;
+use crate::swapchain::{SwapchainImage, VulkanSwapchain};
 use anyhow::{Result, bail};
 use ash::vk;
 use engine_rhi::{AcquireStatus, Extent2D, ImageHandle};
@@ -24,91 +24,32 @@ pub(super) fn acquire_swapchain_image(
     desired_extent: &AtomicU64,
     need_recreate: &mut bool,
     img_avail_sem: vk::Semaphore,
-) -> Result<Option<(u32, vk::Image, vk::Extent2D)>> {
+) -> Result<Option<SwapchainImage>> {
     let wanted = unpack_extent(desired_extent.load(Ordering::Acquire));
-    let want_valid = wanted[0] > 0 && wanted[1] > 0;
-    let ext_changed = want_valid && (wanted[0] != sc.extent.width || wanted[1] != sc.extent.height);
-    if *need_recreate || ext_changed || sc.swapchain == vk::SwapchainKHR::null() {
-        let target = if want_valid {
-            wanted
-        } else {
-            [sc.extent.width.max(1), sc.extent.height.max(1)]
-        };
-        match sc.recreate(target) {
-            Ok(true) => *need_recreate = false,
-            Ok(false) => {
-                // Window minimized (0x0) -> skip presenting cleanly until restored
-                *need_recreate = true;
-            }
-            Err(err) => {
-                if err.downcast_ref::<vk::Result>().copied() == Some(vk::Result::ERROR_DEVICE_LOST)
-                {
-                    return Err(err);
-                }
-                // Transient mid-drag Win32 surface mismatch -> retry cleanly next frame
-                *need_recreate = true;
-            }
-        }
-    }
+    let current = [sc.extent.width, sc.extent.height];
+    let target = if wanted.contains(&0) { current } else { wanted };
+    *need_recreate |= target != current || sc.swapchain == vk::SwapchainKHR::null();
 
-    if *need_recreate
-        || sc.swapchain == vk::SwapchainKHR::null()
-        || sc.extent.width == 0
-        || sc.extent.height == 0
-    {
-        return Ok(None);
-    }
-
-    match sc.acquire_next_image(img_avail_sem) {
-        AcquireStatus::Image { index, suboptimal } => {
-            if suboptimal {
-                *need_recreate = true;
+    // One immediate retry for an out-of-date surface during a resize. A second
+    // resize is coalesced with the next frame, preserving the bounded wait.
+    for _ in 0..2 {
+        if *need_recreate {
+            if !sc.recreate(target)? {
+                return Ok(None);
             }
-            Ok(Some((
-                index,
-                sc.vk_images[index as usize],
-                vk_extent2d(sc.extent),
-            )))
+            *need_recreate = false;
         }
-        AcquireStatus::OutOfDate => {
-            let target = if want_valid {
-                wanted
-            } else {
-                [sc.extent.width.max(1), sc.extent.height.max(1)]
-            };
-            match sc.recreate(target) {
-                Ok(true) => match sc.acquire_next_image(img_avail_sem) {
-                    AcquireStatus::Image { index, .. } => Ok(Some((
-                        index,
-                        sc.vk_images[index as usize],
-                        vk_extent2d(sc.extent),
-                    ))),
-                    AcquireStatus::DeviceLost => {
-                        bail!("Vulkan device lost during swapchain re-acquire")
-                    }
-                    AcquireStatus::OutOfDate | AcquireStatus::Timeout => Ok(None),
-                },
-                Ok(false) => {
-                    *need_recreate = true;
-                    Ok(None)
-                }
-                Err(err) => {
-                    if err.downcast_ref::<vk::Result>().copied()
-                        == Some(vk::Result::ERROR_DEVICE_LOST)
-                    {
-                        return Err(err);
-                    }
-                    *need_recreate = true;
-                    Ok(None)
-                }
+        match sc.acquire_next_image(img_avail_sem)? {
+            AcquireStatus::Image { index, suboptimal } => {
+                *need_recreate = suboptimal;
+                return Ok(Some(sc.images[index as usize]));
             }
+            AcquireStatus::OutOfDate => *need_recreate = true,
+            AcquireStatus::Timeout => return Ok(None),
+            AcquireStatus::DeviceLost => bail!("Vulkan device lost during swapchain acquire"),
         }
-        AcquireStatus::Timeout => {
-            // Mid-drag timeout: skip this frame's present cleanly without hanging!
-            Ok(None)
-        }
-        AcquireStatus::DeviceLost => bail!("Vulkan device lost during swapchain acquire"),
     }
+    Ok(None)
 }
 
 /// Record layout transitions + linear blit from `src_img` (`TRANSFER_SRC_OPTIMAL`) into `dst_img`

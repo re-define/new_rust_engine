@@ -355,18 +355,7 @@ impl GpuSystemGraph {
                     }
                 }
                 for br in buf_acc {
-                    if br.full_overwrite
-                        && br.is_whole()
-                        && br.usage.is_write()
-                        && !matches!(
-                            br.usage,
-                            RdgBufferUsage::ComputeStorageReadWrite
-                                | RdgBufferUsage::ComputeAtomicOverlap
-                                | RdgBufferUsage::IndirectAndComputeReadWrite
-                                | RdgBufferUsage::GraphicsStorageReadWrite
-                                | RdgBufferUsage::GraphicsAtomicOverlap
-                        )
-                    {
+                    if br.full_overwrite && br.is_whole() && br.usage.is_write_only() {
                         live[slots.buffer(br.id)] = false;
                     }
                 }
@@ -383,17 +372,8 @@ impl GpuSystemGraph {
                     }
                 }
                 for br in buf_acc {
-                    let is_pure_overwrite = br.full_overwrite
-                        && br.is_whole()
-                        && br.usage.is_write()
-                        && !matches!(
-                            br.usage,
-                            RdgBufferUsage::ComputeStorageReadWrite
-                                | RdgBufferUsage::ComputeAtomicOverlap
-                                | RdgBufferUsage::IndirectAndComputeReadWrite
-                                | RdgBufferUsage::GraphicsStorageReadWrite
-                                | RdgBufferUsage::GraphicsAtomicOverlap
-                        );
+                    let is_pure_overwrite =
+                        br.full_overwrite && br.is_whole() && br.usage.is_write_only();
                     if !is_pure_overwrite {
                         live[slots.buffer(br.id)] = true;
                     }

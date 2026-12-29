@@ -183,3 +183,175 @@ fn vertical_3d_streaming_isolates_stacked_floors_by_altitude() -> Result<()> {
     assert!(!w.has_gameplay_tag(e, "Faction"));
     Ok(())
 }
+
+#[test]
+fn strict_stream_reuses_partial_build_and_propagates_bad_payloads() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("source.wcell");
+    let blueprint = ChunkBlueprint {
+        detail_entities: vec![
+            EntitySpawnDesc {
+                name: "object".repeat(2048),
+                ..Default::default()
+            };
+            9
+        ],
+        ..Default::default()
+    };
+    let info = blueprint.write_binary(std::fs::File::create_new(&path)?)?;
+    let mut world = crate::World::new(
+        StreamingConfig {
+            max_spawns_per_frame: 2,
+            ..Default::default()
+        },
+        1,
+    )?;
+    world.register_chunk_file(IVec3::ZERO, path.clone(), Some(info))?;
+    let near = StreamSources::camera(DVec3::ZERO);
+    let initial = world.stream_frame(near)?;
+    assert_eq!(
+        initial.pending_read_bytes,
+        info.decoded_bytes.max(info.file_bytes)
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let s = world.stream_frame(near)?;
+        assert!(s.committed_entities <= 2 && s.total_entities == 0);
+        if s.pending_builds == 1 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    // Updating a different save cell must not trigger another read of this file.
+    world
+        .persistence_mut()
+        .add_runtime_entity(IVec3::X, EntitySpawnDesc::default(), Vec::new());
+    std::fs::remove_file(&path)?;
+    world.set_slow_streaming_policy(SlowStreamingPolicy::strict())?;
+    let complete = world.stream_frame(near)?;
+    assert_eq!((complete.blocking_flushes, complete.total_entities), (1, 9));
+    assert_eq!((complete.pending_read_bytes, complete.ready_bytes), (0, 0));
+    world.unload_chunk(IVec3::ZERO);
+    std::fs::write(&path, b"invalid!")?;
+    let error = world
+        .stream_frame(near)
+        .expect_err("strict collision demand cannot silently skip an invalid archive");
+    assert!(format!("{error:#}").contains("cell length"));
+    assert_eq!(world.chunk_residency(IVec3::ZERO), ChunkResidency::Unloaded);
+    Ok(())
+}
+
+#[test]
+fn persisted_only_cells_obey_the_spawn_budget() -> Result<()> {
+    let mut world = crate::World::new(
+        StreamingConfig {
+            max_spawns_per_frame: 2,
+            ..Default::default()
+        },
+        1,
+    )?;
+    world.register_chunk_blueprint(ChunkBlueprint::default());
+    for _ in 0..7 {
+        world
+            .persistence_mut()
+            .add_runtime_entity(IVec3::ZERO, EntitySpawnDesc::default(), vec![]);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let s = world.stream_frame(StreamSources::camera(DVec3::ZERO))?;
+        assert!(s.committed_entities <= 2);
+        if s.deferred_transitions == 0 {
+            assert_eq!(s.total_entities, 7);
+            return Ok(());
+        }
+        assert_eq!(
+            s.total_entities, 0,
+            "no partially assembled cell can be observed"
+        );
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn primary_cell_must_not_claim_overlay_tags() -> Result<()> {
+    let mut overlay = crate::FastGeoPage::new(IVec3::ZERO, 7);
+    overlay.instances.push(crate::FastGeoInstance {
+        mesh: engine_core::AssetId(5),
+        ..Default::default()
+    });
+    let page = Arc::new(overlay);
+    let bp = ChunkBlueprint {
+        fast_geo: Some(page.clone()),
+        ..Default::default()
+    };
+    assert!(bp.write_binary(Vec::new()).is_err());
+    let mut w = crate::World::new(Default::default(), 1)?;
+    w.register_chunk_blueprint(bp);
+    assert!(w.update_streaming(DVec3::ZERO).is_err());
+    assert_eq!(w.fast_geo_page_count(), 0);
+    w.mount_fast_geo_page(page);
+    assert_eq!(w.fast_geo_instance_count(), 1);
+    w.unload_chunk(IVec3::ZERO);
+    assert_eq!(
+        w.fast_geo_page_count(),
+        1,
+        "independent overlay stays owned by its producer"
+    );
+    Ok(())
+}
+
+#[test]
+fn residency_queries_skip_staged_pages_without_filtering_simulation_inactive_lights() -> Result<()>
+{
+    use crate::{LightComponent, World};
+    use engine_core::EntityTags;
+    let mut world = World::new(
+        StreamingConfig {
+            loading_range_m: 64.,
+            preload_margin_m: 200.,
+            ..Default::default()
+        },
+        2,
+    )?;
+    let point = LightComponent::point([1.; 3], 1., 4., 0.1);
+    let light = EntitySpawnDesc {
+        light: Some(point),
+        ..Default::default()
+    };
+    let persistent = world.spawn(EntitySpawnDesc {
+        tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
+        world_position: DVec3::splat(1e12 + 0.25),
+        ..light.clone()
+    })?;
+    world.register_chunk_blueprint(ChunkBlueprint {
+        detail_entities: vec![light; 550],
+        ..Default::default()
+    });
+    let far = DVec3::new(320., 0., 0.);
+    world.update_streaming(far)?;
+    let all: Vec<_> = world.query::<LightComponent>().map(|(id, _)| id).collect();
+    assert_eq!(all.len(), 551);
+    for id in all {
+        world.insert_sparse(id, 42u32);
+    }
+    assert_eq!(
+        world.query_activated::<LightComponent>().next().unwrap().0,
+        persistent
+    );
+    assert_eq!(world.query_activated::<LightComponent>().count(), 1);
+    assert_eq!(world.query_activated::<u32>().count(), 1);
+    assert_eq!(
+        world.spatial_sample(persistent).unwrap().position,
+        DVec3::splat(1e12 + 0.25)
+    );
+    world.update_streaming(DVec3::ZERO)?;
+    assert_eq!(world.query_activated::<LightComponent>().count(), 551);
+    assert_eq!(world.query_activated::<u32>().count(), 551);
+    assert_eq!(world.query_active::<LightComponent>().count(), 1);
+    world.update_streaming(far)?;
+    assert_eq!(world.query_activated::<LightComponent>().count(), 1);
+    assert_eq!(world.query_activated::<u32>().count(), 1);
+    Ok(())
+}

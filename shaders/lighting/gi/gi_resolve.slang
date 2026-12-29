@@ -102,15 +102,15 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
         RadianceRecord sample;
         if(readCache(cam,pc.cache,describe(cam,s),sample) && sample.samples>=2u &&
             cam.screen_and_counts.w-sample.frame<=5u) {
-            // WorldCache `incoming` includes primary sky; subtract primary sky SH
-            // so uncovered silhouettes don't double-count ambient sky lighting.
-            value=max(0.0,unpackRadiance(sample.incoming)-evalSkyLightSH(cam.skySh,s.n));
+            // Only a hardware miss contributes sky in queryWorldSurface.
+            // Screen-only history contains bounce light even when the ambient sky is bright.
+            value=unpackRadiance(sample.incoming);
+            if(pc.tlas!=0)value=max(0.0,value-evalSkyLightSH(cam.skySh,s.n));
             covered=true;
             incrementCounter(viewFeedback(cam),FB_GI_SURFACE_RESCUE);
         }
     }
     incrementCounter(viewFeedback(cam),FB_GI_PIXELS);
-
 
     float change=pc.historySrc!=0?gatherFastRate(guide.y):0;
     if(pc.rayLights!=0) {

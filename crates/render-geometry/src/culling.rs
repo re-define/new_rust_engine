@@ -4,6 +4,39 @@ use super::*;
 use engine_render_core::gpu_scene::BvhPass;
 
 impl Geometry<'_> {
+    // Seed, BVH traversal and cluster selection all project bounds into the same view.
+    fn cluster_accesses(&mut self) -> [(RdgBufferId, RdgBufferUsage); 7] {
+        let (fb, scene) = (self.fb, self.scene);
+        [
+            self.compute_camera_read(),
+            (
+                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
+                ComputeStorageRead,
+            ),
+            (
+                self.gpu.track_buffer(scene.world.material_table_buf.handle),
+                ComputeStorageRead,
+            ),
+            (
+                self.gpu.track_buffer(fb.skins_gpu_buf.handle),
+                ComputeStorageRead,
+            ),
+            (
+                self.gpu.track_buffer(fb.prev_models_buf.handle),
+                ComputeStorageRead,
+            ),
+            (
+                self.gpu
+                    .track_buffer(scene.viewport.targets.hiz_pyramid_buf.handle),
+                ComputeStorageRead,
+            ),
+            (
+                self.gpu.track_buffer(fb.cluster_args_buf.handle),
+                ComputeStorageReadWrite,
+            ),
+        ]
+    }
+
     pub(super) fn instances(&mut self, phase: Phase) -> Result<()> {
         let deferred_occ =
             self.transient(buf::VIS_DEFERRED_OCC, GpuSceneCache::MAX_INSTANCES as u64)?;
@@ -28,6 +61,7 @@ impl Geometry<'_> {
             static_low: scene.world.active_static_low,
         };
         let buffers = vec![
+            self.compute_camera_read(),
             (
                 self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
                 ComputeStorageRead,
@@ -98,39 +132,18 @@ impl Geometry<'_> {
             hiz_height: layout.mip0_height,
             hiz_footer_offset: layout.footer_offset,
         };
-        let buffers = vec![
-            (
-                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(scene.world.material_table_buf.handle),
-                ComputeStorageRead,
-            ),
+        let common = self.cluster_accesses();
+        let mut buffers = Vec::with_capacity(common.len() + 4);
+        buffers.extend(common);
+        buffers.extend([
             (
                 self.gpu.track_buffer(fb.dag_indices_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(fb.skins_gpu_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(fb.prev_models_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(t.hiz_pyramid_buf.handle),
                 ComputeStorageRead,
             ),
             (bvh_a.id, ComputeStorageWrite),
             (bvh_deferred.id, ComputeStorageWrite),
             (candidates.id, ComputeStorageWrite),
-            (
-                self.gpu.track_buffer(fb.cluster_args_buf.handle),
-                ComputeStorageReadWrite,
-            ),
-        ];
+        ]);
         self.emit_ids(
             "ClusterInstancesSeedPass",
             self.pipes.cluster_instances,
@@ -160,7 +173,12 @@ impl Geometry<'_> {
         let layout = &t.hiz_layout;
         let pass = phase.choose(BvhPass::Main, BvhPass::Recovery);
         let deferred = phase == Phase::Main;
-        for level in pass.levels([bvh_a, bvh_b], Some(bvh_deferred), scene.world.max_scene_bvh_depth)? {
+        let common = self.cluster_accesses();
+        for level in pass.levels(
+            [bvh_a, bvh_b],
+            Some(bvh_deferred),
+            scene.world.max_scene_bvh_depth,
+        )? {
             let pc = ClusterBvhPush {
                 camera_bda: fb.camera_buf.device_address,
                 instances_bda: scene.world.instances_gpu_buf.device_address,
@@ -180,34 +198,10 @@ impl Geometry<'_> {
                 hiz_footer_offset: layout.footer_offset,
                 pass_mode: phase.bit(),
             };
-            let mut buffers = vec![
-                (
-                    self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
-                    ComputeStorageRead,
-                ),
-                (level.input.id, ComputeStorageRead),
-                (candidates.id, ComputeStorageReadWrite),
-                (
-                    self.gpu.track_buffer(fb.cluster_args_buf.handle),
-                    ComputeStorageReadWrite,
-                ),
-                (
-                    self.gpu.track_buffer(t.hiz_pyramid_buf.handle),
-                    ComputeStorageRead,
-                ),
-                (
-                    self.gpu.track_buffer(fb.skins_gpu_buf.handle),
-                    ComputeStorageRead,
-                ),
-                (
-                    self.gpu.track_buffer(fb.prev_models_buf.handle),
-                    ComputeStorageRead,
-                ),
-                (
-                    self.gpu.track_buffer(scene.world.material_table_buf.handle),
-                    ComputeStorageRead,
-                ),
-            ];
+            let mut buffers = Vec::with_capacity(common.len() + 4);
+            buffers.extend(common);
+            buffers.push((level.input.id, ComputeStorageRead));
+            buffers.push((candidates.id, ComputeStorageReadWrite));
             if let Some(out) = level.output {
                 buffers.push((out.id, ComputeStorageWrite));
             }
@@ -226,8 +220,10 @@ impl Geometry<'_> {
     }
 
     pub(super) fn occlusion(&mut self, phase: Phase) -> Result<()> {
-        let cluster_deferred =
-            self.transient(buf::VIS_CLUSTER_DEFERRED, GpuSceneCache::MAX_CLUSTERS as u64)?;
+        let cluster_deferred = self.transient(
+            buf::VIS_CLUSTER_DEFERRED,
+            GpuSceneCache::MAX_CLUSTERS as u64,
+        )?;
         let candidates = if phase == Phase::Main {
             self.transient(
                 buf::VIS_CLUSTER_CANDIDATES,
@@ -284,11 +280,10 @@ impl Geometry<'_> {
             max_vis_brick,
             pass_and_soft_cap: (soft_cap << 1) | phase.bit(),
         };
-        let mut buffers = vec![
-            (
-                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
-                ComputeStorageRead,
-            ),
+        let common = self.cluster_accesses();
+        let mut buffers = Vec::with_capacity(common.len() + 9);
+        buffers.extend(common);
+        buffers.extend([
             (candidates.id, ComputeStorageRead),
             (
                 self.gpu.track_buffer(fb.geom_feedback_buf.handle),
@@ -299,22 +294,6 @@ impl Geometry<'_> {
                 ComputeAtomicOverlap,
             ),
             (
-                self.gpu.track_buffer(fb.skins_gpu_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(fb.prev_models_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(scene.world.material_table_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(t.hiz_pyramid_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
                 self.gpu.track_buffer(lists.triangles.handle),
                 ComputeStorageWrite,
             ),
@@ -322,11 +301,7 @@ impl Geometry<'_> {
                 self.gpu.track_buffer(lists.soft_triangles.handle),
                 ComputeStorageWrite,
             ),
-            (
-                self.gpu.track_buffer(fb.cluster_args_buf.handle),
-                ComputeStorageReadWrite,
-            ),
-        ];
+        ]);
         if let (Some(hv), Some(sw)) = (brick_vis, brick_soft) {
             buffers.push((
                 self.gpu.track_buffer(fb.brick_depth_buckets_buf.handle),

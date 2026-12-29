@@ -224,7 +224,7 @@ fn ecs_projection_replaces_cached_geometry_and_lights_without_aliasing() {
                     prev_foliage_skin_base: None,
                     skin_matrices: vec![],
                     selected_entity: None,
-                extensions: Default::default(),
+                    extensions: Default::default(),
                 },
             )
             .scene
@@ -349,7 +349,7 @@ fn bound_revisions_cut_only_affected_meshes_and_assembly_parts() -> anyhow::Resu
                     prev_foliage_skin_base: None,
                     skin_matrices: vec![],
                     selected_entity: None,
-                extensions: Default::default(),
+                    extensions: Default::default(),
                 },
             )
             .scene
@@ -394,4 +394,3 @@ fn bound_revisions_cut_only_affected_meshes_and_assembly_parts() -> anyhow::Resu
     assert!(inspect(&frame(&world), b).0);
     Ok(())
 }
-

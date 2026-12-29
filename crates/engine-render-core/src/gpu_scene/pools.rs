@@ -3,6 +3,34 @@
 use super::*;
 use engine_assets::{AssetCursor, MaterialParameters, TextureAsset, TextureSet};
 
+#[cfg(test)]
+mod tests;
+
+impl GpuMeshBuffers {
+    /// Retire the draw buffers and return the independent streaming registration.
+    fn retire_base_buffers(self, retire: u64, deferred: &DeferredDeletionQueue) -> Option<u32> {
+        let dag = self.dag_asset_id;
+        // Base vertices and indices are allocated together. RVT writers can still
+        // read both from a RETAIN_BASE_BUFFERS DAG in the previous submission.
+        if self.vertex_buf.is_some() {
+            deferred.push(retire, self);
+        }
+        dag
+    }
+}
+
+impl GpuWorldScene {
+    /// RayScene chooses one DAG per AssetId, while raster retains separate policy variants.
+    pub(super) fn set_ray_dag(&mut self, id: AssetId, dag: Option<u32>) {
+        if let Some(aid) = dag {
+            self.asset_dag_id.insert(id, aid);
+        } else {
+            self.asset_dag_id.remove(&id);
+        }
+        self.rays.invalidate_mesh_binding(id);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AssetChanges {
     mesh_cursor: AssetCursor,
@@ -93,9 +121,15 @@ impl GpuSceneCache {
         expired.sort_unstable_by_key(|p| std::cmp::Reverse(p.0));
         for (slot, key) in expired {
             let m = self.world.meshes.remove(&key).unwrap();
-            if let Some(dag) = m.dag_asset_id {
+            if let Some(dag) = m.retire_base_buffers(retire, &self.shared.deletions) {
                 if self.world.asset_dag_id.get(&key.0) == Some(&dag) {
-                    self.world.asset_dag_id.remove(&key.0);
+                    let (id, _, allow_voxels) = key;
+                    let sibling = self
+                        .world
+                        .meshes
+                        .get(&(id, true, !allow_voxels))
+                        .and_then(|mesh| mesh.dag_asset_id);
+                    self.world.set_ray_dag(id, sibling);
                 }
                 self.world
                     .geom_streaming
@@ -103,8 +137,6 @@ impl GpuSceneCache {
                 self.world
                     .rays
                     .unregister_dag_asset(dag, retire, &self.shared.deletions);
-            } else {
-                self.shared.deletions.push(retire, m);
             }
             if let Some(entry) = self.world.mesh_index_info.get_mut(slot as usize) {
                 *entry = None;
@@ -116,8 +148,12 @@ impl GpuSceneCache {
         }
         // A template can still shadow an aggregate even after the original
         // raster mesh expires. Share asset invalidation, keep independent ages.
-        self.world
-            .rays
-            .retire_meshes(all, changed, gap, retire, &self.shared.deletions);
+        self.world.rays.retire_meshes(
+            all,
+            &self.world.asset_changes.meshes,
+            gap,
+            retire,
+            &self.shared.deletions,
+        );
     }
 }

@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk::{self, Handle};
-use engine_render_core::reconstruction::{
-    ReconstructionMode, ReconstructionQuality, ReconstructionRequest,
+use engine_render_core::{
+    RenderImageResource,
+    reconstruction::{
+        NativeDeviceHandle, ReconstructionFrame, ReconstructionMode, ReconstructionProvider,
+        ReconstructionQuality, ReconstructionRequest,
+    },
 };
 use engine_rhi_vulkan::{
     CommandBufferHandle, ExtensionRequest, NativeDeviceProbe, VulkanDevice, vulkan_interop,
@@ -11,39 +15,46 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::{self, NonNull},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-pub(super) struct Image {
-    pub image: vk::Image,
-    pub view: vk::ImageView,
-    pub format: vk::Format,
-    pub width: u32,
-    pub height: u32,
-    pub padding: u32,
+struct Image {
+    image: vk::Image,
+    view: vk::ImageView,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    padding: u32,
 }
 #[repr(C)]
 #[derive(Default)]
-pub(super) struct Frame {
-    pub color: Image,
-    pub output: Image,
-    pub depth: Image,
-    pub motion: Image,
-    pub diffuse: Image,
-    pub specular: Image,
-    pub normals: Image,
-    pub distance: Image,
-    pub diffuse_distance: Image,
-    pub disocclusion: Image,
-    pub world_to_view: [f32; 16],
-    pub view_to_clip: [f32; 16],
-    pub jitter: [f32; 2],
-    pub milliseconds: f32,
-    pub reset: u32,
+struct Frame {
+    color: Image,
+    output: Image,
+    depth: Image,
+    motion: Image,
+    diffuse: Image,
+    specular: Image,
+    normals: Image,
+    distance: Image,
+    diffuse_distance: Image,
+    disocclusion: Image,
+    world_to_view: [f32; 16],
+    view_to_clip: [f32; 16],
+    jitter: [f32; 2],
+    milliseconds: f32,
+    reset: u32,
 }
-const _: () = assert!(size_of::<Image>() == 32 && size_of::<Frame>() == 464);
+const _: () = {
+    use std::mem::offset_of;
+    assert!(size_of::<Image>() == 32 && size_of::<Frame>() == 464);
+    assert!(offset_of!(Image, format) == 16 && offset_of!(Image, padding) == 28);
+    assert!(offset_of!(Frame, diffuse) == 128 && offset_of!(Frame, disocclusion) == 288);
+    assert!(offset_of!(Frame, world_to_view) == 320 && offset_of!(Frame, view_to_clip) == 384);
+    assert!(offset_of!(Frame, jitter) == 448 && offset_of!(Frame, reset) == 460);
+};
 
 unsafe extern "C" {
     fn nre_ngx_open(data: *const u16, bin: *const u16, rr: u32, mode: u32) -> *mut c_void;
@@ -68,8 +79,23 @@ unsafe extern "C" {
     fn nre_ngx_record(session: *mut c_void, cmd: vk::CommandBuffer, input: *mut Frame) -> u32;
 }
 
+/// NGX expects conventional drive or UNC syntax. Canonicalized Windows paths
+/// can have a verbatim prefix. Preserve all original UTF-16 code units.
 fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
+    use std::path::{Component, Prefix};
+    let mut units: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        match prefix.kind() {
+            Prefix::VerbatimDisk(_) => {
+                units.drain(..4);
+            }
+            Prefix::VerbatimUNC(_, _) => {
+                units.drain(2..8);
+            }
+            _ => {}
+        }
+    }
+    units
 }
 
 fn check(result: u32, op: &str) -> Result<()> {
@@ -100,16 +126,12 @@ fn runtime_dir(binary: &str) -> Result<PathBuf> {
         .context(
             "NGX runtime not found. Set NGX_RUNTIME_DIR or install the DLL beside the executable",
         )?;
-    // The NGX loader accepts a conventional drive letter path.
-    let path = sdk
-        .join("lib/Windows_x86_64/rel")
+    sdk.join("lib/Windows_x86_64/rel")
         .canonicalize()
-        .context("NGX runtime not found. Set NGX_RUNTIME_DIR or install the SDK")?;
-    let path = path.to_string_lossy();
-    Ok(PathBuf::from(path.trim_start_matches(r"\\?\")))
+        .context("NGX runtime not found. Set NGX_RUNTIME_DIR or install the SDK")
 }
 
-pub(super) struct Session {
+struct Session {
     raw: NonNull<c_void>,
     // Driver discovery and initialization may retain both wide-string addresses.
     _data: Vec<u16>,
@@ -122,8 +144,10 @@ pub(super) struct Session {
 unsafe impl Send for Session {}
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(device) = &self.device {
-            let _ = device.wait_idle();
+        if let Some(device) = &self.device
+            && let Err(error) = device.wait_idle()
+        {
+            eprintln!("[NGX] Waiting for device before shutdown failed: {error:#}");
         }
         // SAFETY: The session and paths are live, there are no outstanding calls.
         unsafe { nre_ngx_close(self.raw.as_ptr()) };
@@ -131,7 +155,7 @@ impl Drop for Session {
 }
 
 impl Session {
-    pub(super) fn open(request: ReconstructionRequest) -> Result<Self> {
+    fn open(request: ReconstructionRequest) -> Result<Self> {
         let rr = request.mode == ReconstructionMode::RayReconstruction;
         let binary = if rr {
             "nvngx_dlssd.dll"
@@ -191,18 +215,13 @@ impl Session {
             "invalid NGX extension list"
         );
         let list = unsafe { std::slice::from_raw_parts(props, count as usize) };
-        let names = list
-            .iter()
+        list.iter()
             .map(|p| p.extension_name_as_c_str().map(|s| s.to_owned()))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(names)
+            .collect::<Result<Vec<_>, _>>()
+            .context("invalid NGX extension name")
     }
 
-    pub(super) fn initialize(
-        &mut self,
-        device: Arc<VulkanDevice>,
-        output: [u32; 2],
-    ) -> Result<[u32; 2]> {
+    fn initialize(&mut self, device: Arc<VulkanDevice>, output: [u32; 2]) -> Result<[u32; 2]> {
         if self.device.is_some() {
             bail!("NGX session initialized twice");
         }
@@ -242,41 +261,8 @@ impl Session {
         check(rc, "create feature")?;
         Ok(size)
     }
-
-    pub(super) unsafe fn record(
-        &mut self,
-        cmd: vk::CommandBuffer,
-        frame: &mut Frame,
-    ) -> Result<()> {
-        // SAFETY: The caller owns an active primary buffer and live graph images.
-        check(
-            unsafe { nre_ngx_record(self.raw.as_ptr(), cmd, frame) },
-            "evaluate feature",
-        )
-    }
 }
 
-impl ExtensionRequest for Session {
-    fn instance_extensions(&mut self) -> Result<Vec<CString>> {
-        self.extensions(vk::Instance::null(), vk::PhysicalDevice::null())
-    }
-    fn device_extensions(&mut self, probe: NativeDeviceProbe) -> Result<Vec<CString>> {
-        let NativeDeviceProbe::Vulkan {
-            instance_raw,
-            physical_device_raw,
-        } = probe;
-        self.extensions(
-            vk::Instance::from_raw(instance_raw),
-            vk::PhysicalDevice::from_raw(physical_device_raw),
-        )
-    }
-}
-
-use engine_render_core::{
-    RenderImageResource,
-    reconstruction::{ReconstructionFrame, ReconstructionProvider},
-};
-use std::sync::Mutex;
 pub(super) struct Provider {
     session: Mutex<Session>,
     name: &'static str,
@@ -303,10 +289,20 @@ impl Provider {
 }
 impl ExtensionRequest for Provider {
     fn instance_extensions(&mut self) -> Result<Vec<CString>> {
-        self.session.get_mut().unwrap().instance_extensions()
+        self.session
+            .get_mut()
+            .unwrap()
+            .extensions(vk::Instance::null(), vk::PhysicalDevice::null())
     }
     fn device_extensions(&mut self, probe: NativeDeviceProbe) -> Result<Vec<CString>> {
-        self.session.get_mut().unwrap().device_extensions(probe)
+        let NativeDeviceProbe::Vulkan {
+            instance_raw,
+            physical_device_raw,
+        } = probe;
+        self.session.get_mut().unwrap().extensions(
+            vk::Instance::from_raw(instance_raw),
+            vk::PhysicalDevice::from_raw(physical_device_raw),
+        )
     }
 }
 impl From<RenderImageResource> for Image {
@@ -328,14 +324,10 @@ impl ReconstructionProvider for Provider {
     fn jitter_phases(&self) -> u32 {
         32
     }
-    fn initialize(
-        &mut self,
-        device: engine_render_core::reconstruction::NativeDeviceHandle,
-        output: [u32; 2],
-    ) -> Result<[u32; 2]> {
+    fn initialize(&mut self, device: NativeDeviceHandle, output: [u32; 2]) -> Result<[u32; 2]> {
         let vk_dev = device
             .downcast_arc::<VulkanDevice>()
-            .ok_or_else(|| anyhow::anyhow!("NGX requires a VulkanDevice"))?;
+            .context("NGX requires a VulkanDevice")?;
         self.session.get_mut().unwrap().initialize(vk_dev, output)
     }
     unsafe fn record(&self, cmd: CommandBufferHandle, f: &ReconstructionFrame) -> Result<()> {
@@ -359,11 +351,39 @@ impl ReconstructionProvider for Provider {
             frame.diffuse_distance = g.diffuse_distance.into();
             frame.disocclusion = g.disocclusion.into();
         }
-        let mut session = self
+        let session = self
             .session
             .lock()
             .map_err(|_| anyhow::anyhow!("NGX session lock poisoned"))?;
-        // SAFETY: The graph owns the image views until submission has completed.
-        unsafe { session.record(vulkan_interop::to_vk_command_buffer(cmd), &mut frame) }
+        let cmd = vulkan_interop::to_vk_command_buffer(cmd);
+        check(
+            // SAFETY: The graph owns these views through submission, and the mutex serializes NGX.
+            unsafe { nre_ngx_record(session.raw.as_ptr(), cmd, &mut frame) },
+            "evaluate feature",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    #[test]
+    fn ngx_paths_keep_network_roots_and_non_unicode_names() {
+        for (source, expected) in [
+            (r"\\?\C:\sdk\rel", r"C:\sdk\rel"),
+            (r"\\?\UNC\server\share\rel", r"\\server\share\rel"),
+            (r"\\server\share\rel", r"\\server\share\rel"),
+        ] {
+            let mut path = OsString::from(source);
+            path.push(OsString::from_wide(&[0xd800]));
+            let actual = wide(Path::new(&path));
+            assert!(
+                actual
+                    .into_iter()
+                    .eq(expected.encode_utf16().chain([0xd800, 0]))
+            );
+        }
     }
 }

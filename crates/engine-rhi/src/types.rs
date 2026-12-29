@@ -362,17 +362,20 @@ impl PushConstants {
         len: 0,
     };
 
+    /// # Panics
+    /// Panics when the payload exceeds the push constant budget. Truncation would silently
+    /// change the shader interface on release builds.
     #[inline]
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        debug_assert!(
+        assert!(
             bytes.len() <= Self::MAX_BYTES,
             "push constants ({} B) exceed {} B limit",
             bytes.len(),
             Self::MAX_BYTES
         );
-        let len = bytes.len().min(Self::MAX_BYTES);
+        let len = bytes.len();
         let mut data = [0u8; Self::MAX_BYTES];
-        data[..len].copy_from_slice(&bytes[..len]);
+        data[..len].copy_from_slice(bytes);
         Self {
             data,
             len: len as u8,
@@ -381,6 +384,7 @@ impl PushConstants {
 
     #[inline]
     pub fn from_pod<T: bytemuck::Pod>(value: &T) -> Self {
+        const { assert!(size_of::<T>() <= PushConstants::MAX_BYTES) };
         Self::from_bytes(bytemuck::bytes_of(value))
     }
 

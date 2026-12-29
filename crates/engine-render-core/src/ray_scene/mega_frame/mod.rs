@@ -5,13 +5,13 @@ mod submit;
 
 use super::deformed_mega::{DeformedFramePlan, DeformedMegaPool, WindRequests};
 use super::surfaces::{Blas, Surface};
-use super::{RayInput, RayScene};
+use super::{RayInput, RayPageTables, RayScene};
 use crate::{GpuCommand, GpuSystemGraph, RdgQueue, RenderSnapshot};
 use anyhow::Result;
 use engine_assets::{AssetRegistry, MeshAsset};
 use engine_core::{AssetHandle, AssetId};
 use engine_rhi::RayTracingBackend;
-use engine_rhi_vulkan::{MAX_FRAMES_IN_FLIGHT, VulkanDevice, mega::BuildResources};
+use engine_rhi_vulkan::{VulkanDevice, mega::BuildResources};
 use glam::Mat4;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -24,18 +24,7 @@ pub(super) struct CollectedMegaFrame {
     pub(super) active_aids: Vec<u32>,
     pub(super) wind_requests: WindRequests,
     pub(super) wind_rows: Vec<(AssetId, u32, Mat4, Mat4, Surface)>,
-    pub(super) skinned_draws: Vec<(
-        AssetId,
-        u32,
-        u32,
-        u32,
-        u32,
-        u8,
-        f32,
-        Mat4,
-        Mat4,
-        Surface,
-    )>,
+    pub(super) skinned_draws: Vec<(AssetId, u32, u32, u32, u32, u8, f32, Mat4, Mat4, Surface)>,
     pub(super) static_placements: Vec<(AssetId, Mat4, Surface)>,
     pub(super) placements: Vec<(AssetId, Mat4, Mat4, Surface)>,
     pub(super) wind_base: Option<u32>,
@@ -51,6 +40,7 @@ impl RayScene {
         input: RayInput<'_>,
     ) -> Result<()> {
         let RayInput {
+            frame_slot,
             scene_origin,
             surface_edits,
             skins_buf,
@@ -60,13 +50,11 @@ impl RayScene {
             deform_pipes,
             geom_streaming,
             asset_dag_id,
-            root_table_bda,
-            stream_table_bda,
+            camera_packet,
             cur_tl,
             deletions,
             materials,
             wind,
-            ray_backend,
         } = input;
         let use_wind = wind == crate::RayWind::Near;
         self.prepare_epoch = self.prepare_epoch.wrapping_add(1).max(1);
@@ -75,7 +63,6 @@ impl RayScene {
             self.touch_l1.resize(4096, (0, AssetId::INVALID));
         }
 
-        let frame_slot = snapshot.time.frame_id as usize % MAX_FRAMES_IN_FLIGHT;
         self.slots[frame_slot].resources = BuildResources::default();
 
         // 1. Synchronize Per-Page NV CLAS & Template compacted pool with `.ndag` pages.
@@ -103,14 +90,14 @@ impl RayScene {
         );
 
         // 2. Build compacted 3-tier `.ndag` Cluster-BLASes on GPU for any dirty static assets.
+        let page_tables = RayPageTables::bind(rdg, camera_packet);
         let dag_blas_rebuilt = self.dag_blas.sync_assets(
             d,
             rdg,
             geom_streaming,
             &self.clas_pool,
             &collected.active_aids,
-            root_table_bda,
-            stream_table_bda,
+            page_tables,
             blas_pipes,
             frame_slot,
             cur_tl,
@@ -186,8 +173,7 @@ impl RayScene {
             &self.clas_pool,
             &deform_plan,
             frame_slot,
-            root_table_bda,
-            stream_table_bda,
+            page_tables,
             skins_buf,
             deform_pipes,
         )?;
@@ -270,7 +256,7 @@ impl RayScene {
         self.wind_stats[2] += static_wind_hits;
         self.dyn_stats = self.persistent.dyn_stats();
 
-        let use_ptlas = ray_backend != crate::RayAccelBackend::KhrTlas
+        let use_ptlas = geom_streaming.ray_backend != crate::RayAccelBackend::KhrTlas
             && d.supports_partitioned_acceleration();
         if use_ptlas {
             self.emit_mega_ptlas(

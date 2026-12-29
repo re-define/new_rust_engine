@@ -2,13 +2,11 @@
 
 use super::CollectedMegaFrame;
 use crate::ray_scene::dag_blas::DagBlasPool;
-use crate::ray_scene::deformed_mega::{
-    SKIN_MAX_DIST_M, SKIN_NEAR_DIST_M, WIND_OUTER_M, WindRequests,
-};
+use crate::ray_scene::deformed_mega::{SKIN_MAX_DIST_M, SKIN_NEAR_DIST_M, WindRequests};
 use crate::ray_scene::surfaces::{Blas, Surface};
 use crate::ray_scene::{RayMaterial, RayScene, is_valid_affine, static_emit};
 use crate::{RenderSnapshot, snapshot::pack_unorm8x4};
-use engine_assets::{AssetRegistry, MaterialKey, NaniteAssemblyAsset};
+use engine_assets::{AssetRegistry, GeometryMode, MaterialKey, NaniteAssemblyAsset};
 use engine_core::{AssetHandle, AssetId};
 use glam::Mat4;
 use std::{
@@ -238,32 +236,6 @@ impl RayScene {
                 } else {
                     placements.push((id, model, previous_model(item), surface));
                 }
-            } else if use_wind
-                && item.geometry().wind
-                && item.skin().count > 0
-                && item.skin().offset.saturating_add(item.skin().count) as usize <= uploaded
-                && is_valid_affine(model)
-            {
-                let d2 = (model.w_axis.truncate() - cam_in_origin).length_squared();
-                if d2 < WIND_OUTER_M * WIND_OUTER_M {
-                    let id = item.geometry().mesh.id;
-                    let cam_dist = d2.sqrt();
-                    wind_requests.observe(
-                        id,
-                        item.skin().offset,
-                        previous_base(item),
-                        item.skin().count,
-                        cam_dist,
-                    );
-                    let surface = resolve_surface(
-                        item.surface().material,
-                        pack_unorm8x4(item.surface().tint),
-                        item.geometry().cast_shadow,
-                        &mut last_mat,
-                        &mut self.static_emit_cache,
-                    );
-                    wind_rows.push((id, item.skin().offset, model, previous_model(item), surface));
-                }
             } else {
                 let id = item.geometry().mesh.id;
                 if !id.is_valid() || !is_valid_affine(model) {
@@ -283,6 +255,28 @@ impl RayScene {
                     &mut last_mat,
                     &mut self.static_emit_cache,
                 );
+                // Wind range gates deformation only. Far plants and indexed meshes
+                // still contribute their ordinary BLAS to reflections and shadows.
+                if use_wind
+                    && item.geometry().wind
+                    && item.geometry().policy.mode != GeometryMode::Traditional
+                {
+                    let skin = item.skin();
+                    let d2 = (model.w_axis.truncate() - cam_in_origin).length_squared();
+                    if skin.count > 0
+                        && skin.offset.saturating_add(skin.count) as usize <= uploaded
+                        && wind_requests.observe(
+                            id,
+                            skin.offset,
+                            previous_base(item),
+                            skin.count,
+                            d2,
+                        )
+                    {
+                        wind_rows.push((id, skin.offset, model, previous_model(item), surface));
+                        continue;
+                    }
+                }
                 if item.dynamic() {
                     placements.push((id, model, previous_model(item), surface));
                 } else {
@@ -290,44 +284,14 @@ impl RayScene {
                 }
             }
         }
-        for &(id, ..) in &wind_rows {
-            touch_mesh(
-                id,
-                &mut self.touch_l1,
-                &mut self.touched,
-                &mut self.bottom,
-                &mut missing_khr,
-            );
-        }
 
         let blocks = &snapshot.scene.static_frame;
-        let wind_bases = blocks.valid_wind(uploaded).filter(|_| use_wind);
-        let wind_base = wind_bases.map(|(base, _)| base);
-        if let Some((base, previous)) = wind_bases {
-            let cam = snapshot.camera.world_pos;
-            for p in blocks
-                .pages
-                .iter()
-                .chain(&blocks.fast_geo_pages)
-                .filter(|p| p.wind)
-            {
-                let max_d = f64::from(p.radius + WIND_OUTER_M);
-                if (p.center - cam).length_squared() >= max_d * max_d {
-                    continue;
-                }
-                let delta = (p.origin - cam).as_vec3();
-                for r in p.rows.iter().filter(|r| r.wind_offset != u32::MAX) {
-                    let pos = glam::Vec3::new(r.model[0][3], r.model[1][3], r.model[2][3]) + delta;
-                    wind_requests.observe(
-                        p.mesh,
-                        base + r.wind_offset,
-                        previous + r.wind_offset,
-                        engine_assets::FOLIAGE_BONE_COUNT as u32,
-                        pos.length(),
-                    );
-                }
-            }
-        }
+        let wind_base = self.persistent.collect_static_wind(
+            blocks,
+            blocks.valid_wind(uploaded).filter(|_| use_wind),
+            snapshot.camera.world_pos,
+            &mut wind_requests,
+        );
         for page in blocks
             .pages
             .iter()

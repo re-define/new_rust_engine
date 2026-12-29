@@ -345,10 +345,9 @@ impl Asset for MaterialAsset {
     const TYPE_NAME: &'static str = "MaterialAsset";
 }
 
-/// 128-byte scene-agnostic per-frame World Surface Parameter Collection (`GpuWorldSurfaceParams`).
-/// Double-buffered per frame-in-flight slot in `DynamicFrameBuffers` (zero Frame N-1 overwrite race!).
-/// Drives generic 4-layer triplanar terrain blending, world-space top-coat deposition, global wetness,
-/// SVT residency mip bias, and frame `dt` with zero scene-specific constants in shaders.
+/// Per-frame World Surface Parameter Collection (`GpuWorldSurfaceParams`).
+/// Each frame slot has its own copy. Supports 4-layer triplanar terrain, dry palette
+/// grading, top-coat deposition, wetness, SVT residency mip bias and render time step.
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct GpuWorldSurfaceParams {
@@ -368,8 +367,15 @@ pub struct GpuWorldSurfaceParams {
     pub ground_tint_prop_alt: [f32; 4],
     /// x: global_wetness (0..1), y: prop_coat_alt_max, z: svt_residency_mip_bias, w: delta_time_s
     pub weather_and_globals: [f32; 4],
+    /// Linear RGB transform of the dry, weather-responsive RVT palette, before top coat.
+    pub palette_r: [f32; 3],
+    pub palette_g: [f32; 3],
+    pub palette_b: [f32; 3],
+    /// Blend from the authored colors to the transformed palette. Zero disables grading.
+    pub palette_weight: f32,
 }
-const _: () = assert!(std::mem::size_of::<GpuWorldSurfaceParams>() == 128);
+const _: () =
+    assert!(std::mem::size_of::<GpuWorldSurfaceParams>() == engine_gpu_abi::WORLD_SURFACE_BYTES);
 
 impl Default for GpuWorldSurfaceParams {
     fn default() -> Self {
@@ -382,6 +388,10 @@ impl Default for GpuWorldSurfaceParams {
             ground_mask_params: [100.0, 200.0, 0.65, 0.88],
             ground_tint_prop_alt: [1.0, 1.0, 1.0, 0.0],
             weather_and_globals: [0.0, 50.0, 0.0, 1.0 / 60.0],
+            palette_r: [1.0, 0.0, 0.0],
+            palette_g: [0.0, 1.0, 0.0],
+            palette_b: [0.0, 0.0, 1.0],
+            palette_weight: 0.0,
         }
     }
 }

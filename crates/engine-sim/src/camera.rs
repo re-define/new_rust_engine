@@ -1,5 +1,5 @@
 //! Camera paths and interactive navigation independent of windowing and rendering.
-use crate::telemetry::{InputEvent, input_keys::*};
+use crate::{InputEvent, input_keys::*};
 use anyhow::{Result, ensure};
 use glam::{DVec3, Vec3};
 use serde::Deserialize;
@@ -160,6 +160,7 @@ pub struct CameraController {
     velocity: DVec3,
     speed: f32,
     held: u32,
+    stick: DVec3,
     touring: bool,
     phase: f64,
     transition: Option<(Pose, f64)>,
@@ -172,6 +173,7 @@ impl CameraController {
             velocity: DVec3::ZERO,
             speed: speed.clamp(MIN_SPEED, MAX_SPEED),
             held: 0,
+            stick: DVec3::ZERO,
             touring: true,
             phase: 0.0,
             transition: None,
@@ -190,6 +192,7 @@ impl CameraController {
 
     fn reset_input(&mut self) {
         self.held = 0;
+        self.stick = DVec3::ZERO;
         self.velocity = DVec3::ZERO;
     }
 
@@ -219,6 +222,15 @@ impl CameraController {
                 self.reset_input();
                 self.touring = !self.touring;
                 self.transition = self.touring.then_some((self.pose, 0.0));
+            }
+            InputEvent::Axes {
+                movement: [right, forward],
+                lift,
+            } => {
+                self.stick = DVec3::new(right as f64, lift as f64, forward as f64);
+                if self.stick != DVec3::ZERO {
+                    self.take_control();
+                }
             }
             InputEvent::KeyState { code, pressed } if code < 32 => {
                 if pressed {
@@ -284,15 +296,16 @@ impl CameraController {
             let axis = |pos: bool, neg: bool| (i32::from(pos) - i32::from(neg)) as f64;
             let fwd = self.pose.forward();
             let right = fwd.cross(DVec3::Y).normalize();
-            let motion = fwd * axis(down(KEY_W), down(KEY_S))
-                + right * axis(down(KEY_D), down(KEY_A))
+            let motion = fwd * (axis(down(KEY_W), down(KEY_S)) + self.stick.z)
+                + right * (axis(down(KEY_D), down(KEY_A)) + self.stick.x)
+                + DVec3::Y * self.stick.y
                 + DVec3::Y
                     * axis(
                         down(KEY_E) || down(KEY_SPACE),
                         down(KEY_Q) || down(KEY_CTRL),
                     );
             let speed = self.speed as f64 * if down(KEY_SHIFT) { 3.0 } else { 1.0 };
-            let desired = motion.normalize_or_zero() * speed;
+            let desired = motion.clamp_length_max(1.0) * speed;
             // Integrate dv/dt = (desired - v)/tau analytically, including the position integral.
             let tau = if desired == DVec3::ZERO { 0.038 } else { 0.075 };
             let decay = (-dt / tau).exp();
@@ -452,21 +465,21 @@ mod tests {
     }
 
     #[test]
-    fn reset_stops_boost_and_motion_even_after_a_pointer_burst() {
-        let (ui, bridge) = crate::telemetry::create_ui_bridge();
+    fn analog_speed_is_proportional_and_reset_stops_both_devices() {
         let mut c = CameraController::new(path(0.0), 24.0);
+        let mut full = CameraController::new(path(0.0), 24.0);
+        c.input(InputEvent::Axes {
+            movement: [0., 0.25],
+            lift: 0.,
+        });
+        full.input(press(KEY_W));
+        let distance = c.step(0.05, 1.0, path).0.z;
+        assert!(distance < 0.);
+        assert!((distance * 4. - full.step(0.05, 1.0, path).0.z).abs() < 1e-8);
         c.input(press(KEY_CTRL));
         c.input(press(KEY_SHIFT));
         assert!(c.step(0.05, 1.0, path).0.y < 0.0);
-        for _ in 0..1024 {
-            ui.input_tx
-                .try_send(InputEvent::MouseDelta { dx: 1.0, dy: 1.0 })
-                .unwrap();
-        }
-        ui.input_tx.try_send(InputEvent::Reset).unwrap();
-        for e in bridge.input_rx.try_iter() {
-            c.input(e);
-        }
+        c.input(InputEvent::Reset);
         let eye = c.pose.eye;
         assert_eq!(c.step(0.05, 1.0, path).0, eye);
         assert_eq!(c.held, 0);

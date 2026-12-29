@@ -4,11 +4,11 @@ use crate::{
     BlackboardSlot, GpuSceneCache, GpuSystemGraph, MemoryClass, MemoryLocation, RdgBufferId,
     RdgBufferUsage, RdgImageId, RenderBlackboard, RenderBuffer, RenderImage, prod,
 };
-use engine_core::system_graph::GraphProduct;
 use anyhow::Result;
+use engine_core::system_graph::GraphProduct;
 use engine_rhi::{
-    AccessFlags, BarrierPlan, BufferHandle, BufferUsage, Format, ImageAspect, ImageBarrierDesc,
-    ImageLayout, ImageUsage, StageFlags, WHOLE_SIZE,
+    AccessFlags, BarrierPlan, BufferUsage, Format, ImageAspect, ImageBarrierDesc, ImageLayout,
+    ImageUsage, StageFlags, WHOLE_SIZE,
 };
 use std::sync::{
     Arc, Mutex,
@@ -203,7 +203,7 @@ pub struct SkyResources {
     pub view: RdgImageId,
     pub aerial: RdgImageId,
     pub prefilter: RdgImageId,
-    pub sky_sh_handle: BufferHandle,
+    pub sky_sh_id: RdgBufferId,
     pub sky_sh_bda: u64,
 }
 
@@ -214,6 +214,8 @@ pub struct SkyLutDirtyKey {
     pub sun_bits: [u32; 4],
     pub moon_bits: [u32; 4],
     pub cam_altitude_m: i32,
+    /// Ground height, horizon haze and night glow RGB (CPU cache key only).
+    pub clear_atmosphere_bits: [u32; 5],
     pub primary_light_bits: [u32; 8],
     pub clouds_enabled: bool,
 }
@@ -259,91 +261,91 @@ impl SkyState {
         let rhi = Arc::clone(&scene.shared.rhi);
         scene.shared.features.get_or_init_with_retire(
             || {
-            let usage = ImageUsage::SAMPLED | ImageUsage::STORAGE;
-            let rgba = Format::R16G16B16A16Sfloat;
-            let make = |name, [w, h]: [u32; 2]| {
-                scene.create_image_2d(
-                    MemoryClass::Target,
-                    name,
-                    w,
-                    h,
-                    rgba,
-                    usage,
-                    ImageAspect::COLOR,
-                    1,
-                )
-            };
-            let transmittance = make("SkyTransmittanceLut_256x64", [256, 64])?;
-            let multiscatter = make("SkyMultiScatterLut_32x32", [32, 32])?;
-            let cloud_field = make("CloudField_256x256", [256, 256])?;
-            let view = make("SkyViewLut_192x108", [192, 108])?;
-            let aerial = make("SkyAerialLut_1024x32", [1024, 32])?;
-            let prefilter = make("SkyPrefilterEnv_256x64", [256, 64])?;
-            let sky_sh_buf = scene.create_buffer(
-                MemoryClass::Scene,
-                "RealTimeSkyLightSH_256B",
-                256,
-                BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )?;
-
-            scene.immediate_submit(|enc| {
-                enc.fill_buffer(sky_sh_buf.handle, 0, WHOLE_SIZE, 0);
-                let plan = BarrierPlan {
-                    image_barriers: [
-                        transmittance.handle,
-                        multiscatter.handle,
-                        cloud_field.handle,
-                        view.handle,
-                        aerial.handle,
-                        prefilter.handle,
-                    ]
-                    .into_iter()
-                    .map(|img| {
-                        ImageBarrierDesc::full_range(
-                            img,
-                            ImageAspect::COLOR,
-                            StageFlags::TOP_OF_PIPE,
-                            AccessFlags::NONE,
-                            StageFlags::COMPUTE_SHADER,
-                            AccessFlags::SHADER_SAMPLED_READ,
-                            ImageLayout::Undefined,
-                            ImageLayout::ShaderReadOnlyOptimal,
-                        )
-                    })
-                    .collect(),
-                    ..Default::default()
+                let usage = ImageUsage::SAMPLED | ImageUsage::STORAGE;
+                let rgba = Format::R16G16B16A16Sfloat;
+                let make = |name, [w, h]: [u32; 2]| {
+                    scene.create_image_2d(
+                        MemoryClass::Target,
+                        name,
+                        w,
+                        h,
+                        rgba,
+                        usage,
+                        ImageAspect::COLOR,
+                        1,
+                    )
                 };
-                enc.pipeline_barrier(&plan);
-            })?;
+                let transmittance = make("SkyTransmittanceLut_256x64", [256, 64])?;
+                let multiscatter = make("SkyMultiScatterLut_32x32", [32, 32])?;
+                let cloud_field = make("CloudField_256x256", [256, 256])?;
+                let view = make("SkyViewLut_192x108", [192, 108])?;
+                let aerial = make("SkyAerialLut_1024x32", [1024, 32])?;
+                let prefilter = make("SkyPrefilterEnv_256x64", [256, 64])?;
+                let sky_sh_buf = scene.create_buffer(
+                    MemoryClass::Scene,
+                    "RealTimeSkyLightSH_256B",
+                    256,
+                    BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
+                    MemoryLocation::GpuOnly,
+                )?;
 
-            let ro = ImageLayout::ShaderReadOnlyOptimal;
-            Ok(Self {
-                transmittance_s: scene.register_sampled_image(&transmittance, ro),
-                transmittance_u: scene.register_storage_image(&transmittance),
-                multiscatter_s: scene.register_sampled_image(&multiscatter, ro),
-                multiscatter_u: scene.register_storage_image(&multiscatter),
-                cloud_field_s: scene.register_sampled_image(&cloud_field, ro),
-                cloud_field_u: scene.register_storage_image(&cloud_field),
-                view_s: scene.register_sampled_image(&view, ro),
-                view_u: scene.register_storage_image(&view),
-                aerial_s: scene.register_sampled_image(&aerial, ro),
-                aerial_u: scene.register_storage_image(&aerial),
-                prefilter_s: scene.register_sampled_image(&prefilter, ro),
-                prefilter_u: scene.register_storage_image(&prefilter),
-                transmittance,
-                multiscatter,
-                cloud_field,
-                view,
-                aerial,
-                prefilter,
-                sky_sh_buf,
-                transmittance_baked: AtomicBool::new(false),
-                multiscatter_baked: AtomicBool::new(false),
-                dynamic_cache: Mutex::new(SkyDynamicCache::default()),
-            })
-        },
-        move |sky, retire_tl| sky.retire_slots(rhi.as_ref(), retire_tl),
+                scene.immediate_submit(|enc| {
+                    enc.fill_buffer(sky_sh_buf.handle, 0, WHOLE_SIZE, 0);
+                    let plan = BarrierPlan {
+                        image_barriers: [
+                            transmittance.handle,
+                            multiscatter.handle,
+                            cloud_field.handle,
+                            view.handle,
+                            aerial.handle,
+                            prefilter.handle,
+                        ]
+                        .into_iter()
+                        .map(|img| {
+                            ImageBarrierDesc::full_range(
+                                img,
+                                ImageAspect::COLOR,
+                                StageFlags::TOP_OF_PIPE,
+                                AccessFlags::NONE,
+                                StageFlags::COMPUTE_SHADER,
+                                AccessFlags::SHADER_SAMPLED_READ,
+                                ImageLayout::Undefined,
+                                ImageLayout::ShaderReadOnlyOptimal,
+                            )
+                        })
+                        .collect(),
+                        ..Default::default()
+                    };
+                    enc.pipeline_barrier(&plan);
+                })?;
+
+                let ro = ImageLayout::ShaderReadOnlyOptimal;
+                Ok(Self {
+                    transmittance_s: scene.register_sampled_image(&transmittance, ro),
+                    transmittance_u: scene.register_storage_image(&transmittance),
+                    multiscatter_s: scene.register_sampled_image(&multiscatter, ro),
+                    multiscatter_u: scene.register_storage_image(&multiscatter),
+                    cloud_field_s: scene.register_sampled_image(&cloud_field, ro),
+                    cloud_field_u: scene.register_storage_image(&cloud_field),
+                    view_s: scene.register_sampled_image(&view, ro),
+                    view_u: scene.register_storage_image(&view),
+                    aerial_s: scene.register_sampled_image(&aerial, ro),
+                    aerial_u: scene.register_storage_image(&aerial),
+                    prefilter_s: scene.register_sampled_image(&prefilter, ro),
+                    prefilter_u: scene.register_storage_image(&prefilter),
+                    transmittance,
+                    multiscatter,
+                    cloud_field,
+                    view,
+                    aerial,
+                    prefilter,
+                    sky_sh_buf,
+                    transmittance_baked: AtomicBool::new(false),
+                    multiscatter_baked: AtomicBool::new(false),
+                    dynamic_cache: Mutex::new(SkyDynamicCache::default()),
+                })
+            },
+            move |sky, retire_tl| sky.retire_slots(rhi.as_ref(), retire_tl),
         )
     }
 
@@ -417,6 +419,7 @@ impl SkyState {
         rdg.name_image(view, "sky_view");
         rdg.name_image(aerial, "sky_aerial");
         rdg.name_image(prefilter, "sky_prefilter");
+        let sky_sh_id = rdg.track_buffer(state.sky_sh_buf.handle);
         rdg.name_buffer(state.sky_sh_buf.handle, "sky_sh_buf");
         let res = SkyResources {
             transmittance,
@@ -425,7 +428,7 @@ impl SkyState {
             view,
             aerial,
             prefilter,
-            sky_sh_handle: state.sky_sh_buf.handle,
+            sky_sh_id,
             sky_sh_bda: state.sky_sh_buf.device_address,
         };
         bb.insert_custom(res);

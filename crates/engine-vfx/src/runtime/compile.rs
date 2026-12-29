@@ -1,8 +1,93 @@
 //! Low-level GPU spawn-batch encoding and Catmull-Rom ribbon math helpers for VfxWorld.
 
-use crate::asset::{InitialVelocity, ShapeLocation, SimSpace, VfxEmitterAsset};
-use crate::gpu_types::GpuVfxSpawnBatch;
+use crate::asset::{
+    InitialVelocity, ShapeLocation, SimSpace, SimTarget, SpriteRendererSpec, VfxEmitterAsset,
+};
+use crate::gpu_types::{GpuVfxEmitterDesc, GpuVfxSpawnBatch};
 use glam::{DVec3, Quat};
+
+pub(super) fn encode_emitter(
+    em: &VfxEmitterAsset,
+    sprite_spec: SpriteRendererSpec,
+    emitter_slot: u16,
+    inst_rot: Quat,
+    inst_scale: f32,
+    world_origin: DVec3,
+    camera_world_pos: DVec3,
+) -> GpuVfxEmitterDesc {
+    let rel_origin = (world_origin - camera_world_pos).as_vec3();
+    let is_local = em.sim_space == SimSpace::Local;
+    let is_stateless = em.sim_target == SimTarget::Stateless;
+    let vortex_axis = if is_local {
+        em.forces.vortex_axis.normalize_or_zero()
+    } else {
+        (inst_rot * em.forces.vortex_axis).normalize_or_zero()
+    };
+    let rel_attractor = if is_local {
+        em.forces.attractor_offset * inst_scale
+    } else {
+        let world_attractor =
+            world_origin + (inst_rot * (em.forces.attractor_offset * inst_scale)).as_dvec3();
+        (world_attractor - camera_world_pos).as_vec3()
+    };
+    let flags_w = u32::from(em.forces.ground_bounce_y.is_some())
+        | (u32::from(is_local) << 1)
+        | (u32::from(is_stateless) << 2);
+
+    GpuVfxEmitterDesc {
+        origin_scale: [rel_origin.x, rel_origin.y, rel_origin.z, inst_scale],
+        rotation: inst_rot.to_array(),
+        gravity_drag: [
+            em.forces.gravity.x,
+            em.forces.gravity.y,
+            em.forces.gravity.z,
+            em.forces.drag,
+        ],
+        curl_ground: [
+            em.forces.curl_strength,
+            em.forces.curl_frequency,
+            em.forces.curl_speed,
+            em.forces
+                .ground_bounce_y
+                .map_or(-10000.0, |gy| gy - camera_world_pos.y as f32),
+        ],
+        vortex_axis_strength: [
+            vortex_axis.x,
+            vortex_axis.y,
+            vortex_axis.z,
+            em.forces.vortex_strength,
+        ],
+        attractor_pos_strength: [
+            rel_attractor.x,
+            rel_attractor.y,
+            rel_attractor.z,
+            em.forces.attractor_strength,
+        ],
+        bounce_render: [
+            em.forces.bounce_restitution,
+            sprite_spec.soft_fade_m,
+            sprite_spec.velocity_stretch,
+            sprite_spec.emissive_boost,
+        ],
+        render_flags: [
+            sprite_spec.shape as u32,
+            sprite_spec.blend as u32,
+            sprite_spec.alignment as u32,
+            flags_w,
+        ],
+        color_stops: em.color_over_life.stops,
+        size_stops: em.size_over_life.stops,
+        extra: [
+            em.forces.vortex_pull_in,
+            em.forces.attractor_radius.max(0.05),
+            sprite_spec.ring_inner_ratio,
+            sprite_spec.uv_scroll_speed,
+        ],
+        pad0: [f32::from_bits(u32::from(emitter_slot)), 0.0, 0.0, 0.0],
+        pad1: [0.0; 4],
+    }
+}
+
 pub(super) fn encode_spawn_batch(
     emitter_idx: u32,
     count: u32,
@@ -32,11 +117,9 @@ pub(super) fn encode_spawn_batch(
             [0.0, 1.0, 0.0, radius * scale],
             [0.0, 0.0, 0.0, thickness * scale],
         ),
-        ShapeLocation::Cone { radius, height } => (
-            3u32,
-            [0.0, height * scale, 0.0, radius * scale],
-            [0.0; 4],
-        ),
+        ShapeLocation::Cone { radius, height } => {
+            (3u32, [0.0, height * scale, 0.0, radius * scale], [0.0; 4])
+        }
         ShapeLocation::Box { half_extents } => {
             let e = half_extents * scale;
             (4u32, [e.x, e.y, e.z, 0.0], [0.0; 4])
@@ -44,11 +127,7 @@ pub(super) fn encode_spawn_batch(
         ShapeLocation::LineSegment { start, end } => {
             let ws = rot_for_space * (start * scale);
             let we = rot_for_space * (end * scale);
-            (
-                5u32,
-                [we.x, we.y, we.z, 0.0],
-                [ws.x, ws.y, ws.z, 0.0],
-            )
+            (5u32, [we.x, we.y, we.z, 0.0], [ws.x, ws.y, ws.z, 0.0])
         }
     };
 
@@ -150,4 +229,3 @@ pub(super) fn hash_signed(state: &mut u32) -> f32 {
     let u = ((w ^ (w >> 22)) & 0xFFFF) as f32 / 65535.0;
     u * 2.0 - 1.0
 }
-

@@ -9,13 +9,12 @@ use crate::{
     terrain::{terrain_height, terrain_normal},
 };
 use anyhow::Result;
-use engine_assets::foliage::skin_foliage_mesh;
-use engine_core::{AssetId, EntityTags as T};
-use engine_procgen::{BiomeEvaluationOptions, BiomeLayerRule, HiGenConfig, HiGenTier};
-use engine_sim::{HiGenAssetSpec, HiGenRuntime, HiGenSurface, scene::SceneBuilder};
-use engine_world::{
-    DataLayerEntry, DataLayerState, FastGeoInstance, FastGeoPage, FastGeoTransformMode,
+use engine_sim::authoring::{
+    AssetId, BiomeEvaluationOptions, BiomeLayerRule, DataLayerEntry, DataLayerState,
+    EntityTags as T, FastGeoInstance, FastGeoPage, FastGeoTransformMode, HiGenConfig, HiGenTier,
+    skin_foliage_mesh,
 };
+use engine_sim::{HiGenAssetSpec, HiGenRuntime, HiGenSurface, scene::SceneBuilder};
 use glam::{DVec3, IVec3, Quat, Vec3};
 use std::{collections::HashMap, f32::consts::TAU, sync::Arc};
 
@@ -54,11 +53,14 @@ pub(crate) fn install_meadow_grass_and_higen(
     let mut grass_raw = assets::build_grass_tuft_mesh();
     skin_foliage_mesh(&mut grass_raw);
     let grass_mesh = assets.insert_named("meadow/mesh/grass_tuft", grass_raw);
-    let flower_mesh =
-        assets.insert_named("meadow/mesh/wildflower", assets::build_wildflower_cluster_mesh());
+    let flower_mesh = assets.insert_named(
+        "meadow/mesh/wildflower",
+        assets::build_wildflower_cluster_mesh(),
+    );
     let mut seed = 0x1357_9BDF_u32;
     let mut grass_page = FastGeoPage::new(IVec3::ZERO, 0);
-    let mut wildflowers = Vec::new();
+    grass_page.instances.reserve(760);
+    let mut wildflowers = Vec::with_capacity(115);
 
     for _ in 0..760 {
         let gx = (det_rand(&mut seed) * 2.0 - 1.0) * 10.5;
@@ -88,7 +90,7 @@ pub(crate) fn install_meadow_grass_and_higen(
             rotation: base_rot,
             scale: base_scale,
             mesh: grass_mesh.id,
-            material: mats.seasonal.grass_id,
+            material: mats.grass_id,
             assembly: AssetId::INVALID,
             tint: [1.0; 4],
             tags: T::VISIBLE | T::CLUSTER_LOD | T::WIND_ANIMATED,
@@ -96,17 +98,23 @@ pub(crate) fn install_meadow_grass_and_higen(
             max_draw_distance_m: 260.0,
         });
     }
-    grass_page.compact_clusters(128.0, FastGeoTransformMode::Auto);
+    grass_page.compact_clusters(
+        builder.world().config().chunk_size_m,
+        FastGeoTransformMode::Auto,
+    );
     builder
         .world()
         .define_data_layer(MEADOW_GRASS_LAYER, "MeadowGrass");
-    builder.world().add_data_layer_content(
-        MEADOW_GRASS_LAYER,
-        DataLayerEntry {
-            coord: IVec3::ZERO,
-            fast_geo: Some(Arc::new(grass_page)),
-            entities: Vec::new(),
-        },
+    anyhow::ensure!(
+        builder.world().add_data_layer_content(
+            MEADOW_GRASS_LAYER,
+            DataLayerEntry {
+                coord: IVec3::ZERO,
+                fast_geo: Some(Arc::new(grass_page)),
+                entities: Vec::new(),
+            },
+        ),
+        "Meadow grass layer is unavailable"
     );
     builder
         .world()
@@ -148,12 +156,22 @@ pub(crate) fn install_meadow_grass_and_higen(
         });
     }
 
+    install_hill_scatter(builder, bell_xz, boulder_mesh0, mats.rock_mat);
+    Ok(wildflowers)
+}
+
+fn install_hill_scatter(
+    builder: &mut SceneBuilder,
+    bell_xz: [f32; 2],
+    boulder_mesh0: AssetId,
+    rock_material: AssetId,
+) {
     let mut higen_catalog = HashMap::new();
     higen_catalog.insert(
         1,
         HiGenAssetSpec {
             mesh: boulder_mesh0,
-            material: mats.rock_mat,
+            material: rock_material,
             assembly: AssetId::INVALID,
             bounds_radius: 1.4,
             tags: T::VISIBLE | T::CAST_SHADOW | T::CLUSTER_LOD,
@@ -193,6 +211,4 @@ pub(crate) fn install_meadow_grass_and_higen(
         Arc::new(MeadowHillSurface { bell_xz }),
         higen_catalog,
     ));
-
-    Ok(wildflowers)
 }

@@ -7,7 +7,7 @@ use crate::convert::vk_buffer;
 use crate::device::has_extension;
 use crate::mega::AccelerationBuild;
 use crate::{BufferUsage, GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use ash::vk;
 use std::sync::Arc;
 
@@ -88,27 +88,64 @@ impl KhrRayTracingDevice {
     }
 }
 
-/// Standard triangle mesh input for building a vendor-agnostic `KhrBlas`.
-#[derive(Clone, Copy, Debug)]
-pub struct KhrBlasInput<'a> {
-    pub positions: &'a [[f32; 3]],
-    pub indices: &'a [u32],
-    pub opaque: bool,
-    pub allow_update: bool,
+/// Immutable triangle topology. Each pose retains the allocation until its own BLAS retires.
+#[derive(Clone)]
+pub struct KhrBlasIndices {
+    buffer: Arc<GpuBuffer>,
+    triangle_count: u32,
+    max_index: u32,
+}
+
+impl KhrBlasIndices {
+    pub fn new(d: &Arc<VulkanDevice>, indices: &[u32]) -> Result<Self> {
+        ensure!(
+            d.rt_khr.is_some(),
+            "standard KHR ray tracing unavailable on this device"
+        );
+        ensure!(
+            !indices.is_empty() && indices.len().is_multiple_of(3),
+            "KhrBlas requires non-empty triangle index triples"
+        );
+        let triangle_count = u32::try_from(indices.len() / 3)?;
+        let max_index = *indices.iter().max().unwrap();
+        let mut buffer = GpuBuffer::new(
+            Arc::clone(d),
+            MemoryClass::RayTracing,
+            "KhrBlasIndices",
+            std::mem::size_of_val(indices) as u64,
+            BufferUsage::STORAGE_BUFFER | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
+            MemoryLocation::CpuToGpu,
+        )?;
+        buffer.write_mapped(0, bytemuck::cast_slice(indices))?;
+        Ok(Self {
+            buffer: Arc::new(buffer),
+            triangle_count,
+            max_index,
+        })
+    }
+
+    /// Declare once per shared mesh, regardless of the number of poses using it.
+    pub fn declare(
+        &self,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
+        site: engine_rhi::ResourceSiteDesc,
+    ) -> Result<()> {
+        frame.audit_buffer(self.buffer.handle, site, false)
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct KhrBlasBuild {
-    pub(crate) src: vk::AccelerationStructureKHR,
-    pub(crate) dst: vk::AccelerationStructureKHR,
-    pub(crate) vertices: u64,
-    pub(crate) indices: u64,
-    pub(crate) vertex_count: u32,
-    pub(crate) triangle_count: u32,
-    pub(crate) opaque: bool,
-    pub(crate) allow_update: bool,
-    pub(crate) update: bool,
-    pub(crate) scratch: u64,
+    dst: vk::AccelerationStructureKHR,
+    vertices: u64,
+    indices: u64,
+    vertex_count: u32,
+    triangle_count: u32,
+    opaque: bool,
+    allow_update: bool,
+    update: bool,
+    scratch: u64,
+    scratch_bytes: u64,
 }
 
 impl KhrBlasBuild {
@@ -130,7 +167,7 @@ impl KhrBlasBuild {
             false,
         )?;
         frame.acceleration(self.dst, site)?;
-        frame.device_address(self.scratch, 1, site, true)
+        frame.device_address(self.scratch, self.scratch_bytes, site, true)
     }
 
     pub(crate) fn record(&self, d: &VulkanDevice, cmd: vk::CommandBuffer) {
@@ -156,10 +193,12 @@ impl KhrBlasBuild {
                 device_address: self.scratch,
             });
         if self.update {
-            info = info.src_acceleration_structure(self.src);
+            info = info.src_acceleration_structure(self.dst);
         }
         let range = vk::AccelerationStructureBuildRangeInfoKHR::default()
             .primitive_count(self.triangle_count);
+        // VUID-03704 forbids aliasing scratch within one command. Keep one build per call.
+        // AccelerationBuild::record emits the AS_BUILD read/write barrier after each call.
         unsafe {
             khr.accel
                 .cmd_build_acceleration_structures(cmd, &[info], &[&[range]]);
@@ -203,68 +242,65 @@ fn blas_flags(allow_update: bool) -> vk::BuildAccelerationStructureFlagsKHR {
     }
 }
 
-/// Vendor-agnostic Vulkan 1.3 `VK_KHR_acceleration_structure` triangle BLAS supporting
-/// static `PREFER_FAST_TRACE` builds and dynamic `ALLOW_UPDATE` refits on any HWRT GPU.
-pub struct KhrBlas {
-    storage: GpuBuffer,
-    scratch: Option<GpuBuffer>,
-    vertices: GpuBuffer,
-    indices: GpuBuffer,
-    handle: vk::AccelerationStructureKHR,
-    pub address: u64,
-    pub vertex_count: u32,
-    pub triangle_count: u32,
-    pub opaque: bool,
-    pub allow_update: bool,
+/// Per-mesh geometry and scratch shared by separately ordered builds with identical flags.
+pub struct KhrBlasTemplate(Arc<KhrBlasLayout>);
+
+impl KhrBlasTemplate {
+    pub fn new(indices: &KhrBlasIndices, vertex_count: usize, opaque: bool) -> Result<Self> {
+        Ok(Self(KhrBlasLayout::new(
+            indices.clone(),
+            vertex_count,
+            opaque,
+            true,
+        )?))
+    }
+
+    /// Audit the workspace only for a submission that builds or refits this mesh variant.
+    pub fn declare(
+        &self,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
+        site: engine_rhi::ResourceSiteDesc,
+    ) -> Result<()> {
+        frame.audit_buffer(self.0.scratch().handle, site, true)
+    }
 }
 
-impl KhrBlas {
-    /// Allocate and prepare a standard KHR triangle BLAS build command.
-    pub fn build(
-        d: &Arc<VulkanDevice>,
-        input: &KhrBlasInput<'_>,
-    ) -> Result<(Self, AccelerationBuild)> {
-        let khr = d
-            .rt_khr
-            .as_ref()
-            .context("standard KHR ray tracing unavailable on this device")?;
-        ensure!(!input.positions.is_empty(), "KhrBlas requires vertices");
+struct KhrBlasLayout {
+    indices: KhrBlasIndices,
+    vertex_count: u32,
+    opaque: bool,
+    allow_update: bool,
+    storage_bytes: u64,
+    scratch_bytes: u64,
+    scratch: Option<GpuBuffer>,
+}
+
+impl KhrBlasLayout {
+    fn new(
+        indices: KhrBlasIndices,
+        vertex_count: usize,
+        opaque: bool,
+        allow_update: bool,
+    ) -> Result<Arc<Self>> {
+        let d = &indices.buffer.device;
+        let khr = d.rt_khr.as_ref().expect("KHR-enabled index buffer");
+        let vertex_count = u32::try_from(vertex_count)?;
         ensure!(
-            !input.indices.is_empty() && input.indices.len().is_multiple_of(3),
-            "KhrBlas requires non-empty triangle index triples"
+            indices.max_index < vertex_count,
+            "KHR BLAS index {} out of bounds for {vertex_count} vertices",
+            indices.max_index
         );
-        let vertex_count = u32::try_from(input.positions.len())?;
-        let triangle_count = u32::try_from(input.indices.len() / 3)?;
 
-        let mut vertices = GpuBuffer::new(
-            Arc::clone(d),
-            MemoryClass::RayTracing,
-            "KhrBlasVertices",
-            std::mem::size_of_val(input.positions) as u64,
-            BufferUsage::STORAGE_BUFFER | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
-            MemoryLocation::CpuToGpu,
-        )?;
-        vertices.write_mapped(0, bytemuck::cast_slice(input.positions))?;
-
-        let mut indices = GpuBuffer::new(
-            Arc::clone(d),
-            MemoryClass::RayTracing,
-            "KhrBlasIndices",
-            std::mem::size_of_val(input.indices) as u64,
-            BufferUsage::STORAGE_BUFFER | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
-            MemoryLocation::CpuToGpu,
-        )?;
-        indices.write_mapped(0, bytemuck::cast_slice(input.indices))?;
-
+        // vkGetAccelerationStructureBuildSizesKHR ignores vertex addresses.
         let geom = [triangle_geometry(
-            vertices.device_address,
-            indices.device_address,
+            0,
+            indices.buffer.device_address,
             vertex_count,
-            input.opaque,
+            opaque,
         )];
         let build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-            .flags(blas_flags(input.allow_update))
+            .flags(blas_flags(allow_update))
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
             .geometries(&geom);
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
@@ -272,7 +308,7 @@ impl KhrBlas {
             khr.accel.get_acceleration_structure_build_sizes(
                 vk::AccelerationStructureBuildTypeKHR::DEVICE,
                 &build_info,
-                &[triangle_count],
+                &[indices.triangle_count],
                 &mut sizes,
             );
         }
@@ -293,17 +329,82 @@ impl KhrBlas {
             BufferUsage::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )?;
+        Ok(Arc::new(Self {
+            indices,
+            vertex_count,
+            opaque,
+            allow_update,
+            storage_bytes: sizes.acceleration_structure_size,
+            scratch_bytes,
+            scratch: Some(scratch),
+        }))
+    }
+
+    fn scratch(&self) -> &GpuBuffer {
+        self.scratch.as_ref().expect("scratch retained until build")
+    }
+}
+
+/// Each pose owns its BLAS and positions until all of its submissions have retired.
+pub struct KhrBlas {
+    storage: GpuBuffer,
+    vertices: GpuBuffer,
+    layout: Arc<KhrBlasLayout>,
+    handle: vk::AccelerationStructureKHR,
+    pub address: u64,
+}
+
+impl KhrBlas {
+    pub fn build_static(
+        d: &Arc<VulkanDevice>,
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        opaque: bool,
+    ) -> Result<(Self, AccelerationBuild)> {
+        let indices = KhrBlasIndices::new(d, indices)?;
+        let layout = KhrBlasLayout::new(indices, positions.len(), opaque, false)?;
+        Self::build(layout, positions)
+    }
+
+    pub fn build_dynamic(
+        template: &KhrBlasTemplate,
+        positions: &[[f32; 3]],
+    ) -> Result<(Self, AccelerationBuild)> {
+        ensure!(
+            positions.len() == template.0.vertex_count as usize,
+            "KHR pose vertex count {} differs from template {}",
+            positions.len(),
+            template.0.vertex_count
+        );
+        Self::build(Arc::clone(&template.0), positions)
+    }
+
+    fn build(
+        layout: Arc<KhrBlasLayout>,
+        positions: &[[f32; 3]],
+    ) -> Result<(Self, AccelerationBuild)> {
+        let d = &layout.indices.buffer.device;
+        let khr = d.rt_khr.as_ref().expect("KHR-enabled index buffer");
+        let mut vertices = GpuBuffer::new(
+            Arc::clone(d),
+            MemoryClass::RayTracing,
+            "KhrBlasVertices",
+            std::mem::size_of_val(positions) as u64,
+            BufferUsage::STORAGE_BUFFER | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
+            MemoryLocation::CpuToGpu,
+        )?;
+        vertices.write_mapped(0, bytemuck::cast_slice(positions))?;
         let storage = GpuBuffer::new(
             Arc::clone(d),
             MemoryClass::RayTracing,
             "KhrBlasStorage",
-            sizes.acceleration_structure_size,
+            layout.storage_bytes,
             BufferUsage::ACCELERATION_STRUCTURE_STORAGE | BufferUsage::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )?;
         let create = vk::AccelerationStructureCreateInfoKHR::default()
             .buffer(vk_buffer(storage.handle))
-            .size(sizes.acceleration_structure_size)
+            .size(layout.storage_bytes)
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
         let handle = unsafe { khr.accel.create_acceleration_structure(&create, None) }?;
         let address = unsafe {
@@ -314,92 +415,67 @@ impl KhrBlas {
         };
         d.validation.acceleration(handle, storage.handle, "BLAS");
 
-        let cmd = AccelerationBuild::khr_blas(KhrBlasBuild {
-            src: vk::AccelerationStructureKHR::null(),
-            dst: handle,
-            vertices: vertices.device_address,
-            indices: indices.device_address,
-            vertex_count,
-            triangle_count,
-            opaque: input.opaque,
-            allow_update: input.allow_update,
-            update: false,
-            scratch: scratch
-                .device_address
-                .next_multiple_of(khr.scratch_alignment),
-        });
-
-        Ok((
-            Self {
-                storage,
-                scratch: Some(scratch),
-                vertices,
-                indices,
-                handle,
-                address,
-                vertex_count,
-                triangle_count,
-                opaque: input.opaque,
-                allow_update: input.allow_update,
-            },
-            cmd,
-        ))
+        let blas = Self {
+            storage,
+            vertices,
+            layout,
+            handle,
+            address,
+        };
+        let cmd = blas.build_command(false);
+        Ok((blas, cmd))
     }
 
     /// Release the one-shot build scratch buffer of a static (`!allow_update`) BLAS so the caller
     /// can schedule it on `DeferredDeletionQueue` once the initial build frame finishes.
     pub fn take_static_scratch(&mut self) -> Option<GpuBuffer> {
-        (!self.allow_update).then(|| self.scratch.take()).flatten()
+        if self.layout.allow_update {
+            return None;
+        }
+        Arc::get_mut(&mut self.layout)
+            .expect("static BLAS owns its layout")
+            .scratch
+            .take()
     }
 
-    /// Update vertex positions in-place and emit an `UPDATE` refit command for dynamic geometry.
-    pub fn refit(
-        &mut self,
-        d: &Arc<VulkanDevice>,
-        positions: &[[f32; 3]],
-    ) -> Result<AccelerationBuild> {
+    /// The caller must retire all earlier GPU reads before replacing this pose's vertices.
+    pub fn refit(&mut self, positions: &[[f32; 3]]) -> Result<AccelerationBuild> {
         ensure!(
-            self.allow_update,
+            self.layout.allow_update,
             "cannot refit static KhrBlas built without allow_update"
         );
         ensure!(
-            positions.len() == self.vertex_count as usize,
+            positions.len() == self.layout.vertex_count as usize,
             "refit vertex count {} != BLAS vertex count {}",
             positions.len(),
-            self.vertex_count
+            self.layout.vertex_count
         );
-        let khr = d
-            .rt_khr
-            .as_ref()
-            .context("standard KHR ray tracing unavailable on this device")?;
-        let scratch = self
-            .scratch
-            .as_ref()
-            .context("dynamic KhrBlas missing scratch buffer")?;
         self.vertices
             .write_mapped(0, bytemuck::cast_slice(positions))?;
-        Ok(AccelerationBuild::khr_blas(KhrBlasBuild {
-            src: self.handle,
+        Ok(self.build_command(true))
+    }
+
+    fn build_command(&self, update: bool) -> AccelerationBuild {
+        let scratch = self.layout.scratch();
+        let khr = scratch.device.rt_khr.as_ref().expect("KHR-enabled BLAS");
+        AccelerationBuild::khr_blas(KhrBlasBuild {
             dst: self.handle,
             vertices: self.vertices.device_address,
-            indices: self.indices.device_address,
-            vertex_count: self.vertex_count,
-            triangle_count: self.triangle_count,
-            opaque: self.opaque,
-            allow_update: true,
-            update: true,
+            indices: self.index_address(),
+            vertex_count: self.layout.vertex_count,
+            triangle_count: self.layout.indices.triangle_count,
+            opaque: self.layout.opaque,
+            allow_update: self.layout.allow_update,
+            update,
             scratch: scratch
                 .device_address
                 .next_multiple_of(khr.scratch_alignment),
-        }))
+            scratch_bytes: self.layout.scratch_bytes,
+        })
     }
 
-    pub fn vertex_buffer_handle(&self) -> engine_rhi::BufferHandle {
-        self.vertices.handle
-    }
-
-    pub fn index_buffer_handle(&self) -> engine_rhi::BufferHandle {
-        self.indices.handle
+    pub fn vertex_count(&self) -> u32 {
+        self.layout.vertex_count
     }
 
     pub fn vertex_address(&self) -> u64 {
@@ -407,18 +483,21 @@ impl KhrBlas {
     }
 
     pub fn index_address(&self) -> u64 {
-        self.indices.device_address
+        self.layout.indices.buffer.device_address
     }
 
+    /// Dynamic mesh owners audit shared indices and scratch independently of the pose count.
     pub fn declare(
         &self,
         frame: &mut dyn engine_rhi::ResourceAuditFrame,
         site: engine_rhi::ResourceSiteDesc,
     ) -> Result<()> {
         frame.audit_buffer(self.vertices.handle, site, false)?;
-        frame.audit_buffer(self.indices.handle, site, false)?;
-        if let Some(scratch) = &self.scratch {
-            frame.audit_buffer(scratch.handle, site, true)?;
+        if !self.layout.allow_update {
+            self.layout.indices.declare(frame, site)?;
+            if let Some(scratch) = &self.layout.scratch {
+                frame.audit_buffer(scratch.handle, site, true)?;
+            }
         }
         frame.audit_buffer(self.storage.handle, site, true)
     }
@@ -437,11 +516,13 @@ impl Drop for KhrBlas {
 mod tests {
     use super::*;
     use crate::mega::{RayInstance, RayTopLevel};
-    use engine_rhi::{RayTracingBackend, RayTracingTier};
+    use crate::{DeferredDeletionQueue, ResourceSite, ResourceValidation};
+    use engine_rhi::{DescriptorSetHandle, RayTracingBackend, RayTracingTier, ResourceSiteDesc};
 
     #[test]
     fn standard_khr_blas_build_refit_and_tlas_on_gpu() -> Result<()> {
-        let device = VulkanDevice::new(false)?;
+        let validation = ResourceValidation::capture();
+        let device = VulkanDevice::with_diagnostics(false, Default::default(), validation.clone())?;
         let caps = device.ray_tracing_capabilities();
         if !caps.supports_standard_khr() {
             return Ok(());
@@ -449,17 +530,32 @@ mod tests {
         assert!(caps.tier() >= RayTracingTier::StandardKhr);
 
         let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-        let indices = [0u32, 1, 2];
-        let (mut blas, build_cmd) = KhrBlas::build(
-            &device,
-            &KhrBlasInput {
-                positions: &positions,
-                indices: &indices,
-                opaque: true,
-                allow_update: true,
-            },
-        )?;
+        let indices = KhrBlasIndices::new(&device, &[0, 1, 2])?;
+        assert!(KhrBlasTemplate::new(&indices, 2, true).is_err());
+        let template = KhrBlasTemplate::new(&indices, positions.len(), true)?;
+        assert!(KhrBlas::build_dynamic(&template, &positions[..2]).is_err());
+        let (mut blas, build_cmd) = KhrBlas::build_dynamic(&template, &positions)?;
+        let (other, other_cmd) = KhrBlas::build_dynamic(&template, &positions)?;
         assert_ne!(blas.address, 0);
+        assert_ne!(blas.address, other.address);
+        assert_eq!(blas.index_address(), other.index_address());
+        assert_ne!(blas.vertex_address(), other.vertex_address());
+        assert_eq!(blas.layout.scratch().handle, other.layout.scratch().handle);
+        assert!(blas.take_static_scratch().is_none());
+
+        let mut frame = validation.frame(1, DescriptorSetHandle::null()).unwrap();
+        let site = ResourceSiteDesc::new("RayScene", "KhrBlasPool", "Graphics");
+        indices.declare(frame.as_mut(), site)?;
+        template.declare(frame.as_mut(), site)?;
+        blas.declare(frame.as_mut(), site)?;
+        other.declare(frame.as_mut(), site)?;
+        let allocation = Arc::downgrade(&indices.buffer);
+        let shared_layout = Arc::downgrade(&template.0);
+        drop(template);
+        drop(indices);
+        let build_site = ResourceSite::new("RHI", "KhrBlasBuild", "Compute");
+        build_cmd.validate(&mut frame, build_site)?;
+        other_cmd.validate(&mut frame, build_site)?;
 
         let mut tlas = None;
         let top_cmd = RayTopLevel::prepare(
@@ -474,16 +570,29 @@ mod tests {
         )?;
         device.immediate_submit_raw(|cmd| {
             build_cmd.record(&device, cmd);
+            other_cmd.record(&device, cmd);
             top_cmd.record(&device, cmd);
         })?;
         assert_ne!(tlas.as_ref().unwrap().address, 0);
+        drop(tlas);
 
-        // Exercise in-place dynamic BLAS refit on GPU.
+        // Retiring one pose must leave the other pose's topology usable by a real refit.
+        drop(other);
         let deformed = [[0.0, 0.25, 0.0], [1.0, 0.25, 0.0], [0.0, 1.25, 0.0]];
-        let refit_cmd = blas.refit(&device, &deformed)?;
+        let refit_cmd = blas.refit(&deformed)?;
+        refit_cmd.validate(&mut frame, build_site)?;
         device.immediate_submit_raw(|cmd| {
             refit_cmd.record(&device, cmd);
         })?;
-        Ok(())
+        let deferred = DeferredDeletionQueue::default();
+        deferred.push(2, blas);
+        deferred.collect(1);
+        assert!(allocation.upgrade().is_some());
+        assert!(shared_layout.upgrade().is_some());
+        deferred.collect(2);
+        assert!(allocation.upgrade().is_none());
+        assert!(shared_layout.upgrade().is_none());
+        drop(device);
+        validation.finish()
     }
 }

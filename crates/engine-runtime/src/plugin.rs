@@ -152,6 +152,9 @@ impl UiCommandRegistry {
     fn register_builtins(&mut self) {
         self.register_control::<ui_cmd::Shutdown>(|_, _| false);
 
+        self.register::<ui_cmd::SetPanel>(|rt, c| rt.studio.subscribe(c.0));
+        self.register::<ui_cmd::SetHud>(|rt, c| rt.studio.configure_hud(c));
+
         self.register::<ui_cmd::SelectEntity>(|rt, c| {
             rt.studio.selected_entity = c.0;
         });
@@ -170,7 +173,11 @@ impl UiCommandRegistry {
 
         self.register::<ui_cmd::SetShadowsEnabled>(|rt, c| {
             rt.render_config.enable_shadows = c.0;
-            if c.0 && matches!(rt.render_config.options.shadow, engine_render_core::ShadowMode::Off)
+            if c.0
+                && matches!(
+                    rt.render_config.options.shadow,
+                    engine_render_core::ShadowMode::Off
+                )
             {
                 rt.render_config.options.shadow = engine_render_core::ShadowMode::Auto;
             }

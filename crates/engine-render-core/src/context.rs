@@ -44,7 +44,7 @@ impl<'a> RenderContext<'a> {
     }
 
     /// Surface queries share the hit-table, material and lighting inputs.
-    /// Track each BDA target even when only a small subset of rays hit it.
+    /// Track GPU-produced inputs per pass. The KHR pool audits host-written inputs once per frame.
     pub fn secondary_reads(
         &self,
         rdg: &mut GpuSystemGraph,
@@ -545,13 +545,7 @@ impl engine_rhi::RenderEncoder for SecondaryRenderEncoder<'_> {
         self.0.bind_index_buffer(buffer, offset, index_type);
     }
     #[inline]
-    fn draw(
-        &self,
-        vertex_count: u32,
-        instance_count: u32,
-        first_vertex: u32,
-        first_instance: u32,
-    ) {
+    fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
         self.0
             .draw(vertex_count, instance_count, first_vertex, first_instance);
     }

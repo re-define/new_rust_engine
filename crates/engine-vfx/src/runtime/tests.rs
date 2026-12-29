@@ -31,136 +31,230 @@ fn test_burst_and_light_system() -> VfxSystemAsset {
 fn vfx_world_spawns_bursts_ribbons_and_dynamic_lights() {
     let mut world = VfxWorld::new();
     let slam = world.register_system(test_burst_and_light_system());
-        world.channel.publish_burst(VfxBurstEvent {
-            system: slam,
-            position: DVec3::new(10.0, 0.16, -70.0),
-            rotation: Quat::IDENTITY,
-            scale: 1.0,
-            color_tint: [1.0, 1.0, 1.0],
-        });
-        world.push_ribbon_sample(
-            1,
-            DVec3::new(0.0, 1.0, 0.0),
-            DVec3::new(0.0, 2.2, 0.0),
-            [8.0, 3.0, 0.5, 1.0],
-            0.35,
-            VfxRibbonStyle::BladeSlash,
-            0.45,
-            2.5,
-        );
-        world.push_ribbon_sample(
-            1,
-            DVec3::new(0.4, 1.0, 0.2),
-            DVec3::new(1.1, 2.0, 0.6),
-            [8.0, 3.0, 0.5, 1.0],
-            0.35,
-            VfxRibbonStyle::BladeSlash,
-            0.45,
-            2.5,
-        );
-        world.channel.publish_lightning(VfxLightningEvent {
-            start: DVec3::new(0.0, 1.0, 0.0),
-            end: DVec3::new(3.0, 1.5, 1.0),
-            color_hdr: [2.0, 8.0, 16.0, 1.0],
-            width: 0.18,
-            jitter_m: 0.35,
-            segments: 10,
-            lifetime_s: 0.15,
-            seed: 42,
-        });
-        let packet = world.tick_and_compile(1.0 / 60.0, DVec3::new(8.0, 2.0, -68.0));
-        assert!(packet.reset_pool);
-        assert!(!packet.emitters.is_empty());
-        assert!(!packet.spawns.is_empty());
-        assert!(!packet.dynamic_lights.is_empty());
-        assert!(packet.ribbon_quads.len() >= 14); // 4 Catmull-Rom blade quads + 10 lightning quads
-    }
+    world.channel.publish_burst(VfxBurstEvent {
+        system: slam,
+        position: DVec3::new(10.0, 0.16, -70.0),
+        rotation: Quat::IDENTITY,
+        scale: 1.0,
+        color_tint: [1.0, 1.0, 1.0],
+    });
+    world.push_ribbon_sample(
+        1,
+        DVec3::new(0.0, 1.0, 0.0),
+        DVec3::new(0.0, 2.2, 0.0),
+        [8.0, 3.0, 0.5, 1.0],
+        0.35,
+        VfxRibbonStyle::BladeSlash,
+        0.45,
+        2.5,
+    );
+    world.push_ribbon_sample(
+        1,
+        DVec3::new(0.4, 1.0, 0.2),
+        DVec3::new(1.1, 2.0, 0.6),
+        [8.0, 3.0, 0.5, 1.0],
+        0.35,
+        VfxRibbonStyle::BladeSlash,
+        0.45,
+        2.5,
+    );
+    world.channel.publish_lightning(VfxLightningEvent {
+        start: DVec3::new(0.0, 1.0, 0.0),
+        end: DVec3::new(3.0, 1.5, 1.0),
+        color_hdr: [2.0, 8.0, 16.0, 1.0],
+        width: 0.18,
+        jitter_m: 0.35,
+        segments: 10,
+        lifetime_s: 0.15,
+        seed: 42,
+    });
+    let packet = world.tick_and_compile(1.0 / 60.0, DVec3::new(8.0, 2.0, -68.0));
+    assert!(packet.reset_pool);
+    assert!(!packet.emitters.is_empty());
+    assert!(!packet.spawns.is_empty());
+    assert!(!packet.dynamic_lights.is_empty());
+    assert!(packet.ribbon_quads.len() >= 14); // 4 Catmull-Rom blade quads + 10 lightning quads
+}
 
-    #[test]
-    fn ribbon_renderer_local_space_attached_sync_and_out_of_range_burst_guard() {
-        let mut world = VfxWorld::new();
-        let ribbon_sys = world.register_system(
-            VfxSystemAsset::new("RibbonAndLocal", 2.0)
-                .with_emitter(VfxEmitterAsset {
-                    name: "Trail".into(),
-                    renderer: VfxRenderer::Ribbon(RibbonRendererSpec {
-                        width: 0.6,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .with_emitter(VfxEmitterAsset {
-                    name: "LocalStateless".into(),
-                    sim_space: SimSpace::Local,
-                    sim_target: SimTarget::Stateless,
-                    spawn: EmitterSpawn {
-                        bursts: vec![(0.05, 16)],
-                        per_meter: 10.0,
-                        ..Default::default()
-                    },
+#[test]
+fn ribbon_renderer_local_space_attached_sync_and_out_of_range_burst_guard() {
+    let mut world = VfxWorld::new();
+    let ribbon_sys = world.register_system(
+        VfxSystemAsset::new("RibbonAndLocal", 2.0)
+            .with_emitter(VfxEmitterAsset {
+                name: "Trail".into(),
+                renderer: VfxRenderer::Ribbon(RibbonRendererSpec {
+                    width: 0.6,
                     ..Default::default()
                 }),
-        );
+                ..Default::default()
+            })
+            .with_emitter(VfxEmitterAsset {
+                name: "LocalStateless".into(),
+                sim_space: SimSpace::Local,
+                sim_target: SimTarget::Stateless,
+                spawn: EmitterSpawn {
+                    bursts: vec![(0.05, 16)],
+                    per_meter: 10.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+    );
 
-        let ent = EntityId {
-            index: 9,
-            generation: 1,
-        };
-        let handle = world
-            .spawn_attached_system(ribbon_sys, ent, DVec3::ZERO, Quat::IDENTITY, 1.0, [1.0; 3])
-            .unwrap();
+    let ent = EntityId {
+        index: 9,
+        generation: 1,
+    };
+    let handle = world
+        .spawn_attached_system(ribbon_sys, ent, DVec3::ZERO, Quat::IDENTITY, 1.0, [1.0; 3])
+        .unwrap();
 
-        // 1. Out of range (> 120m): burst at 0.05s expires silently & prev_origin updates.
-        let mut entity_pos = DVec3::new(0.0, 0.0, 0.0);
-        for step in 0..4 {
-            entity_pos.x = step as f64 * 5.0;
-            world.sync_attached_instances(|e| (e == ent).then_some((entity_pos, Quat::IDENTITY)));
-            let p = world.tick_and_compile(0.03, DVec3::new(500.0, 0.0, 0.0));
-            assert!(p.spawns.is_empty());
-        }
-
-        // 2. Camera approaches immediately: expired burst MUST NOT explode and prev_origin
-        //    has already caught up so per_meter does not see a 15m teleport spike.
-        let p_near = world.tick_and_compile(0.03, entity_pos);
-        assert!(
-            p_near.spawns.is_empty(),
-            "expired out-of-range burst must not dump on approach"
-        );
-        assert_eq!(p_near.emitters.len(), 1);
-        let flags = p_near.emitters[0].render_flags[3];
-        assert_ne!(flags & (1 << 1), 0, "SimSpace::Local flag bit must be set");
-        assert_ne!(
-            flags & (1 << 2),
-            0,
-            "SimTarget::Stateless flag bit must be set"
-        );
-        assert!(
-            p_near.emitters[0].pad0[0].to_bits() < GPU_VFX_PERSISTENT_EMITTERS,
-            "persistent emitter_slot must be in bounds"
-        );
-
-        // 3. Moving the attached entity emits VfxRenderer::Ribbon quads!
-        entity_pos.x += 1.0;
+    // 1. Out of range (> 120m): burst at 0.05s expires silently & prev_origin updates.
+    let mut entity_pos = DVec3::new(0.0, 0.0, 0.0);
+    for step in 0..4 {
+        entity_pos.x = step as f64 * 5.0;
         world.sync_attached_instances(|e| (e == ent).then_some((entity_pos, Quat::IDENTITY)));
-        let p_move = world.tick_and_compile(0.03, entity_pos);
-        assert!(
-            !p_move.ribbon_quads.is_empty(),
-            "VfxRenderer::Ribbon emitter must produce ribbon quads as it moves"
-        );
-
-        // 4. Despawning attached entity stops the attached VFX instance and increments slot generation.
-        world.sync_attached_instances(|_| None);
-        let _ = world.tick_and_compile(0.03, entity_pos);
-        assert_eq!(world.active_instance_count(), 0);
-        // Re-spawning reuses the freed slot with a higher generation; stale handle cannot mutate it.
-        let handle2 = world
-            .spawn_system(ribbon_sys, DVec3::X * 3.0, Quat::IDENTITY, 1.0, [1.0; 3])
-            .unwrap();
-        assert_ne!(handle, handle2);
-        world.set_instance_transform(handle, DVec3::Y * 99.0, Quat::IDENTITY);
-        world.stop_instance(handle);
-        assert_eq!(world.active_instance_count(), 1);
-        world.stop_instance(handle2);
-        let _ = world.tick_and_compile(0.03, DVec3::ZERO);
-        assert_eq!(world.active_instance_count(), 0);
+        let p = world.tick_and_compile(0.03, DVec3::new(500.0, 0.0, 0.0));
+        assert!(p.spawns.is_empty());
     }
+
+    // 2. Camera approaches immediately: expired burst MUST NOT explode and prev_origin
+    //    has already caught up so per_meter does not see a 15m teleport spike.
+    let p_near = world.tick_and_compile(0.03, entity_pos);
+    assert!(
+        p_near.spawns.is_empty(),
+        "expired out-of-range burst must not dump on approach"
+    );
+    assert_eq!(p_near.emitters.len(), 1);
+    let flags = p_near.emitters[0].render_flags[3];
+    assert_ne!(flags & (1 << 1), 0, "SimSpace::Local flag bit must be set");
+    assert_ne!(
+        flags & (1 << 2),
+        0,
+        "SimTarget::Stateless flag bit must be set"
+    );
+    assert!(
+        p_near.emitters[0].pad0[0].to_bits() < GPU_VFX_PERSISTENT_EMITTERS,
+        "persistent emitter_slot must be in bounds"
+    );
+
+    // 3. Moving the attached entity emits VfxRenderer::Ribbon quads!
+    entity_pos.x += 1.0;
+    world.sync_attached_instances(|e| (e == ent).then_some((entity_pos, Quat::IDENTITY)));
+    let p_move = world.tick_and_compile(0.03, entity_pos);
+    assert!(
+        !p_move.ribbon_quads.is_empty(),
+        "VfxRenderer::Ribbon emitter must produce ribbon quads as it moves"
+    );
+
+    // 4. Despawning attached entity stops the attached VFX instance and increments slot generation.
+    world.sync_attached_instances(|_| None);
+    world.tick_and_compile(0.03, entity_pos);
+    assert_eq!(world.active_instance_count(), 0);
+    // Re-spawning reuses the freed slot with a higher generation; stale handle cannot mutate it.
+    let handle2 = world
+        .spawn_system(ribbon_sys, DVec3::X * 3.0, Quat::IDENTITY, 1.0, [1.0; 3])
+        .unwrap();
+    assert_ne!(handle, handle2);
+    world.set_instance_transform(handle, DVec3::Y * 99.0, Quat::IDENTITY);
+    world.stop_instance(handle);
+    assert_eq!(world.active_instance_count(), 1);
+    world.stop_instance(handle2);
+    world.tick_and_compile(0.03, DVec3::ZERO);
+    assert_eq!(world.active_instance_count(), 0);
+}
+
+fn spawn_at_origin(world: &mut VfxWorld, id: VfxSystemId) -> Option<VfxInstanceHandle> {
+    world.spawn_system(id, DVec3::ZERO, Quat::IDENTITY, 1.0, [1.0; 3])
+}
+
+#[test]
+fn slot_reservation_is_atomic_and_respects_lingering_gpu_particles() {
+    let mut world = VfxWorld::new();
+    let burst = world.register_system(VfxSystemAsset::new("burst", 0.01).with_emitter(
+        VfxEmitterAsset {
+            lifetime_range: [0.08; 2],
+            spawn: EmitterSpawn {
+                bursts: vec![(0.0, 1)],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ));
+    let mut bulk = VfxSystemAsset::new("bulk", 2.0);
+    bulk.emitters = vec![VfxEmitterAsset::default(); GPU_VFX_PERSISTENT_EMITTERS as usize - 1];
+    let bulk = world.register_system(bulk);
+    let pair = world.register_system(
+        VfxSystemAsset::new("pair", 1.0)
+            .with_emitter(VfxEmitterAsset::default())
+            .with_emitter(VfxEmitterAsset::default()),
+    );
+    spawn_at_origin(&mut world, burst).unwrap();
+    assert_eq!(world.tick_and_compile(0.02, DVec3::ZERO).spawns.len(), 1);
+    spawn_at_origin(&mut world, bulk).unwrap();
+    assert!(spawn_at_origin(&mut world, burst).is_none());
+    world.tick_and_compile(0.05, DVec3::ZERO);
+    assert!(spawn_at_origin(&mut world, burst).is_none());
+    world.tick_and_compile(0.05, DVec3::ZERO);
+    assert!(spawn_at_origin(&mut world, pair).is_none());
+    assert!(spawn_at_origin(&mut world, burst).is_some());
+    assert_eq!(world.active_instance_count(), 2);
+}
+
+#[test]
+fn re_registration_preserves_live_layout_and_offset_is_not_motion() {
+    let mut world = VfxWorld::new();
+    let id = world.register_system(VfxSystemAsset::new("trail", 1.0).with_emitter(
+        VfxEmitterAsset {
+            local_offset: Vec3::X * 3.0,
+            spawn: EmitterSpawn {
+                per_meter: 2.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ));
+    assert!(!world.tick_and_compile(0.01, DVec3::ZERO).has_gpu_work());
+    let old = spawn_at_origin(&mut world, id).unwrap();
+    let replacement = VfxSystemAsset::new("trail", 1.0)
+        .with_emitter(VfxEmitterAsset::default())
+        .with_emitter(VfxEmitterAsset::default());
+    assert_eq!(world.register_system(replacement), id);
+    spawn_at_origin(&mut world, id).unwrap();
+    let first = world.tick_and_compile(0.01, DVec3::ZERO);
+    assert!(first.reset_pool);
+    assert_eq!(first.emitters.len(), 3);
+    assert!(first.spawns.is_empty());
+    world.set_instance_transform(old, DVec3::Y, Quat::IDENTITY);
+    let moved = world.tick_and_compile(0.01, DVec3::ZERO);
+    assert!(!moved.reset_pool);
+    assert_eq!(moved.spawns[0].header[1], 2);
+}
+
+#[test]
+fn descriptor_budget_culling_does_not_replay_bursts_or_motion() {
+    let mut world = VfxWorld::new();
+    let mut bulk = VfxSystemAsset::new("bulk", 1.0);
+    bulk.emitters = vec![VfxEmitterAsset::default(); GPU_VFX_MAX_EMITTERS as usize];
+    let bulk = world.register_system(bulk);
+    let queued = world.register_system(VfxSystemAsset::new("queued", 1.0).with_emitter(
+        VfxEmitterAsset {
+            spawn: EmitterSpawn {
+                bursts: vec![(0.0, 10)],
+                per_meter: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ));
+    let first = spawn_at_origin(&mut world, bulk).unwrap();
+    let last = spawn_at_origin(&mut world, queued).unwrap();
+    world.set_instance_transform(last, DVec3::X * 10.0, Quat::IDENTITY);
+    let full = world.tick_and_compile(0.01, DVec3::ZERO);
+    assert_eq!(full.emitters.len(), GPU_VFX_MAX_EMITTERS as usize);
+    world.stop_instance(first);
+    let resumed = world.tick_and_compile(0.01, DVec3::ZERO);
+    assert_eq!(resumed.emitters.len(), 1);
+    assert!(resumed.spawns.is_empty());
+}

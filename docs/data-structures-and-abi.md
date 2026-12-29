@@ -1,6 +1,6 @@
 # 核心数据结构、二进制归档与跨语言 GPU ABI 规范（Data Structures & ABI）
 
-本文档汇总引擎在 CPU 内存池、磁盘流式归档与 GPU Bindless/BDA 着色器接口上的全部核心二进制布局与位域编码契约。所有字节尺寸均由源码中的编译期 `assert!(size_of::<...>() == ...)` 与 `offset_of!` 双重锁定。
+本文列出 CPU 内存池、磁盘归档和 GPU 接口的布局。磁盘格式按版本和字段逐项编解码。共享着色器结构由构建期的 `size_of`、`offset_of!` 断言校验。
 
 ---
 
@@ -37,7 +37,7 @@ Offset 65344  [ Tail Padding        (   192 B) — 对齐补齐至 65,536 B     
 
 ### 1.4 32 KiB 分页 `Archetype` 与 `FastGeo` 自适应压缩簇（`engine-world`）
 
-- **32 KiB `Archetype` 组件页**：给定原型组件集合单行开销 $B_{\text{row}} = 8 + \sum_k (\operatorname{sizeof}(T_k) + 16\text{ [`ComponentTicks`]})$，每页容量取 $\le \lfloor 32768 / B_{\text{row}} \rfloor$ 的最大 2 的幂（上限 `512` 行）。每页附带 5 组 `[u64; 8]`（512-bit）`ActivityMasks` 与每列 512-bit 快速脏行掩码 `RowMask`；流式区块页与动态运行时页物理隔离，区块卸载直接整页 O(1) 回收。
+- **32 KiB 原型页**在每个原型内按列存储实体、组件和变更标记。单页最多 512 行。流送区块页与动态运行时页隔离，`query_activated` 可按页排除未激活的作者数据。回收页块与逐行执行钩子、解绑关系和释放组件分别计费。
 - **`FastGeoStaticCluster` 零实体静态簇**：
   - `FastGeoCompressedInstance`（**44 B**）：相对区块水平中心局部 `pos:[f32;3]` (12 B) + `rot:[f32;4]` (16 B) + `scale:[f32;3]` (12 B) + `bounds_radius:f32` (4 B)。
   - 当任一实例往返重建位置误差 $> 0.05\text{ cm}$ 时，`FastGeoTransformMode::Auto` 自动将整簇无损升级为 **64 B** FP64 `FastGeoUncompressedInstance`。
@@ -50,6 +50,10 @@ Offset 65344  [ Tail Padding        (   192 B) — 对齐补齐至 65,536 B     
 
 - **Header（24 B LE）**：`magic: *b"NRECell\0"` (8 B) + `version: 3u32` (4 B，解码兼容 v1/v2/v3) + `coord: [i32; 3]` (12 B)。
 - **Layer Directory（4 × 12 B = 48 B，总头长 72 B）**：每项 `{ len: u64, crc32: u32 }`，依次对应 `[0 = shared, 1 = legacy_proxy, 2 = detail, 3 = fast_geo]`；v3 冷加载仅 Seek 读取并做 CRC32 校验槽 `0`、`2`、`3`。
+
+场景清单 `chunks[].info` 保存 `CellFileInfo { file_bytes: u64, decoded_bytes: u64, content_bounds: Option<[DVec3; 2]> }`。包围盒为世界坐标最小值和最大值，需各轴有序且有限。`decoded_bytes` 是生成端估算的逻辑载荷，读完后依据实际行、名称和自有 FastGeo 数据重新计量。缺少目录信息的旧清单注册时查询文件长度。打开文件时核对长度与区块坐标，二进制头和层目录保持 v3。
+
+运行时先按 `max(file_bytes, decoded_bytes)` 预留异步请求，I/O 线程回传 `(CellRows, u64)`。内存蓝图只计复制的行和名称，原有的 `Arc<FastGeoPage>` 继续共享。`StreamingStats.pending_read_bytes` 和 `ready_bytes` 分别记录未完成请求和已完成待接收的逻辑载荷，均不包含分配器余量。32 项和 512 MiB 是队列准入限制，不是进程峰值内存保证。
 
 ### 2.2 `.ndag` v13 虚拟几何与稀疏体素归档（`engine-assets/src/dag_paging/`）
 
@@ -82,6 +86,7 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 - **`GBuf_Albedo`（`RGBA16F`，8 B/px）**：`.rgb` 反照率/自发光，`.a = float(shading_model) + saturate(metallic) * 0.95`。
 - **`GBuf_Normal`（`RGBA16F`，8 B/px）**：`.xy = octEncode(world_normal)`，`.z = clamp(filtered_roughness, 0.08, 0.99)`，`.w = -1.0` (天空) / `0.0` (网格) / `> 0.0` (体素 SGGX 因子)。
 - **`MotionVectors`（`RGBA16F`，8 B/px）**：`.xy` 去抖动 UV 速度，`.z` 预期历史视空间 `w`，`.w` 表面哈希标签 (`1..=2048`)。
+- **原生 TAA 的显示历史**。`RGBA16F` 的 RGB 保存场景线性结果，Alpha 单点采样。天空位于 `[0, 0.25]`，无有效运动标签的几何为 0.5。有效几何取 `[1, 256)` 的 8 个半精度指数区间，正好容纳 8,192 个离散值。编码索引的低 6 位是对比度，随后 2 位分别记录空闲、向亮侧裁剪、向暗侧裁剪或表面切换这四种状态，高 5 位是运动标签映射的表面桶。当前帧 HDR 的 Alpha 另有用途，普通天空为 0，天空中的点光源为 0.25，几何使用 `[1, 2]` 记录反射变化。外部重构只要求 RGB 有效。
 - **`cluster_args`（1,296 B = `324 × u32`）**：集中承载双遍 BVH 遍历、实例/集群遮挡剔除、软硬三角形/体素砖块分派、6 层递归曲面细分与 VSM 重试的全部 GPU 间接绘制/派发参数字。
 - **帧内可见性 & VSM 瞬态队列与按需显存池（`engine-render-core`）**：
   - 12 条可见性中间队列（`DEFERRED_OCCLUDED`、`BVH_NODES_A/B`、`BVH_DEFERRED`、`CLUSTER_CANDIDATES/DEFERRED`、`BRICK_VIS/SOFT_UNSORTED`、`TESS_*`）与 5 条 VSM 阴影队列（`VSM_BVH_NODES_A/B`、`VSM_CLUSTER_CANDIDATES`、`VSM_NEAR/FAR_TRIANGLES`）全部由 `TransientBufferPool` 按单帧 Pass 区间别名装箱（与 Lighting/GI/Post 缓冲共享物理堆）；
@@ -89,11 +94,21 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
   - `brick_vis/soft_pass1/2_buf` 启动仅挂载 64 B 共享哑缓冲，仅当存在体素资产时惰性升级；`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 起按 $2\times$ 动态扩容；`FrameRenderTargets::compute_buffers` 附带 32 帧未访问 LRU 自动 GC 与尺寸变更自动重分配。
 - **`GpuFeedbackPacket`（568 B = `142 × u32`）** 与 **流式请求哈希表 `FEEDBACK_BYTES`（32,776 B = `1 + 4096` 个 8B 开放寻址原子桶）**。
 
+### 3.3 RVT 物理图集
+
+两张 `RGBA8_UNORM` 表面图分别保存 sRGB 颜色与遮罩、八面体法线 XY 与粗糙度和金属度。一张 `RGBA16F` 图保存高度、位移、环境遮蔽和有效位。颜色图第 4 分量的整数值 `0` 表示空纹素，`128..255` 表示有效写入，其低 7 位为静态覆雪遮罩。过滤采样后先判断有效性，再以 `saturate((255 * a - 128) / 127)` 还原遮罩。实时雪量来自 `GpuWorldSurfaceParams.coat_altitude.z`。这套编码只在 GPU 烘焙和采样间传递，不写入磁盘归档。
+
+`GpuWorldSurfaceParams` 保持前 128 B 字段的偏移，新增线性 RGB 的三行变换 `palette_r/g/b`（偏移 128、140、152，各 12 B）和 `palette_weight`（偏移 164，4 B）。材质先按静态遮罩与当帧权重对干燥底色调色，再叠加积雪。中性变换或零权重保持原色。该结构按 Vulkan Scalar Layout 上传，大小由 `engine_gpu_abi::WORLD_SURFACE_BYTES` 统一规定。
+
+### 3.4 常驻光追实例
+
+`PersistentRayPool` 为静态页保留 `GPU_MAX_INSTANCES`（131,072）个槽，动态实例单独预留 65,536 个槽。两者合计最多 196,608 个光追实例。组合模型可展开为多个光追实例。该容量独立于光栅实例表的行数，动态区不占用静态预算，PTLAS 与 KHR TLAS 使用同一组稳定的槽号。
+
 ---
 
-## 4. 跨 Rust $\leftrightarrow$ Slang 单源生成的 25 个 GPU C-ABI 结构体总表
+## 4. Rust 与 Slang 的共享布局
 
-跨语言布局常量与 Cluster DAG 硬限制由零依赖 Layer 0 Crate `crates/engine-gpu-abi/src/lib.rs` 统一定义（导出 `OUT_DIR/engine_layout.slang`）；以下 25 个结构体由 `crates/engine-shader-build/src/structs.rs` 单一真相源定义，在编译期同时生成 `OUT_DIR/engine_structs.slang`（供 Slang `-fvk-use-scalar-layout` 直接包含）与 `OUT_DIR/engine_struct_checks.rs`（逐字段校验 Rust `size_of` 与 `offset_of!`）：
+`engine-gpu-abi` 集中维护布局常量。构建时 `compile_crate_shaders` 以 `engine-shader-build/src/structs.rs` 的三张结构表生成 `engine`、`vfx`、`hud` 各自的 `*_structs.slang` 与 `*_struct_checks.rs`。三个消费位置分别为 `engine-render-core/src/snapshot.rs`、`render-effects/src/niagara/state.rs` 和 `render-post/src/hud.rs`。按 Vulkan Scalar Layout 校验共 31 个结构，以下为 25 个核心结构。
 
 | # | Slang 结构体名 | Rust 对应路径 | 精确字节数 | 核心字段与位域摘要 |
 | :-: | :--- | :--- | :---: | :--- |
@@ -109,7 +124,7 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 | 10 | `GpuAssemblyPart` | `engine_render_core::GpuAssemblyPart` | **64 B** | 精确单 64B 缓存行：`NaniteAssembly` 子部件局部 3×4 矩阵 (48B)、子网格/材质/父风场骨骼索引与染色 (16B) |
 | 11 | `GpuDrawInstance` | `engine_render_core::GpuDrawInstance` | **96 B** | 3×4 模型矩阵 (48B)、包围球 (16B)、`tint_packed`、`mesh_and_material` (u16×2)、`prev_model_and_group` (u16×2, `0xFFFF`=静态)、双帧蒙皮偏移、`flags_and_skin`（低 16b 含 `INST_FLAG_MOTION_INVALID` bit 7、16..23b 骨骼数、高 8b HLOD 覆盖码）、`assembly_slice` (u16×2) 与 `motion_key` |
 | 12 | `GpuInstancePatch` | `engine_render_core::GpuInstancePatch` | **100 B** | 零死填充紧致打包：`dst_slot: uint` (4B) + 内嵌 `GpuDrawInstance` (96B) |
-| 13 | `GpuWorldSurfaceParams` | `engine_assets::GpuWorldSurfaceParams` | **128 B** | 三平面贴图尺度、海拔覆雪、岩层倾角掩码、地表湿度与 SVT 全局偏置 |
+| 13 | `GpuWorldSurfaceParams` | `engine_assets::GpuWorldSurfaceParams` | **168 B** | 三平面尺度、覆雪、岩层、湿度、SVT 偏置、线性调色矩阵与权重 |
 | 14 | `GpuVisFrameDesc` | `engine_render_core::GpuVisFrameDesc` | **200 B** | 25 个 `uint64_t` BDA 指针汇总表（`camera`, `vis64`, `instances`, `materials`, 双遍可见队列与分箱列表等） |
 | 15 | `GpuVsmFrame` | `engine_render_core::GpuVsmFrame` | **176 B** | `world_to_sun` 矩阵、5 级 Clipmap 环形页原点 `levels[5]`、物理池限制与太阳视点中心 |
 | 16 | `GpuBvhNode` | `engine_assets::GpuBvhNode` | **64 B** | 精确单 64B 缓存行：`lod_sphere`、`box_center` + `sphere_radius`、`max_error`、`box_extent`、`bone_mask`、`first_child_or_group`、`child_count_and_level` (u16×2) 与 64-lane `frontier` |
@@ -122,6 +137,18 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 | 23 | `GpuRvtStamp` | `engine_render_core::GpuRvtStamp` | **64 B** | 动态 RVT 图章中心/半尺寸、方向/深度强度、颜色/粗糙度与类型元数据 |
 | 24 | `GpuRvtVolume` | `engine_render_core::GpuRvtVolume` | **96 B** | RVT 世界投影边界、虚拟页维度、3 张图集 Bindless 槽、`page_table_bda` 与 `stamps_bda` |
 | 25 | `GpuRvtVolumeTable` | `engine_render_core::GpuRvtVolumeTable` | **400 B** | 16 B 头部 (`volume_count`, 主地表/高度体积索引) + `4 × 96 B` `GpuRvtVolume` |
+
+### 4.1 VFX 和 HUD
+
+| 结构 | 大小 | 关键布局 |
+| --- | ---: | --- |
+| `GpuVfxParticle`、`GpuVfxEmitterDesc`、`GpuVfxSpawnBatch`、`GpuVfxRibbonQuad` | 64、256、112、112 B | 共享粒子、发射器、生成批次、丝带四边形，完整字段见 [engine-vfx](modules/engine-vfx.md) |
+| `GpuHudPrimitive` | 32 B | `x, y, width, height, rgba, mask_lo, mask_hi, glyph_scale` 为连续 `u32`，偏移依次为 0、4、8、12、16、20、24、28 |
+| `GpuHudTile` | 16 B | `x, y, first, count` 分别位于 0、4、8、12，后两个值界定图元索引切片 |
+
+HUD 使用输出像素坐标和非预乘 RGBA8，最低字节为红色。缩放为 0 表示矩形，正值表示 5×7 点阵，位序为 `x + 5*y`。每个非空的 16×16 块保留图元顺序，边缘块按实际输出尺寸裁剪。
+
+`HudPush` 是 40 B 的独立推送常量。三项 `u64` 设备地址分别指向图元、块和 `u32` 索引数组，偏移为 0、8、16。四项 `u32` 为目标槽、宽、高及块数，偏移为 24、28、32、36。编译期将结构大小与 SPIR-V 反射的 `HUD_COMP_PUSH_BYTES` 核对。
 
 ---
 

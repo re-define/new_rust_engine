@@ -1,16 +1,24 @@
 //! HDR reconstruction, exposure metering, bloom, and final display mapping.
 mod debug_view;
+mod hud;
 mod pipelines;
 mod reconstruct;
 
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, GraphProduct, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderContext, RenderSystem, RenderSystemGraph, SystemSpec as S,
-    blackboard::MAX_BLOOM_MIPS, prod,
+    GpuCommand, GpuSystemGraph, GraphProduct, RdgBufferId, RdgBufferUsage, RdgImageAccess,
+    RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem, RenderSystemGraph,
+    SystemSpec as S, blackboard::MAX_BLOOM_MIPS, prod,
 };
 use reconstruct::ReconstructionGuides;
+
+fn camera_read(env: &RenderContext, rdg: &mut GpuSystemGraph) -> (RdgBufferId, RdgBufferUsage) {
+    (
+        rdg.track_buffer(env.frame_buffers().camera_buf.handle),
+        RdgBufferUsage::ComputeStorageRead,
+    )
+}
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -58,7 +66,7 @@ struct PostPush {
     hdr_slot: u32,
     bloom_slot: u32,
     history_slot: u32,
-    motion_slot: u32,
+    guide_slot: u32,
     out_history_slot: u32,
     out_ldr_slot: u32,
     gbuf_albedo_slot: u32,
@@ -70,6 +78,41 @@ engine_render_core::assert_push_abi!(PostPush =>
     pipelines::shaders::POST_TAA_ACES_COMP_PUSH_BYTES,
     pipelines::shaders::POST_TONEMAP_COMP_PUSH_BYTES,
 );
+
+impl PostPush {
+    fn bind_penumbra(
+        &mut self,
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        bb: &RenderBlackboard,
+        images: &mut Vec<RdgImageAccess>,
+        buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
+    ) {
+        if !env.config.stylized.penumbra_enabled() {
+            return;
+        }
+        let styl_buf = &env.frame_buffers().stylized_buf;
+        self.stylized_bda = styl_buf.device_address;
+        buffers.push((
+            rdg.track_buffer(styl_buf.handle),
+            RdgBufferUsage::ComputeStorageRead,
+        ));
+        self.gbuf_albedo_slot = rdg.image_info(bb.gbuf_albedo).sampled_slot;
+        images.push(RdgImageAccess::all(
+            bb.gbuf_albedo,
+            RdgUsage::ShaderSampledRead,
+        ));
+        if self.enable_taa == reconstruct::SPATIAL {
+            // External reconstruction guarantees RGB only. Its recorded fallback
+            // uses the same input-resolution sky sentinel for the entire pass.
+            self.guide_slot = rdg.image_info(bb.gbuf_normal).sampled_slot;
+            images.push(RdgImageAccess::all(
+                bb.gbuf_normal,
+                RdgUsage::ShaderSampledRead,
+            ));
+        }
+    }
+}
 
 const DOWN_NAMES: [&str; MAX_BLOOM_MIPS] = [
     "BloomPrefilterDownMip0",
@@ -130,7 +173,9 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("ImageReconstruction")
             .reads(&[
+                prod::View::NAME,
                 prod::Hdr::NAME,
+                prod::GBuffer::NAME,
                 prod::MotionVectors::NAME,
                 prod::PreviousResolvedHdr::NAME,
                 prod::ReconstructionInputs::NAME,
@@ -140,19 +185,23 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("ExposureHistogram")
-            .reads(&[prod::ResolvedHdr::NAME])
+            .reads(&[prod::View::NAME, prod::ResolvedHdr::NAME])
             .writes(&[prod::Histogram::NAME]),
         Histogram,
     );
     g.add(
         S::new("ExposureAdapt")
-            .reads(&[prod::Histogram::NAME])
+            .reads(&[prod::View::NAME, prod::Histogram::NAME])
             .writes(&[prod::Exposure::NAME]),
         Adapt,
     );
     g.add(
         S::new(DOWN_NAMES[0])
-            .reads(&[prod::ResolvedHdr::NAME, prod::Exposure::NAME])
+            .reads(&[
+                prod::View::NAME,
+                prod::ResolvedHdr::NAME,
+                prod::Exposure::NAME,
+            ])
             .writes(MIPS[0]),
         BloomDown(0),
     );
@@ -175,6 +224,7 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("Tonemap")
             .reads(&[
+                prod::View::NAME,
                 prod::ResolvedHdr::NAME,
                 prod::Bloom0::NAME,
                 prod::Exposure::NAME,
@@ -203,7 +253,10 @@ struct PostFrameCtx<'a> {
 impl PostFrameCtx<'_> {
     #[inline]
     fn mip_extent(&self, lvl: usize) -> (u32, u32) {
-        ((self.bloom_m0_w >> lvl).max(1), (self.bloom_m0_h >> lvl).max(1))
+        (
+            (self.bloom_m0_w >> lvl).max(1),
+            (self.bloom_m0_h >> lvl).max(1),
+        )
     }
 }
 
@@ -221,26 +274,46 @@ impl PostStage {
             hdr_slot: rdg.image_info(bb.hdr_color).sampled_slot,
             bloom_slot: 0,
             history_slot: rdg.image_info(ctx.taa.prev).sampled_slot,
-            motion_slot: rdg.image_info(bb.motion_vectors).sampled_slot,
+            guide_slot: rdg.image_info(bb.motion_vectors).sampled_slot,
             out_history_slot: rdg.image_info(ctx.taa.next).storage_slot,
             out_ldr_slot: 0,
             gbuf_albedo_slot: 0,
             width: ctx.w,
             height: ctx.h,
-            enable_taa: u32::from(env.config.enable_taa),
+            enable_taa: reconstruct::resolve_mode(env),
         };
-        if reconstruct::external_or_scaled(env) {
-            taa_pc.enable_taa = 2;
+        if reconstruct::uses_provider(env) {
             return reconstruct::resolve(env, rdg, bb, taa_pc, ctx.pipes.post_taa_aces);
         }
-        rdg.add_image_system(
-            "TaaResolvePass",
-            vec![
-                (bb.hdr_color, RdgUsage::ShaderSampledRead),
-                (ctx.taa.prev, RdgUsage::ShaderSampledRead),
-                (bb.motion_vectors, RdgUsage::ShaderSampledRead),
-                (ctx.taa.next, RdgUsage::ComputeStorageWrite),
-            ],
+        let mut images = Vec::with_capacity(5);
+        let mut buffers = vec![camera_read(env, rdg)];
+        images.push(RdgImageAccess::all(
+            bb.hdr_color,
+            RdgUsage::ShaderSampledRead,
+        ));
+        images.push(RdgImageAccess::all(
+            ctx.taa.next,
+            RdgUsage::ComputeStorageWrite,
+        ));
+        // Native upscaling and history-disabled copies sample the current HDR only.
+        if taa_pc.enable_taa == reconstruct::TEMPORAL {
+            // Only current samples are graded. Never reapply color to history.
+            taa_pc.bind_penumbra(env, rdg, bb, &mut images, &mut buffers);
+            images.extend(
+                [ctx.taa.prev, bb.motion_vectors]
+                    .map(|id| RdgImageAccess::all(id, RdgUsage::ShaderSampledRead)),
+            );
+        }
+        let pass = if taa_pc.enable_taa == reconstruct::SPATIAL {
+            "SpatialResolve"
+        } else {
+            "TaaResolvePass"
+        };
+        rdg.add_system(
+            pass,
+            RdgQueue::Graphics,
+            images,
+            buffers,
             GpuCommand::compute(
                 ctx.pipes.post_taa_aces,
                 &taa_pc,
@@ -267,28 +340,34 @@ impl PostStage {
             height: ctx.h,
             delta_time: env.snapshot.time.input.dt(),
         };
-        if is_histogram {
-            rdg.add_system(
+        let (name, images, pipeline, groups) = if is_histogram {
+            (
                 "AutoExposureHistogramPass",
-                RdgQueue::AsyncCompute,
-                vec![RdgImageAccess::all(ctx.taa.next, RdgUsage::ShaderSampledRead)],
-                vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-                GpuCommand::compute(
-                    ctx.pipes.auto_exposure_hist,
-                    &exp_pc,
-                    [ctx.w.div_ceil(32), ctx.h.div_ceil(32), 1],
-                ),
-                false,
-            );
+                vec![RdgImageAccess::all(
+                    ctx.taa.next,
+                    RdgUsage::ShaderSampledRead,
+                )],
+                ctx.pipes.auto_exposure_hist,
+                [ctx.w.div_ceil(32), ctx.h.div_ceil(32), 1],
+            )
         } else {
-            rdg.add_system(
+            (
                 "AutoExposureAdaptPass",
-                RdgQueue::AsyncCompute,
                 vec![],
-                vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-                GpuCommand::compute(ctx.pipes.auto_exposure_adapt, &exp_pc, [1, 1, 1]),
-                false,
-            );
+                ctx.pipes.auto_exposure_adapt,
+                [1, 1, 1],
+            )
+        };
+        let camera = camera_read(env, rdg);
+        rdg.add_system(
+            name,
+            RdgQueue::AsyncCompute,
+            images,
+            vec![camera, (exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
+            GpuCommand::compute(pipeline, &exp_pc, groups),
+            false,
+        );
+        if !is_histogram {
             rdg.mark_external_buffer_output(exp_buf);
         }
         Ok(())
@@ -301,80 +380,53 @@ impl PostStage {
         lvl: usize,
     ) -> Result<()> {
         debug_assert!(lvl < ctx.bloom_levels, "bloom level {lvl} is not allocated");
-        if lvl == 0 {
-            let (m0_w, m0_h) = ctx.mip_extent(0);
-            let mut buffers = Vec::new();
-            let exposure_bda = env.read_exposure(rdg, &mut buffers)?;
-            let pre_pc = BloomPush {
-                camera_bda: ctx.cam_bda,
-                exposure_bda,
-                src_slot: ctx.post_taa_hdr_slot,
-                dst_slot: ctx.bloom.mip_slots_u[0],
-                dst_w: m0_w,
-                dst_h: m0_h,
-                inv_src_w: 1.0 / (ctx.w.max(1) as f32),
-                inv_src_h: 1.0 / (ctx.h.max(1) as f32),
-                threshold: 1.15,
-                knee: 0.65,
-                blend_weight: 1.0,
-                firefly_cap: 16.0,
-            };
-            rdg.add_system(
-                DOWN_NAMES[0],
-                RdgQueue::Graphics,
-                vec![
-                    RdgImageAccess::all(ctx.taa.next, RdgUsage::ShaderSampledRead),
-                    RdgImageAccess::mip(ctx.bloom.pyramid, 0, RdgUsage::ComputeStorageWrite),
-                ],
-                buffers,
-                GpuCommand::compute(
-                    ctx.pipes.bloom_prefilter,
-                    &pre_pc,
-                    [m0_w.div_ceil(8), m0_h.div_ceil(8), 1],
-                ),
-                false,
-            );
+        let mut buffers = Vec::new();
+        let (dst_w, dst_h) = ctx.mip_extent(lvl);
+        let mut pc = BloomPush {
+            dst_slot: ctx.bloom.mip_slots_u[lvl],
+            dst_w,
+            dst_h,
+            blend_weight: 1.0,
+            firefly_cap: 16.0,
+            ..BloomPush::zeroed()
+        };
+        let (src, pipeline, src_w, src_h) = if lvl == 0 {
+            buffers.push(camera_read(env, rdg));
+            pc.camera_bda = ctx.cam_bda;
+            pc.exposure_bda = env.read_exposure(rdg, &mut buffers)?;
+            pc.src_slot = ctx.post_taa_hdr_slot;
+            pc.threshold = 1.15;
+            pc.knee = 0.65;
+            (
+                RdgImageAccess::all(ctx.taa.next, RdgUsage::ShaderSampledRead),
+                ctx.pipes.bloom_prefilter,
+                ctx.w,
+                ctx.h,
+            )
         } else {
-            let (src_w, src_h) = ctx.mip_extent(lvl - 1);
-            let (dst_w, dst_h) = ctx.mip_extent(lvl);
-            let down_pc = BloomPush {
-                camera_bda: 0,
-                exposure_bda: 0,
-                src_slot: ctx.bloom.mip_slots_s[lvl - 1],
-                dst_slot: ctx.bloom.mip_slots_u[lvl],
-                dst_w,
-                dst_h,
-                inv_src_w: 1.0 / (src_w.max(1) as f32),
-                inv_src_h: 1.0 / (src_h.max(1) as f32),
-                threshold: 0.0,
-                knee: 0.0,
-                blend_weight: 1.0,
-                firefly_cap: 16.0,
-            };
-            rdg.add_system(
-                DOWN_NAMES[lvl],
-                RdgQueue::Graphics,
-                vec![
-                    RdgImageAccess::mip(
-                        ctx.bloom.pyramid,
-                        (lvl - 1) as u32,
-                        RdgUsage::ShaderSampledRead,
-                    ),
-                    RdgImageAccess::mip(
-                        ctx.bloom.pyramid,
-                        lvl as u32,
-                        RdgUsage::ComputeStorageWrite,
-                    ),
-                ],
-                vec![],
-                GpuCommand::compute(
-                    ctx.pipes.bloom_down,
-                    &down_pc,
-                    [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
-                ),
-                false,
-            );
-        }
+            let prev = lvl - 1;
+            pc.src_slot = ctx.bloom.mip_slots_s[prev];
+            let (w, h) = ctx.mip_extent(prev);
+            (
+                RdgImageAccess::mip(ctx.bloom.pyramid, prev as u32, RdgUsage::ShaderSampledRead),
+                ctx.pipes.bloom_down,
+                w,
+                h,
+            )
+        };
+        pc.inv_src_w = 1.0 / src_w as f32;
+        pc.inv_src_h = 1.0 / src_h as f32;
+        rdg.add_system(
+            DOWN_NAMES[lvl],
+            RdgQueue::Graphics,
+            vec![
+                src,
+                RdgImageAccess::mip(ctx.bloom.pyramid, lvl as u32, RdgUsage::ComputeStorageWrite),
+            ],
+            buffers,
+            GpuCommand::compute(pipeline, &pc, [dst_w.div_ceil(8), dst_h.div_ceil(8), 1]),
+            false,
+        );
         Ok(())
     }
 
@@ -394,8 +446,8 @@ impl PostStage {
             dst_slot: ctx.bloom.mip_slots_u[dst_lvl],
             dst_w,
             dst_h,
-            inv_src_w: 1.0 / (src_w.max(1) as f32),
-            inv_src_h: 1.0 / (src_h.max(1) as f32),
+            inv_src_w: 1.0 / src_w as f32,
+            inv_src_h: 1.0 / src_h as f32,
             threshold: 0.0,
             knee: 0.0,
             blend_weight: WEIGHTS[dst_lvl],
@@ -432,41 +484,31 @@ impl PostStage {
         bb: &mut RenderBlackboard,
         ctx: &PostFrameCtx<'_>,
     ) -> Result<()> {
-        let mut buffers = Vec::new();
+        let mut buffers = vec![camera_read(env, rdg)];
         let exposure_bda = env.read_exposure(rdg, &mut buffers)?;
-        let styl_buf = &env.frame_buffers().stylized_buf;
-        buffers.push((
-            rdg.track_buffer(styl_buf.handle),
-            RdgBufferUsage::ComputeStorageRead,
-        ));
-        let tm_pc = PostPush {
+        let mut images = vec![
+            RdgImageAccess::all(ctx.taa.next, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::mip(ctx.bloom.pyramid, 0, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(bb.ldr_output, RdgUsage::ComputeStorageWrite),
+        ];
+        let mut tm_pc = PostPush {
             camera_bda: ctx.cam_bda,
             exposure_bda,
-            stylized_bda: styl_buf.device_address,
             hdr_slot: ctx.post_taa_hdr_slot,
             bloom_slot: ctx.bloom.mip_slots_s[0],
-            history_slot: 0,
-            motion_slot: 0,
-            out_history_slot: 0,
             out_ldr_slot: rdg.image_info(bb.ldr_output).storage_slot,
-            gbuf_albedo_slot: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             width: ctx.w,
             height: ctx.h,
-            enable_taa: if reconstruct::external_or_scaled(env) {
-                2
-            } else {
-                env.config.enable_taa.into()
-            },
+            enable_taa: reconstruct::resolve_mode(env),
+            ..PostPush::zeroed()
         };
+        if tm_pc.enable_taa != reconstruct::TEMPORAL {
+            tm_pc.bind_penumbra(env, rdg, bb, &mut images, &mut buffers);
+        }
         rdg.add_system(
             "CasBloomAcesTonemapPass",
             RdgQueue::Graphics,
-            vec![
-                RdgImageAccess::all(ctx.taa.next, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::mip(ctx.bloom.pyramid, 0, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(bb.ldr_output, RdgUsage::ComputeStorageWrite),
-            ],
+            images,
             buffers,
             GpuCommand::compute(
                 ctx.pipes.post_tonemap,
@@ -476,7 +518,7 @@ impl PostStage {
             false,
         );
         debug_view::record_if_active(env, rdg, bb, ctx.pipes, ctx.cam_bda, ctx.w, ctx.h);
-        Ok(())
+        hud::record(env, rdg, bb, ctx.pipes, [ctx.w, ctx.h])
     }
 }
 

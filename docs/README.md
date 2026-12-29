@@ -1,6 +1,6 @@
 # NewRustEngine 技术文档中心（Documentation Index）
 
-本目录收录 **NewRustEngine**（全工作区 **34 个 Crate** + **181 个 Slang 着色器**）的完整源码级技术规范与架构审计文档。所有字节布局、接口契约与算法公式均直接依据当前线上代码编写。
+工作区含 **36 个 Crate** 和 **182 个 Slang 源文件**，后者包括头文件与契约测试。源文件数与实际编译的着色器目标数分开统计。
 
 - AI Agent 重构、全量接口迁移、死代码清理、文件与函数粒度拆分约束、每次改进后同步更新相关文档、远端推送与推送后清理本地无用编译缓存的强制工程规范请先阅读根目录：[**`../AGENTS.md`**](../AGENTS.md)
 
@@ -9,26 +9,30 @@
 ## 一、全局顶层设计、数据布局、契约与审计文档
 
 1. [**系统架构全景（`architecture.md`）**](architecture.md)
-   - 六层 34-Crate 无环依赖拓扑、5 线程 + 统一 Chase-Lev `WorkerPool` + 后台 `IoPool` 流水线模型，以及从纯 CPU `engine-sim` / ECS / UAF 到四阶段 RDG 编译与 Vulkan 1.3 4-Timeline 提交的单帧完整生命周期。
+   - 六层 36-Crate 无环依赖拓扑、5 线程 + 统一 Chase-Lev `WorkerPool` + 后台 `IoPool` 流水线模型，以及从纯 CPU `engine-sim` / ECS / UAF 到四阶段 RDG 编译与 Vulkan 1.3 4-Timeline 提交的单帧完整生命周期。
 2. [**核心数据结构、二进制归档与跨语言 GPU ABI（`data-structures-and-abi.md`）**](data-structures-and-abi.md)
-   - 代际句柄、64 KiB 缓存行对齐 `SpatialBlock` SoA、32 KiB `Archetype` 组件页、`FastGeo` + `StaticScene`、`.wcell` v3、`.ndag` v13、`.vtex` v5、`VisBuffer64`、16 B/px Slim GBuffer 以及由 `engine-shader-build` 单源生成的全部 **25 个跨 Rust $\leftrightarrow$ Slang `#[repr(C)]` GPU 结构体**精确字节表。
+   - 代次句柄、64 KiB 空间块、32 KiB ECS 组件页、`FastGeo`、三种磁盘格式和像素布局。列出 25 个核心、4 个 VFX 与 2 个 HUD 的共享结构。
 3. [**跨模块接口契约与 CI 架构边界规范（`contracts-and-interfaces.md`）**](contracts-and-interfaces.md)
    - ECS 元数据/只读延迟 `HookQueue`/双向关系/多消费者 `MessageCursor`、物理-移动-UAF 零循环三层桥接契约、`RhiDevice`/`RenderEncoder`/`RhiFramePacket`、`BlackboardSlot` + `WorldExtractor`/`SnapshotExtensions`、纯 CPU `SceneHost` 协议、开放扩展注册表与 `module_boundaries.rs` 强制执行的传递零 GPU CI 边界铁律。
 4. [**全工作区深度重构与改进审计报告（`architecture-audit.md`）**](architecture-audit.md)
-   - 覆盖全部 34 个 Crate 与着色器库的 **架构 / 数据结构 / 接口契约** 逐行代码审计及 P0 $\to$ P3、Batch 1A–4、Phase A–G 与 Waves A–E3 全量闭环记录。
+   - 已修正的接口、资源与调度缺陷及历史审计记录。
+5. [逐模块审查与优化建议](module-review.md) 按包区分本轮修改与后续值得验证的假设。
+6. [真机验证与性能对照](validation.md) 记录构建配置、正常吞吐、帧时间、显存和光影检查范围。
 
 ---
 
-## 二、全 34 个 Workspace Crate 逐模块详细技术手册
+## 二、全 36 个 Workspace Crate 逐模块详细技术手册
 
-### Layer 0 — 基础原语、任务调度与构建底座（5 Crates）
+### Layer 0 — 基础原语、输入、HUD、任务调度与构建底座（7 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
 | [`modules/engine-core.md`](modules/engine-core.md) | 64 KiB 对齐 `WorldMemoryArena`（含位图防重释与安全载荷视图）、代际句柄、确定性哈希、定点帧步长 `StepPlan`、拓扑 `SystemGraph` 与 `TraversalMotion`/`MotionProgram` 桥接原语 |
 | [`modules/engine-gpu-abi.md`](modules/engine-gpu-abi.md) | 零依赖跨 CPU/GPU 布局常量与 Cluster DAG 硬限制（`dag_limits`）单一真相源，消除跨包 `#[path]` 源码偷渡 |
 | [`modules/engine-jobs.md`](modules/engine-jobs.md) | `core_affinity` 绑核计算池、无波次屏障原子计数器 DAG `ScopedJobGraph`、4 级优先级带抢占取消异步 `IoPool` |
-| [`modules/engine-telemetry.md`](modules/engine-telemetry.md) | 零锁原子 `TripleBuffer`、`InputRingBuffer`、开放式 `TypeId` `UiCommand` / `TelemetrySections` 与 JSON/CSV 追踪基础设施 |
-| [`modules/engine-shader-build.md`](modules/engine-shader-build.md) | 构建期 `slangc` SPIR-V 编译、存在性过滤传递 `#include` 追踪、严格 `PerPrimitiveEXT` 字节码补丁与 25 个跨语言 GPU ABI 生成器 |
+| [`modules/engine-input.md`](modules/engine-input.md) | 视口输入协议、原生 Win32 窗口事件、手柄轴与双马达震动输出 |
+| [`modules/engine-hud.md`](modules/engine-hud.md) | 按输出像素组织的文字、条形图、准星与自定义矩形，按需生成分块索引 |
+| [`modules/engine-telemetry.md`](modules/engine-telemetry.md) | 资产目录、三缓冲快照、类型化 `UiCommand` 与 `TelemetrySections` |
+| [`modules/engine-shader-build.md`](modules/engine-shader-build.md) | Slang 编译、依赖追踪、SPIR-V 补丁与核心、VFX、HUD 三组布局生成及断言 |
 
 ### Layer 1 — 资产与模拟领域层（7 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
@@ -55,11 +59,11 @@
 | :--- | :--- |
 | [`modules/render-geometry.md`](modules/render-geometry.md) | 双遍无误剔除 Reverse-Z Hi-Z、8 叉 64-lane 融合 BVH、硬件三分箱 Mesh Shader + 24.8 定点软光栅、双路径 Nanite 曲面细分与 64 桶 SGGX 体素 3D DDA |
 | [`modules/render-material.md`](modules/render-material.md) | `RvtBakeStage` 俯视烘焙、8×8 Morton Z 序 7 分箱、解析重心微分 + 2 次迭代位移重心逆解、16 寄存器 SSA 材质 VM 与 16 B/px Slim GBuffer |
-| [`modules/render-shadow.md`](modules/render-shadow.md) | 互斥双后端主阴影：硬件 `RayQuery` 圆盘抖动阴影（省 118 MiB VSM）与 15 阶段 5 级联双切片滚动 VSM + 溢出自愈 + SMRT 接触硬化软阴影 |
+| [`modules/render-shadow.md`](modules/render-shadow.md) | 互斥双后端主阴影：硬件 `RayQuery` 圆盘抖动阴影（可省去 80 MiB VSM 主资源及额外页账本）与 15 阶段 5 级联双切片滚动 VSM + 溢出自愈 + SMRT 接触硬化软阴影 |
 | [`modules/render-lighting.md`](modules/render-lighting.md) | Hillaire 物理大气 LUT、半分辨率 HZB GTAO、两级 Froxel 光源网格、MegaLights 随机多光源、24 级联空间哈希 `WorldCache`、波前方向缓存与 `Gi12` 屏幕探针二次弹射 |
 | [`modules/render-denoise.md`](modules/render-denoise.md) | 半影方差扩张太阳阴影时间滤波、植被透射特化漫反射 3×3 À-Trous 滤波、以及镜面虚像点（Virtual-Point）视差重投影反射时间滤波 |
 | [`modules/render-effects.md`](modules/render-effects.md) | 截断 GGX 相位空间 ReSTIR 混合光追反射、原地 Snell + Beer-Lambert 电介质折射透射、吉卜力 7 塔花椰菜积云天穹、无状态发光粒子与 65K Niagara GPU 粒子/刀光 |
-| [`modules/render-post.md`](modules/render-post.md) | 6 张重构引导图、GCS 感知域 5-tap Catmull-Rom TAA（含单帧反向抖动高光豁免）、64 桶自动曝光、5 象限 Karis 6-Mip Bloom、高饱和半影、CAS 与 ACES Tonemap |
+| [`modules/render-post.md`](modules/render-post.md) | 重构引导、自动曝光、Bloom、TAA、色调映射、调试视图与最终 `HudComposite` 合成 |
 | [`modules/render-ngx.md`](modules/render-ngx.md) | NVIDIA NGX C++17 原生 FFI 桥接器（DLAA / DLSS-SR / DLSS-RR Preset E），支持启动前 Vulkan 扩展注入与无 SDK 环境无缝回退原生 TAA |
 
 ### Layer 4 — 纯 CPU 仿真、运行时组装与工具链层（6 Crates）
@@ -69,8 +73,8 @@
 | [`modules/engine-baker.md`](modules/engine-baker.md) | 纯 CPU 零 GPU 依赖离线资产烘焙库（并行 `.ndag` v13 虚拟几何与 `.vtex` v5 BC5/BC7 虚拟纹理预编译） |
 | [`modules/engine-harness.md`](modules/engine-harness.md) | 无头基准遥测表、`.ndag` 流式像素误差审计、交互式甘特 `systems.html` 生成器与 22 Mbps OpenH264 MP4 录制器（零 UI/UAF/Assets/RenderCore 依赖） |
 | [`modules/engine-runtime.md`](modules/engine-runtime.md) | 组合式四线程 GPU 总装根（`SimRuntime` + `RenderThread` + `StudioState`）、全生命周期 `EnginePlugin`（`build_render` + `build`）与传递闭包 CI 边界测试 |
-| [`modules/engine-ui.md`](modules/engine-ui.md) | 仅依赖 `engine-telemetry` 的 GPUI 5 面板工作台（Chunks / Environment / 按需采样 GPU / Timeline 别名甘特图 / Controls）与 Win32 零闪烁原生 Vulkan 视口 |
-| [`modules/engine-gpu-tests.md`](modules/engine-gpu-tests.md) | 独立零生产依赖 GPU 集成与物理光学契约测试包（14 个真机测试子模块：光学/光照/透射/反射/阴影/NDAG 流式/内存/Afterlight 世界契约） |
+| [`modules/engine-ui.md`](modules/engine-ui.md) | 默认视口与控制台，按命令打开资产、分区、控制、环境、GPU 和时间线面板，支持独立资产预览 |
+| [`modules/engine-gpu-tests.md`](modules/engine-gpu-tests.md) | 开发依赖隔离的真机回归，覆盖光学、几何、流送、HUD、内存和可选 NGX |
 
 ### Layer 5 — 场景包与宿主应用层（3 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |

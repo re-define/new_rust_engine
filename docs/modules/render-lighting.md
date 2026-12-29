@@ -8,7 +8,7 @@
 
 ## 1. 模块职责与系统定位
 
-`render-lighting` 是渲染管线中计算密度最高的特性包（共编译 **67 个 Compute 着色器目标**：55 个常规 Compute + 12 个硬件 `RayQuery` Compute），按数据流划分为三大子图：
+`render-lighting` 编译 **70 个 Compute 目标**。其中 56 个为常规目标，14 个管线受硬件光追能力控制。高层系统分为以下三组。
 
 1. **全异步环境与空间光源结构（`add_environment_systems`，全部运行于 `AsyncCompute`）**：
    - Bruneton / Hillaire 2020 物理天空 4 张 LUT + L2 球谐辐照度 + 4 段分帧八面体 GGX 预滤波环境图（太阳/大气未变时整组脏跳过）；
@@ -19,7 +19,7 @@
 3. **三层协同全局光照架构（`add_indirect_systems`）**：
    - **世界层 `WorldCache`**：24 级联（$0.128\text{ m} \sim 1073\text{ km}$）毫米级整数锚点 XXHash32 空间哈希辐射缓存（含平面扇区 `worldTag` 防穿墙漏光、过渡带一致 `s -> worldParent` 查询、屏外 `WC_TERMINAL` 终态着色与尾部逆序碎片整理，去除无效 `WorldSum.outgoing.w` 全局原子，`!ray` 路径的 `LightingCache::Direct` 运行于 `AsyncCompute`）；
    - **远场方向层 `ProbeUpdate`**：泛型三段式波前追踪（`Trace -> DecodeHits -> ShadeHits`，含单面背面剔除、`65535u` 溢出守卫与 `limitRadiance(sky)`）同时驱动 32×32 八面体自适应方向性 `RadianceCache`（`sRankHist[33]` LDS 直方图 + 波前聚合 `cs_mark`/`cs_scatter` + 4 子瓦片中心 `cs_tiles`、`ProbeUpdate::Filter` 运行于 `AsyncCompute`）与带 Chebyshev 矩和视无关重定位的 `IrradianceVolume`（`fieldVisibility` 零 `0.05` 漏光下限、64 线程 `radiance_filter`、`AsyncCompute` `IrradianceIntegrate`/`IrradianceOcclusion` 与 WorldCache 救援扣减重复天空 SH）；
-   - **近场屏幕层 `Gi12`**：$16\times 16$ 均匀屏幕探针 + $0.5\times$ 几何突变自适应探针池、恒定 64 射线立体角 1-拆-4 PDF 重分配（`AsyncCompute` `Gi12::{Scatter, Filter1..3}`，`cs_scatter` 先钳制后乘倍率保持精确 4× 分裂上限）、俄罗斯轮盘赌二次弹射（`GiTraceBounces` 经 `GiPush.sky` 绑定 `SkyPrefilter` 实现二次弹射天空采样并跳过零值续写 RMW）以及共享 `filterProbeBin` + Wave8 矩规约 + 寄存器内融合 L2 SH 卷积（接收面电介质 Fresnel `(1 - F)` 与 WorldCache 救援扣减天空 SH）。
+   - **近场屏幕层 `Gi12`** 用 $16\times 16$ 均匀屏幕探针和半数额外自适应探针覆盖几何突变。每个探针保持 64 条射线的总预算，按 PDF 将方向一拆四。`AsyncCompute` 执行 `Gi12::{Scatter, Filter1..3}`，`cs_scatter` 先钳制再乘倍率。硬件二次弹射通过 `GiPush.sky` 采样 `SkyPrefilter`，跳过零值续写。过滤与积分共享 `filterProbeBin`，以波内矩规约和寄存器内 L2 SH 卷积重建间接光，接收面保留电介质 Fresnel 权重 `(1 - F)`。
 
 - **跨特性零耦合激活**：全部照明生产系统（`LightGrid`、`WorldLightGrid`、`WorldOccluders`、`LightingCache`、`ProbeUpdate`、`Direct`、`Gi12`）均统一通过 `env.has_demand::<engine_render_core::demand::*>()` 响应开放式栈内联 `DemandSet` 需求，零封闭照明枚举依赖。
 
@@ -29,24 +29,46 @@
 
 ```text
 crates/render-lighting/
-├── build.rs              # 67 个 Slang Compute 目标 (55 常规 + 12 RayQuery RT，通过 ShaderTarget::define 注入变体宏，零单行包装着色器)
+├── build.rs              # 70 个 Slang Compute 目标，以 ShaderTarget::define 注入变体宏
 └── src/
     ├── lib.rs            # 天空大气 LUT (SkyLutDirtyKey 脏跳过) 与半分辨率 HZB GTAO 系统
-    ├── pipelines.rs      # 按子特性拆分的 7 个惰性管线束 (Sky/Gtao/LightGrid/WorldGrid/Direct/Cache/Probe/Gi) 并行编译与持久化缓存
+    ├── pipelines.rs      # SkyGtao / Direct / WorldCache / Gi12 / Radiance / IrradianceField 六组按需创建的管线
     ├── light_grid.rs     # 两级对数 Froxel 视锥光源裁剪 (400B LDS 双索引位弹出)
     ├── world_grid.rs     # WorldLightGrid 与 WorldOccluders 世界空间体素光源/遮挡索引（全部经 assert_push_abi! 校验）
-    ├── direct.rs         # MegaLights 分层重要性提案、可见性追踪、主直接光与 filter.rs 时空重构 (72 B 零填充 FilterPush)
+    ├── direct.rs         # MegaLights 提案、可见性追踪与主直接光
+    ├── direct/filter.rs  # 直接光时域和空域重构 (72 B FilterPush)
     ├── cache.rs          # 24 级联空间哈希 WorldCache (探测、尾部紧缩、多弹射追踪与父级联冷启动回填)
     ├── radiance.rs       # 泛型 ProbeUpdate<IRRADIANCE> 16 桶年龄直方图预算器与三段式波前方向辐射缓存
     ├── irradiance.rs     # 带探针重定位与 Chebyshev 方差遮挡矩的世界辐照度体积封装（IrradianceSamples 单帧瞬态池化）
     ├── gi.rs             # Gi12 均匀+自适应屏幕探针、恒定 64 射线重分配、二次弹射与融合 SH 解析
-    ├── dispatch.rs       # 间接波前工作组派发辅助工具
+    ├── tests.rs          # SkyLutDirtyKey 和云场覆盖率的实际上传参数回归
     └── schedule.rs       # add_environment_systems / add_direct_systems / add_indirect_systems 图编排
 ```
 
 ---
 
 ## 3. 核心算法与数学公式
+
+### 3.0 图资源与历史有效性
+
+- 在 `SkyLut` 中，晴天空视、球谐与预滤波的缓存键包含地面海拔、夜间地平线辉光强度和三通道颜色。云场按上传的实际覆盖率复用。`Overcast` 取 1.0，因此从覆盖率 0.65 的 `Scene` 切换到阴天时会重建云场。管线取得成功并记录节点后才登记缓存状态。`src/tests.rs` 通过实际 `atmosphere_frame` 上传参数校验该转换。
+- 本包的跨阶段临时工作集通过 `BlackboardSlot` 发布。直接光提案与随机样本、世界缓存分配、Gi12 资源与 BRDF、两类探针卷、辐照度图集和插值样本均复用原有逻辑产品进行写入审计。两种探针卷按常量泛型分配独立槽。
+- 光源网格父层和子层分别声明相机及主光缓冲读取。天空与命中光照单独追踪所需大气参数。世界缓存直射和 Gi12 硬件命中着色声明经相机间接读取的 `SkySH`，由 RDG 推导跨队列可见性。
+- [SkyState::bind_frame](../../crates/engine-render-core/src/signals.rs) 在每帧首次绑定天空资源时登记球谐缓冲并命名为 `sky_sh_buf`。`SkyResources.sky_sh_id: RdgBufferId` 供当帧所有写入与读取节点共用，`sky_sh_bda` 供着色器按地址读取。资源图中的缓冲 ID 只在所属帧有效。
+- [Gi12Resolve](../../shaders/lighting/gi/gi_resolve.slang) 在探针缺失时尝试用 `WorldCache` 的近期样本补光。[queryWorldSurface](../../shaders/lighting/world_cache/world_cache_trace.slang) 仅在硬件射线确认未命中时写入天空。表面 TLAS 有效时，解析阶段读取 `sky_sh_buf` 并扣除已经计入环境光的天空项。纯屏幕射线未命中返回零，此时直接使用缓存辐射度。屏幕优先且接受硬件续查的 `Mega` 仍按硬件路径处理。`IrradianceResolve` 只支持硬件表面查询，有世界缓存时也扣除天空项。
+- 在 [缓存切换测试](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/indirect.rs) 中，保持 `RadianceMode::World`，按 `Mega → Screen → Mega` 切换。每次切换由 `worldStamp` 的硬件标志区分缓存代次，`ViewHistory` 依据表面查询能力变化停止复用旧的像素与方向历史。测试检查 `TraceWorldCache`、`GiTraceBounces` 和 `Gi12Resolve` 的天空资源读取，以及切换首帧和下一帧的 `GiPixels`、`GiAtlas` 读取。
+
+#### 逻辑光照产品与实际 GPU 读取
+
+`DiffuseExitance` 是用于间接光的漫反射出射信号。`RawDirect` 是直接光图像，含义不同。高层系统在 [schedule.rs](../../crates/render-lighting/src/schedule.rs) 声明所需的逻辑产品，RDG 在实际访问它的 GPU 节点登记读写。
+
+| 消费者 | 使用 `DiffuseExitance` 的节点 | 约束 |
+| --- | --- | --- |
+| 世界缓存 | `TraceWorldCache` | 使用表面出射光，不采样 `RawDirect`。 |
+| 方向辐射缓存、辐照度场 | `RadianceDecodeHits`、`IrradianceDecodeHits` | [radiance.rs](../../crates/render-lighting/src/radiance.rs) 将高层追踪节点拆成 `Trace`、`DecodeHits` 和 `ShadeHits`。首段只查找命中，解码时才查表面光照。 |
+| 屏幕探针与二次弹射 | `Gi12TraceProbes`、`GiTraceBounces` | 在相关追踪任务中登记出射光缓冲，和上述两类方向探针区分。 |
+
+世界缓存、Gi12 和方向探针共用 [engine-render-core 的 dispatch.rs](../../crates/engine-render-core/src/dispatch.rs)。`dispatch_groups` 接收工作组数量，`dispatch_64` 接收任务数量。相应的 [Slang 队列辅助函数](../../shaders/sampling/dispatch_queue.slang) 按 `DISPATCH_ROW_GROUPS = 65535` 还原线性下标。
 
 ### 3.1 Hillaire 物理大气无穷散射闭合与 Jimenez 余弦加权 GTAO
 - **多重散射各向同性闭合与云影蚀（`shaders/lighting/sky_atmosphere.slang`）**：在 $R_b = 6360\text{ km}, R_t = 6460\text{ km}$ 球壳大气内沿 16 个球面 Fibonacci 方向积分二次内散射 $L_2$ 与散射转移因子 $f_{\text{ms}}$（已消除冗余 `1/(4π)` 衰减并补齐云层地球本影遮挡），按几何级数求和闭合高阶散射：

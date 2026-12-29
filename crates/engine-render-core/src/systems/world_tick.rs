@@ -11,6 +11,10 @@ impl RenderSystemGraph {
     /// `GPUScene` instance/skin/light sync, `.ndag`/SVT/RVT streaming, and `RayScene` updates
     /// once per frame before any viewport records its RDG passes.
     pub fn tick_world_scene(&self, frame: &mut RenderFrame<'_>) -> Result<WorldTickState> {
+        anyhow::ensure!(
+            frame.config.options.ray_backend == frame.gpu_scene.world.geom_streaming.ray_backend,
+            "changing the ray acceleration backend requires a new GPU scene"
+        );
         let plan = self.graph.plan()?;
         let snapshot = frame.snapshot;
         let mut effective = *frame.config;
@@ -89,7 +93,7 @@ impl RenderSystemGraph {
                 SkinUpload => scene.stage_skins(slot, snapshot, staging, current, &mut copies)?,
                 LightUpload => scene.write_lights(slot, snapshot)?,
                 InstanceSync => {
-                    scene.sync_instances(slot, snapshot, assets)?;
+                    scene.sync_instances(slot, snapshot, assets, frame.workers)?;
                     scene.ensure_brick_output_buffers(current)?;
                     let mut requested = crate::RenderRequests {
                         config,
@@ -157,6 +161,7 @@ impl RenderSystemGraph {
                 GeometryStreaming => {
                     copies.extend(scene.world.geom_streaming.install_ready_pages(
                         staging,
+                        &scene.shared.deletions,
                         current,
                         completed,
                         config.page_budgets,
@@ -176,7 +181,7 @@ impl RenderSystemGraph {
                         rays,
                         current,
                     )?;
-                    let _ = scene.release_cold_mesh_cpu_geometry(assets, enabled);
+                    scene.release_cold_mesh_cpu_geometry(assets, enabled);
                     frame.transfer.stats.ray_wind = scene.world.rays.wind_stats;
                     frame.transfer.stats.ray_dyn_instances = scene.world.rays.dyn_stats;
                     frame.transfer.stats.fixed_opaque_surfaces =
@@ -276,11 +281,6 @@ fn prepare_ray_scene(
         })
     })?;
     let scene_origin = scene.scene_origin();
-    let cam_bda = scene.slots.frame_bufs[slot].camera_buf.device_address;
-    let root_table_bda =
-        cam_bda + std::mem::offset_of!(crate::snapshot::CameraPacket, root_addresses) as u64;
-    let stream_table_bda =
-        cam_bda + std::mem::offset_of!(crate::snapshot::CameraPacket, stream_addresses) as u64;
     let surfaces = &scene.world.surfaces;
     let asset_dag_id = &scene.world.asset_dag_id;
     let geom_streaming = &mut scene.world.geom_streaming;
@@ -294,10 +294,10 @@ fn prepare_ray_scene(
         snapshot,
         assets,
         crate::ray_scene::RayInput {
+            frame_slot: slot,
             scene_origin,
             surface_edits: surfaces.pool_edits,
             wind: config.options.ray_wind,
-            ray_backend: config.options.ray_backend,
             skins_buf,
             update_pipes: pipes.update,
             clas_pipes: pipes.clas,
@@ -305,8 +305,7 @@ fn prepare_ray_scene(
             deform_pipes: pipes.deform,
             geom_streaming,
             asset_dag_id,
-            root_table_bda,
-            stream_table_bda,
+            camera_packet: (&scene.slots.frame_bufs[slot].camera_buf).into(),
             cur_tl: current,
             deletions: &scene.shared.deletions,
             materials: &|key| surfaces.slot(key),

@@ -12,6 +12,10 @@ use std::time::Instant;
 
 /// Interactive Studio / Editor presentation & inspection state owned by `EngineRuntime`.
 pub struct StudioState {
+    /// Active inspector subscription. None leaves only the viewport and console.
+    pub panel: Option<&'static str>,
+    pub hud: crate::HudSettings,
+    pub controller_reply: Option<(u64, &'static str)>,
     pub selected_entity: Option<EntityId>,
     /// Currently inspected chunk in the `gpui` World Partition Visualizer
     /// (`None` = closed, `Some(None)` = Persistent Layer, `Some(Some([gx,gy,gz]))` = spatial chunk).
@@ -38,6 +42,9 @@ pub struct StudioState {
 impl StudioState {
     pub fn new(viewport_extent: [u32; 2]) -> Self {
         Self {
+            panel: None,
+            hud: crate::HudSettings::default(),
+            controller_reply: None,
             selected_entity: None,
             inspected_chunk_target: None,
             cached_chunk_summary: Arc::default(),
@@ -55,5 +62,40 @@ impl StudioState {
             last_frame_instant: None,
             smoothed_wall_ms: 16.6,
         }
+    }
+
+    pub(crate) fn subscribe(&mut self, panel: Option<&'static str>) {
+        self.panel = panel;
+        if panel != Some("chunks") {
+            self.inspected_chunk_target = None;
+            self.selected_entity = None;
+            self.cached_chunk_summary = Arc::default();
+        }
+    }
+
+    pub(crate) fn configure_hud(&mut self, patch: engine_telemetry::commands::SetHud) {
+        let hud = &mut self.hud;
+        hud.visible = patch.visible.unwrap_or(hud.visible);
+        hud.stats = patch.stats.unwrap_or(hud.stats);
+        hud.ecs = patch.ecs.unwrap_or(hud.ecs);
+        hud.streaming = patch.streaming.unwrap_or(hud.streaming);
+        hud.crosshair = patch.crosshair.unwrap_or(hud.crosshair);
+    }
+
+    /// Measure wall time even for paused simulation and offscreen HUD captures.
+    pub(crate) fn sample_wall_time(&mut self) {
+        let now = Instant::now();
+        let elapsed = self
+            .last_frame_instant
+            .replace(now)
+            .map_or(self.smoothed_wall_ms, |prev| {
+                (now.duration_since(prev).as_secs_f32() * 1000.0).clamp(0.5, 250.0)
+            });
+        self.smoothed_wall_ms += 0.15 * (elapsed - self.smoothed_wall_ms);
+        self.frame_timeline
+            .push(engine_telemetry::FrameTimingSample {
+                frame_ms: elapsed,
+                hitch: false,
+            });
     }
 }

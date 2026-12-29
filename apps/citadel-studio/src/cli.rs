@@ -22,7 +22,7 @@ pub(super) const HELP: &str =
   [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--ray-backend auto|khr-tlas|khr] [--radiance-cache auto|world|directional|off] [--reflection-cache shared|request|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--reflection-resampling on|off]        experimental specular path reuse
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
-  [--debug-view lit|clusters|clod|voxels|visbuf|normals|roughness|motion]
+  [--hud] [--debug-view lit|clusters|clod|voxels|visbuf|normals|roughness|motion]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--rdg-clobber] [--rdg-extend-lifetimes] [--rdg-no-async] [--rdg-no-parallel] [--rdg-no-transfer] [--rdg-no-merge]
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -40,7 +40,7 @@ pub(super) const HELP: &str =
   --record-video <out.mp4> [--keyframes-dir <dir>] [--fps <rate>] [--seconds <duration>]
     [--stream-report <csv>]               match zero-based video frames to coverage and brightness
   [--ui-frames <n>] [--ui-tab assets|chunks|controls|environment|gpu|timeline]
-Without a mode the interactive studio opens.";
+Without a mode the viewport and console open. Enter help for panels and controls.";
 
 pub(super) enum Mode {
     Interactive,
@@ -64,6 +64,7 @@ pub(super) struct Options {
     pub camera: Option<PathBuf>,
     pub render: RenderOptions,
     pub debug_view: DebugViewId,
+    pub hud: bool,
     pub overrides: crate::packages::EffectOverrides,
     pub rdg: RdgDebugConfig,
     pub ui: crate::packages::UiLaunchConfig,
@@ -123,7 +124,6 @@ struct ParseFlags {
     video_flags: bool,
     shadow_limit_set: bool,
     benchmark_flags: bool,
-    ui_tab_set: bool,
 }
 
 impl Options {
@@ -137,6 +137,7 @@ impl Options {
             camera: None,
             render: Default::default(),
             debug_view: DebugViewId::LIT,
+            hud: false,
             overrides: Default::default(),
             rdg: RdgDebugConfig::default(),
             ui: crate::packages::UiLaunchConfig::default(),
@@ -427,8 +428,7 @@ impl Options {
                 self.ui.auto_close_after_frames = Some(n);
             }
             "--ui-tab" => {
-                flags.ui_tab_set = true;
-                self.ui.initial_tab = enum_arg(
+                self.ui.initial_tab = Some(enum_arg(
                     args,
                     flag,
                     &[
@@ -440,7 +440,7 @@ impl Options {
                         ("gpu", "gpu"),
                         ("timeline", "timeline"),
                     ],
-                )?;
+                )?);
             }
             "--resource-report" => {
                 self.validation = true;
@@ -520,6 +520,7 @@ impl Options {
                 ensure!((0.0..=limit).contains(dst), "{flag} expects 0..{limit}");
             }
             "--at" => self.positions.push(value(args, flag)?),
+            "--hud" => self.hud = true,
             "--debug-view" => {
                 let raw = value::<String>(args, flag)?;
                 self.debug_view = DebugViewId::parse_cli(&raw).ok_or_else(|| {
@@ -613,7 +614,7 @@ impl Options {
             "video options require --record-video"
         );
         ensure!(
-            (self.ui.auto_close_after_frames.is_none() && !flags.ui_tab_set)
+            (self.ui.auto_close_after_frames.is_none() && self.ui.initial_tab.is_none())
                 || matches!(self.mode, Mode::Interactive),
             "--ui-frames and --ui-tab require interactive mode"
         );

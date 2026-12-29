@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/engine-core",
+    "crates/engine-input",
+    "crates/engine-hud",
     "crates/engine-gpu-abi",
     "crates/engine-jobs",
     "crates/engine-assets",
@@ -66,6 +68,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
+urlencoding = "2"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
@@ -77,6 +80,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 engine-core = { path = "crates/engine-core" }
+engine-input = { path = "crates/engine-input" }
+engine-hud = { path = "crates/engine-hud" }
 engine-gpu-abi = { path = "crates/engine-gpu-abi" }
 engine-jobs = { path = "crates/engine-jobs" }
 engine-assets = { path = "crates/engine-assets" }

@@ -3,7 +3,7 @@
 use super::manifest::{ExternalChunk, Manifest};
 use super::{
     CellBatch, CpuSceneContext, ProjectAssetBindings, SceneAssetEntry, SceneBuilder, SceneHost,
-    ScenePlacement, load_declared_asset, spawn_placement,
+    ScenePlacement, load_declared_asset,
 };
 use crate::camera::CameraPath;
 use anyhow::{Context, Result, ensure};
@@ -181,37 +181,51 @@ impl<S> ScenePackage<S> {
         true
     }
 
-    /// Add (or deduplicate by ID) a local/external asset reference in this scene's manifest,
-    /// returning the assigned unique `id`.
-    pub fn add_declared_asset(&mut self, mut entry: SceneAssetEntry) -> String {
+    /// Resolve a reference before publishing it. Import never creates a scene instance.
+    pub fn link_asset(
+        &mut self,
+        bindings: &mut ProjectAssetBindings,
+        assets: &AssetRegistry,
+        global_assets: &Path,
+        mut entry: SceneAssetEntry,
+    ) -> Result<(String, bool)> {
         if let Some(existing) = self.manifest.assets.iter().find(|a| a.path == entry.path) {
-            return existing.id.clone();
+            return Ok((existing.id.clone(), false));
         }
         let base = entry.id.clone();
-        let mut idx = 1u32;
+        let mut suffix = 1u32;
         while self.manifest.assets.iter().any(|a| a.id == entry.id) {
-            entry.id = format!("{base}_{idx}");
-            idx += 1;
+            entry.id = format!("{base}_{suffix}");
+            suffix += 1;
         }
         let id = entry.id.clone();
+        let asset = load_declared_asset(
+            assets,
+            self.directory(),
+            self.asset_roots(),
+            global_assets,
+            &entry,
+        )?;
+        bindings.entries.insert(id.clone(), asset);
         self.manifest.assets.push(entry);
-        id
+        Ok((id, true))
     }
 
-    /// Remove a declared asset entry and any placements referencing it.
-    pub fn remove_declared_asset(&mut self, id: &str) -> bool {
-        let before = self.manifest.assets.len();
-        self.manifest.assets.retain(|a| a.id != id);
-        if self.manifest.assets.len() != before {
-            self.manifest.placements.retain(|p| p.asset != id);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn add_placement(&mut self, placement: ScenePlacement) {
-        self.manifest.placements.push(placement);
+    /// Unlinking a library reference must never delete authored scene objects.
+    pub fn unlink_asset(&mut self, bindings: &mut ProjectAssetBindings, id: &str) -> Result<()> {
+        ensure!(
+            !self.manifest.placements.iter().any(|p| p.asset == id),
+            "Asset '{id}' is used by scene placements"
+        );
+        let index = self
+            .manifest
+            .assets
+            .iter()
+            .position(|a| a.id == id)
+            .with_context(|| format!("Unknown asset reference '{id}'"))?;
+        self.manifest.assets.remove(index);
+        bindings.entries.remove(id);
+        Ok(())
     }
 
     /// Persist this scene package's current manifest (including local/external asset references,
@@ -267,10 +281,11 @@ impl<S> ScenePackage<S> {
             };
             let bp = source.blueprint(coord)?;
             let dst = std::fs::File::create_new(out.join(&file))?;
-            bp.write_binary(std::io::BufWriter::new(dst))?;
+            let info = bp.write_binary(std::io::BufWriter::new(dst))?;
             self.manifest.chunks.push(ExternalChunk {
                 coord: [coord.x, coord.y, coord.z],
                 file,
+                info: Some(info),
             });
         }
         self.manifest.validate()?;
@@ -372,8 +387,11 @@ impl<S> ScenePackage<S> {
         let _scope = trace.map(|t| t.startup().span("Startup", "RegisterCellsAndSystems"));
         for chunk in &self.manifest.chunks {
             let [x, y, z] = chunk.coord;
-            host.world()
-                .register_chunk_file(glam::IVec3::new(x, y, z), self.directory.join(&chunk.file));
+            host.world().register_chunk_file(
+                glam::IVec3::new(x, y, z),
+                self.directory.join(&chunk.file),
+                chunk.info,
+            )?;
         }
 
         let mut bindings = ProjectAssetBindings::default();
@@ -388,9 +406,11 @@ impl<S> ScenePackage<S> {
             bindings.entries.insert(entry.id.clone(), loaded);
         }
         for placement in &self.manifest.placements {
-            if let Some(loaded) = bindings.entries.get(&placement.asset) {
-                spawn_placement(host.world(), &asset_reg, placement, loaded)?;
-            }
+            let loaded = bindings
+                .entries
+                .get_mut(&placement.asset)
+                .expect("manifest validates every placement reference");
+            super::project::spawn_placement(host.world(), &asset_reg, placement, loaded)?;
         }
         host.world().insert_resource(bindings);
         Ok(state)

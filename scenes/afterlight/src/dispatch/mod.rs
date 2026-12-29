@@ -20,17 +20,18 @@ pub(super) use route::Route;
 
 use super::{
     Inventory, library,
-    traffic::{BLOCK_PITCH_M, CROSSWALK_OFFSET_M, Dir, GRID_HALF, PedProbe, TrafficBoard, Z_ORIGIN_M},
+    traffic::{
+        BLOCK_PITCH_M, CROSSWALK_OFFSET_M, Dir, GRID_HALF, PedProbe, TrafficBoard, Z_ORIGIN_M,
+    },
     yup,
 };
 use anyhow::{Context, Result, ensure};
-use engine_assets::{ColliderShape, MaterialAsset};
-use engine_core::{AssetHandle, AssetId, EntityTags as T};
-use engine_mover::MoverComponent;
-use engine_physics::{BodyKind, PhysicsBodySpawn};
+use engine_sim::authoring::{
+    AssetHandle, AssetId, AssetRegistry, BodyKind, ColliderShape, DrawDistance, EntitySpawnDesc,
+    EntityTags as T, MaterialAsset, MotionBank, MoverComponent, PhysicsBodySpawn, SkinComponent,
+    TraitStack, UafInstance,
+};
 use engine_sim::{AgentPart, NpcAgent, scene::SceneBuilder};
-use engine_uaf::{MotionBank, TraitStack, UafInstance};
-use engine_world::{DrawDistance, EntitySpawnDesc, SkinComponent};
 use glam::{DVec3, Quat, Vec3};
 use route::{INNER_LANE_M, OUTER_LANE_M, PedMode, SIDEWALK_Y, UrbanPedestrian};
 use std::{path::Path, sync::Arc};
@@ -126,6 +127,131 @@ fn install_city_ground(builder: &mut SceneBuilder, paths: &[Route], count: usize
     Ok(())
 }
 
+fn install_crowd_grid(builder: &mut SceneBuilder, board: Arc<TrafficBoard>) {
+    use engine_sim::{GraphProduct, GraphSystem, wprod, wsys};
+    builder.world_graph().add(
+        engine_sim::SystemSpec::new("AfterlightCrowdGrid")
+            .after(&[wsys::SceneQuery::NAME])
+            .before(&[wsys::NpcMover::NAME])
+            .reads(&[wprod::MoverComponent::NAME])
+            .writes(&["CrowdSpatialGrid"]),
+        move |world, _ctx, _cmd| {
+            // Include resting agents: waiting pedestrians still occupy the curb.
+            let probes = world.query::<MoverComponent>().map(|(id, mover)| {
+                let p = mover.state.position;
+                let v = mover.state.velocity;
+                PedProbe {
+                    id,
+                    x: p.x as f32,
+                    z: p.z as f32,
+                    vx: v.x,
+                    vz: v.z,
+                }
+            });
+            board.publish_pedestrians(probes);
+        },
+    );
+}
+
+type SidewalkLeg = ((i32, i32), (i32, i32), Dir, i8);
+
+fn sidewalk_legs() -> (Vec<SidewalkLeg>, Vec<SidewalkLeg>) {
+    let mut hero_legs: Vec<SidewalkLeg> = Vec::new();
+    let mut city_legs: Vec<SidewalkLeg> = Vec::new();
+    for iz in -GRID_HALF..=GRID_HALF {
+        for ix in -GRID_HALF..=GRID_HALF {
+            for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
+                let (dx, dz) = dir.step_grid();
+                let to = (ix + dx, iz + dz);
+                if to.0.abs() > GRID_HALF || to.1.abs() > GRID_HALF {
+                    continue;
+                }
+                let is_hero = (to.0 == 0 && to.1.abs() <= 1) || (ix.abs() <= 1 && iz.abs() <= 1);
+                let legs = if is_hero {
+                    &mut hero_legs
+                } else {
+                    &mut city_legs
+                };
+                for side in [-1i8, 1i8] {
+                    legs.push(((ix, iz), to, dir, side));
+                }
+            }
+        }
+    }
+    (hero_legs, city_legs)
+}
+
+fn promenade(route: &Route, t: f64) -> (DVec3, Quat, PedMode) {
+    let from = yup(route.a).as_dvec3();
+    let to = yup(route.b).as_dvec3();
+    let delta = to - from;
+    let yaw = Quat::from_rotation_y(delta.x.atan2(delta.z) as f32);
+    (
+        from.lerp(to, t),
+        yaw,
+        PedMode::Promenade {
+            from,
+            to,
+            wait_until_s: 0.0,
+        },
+    )
+}
+
+fn sidewalk_start(
+    i: usize,
+    phase: f64,
+    hero_legs: &[SidewalkLeg],
+    city_legs: &[SidewalkLeg],
+) -> (DVec3, Quat, PedMode) {
+    let use_hero = !hero_legs.is_empty() && (i % 8 < 5 || city_legs.is_empty());
+    let (from, to, dir, side) = if use_hero {
+        hero_legs[(i * 11 + 3) % hero_legs.len()]
+    } else {
+        city_legs[(i * 17 + 7) % city_legs.len()]
+    };
+    let lane = if i.is_multiple_of(2) {
+        OUTER_LANE_M
+    } else {
+        INNER_LANE_M
+    };
+    let start = UrbanPedestrian::sidewalk_point(from, dir, CROSSWALK_OFFSET_M, side, lane);
+    let end = UrbanPedestrian::sidewalk_point(to, dir, -CROSSWALK_OFFSET_M, side, lane);
+    let home = start.lerp(end, 0.08 + 0.84 * phase);
+    let (fx, fz) = dir.vec_xz();
+    let yaw = Quat::from_rotation_y((fx as f32).atan2(fz as f32));
+    let browse_at = (i % 3 == 1).then(|| 0.25 + 0.50 * ((phase * 3.7).fract()));
+    (
+        home,
+        yaw,
+        PedMode::Sidewalk {
+            from,
+            to,
+            dir,
+            side,
+            lane,
+            browse_at,
+        },
+    )
+}
+
+fn register_outfits(
+    assets: &AssetRegistry,
+    model: &library::Model,
+) -> [Option<AssetId>; PED_OUTFIT_ALBEDOS.len()] {
+    let base = model.parts.iter().find(|p| p.paintable).map(|p| p.material);
+    let src = base.and_then(|id| assets.get(AssetHandle::<MaterialAsset>::new(id)));
+    std::array::from_fn(|idx| {
+        if idx == 0 {
+            return base;
+        }
+        let mut mat = src.as_deref()?.clone();
+        mat.base_color = PED_OUTFIT_ALBEDOS[idx];
+        let key = format!("afterlight/surface/PicoOutfit/{idx}");
+        mat.name.clone_from(&key);
+        Some(assets.insert_named(&key, mat).id)
+    })
+}
+
 /// Spawn `count` complex UAF-animated urban pedestrians across Port Meridian's sidewalks,
 /// storefronts, and signal-controlled crosswalks, plus the `AfterlightCrowdGrid` ECS system.
 pub(super) fn install(
@@ -143,7 +269,8 @@ pub(super) fn install(
     let draw = DrawDistance::new(260., 360.).unwrap();
     let model = library.get("Pico").context("missing dispatch model")?;
     let rig = model.rig.context("missing Pico armature")?;
-    let skeleton = builder.assets().get(rig).context("missing Pico skeleton")?;
+    let assets = builder.assets();
+    let skeleton = assets.get(rig).context("missing Pico skeleton")?;
     let bank = Arc::new(MotionBank::load_from_dir(&root.join("dispatch"))?);
     ensure!(
         skeleton.joint_names.len() == bank.bone_names.len()
@@ -157,145 +284,26 @@ pub(super) fn install(
 
     install_city_ground(builder, paths, count)?;
 
-    let crowd_board = Arc::clone(&board);
-    let mut ped_probes_scratch: Vec<PedProbe> = Vec::with_capacity(count);
-    use engine_sim::{GraphProduct, GraphSystem, wprod, wsys};
-    builder.world_graph().add(
-        engine_sim::SystemSpec::new("AfterlightCrowdGrid")
-            .after(&[wsys::SceneQuery::NAME])
-            .before(&[wsys::NpcMover::NAME])
-            .reads(&[wprod::MoverComponent::NAME])
-            .writes(&["CrowdSpatialGrid"]),
-        move |world, _ctx, _cmd| {
-            ped_probes_scratch.clear();
-            for (id, mover) in world.query::<MoverComponent>() {
-                let p = mover.state.position;
-                let v = mover.state.velocity;
-                ped_probes_scratch.push(PedProbe {
-                    id,
-                    x: p.x as f32,
-                    z: p.z as f32,
-                    vx: v.x,
-                    vz: v.z,
-                });
-            }
-            crowd_board.publish_pedestrians(&ped_probes_scratch);
-        },
-    );
+    install_crowd_grid(builder, Arc::clone(&board));
 
-    type SidewalkLeg = ((i32, i32), (i32, i32), Dir, i8);
-    let mut hero_legs: Vec<SidewalkLeg> = Vec::new();
-    let mut city_legs: Vec<SidewalkLeg> = Vec::new();
-    for iz in -GRID_HALF..=GRID_HALF {
-        for ix in -GRID_HALF..=GRID_HALF {
-            for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
-                let (dx, dz) = dir.step_grid();
-                let to = (ix + dx, iz + dz);
-                if to.0.abs() > GRID_HALF || to.1.abs() > GRID_HALF {
-                    continue;
-                }
-                let is_hero = (ix == 0 && iz.abs() <= 1)
-                    || (to.0 == 0 && to.1.abs() <= 1)
-                    || (ix.abs() <= 1 && iz.abs() <= 1);
-                for side in [-1i8, 1i8] {
-                    if is_hero {
-                        hero_legs.push(((ix, iz), to, dir, side));
-                    } else {
-                        city_legs.push(((ix, iz), to, dir, side));
-                    }
-                }
-            }
-        }
-    }
+    let (hero_legs, city_legs) = sidewalk_legs();
 
-    let base_outfit_mat_id = model.parts.iter().find(|p| p.paintable).map(|p| p.material);
-    let outfit_materials: [Option<AssetId>; PED_OUTFIT_ALBEDOS.len()] = {
-        let assets = builder.assets();
-        let src =
-            base_outfit_mat_id.and_then(|id| assets.get(AssetHandle::<MaterialAsset>::new(id)));
-        std::array::from_fn(|idx| {
-            if idx == 0 {
-                base_outfit_mat_id
-            } else {
-                src.as_ref().map(|mat_arc| {
-                    let mut mat = (**mat_arc).clone();
-                    mat.base_color = PED_OUTFIT_ALBEDOS[idx];
-                    mat.name = format!("afterlight/surface/PicoOutfit/{idx}");
-                    let key = mat.name.clone();
-                    assets.insert_named(&key, mat).id
-                })
-            }
-        })
-    };
-
+    let outfit_materials = register_outfits(&assets, model);
     let mut review = review::Review::load(root)?;
     for i in 0..count {
         let phase = (0.28 + i as f64 * 0.61803398875).fract();
-        let script = if i == 0 { review.take() } else { None };
+        let script = review.take();
         let seed = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul((i as u64) + 17);
 
         let (home, yaw, mode) = if let Some(ref recording) = script {
-            let route = &paths[0];
-            let a = yup(route.a).as_dvec3();
-            let b = yup(route.b).as_dvec3();
-            let delta = b - a;
-            let yaw = Quat::from_rotation_y(delta.x.atan2(delta.z) as f32);
-            let home = a.lerp(b, recording.start);
-            (
-                home,
-                yaw,
-                PedMode::Promenade {
-                    from: a,
-                    to: b,
-                    wait_until_s: 0.0,
-                },
-            )
-        } else if i % 4 == 0 && !paths.is_empty() {
-            let route = &paths[(i / 4) % paths.len()];
-            let a = yup(route.a).as_dvec3();
-            let b = yup(route.b).as_dvec3();
-            let delta = b - a;
-            let yaw = Quat::from_rotation_y(delta.x.atan2(delta.z) as f32);
-            let home = a.lerp(b, 0.12 + 0.76 * phase);
-            (
-                home,
-                yaw,
-                PedMode::Promenade {
-                    from: a,
-                    to: b,
-                    wait_until_s: 0.0,
-                },
-            )
+            let route = paths
+                .first()
+                .context("Pico review requires an authored walk")?;
+            promenade(route, recording.start)
+        } else if i.is_multiple_of(4) && !paths.is_empty() {
+            promenade(&paths[(i / 4) % paths.len()], 0.12 + 0.76 * phase)
         } else {
-            let use_hero = !hero_legs.is_empty() && (i % 8 < 5 || city_legs.is_empty());
-            let (from, to, dir, side) = if use_hero {
-                hero_legs[(i * 11 + 3) % hero_legs.len()]
-            } else {
-                city_legs[(i * 17 + 7) % city_legs.len()]
-            };
-            let lane = if i.is_multiple_of(2) {
-                OUTER_LANE_M
-            } else {
-                INNER_LANE_M
-            };
-            let start = UrbanPedestrian::sidewalk_point(from, dir, CROSSWALK_OFFSET_M, side, lane);
-            let end = UrbanPedestrian::sidewalk_point(to, dir, -CROSSWALK_OFFSET_M, side, lane);
-            let home = start.lerp(end, 0.08 + 0.84 * phase);
-            let (fx, fz) = dir.vec_xz();
-            let yaw = Quat::from_rotation_y((fx as f32).atan2(fz as f32));
-            let browse_at = (i % 3 == 1).then(|| 0.25 + 0.50 * ((phase * 3.7).fract()));
-            (
-                home,
-                yaw,
-                PedMode::Sidewalk {
-                    from,
-                    to,
-                    dir,
-                    side,
-                    lane,
-                    browse_at,
-                },
-            )
+            sidewalk_start(i, phase, &hero_legs, &city_legs)
         };
 
         let outfit_mat = if script.is_some() {

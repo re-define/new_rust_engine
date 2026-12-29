@@ -39,9 +39,11 @@ impl RenderSystemGraph {
             &frame.gpu_scene.shared.device,
             frame.readback_rgba && config.capture_visibility,
         )?;
+        let cfg_hash =
+            lifetimes::transient_config_hash(lifetime_plan.topology_hash, frame.gpu_scene, config);
         frame
             .gpu_scene
-            .ensure_transient_targets(&lifetime_plan, current)?;
+            .ensure_transient_targets(&lifetime_plan, current, cfg_hash)?;
         frame.gpu_scene.viewport.targets.gc_compute_buffers(
             snapshot.time.frame_id,
             current,
@@ -121,9 +123,16 @@ impl RenderSystemGraph {
             let (img_hits, img_misses) = t.transient.cache_stats();
             let buf_pool = t.transient_buffers.lock().unwrap();
             let (buf_hits, buf_misses) = buf_pool.cache_stats();
-            let mut gantt = Vec::with_capacity(t.transient.gantt.len() + buf_pool.gantt.len());
-            gantt.extend(t.transient.gantt.iter().cloned());
-            gantt.extend(buf_pool.gantt.iter().cloned());
+            let gantt = if config.capture_graph || config.capture_timeline {
+                t.transient
+                    .gantt
+                    .iter()
+                    .chain(&buf_pool.gantt)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             gpu.set_transient_telemetry(
                 t.transient.physical_bytes,
                 t.transient.saved_bytes,
@@ -145,17 +154,9 @@ impl RenderSystemGraph {
         let (mut packet, mut report) = compiled?;
         packet.image_copies = image_copies;
 
-        let cfg_hash = lifetimes::transient_config_hash(
-            lifetime_plan.topology_hash,
-            frame.gpu_scene,
-            config,
-        );
-        frame.gpu_scene.update_transient_pools(
-            current,
-            cfg_hash,
-            &lifetime_plan,
-            &report.observed_lifetimes,
-        )?;
+        frame
+            .gpu_scene
+            .observe_transient_pools(lifetime_plan.extend_lifetimes, &report.observed_lifetimes);
 
         if config.rdg.enable_parallel_record
             && !frame.gpu_profiler_active

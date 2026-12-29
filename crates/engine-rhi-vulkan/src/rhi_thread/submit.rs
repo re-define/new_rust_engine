@@ -1,5 +1,6 @@
 //! RHI Thread execution loop: Dedicated Transfer DMA + Multi-Queue Async Compute Fork/Join submit.
 
+use super::frame_slot::{FrameSlot, FrameTimelines};
 use super::present::{acquire_swapchain_image, record_swapchain_blit};
 use super::{RhiMsg, RhiStats, record, uploads};
 use crate::batch_pool::BatchPool;
@@ -113,15 +114,9 @@ pub(super) fn rhi_thread_loop(
     output: GpuProfiler,
     fault: &std::sync::OnceLock<String>,
 ) -> Result<()> {
-    let mut gfx_pools = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
-    let mut comp_pools = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
-    let mut xfer_pools = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
-    let mut img_avail_sems = [vk::Semaphore::null(); MAX_FRAMES_IN_FLIGHT];
-    // Per-swapchain-image render-finished semaphores (avoids reuse hazards under MAILBOX pipelining)
-    let mut render_done_sems: Vec<vk::Semaphore> = Vec::new();
-    let mut slot_timelines = [0u64; MAX_FRAMES_IN_FLIGHT];
-    let mut slot_compute_timelines = [0u64; MAX_FRAMES_IN_FLIGHT];
-    let mut slot_transfer_timelines = [0u64; MAX_FRAMES_IN_FLIGHT];
+    let mut slots = (0..MAX_FRAMES_IN_FLIGHT)
+        .map(|_| FrameSlot::new(&device, &output))
+        .collect::<Result<Vec<_>>>()?;
 
     // Dedicated Graphics -> AsyncCompute Fork timeline semaphore (preserves monotonic `graphics_timeline`!)
     let mut fork_tl_type = vk::SemaphoreTypeCreateInfo::default()
@@ -135,19 +130,6 @@ pub(super) fn rhi_thread_loop(
     }?;
     let mut fork_tl_val: u64 = 0;
 
-    for sem in &mut img_avail_sems {
-        *sem = unsafe {
-            device
-                .device
-                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-        }?;
-        gfx_pools.push(BatchPool::new(device.clone(), device.queues.graphics)?);
-        comp_pools.push(BatchPool::new(device.clone(), device.queues.compute)?);
-        xfer_pools.push(BatchPool::new(device.clone(), device.queues.transfer)?);
-    }
-
-    let mut timings: [TimestampSlot; MAX_FRAMES_IN_FLIGHT] =
-        std::array::from_fn(|_| TimestampSlot::new(device.clone(), output.clone()));
     let mut total_submitted = 0u64;
     let mut last_submitted_tl = 0u64;
     let mut need_recreate = false;
@@ -162,37 +144,24 @@ pub(super) fn rhi_thread_loop(
             }
             RhiMsg::Flush { done } => {
                 let res = (|| -> Result<()> {
-                    if last_submitted_tl > 0 {
-                        device.wait_timeline(device.graphics_timeline, last_submitted_tl)?;
-                    }
-                    // Flush also retires the last two frames which won't have a slot reuse.
+                    // Resolve in submission order so latest() sees the newest sample.
                     let mut order = std::array::from_fn::<_, MAX_FRAMES_IN_FLIGHT, _>(|i| i);
-                    order.sort_unstable_by_key(|&i| slot_timelines[i]);
-                    for i in order {
-                        if timings[i].enabled() {
-                            if slot_compute_timelines[i] > 0 {
-                                device.wait_timeline(
-                                    device.compute_timeline,
-                                    slot_compute_timelines[i],
-                                )?;
-                            }
-                            if slot_transfer_timelines[i] > 0 {
-                                device.wait_timeline(
-                                    device.transfer_timeline,
-                                    slot_transfer_timelines[i],
-                                )?;
-                            }
-                            timings[i].resolve();
-                        }
+                    order.sort_unstable_by_key(|&i| slots[i].timelines.graphics);
+                    let mut targets = FrameTimelines::default();
+                    for slot in &slots {
+                        targets.graphics = targets.graphics.max(slot.timelines.graphics);
+                        targets.compute = targets.compute.max(slot.timelines.compute);
+                        targets.transfer = targets.transfer.max(slot.timelines.transfer);
                     }
-                    Ok(())
-                })();
-                if res.is_ok()
-                    && let Ok(done_tl) = device.completed_graphics_timeline()
-                {
+                    targets.wait(&device)?;
+                    for i in order {
+                        slots[i].profile.resolve();
+                    }
+                    let done_tl = device.completed_graphics_timeline()?;
                     deletion_queue.collect(done_tl);
                     bindless.reclaim_completed(done_tl);
-                }
+                    Ok(())
+                })();
                 let _ = done.send(res);
             }
             RhiMsg::SubmitFrame {
@@ -205,7 +174,7 @@ pub(super) fn rhi_thread_loop(
                 let tr = device.trace.frame(frame_index);
                 let _submit = tr.span("RHI", "SubmitFrame");
                 tr.mark("RHI", "Packet", &[("timeline", target_tl)]);
-                let slot = (frame_index as usize) % MAX_FRAMES_IN_FLIGHT;
+                let slot = &mut slots[(frame_index as usize) % MAX_FRAMES_IN_FLIGHT];
                 let res = (|| -> Result<RhiStats> {
                     if let Some(resources) = &packet.resources {
                         resources
@@ -215,21 +184,9 @@ pub(super) fn rhi_thread_loop(
                     // Wait ONLY for this frame slot's previous execution (Frame N - MAX_FRAMES_IN_FLIGHT),
                     // NEVER blocking on Frame N - 1 which is currently executing on the GPU!
                     let wait = tr.span("RHI", "WaitSlot");
-                    if slot_timelines[slot] > 0 {
-                        device.wait_timeline(device.graphics_timeline, slot_timelines[slot])?;
-                    }
-                    if slot_compute_timelines[slot] > 0 {
-                        device
-                            .wait_timeline(device.compute_timeline, slot_compute_timelines[slot])?;
-                    }
-                    if slot_transfer_timelines[slot] > 0 {
-                        device.wait_timeline(
-                            device.transfer_timeline,
-                            slot_transfer_timelines[slot],
-                        )?;
-                    }
+                    slot.timelines.wait(&device)?;
                     drop(wait);
-                    let profile = &mut timings[slot];
+                    let profile = &mut slot.profile;
                     profile.resolve();
                     profile.begin(&packet);
                     let completed_tl = device.completed_graphics_timeline()?;
@@ -252,7 +209,7 @@ pub(super) fn rhi_thread_loop(
                         (packet.transfer_copies.len() + packet.image_copies.len()) as u32;
                     let wait_transfer_val = submit_transfer_batch(
                         &device,
-                        &mut xfer_pools[slot],
+                        &mut slot.transfer,
                         profile,
                         &packet.transfer_copies,
                         &xfer_img_copies,
@@ -267,7 +224,7 @@ pub(super) fn rhi_thread_loop(
                             sc,
                             &desired_extent,
                             &mut need_recreate,
-                            img_avail_sems[slot],
+                            slot.image_available,
                         )?
                     } else {
                         None
@@ -283,35 +240,21 @@ pub(super) fn rhi_thread_loop(
                         .iter()
                         .rposition(|b| b.queue == RhiQueueKind::Graphics)
                         .unwrap();
-                    gfx_pools[slot].reset()?;
+                    slot.graphics.reset()?;
                     if device.queues.has_dedicated_compute
                         && batches
                             .iter()
                             .any(|b| b.queue == RhiQueueKind::AsyncCompute)
                     {
-                        comp_pools[slot].reset()?;
+                        slot.compute.reset()?;
                     }
-                    // If RDG emitted in-graph Transfer batches AND no prologue DMA reset xfer_pools yet, reset it now.
+                    // If RDG emitted in-graph Transfer batches AND no prologue DMA reset this slot yet, reset it now.
                     if wait_transfer_val == 0
                         && device.queues.has_dedicated_transfer
                         && batches.iter().any(|b| b.queue == RhiQueueKind::Transfer)
                     {
-                        xfer_pools[slot].reset()?;
+                        slot.transfer.reset()?;
                     }
-                    let present_sem = if let Some((img_idx, _, _)) = acquired_present {
-                        let need = (img_idx as usize) + 1;
-                        while render_done_sems.len() < need {
-                            render_done_sems.push(unsafe {
-                                device
-                                    .device
-                                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                            }?);
-                        }
-                        Some(render_done_sems[img_idx as usize])
-                    } else {
-                        None
-                    };
-
                     let mut secondary_executed = 0u32;
                     let mut parallel_secondary_cmds = 0u32;
                     let mut barriers_input = 0u32;
@@ -348,11 +291,11 @@ pub(super) fn rhi_thread_loop(
                             ],
                         );
                         let pool = if is_async {
-                            &mut comp_pools[slot]
+                            &mut slot.compute
                         } else if is_transfer {
-                            &mut xfer_pools[slot]
+                            &mut slot.transfer
                         } else {
-                            &mut gfx_pools[slot]
+                            &mut slot.graphics
                         };
                         let (cmd, ev_bank) = pool.next(batch.used_split_events)?;
                         unsafe {
@@ -408,7 +351,7 @@ pub(super) fn rhi_thread_loop(
 
                             // Optional Swapchain Blit on the final Graphics batch
                             if b_idx == last_gfx_idx
-                                && let (Some((src_img, src_ext)), Some((_, dst_img, dst_ext))) =
+                                && let (Some((src_img, src_ext)), Some(dst)) =
                                     (packet.present_blit_src, acquired_present)
                             {
                                 record_swapchain_blit(
@@ -416,8 +359,8 @@ pub(super) fn rhi_thread_loop(
                                     cmd,
                                     src_img,
                                     src_ext,
-                                    dst_img,
-                                    dst_ext,
+                                    dst.image,
+                                    dst.extent,
                                 );
                                 profile.mark(cmd, "SwapchainBlit", GpuPassKind::Blit);
                             }
@@ -491,7 +434,7 @@ pub(super) fn rhi_thread_loop(
                         if b_idx == last_gfx_idx && acquired_present.is_some() {
                             wait_infos.push(
                                 vk::SemaphoreSubmitInfo::default()
-                                    .semaphore(img_avail_sems[slot])
+                                    .semaphore(slot.image_available)
                                     .stage_mask(
                                         vk::PipelineStageFlags2::BLIT
                                             | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
@@ -550,10 +493,10 @@ pub(super) fn rhi_thread_loop(
                                         .value(target_tl)
                                         .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
                                 );
-                                if let Some(psem) = present_sem {
+                                if let Some(dst) = acquired_present {
                                     sig_infos.push(
                                         vk::SemaphoreSubmitInfo::default()
-                                            .semaphore(psem)
+                                            .semaphore(dst.render_done)
                                             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
                                     );
                                 }
@@ -594,58 +537,34 @@ pub(super) fn rhi_thread_loop(
                                 )?;
                             }
                             if b_idx == last_gfx_idx
-                                && let (Some((img_idx, _, _)), Some(psem), Some(sc)) =
-                                    (acquired_present, present_sem, swapchain.as_mut())
+                                && let (Some(dst), Some(sc)) =
+                                    (acquired_present, swapchain.as_ref())
                             {
-                                match sc.present(device.graphics_queue, psem, img_idx) {
+                                match sc.present(device.graphics_queue, dst) {
                                     Ok(suboptimal) => {
                                         present_source = packet
                                             .present_blit_src
                                             .map(|(_, size)| [size.width, size.height]);
                                         need_recreate |= suboptimal;
                                     }
-                                    Err(err) => {
-                                        if matches!(
-                                            err.downcast_ref::<vk::Result>().copied(),
-                                            Some(
-                                                vk::Result::ERROR_OUT_OF_DATE_KHR
-                                                    | vk::Result::ERROR_SURFACE_LOST_KHR
-                                            )
-                                        ) {
-                                            // Defer recreation until outside the queue lock.
-                                            need_recreate = true;
-                                        } else {
-                                            return Err(err);
-                                        }
-                                    }
+                                    // Defer recreation until outside the queue lock.
+                                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => need_recreate = true,
+                                    Err(err) => return Err(err.into()),
                                 }
                             }
                         }
                     }
 
-                    let next_tl = target_tl;
-                    slot_timelines[slot] = next_tl;
-                    slot_compute_timelines[slot] = last_frame_compute_tl;
-                    slot_transfer_timelines[slot] = last_frame_transfer_tl;
-                    last_submitted_tl = next_tl;
+                    slot.timelines = FrameTimelines {
+                        graphics: target_tl,
+                        compute: last_frame_compute_tl,
+                        transfer: last_frame_transfer_tl,
+                    };
+                    last_submitted_tl = target_tl;
                     total_submitted += 1;
 
                     if completion.is_some() {
-                        device.wait_timeline(device.graphics_timeline, next_tl)?;
-                        if profile.enabled() {
-                            if last_frame_compute_tl > 0 {
-                                device.wait_timeline(
-                                    device.compute_timeline,
-                                    last_frame_compute_tl,
-                                )?;
-                            }
-                            if last_frame_transfer_tl > 0 {
-                                device.wait_timeline(
-                                    device.transfer_timeline,
-                                    last_frame_transfer_tl,
-                                )?;
-                            }
-                        }
+                        slot.timelines.wait(&device)?;
                         profile.resolve();
                     }
 
@@ -679,16 +598,11 @@ pub(super) fn rhi_thread_loop(
         }
     }
 
-    let _ = device.wait_idle();
+    let idle = device.wait_idle();
     deletion_queue.collect(u64::MAX);
     bindless.reclaim_completed(u64::MAX);
     unsafe { device.device.destroy_semaphore(fork_timeline, None) };
-    for sem in img_avail_sems {
-        unsafe { device.device.destroy_semaphore(sem, None) };
-    }
-    for sem in render_done_sems {
-        unsafe { device.device.destroy_semaphore(sem, None) };
-    }
+    idle?;
     if let Some(done) = return_swapchain {
         let _ = done.send(swapchain.take());
     }

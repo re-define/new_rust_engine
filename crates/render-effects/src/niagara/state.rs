@@ -1,19 +1,16 @@
 //! Persistent Niagara GPU particle buffers, push-constant ABI checks, and blackboard frame handoff.
 
+use super::upload::NiagaraUploads;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
-use engine_render_core::{ComputeBuffer, MemoryClass, MemoryLocation, RenderBuffer, RenderContext};
+use engine_render_core::{
+    BlackboardSlot, ComputeBuffer, MemoryClass, MemoryLocation, RenderBuffer, RenderContext, prod,
+};
 use engine_rhi::BufferUsage;
 use engine_vfx::{
-    GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_PARTICLES, GPU_VFX_MAX_RIBBON_QUADS,
-    GPU_VFX_MAX_SPAWN_BATCHES, GPU_VFX_PERSISTENT_EMITTERS, GpuVfxEmitterDesc, GpuVfxParticle,
-    GpuVfxRibbonQuad, GpuVfxSpawnBatch,
+    GPU_VFX_MAX_PARTICLES, GPU_VFX_PERSISTENT_EMITTERS, GpuVfxEmitterDesc, GpuVfxParticle,
 };
-use glam::DVec3;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32},
-};
+use std::sync::{Arc, Mutex};
 
 include!(concat!(env!("OUT_DIR"), "/vfx_struct_checks.rs"));
 
@@ -67,14 +64,7 @@ engine_render_core::assert_push_abi!(NiagaraRenderPush =>
     crate::pipelines::shaders::NIAGARA_RIBBON_FRAG_PUSH_BYTES,
 );
 
-pub(super) struct NiagaraUploads {
-    pub emitters_buf: [RenderBuffer; 2],
-    pub spawns_buf: [RenderBuffer; 2],
-    pub ribbons_buf: [RenderBuffer; 2],
-    pub ribbon_scratch: Vec<GpuVfxRibbonQuad>,
-}
-
-/// Persistent GPU particle pool & double-buffered upload ring stored inside `FeatureStorage`.
+/// Per-viewport particle pool and upload ring. Each camera needs its own simulation history.
 /// Single-frame sorting & render lists (`alive_alpha`, `alive_alpha_unsorted`, `alpha_buckets`,
 /// `alive_add`) live in `TransientBufferPool` so they alias cleanly across frames (~1 MiB saved).
 pub(super) struct NiagaraGpuState {
@@ -83,14 +73,11 @@ pub(super) struct NiagaraGpuState {
     pub state_buf: RenderBuffer,
     pub alive_ping_pong: [RenderBuffer; 2],
     pub uploads: Mutex<NiagaraUploads>,
-    pub initialized: AtomicBool,
-    pub ping_parity: AtomicU32,
-    pub prev_cam_pos: Mutex<Option<DVec3>>,
 }
 
 impl NiagaraGpuState {
     pub(super) fn get_or_init(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.shared.features.get_or_init(|| {
+        env.gpu_scene.viewport.features.get_or_init(|| {
             let gpu_buf = |name: &str, size: u64, usage: BufferUsage| {
                 env.gpu_scene.create_buffer(
                     MemoryClass::Compute,
@@ -100,36 +87,11 @@ impl NiagaraGpuState {
                     MemoryLocation::GpuOnly,
                 )
             };
-            let upload_pair = |base: &str, size: u64| -> Result<[RenderBuffer; 2]> {
-                let b0 = env.gpu_scene.create_buffer(
-                    MemoryClass::Upload,
-                    &format!("{base}_0"),
-                    size,
-                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
-                    MemoryLocation::CpuToGpu,
-                )?;
-                let b1 = env.gpu_scene.create_buffer(
-                    MemoryClass::Upload,
-                    &format!("{base}_1"),
-                    size,
-                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
-                    MemoryLocation::CpuToGpu,
-                )?;
-                Ok([b0, b1])
-            };
-
             let particles_bytes =
                 u64::from(GPU_VFX_MAX_PARTICLES) * std::mem::size_of::<GpuVfxParticle>() as u64;
             let emitter_table_bytes = u64::from(GPU_VFX_PERSISTENT_EMITTERS)
                 * std::mem::size_of::<GpuVfxEmitterDesc>() as u64;
             let index_bytes = u64::from(GPU_VFX_MAX_PARTICLES) * 4;
-            let emitters_bytes =
-                u64::from(GPU_VFX_MAX_EMITTERS) * std::mem::size_of::<GpuVfxEmitterDesc>() as u64;
-            let spawns_bytes = u64::from(GPU_VFX_MAX_SPAWN_BATCHES)
-                * std::mem::size_of::<GpuVfxSpawnBatch>() as u64;
-            let ribbons_bytes = u64::from(GPU_VFX_MAX_RIBBON_QUADS)
-                * std::mem::size_of::<GpuVfxRibbonQuad>() as u64;
-
             Ok(Self {
                 particles_buf: gpu_buf(
                     "NiagaraParticles64B",
@@ -160,15 +122,7 @@ impl NiagaraGpuState {
                         BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
                     )?,
                 ],
-                uploads: Mutex::new(NiagaraUploads {
-                    emitters_buf: upload_pair("NiagaraEmitters", emitters_bytes)?,
-                    spawns_buf: upload_pair("NiagaraSpawns", spawns_bytes)?,
-                    ribbons_buf: upload_pair("NiagaraRibbons", ribbons_bytes)?,
-                    ribbon_scratch: Vec::new(),
-                }),
-                initialized: AtomicBool::new(false),
-                ping_parity: AtomicU32::new(0),
-                prev_cam_pos: Mutex::new(None),
+                uploads: Mutex::new(NiagaraUploads::new(env)?),
             })
         })
     }
@@ -184,4 +138,9 @@ pub(super) struct NiagaraFrameInfo {
     pub ribbons_bda: u64,
     pub alive_alpha: ComputeBuffer,
     pub alive_add: ComputeBuffer,
+}
+
+impl BlackboardSlot for NiagaraFrameInfo {
+    type Product = prod::NiagaraVfx;
+    type Value = Self;
 }

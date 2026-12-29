@@ -29,11 +29,18 @@ fn ms(v: Option<f64>) -> String {
 
 impl StudioView {
     pub(super) fn update_gpu_sampling(&self) {
-        let live = self.active_tab == PanelId::GPU && self.gpu_panel.frozen.is_none();
-        let _ = self.bridge.cmd_tx.send(UiCommand::set_gpu_profile(
-            if live { 12 } else { 0 },
-            self.gpu_panel.mode,
-        ));
+        let live = self.active_tab == Some(PanelId::GPU) && self.gpu_panel.frozen.is_none();
+        if self
+            .bridge
+            .cmd_tx
+            .send(UiCommand::set_gpu_profile(
+                if live { 12 } else { 0 },
+                self.gpu_panel.mode,
+            ))
+            .is_err()
+        {
+            eprintln!("[Studio UI] Engine disconnected while changing GPU sampling");
+        }
     }
 
     pub(super) fn render_gpu_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {

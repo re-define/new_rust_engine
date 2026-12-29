@@ -18,13 +18,12 @@ use engine_render_api::RenderConfig;
 use engine_uaf::{MotionBank, TraitStack};
 use engine_world::{ChunkBlueprint, World};
 use manifest::ExternalChunk;
-pub(crate) use project::{canonicalize_base, classify_asset_origin_with_base};
 pub use project::{
     LoadedProjectAsset, ProjectAssetBindings, SceneAssetEntry, SceneAssetKind, ScenePlacement,
     classify_asset_origin, copy_asset_into_project, create_new_project, infer_asset_id,
     load_declared_asset, normalize_manifest_path, register_project_builder, resolve_asset_path,
-    spawn_placement, spawn_single_mesh_instance,
 };
+pub(crate) use project::{canonicalize_base, classify_asset_origin_with_base};
 pub use registry::{ScenePackage, SceneRegistry};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -211,7 +210,6 @@ impl SceneBuilder<'_> {
         bank: Arc<MotionBank>,
         stack: TraitStack,
     ) {
-        self.host
-            .set_locomotion_for_skeleton(skeleton, bank, stack);
+        self.host.set_locomotion_for_skeleton(skeleton, bank, stack);
     }
 }

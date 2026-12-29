@@ -251,8 +251,23 @@ impl ComponentRegistry {
     ) {
         let ty = TypeId::of::<T>();
         let req_ty = TypeId::of::<R>();
-        if ty == req_ty {
-            return;
+        // A -> B is legal only when B cannot already reach A. Reject at registration
+        // before inserting a factory or allocating any entity components.
+        let mut stack = vec![req_ty];
+        let mut seen = HashSet::new();
+        while let Some(next) = stack.pop() {
+            assert_ne!(
+                next,
+                ty,
+                "cyclic component requirement: {} requires {}",
+                std::any::type_name::<T>(),
+                std::any::type_name::<R>()
+            );
+            if seen.insert(next)
+                && let Some(meta) = self.meta(next)
+            {
+                stack.extend(meta.requires.iter().map(|r| r.type_id));
+            }
         }
         let meta = self.ensure_entry::<T>();
         if meta.requires.iter().any(|r| r.type_id == req_ty) {
@@ -302,8 +317,20 @@ impl<'a, T: Component> ComponentRegistration<'a, T> {
         }
     }
 
-    /// Select backing storage (`StoragePolicy::Table` or `StoragePolicy::Sparse`).
+    /// Select backing storage before the first write. Spawn descriptor columns
+    /// always use table storage. Reinterpreting an existing pool is a programmer error.
     pub fn storage(self, policy: StoragePolicy) -> Self {
+        let ty = TypeId::of::<T>();
+        if self.world.meta.storage_of(ty) == policy {
+            return self;
+        }
+        assert!(
+            self.world.components.matching(ty).is_empty()
+                && self.world.sparse.set::<T>().is_none()
+                && !super::presentation::spawn_columns_for(usize::MAX).any(|c| c.0 == ty),
+            "storage for {} is already fixed",
+            std::any::type_name::<T>()
+        );
         self.world.meta.set_storage::<T>(policy);
         self
     }
@@ -314,6 +341,7 @@ impl<'a, T: Component> ComponentRegistration<'a, T> {
     }
 
     /// Require `R` constructed via `factory` whenever `T` is inserted (never overwrites an existing `R`).
+    /// Rejects direct and transitive cycles at registration.
     pub fn require_with<R: Component>(
         self,
         factory: impl Fn() -> R + Send + Sync + 'static,
@@ -439,20 +467,90 @@ impl World {
         if !self.meta.has_hooks(ty) {
             return;
         }
-        let hooks: Vec<ComponentHookFn> = self.meta.hooks_for(ty, kind).to_vec();
-        if hooks.is_empty() {
-            return;
-        }
+        let mut queue = HookQueue::default();
+        self.collect_hooks(entity, ty, kind, tick, &mut queue);
+        self.events.enqueue_hooks(queue);
+    }
+
+    pub(crate) fn collect_hooks(
+        &self,
+        entity: EntityId,
+        ty: TypeId,
+        kind: HookKind,
+        tick: u64,
+        queue: &mut HookQueue,
+    ) {
         let ctx = HookContext {
             entity,
             component: ty,
             kind,
             tick,
         };
-        let mut local_queue = HookQueue::default();
-        for hook in &hooks {
-            hook(self, ctx, &mut local_queue);
+        for hook in self.meta.hooks_for(ty, kind) {
+            hook(self, ctx, queue);
         }
-        self.events.enqueue_hooks(local_queue);
+    }
+
+    /// Resolve removal hooks once per live signature and sparse set. Walk spatial
+    /// rows only when needed, in the same order as individual despawns. Runtime
+    /// pages are shared across cells, so only spatial blocks select their rows.
+    pub(crate) fn collect_cell_remove_hooks<'a>(
+        &self,
+        cell: glam::IVec3,
+        blocks: impl Iterator<Item = (bool, &'a [EntityId])>,
+        tick: u64,
+    ) -> HookQueue {
+        let mut queue = HookQueue::default();
+        let mut tables = Vec::new();
+        let (mut authored, mut runtime) = (false, false);
+        for (i, table) in self.components.tables.iter().enumerate() {
+            let own = table.has_cell_pages(cell);
+            let shared = table.has_runtime_pages();
+            if !own && !shared {
+                continue;
+            }
+            let types: Vec<_> = table
+                .layout
+                .iter()
+                .map(|s| s.0)
+                .filter(|&ty| self.meta.has_on_remove(ty))
+                .collect();
+            if !types.is_empty() {
+                authored |= own;
+                runtime |= shared;
+                tables.resize_with(i + 1, Vec::new);
+                tables[i] = types;
+            }
+        }
+        let sparse: Vec<_> = self
+            .sparse
+            .sets
+            .iter()
+            .filter(|&(ty, set)| set.len_erased() != 0 && self.meta.has_on_remove(*ty))
+            .collect();
+        for (is_authored, ids) in blocks {
+            let check_table = if is_authored { authored } else { runtime };
+            if !check_table && sparse.is_empty() {
+                continue;
+            }
+            for &id in ids {
+                if check_table {
+                    let index = self.registry.locations[id.index as usize].table as usize;
+                    if let Some(types) = tables.get(index) {
+                        for &ty in types {
+                            self.collect_hooks(id, ty, HookKind::OnRemove, tick, &mut queue);
+                        }
+                    }
+                }
+                if !sparse.is_empty() && self.sparse.has_attachments(id) {
+                    for &(&ty, set) in &sparse {
+                        if set.contains_erased(id) {
+                            self.collect_hooks(id, ty, HookKind::OnRemove, tick, &mut queue);
+                        }
+                    }
+                }
+            }
+        }
+        queue
     }
 }

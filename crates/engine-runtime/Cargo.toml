@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+engine-hud.workspace = true
 anyhow.workspace = true
 crossbeam-channel.workspace = true
 engine-assets.workspace = true

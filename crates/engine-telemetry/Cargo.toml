@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-bridge = ["dep:engine-core", "dep:engine-jobs", "dep:crossbeam-channel"]
+catalog = ["dep:engine-core"]
+bridge = ["catalog", "dep:engine-jobs", "dep:crossbeam-channel"]
 
 [dependencies]
 engine-core = { workspace = true, optional = true }

@@ -45,7 +45,11 @@ impl GpuSceneCache {
             transient_plan,
         )?;
         let old_targets = std::mem::replace(&mut self.viewport.targets, new_targets);
-        old_targets.retire(&self.shared.bindless, &self.shared.deletions, retire_timeline);
+        old_targets.retire(
+            &self.shared.bindless,
+            &self.shared.deletions,
+            retire_timeline,
+        );
         self.viewport.view_history = crate::history::ViewHistory::default();
         self.viewport.key_history = light_history::KeyHistory::default();
         self.viewport.reset_reconstruction = true;
@@ -134,9 +138,7 @@ impl GpuSceneCache {
     }
 
     pub fn register_sampled_image(&self, image: &crate::RenderImage, layout: ImageLayout) -> u32 {
-        self.shared
-            .rhi
-            .register_sampled_image(image.view(), layout)
+        self.shared.rhi.register_sampled_image(image.view(), layout)
     }
 
     pub fn register_storage_image(&self, image: &crate::RenderImage) -> u32 {

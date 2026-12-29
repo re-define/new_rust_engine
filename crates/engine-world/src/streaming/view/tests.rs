@@ -75,6 +75,60 @@ fn forward_cell_gets_higher_velocity_angle_priority_than_rear_cell() {
 }
 
 #[test]
+fn stationary_stream_recomputes_after_lens_changes_and_unquantized_rotation() -> anyhow::Result<()>
+{
+    let cfg = StreamingConfig {
+        rotation_quantization_deg: 0.,
+        ..config()
+    };
+    let mut world = crate::World::new(cfg, 1)?;
+    let src = StreamSources::camera(DVec3::ZERO);
+    let first = lens(DVec3::X);
+    world.stream_sync_view(src, first, None)?;
+    let mut step = |view| world.stream_frame_view(src, view, 1, Some(0.016));
+    assert_eq!(step(first)?.skipped_updates, 1);
+    for view in [
+        StreamView::new(DVec3::X, 54_f32.to_radians(), 1.0),
+        StreamView::new(DVec3::X, 90_f32.to_radians(), 1.0),
+        StreamView::new(DVec3::NEG_Z, 90_f32.to_radians(), 1.0),
+    ] {
+        assert_eq!(step(view)?.skipped_updates, 0);
+        assert_eq!(step(view)?.skipped_updates, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn turning_away_ticks_retention_until_a_stationary_view_can_skip() -> anyhow::Result<()> {
+    let mut world = crate::World::new(config(), 1)?;
+    let src = StreamSources::camera(DVec3::new(64., 0., 64.));
+    for x in [-2, 2] {
+        world.register_chunk_blueprint(crate::ChunkBlueprint {
+            coord: IVec3::X * x,
+            ..Default::default()
+        });
+    }
+    let start = world.stream_sync_view(src, lens(DVec3::X), None)?;
+    assert_eq!((start.activated_chunks, start.loaded_chunks), (1, 1));
+    let mut step = |frame| world.stream_frame_view(src, lens(-DVec3::X), frame, Some(0.15));
+    for frame in 1..=2 {
+        let held = step(frame)?;
+        assert_eq!((held.skipped_updates, held.activated_chunks), (0, 2));
+    }
+    let expired = step(3)?;
+    assert_eq!(
+        (
+            expired.skipped_updates,
+            expired.activated_chunks,
+            expired.loaded_chunks
+        ),
+        (0, 1, 1)
+    );
+    assert_eq!(step(4)?.skipped_updates, 1);
+    Ok(())
+}
+
+#[test]
 fn quantized_hash_ignores_sub_threshold_jitter_and_detects_real_motion() {
     let cfg = StreamingConfig::default();
     let p0 = cfg.plan(

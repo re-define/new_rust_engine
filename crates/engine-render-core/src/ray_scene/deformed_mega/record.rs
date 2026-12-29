@@ -7,6 +7,7 @@ use super::{
     MAX_DEFORMED_VERTS, MAX_MESHLET_TRIS_U32, MAX_MESHLET_VERTS_U32, POSE_HEADER_BYTES,
 };
 use crate::geometry_streaming::{ClasPagePool, GeometryStreamingSystem};
+use crate::ray_scene::RayPageTables;
 use crate::{DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue};
 use anyhow::Result;
 use engine_rhi::{BufferHandle, ResourceSiteDesc};
@@ -67,11 +68,15 @@ impl DeformedMegaPool {
             let cur_p = self.slots[s].as_ref().map_or(0, |b| b.cap_poses);
             let cur_c = self.slots[s].as_ref().map_or(0, |b| b.cap_clusters);
             let cur_v = self.slots[s].as_ref().map_or(0, |b| b.cap_verts);
-            let next_p = cur_p.max(need_p.next_power_of_two()).min(MAX_DEFORMED_POSES);
+            let next_p = cur_p
+                .max(need_p.next_power_of_two())
+                .min(MAX_DEFORMED_POSES);
             let next_c = cur_c
                 .max(need_c.next_power_of_two())
                 .min(MAX_DEFORMED_CLUSTERS);
-            let next_v = cur_v.max(need_v.next_power_of_two()).min(MAX_DEFORMED_VERTS);
+            let next_v = cur_v
+                .max(need_v.next_power_of_two())
+                .min(MAX_DEFORMED_VERTS);
             let retire = cur_tl + MAX_FRAMES_IN_FLIGHT as u64;
             if let Some(old) =
                 self.slots[s].replace(DeformedSlotBuffers::new(d, next_p, next_c, next_v)?)
@@ -94,8 +99,7 @@ impl DeformedMegaPool {
         clas_pool: &ClasPagePool,
         plan: &DeformedFramePlan,
         frame_slot: usize,
-        root_table_bda: u64,
-        stream_table_bda: u64,
+        page_tables: RayPageTables,
         skins_buf: (BufferHandle, u64),
         pipes: DeformPipelines,
     ) -> Result<Option<DeformedRecordOutput>> {
@@ -165,7 +169,8 @@ impl DeformedMegaPool {
         );
 
         // 2. Select watertight resident triangle cuts & templates for all unique poses on GPU.
-        let mut sel_deps = Vec::with_capacity(bank_ids.len() + 12);
+        let mut sel_deps = Vec::with_capacity(bank_ids.len() + 13);
+        let (root_table_bda, stream_table_bda) = page_tables.read(&mut sel_deps);
         for &bid in &bank_ids {
             sel_deps.push((bid, RdgBufferUsage::ComputeStorageRead));
         }
@@ -254,12 +259,12 @@ impl DeformedMegaPool {
         for &sid in &tpl_slab_ids {
             inst_deps.push((sid, RdgBufferUsage::AccelerationInput));
         }
-        inst_deps.push((inst_infos_id, RdgBufferUsage::AccelerationInput));
+        inst_deps.push((inst_infos_id, RdgBufferUsage::AccelerationIndirectInput));
         inst_deps.push((verts_id, RdgBufferUsage::AccelerationInput));
-        inst_deps.push((counters_id, RdgBufferUsage::AccelerationInput));
-        inst_deps.push((clas_imp_id, RdgBufferUsage::ComputeStorageWrite));
-        inst_deps.push((scratch_id, RdgBufferUsage::ComputeStorageWrite));
-        inst_deps.push((tmp_clas_id, RdgBufferUsage::ComputeStorageWrite));
+        inst_deps.push((counters_id, RdgBufferUsage::AccelerationIndirectInput));
+        inst_deps.push((clas_imp_id, RdgBufferUsage::AccelerationOutput));
+        inst_deps.push((scratch_id, RdgBufferUsage::AccelerationScratch));
+        inst_deps.push((tmp_clas_id, RdgBufferUsage::AccelerationOutput));
 
         let inst_cmd = AccelerationBuild::clusters_indirect(NvIndirectBuild {
             limits: inst_limits,
@@ -333,11 +338,11 @@ impl DeformedMegaPool {
             vec![
                 (clas_imp_id, RdgBufferUsage::AccelerationInput),
                 (tmp_clas_id, RdgBufferUsage::AccelerationInput),
-                (blas_infos_id, RdgBufferUsage::AccelerationInput),
-                (counters_id, RdgBufferUsage::AccelerationInput),
-                (blas_imp_id, RdgBufferUsage::ComputeStorageWrite),
-                (scratch_id, RdgBufferUsage::ComputeStorageWrite),
-                (tmp_blas_id, RdgBufferUsage::ComputeStorageWrite),
+                (blas_infos_id, RdgBufferUsage::AccelerationIndirectInput),
+                (counters_id, RdgBufferUsage::AccelerationIndirectInput),
+                (blas_imp_id, RdgBufferUsage::AccelerationOutput),
+                (scratch_id, RdgBufferUsage::AccelerationScratch),
+                (tmp_blas_id, RdgBufferUsage::AccelerationOutput),
             ],
             GpuCommand::acceleration(blas_cmd),
             true,

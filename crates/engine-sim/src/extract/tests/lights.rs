@@ -57,7 +57,7 @@ fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Res
                     prev_foliage_skin_base: None,
                     skin_matrices: vec![],
                     selected_entity: None,
-                extensions: Default::default(),
+                    extensions: Default::default(),
                 },
             )
             .scene
@@ -120,7 +120,6 @@ fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Res
     );
     Ok(())
 }
-
 
 #[test]
 fn snapshot_extensions_dynamic_lights_project_into_scene_lights() -> anyhow::Result<()> {

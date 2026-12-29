@@ -10,9 +10,8 @@ pub(super) fn record(
 ) -> Result<()> {
     let scene = env.gpu_scene;
     let vsm = &ctx.vsm;
-    let vsm_res = ctx.res;
     let fb = env.frame_buffers();
-    let smap_id = (!virtual_pages).then_some(vsm_res.far_map);
+    let smap_id = (!virtual_pages).then_some(ctx.far_map);
     let (pass_name, indirect, visible_key, visible_slots, tri_key, bricks_key, tri, brick) =
         if virtual_pages {
             (
@@ -56,10 +55,24 @@ pub(super) fn record(
     } else {
         None
     };
-    let mut buffer_accesses = vec![(
-        rdg.track_buffer(scene.world.instances_gpu_buf.handle),
-        RdgBufferUsage::GraphicsStorageRead,
-    )];
+    let mut buffer_accesses = Vec::with_capacity(16 + scene.pooled_program_count());
+    buffer_accesses.extend([
+        (
+            rdg.track_buffer(scene.world.instances_gpu_buf.handle),
+            RdgBufferUsage::GraphicsStorageRead,
+        ),
+        (
+            rdg.track_buffer(fb.skins_gpu_buf.handle),
+            RdgBufferUsage::GraphicsStorageRead,
+        ),
+    ]);
+    let clusters_active = scene.clusters_active();
+    if visible.is_some() || clusters_active {
+        buffer_accesses.push((ctx.camera, RdgBufferUsage::GraphicsStorageRead));
+        if virtual_pages {
+            buffer_accesses.push((ctx.frame, RdgBufferUsage::GraphicsStorageRead));
+        }
+    }
     if let Some(vis) = visible {
         buffer_accesses.push((
             rdg.track_buffer(indirect.handle),
@@ -73,14 +86,8 @@ pub(super) fn record(
         RdgBufferUsage::GraphicsStorageRead,
     ));
     let raster = if virtual_pages {
-        buffer_accesses.push((
-            rdg.track_buffer(vsm.mapping_buf.handle),
-            RdgBufferUsage::GraphicsStorageRead,
-        ));
-        buffer_accesses.push((
-            rdg.track_buffer(vsm.depth_buf.handle),
-            RdgBufferUsage::GraphicsStorageReadWrite,
-        ));
+        buffer_accesses.push((ctx.mapping, RdgBufferUsage::GraphicsStorageRead));
+        buffer_accesses.push((ctx.depth, RdgBufferUsage::GraphicsStorageReadWrite));
         VsmRaster {
             frame: fb.vsm_frame_buf.device_address,
             mapping: vsm.mapping_buf.device_address,
@@ -92,7 +99,6 @@ pub(super) fn record(
     let cam_bda = fb.camera_buf.device_address;
     let inst_bda = scene.world.instances_gpu_buf.device_address;
     let skin_bda = fb.skins_gpu_buf.device_address;
-    let dag_active = scene.clusters_active();
     let depth_format = if virtual_pages {
         Format::Undefined
     } else {
@@ -145,12 +151,9 @@ pub(super) fn record(
         })?;
 
     // Append Coarse-LOD Mesh Shader Cluster DAG Shadow Casters!
-    if dag_active && scene.supports_mesh_shader() {
-        let clusters = env.transient_buffer_typed(
-            rdg,
-            tri_key,
-            GpuSceneCache::MAX_SHADOW_CLUSTERS as u64,
-        )?;
+    if clusters_active {
+        let clusters =
+            env.transient_buffer_typed(rdg, tri_key, GpuSceneCache::MAX_SHADOW_CLUSTERS as u64)?;
         let has_voxels = scene.has_voxel_bricks();
         buffer_accesses.extend([
             (

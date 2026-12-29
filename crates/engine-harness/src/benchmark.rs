@@ -53,6 +53,7 @@ pub fn run_benchmark(
     options: BenchmarkOptions,
     stream_report_path: Option<&Path>,
 ) -> Result<()> {
+    anyhow::ensure!(frames > 0, "benchmark requires at least one measured frame");
     let [width, height] = size;
     engine.render_config.page_budgets.shadow_job_limit = options.shadow_limit;
     engine.render_config.gpu_memory_budget_bytes = options.gpu_budget_bytes;
@@ -86,7 +87,7 @@ pub fn run_benchmark(
             &cel,
             [0.0, 0.0],
         );
-        let _ = engine.step_frame(cam, input, false, None, cel.phase)?;
+        engine.step_frame(cam, input, false, None, cel.phase)?;
     }
     engine.flush_gpu()?;
     let warmup_s = t_warm.elapsed().as_secs_f32();
@@ -114,11 +115,11 @@ pub fn run_benchmark(
         .map(|path| stream_report::Report::start(path, &engine.world))
         .transpose()?;
 
-    let t0 = Instant::now();
     let mut render = RenderAccum::default();
     let mut cpu = CpuSimAccum::new(engine, frames);
+    let t0 = Instant::now();
     for f in 0..frames {
-        let progress = f as f32 / frames.max(1) as f32;
+        let progress = f as f32 / frames as f32;
         let cel = clock.publish_daylight(
             &mut engine.sim.world,
             engine.studio.hour_override,

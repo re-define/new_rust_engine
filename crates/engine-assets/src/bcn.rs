@@ -260,56 +260,102 @@ pub fn load_or_compress_texture(
     allow_bc: bool,
     cache_dir: Option<&Path>,
 ) -> anyhow::Result<(CompressedTexture, bool)> {
-    load_texture(tex, usage, allow_bc, cache_dir, false)
+    let layout = TextureLayout::new(tex, usage, allow_bc);
+    let cache = cache_dir.map(|dir| (dir, layout.key(tex)));
+    load_texture(tex, layout, cache, false)
 }
 
-/// Offline cooks verify every detail block, repair corrupt cache hits and
-/// report persistence errors. Interactive registrars may fall back to RAM.
-pub fn bake_texture(
-    tex: &TextureAsset,
+/// One immutable bake item. The baker deduplicates on the exact archive key
+/// before encoding. Keeping the source Arc also pins the keyed pixel revision.
+pub struct TextureBake {
+    tex: Arc<TextureAsset>,
+    layout: TextureLayout,
+    key: u128,
+}
+
+impl TextureBake {
+    pub fn new(tex: Arc<TextureAsset>, usage: TextureUsage, allow_bc: bool) -> Self {
+        let layout = TextureLayout::new(&tex, usage, allow_bc);
+        let key = layout.key(&tex);
+        Self { tex, layout, key }
+    }
+
+    pub fn key(&self) -> u128 {
+        self.key
+    }
+
+    /// Audit all blocks, repair corrupt hits and report persistence errors.
+    pub fn bake(&self, dir: &Path) -> anyhow::Result<bool> {
+        load_texture(&self.tex, self.layout, Some((dir, self.key)), true).map(|(_, hit)| hit)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TextureLayout {
     usage: TextureUsage,
-    allow_bc: bool,
-    dir: &Path,
-) -> anyhow::Result<bool> {
-    load_texture(tex, usage, allow_bc, Some(dir), true).map(|(_, hit)| hit)
+    format: CompressedFormat,
+    gen_mips: bool,
+    use_svt: bool,
+}
+
+impl TextureLayout {
+    fn new(tex: &TextureAsset, usage: TextureUsage, allow_bc: bool) -> Self {
+        let is_lut = usage == TextureUsage::LutPalette;
+        let is_normal = usage == TextureUsage::NormalMap;
+        let is_srgb = usage.is_color() && tex.srgb;
+
+        let use_svt = !is_lut && (tex.width > SVT_TILE_INNER || tex.height > SVT_TILE_INNER);
+        let gen_mips = use_svt || (!is_lut && tex.width >= 8 && tex.height >= 8);
+        let use_bc = allow_bc && gen_mips;
+        let format = if !use_bc {
+            CompressedFormat::Rgba8Unorm
+        } else if is_normal {
+            CompressedFormat::Bc5Unorm
+        } else if is_srgb {
+            CompressedFormat::Bc7Srgb
+        } else {
+            CompressedFormat::Bc7Unorm
+        };
+        Self {
+            usage,
+            format,
+            gen_mips,
+            use_svt,
+        }
+    }
+
+    fn key(self, tex: &TextureAsset) -> u128 {
+        compute_texture_hash(tex, self.format, self.gen_mips, self.use_svt, self.usage)
+    }
 }
 
 fn load_texture(
     tex: &TextureAsset,
-    usage: TextureUsage,
-    allow_bc: bool,
-    cache_dir: Option<&Path>,
+    layout: TextureLayout,
+    cache: Option<(&Path, u128)>,
     audit: bool,
 ) -> anyhow::Result<(CompressedTexture, bool)> {
+    let pixels = u64::from(tex.width) * u64::from(tex.height);
     anyhow::ensure!(
-        tex.width > 0 && tex.height > 0,
-        "texture {} has zero extent",
-        tex.name
+        pixels > 0 && pixels.checked_mul(4) == Some(tex.rgba8.len() as u64),
+        "texture {} expected {}x{} RGBA8, received {} bytes",
+        tex.name,
+        tex.width,
+        tex.height,
+        tex.rgba8.len()
     );
-    let is_lut = usage == TextureUsage::LutPalette;
-    let is_normal = usage == TextureUsage::NormalMap;
+    let TextureLayout {
+        usage,
+        format,
+        gen_mips,
+        use_svt,
+    } = layout;
     let is_srgb = usage.is_color() && tex.srgb;
-
-    let use_svt = !is_lut && (tex.width > SVT_TILE_INNER || tex.height > SVT_TILE_INNER);
     // Even a one-pixel strip occupies full bordered tiles in a format-specific pool.
     let tiled_layout = use_svt
         .then(|| SvtMipDesc::pyramid(tex.width, tex.height))
         .transpose()?;
-    let gen_mips = use_svt || (!is_lut && tex.width >= 8 && tex.height >= 8);
-    let use_bc = allow_bc && gen_mips;
-    let format = if !use_bc {
-        CompressedFormat::Rgba8Unorm
-    } else if is_normal {
-        CompressedFormat::Bc5Unorm
-    } else if is_srgb {
-        CompressedFormat::Bc7Srgb
-    } else {
-        CompressedFormat::Bc7Unorm
-    };
-    let cache = cache_dir.map(|dir| {
-        let key = compute_texture_hash(tex, format, gen_mips, use_svt, usage);
-        (dir.join(format!("vtex_{key:032x}.vtex")), key)
-    });
+    let cache = cache.map(|(dir, key)| (dir.join(format!("vtex_{key:032x}.vtex")), key));
     let open = |path: &Path, key| {
         archive::open(
             path,
@@ -330,69 +376,6 @@ fn load_texture(
         mip::build(&tex.rgba8, tex.width, tex.height, is_srgb, usage, gen_mips);
 
     let mut compressed = if let Some(svt_mips) = &tiled_layout {
-        let mut tile_jobs = Vec::new();
-        for (mip, m) in svt_mips.iter().enumerate() {
-            for y in 0..m.tiles_y {
-                for x in 0..m.tiles_x {
-                    tile_jobs.push((mip, x, y));
-                }
-            }
-        }
-        let total_tiles = tile_jobs.len();
-        let tile_byte_size = format.svt_tile_bytes();
-        let mut tile_data = vec![0u8; total_tiles * tile_byte_size];
-
-        // Parallelize BC7/BC5 tile encoding across available CPU threads when invoked directly;
-        // when `audit == true` (offline `engine-baker`), the caller already saturates `WorkerPool`
-        // across textures so run single-threaded per texture to avoid N×N thread oversubscription!
-        let threads = if audit {
-            1
-        } else {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(total_tiles.max(1))
-        };
-        let encode_range = |start_tile: usize, out_chunk: &mut [u8]| {
-            let count = out_chunk.len() / tile_byte_size;
-            let mut scratch =
-                vec![0u8; (SVT_TILE_STRIDE as usize) * (SVT_TILE_STRIDE as usize) * 4];
-            for local_i in 0..count {
-                let (mip_idx, tx, ty) = tile_jobs[start_tile + local_i];
-                let (mw, mh, ref mip_buf) = rgba_mips[mip_idx];
-                extract_bordered_mip_tile(mip_buf, mw, mh, tx, ty, &mut scratch);
-                let dst = &mut out_chunk
-                    [local_i * tile_byte_size..(local_i + 1) * tile_byte_size];
-                match format {
-                    CompressedFormat::Rgba8Unorm => dst.copy_from_slice(&scratch),
-                    CompressedFormat::Bc7Srgb | CompressedFormat::Bc7Unorm => {
-                        let enc =
-                            compress_rgba8_to_bc7(&scratch, SVT_TILE_STRIDE, SVT_TILE_STRIDE);
-                        dst.copy_from_slice(&enc);
-                    }
-                    CompressedFormat::Bc5Unorm => {
-                        let enc =
-                            compress_rgba8_to_bc5(&scratch, SVT_TILE_STRIDE, SVT_TILE_STRIDE);
-                        dst.copy_from_slice(&enc);
-                    }
-                }
-            }
-        };
-        if threads <= 1 {
-            encode_range(0, &mut tile_data);
-        } else {
-            let chunk_tiles = total_tiles.div_ceil(threads).max(1);
-            std::thread::scope(|s| {
-                for (chunk_idx, out_chunk) in tile_data
-                    .chunks_mut(chunk_tiles * tile_byte_size)
-                    .enumerate()
-                {
-                    let start_tile = chunk_idx * chunk_tiles;
-                    s.spawn(move || encode_range(start_tile, out_chunk));
-                }
-            });
-        }
-
         CompressedTexture {
             response,
             format,
@@ -400,13 +383,7 @@ fn load_texture(
             height: tex.height,
             mips: Vec::new(),
             data: Vec::new(),
-            tiled_svt: Some(SvtTiledData {
-                mips: svt_mips.clone(),
-                tile_byte_size: tile_byte_size as u32,
-                total_tiles: total_tiles as u32,
-                payload: tile_data,
-                directory: None,
-            }),
+            tiled_svt: Some(encode_tiles(svt_mips, &rgba_mips, format, audit)),
         }
     } else {
         let mut data = Vec::new();
@@ -455,6 +432,80 @@ fn load_texture(
         }
     }
     Ok((compressed, false))
+}
+
+fn encode_tiles(
+    svt_mips: &[SvtMipDesc],
+    rgba_mips: &[(u32, u32, Vec<u8>)],
+    format: CompressedFormat,
+    audit: bool,
+) -> SvtTiledData {
+    let mut tile_jobs = Vec::new();
+    for (mip, m) in svt_mips.iter().enumerate() {
+        for y in 0..m.tiles_y {
+            for x in 0..m.tiles_x {
+                tile_jobs.push((mip, x, y));
+            }
+        }
+    }
+    let total_tiles = tile_jobs.len();
+    let tile_byte_size = format.svt_tile_bytes();
+    let mut tile_data = vec![0u8; total_tiles * tile_byte_size];
+
+    // Parallelize BC7/BC5 tile encoding across available CPU threads when invoked directly;
+    // when `audit == true` (offline `engine-baker`), the caller already saturates `WorkerPool`
+    // across textures so run single-threaded per texture to avoid N×N thread oversubscription!
+    let threads = if audit {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(total_tiles.max(1))
+    };
+    let encode_range = |start_tile: usize, out_chunk: &mut [u8]| {
+        let count = out_chunk.len() / tile_byte_size;
+        let mut scratch = vec![0u8; (SVT_TILE_STRIDE as usize) * (SVT_TILE_STRIDE as usize) * 4];
+        for local_i in 0..count {
+            let (mip_idx, tx, ty) = tile_jobs[start_tile + local_i];
+            let (mw, mh, ref mip_buf) = rgba_mips[mip_idx];
+            extract_bordered_mip_tile(mip_buf, mw, mh, tx, ty, &mut scratch);
+            let dst = &mut out_chunk[local_i * tile_byte_size..(local_i + 1) * tile_byte_size];
+            match format {
+                CompressedFormat::Rgba8Unorm => dst.copy_from_slice(&scratch),
+                CompressedFormat::Bc7Srgb | CompressedFormat::Bc7Unorm => {
+                    let enc = compress_rgba8_to_bc7(&scratch, SVT_TILE_STRIDE, SVT_TILE_STRIDE);
+                    dst.copy_from_slice(&enc);
+                }
+                CompressedFormat::Bc5Unorm => {
+                    let enc = compress_rgba8_to_bc5(&scratch, SVT_TILE_STRIDE, SVT_TILE_STRIDE);
+                    dst.copy_from_slice(&enc);
+                }
+            }
+        }
+    };
+    if threads <= 1 {
+        encode_range(0, &mut tile_data);
+    } else {
+        let chunk_tiles = total_tiles.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (chunk_idx, out_chunk) in tile_data
+                .chunks_mut(chunk_tiles * tile_byte_size)
+                .enumerate()
+            {
+                let start_tile = chunk_idx * chunk_tiles;
+                s.spawn(move || encode_range(start_tile, out_chunk));
+            }
+        });
+    }
+
+    SvtTiledData {
+        mips: svt_mips.to_vec(),
+        tile_byte_size: tile_byte_size as u32,
+        total_tiles: total_tiles as u32,
+        payload: tile_data,
+        directory: None,
+    }
 }
 
 fn compute_texture_hash(

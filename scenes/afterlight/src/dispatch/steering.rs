@@ -5,8 +5,7 @@ use crate::traffic::{
     CROSSWALK_OFFSET_M, Dir, PedSignal, junction_xz, pedestrian_can_start_crossing,
     pedestrian_signal,
 };
-use engine_core::EntityId;
-use engine_mover::MoverInputCmd;
+use engine_sim::authoring::{EntityId, MoverInputCmd};
 use engine_sim::{AgentBehavior, AgentMotion, AgentUpdate};
 use glam::{DVec3, Vec2, Vec3};
 
@@ -191,10 +190,8 @@ impl UrbanPedestrian {
         }
         let cross_ns_road = !cross_dir.is_ns();
         let sig = pedestrian_signal(at.0, at.1, cross_ns_road, now);
-        let hurry = sig != PedSignal::Walk
-            || urgency > 0.15
-            || self.is_jogger
-            || self.stuck_s > 0.8;
+        let hurry =
+            sig != PedSignal::Walk || urgency > 0.15 || self.is_jogger || self.stuck_s > 0.8;
         let steered = (base_dir + avoid * 0.35).normalize_or_zero();
         let intent = Vec3::new(steered.x, 0.0, steered.y);
         let active_speed = if hurry {

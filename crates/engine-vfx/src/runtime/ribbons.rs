@@ -1,11 +1,11 @@
 //! Ribbon trail sampling, attached weapon trails, Catmull-Rom tessellation, and jagged lightning arcs.
 
+use super::VfxWorld;
 use super::compile::{catmull_rom, hash_signed, lerp4};
 use super::types::{
     LiveLightningArc, RibbonSample, RibbonTrail, VfxAttachedRibbon, VfxLightningEvent,
     VfxRibbonStyle,
 };
-use super::VfxWorld;
 use crate::gpu_types::{GPU_VFX_MAX_RIBBON_QUADS, GpuVfxRibbonQuad, VfxFramePacket};
 use engine_core::EntityId;
 use glam::{DVec3, Quat};
@@ -233,19 +233,14 @@ impl VfxWorld {
                             base1.z as f32,
                             trail.noise_erosion,
                         ],
-                        p3_scroll: [
-                            tip1.x as f32,
-                            tip1.y as f32,
-                            tip1.z as f32,
-                            trail.uv_scroll,
-                        ],
+                        p3_scroll: [tip1.x as f32, tip1.y as f32, tip1.z as f32, trail.uv_scroll],
                         color0: c0,
                         color1: c1,
                         params: [
                             trail.style as u32 as f32,
                             trail.soft_fade_m,
                             trail.core_boost,
-                            self.clock_s,
+                            packet.time_s,
                         ],
                     });
                 }
@@ -301,7 +296,7 @@ impl VfxWorld {
                         VfxRibbonStyle::LightningArc as u32 as f32,
                         0.08,
                         3.5,
-                        self.clock_s + (arc.seed & 255) as f32 * 0.1,
+                        packet.time_s + (arc.seed & 255) as f32 * 0.1,
                     ],
                 });
             }

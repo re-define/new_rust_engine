@@ -7,6 +7,8 @@ struct RvtSurfaceSample {
     float3 normal;
     float  roughness;
     float  metallic;
+    float  coatCoverage;
+    float  paletteMask;
     bool   valid;
 };
 
@@ -16,6 +18,23 @@ struct RvtHeightSample {
     float cavity_ao;
     bool  valid;
 };
+
+// Color.a is UNORM8. Zero clears the tile, [128, 255] carries a valid writer's
+// static palette coating mask. Filtering into an empty texel can only reduce it.
+float rvtSurfaceAlpha(float valid, float coatMask) {
+    return valid * (128.0 + 127.0 * saturate(coatMask)) * (1.0 / 255.0);
+}
+
+// The matrix acts on linear dry reflectance. Never grade the snow on top.
+float3 gradeGroundPalette(float3 dry, float weight, GpuWorldSurfaceParams ws) {
+    if (weight <= 0.0) return dry;
+    float3 graded = float3(dot(ws.palette_r, dry), dot(ws.palette_g, dry), dot(ws.palette_b, dry));
+    return saturate(lerp(dry, graded, weight));
+}
+
+float4 coatPaletteSurface(float4 dry, float coverage, GpuWorldSurfaceParams ws) {
+    return lerp(dry, ws.coat_tint_rough, 0.94 * coverage);
+}
 
 float3 rvtDecodeOctNormal01(float2 enc) {
     float2 f = enc * 2.0 - 1.0;
@@ -80,6 +99,7 @@ bool rvtResolvePhysicalUv(
 RvtSurfaceSample rvtSampleSurface<let EMIT_FEEDBACK:bool>(
     GpuCamera cam,
     GpuVisFrameDesc vf,
+    GpuWorldSurfaceParams ws,
     float2 world_xz,
     float2 ddx_xz,
     float2 ddy_xz,
@@ -136,9 +156,13 @@ RvtSurfaceSample rvtSampleSurface<let EMIT_FEEDBACK:bool>(
     float4 nrm_rm = gTextures[vol.atlas_slots_flags.y].SampleGrad(
         gSamplers[2], phys_uv, phys_ddx, phys_ddy
     );
-    o.albedo = srgbToLinear(col_srgb.rgb);
+    o.paletteMask = saturate((col_srgb.a * 255.0 - 128.0) * (1.0 / 127.0));
+    o.coatCoverage = o.paletteMask * saturate(ws.coat_altitude.z);
+    float3 dry = gradeGroundPalette(srgbToLinear(col_srgb.rgb), o.paletteMask * saturate(ws.palette_weight), ws);
+    float4 surface = coatPaletteSurface(float4(dry, nrm_rm.z), o.coatCoverage, ws);
+    o.albedo = surface.rgb;
     o.normal = rvtDecodeOctNormal01(nrm_rm.xy);
-    o.roughness = clamp(nrm_rm.z, 0.06, 0.99);
+    o.roughness = clamp(surface.w, 0.06, 0.99);
     o.metallic = saturate(nrm_rm.w);
     o.valid = true;
     return o;

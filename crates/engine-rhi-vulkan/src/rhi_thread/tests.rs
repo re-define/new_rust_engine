@@ -1,8 +1,7 @@
 use super::*;
 use crate::commands::{
     BarrierPlan, CompiledPassSubmit, DynamicAttachmentDesc, DynamicRenderingPassDesc,
-    ImageBarrierDesc, RhiQueueKind, RhiSubmitBatch, SecondaryRecorder, StagingCopyCmd,
-    WorkerCommandPools,
+    ImageBarrierDesc, RhiQueueKind, RhiSubmitBatch, SecondaryRecorder, WorkerCommandPools,
 };
 use crate::resources::{GpuBuffer, GpuImage, StagingRingBuffer};
 use crate::{
@@ -11,17 +10,46 @@ use crate::{
 };
 
 #[test]
+fn staging_reclaims_only_submitted_ranges_and_aligns_physical_wraps() -> Result<()> {
+    let device = VulkanDevice::new(false)?;
+    let mut ring = StagingRingBuffer::new(device, 130)?;
+    ring.allocate_and_write(&[1; 32], 16)?.unwrap();
+    ring.mark_submitted(1);
+    ring.allocate_and_write(&[2; 32], 16)?.unwrap();
+    ring.mark_submitted(1);
+    ring.allocate_and_write(&[3; 48], 16)?.unwrap();
+    ring.mark_submitted(2);
+    ring.reclaim(1);
+    assert_eq!(ring.available_bytes(), 82);
+    assert!(ring.allocate_and_write(&[4; 65], 16)?.is_none());
+    assert_eq!(ring.allocate_and_write(&[4; 32], 16)?.unwrap().offset, 0);
+    assert_eq!(ring.allocate_and_write(&[5; 32], 32)?.unwrap().offset, 32);
+    assert_eq!(ring.available_bytes(), 0);
+    assert_eq!(&ring.buffer.read_mapped()?[64..112], &[3; 48]);
+    ring.mark_submitted(3);
+    ring.reclaim(3);
+    assert_eq!(ring.allocate_and_write(&[6; 130], 16)?.unwrap().offset, 0);
+    assert_eq!(ring.available_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn vulkan_m1_secondary_cmdbuf_and_transfer_on_rhi_thread() {
     let device = VulkanDevice::new(false).expect("create Vulkan 1.3 device");
     let bindless = BindlessHeap::new(Arc::clone(&device)).expect("create bindless heap");
     let deletions = Arc::new(DeferredDeletionQueue::default());
     let pools = WorkerCommandPools::new(Arc::clone(&device), 4, device.queues.graphics)
         .expect("create worker command pools");
-    let rhi = RhiThread::spawn(Arc::clone(&device), Arc::clone(&bindless), deletions, None)
-        .expect("spawn RHI thread");
+    let rhi = RhiThread::spawn(
+        Arc::clone(&device),
+        Arc::clone(&bindless),
+        Arc::clone(&deletions),
+        None,
+    )
+    .expect("spawn RHI thread");
 
     // Test Dedicated Transfer Queue via StagingRingBuffer
-    let mut staging = StagingRingBuffer::new(Arc::clone(&device), 1024 * 1024).unwrap();
+    let mut staging = StagingRingBuffer::new(Arc::clone(&device), 65536).unwrap();
     let dst_buf = GpuBuffer::new(
         Arc::clone(&device),
         MemoryClass::Compute,
@@ -32,7 +60,34 @@ fn vulkan_m1_secondary_cmdbuf_and_transfer_on_rhi_thread() {
     )
     .unwrap();
     let page = vec![0xABu8; 65536];
-    let alloc = staging.allocate_and_write(&page, 64).unwrap().unwrap();
+    // Require a second copy on a full ring. The spill source must remain
+    // readable until the graphics submission retires the transfer.
+    let spill_dst = GpuBuffer::new(
+        Arc::clone(&device),
+        MemoryClass::Readback,
+        "test-spill-dst",
+        16,
+        BufferUsage::TRANSFER_DST,
+        MemoryLocation::GpuToCpu,
+    )
+    .unwrap();
+    let mut transfer_copies = Vec::new();
+    staging
+        .stage_required(dst_buf.handle, &page, 1, &deletions, &mut transfer_copies)
+        .unwrap();
+    staging
+        .stage_required(
+            spill_dst.handle,
+            &[0x5a; 16],
+            1,
+            &deletions,
+            &mut transfer_copies,
+        )
+        .unwrap();
+    assert_eq!(transfer_copies[0].src_buffer, staging.buffer.handle);
+    assert_ne!(transfer_copies[1].src_buffer, staging.buffer.handle);
+    assert_eq!(deletions.collect(0), 0);
+    assert_eq!(deletions.stats().pending, 1);
 
     // Test Dynamic Rendering + Worker Secondary Command Buffer + CopyImageToBuffer readback
     let img = GpuImage::new_2d(
@@ -76,13 +131,7 @@ fn vulkan_m1_secondary_cmdbuf_and_transfer_on_rhi_thread() {
     let packet = RhiFramePacket {
         resources: None,
         frame_index: 1,
-        transfer_copies: vec![StagingCopyCmd {
-            src_buffer: alloc.buffer,
-            src_offset: alloc.offset,
-            dst_buffer: dst_buf.handle,
-            dst_offset: 0,
-            size: alloc.size,
-        }],
+        transfer_copies,
         image_copies: vec![],
         batches: vec![RhiSubmitBatch {
             queue: RhiQueueKind::Graphics,
@@ -174,7 +223,8 @@ fn vulkan_m1_secondary_cmdbuf_and_transfer_on_rhi_thread() {
         );
     }
     assert_eq!(stats.secondary_cmdbufs_executed, 1);
-    assert_eq!(stats.transfer_copies_executed, 1);
+    assert_eq!(stats.transfer_copies_executed, 2);
+    assert_eq!(spill_dst.read_mapped().unwrap(), &[0x5a; 16]);
     let px = readback.read_mapped().unwrap();
     // [0.25, 0.5, 0.75, 1.0] -> approx [64, 128, 191, 255]
     assert!((px[0] as i32 - 64).abs() <= 2);

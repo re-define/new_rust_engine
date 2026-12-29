@@ -48,6 +48,12 @@ pub struct GpuStylizedParams {
 }
 const _: () = assert!(std::mem::size_of::<GpuStylizedParams>() == 112);
 
+impl GpuStylizedParams {
+    pub fn penumbra_enabled(&self) -> bool {
+        self.penumbra_params[0] > 0.001
+    }
+}
+
 impl Default for GpuStylizedParams {
     fn default() -> Self {
         Self {

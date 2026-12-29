@@ -1,74 +1,453 @@
 use super::*;
+use crate::ray_scene::{deformed_mega::WindRequests, static_emit::StaticEmitCache};
+use engine_assets::{FAST_GEO_PAGE_BIT, GeometryMode, StaticFrame, StaticRow};
+use engine_core::AssetId;
+use std::collections::HashMap;
 
-    fn patch(slot: u32, blas: u64) -> RayPatch {
-        RayPatch {
-            inst: RayInstance {
-                transform: [0.0; 12],
-                id_and_mask: slot | (3u32 << 24),
-                flags: 0,
-                blas,
-            },
-            bind: Binding {
-                batch: blas,
-                material: 1,
-                tint: 0,
-            },
-        }
-    }
+fn wind_page(
+    id: u32,
+    mesh: AssetId,
+    origin: DVec3,
+    mode: GeometryMode,
+    xs: &[f32],
+) -> Arc<StaticPage> {
+    let cube = engine_assets::primitives::unit_cube();
+    Arc::new(StaticPage {
+        id,
+        origin,
+        mesh,
+        material: AssetId(7),
+        policy: engine_assets::ClusterGeometryComponent {
+            mode,
+            ..Default::default()
+        },
+        tint: 0,
+        wind: true,
+        cast_shadow: true,
+        far_shadow: false,
+        horizon: false,
+        rows: xs
+            .iter()
+            .map(|&x| {
+                StaticRow::from_model(Mat4::from_translation(glam::Vec3::X * x), &cube, 1., 0)
+            })
+            .collect(),
+        sources: Box::default(),
+        original_rows: xs.len() as u32,
+        center: origin,
+        radius: xs.iter().copied().map(f32::abs).fold(0., f32::max) + 1.,
+        max_scale: 1.,
+    })
+}
 
-    #[test]
-    fn ray_slot_ops_deduplicate_patches_and_prevent_clear_from_wiping_reused_slots() {
-        let mut pool = PersistentRayPool::default();
+#[test]
+fn fast_geo_id_reuse_removes_stale_blas_until_replacement_is_ready() -> Result<()> {
+    let page = |mesh| {
+        wind_page(
+            FAST_GEO_PAGE_BIT | 5,
+            mesh,
+            DVec3::ZERO,
+            GeometryMode::Auto,
+            &[0.],
+        )
+    };
+    let mut cache = StaticEmitCache::default();
+    let mut pool = PersistentRayPool::default();
+    let old = AssetId(1);
+    let new = AssetId(2);
+    let pose = HashMap::from([(
+        (old, 0),
+        Blas {
+            address: 0xb0,
+            data: 1,
+        },
+    )]);
+    let mut bottom = HashMap::from([(
+        old,
+        Blas {
+            address: 0xa0,
+            data: 2,
+        },
+    )]);
+    let mut frame = StaticFrame {
+        fast_geo_pages: vec![page(old)],
+        ..Default::default()
+    };
+    let mut sync = |pool: &mut PersistentRayPool,
+                    frame: &StaticFrame,
+                    bottom: &HashMap<_, _>,
+                    epoch|
+     -> Result<(bool, u32)> {
+        let base = pool.collect_static_wind(
+            frame,
+            Some((0, 0)),
+            DVec3::ZERO,
+            &mut WindRequests::default(),
+        );
         pool.begin_frame(DVec3::ZERO);
-
-        // Case 1: Wind restore followed by same-frame wind override on slot 10 -> 1 patch (pose).
-        pool.push_patch(patch(10, 0x1000));
-        pool.push_patch(patch(10, 0x2000));
-
-        // Case 2: Wind restore followed by eviction (not reused) on slot 11 -> cleared, not patched.
-        pool.push_patch(patch(11, 0x1100));
-        pool.push_clear(11);
-
-        // Case 3: Eviction followed by same-frame reuse on slot 12 -> patched with new BLAS, NOT cleared.
-        pool.push_clear(12);
-        pool.push_patch(patch(12, 0x1200));
-
-        // Case 4: Wind restore -> eviction -> same-frame reuse on slot 13 -> patched with new BLAS only.
-        pool.push_patch(patch(13, 0x1300));
-        pool.push_clear(13);
-        pool.push_patch(patch(13, 0x2300));
-
+        let changes = pool.sync_static_pages(
+            frame,
+            bottom,
+            &pose,
+            base,
+            &|_| RayMaterial::default(),
+            0,
+            epoch,
+            &mut cache,
+        )?;
         pool.finalize_slot_ops();
+        Ok(changes)
+    };
+    assert_eq!(sync(&mut pool, &frame, &bottom, 1)?, (true, 1));
+    assert_eq!(pool.patches[0].inst.blas, 0xb0);
+    frame.fast_geo_pages[0] = page(new);
+    assert_eq!(sync(&mut pool, &frame, &bottom, 2)?, (true, 0));
+    assert!(pool.residents.is_empty() && pool.patches.is_empty());
+    assert_eq!(pool.clear_slots, [RAY_DYN_RESERVED as u32]);
+    bottom.insert(
+        new,
+        Blas {
+            address: 0xc0,
+            data: 3,
+        },
+    );
+    assert_eq!(sync(&mut pool, &frame, &bottom, 3)?, (true, 0));
+    assert_eq!(pool.patches[0].inst.blas, 0xc0);
+    assert_eq!(pool.static_high_water, RAY_DYN_RESERVED + 1);
+    assert_eq!(sync(&mut pool, &frame, &bottom, 4)?, (false, 0));
+    assert!(pool.patches.is_empty());
+    pool.invalidate_all();
+    bottom.clear();
+    assert_eq!(sync(&mut pool, &frame, &bottom, 5)?, (true, 0));
+    assert_eq!(pool.clear_slots, [RAY_DYN_RESERVED as u32]);
+    Ok(())
+}
 
-        assert_eq!(pool.clear_slots, vec![11]);
-        let mut got: Vec<(u32, u64)> = pool
+#[test]
+fn dag_retirement_rebinds_an_unchanged_page_even_when_the_mesh_remains_active() -> Result<()> {
+    use crate::ray_scene::{RayScene, dag_blas::DagBlasPool};
+    use engine_rhi_vulkan::DeferredDeletionQueue;
+
+    let id = AssetId(11);
+    let frame = StaticFrame {
+        pages: vec![wind_page(
+            0,
+            id,
+            DVec3::ZERO,
+            GeometryMode::Traditional,
+            &[0.],
+        )],
+        ..Default::default()
+    };
+    let mut scene = RayScene::default();
+    let sync = |scene: &mut RayScene, epoch| -> Result<bool> {
+        scene.persistent.begin_frame(DVec3::ZERO);
+        let (changed, _) = scene.persistent.sync_static_pages(
+            &frame,
+            &scene.bottom,
+            &HashMap::new(),
+            None,
+            &|_| RayMaterial::default(),
+            0,
+            epoch,
+            &mut scene.static_emit_cache,
+        )?;
+        scene.persistent.finalize_slot_ops();
+        Ok(changed)
+    };
+    let old = Blas {
+        address: DagBlasPool::encode_indirect_blas(3),
+        data: 0,
+    };
+    scene.bottom.insert(id, old);
+    scene.touched.insert(id, scene.epoch);
+    assert!(sync(&mut scene, 1)?);
+    assert!(!sync(&mut scene, 2)?);
+
+    // The raster DAG expires before the traditional page referencing the same asset.
+    let deferred = DeferredDeletionQueue::default();
+    scene.last_tlas_slot = Some(0);
+    scene.invalidate_mesh_binding(id);
+    scene.unregister_dag_asset(3, 7, &deferred);
+    scene.retire_meshes(false, &Default::default(), 5, 7, &deferred);
+    assert!(scene.touched.contains_key(&id));
+    assert!(!scene.has_static_blas(id));
+    assert!(scene.last_tlas_slot.is_none());
+    scene.bottom.insert(AssetId(12), old);
+    scene.bottom.insert(
+        id,
+        Blas {
+            address: 0xc0,
+            data: 1,
+        },
+    );
+    assert!(sync(&mut scene, 3)?);
+    assert_eq!(scene.persistent.patches[0].inst.blas, 0xc0);
+    assert!(!sync(&mut scene, 4)?);
+    Ok(())
+}
+
+#[test]
+fn shared_wind_pose_only_patches_near_cluster_rows_and_restores_departures() -> Result<()> {
+    let origin = DVec3::new(1_000_000_000.125, 0., 0.);
+    let mesh = AssetId(11);
+    // All rows share one wind phase. Slot 2 lies exactly on the outer boundary,
+    // slot 5 is indexed, and slots 6 and 7 belong to the FastGeo ID space.
+    let frame = StaticFrame {
+        pages: vec![
+            wind_page(
+                0,
+                mesh,
+                origin,
+                GeometryMode::Auto,
+                &[30., 2., 22., 4., -36.],
+            ),
+            wind_page(1, mesh, origin, GeometryMode::Traditional, &[0.]),
+        ],
+        fast_geo_pages: vec![wind_page(
+            FAST_GEO_PAGE_BIT,
+            mesh,
+            origin,
+            GeometryMode::ClusterLod,
+            &[0., 32.],
+        )],
+        ..Default::default()
+    };
+    let mut pool = PersistentRayPool::default();
+    let mut cache = StaticEmitCache::default();
+    let bottom = HashMap::from([(
+        mesh,
+        Blas {
+            address: 10,
+            data: 20,
+        },
+    )]);
+    let poses = HashMap::from([(
+        (mesh, 3),
+        Blas {
+            address: 11,
+            data: 21,
+        },
+    )]);
+    let mut sync = |epoch, x, enabled: bool| -> Result<Vec<(usize, u64)>> {
+        let base = pool.collect_static_wind(
+            &frame,
+            enabled.then_some((3, 5)),
+            origin + DVec3::X * x,
+            &mut WindRequests::default(),
+        );
+        pool.begin_frame(origin);
+        let changes = pool.sync_static_pages(
+            &frame,
+            &bottom,
+            &poses,
+            base,
+            &|_| RayMaterial::default(),
+            0,
+            epoch,
+            &mut cache,
+        )?;
+        pool.finalize_slot_ops();
+        assert_eq!(changes, (epoch == 1, if enabled { 3 } else { 0 }));
+        assert!(pool.clear_slots.is_empty());
+        assert_eq!(pool.static_high_water, RAY_DYN_RESERVED + 8);
+        let mut patches = pool
             .patches
             .iter()
-            .map(|p| (p.inst.id_and_mask & 0x00FF_FFFF, p.inst.blas))
-            .collect();
-        got.sort_unstable();
-        assert_eq!(got, vec![(10, 0x2000), (12, 0x1200), (13, 0x2300)]);
-    }
+            .map(|p| {
+                let slot = (p.inst.id_and_mask & 0x00ff_ffff) as usize - RAY_DYN_RESERVED;
+                assert_eq!(p.bind.batch, p.inst.blas + 10);
+                (slot, p.inst.blas)
+            })
+            .collect::<Vec<_>>();
+        patches.sort_unstable();
+        Ok(patches)
+    };
+    assert_eq!(
+        sync(1, 0., true)?,
+        [
+            (0, 10),
+            (1, 11),
+            (2, 10),
+            (3, 11),
+            (4, 10),
+            (5, 10),
+            (6, 11),
+            (7, 10)
+        ]
+    );
+    assert_eq!(
+        sync(2, 32., true)?,
+        [(0, 11), (1, 10), (2, 11), (3, 10), (6, 10), (7, 11)]
+    );
+    assert_eq!(sync(3, 32., true)?, [(0, 11), (2, 11), (7, 11)]);
+    assert_eq!(sync(4, 32., false)?, [(0, 10), (2, 10), (7, 10)]);
+    assert!(sync(5, 32., false)?.is_empty());
+    Ok(())
+}
 
-    #[test]
-    fn dynamic_overflow_is_counted_and_static_budget_remains_ample() {
-        let mut pool = PersistentRayPool::default();
-        pool.begin_frame(DVec3::ZERO);
-        let blas = Blas {
-            address: 0x1000,
-            data: 0x2000,
-        };
-        let surf = Surface {
-            material: RayMaterial::default(),
+fn patch(slot: u32, blas: u64) -> RayPatch {
+    RayPatch {
+        inst: RayInstance {
+            transform: [0.0; 12],
+            id_and_mask: slot | (3u32 << 24),
+            flags: 0,
+            blas,
+        },
+        bind: Binding {
+            batch: blas,
+            material: 1,
             tint: 0,
-            casts: true,
-        };
-        for _ in 0..(RAY_DYN_RESERVED + 5) {
-            pool.emit_dynamic(Mat4::IDENTITY, blas, surf);
-        }
-        assert_eq!(
-            pool.dyn_stats(),
-            [RAY_DYN_RESERVED as u32, RAY_DYN_RESERVED as u32, 5]
-        );
-        const { assert!(MAX_RAY_INSTANCES - RAY_DYN_RESERVED >= 65_536) };
+        },
     }
+}
+
+#[test]
+fn ray_slot_ops_deduplicate_patches_and_prevent_clear_from_wiping_reused_slots() {
+    let mut pool = PersistentRayPool::default();
+    pool.begin_frame(DVec3::ZERO);
+
+    // Case 1: Wind restore followed by same-frame wind override on slot 10 -> 1 patch (pose).
+    pool.push_patch(patch(10, 0x1000));
+    pool.push_patch(patch(10, 0x2000));
+
+    // Case 2: Wind restore followed by eviction (not reused) on slot 11 -> cleared, not patched.
+    pool.push_patch(patch(11, 0x1100));
+    pool.push_clear(11);
+
+    // Case 3: Eviction followed by same-frame reuse on slot 12 -> patched with new BLAS, NOT cleared.
+    pool.push_clear(12);
+    pool.push_patch(patch(12, 0x1200));
+
+    // Case 4: Wind restore -> eviction -> same-frame reuse on slot 13 -> patched with new BLAS only.
+    pool.push_patch(patch(13, 0x1300));
+    pool.push_clear(13);
+    pool.push_patch(patch(13, 0x2300));
+
+    pool.finalize_slot_ops();
+
+    assert_eq!(pool.clear_slots, vec![11]);
+    let mut got: Vec<(u32, u64)> = pool
+        .patches
+        .iter()
+        .map(|p| (p.inst.id_and_mask & 0x00FF_FFFF, p.inst.blas))
+        .collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![(10, 0x2000), (12, 0x1200), (13, 0x2300)]);
+}
+
+#[test]
+fn dense_static_cut_reuses_fragmented_slots_and_rejects_overflow_before_mutation() -> Result<()> {
+    let mesh = AssetId(3);
+    let dense = |id, rows| {
+        let mut page = wind_page(id, mesh, DVec3::ZERO, GeometryMode::Auto, &[0.]);
+        let p = Arc::get_mut(&mut page).unwrap();
+        p.rows = vec![p.rows[0]; rows].into_boxed_slice();
+        p.original_rows = rows as u32;
+        page
+    };
+    let mut frame = StaticFrame {
+        pages: vec![dense(0, 4), dense(1, RAY_STATIC_CAPACITY - 5)],
+        ..Default::default()
+    };
+    let mut pool = PersistentRayPool::default();
+    let mut cache = StaticEmitCache::default();
+    let blas = Blas {
+        address: 10,
+        data: 20,
+    };
+    let bottom = HashMap::from([(mesh, blas)]);
+    let mut sync = |pool: &mut PersistentRayPool, frame: &StaticFrame, epoch| -> Result<bool> {
+        pool.begin_frame(DVec3::ZERO);
+        pool.emit_dynamic(
+            Mat4::IDENTITY,
+            blas,
+            Surface {
+                material: RayMaterial::default(),
+                tint: 0,
+                casts: true,
+            },
+        );
+        let (changed, _) = pool.sync_static_pages(
+            frame,
+            &bottom,
+            &HashMap::new(),
+            None,
+            &|_| RayMaterial::default(),
+            0,
+            epoch,
+            &mut cache,
+        )?;
+        pool.finalize_slot_ops();
+        Ok(changed)
+    };
+
+    // All static rows occupy the same spatial partition. Its bound must fit the full cut.
+    assert!(sync(&mut pool, &frame, 1)?);
+    assert_eq!(pool.patches.len(), RAY_STATIC_CAPACITY);
+    let cfg = pool.update_ptlas_config();
+    assert!(cfg.max_instance_per_partition as usize >= RAY_STATIC_CAPACITY - 1);
+    assert!(
+        cfg.instance_count >= cfg.max_instance_in_global_partition + cfg.max_instance_per_partition
+    );
+    pool.ptlas_initialized = true;
+
+    frame.pages.remove(0);
+    assert!(sync(&mut pool, &frame, 2)?);
+    let hole = RAY_DYN_RESERVED..RAY_DYN_RESERVED + 4;
+    assert_eq!(pool.clear_slots.len(), hole.len());
+    frame.fast_geo_pages.push(dense(FAST_GEO_PAGE_BIT, 6));
+    let err = sync(&mut pool, &frame, 3).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&(RAY_STATIC_CAPACITY + 1).to_string())
+    );
+    assert_eq!(pool.residents.len(), 1);
+    assert_eq!(pool.free_ranges.as_slice(), std::slice::from_ref(&hole));
+    assert_eq!(pool.static_high_water, MAX_RAY_INSTANCES - 1);
+    assert_eq!(pool.patches.len(), 1);
+
+    frame.fast_geo_pages[0] = dense(FAST_GEO_PAGE_BIT, 5);
+    assert!(sync(&mut pool, &frame, 4)?);
+    assert_eq!(pool.patches.len(), 6);
+    assert_eq!(
+        pool.residents[1].ranges,
+        [hole, MAX_RAY_INSTANCES - 1..MAX_RAY_INSTANCES]
+    );
+    assert_eq!(
+        pool.patches.last().unwrap().inst.id_and_mask & 0x00ff_ffff,
+        MAX_RAY_INSTANCES as u32 - 1
+    );
+    assert!(pool.clear_slots.is_empty() && pool.free_ranges.is_empty());
+    assert!(!sync(&mut pool, &frame, 5)?);
+    assert_eq!(pool.patches.len(), 1);
+    assert_eq!(pool.update_ptlas_config(), cfg);
+    assert!(pool.ptlas_initialized);
+    Ok(())
+}
+
+#[test]
+fn dynamic_overflow_is_counted_and_the_global_partition_fits_all_emitted_rows() {
+    let mut pool = PersistentRayPool::default();
+    pool.begin_frame(DVec3::ZERO);
+    let blas = Blas {
+        address: 0x1000,
+        data: 0x2000,
+    };
+    let surf = Surface {
+        material: RayMaterial::default(),
+        tint: 0,
+        casts: true,
+    };
+    for _ in 0..(RAY_DYN_RESERVED + 5) {
+        pool.emit_dynamic(Mat4::IDENTITY, blas, surf);
+    }
+    assert_eq!(
+        pool.dyn_stats(),
+        [RAY_DYN_RESERVED as u32, RAY_DYN_RESERVED as u32, 5]
+    );
+    assert_eq!(
+        pool.update_ptlas_config().max_instance_in_global_partition,
+        pool.dyn_stats()[0]
+    );
+}

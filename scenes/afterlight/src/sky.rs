@@ -1,11 +1,10 @@
 //! Blue hour into night. The moon and sun share one VSM directional caster.
 use anyhow::Result;
-use engine_core::EntityTags as T;
+use engine_sim::authoring::{EntitySpawnDesc, EntityTags as T, LightComponent};
 use engine_sim::{
     SystemSpec,
     scene::{CelestialFrame, SceneBuilder, SceneClock},
 };
-use engine_world::{EntitySpawnDesc, LightComponent};
 use glam::{DVec3, Vec3};
 
 fn sample(hour: f32) -> CelestialFrame {

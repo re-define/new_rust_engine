@@ -395,7 +395,8 @@ fn mesh_root_rot_transforms_step_graph_root_motion_dual_pose_and_atomic_checkpoi
     }
     .checkpoint();
     assert!(cp.step_id().is_some_and(|s| s > 0));
-    let mut wrong_mover = MoverComponent::new(EntityId::new(99, 1), DVec3::new(9., 0., 0.), Quat::IDENTITY);
+    let mut wrong_mover =
+        MoverComponent::new(EntityId::new(99, 1), DVec3::new(9., 0., 0.), Quat::IDENTITY);
     let mut wrong_actor = UafInstance::new(EntityId::new(99, 1), bank.bone_names.len(), 0., false);
     assert!(!cp.can_restore(&wrong_mover, &wrong_actor));
     assert!(!cp.restore(&mut wrong_mover, &mut wrong_actor));

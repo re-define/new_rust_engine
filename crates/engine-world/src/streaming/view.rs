@@ -55,6 +55,7 @@ pub struct StreamView {
     inv_width: f64,
     omni_gain: f64,
     focal_factor: f64,
+    aspect: f32,
     height: u32,
 }
 
@@ -87,6 +88,7 @@ impl StreamView {
             outer_cos,
             inv_width: (inner_cos - outer_cos).recip(),
             focal_factor: 0.5 / tan_v,
+            aspect,
             height: 1080,
         }
     }
@@ -94,17 +96,6 @@ impl StreamView {
     pub fn with_height(mut self, height: u32) -> Self {
         self.height = height.max(1);
         self
-    }
-
-    /// Quantized yaw/pitch bucket for UE `ComputeUpdateStreamingHash` early-out.
-    pub(crate) fn quantized_orientation(self, deg: f32) -> (i32, i32) {
-        if self.direction == DVec3::ZERO || deg <= 1e-4 {
-            return (0, 0);
-        }
-        let yaw = self.direction.z.atan2(self.direction.x).to_degrees();
-        let pitch = self.direction.y.clamp(-1.0, 1.0).asin().to_degrees();
-        let q = f64::from(deg);
-        ((yaw / q).floor() as i32, (pitch / q).floor() as i32)
     }
 
     // Conservative upper bound on dot(forward, normalize(point)) over an
@@ -207,9 +198,22 @@ impl StreamPlan {
         qpos(self.sources.authority).hash(&mut h);
         qpos(self.sources.view).hash(&mut h);
         qpos(self.sources.predicted).hash(&mut h);
-        self.view
-            .quantized_orientation(self.cfg.rotation_quantization_deg)
-            .hash(&mut h);
+        let rot_deg = f64::from(self.cfg.rotation_quantization_deg);
+        let qdir = |unit: DVec3| {
+            if rot_deg <= 1e-4 || unit == DVec3::ZERO {
+                return unit.to_array().map(f64::to_bits);
+            }
+            let yaw = unit.z.atan2(unit.x).to_degrees();
+            let pitch = unit.y.clamp(-1.0, 1.0).asin().to_degrees();
+            [
+                1,
+                (yaw / rot_deg).floor() as i64 as u64,
+                (pitch / rot_deg).floor() as i64 as u64,
+            ]
+        };
+        qdir(self.view.direction).hash(&mut h);
+        self.view.focal_factor.to_bits().hash(&mut h);
+        self.view.aspect.to_bits().hash(&mut h);
         self.view.height.hash(&mut h);
         self.cfg.hlod_horizon_m.to_bits().hash(&mut h);
         extra.len().hash(&mut h);
@@ -217,30 +221,9 @@ impl StreamPlan {
             qpos(p).hash(&mut h);
         }
         (weighted_base.len() + weighted_transient.len()).hash(&mut h);
-        let rot_deg = f64::from(self.cfg.rotation_quantization_deg);
-        let qdir = |dir: DVec3| -> (u8, i32, i32) {
-            let unit = dir.normalize_or_zero();
-            if unit == DVec3::ZERO {
-                return (0, 0, 0);
-            }
-            if rot_deg <= 1e-4 {
-                return (
-                    1,
-                    (unit.x * 1e6).round() as i32,
-                    (unit.z * 1e6).round() as i32,
-                );
-            }
-            let yaw = unit.z.atan2(unit.x).to_degrees();
-            let pitch = unit.y.clamp(-1.0, 1.0).asin().to_degrees();
-            (
-                2,
-                (yaw / rot_deg).floor() as i32,
-                (pitch / rot_deg).floor() as i32,
-            )
-        };
         for &s in weighted_base.iter().chain(weighted_transient.iter()) {
             qpos(s.position).hash(&mut h);
-            qdir(s.forward).hash(&mut h);
+            qdir(s.forward.normalize_or_zero()).hash(&mut h);
             s.sector_half_angle_rad.to_bits().hash(&mut h);
             s.priority.hash(&mut h);
             s.target_state.hash(&mut h);
@@ -584,44 +567,35 @@ impl StreamPlan {
 pub(super) struct Retention {
     activated: f32,
     loaded: f32,
-    /// True only while at least one level is actively counting down below requested residency.
-    ticking: bool,
 }
 
 impl Retention {
-    pub(super) fn is_ticking(self) -> bool {
-        self.ticking
-    }
-
+    /// Return whether a timer is holding a level above current demand.
     pub(super) fn apply(
         &mut self,
         current: ChunkResidency,
         demand: &mut Demand,
         cfg: &StreamingConfig,
         dt: Option<f32>,
-    ) {
+    ) -> bool {
         use ChunkResidency::*;
         let Some(coverage) = cfg.view_coverage else {
-            self.ticking = false;
-            return;
+            return false;
         };
         // A synchronous placement or cut discards prior view history.
         let elapsed = dt.unwrap_or(coverage.retention_s);
         let requested = demand.state;
-        self.ticking = false;
         for (level, timer) in [(Activated, &mut self.activated), (Loaded, &mut self.loaded)] {
             if requested >= level {
                 *timer = coverage.retention_s;
             } else {
                 *timer = (*timer - elapsed).max(0.);
-                if *timer > 0. {
-                    self.ticking = true;
-                    if current >= level {
-                        demand.state = demand.state.max(level);
-                    }
+                if *timer > 0. && current >= level {
+                    demand.state = demand.state.max(level);
                 }
             }
         }
+        demand.state > requested
     }
 }
 

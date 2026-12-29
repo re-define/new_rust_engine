@@ -1,7 +1,7 @@
 //! Serialized spawn data is decoded once. Live components reference assets in pools.
 //! Spatial rows contain no mesh, material, skeleton or physics asset copies.
 use super::{
-    archetype::{Table, spec},
+    archetype::{ColumnSpec, Table, spec},
     *,
 };
 use crate::{LightComponent, world::EntityRegistry};
@@ -82,6 +82,29 @@ impl Table {
     }
 }
 
+// Serialized rows populate these columns directly, including invisible staged tables.
+// The same descriptor guards storage policy selection before the first spawn.
+pub(super) fn spawn_columns_for(key: usize) -> impl Iterator<Item = ColumnSpec> {
+    type Entry = (usize, fn() -> ColumnSpec);
+    const COLUMNS: &[Entry] = &[
+        (1, spec::<MeshComponent>),
+        (1 << 1, spec::<AssemblyComponent>),
+        (0b11, spec::<VisibilityComponent>),
+        (0b11, spec::<ShadowComponent>),
+        (0b11, spec::<ClusterGeometryComponent>),
+        (1 << 2, spec::<MaterialComponent>),
+        (1 << 2, spec::<TintComponent>),
+        (1 << 3, spec::<SkeletonComponent>),
+        (1 << 3, spec::<SkinComponent>),
+        (1 << 4, spec::<PhysicsProxyComponent>),
+        (1 << 5, spec::<LightComponent>),
+        (1 << 6, spec::<NameComponent>),
+    ];
+    COLUMNS
+        .iter()
+        .filter_map(move |&(mask, column)| (key & mask != 0).then(column))
+}
+
 impl Components {
     /// Cache the union signature. Publishing a row never creates intermediate
     /// archetypes and a staged layer uses its own invisible component pages.
@@ -111,35 +134,7 @@ impl Components {
         }
         let mut to = self.spawn_tables[key];
         if to == 0 {
-            let mut columns = Vec::with_capacity(10);
-            if mesh {
-                columns.push(spec::<MeshComponent>());
-            }
-            if assembly {
-                columns.push(spec::<AssemblyComponent>());
-            }
-            if draw {
-                columns.extend([
-                    spec::<VisibilityComponent>(),
-                    spec::<ShadowComponent>(),
-                    spec::<ClusterGeometryComponent>(),
-                ]);
-            }
-            if material {
-                columns.extend([spec::<MaterialComponent>(), spec::<TintComponent>()]);
-            }
-            if skeleton {
-                columns.extend([spec::<SkeletonComponent>(), spec::<SkinComponent>()]);
-            }
-            if proxy {
-                columns.push(spec::<PhysicsProxyComponent>());
-            }
-            if named {
-                columns.push(spec::<NameComponent>());
-            }
-            if light {
-                columns.push(spec::<LightComponent>());
-            }
+            let columns: Vec<_> = spawn_columns_for(key).collect();
             to = self.target(0, &columns, None);
             self.spawn_tables[key] = to;
         }

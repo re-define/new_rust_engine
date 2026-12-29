@@ -1,0 +1,9 @@
+[package]
+name = "engine-hud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+engine-gpu-abi.workspace = true

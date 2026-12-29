@@ -1,7 +1,7 @@
 //! Optional world-space gather. The shared probe scheduler publishes a
 //! field atlas. Interpolate per 2x2 footprint, then resolve at full size.
 use crate::{gi::diffuse_guide, radiance::FieldAtlas};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     ComputeBuffer,
@@ -37,6 +37,11 @@ const _: () = assert!(FIELD_GATHER_STRIDE == 2 && FIELD_MARK_STRIDE == 4);
 #[derive(Clone, Copy)]
 struct FieldSamples(ComputeBuffer);
 
+impl engine_render_core::BlackboardSlot for FieldSamples {
+    type Product = engine_render_core::prod::FieldSamples;
+    type Value = Self;
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum IrradianceField {
     Integrate,
@@ -64,7 +69,8 @@ impl RenderSystem for IrradianceField {
     }
 
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.config.options.indirect == IndirectMode::Irradiance && env.gpu_scene.world.rays.surface() != 0
+        env.config.options.indirect == IndirectMode::Irradiance
+            && env.gpu_scene.world.rays.surface() != 0
     }
 
     fn record(
@@ -77,9 +83,7 @@ impl RenderSystem for IrradianceField {
             ComputeStorageRead as Read, ComputeStorageReadWrite as Both,
             ComputeStorageWrite as Write,
         };
-        let atlas = *bb
-            .get_custom::<FieldAtlas>()
-            .context("irradiance atlas publication")?;
+        let atlas = *bb.require_slot::<FieldAtlas>()?;
         if matches!(self, Self::Integrate | Self::Occlusion) {
             atlas.finish(env, rdg, matches!(self, Self::Occlusion))?;
             return Ok(());
@@ -103,10 +107,15 @@ impl RenderSystem for IrradianceField {
             Image::all(bb.motion_vectors, RdgUsage::ShaderSampledRead),
         ];
         let mut buffers = vec![
+            (rdg.track_buffer(f.camera_buf.handle), Read),
+            (rdg.track_buffer(f.vis_frame_buf.handle), Read),
             (atlas.data.id, Read),
             (rdg.track_buffer(t.vis64_buf.handle), Read),
             (rdg.track_buffer(t.surface_buf.handle), Read),
-            (rdg.track_buffer(scene.world.material_table_buf.handle), Read),
+            (
+                rdg.track_buffer(scene.world.material_table_buf.handle),
+                Read,
+            ),
         ];
         let (name, kernel, w, h) = if matches!(self, Self::Interpolate) {
             let w = t.width.div_ceil(FIELD_GATHER_STRIDE);
@@ -118,13 +127,10 @@ impl RenderSystem for IrradianceField {
             )?;
             pc.samples = samples.address;
             buffers.push((samples.id, Write));
-            bb.insert_custom(FieldSamples(samples));
+            bb.insert_slot::<FieldSamples>(FieldSamples(samples));
             ("IrradianceInterpolate", pipes.field_interpolate, w, h)
         } else {
-            let samples = bb
-                .get_custom::<FieldSamples>()
-                .context("irradiance interpolation")?
-                .0;
+            let samples = bb.require_slot::<FieldSamples>()?.0;
             pc.samples = samples.address;
             pc.indirect = rdg.image_info(bb.raw_indirect).storage_slot;
             buffers.extend([
@@ -135,6 +141,7 @@ impl RenderSystem for IrradianceField {
             if let Some(world) = bb.slot::<LightingCacheFrame>() {
                 pc.cache = world.cache.address;
                 buffers.push((world.cache.id, Read));
+                buffers.push(crate::sky_sh_read(env, rdg, bb)?);
             }
             pc.guide = diffuse_guide(env, rdg, bb, &mut buffers)?;
             let pixels = env.pixel_history_typed(

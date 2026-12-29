@@ -49,7 +49,10 @@ impl GpuSceneCache {
             self.world.surfaces.edits,
             weather_revision,
         );
-        let previous = self.viewport.view_history.advance(cam, snapshot.time, inputs);
+        let previous = self
+            .viewport
+            .view_history
+            .advance(cam, snapshot.time, inputs);
         let camera_flags = previous.flags;
         self.viewport.reset_reconstruction =
             camera_flags & crate::layout::draw_flags::CAMERA_FLAG_RESET_DISPLAY != 0;
@@ -65,6 +68,9 @@ impl GpuSceneCache {
         let pressure = self.slots.last_gpu_feedback.shadow_pressure();
         let shadow_scale =
             self.slots.shadow_quality.update(pressure) * self.slots.geometry_error_scale;
+        let (geom_root_table_bda, geom_stream_pool_bda) = CameraPacket::geometry_table_addresses(
+            self.slots.frame_bufs[slot].camera_buf.device_address,
+        );
         let gpu_cam = GpuCamera {
             view: view.to_cols_array_2d(),
             proj: proj.to_cols_array_2d(),
@@ -116,10 +122,8 @@ impl GpuSceneCache {
             svt_page_table_bda: self.world.vt.page_table_bda(),
             primary_shadow_light_idx: key,
             camera_flags,
-            geom_root_table_bda: self.slots.frame_bufs[slot].camera_buf.device_address
-                + std::mem::offset_of!(CameraPacket, root_addresses) as u64,
-            geom_stream_pool_bda: self.slots.frame_bufs[slot].camera_buf.device_address
-                + std::mem::offset_of!(CameraPacket, stream_addresses) as u64,
+            geom_root_table_bda,
+            geom_stream_pool_bda,
             feedback_mask: crate::paging::FEEDBACK_MASK,
             shadow_streaming: u32::from(
                 config.shadows_enabled() && !rays.primary && budgets.shadow_geometry_installs > 0,

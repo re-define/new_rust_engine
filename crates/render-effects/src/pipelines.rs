@@ -111,7 +111,10 @@ impl NiagaraPipelines {
                 &[
                     ("niagara_reset", shaders::NIAGARA_RESET_COMP),
                     ("niagara_spawn", shaders::NIAGARA_SPAWN_COMP),
-                    ("niagara_clear_indirect", shaders::NIAGARA_CLEAR_INDIRECT_COMP),
+                    (
+                        "niagara_clear_indirect",
+                        shaders::NIAGARA_CLEAR_INDIRECT_COMP,
+                    ),
                     (
                         "niagara_finalize_sim_args",
                         shaders::NIAGARA_FINALIZE_SIM_ARGS_COMP,
@@ -123,7 +126,7 @@ impl NiagaraPipelines {
             )?;
 
             let hdr_fmt = [Format::R16G16B16A16Sfloat];
-            // Preserve `HdrColor.a` (0.0 = sky, >= 1.0 = surface + TAA reactivity) on all Niagara draws.
+            // Preserve `HdrColor.a` (< 0.5 = sky, >= 1.0 = surface + TAA reactivity) on all Niagara draws.
             let alpha_blend = [ColorBlendAttachment::alpha_blend_rgb()];
             let add_blend = [ColorBlendAttachment::additive_rgb()];
             let premul_alpha_blend = [ColorBlendAttachment::premultiplied_alpha_rgb()];

@@ -15,9 +15,9 @@ pub const GPU_VFX_MAX_SPAWN_BATCHES: u32 = 512;
 /// Max hardware-rasterized ribbon quads (blade slash arcs, lightning bolts, energy trails) per frame.
 pub const GPU_VFX_MAX_RIBBON_QUADS: u32 = 16_384;
 
-/// 64-byte cache-line-aligned persistent GPU particle record (`shaders/effects/niagara_common.slang::GpuVfxParticle`).
+/// 64-byte persistent GPU particle record (`shaders/effects/niagara_common.slang::GpuVfxParticle`).
 /// Immutable emitter curves & force parameters live in the persistent GPU emitter table indexed by
-/// `meta[0] & 0xFFFF` (`emitter_slot`), shrinking the 65,536-particle pool from 13.0 MiB to 4.0 MiB.
+/// `meta[0] & (GPU_VFX_PERSISTENT_EMITTERS - 1)` (`emitter_slot`), shrinking the 65,536-particle pool from 13.0 MiB to 4.0 MiB.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVfxParticle {
@@ -148,7 +148,7 @@ pub struct VfxFramePacket {
     /// Conservative upper bound (seconds) until the longest-lived spawned GPU particle expires.
     /// Replaces hard-coded linger frame guesses so GPU simulation retires promptly once all particles die.
     pub max_particle_life_remaining_s: f32,
-    /// True on scene cut / first frame to reset GPU particle pool cleanly.
+    /// True on the first GPU work packet after startup or idle. The render pass also handles scene cuts.
     pub reset_pool: bool,
     pub emitters: Vec<GpuVfxEmitterDesc>,
     pub spawns: Vec<GpuVfxSpawnBatch>,

@@ -68,19 +68,11 @@ impl RenderBlackboard {
         let (bloom_mip_slots_s, bloom_mip_slots_u) = t.bloom_slots();
 
         let taa_prev = rdg.register_image(
-            FrameRenderTargets::as_rdg_resource(
-                &t.taa_history[ping],
-                s.taa_s[ping],
-                s.taa_u[ping],
-            ),
+            FrameRenderTargets::as_rdg_resource(&t.taa_history[ping], s.taa_s[ping], s.taa_u[ping]),
             ImageLayout::ShaderReadOnlyOptimal,
         );
         let taa_next = rdg.register_image(
-            FrameRenderTargets::as_rdg_resource(
-                &t.taa_history[pong],
-                s.taa_s[pong],
-                s.taa_u[pong],
-            ),
+            FrameRenderTargets::as_rdg_resource(&t.taa_history[pong], s.taa_s[pong], s.taa_u[pong]),
             ImageLayout::Undefined,
         );
 
@@ -298,16 +290,21 @@ mod tests {
         // Undeclared typed slot write must fail audit.
         bb.begin_system_writes();
         bb.insert_slot::<crate::FilteredShadow>(crate::FilteredShadow(crate::ComputeBuffer {
-            id: crate::GpuSystemGraph::default().track_buffer(engine_rhi::BufferHandle::from_raw(1)),
+            id: crate::GpuSystemGraph::default()
+                .track_buffer(engine_rhi::BufferHandle::from_raw(1)),
             address: 0x1000,
             fresh: true,
         }));
-        assert!(bb.verify_system_writes("SneakyPass", &[prod::Hdr::NAME]).is_err());
+        assert!(
+            bb.verify_system_writes("SneakyPass", &[prod::Hdr::NAME])
+                .is_err()
+        );
 
         // Declared write passes audit.
         bb.begin_system_writes();
         bb.insert_slot::<crate::FilteredShadow>(crate::FilteredShadow(crate::ComputeBuffer {
-            id: crate::GpuSystemGraph::default().track_buffer(engine_rhi::BufferHandle::from_raw(1)),
+            id: crate::GpuSystemGraph::default()
+                .track_buffer(engine_rhi::BufferHandle::from_raw(1)),
             address: 0x1000,
             fresh: true,
         }));

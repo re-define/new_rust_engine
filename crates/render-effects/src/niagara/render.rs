@@ -19,29 +19,23 @@ pub(super) fn record(
     state: &NiagaraGpuState,
     pipes: &NiagaraPipelines,
 ) -> Result<()> {
-    let Some(&info) = bb.get_custom::<NiagaraFrameInfo>() else {
-        return Ok(());
-    };
+    let info = bb.require_slot::<NiagaraFrameInfo>()?;
     let t = &env.gpu_scene.viewport.targets;
     let hdr = bb.hdr_color;
     let extent = Extent2D {
         width: t.width,
         height: t.height,
     };
-    let cam_bda = env.frame_buffers().camera_buf.device_address;
+    let camera = &env.frame_buffers().camera_buf;
     let vis64_bda = t.vis64_buf.device_address;
 
-    let rec = env.begin_color_secondary(
-        0,
-        &[Format::R16G16B16A16Sfloat],
-        Format::Undefined,
-        extent,
-    )?;
+    let rec =
+        env.begin_color_secondary(0, &[Format::R16G16B16A16Sfloat], Format::Undefined, extent)?;
 
     let total_ribbons = info.ribbon_add_count + info.ribbon_alpha_count;
     // 1. Alpha-blended sprites (soft volumetric dust/smoke clouds)
     let pc_alpha = NiagaraRenderPush {
-        camera_bda: cam_bda,
+        camera_bda: camera.device_address,
         vis64_bda,
         particles_bda: state.particles_buf.device_address,
         emitter_table_bda: state.emitter_table_buf.device_address,
@@ -95,6 +89,10 @@ pub(super) fn record(
     };
 
     let mut buffers = vec![
+        (
+            rdg.track_buffer(camera.handle),
+            RdgBufferUsage::GraphicsStorageRead,
+        ),
         (
             rdg.track_buffer(t.vis64_buf.handle),
             RdgBufferUsage::GraphicsStorageRead,

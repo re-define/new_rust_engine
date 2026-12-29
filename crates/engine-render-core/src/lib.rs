@@ -2,6 +2,7 @@
 //! resource-dependent GPU systems for the RHI.
 
 pub mod blackboard;
+pub mod dispatch;
 pub use engine_render_api::config;
 pub use engine_render_api::exposure;
 mod context;
@@ -33,10 +34,9 @@ pub(crate) mod shaders {
 
 pub use blackboard::{
     BlackboardSlot, BloomSlot, BloomTargets, GtaoSlot, GtaoTargets, MAX_BLOOM_MIPS,
-    ReflectionScratchSlot, ReflectionTarget, RenderBlackboard, RenderImageResource,
-    TaaHistorySlot, TaaHistoryTargets,
+    ReflectionScratchSlot, ReflectionTarget, RenderBlackboard, RenderImageResource, TaaHistorySlot,
+    TaaHistoryTargets,
 };
-pub use engine_render_api::SnapshotExtensions;
 pub use config::{
     CloudMode, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, LightSamples, LocalShadows,
     ParticleMode, PcgMode, RadianceMode, RayAccelBackend, RayWind, ReflectionCache, RenderConfig,
@@ -44,9 +44,9 @@ pub use config::{
 };
 pub use context::{RenderContext, RenderRequests, RenderSystem, SecondaryRenderEncoder};
 pub use engine_core::system_graph::{GraphProduct, SystemSpec, product};
+pub use engine_render_api::SnapshotExtensions;
 pub use engine_rhi::MemoryLocation;
 pub use engine_telemetry::MemoryClass;
-pub use resources::{BufferRef, RenderBuffer, RenderImage};
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
     AllocatedTransient, CullViewFrustum, CullWorkItem, FrameRenderTargets, GpuMeshBuffers,
@@ -65,11 +65,11 @@ pub use rdg::{
     RdgImageAccess, RdgImageId, RdgQueue, RdgUsage, RenderGraphCapture,
     transient::{
         IntervalPackSpec, PackResult, PackedPlacement, PlacedResourceCache,
-        QUEUE_MASK_ASYNC_COMPUTE, QUEUE_MASK_GRAPHICS, TransientBufferDesc,
-        TransientExtent, TransientImageDesc, TransientInterval, TransientLifetimePlan,
-        pack_transient_intervals,
+        QUEUE_MASK_ASYNC_COMPUTE, QUEUE_MASK_GRAPHICS, TransientBufferDesc, TransientExtent,
+        TransientImageDesc, TransientInterval, TransientLifetimePlan, pack_transient_intervals,
     },
 };
+pub use resources::{BufferRef, RenderBuffer, RenderImage};
 pub use signals::{
     CameraLightGrid, ComputeBuffer, DiffuseExitance, DiffuseSignal, DirectionalCache,
     ExposureState, FilteredShadow, LightingCacheFrame, PixelHistory, ScreenProbeSeeds,
@@ -92,9 +92,9 @@ pub use virtual_texture::{
     GpuRvtStamp, GpuRvtVolume, GpuRvtVolumeTable, GpuVtDescriptor, RuntimeTileProducer,
     RuntimeTileRequest, RuntimeVirtualTexture, RvtBakeJob, RvtConfig, RvtDirtyRect, RvtFramePacket,
     RvtGpuRuntime, RvtMaterialType, RvtPageKey, RvtPreloadRequest, RvtScheduledBake,
-    RvtScratchTargets, RvtStampKind, RvtStats, RvtVolumeDesc, RvtVolumeId, RvtWorld,
-    RvtWriterDraw, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP,
-    VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VirtualTextureSystem,
+    RvtScratchTargets, RvtStampKind, RvtStats, RvtVolumeDesc, RvtVolumeId, RvtWorld, RvtWriterDraw,
+    SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT,
+    VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VirtualTextureSystem,
 };
 
 /// Pack two 16-bit unsigned values (`low` in bits `0..16`, `high` in bits `16..32`) into one `u32`

@@ -3,7 +3,7 @@
 
 use super::MeshAcc;
 use crate::det_rand;
-use engine_assets::MeshAsset;
+use engine_sim::authoring::MeshAsset;
 use glam::{Quat, Vec3};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -14,13 +14,48 @@ pub fn build_canopy_branches_mesh() -> MeshAsset {
     let mut seed = 0x517C_C1B7_u32;
 
     let trunks = [
-        (Vec3::new(-1.0, 3.7, 0.1), Vec3::new(-3.2, 6.2, -0.4), 0.22, 0.06),
-        (Vec3::new(-1.2, 3.8, 0.4), Vec3::new(-4.1, 5.5, 0.8), 0.19, 0.05),
-        (Vec3::new(-0.7, 4.1, -0.3), Vec3::new(-2.4, 7.6, -0.9), 0.20, 0.045),
-        (Vec3::new(-0.4, 4.2, 0.2), Vec3::new(-1.5, 7.2, 0.6), 0.17, 0.04),
-        (Vec3::new(-1.4, 3.6, -0.2), Vec3::new(-3.8, 4.6, -1.3), 0.16, 0.04),
-        (Vec3::new(-0.9, 4.0, 0.5), Vec3::new(-2.8, 6.8, 1.2), 0.16, 0.04),
-        (Vec3::new(-0.2, 4.3, 0.0), Vec3::new(-0.5, 6.5, -0.2), 0.14, 0.035),
+        (
+            Vec3::new(-1.0, 3.7, 0.1),
+            Vec3::new(-3.2, 6.2, -0.4),
+            0.22,
+            0.06,
+        ),
+        (
+            Vec3::new(-1.2, 3.8, 0.4),
+            Vec3::new(-4.1, 5.5, 0.8),
+            0.19,
+            0.05,
+        ),
+        (
+            Vec3::new(-0.7, 4.1, -0.3),
+            Vec3::new(-2.4, 7.6, -0.9),
+            0.20,
+            0.045,
+        ),
+        (
+            Vec3::new(-0.4, 4.2, 0.2),
+            Vec3::new(-1.5, 7.2, 0.6),
+            0.17,
+            0.04,
+        ),
+        (
+            Vec3::new(-1.4, 3.6, -0.2),
+            Vec3::new(-3.8, 4.6, -1.3),
+            0.16,
+            0.04,
+        ),
+        (
+            Vec3::new(-0.9, 4.0, 0.5),
+            Vec3::new(-2.8, 6.8, 1.2),
+            0.16,
+            0.04,
+        ),
+        (
+            Vec3::new(-0.2, 4.3, 0.0),
+            Vec3::new(-0.5, 6.5, -0.2),
+            0.14,
+            0.035,
+        ),
     ];
 
     for (p0, p2, r0, r2) in trunks {
@@ -83,8 +118,12 @@ fn push_unified_normal_leaf_cluster(
             norms[i] = (rel / dist.max(0.05) + Vec3::new(0.0, 0.22, 0.0)).normalize();
         }
         let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-        acc.push_tri(pts[0], pts[1], pts[2], norms[0], norms[1], norms[2], uvs[0], uvs[1], uvs[2]);
-        acc.push_tri(pts[0], pts[2], pts[3], norms[0], norms[2], norms[3], uvs[0], uvs[2], uvs[3]);
+        acc.push_tri(
+            pts[0], pts[1], pts[2], norms[0], norms[1], norms[2], uvs[0], uvs[1], uvs[2],
+        );
+        acc.push_tri(
+            pts[0], pts[2], pts[3], norms[0], norms[2], norms[3], uvs[0], uvs[2], uvs[3],
+        );
     }
 }
 
@@ -211,9 +250,39 @@ pub fn build_grass_tuft_mesh() -> MeshAsset {
         let n_mid = (Vec3::Y + radial * 0.18).normalize();
         let n_tip = (Vec3::Y + radial * 0.25).normalize();
 
-        acc.push_tri(p0l, p0r, p1r, n_base, n_base, n_mid, [0.58, 0.0], [0.58, 0.0], [0.84, 0.55]);
-        acc.push_tri(p0l, p1r, p1l, n_base, n_mid, n_mid, [0.58, 0.0], [0.84, 0.55], [0.84, 0.55]);
-        acc.push_tri(p1l, p1r, tip, n_mid, n_mid, n_tip, [0.84, 0.55], [0.84, 0.55], [1.0, 1.0]);
+        acc.push_tri(
+            p0l,
+            p0r,
+            p1r,
+            n_base,
+            n_base,
+            n_mid,
+            [0.58, 0.0],
+            [0.58, 0.0],
+            [0.84, 0.55],
+        );
+        acc.push_tri(
+            p0l,
+            p1r,
+            p1l,
+            n_base,
+            n_mid,
+            n_mid,
+            [0.58, 0.0],
+            [0.84, 0.55],
+            [0.84, 0.55],
+        );
+        acc.push_tri(
+            p1l,
+            p1r,
+            tip,
+            n_mid,
+            n_mid,
+            n_tip,
+            [0.84, 0.55],
+            [0.84, 0.55],
+            [1.0, 1.0],
+        );
     }
     acc.finish("Meadow_GrassTuft")
 }
@@ -232,7 +301,17 @@ pub fn build_wildflower_cluster_mesh() -> MeshAsset {
             let d = Vec3::new(a.cos(), 0.2, a.sin()).normalize();
             let s = Vec3::new(-a.sin(), 0.0, a.cos()) * (r * 0.55);
             let tip = c + d * r;
-            acc.push_tri(c - s, c + s, tip, Vec3::Y, Vec3::Y, Vec3::Y, [1.0, 0.9], [1.0, 0.9], [1.0, 1.0]);
+            acc.push_tri(
+                c - s,
+                c + s,
+                tip,
+                Vec3::Y,
+                Vec3::Y,
+                Vec3::Y,
+                [1.0, 0.9],
+                [1.0, 0.9],
+                [1.0, 1.0],
+            );
         }
     }
     acc.finish("Meadow_WildflowerCluster")

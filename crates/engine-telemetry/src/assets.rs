@@ -84,9 +84,15 @@ pub struct SceneAssetSummary {
     pub file_exists: bool,
 }
 
-/// Authoritative Scene Project & Asset Manager snapshot published in [`crate::TelemetrySections`].
+/// Identifies one live scene and its asset registry, including same-path reloads and rollbacks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectSessionId(pub u64);
+
+/// Authoritative project catalog published in `TelemetrySections` by the Studio bridge.
 #[derive(Clone, Debug, Default)]
 pub struct SceneProjectSnapshot {
+    pub session: ProjectSessionId,
+    /// Changes whenever the catalog or status changes within the same session.
     pub revision: u64,
     pub active_title: String,
     pub active_builder: String,
@@ -96,6 +102,8 @@ pub struct SceneProjectSnapshot {
     pub discovered_scenes: Vec<SceneProjectEntry>,
     pub assets: Arc<[SceneAssetSummary]>,
     pub manifest_dirty: bool,
+    /// A switch is waiting for an explicit decision on unsaved manifest edits.
+    pub pending_switch: Option<PathBuf>,
     pub status_message: Option<String>,
     pub last_error: Option<String>,
 }

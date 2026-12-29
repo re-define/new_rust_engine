@@ -12,12 +12,15 @@ struct Workspace {
 struct Package {
     name: String,
     dependencies: Vec<Dependency>,
+    features: std::collections::HashMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
 struct Dependency {
     name: String,
     kind: Option<String>,
+    features: Vec<String>,
+    optional: bool,
 }
 
 #[test]
@@ -39,228 +42,161 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
         String::from_utf8_lossy(&output.stderr)
     );
     let graph: Workspace = serde_json::from_slice(&output.stdout).unwrap();
-    let deps_by_pkg: std::collections::HashMap<&str, Vec<&str>> = graph
+    let direct: std::collections::HashMap<_, _> = graph
         .packages
         .iter()
         .map(|p| {
-            (
-                p.name.as_str(),
-                p.dependencies
-                    .iter()
-                    .filter(|d| d.kind.is_none())
-                    .map(|d| d.name.as_str())
-                    .collect(),
-            )
+            let dependencies = p
+                .dependencies
+                .iter()
+                .filter(|d| d.kind.is_none())
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>();
+            (p.name.as_str(), dependencies)
         })
         .collect();
-    let transitive_deps = |root: &str| -> std::collections::HashSet<&str> {
+    for package in &graph.packages {
+        let name = package.name.as_str();
+        if name != "citadel-studio" {
+            for path in package.features.values().flatten() {
+                assert!(
+                    !matches!(
+                        path.as_str(),
+                        "engine-input/native" | "engine-input?/native"
+                    ),
+                    "only the Studio host can activate native input: {name}"
+                );
+            }
+        }
+        for dep in &package.dependencies {
+            if dep.kind.is_none()
+                && dep.name == "engine-input"
+                && dep.features.iter().any(|f| f == "native")
+            {
+                assert!(
+                    name == "citadel-studio" && dep.optional,
+                    "native input must be an optional Studio dependency: {name}"
+                );
+            }
+            if name == "engine-sim" && dep.name == "engine-telemetry" {
+                assert!(
+                    !dep.features.iter().any(|f| f == "bridge"),
+                    "simulation uses the asset catalog without the Studio bridge"
+                );
+            }
+            assert_ne!(dep.name, "engine-gpu-tests", "tests must be a leaf: {name}");
+            if name == "engine-gpu-tests" {
+                assert_eq!(
+                    dep.kind.as_deref(),
+                    Some("dev"),
+                    "GPU suite accepts dev-dependencies only"
+                );
+                assert!(
+                    !matches!(dep.name.as_str(), "engine-ui" | "gpui"),
+                    "GPU suite must stay headless"
+                );
+            }
+        }
+        for &to in &direct[name] {
+            assert_direct_dependency(name, to);
+        }
         let mut visited = std::collections::HashSet::new();
-        let mut stack = vec![root];
-        while let Some(cur) = stack.pop() {
-            if let Some(children) = deps_by_pkg.get(cur) {
-                for &child in children {
-                    if visited.insert(child) {
-                        stack.push(child);
+        let mut stack = vec![name];
+        while let Some(parent) = stack.pop() {
+            if let Some(children) = direct.get(parent) {
+                for &to in children {
+                    if visited.insert(to) {
+                        assert_transitive_dependency(name, parent, to);
+                        stack.push(to);
                     }
                 }
             }
         }
-        visited
+    }
+}
+
+// The workspace graph includes optional production dependencies and external
+// leaf names. Build and test tooling cannot leak into these runtime checks.
+fn assert_transitive_dependency(root: &str, parent: &str, to: &str) {
+    let feature = to.starts_with("render-");
+    let backend = matches!(to, "engine-rhi-vulkan" | "ash");
+    let ui = matches!(to, "engine-ui" | "gpui");
+    let cpu_scene = root == "engine-sim" || root.starts_with("scene-");
+    let forbidden = if cpu_scene {
+        feature || backend || ui || matches!(to, "engine-runtime" | "engine-render-core")
+    } else if root.starts_with("render-") {
+        feature || to == "engine-world"
+    } else {
+        match root {
+            "engine-render-core" => feature || matches!(to, "engine-world" | "engine-vfx"),
+            "engine-render-api" => {
+                feature || backend || matches!(to, "engine-world" | "engine-render-core")
+            }
+            "engine-rdg" => backend || feature || ui || to == "engine-render-core",
+            "engine-baker" => {
+                backend
+                    || feature
+                    || ui
+                    || matches!(
+                        to,
+                        "mp4" | "openh264" | "engine-runtime" | "engine-render-core"
+                    )
+            }
+            "engine-input" | "engine-hud" => {
+                backend || ui || feature || (to.starts_with("engine-") && to != "engine-gpu-abi")
+            }
+            "engine-telemetry" | "engine-harness" => ui,
+            _ => false,
+        }
     };
+    assert!(
+        !forbidden,
+        "forbidden production dependency {root} via {parent} -> {to}"
+    );
+}
 
-    // Transitive zero-GPU / zero-renderer isolation guarantees for pure-CPU crates and scene packages.
-    for package in &graph.packages {
-        let name = package.name.as_str();
-        if name == "engine-sim" || name.starts_with("scene-") {
-            let closure = transitive_deps(name);
-            for forbidden in [
-                "engine-runtime",
-                "engine-render-core",
-                "engine-rhi-vulkan",
-                "ash",
-                "render-geometry",
-                "render-material",
-                "render-shadow",
-                "render-lighting",
-                "render-denoise",
-                "render-effects",
-                "render-post",
-                "render-ngx",
-            ] {
-                assert!(
-                    !closure.contains(forbidden),
-                    "pure-CPU crate / scene package `{name}` transitively depends on `{forbidden}`!"
-                );
-            }
-        }
-        if name == "engine-render-core" {
-            let closure = transitive_deps(name);
-            for forbidden in ["engine-world", "engine-vfx"] {
-                assert!(
-                    !closure.contains(forbidden),
-                    "`engine-render-core` transitively depends on `{forbidden}`!"
-                );
-            }
-        }
-        if name.starts_with("render-") {
-            let closure = transitive_deps(name);
-            assert!(
-                !closure.contains("engine-world"),
-                "render feature crate `{name}` transitively depends on `engine-world`!"
-            );
-        }
-        if name == "engine-render-api" {
-            let closure = transitive_deps(name);
-            for forbidden in [
-                "engine-rhi-vulkan",
-                "ash",
-                "engine-world",
-                "engine-render-core",
-                "render-geometry",
-                "render-material",
-                "render-shadow",
-                "render-lighting",
-                "render-denoise",
-                "render-effects",
-                "render-post",
-                "render-ngx",
-            ] {
-                assert!(
-                    !closure.contains(forbidden),
-                    "`engine-render-api` transitively depends on `{forbidden}`!"
-                );
-            }
-        }
+fn assert_direct_dependency(name: &str, to: &str) {
+    let feature = name.starts_with("render-");
+    let engine = name.starts_with("engine-");
+    let internal = to.starts_with("engine-")
+        || to.starts_with("render-")
+        || to.starts_with("scene-")
+        || to == "citadel-studio";
+    if name.starts_with("scene-") && internal {
+        assert!(
+            matches!(to, "engine-sim" | "engine-render-api"),
+            "use the CPU authoring or render API: {name} -> {to}"
+        );
     }
-
-    for package in &graph.packages {
-        let name = package.name.as_str();
-        if name == "engine-gpu-tests" {
-            assert!(
-                package.dependencies.iter().all(|d| d.kind.is_some()),
-                "engine-gpu-tests must have zero production dependencies (dev-dependencies only)"
-            );
-            for dep in &package.dependencies {
-                assert!(
-                    !matches!(dep.name.as_str(), "engine-ui" | "gpui"),
-                    "engine-gpu-tests must stay headless with zero UI/gpui dependency: -> {}",
-                    dep.name
-                );
-            }
-            continue;
-        }
-        for dep in package.dependencies.iter().filter(|d| d.kind.is_none()) {
-            assert_ne!(
-                dep.name.as_str(),
-                "engine-gpu-tests",
-                "production crate `{name}` must never depend on test suite `engine-gpu-tests`"
-            );
-        }
-        let render = name.starts_with("render-");
-        let engine = name.starts_with("engine-");
-        let scene = name.starts_with("scene-");
-        if !render && !engine && !scene {
-            continue;
-        }
-        for dep in package.dependencies.iter().filter(|d| d.kind.is_none()) {
-            let to = dep.name.as_str();
-            if scene {
-                assert!(
-                    !matches!(
-                        to,
-                        "engine-runtime"
-                            | "engine-render-core"
-                            | "engine-rhi-vulkan"
-                            | "ash"
-                            | "engine-rdg"
-                    ) && !to.starts_with("render-"),
-                    "scenes must depend on engine-sim + engine-render-api (not renderer/runtime internals): {name} -> {to}"
-                );
-                continue;
-            }
-            assert!(
-                !to.starts_with("scene-"),
-                "scene ownership reversed: {name} -> {to}"
-            );
-            if render || name == "engine-render-core" {
-                assert!(
-                    !to.starts_with("render-"),
-                    "assemble features in runtime: {name} -> {to}"
-                );
-            }
-            if name == "engine-render-core" {
-                assert!(
-                    !matches!(to, "engine-world" | "engine-vfx"),
-                    "engine-render-core must remain decoupled from engine-world and engine-vfx (consume RenderSnapshot + SnapshotExtensions): {name} -> {to}"
-                );
-            }
-            if render && name != "render-ngx" {
-                assert!(
-                    !matches!(to, "engine-rhi-vulkan" | "ash"),
-                    "use render-core / engine-rhi abstractions: {name} -> {to}"
-                );
-            }
-            match name {
-                "engine-ui" | "engine-telemetry"
-                    if to.starts_with("engine-") || to.starts_with("render-") =>
-                {
-                    let allowed = if name == "engine-ui" {
-                        to == "engine-telemetry"
-                    } else {
-                        matches!(to, "engine-core" | "engine-jobs")
-                    };
-                    assert!(allowed, "keep UI reports independent: {name} -> {to}");
-                }
-                "engine-uaf" => assert!(
-                    !matches!(to, "engine-mover" | "engine-physics"),
-                    "use motion contracts: {name} -> {to}"
-                ),
-                "engine-render-api" => assert!(
-                    !matches!(
-                        to,
-                        "engine-rhi-vulkan" | "ash" | "engine-world" | "engine-render-core"
-                    ) && !to.starts_with("render-"),
-                    "engine-render-api must remain zero-Vulkan and world-agnostic: {name} -> {to}"
-                ),
-                "engine-rdg" => assert!(
-                    !matches!(
-                        to,
-                        "engine-rhi-vulkan" | "ash" | "engine-render-core" | "engine-ui"
-                    ),
-                    "engine-rdg must remain pure RHI with zero Vulkan or renderer imports: {name} -> {to}"
-                ),
-                "engine-baker" => assert!(
-                    !matches!(
-                        to,
-                        "engine-ui"
-                            | "gpui"
-                            | "mp4"
-                            | "openh264"
-                            | "engine-runtime"
-                            | "engine-render-core"
-                            | "engine-rhi-vulkan"
-                            | "ash"
-                    ),
-                    "engine-baker must remain pure-CPU headless with zero GPU/UI/video deps: {name} -> {to}"
-                ),
-                "engine-harness" => assert!(
-                    !matches!(
-                        to,
-                        "engine-ui" | "gpui" | "engine-uaf" | "engine-assets" | "engine-render-core"
-                    ),
-                    "engine-harness must remain headless and use engine-runtime / engine-render-api facades: {name} -> {to}"
-                ),
-                "engine-world" => assert!(
-                    !matches!(
-                        to,
-                        "engine-physics" | "engine-uaf" | "engine-mover" | "engine-render-core"
-                    ),
-                    "world storage should not pull in executors: {name} -> {to}"
-                ),
-                _ => {}
-            }
-        }
+    if engine || feature {
+        assert!(
+            !(to.starts_with("scene-") || to == "citadel-studio"),
+            "reversed ownership: {name} -> {to}"
+        );
     }
+    if feature && name != "render-ngx" {
+        assert!(
+            !matches!(to, "engine-rhi-vulkan" | "ash"),
+            "use RHI abstractions: {name} -> {to}"
+        );
+    }
+    let forbidden = match name {
+        "engine-input" if internal => true,
+        "engine-hud" if internal => to != "engine-gpu-abi",
+        "engine-ui" if internal => to != "engine-telemetry",
+        "engine-telemetry" if internal => !matches!(to, "engine-core" | "engine-jobs"),
+        "engine-uaf" => matches!(to, "engine-mover" | "engine-physics"),
+        "engine-harness" => matches!(to, "engine-uaf" | "engine-assets" | "engine-render-core"),
+        "engine-world" => matches!(
+            to,
+            "engine-physics" | "engine-uaf" | "engine-mover" | "engine-render-core"
+        ),
+        _ => false,
+    };
+    assert!(
+        !forbidden,
+        "forbidden direct production dependency {name} -> {to}"
+    );
 }
 
 #[test]
@@ -334,13 +270,17 @@ fn render_features_and_reconstruction_have_zero_vulkan_leaks() {
         "engine-render-core/src/signals.rs",
         "engine-render-core/src/blackboard.rs",
     ] {
-        let txt = std::fs::read_to_string(crates_dir.join(rel)).expect("read backend-agnostic file");
+        let txt =
+            std::fs::read_to_string(crates_dir.join(rel)).expect("read backend-agnostic file");
         assert!(
             !txt.contains("engine_rhi_vulkan") && !txt.contains("VulkanDevice"),
             "{rel} must stay backend-agnostic (zero Vulkan imports)"
         );
     }
-    scan_dir(&crates_dir.join("engine-render-api/src"), &["engine_rhi_vulkan", "ash::vk", "VulkanDevice"]);
+    scan_dir(
+        &crates_dir.join("engine-render-api/src"),
+        &["engine_rhi_vulkan", "ash::vk", "VulkanDevice"],
+    );
     let rc_lib = std::fs::read_to_string(crates_dir.join("engine-render-core/src/lib.rs"))
         .expect("read engine-render-core/src/lib.rs");
     assert!(

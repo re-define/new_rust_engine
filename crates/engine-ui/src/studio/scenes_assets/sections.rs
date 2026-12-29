@@ -1,11 +1,13 @@
 //! UI section builders for the Scenes & Assets Manager sidebar tab.
 
 use super::{category_color, origin_color};
-use crate::studio::{StudioView, UiCommand};
+use crate::studio::StudioView;
 use engine_telemetry::{
     AssetCategory, AssetOriginKind, SceneAssetSummary, SceneProjectSnapshot,
+    commands::{ResolveSceneSwitch, SwitchChoice},
 };
 use gpui::{Context, Div, Stateful, div, prelude::*, px, rgb};
+use std::path::Path;
 
 const MAX_RENDERED_ASSET_ROWS: usize = 160;
 
@@ -23,7 +25,81 @@ fn action_btn(id: &'static str, label: &'static str, bg: u32) -> Stateful<Div> {
         .child(label)
 }
 
+fn filter_btn(id: &'static str, active: bool, color: u32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(5.0))
+        .py(px(2.0))
+        .rounded(px(3.0))
+        .text_size(px(10.0))
+        .bg(rgb(if active { color } else { 0x192230 }))
+}
+
+#[derive(Default)]
+struct CatalogCounts {
+    categories: [usize; AssetCategory::ALL.len()],
+    local: usize,
+    external: usize,
+    procedural: usize,
+    matched: usize,
+}
+
+impl CatalogCounts {
+    fn record(&mut self, item: &SceneAssetSummary) {
+        self.categories[item.category as usize] += 1;
+        match item.origin {
+            AssetOriginKind::Local => self.local += 1,
+            AssetOriginKind::External => self.external += 1,
+            AssetOriginKind::Procedural => self.procedural += 1,
+        }
+    }
+}
+
 impl StudioView {
+    pub(super) fn render_switch_prompt(
+        proj: &SceneProjectSnapshot,
+        target: &Path,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let session = proj.session;
+        let revision = proj.revision;
+        let mut actions = div().flex().flex_wrap().gap(px(6.));
+        for (id, label, choice, color) in [
+            ("save-switch", "Save & switch", SwitchChoice::Save, 0x235b45),
+            (
+                "discard-switch",
+                "Discard & switch",
+                SwitchChoice::Discard,
+                0x733038,
+            ),
+            ("cancel-switch", "Cancel", SwitchChoice::Cancel, 0x314258),
+        ] {
+            actions = actions.child(action_btn(id, label, color).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.command(session.command(ResolveSceneSwitch { revision, choice }), cx);
+                },
+            )));
+        }
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(4.))
+            .bg(rgb(0x20202a))
+            .child(div().text_color(rgb(0xf9c77b)).child(format!(
+                "Save changes to “{}” before switching?", proj.active_title
+            )))
+            .child(format!("Destination: {}", target.display()))
+            .child("Discarding leaves the current manifest unchanged on disk. Imported files are kept.")
+            .child(actions);
+        if let Some(error) = &proj.last_error {
+            card = card.child(div().text_color(rgb(0xfecaca)).child(error.clone()));
+        }
+        card
+    }
+
     pub(super) fn render_project_card(
         &self,
         proj: &SceneProjectSnapshot,
@@ -31,6 +107,7 @@ impl StudioView {
     ) -> Div {
         let active_dir = proj.active_directory.clone();
         let scenes_root = proj.scenes_root.clone();
+        let session = proj.session;
 
         let project_actions = div()
             .flex()
@@ -38,44 +115,54 @@ impl StudioView {
             .gap(px(4.0))
             .child(
                 action_btn("proj-open-dir", "Open Folder", 0x234466).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.prompt_open_scene_folder(true, cx);
+                    move |_, _, _, cx| {
+                        Self::prompt_open_scene_folder(session, true, cx);
                     },
                 )),
             )
             .child(
                 action_btn("proj-open-json", "Open JSON", 0x1d354f).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.prompt_open_scene_folder(false, cx);
+                    move |_, _, _, cx| {
+                        Self::prompt_open_scene_folder(session, false, cx);
                     },
                 )),
             )
             .child(
                 action_btn("proj-new", "New Project", 0x1f4d3a).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.prompt_new_scene_project(scenes_root.clone(), cx);
+                    move |_, _, _, cx| {
+                        Self::prompt_new_scene_project(session, scenes_root.clone(), cx);
                     },
                 )),
             )
             .child(
                 action_btn(
                     "proj-save",
-                    if proj.manifest_dirty { "Save *" } else { "Save" },
-                    if proj.manifest_dirty { 0x7c4a12 } else { 0x1d2736 },
+                    if proj.manifest_dirty {
+                        "Save *"
+                    } else {
+                        "Save"
+                    },
+                    if proj.manifest_dirty {
+                        0x7c4a12
+                    } else {
+                        0x1d2736
+                    },
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.command(UiCommand::save_scene_manifest(), cx);
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.command(session.save_scene_manifest(), cx);
                 })),
             )
-            .child(action_btn("proj-reveal", "Reveal", 0x1d2736).on_click(cx.listener(
-                move |_, _, _, cx| {
-                    cx.reveal_path(&active_dir);
-                },
-            )))
+            .child(
+                action_btn("proj-reveal", "Reveal", 0x1d2736).on_click(cx.listener(
+                    move |_, _, _, cx| {
+                        cx.reveal_path(&active_dir);
+                    },
+                )),
+            )
             .child(
                 action_btn("proj-refresh", "Refresh", 0x1d2736).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.command(UiCommand::refresh_scene_catalog(), cx);
+                    move |this, _, _, cx| {
+                        this.command(session.refresh_scene_catalog(), cx);
                     },
                 )),
             );
@@ -198,6 +285,7 @@ impl StudioView {
             );
 
         if self.assets_panel.scenes_expanded {
+            let session = proj.session;
             let mut list = div()
                 .id("scene-projects-scroll")
                 .flex()
@@ -228,7 +316,7 @@ impl StudioView {
                         .hover(|s| s.bg(rgb(0x274c73)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !is_active {
-                                this.command(UiCommand::load_scene_folder(manifest.clone()), cx);
+                                this.command(session.load_scene_folder(manifest.clone()), cx);
                             }
                         }))
                         .child(div().text_color(rgb(0xe2e8f0)).child(format!(
@@ -249,27 +337,15 @@ impl StudioView {
         section
     }
 
-    fn render_asset_filters(&self, proj: &SceneProjectSnapshot, cx: &mut Context<Self>) -> (Div, Div) {
-        let cat_count = |c: AssetCategory| proj.assets.iter().filter(|a| a.category == c).count();
+    fn render_asset_filters(&self, counts: &CatalogCounts, cx: &mut Context<Self>) -> (Div, Div) {
         let mut cat_row = div().flex().flex_wrap().gap(px(3.0));
         cat_row = cat_row.child(
-            div()
-                .id("cat-all")
-                .cursor_pointer()
-                .px(px(5.0))
-                .py(px(2.0))
-                .rounded(px(3.0))
-                .text_size(px(10.0))
-                .bg(rgb(if self.assets_panel.category.is_none() {
-                    0x2a5a85
-                } else {
-                    0x192230
-                }))
+            filter_btn("cat-all", self.assets_panel.category.is_none(), 0x2a5a85)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.assets_panel.category = None;
                     cx.notify();
                 }))
-                .child(format!("All {}", proj.assets.len())),
+                .child(format!("All {}", counts.categories.iter().sum::<usize>())),
         );
         for c in AssetCategory::ALL {
             let id = match c {
@@ -279,79 +355,49 @@ impl StudioView {
                 AssetCategory::Skeleton => "cat-skel",
             };
             cat_row = cat_row.child(
-                div()
-                    .id(id)
-                    .cursor_pointer()
-                    .px(px(5.0))
-                    .py(px(2.0))
-                    .rounded(px(3.0))
-                    .text_size(px(10.0))
-                    .bg(rgb(if self.assets_panel.category == Some(c) {
-                        category_color(c)
-                    } else {
-                        0x192230
-                    }))
+                filter_btn(id, self.assets_panel.category == Some(c), category_color(c))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.assets_panel.category = Some(c);
                         cx.notify();
                     }))
-                    .child(format!("{} {}", c.badge(), cat_count(c))),
+                    .child(format!("{} {}", c.badge(), counts.categories[c as usize])),
             );
         }
 
-        let origin_count = |o: AssetOriginKind| proj.assets.iter().filter(|a| a.origin == o).count();
         let mut origin_row = div().flex().flex_wrap().gap(px(3.0));
         for (id, label, target) in [
             ("orig-all", "All Origins".to_owned(), None),
             (
                 "orig-local",
-                format!("Local {}", origin_count(AssetOriginKind::Local)),
+                format!("Local {}", counts.local),
                 Some(AssetOriginKind::Local),
             ),
             (
                 "orig-ext",
-                format!("Ext {}", origin_count(AssetOriginKind::External)),
+                format!("Ext {}", counts.external),
                 Some(AssetOriginKind::External),
             ),
             (
                 "orig-proc",
-                format!("Proc {}", origin_count(AssetOriginKind::Procedural)),
+                format!("Proc {}", counts.procedural),
                 Some(AssetOriginKind::Procedural),
             ),
         ] {
             origin_row = origin_row.child(
-                div()
-                    .id(id)
-                    .cursor_pointer()
-                    .px(px(5.0))
-                    .py(px(2.0))
-                    .rounded(px(3.0))
-                    .text_size(px(10.0))
-                    .bg(rgb(if self.assets_panel.origin == target {
-                        target.map_or(0x2a5a85, origin_color)
-                    } else {
-                        0x192230
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.assets_panel.origin = target;
-                        cx.notify();
-                    }))
-                    .child(label),
+                filter_btn(
+                    id,
+                    self.assets_panel.origin == target,
+                    target.map_or(0x2a5a85, origin_color),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.assets_panel.origin = target;
+                    cx.notify();
+                }))
+                .child(label),
             );
         }
         origin_row = origin_row.child(
-            div()
-                .id("orig-used-only")
-                .cursor_pointer()
-                .px(px(5.0))
-                .py(px(2.0))
-                .rounded(px(3.0))
-                .text_size(px(10.0))
-                .bg(rgb(if self.assets_panel.used_only {
-                    0x26547c
-                } else {
-                    0x192230
-                }))
+            filter_btn("orig-used-only", self.assets_panel.used_only, 0x26547c)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.assets_panel.used_only = !this.assets_panel.used_only;
                     cx.notify();
@@ -362,19 +408,8 @@ impl StudioView {
         (cat_row, origin_row)
     }
 
-    fn render_asset_row(
-        &self,
-        idx: usize,
-        item: &SceneAssetSummary,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let item_for_preview = item.clone();
-        let item_for_click = item.clone();
-        let aid = item.id;
-        let manifest_id_place = item.manifest_asset_id.clone();
-        let manifest_id_rm = item.manifest_asset_id.clone();
-        let reveal_path = item.source_path.clone();
-
+    fn asset_row_actions(proj: &SceneProjectSnapshot, idx: usize, cx: &mut Context<Self>) -> Div {
+        let item = &proj.assets[idx];
         let mut row_actions = div().flex().items_center().gap(px(3.0)).child(
             div()
                 .id(("asset-pv", idx))
@@ -386,33 +421,10 @@ impl StudioView {
                 .bg(rgb(0x255078))
                 .hover(|s| s.bg(rgb(0x326a9e)))
                 .text_color(rgb(0xf1f5f9))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_asset_preview(item_for_preview.clone(), cx);
-                }))
+                .on_click(Self::preview_click(proj, idx, cx))
                 .child("Preview"),
         );
-        if item.category == AssetCategory::Mesh || manifest_id_place.is_some() {
-            row_actions = row_actions.child(
-                div()
-                    .id(("asset-place", idx))
-                    .cursor_pointer()
-                    .px(px(5.0))
-                    .py(px(1.5))
-                    .rounded(px(3.0))
-                    .text_size(px(9.5))
-                    .bg(rgb(0x1f4d36))
-                    .hover(|s| s.bg(rgb(0x2a694a)))
-                    .text_color(rgb(0xdcfce7))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.command(
-                            UiCommand::spawn_asset_instance(aid, manifest_id_place.clone()),
-                            cx,
-                        );
-                    }))
-                    .child("Place"),
-            );
-        }
-        if let Some(p) = reveal_path {
+        if let Some(p) = item.source_path.clone() {
             row_actions = row_actions.child(
                 div()
                     .id(("asset-dir", idx))
@@ -430,7 +442,8 @@ impl StudioView {
                     .child("Dir"),
             );
         }
-        if let Some(mid) = manifest_id_rm {
+        if let Some(mid) = item.manifest_asset_id.clone() {
+            let session = proj.session;
             row_actions = row_actions.child(
                 div()
                     .id(("asset-rm", idx))
@@ -443,12 +456,21 @@ impl StudioView {
                     .hover(|s| s.bg(rgb(0x752c35)))
                     .text_color(rgb(0xfecaca))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.command(UiCommand::remove_asset_reference(mid.clone()), cx);
+                        this.command(session.remove_asset_reference(mid.clone()), cx);
                     }))
                     .child("×"),
             );
         }
 
+        row_actions
+    }
+
+    fn render_asset_row(
+        proj: &SceneProjectSnapshot,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let item = &proj.assets[idx];
         let mut card = div()
             .id(("asset-row", item.id.0))
             .flex()
@@ -471,9 +493,7 @@ impl StudioView {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_asset_preview(item_for_click.clone(), cx);
-                            }))
+                            .on_click(Self::preview_click(proj, idx, cx))
                             .child(
                                 div()
                                     .px(px(4.0))
@@ -520,18 +540,14 @@ impl StudioView {
                             .text_color(rgb(0x8ea3bd))
                             .child(truncate_label(&item.detail_line, 30)),
                     )
-                    .child(row_actions),
+                    .child(Self::asset_row_actions(proj, idx, cx)),
             );
 
         if let Some(ref p) = item.display_path {
             card = card.child(
                 div()
                     .text_size(px(9.0))
-                    .text_color(rgb(if item.file_exists {
-                        0x6d84a1
-                    } else {
-                        0xf87171
-                    }))
+                    .text_color(rgb(if item.file_exists { 0x6d84a1 } else { 0xf87171 }))
                     .child(truncate_tail(p, 46)),
             );
         }
@@ -543,44 +559,32 @@ impl StudioView {
         proj: &SceneProjectSnapshot,
         cx: &mut Context<Self>,
     ) -> Div {
+        let session = proj.session;
         let asset_actions = div()
             .flex()
             .flex_wrap()
             .gap(px(4.0))
             .child(
                 action_btn("asset-link-ext", "+ Link External", 0x6b4314).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.prompt_add_asset(false, cx);
+                    move |_, _, _, cx| {
+                        Self::prompt_add_asset(session, false, cx);
                     },
                 )),
             )
             .child(
-                action_btn("asset-import-local", "+ Import Local", 0x1c5736).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.prompt_add_asset(true, cx);
-                    }),
-                ),
+                action_btn("asset-import-local", "+ Import Local", 0x1c5736).on_click(cx.listener(
+                    move |_, _, _, cx| {
+                        Self::prompt_add_asset(session, true, cx);
+                    },
+                )),
             )
             .child(
                 action_btn("asset-mount-root", "+ Mount Root", 0x233349).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.prompt_add_asset_root(cx);
+                    move |_, _, _, cx| {
+                        Self::prompt_add_asset_root(session, cx);
                     },
                 )),
             );
-
-        let (cat_row, origin_row) = self.render_asset_filters(proj, cx);
-
-        let filtered: Vec<&SceneAssetSummary> = proj
-            .assets
-            .iter()
-            .filter(|a| {
-                self.assets_panel.category.is_none_or(|c| a.category == c)
-                    && self.assets_panel.origin.is_none_or(|o| a.origin == o)
-                    && (!self.assets_panel.used_only || a.usage_count > 0)
-            })
-            .collect();
-        let total_matching = filtered.len();
 
         let mut asset_scroll = div()
             .id("scene-assets-scroll")
@@ -594,7 +598,26 @@ impl StudioView {
             .rounded(px(4.0))
             .bg(rgb(0x0c1118));
 
-        if filtered.is_empty() {
+        let mut counts = CatalogCounts::default();
+        for (index, item) in proj.assets.iter().enumerate() {
+            counts.record(item);
+            if self
+                .assets_panel
+                .category
+                .is_some_and(|c| item.category != c)
+                || self.assets_panel.origin.is_some_and(|o| item.origin != o)
+                || (self.assets_panel.used_only && item.usage_count == 0)
+            {
+                continue;
+            }
+            if counts.matched < MAX_RENDERED_ASSET_ROWS {
+                asset_scroll = asset_scroll.child(Self::render_asset_row(proj, index, cx));
+            }
+            counts.matched += 1;
+        }
+        let total_matching = counts.matched;
+        let (cat_row, origin_row) = self.render_asset_filters(&counts, cx);
+        if total_matching == 0 {
             asset_scroll = asset_scroll.child(
                 div()
                     .p(px(6.0))
@@ -602,12 +625,8 @@ impl StudioView {
                     .text_color(rgb(0x6c829e))
                     .child("No matching assets. Use '+ Link External' or '+ Import Local' above to add assets."),
             );
-        } else {
-            for (idx, item) in filtered.into_iter().take(MAX_RENDERED_ASSET_ROWS).enumerate() {
-                asset_scroll = asset_scroll.child(self.render_asset_row(idx, item, cx));
-            }
-            if total_matching > MAX_RENDERED_ASSET_ROWS {
-                asset_scroll = asset_scroll.child(
+        } else if total_matching > MAX_RENDERED_ASSET_ROWS {
+            asset_scroll = asset_scroll.child(
                     div()
                         .p(px(4.0))
                         .text_size(px(10.0))
@@ -616,7 +635,6 @@ impl StudioView {
                             "Showing {MAX_RENDERED_ASSET_ROWS} of {total_matching} assets (use category/origin filters to narrow)"
                         )),
                 );
-            }
         }
 
         div()

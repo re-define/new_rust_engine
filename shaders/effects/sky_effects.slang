@@ -1,6 +1,7 @@
 // Composite physical atmosphere and screen-space lighting.
 import core.common;
 #include "core/weather.slang"
+#include "core/camera_response.slang"
 
 struct EffectsPush {
     uint64_t camera_bda;
@@ -38,18 +39,22 @@ float3 starRadiance(float2 uv, float height, float pixelAngle) {
     return tint * core * (0.11 + 1.55 * flux * flux);
 }
 
-float3 sampleSkyViewPhysical(GpuCamera cam,uint slot,float3 d,float pixelAngle) {
+float3 sampleSkyViewPhysical(GpuCamera cam, uint slot, float3 d, float pixelAngle, out bool skyLight) {
     float3 sky=sampleSkyViewDir(slot,d);
     float3 key=cam.shadow_direction_radius.xyz;
     float disk=diskResponse(length(d-key),cam.shadow_direction_radius.w,pixelAngle);
-    if(disk>0)
+    skyLight = disk > 0;
+    if (skyLight)
         sky+=((float4*)cam.skySh)[9].rgb*disk*cloudVisibility(cam,0,key);
     float day=smoothstep(-0.12,0.25,cam.sun_dir_and_hour.y);
     if(day<0.5 && d.y>0.05) {
         float2 uv=float2(skyCoords(d).x,asin(saturate(d.y))/1.5707963);
         float3 stars=starRadiance(uv,d.y,pixelAngle)*smoothstep(0.05,0.32,d.y)
                      *(1-smoothstep(0.0,0.5,day));
-        if(any(stars>0)) sky+=stars*cloudVisibility(cam,0,d);
+        if (any(stars > 0)) {
+            skyLight = true;
+            sky += stars * cloudVisibility(cam, 0, d);
+        }
     }
     return sky;
 }
@@ -189,14 +194,15 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         float4 far_w = mul(cam.inv_view_proj, float4(ndc, 0.001, 1.0));
         float3 view_dir = normalize(far_w.xyz / max(abs(far_w.w), 1e-5));
         float pixelAngle = 2. / (float(pc.height) * abs(cam.proj[1][1]));
-        float3 sky = (stySkyW < 0.999)
-            ? sampleSkyViewPhysical(cam, pc.sky_view_slot, view_dir, pixelAngle)
-            : float3(0.0);
+        bool skyLight = false;
+        float3 sky = float3(0.0);
+        if (stySkyW < 0.999)
+            sky = sampleSkyViewPhysical(cam, pc.sky_view_slot, view_dir, pixelAngle, skyLight);
         if (stySkyW > 0.001) {
             float3 stylizedSky = evalStylizedSky(cam, sty, view_dir);
             sky = (stySkyW >= 0.999) ? stylizedSky : lerp(sky, stylizedSky, stySkyW);
         }
-        gStorageImages[pc.out_hdr_slot][tid.xy] = float4(clamp(sky, 0.0, 65504.0), 0.0);
+        gStorageImages[pc.out_hdr_slot][tid.xy] = float4(clamp(sky, 0.0, 65504.0), skyLight ? SKY_LIGHT_ALPHA : 0.0);
         return;
     }
 

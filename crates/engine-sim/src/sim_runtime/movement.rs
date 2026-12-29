@@ -191,7 +191,7 @@ impl SimRuntime {
             let roster = self
                 .world
                 .resource::<simulation::AgentRoster>()
-                .map_or(&[][..], |r| r.0.as_slice());
+                .map_or(&[][..], |r| r.ids());
             let mut activity = self.world.column_reader::<AgentActivity>();
             let mut movers = self.world.column_reader::<MoverComponent>();
             let mut skeletons = self
@@ -329,10 +329,7 @@ impl SimRuntime {
         };
         // Release mutable column borrows before applying transforms in scene order.
         drop(jobs);
-        let roster = self
-            .world
-            .remove_resource::<simulation::AgentRoster>()
-            .unwrap_or_default();
+        let roster = simulation::AgentRoster::snapshot(&self.world);
         for MovementResult {
             npc_idx,
             skeleton,
@@ -349,7 +346,7 @@ impl SimRuntime {
             reactions,
         } in anim.movement.drain(..)
         {
-            let id = roster.0[npc_idx];
+            let id = roster.ids()[npc_idx];
             let Some(mover) = self.world.component::<MoverComponent>(id) else {
                 continue;
             };
@@ -436,8 +433,8 @@ impl SimRuntime {
 
             if systems.animation || cold {
                 let simulated = fixed_targets.is_some();
-                let warp_range = fixed_targets
-                    .unwrap_or_else(|| targets(&mut anim.warps, controller));
+                let warp_range =
+                    fixed_targets.unwrap_or_else(|| targets(&mut anim.warps, controller));
                 let alpha = frame.ctx.time.steps.alpha;
                 let physics = PhysicsAnimFeedback {
                     grounded: mover.state.grounded,
@@ -527,7 +524,6 @@ impl SimRuntime {
                 }
             }
         }
-        self.world.insert_resource(roster);
 
         frame.active = active_npc_count;
         Ok(())

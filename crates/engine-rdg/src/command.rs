@@ -157,7 +157,10 @@ impl ImageStateTrack {
     }
 
     #[inline]
-    pub(crate) fn sub_slice_mut<'a>(&self, arena: &'a mut [SubresourceTrack]) -> &'a mut [SubresourceTrack] {
+    pub(crate) fn sub_slice_mut<'a>(
+        &self,
+        arena: &'a mut [SubresourceTrack],
+    ) -> &'a mut [SubresourceTrack] {
         &mut arena[self.subresources.start as usize..self.subresources.end as usize]
     }
 }

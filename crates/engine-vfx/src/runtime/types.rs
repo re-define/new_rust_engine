@@ -1,9 +1,10 @@
 //! Runtime handles, data channel events, emitter state, and ribbon/lightning structs.
 
-use crate::asset::VfxSystemId;
+use crate::asset::{EmitterSpawn, VfxSystemAsset, VfxSystemId};
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Opaque generational handle to a live spawned VFX system instance in `VfxWorld`.
 /// Low 32 bits = slot index; high 32 bits = non-zero generation counter (O(1) lookup).
@@ -75,23 +76,68 @@ impl VfxDataChannel {
 
 /// Per-emitter runtime accumulator inside a live `VfxSystemInstance`.
 #[derive(Clone, Debug)]
-pub struct VfxEmitterState {
+pub(super) struct VfxEmitterState {
     pub spawn_accumulator: f32,
+    pub particles_until_s: f64,
     pub fired_bursts: Vec<bool>,
     pub prev_origin: DVec3,
     pub distance_accum: f32,
     /// Persistent GPU emitter constant table slot (`0..GPU_VFX_PERSISTENT_EMITTERS`)
     /// indexed by 64-byte GPU particles (`meta.x & 1023`).
-    pub emitter_slot: u16,
+    pub emitter_slot: Option<u16>,
     /// Stable internal ribbon trail ID used when `em.renderer` is `VfxRenderer::Ribbon`.
     pub ribbon_trail_id: u64,
 }
 
+impl VfxEmitterState {
+    pub(super) fn spawn_count(
+        &mut self,
+        spawn: &EmitterSpawn,
+        age_s: f32,
+        alive: bool,
+        origin: DVec3,
+        dt: f32,
+    ) -> u32 {
+        let mut count = self.consume_bursts(spawn, age_s);
+        if alive && spawn.rate_per_sec > 0.0 {
+            count = count.saturating_add(accumulate(
+                &mut self.spawn_accumulator,
+                spawn.rate_per_sec * dt,
+            ));
+        }
+        if alive && spawn.per_meter > 0.0 {
+            let moved = origin.distance(self.prev_origin) as f32;
+            count = count.saturating_add(
+                accumulate(&mut self.distance_accum, moved * spawn.per_meter).min(64),
+            );
+        }
+        self.prev_origin = origin;
+        count
+    }
+
+    pub(super) fn consume_bursts(&mut self, spawn: &EmitterSpawn, age_s: f32) -> u32 {
+        let mut count = 0u32;
+        for (fired, &(trigger, n)) in self.fired_bursts.iter_mut().zip(&spawn.bursts) {
+            if !*fired && age_s >= trigger {
+                *fired = true;
+                count = count.saturating_add(n);
+            }
+        }
+        count
+    }
+}
+
+fn accumulate(remainder: &mut f32, amount: f32) -> u32 {
+    *remainder += amount;
+    let whole = remainder.floor() as u32;
+    *remainder -= whole as f32;
+    whole
+}
+
 /// Active spawned Niagara system instance in the world.
 #[derive(Clone, Debug)]
-pub struct VfxSystemInstance {
-    pub handle: VfxInstanceHandle,
-    pub system: VfxSystemId,
+pub(super) struct VfxSystemInstance {
+    pub asset: Arc<VfxSystemAsset>,
     pub position: DVec3,
     pub rotation: Quat,
     pub scale: f32,

@@ -27,7 +27,6 @@ pub(super) fn dummy_array_img(handle: u64, mips: u32, layers: u32) -> RenderImag
     }
 }
 
-
 pub(super) fn dispatch() -> GpuCommand {
     GpuCommand::compute(PipelineHandle::null(), &(), [1; 3])
 }

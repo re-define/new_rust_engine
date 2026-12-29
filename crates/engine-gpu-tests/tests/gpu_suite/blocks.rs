@@ -3,11 +3,13 @@ use super::*;
 use engine_assets::{MaterialAsset, MeshFlags, primitives};
 use engine_core::EntityTags as T;
 use engine_render_core::{
-    CameraSnapshot, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode,
+    CameraSnapshot, DirectMode, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode,
+    layout::{MAX_LIGHTS, VIS_DIRECT_PRIM_BITS, VIS_INDEXED_PRIM_BITS},
 };
 use engine_runtime::{EngineConfig, EngineRuntime};
 use engine_world::{
-    ChunkBlueprint, EntitySpawnDesc, RepresentationConfig, StreamingConfig, static_scene,
+    ChunkBlueprint, EntitySpawnDesc, LightComponent, RepresentationConfig, StreamingConfig,
+    static_scene,
 };
 use glam::{DVec3, Vec3};
 
@@ -68,12 +70,70 @@ fn fixture(
     Ok((engine, cam, validation))
 }
 
+/// A deterministic 128 x 72 grid puts every direct draw on screen. Checking
+/// distinct GPUScene IDs catches aliases even when the submission count is correct.
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn direct_indexed_hits_survive_the_legacy_8192_visibility_limit() -> Result<()> {
+    const COLS: usize = 128;
+    const ROWS: usize = 72;
+    let (mut engine, cam, validation) = fixture([960, 540])?;
+    let mesh = engine
+        .assets
+        .insert_named("crowd/cube", primitives::unit_cube());
+    let material = engine
+        .assets
+        .insert_named("crowd/matte", MaterialAsset::default());
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            engine.world.spawn(EntitySpawnDesc {
+                world_position: DVec3::new(
+                    col as f64 - (COLS - 1) as f64 * 0.5,
+                    row as f64 - (ROWS - 1) as f64 * 0.5,
+                    0.,
+                ) * 0.06,
+                scale: Vec3::splat(0.04),
+                bounds_radius: 0.04,
+                tags: T::VISIBLE | T::PERSISTENT | T::TRADITIONAL_MESH,
+                mesh: mesh.id,
+                material: material.id,
+                ..Default::default()
+            })?;
+        }
+    }
+    let frame = engine.step_frame(cam, FrameInput::WARMUP, true, None, "Noon")?;
+    assert_eq!(
+        frame.metrics.gpu_stream.gpu_scene_instances as usize,
+        COLS * ROWS,
+        "the entire crowd must reach GPUScene before testing visibility"
+    );
+    let ids = frame
+        .metrics
+        .visibility
+        .unwrap()
+        .iter()
+        .map(|&v| v as u32)
+        .filter(|&id| id >> 30 == 3)
+        .map(|id| (id & ((1 << 30) - 1)) >> VIS_DIRECT_PRIM_BITS)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        ids.len(),
+        COLS * ROWS,
+        "direct indexed hits missing or aliased"
+    );
+    engine.flush_gpu()?;
+    drop(engine);
+    validation.finish()
+}
+
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn indexed_render_blocks_recover_primitives_beyond_the_first_16_bit_segment() -> Result<()> {
+    const SEGMENT_TRIS: usize = 1 << VIS_INDEXED_PRIM_BITS;
     let (mut engine, cam, validation) = fixture([320, 180])?;
     let assets = engine.assets.clone();
     let mut cube = primitives::unit_cube();
+    // The page's explicit traditional policy must override asset eligibility.
     cube.flags = MeshFlags::DAG_ELIGIBLE;
     let source = assets.insert_named("wide/indexed", cube.clone());
     let mut rows = Vec::new();
@@ -129,15 +189,21 @@ fn indexed_render_blocks_recover_primitives_beyond_the_first_16_bit_segment() ->
     for segments in [1, 2] {
         let mut wide = cube.clone();
         // The first N segments are degenerate. Only the final segment has area.
-        wide.indices = vec![0; segments * 65536 * 3];
+        wide.indices = vec![0; segments * SEGMENT_TRIS * 3];
         wide.indices.extend_from_slice(&cube.indices);
         assets.insert_with_id(source.id, wide);
         let samples = capture(&mut engine)?;
-        let mut slots = samples.map(|(id, _)| ((id >> 16) & 8191) as usize);
+        let mut slots =
+            samples.map(|(id, _)| ((id & ((1 << 29) - 1)) >> VIS_INDEXED_PRIM_BITS) as usize);
         slots.sort_unstable();
         assert_eq!(slots, [segments, 2 * segments + 1], "{samples:?}");
-        for ((idx, color), (_, expected)) in samples.iter().zip(reference) {
+        for (&(idx, color), (direct, expected)) in samples.iter().zip(reference) {
             assert_eq!(idx >> 30, 2);
+            assert_eq!(
+                idx & ((1 << VIS_INDEXED_PRIM_BITS) - 1),
+                direct & ((1 << VIS_DIRECT_PRIM_BITS) - 1),
+                "different cube triangle after adding {segments} degenerate segments"
+            );
             assert!(
                 color.iter().zip(expected).all(|(&c, e)| c.abs_diff(e) < 12),
                 "{samples:?} vs {reference:?}"
@@ -160,9 +226,7 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
     cam.sun_toward_sky = sun;
     cam.moon_toward_sky = -sun;
     engine.world.spawn(EntitySpawnDesc {
-        light: Some(engine_world::LightComponent::directional(
-            [1.; 3], 4., 0.25, 0.,
-        )),
+        light: Some(LightComponent::directional([1.; 3], 4., 0.25, 0.)),
         rotation: glam::Quat::from_rotation_arc(Vec3::NEG_Z, -sun),
         ..Default::default()
     })?;
@@ -215,49 +279,51 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
         .pages()
         .len();
     let mut coverage: Option<Vec<bool>> = None;
-    let mut sample = |threshold: f32, expected_indexed: u32, expected_dag: u32| -> Result<Vec<u8>> {
-        grid.aggregate_m = threshold;
-        engine
-            .world
-            .install_representations(engine_world::RepresentationIndex::new(
-                grid,
-                nodes.clone(),
-                pages as u32,
-            )?);
-        let total = expected_indexed + expected_dag;
-        for _ in 0..8 {
-            let step = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
-            if let Some(reference) = &coverage {
-                let stats = step.metrics.gpu_stream.static_blocks;
-                assert_eq!(stats.transition_rows, 4 - total);
-                assert_eq!(stats.skipped_transitions, 0);
-                let pixels = step.metrics.visibility.unwrap();
-                let changed = reference
-                    .iter()
-                    .zip(pixels.iter())
-                    .filter(|(a, b)| **a != (**b != 0))
-                    .count();
-                assert_eq!(changed, 0, "transition left uncovered pixels");
+    let mut sample =
+        |threshold: f32, expected_indexed: u32, expected_dag: u32| -> Result<Vec<u8>> {
+            grid.aggregate_m = threshold;
+            engine
+                .world
+                .install_representations(engine_world::RepresentationIndex::new(
+                    grid,
+                    nodes.clone(),
+                    pages as u32,
+                )?);
+            let total = expected_indexed + expected_dag;
+            for _ in 0..8 {
+                let step =
+                    engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
+                if let Some(reference) = &coverage {
+                    let stats = step.metrics.gpu_stream.static_blocks;
+                    assert_eq!(stats.transition_rows, 4 - total);
+                    assert_eq!(stats.skipped_transitions, 0);
+                    let pixels = step.metrics.visibility.unwrap();
+                    let changed = reference
+                        .iter()
+                        .zip(pixels.iter())
+                        .filter(|(a, b)| **a != (**b != 0))
+                        .count();
+                    assert_eq!(changed, 0, "transition left uncovered pixels");
+                }
             }
-        }
-        let frame = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
-        assert_eq!(
-            frame.metrics.gpu_stream.static_blocks.indexed_rows,
-            expected_indexed
-        );
-        assert_eq!(frame.metrics.gpu_stream.dag_instances_active, expected_dag);
-        let rgba = frame.rgba8.unwrap();
-        let vis = frame.metrics.visibility.unwrap();
-        coverage = Some(vis.iter().map(|v| *v != 0).collect());
-        let expected_vis_kind = if expected_dag > 0 { 0 } else { 3 };
-        let mut samples = vec![];
-        for x in [105, 160, 215] {
-            let i = 90 * 320 + x;
-            assert_eq!((vis[i] as u32) >> 30, expected_vis_kind);
-            samples.extend_from_slice(&rgba[4 * i..4 * i + 3]);
-        }
-        Ok(samples)
-    };
+            let frame = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
+            assert_eq!(
+                frame.metrics.gpu_stream.static_blocks.indexed_rows,
+                expected_indexed
+            );
+            assert_eq!(frame.metrics.gpu_stream.dag_instances_active, expected_dag);
+            let rgba = frame.rgba8.unwrap();
+            let vis = frame.metrics.visibility.unwrap();
+            coverage = Some(vis.iter().map(|v| *v != 0).collect());
+            let expected_vis_kind = if expected_dag > 0 { 0 } else { 3 };
+            let mut samples = vec![];
+            for x in [105, 160, 215] {
+                let i = 90 * 320 + x;
+                assert_eq!((vis[i] as u32) >> 30, expected_vis_kind);
+                samples.extend_from_slice(&rgba[4 * i..4 * i + 3]);
+            }
+            Ok(samples)
+        };
     let before = sample(80., 3, 0)?;
     let merged = sample(1., 0, 1)?;
     let again = sample(80., 3, 0)?;
@@ -276,8 +342,6 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn clustered_direct_reads_the_last_packed_light_without_duplicating_its_energy() -> Result<()> {
-    use engine_render_core::{DirectMode, layout::MAX_LIGHTS};
-    use engine_world::LightComponent;
     let (mut engine, cam, validation) = fixture([320, 180])?;
     engine.render_config.options.direct = DirectMode::Clustered;
     engine.render_config.options.reflections = engine_render_core::SurfaceMode::Off;
@@ -306,7 +370,7 @@ fn clustered_direct_reads_the_last_packed_light_without_duplicating_its_energy()
             ..Default::default()
         })?);
     }
-    // Sweep over 10-bit packing lanes, group boundaries, and the old 512-light
+    // Sweep over packed index lanes, group boundaries, and the old 512-light
     // limit. Every frame has exactly one emitter. A stale alias read can be
     // intermittent, so check the resolved pixel on *every* readback.
     let sample = |engine: &mut EngineRuntime, count: u32| -> Result<[u8; 5]> {
@@ -364,10 +428,9 @@ fn clustered_direct_reads_the_last_packed_light_without_duplicating_its_energy()
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn a_full_froxel_preserves_the_last_light() -> Result<()> {
-    use engine_render_core::layout::MAX_LIGHTS;
-    use engine_world::LightComponent;
-
     let (mut engine, cam, validation) = fixture([320, 180])?;
+    // Exercise the stochastic proposal independently of the clustered sweep.
+    engine.render_config.options.direct = DirectMode::Mega;
     let mesh = engine
         .assets
         .insert_named("light/probe", primitives::unit_cube());
@@ -395,6 +458,11 @@ fn a_full_froxel_preserves_the_last_light() -> Result<()> {
         let cut = FrameInput::WARMUP.with_camera_cut();
         engine.step_frame(cam.clone(), cut, false, None, "Noon")?;
         let out = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
+        assert_eq!(
+            out.metrics.gpu_stream.lights,
+            [MAX_LIGHTS, MAX_LIGHTS, 0],
+            "including unlit lamps, the full light list must reach the GPU"
+        );
         let i = 4 * (90 * 320 + 160);
         Ok(out.rgba8.unwrap()[i..i + 3].to_vec())
     };
@@ -422,7 +490,7 @@ fn a_full_froxel_preserves_the_last_light() -> Result<()> {
 fn uhd_one_material_covers_every_visible_pixel_across_dispatch_rows() -> Result<()> {
     let [w, h] = [3840, 2160];
     let (mut engine, cam, validation) = fixture([w, h])?;
-    engine.render_config.options.direct = engine_render_core::DirectMode::Clustered;
+    engine.render_config.options.direct = DirectMode::Clustered;
     engine.render_config.options.reflections = engine_render_core::SurfaceMode::Off;
     engine.render_config.options.transmission = engine_render_core::SurfaceMode::Off;
     engine.render_config.enable_shadows = false;

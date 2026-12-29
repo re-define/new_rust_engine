@@ -1,19 +1,29 @@
 //! Point producers and consumers communicate through a typed blackboard slot.
-//! A different producer can provide authored or procedurally generated points.
+//! With PCG disabled, the splat shader emits from a single camera-local point.
 use super::*;
-use engine_render_core::{ComputeBuffer, ParticleMode, PcgMode};
+use engine_render_core::{BlackboardSlot, ComputeBuffer, ParticleMode, PcgMode, prod};
 
 /// World-space float3 position and a u32 seed per point (16 bytes).
 #[derive(Clone, Copy)]
-pub(crate) struct PcgPoints {
-    pub(crate) buffer: ComputeBuffer,
-    pub(crate) count: u32,
+struct PcgPoints {
+    buffer: ComputeBuffer,
+    count: u32,
+}
+
+impl BlackboardSlot for PcgPoints {
+    type Product = prod::PcgPoints;
+    type Value = Self;
 }
 
 pub(crate) struct WorldScatter;
 /// Packed energy accumulation, one u32 per render pixel.
-#[derive(Clone, Copy)]
-pub(crate) struct ParticleEnergy(pub(crate) ComputeBuffer);
+struct ParticleEnergy;
+
+impl BlackboardSlot for ParticleEnergy {
+    type Product = prod::ParticleEnergy;
+    type Value = ComputeBuffer;
+}
+
 pub(crate) enum ParticleStage {
     Clear,
     Splat,
@@ -54,20 +64,28 @@ impl RenderSystem for WorldScatter {
             engine_render_core::buf::WORLD_POINTS,
             u64::from(count),
         )?;
+        let camera = &env.frame_buffers().camera_buf;
         let pc = Push {
-            camera: env.frame_buffers().camera_buf.device_address,
+            camera: camera.device_address,
             points: buffer.address,
             point_count: count,
             grid_side: SIDE,
             ..Default::default()
         };
         let pipes = crate::pipelines::ParticlesPipelines::get(env)?;
+        let camera_read = (
+            rdg.track_buffer(camera.handle),
+            RdgBufferUsage::ComputeStorageRead,
+        );
         let grid = env.config.options.pcg == PcgMode::Grid;
         rdg.add_system(
             if grid { "PcgGrid" } else { "PcgScatter" },
             RdgQueue::AsyncCompute,
             vec![],
-            vec![(buffer.id, RdgBufferUsage::ComputeStorageWrite)],
+            vec![
+                camera_read,
+                (buffer.id, RdgBufferUsage::ComputeStorageWrite),
+            ],
             GpuCommand::compute(
                 pipes.pcg_points,
                 &Push {
@@ -78,7 +96,7 @@ impl RenderSystem for WorldScatter {
             ),
             false,
         );
-        bb.insert_custom(PcgPoints { buffer, count });
+        bb.insert_slot::<PcgPoints>(PcgPoints { buffer, count });
         Ok(())
     }
 }
@@ -94,7 +112,6 @@ impl RenderSystem for ParticleStage {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let t = &env.gpu_scene.viewport.targets;
-        let points = bb.get_custom::<PcgPoints>().copied();
         if matches!(self, Self::Clear) {
             let energy = env.transient_buffer_typed(
                 rdg,
@@ -102,34 +119,39 @@ impl RenderSystem for ParticleStage {
                 u64::from(t.width) * u64::from(t.height),
             )?;
             rdg.fill_buffer_on_queue("ParticleClear", RdgQueue::AsyncCompute, energy.id, 0);
-            bb.insert_custom(ParticleEnergy(energy));
+            bb.insert_slot::<ParticleEnergy>(energy);
             return Ok(());
         }
-        let energy = bb
-            .get_custom::<ParticleEnergy>()
-            .ok_or_else(|| anyhow::anyhow!("particle systems require ParticleEnergy"))?
-            .0;
+        let energy = bb.require_slot::<ParticleEnergy>()?;
         let hdr = bb.hdr_color;
-        let pc = Push {
-            camera: env.frame_buffers().camera_buf.device_address,
-            vis: t.vis64_buf.device_address,
-            points: points.map_or(0, |p| p.buffer.address),
+        let camera = &env.frame_buffers().camera_buf;
+        let mut pc = Push {
+            camera: camera.device_address,
             energy: energy.address,
-            point_count: points.map_or(1, |p| p.count),
-            grid_side: 0,
             mode: u32::from(env.config.options.particles == ParticleMode::Snow),
             hdr: rdg.image_info(hdr).storage_slot,
+            ..Default::default()
         };
         let pipes = crate::pipelines::ParticlesPipelines::get(env)?;
+        let camera_read = (
+            rdg.track_buffer(camera.handle),
+            RdgBufferUsage::ComputeStorageRead,
+        );
         if matches!(self, Self::Splat) {
-            let mut buffers = vec![
+            let mut buffers = Vec::with_capacity(4);
+            buffers.extend([
+                camera_read,
                 (
                     rdg.track_buffer(t.vis64_buf.handle),
                     RdgBufferUsage::ComputeStorageRead,
                 ),
                 (energy.id, RdgBufferUsage::ComputeStorageReadWrite),
-            ];
-            if let Some(points) = points {
+            ]);
+            pc.vis = t.vis64_buf.device_address;
+            pc.point_count = 1; // With PCG disabled the shader uses one camera-local emitter.
+            if let Some(points) = bb.slot::<PcgPoints>() {
+                pc.points = points.buffer.address;
+                pc.point_count = points.count;
                 buffers.push((points.buffer.id, RdgBufferUsage::ComputeStorageRead));
             }
             rdg.add_system(
@@ -145,7 +167,7 @@ impl RenderSystem for ParticleStage {
                 "ParticleComposite",
                 RdgQueue::Graphics,
                 vec![RdgImageAccess::all(hdr, RdgUsage::ComputeStorageReadWrite)],
-                vec![(energy.id, RdgBufferUsage::ComputeStorageRead)],
+                vec![camera_read, (energy.id, RdgBufferUsage::ComputeStorageRead)],
                 GpuCommand::compute(
                     pipes.particle_resolve,
                     &pc,

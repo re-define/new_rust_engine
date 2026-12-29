@@ -373,7 +373,7 @@ fn gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_
             prev_foliage_skin_base: Some((FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT) as u32),
             skin_matrices: vec![Mat4::IDENTITY; FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT * 2],
             selected_entity: None,
-                extensions: Default::default(),
+            extensions: Default::default(),
         },
     );
     assert_eq!(
@@ -410,7 +410,7 @@ fn gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_
             prev_foliage_skin_base: Some(count as u32),
             skin_matrices: vec![Mat4::IDENTITY; count * 2],
             selected_entity: None,
-                extensions: Default::default(),
+            extensions: Default::default(),
         },
     );
     assert_eq!(rigid.scene.instance_count(), 2);
@@ -514,7 +514,6 @@ fn static_mesh_and_cluster_handles_share_their_page_through_physics_activation()
     Ok(())
 }
 
-
 #[test]
 fn fast_geo_zero_entity_extraction_reuses_shared_batch_and_unmounts_cleanly() -> anyhow::Result<()>
 {
@@ -545,7 +544,7 @@ fn fast_geo_zero_entity_extraction_reuses_shared_batch_and_unmounts_cleanly() ->
         prev_foliage_skin_base: None,
         skin_matrices: vec![],
         selected_entity: None,
-                extensions: Default::default(),
+        extensions: Default::default(),
     };
 
     let s1 = cache.extract(&world, &assets, make_input(1));
@@ -608,4 +607,3 @@ fn fast_geo_zero_entity_extraction_reuses_shared_batch_and_unmounts_cleanly() ->
     assert_eq!(c3.scene.instance_count(), 0);
     Ok(())
 }
-

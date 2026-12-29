@@ -15,7 +15,7 @@ pub fn mib(bytes: u64) -> f64 {
 
 use std::sync::{OnceLock, RwLock};
 
-/// Open, extensible Look-Dev & renderer debug visualization identifier (`0..7` built-in,
+/// Open, extensible Look-Dev & renderer debug visualization identifier (`0..=7` built-in,
 /// `>= 8` dynamically registered by render feature crates via `debug_view_registry()`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -54,38 +54,14 @@ impl DebugViewId {
     }
 
     pub fn label(self) -> String {
-        match self {
-            Self::LIT => return "Lit".into(),
-            Self::CLUSTERS => return "Clusters".into(),
-            Self::CLOD => return "CLOD".into(),
-            Self::VOXELS => return "Voxels".into(),
-            Self::VIS_BUFFER => return "VisBuf".into(),
-            Self::NORMALS => return "Normal".into(),
-            Self::ROUGHNESS => return "Rough".into(),
-            Self::MOTION_VECTORS => return "Motion".into(),
-            _ => {}
-        }
         debug_view_registry()
-            .describe(self)
-            .map(|d| d.label)
+            .map_desc(self, |d| d.label.clone())
             .unwrap_or_else(|| format!("View {}", self.0))
     }
 
     pub fn legend(self) -> String {
-        match self {
-            Self::LIT => return "Keys 1-8 / V: switch or cycle debug visualization".into(),
-            Self::CLUSTERS => return "Hue = NDAG cluster/meshlet ID | Checker = 4x4x4 voxel | Gray = traditional".into(),
-            Self::CLOD => return "Blue=LOD0 | Cyan=LOD1 | Green=LOD2 | Yellow=LOD3 | Red=LOD4+ | Magenta=Voxel | WhiteCyan=StreamLeaf".into(),
-            Self::VOXELS => return "Magenta=HW 4x4x4 Brick | Orange=SW Brick | Green=SW MicroTri | Blue=HW Tri | Gray=Trad".into(),
-            Self::VIS_BUFFER => return "Hash = per-triangle or per-4x4x4-voxel-cell Vis64 ID".into(),
-            Self::NORMALS => return "RGB = world-space octahedral normal (N * 0.5 + 0.5)".into(),
-            Self::ROUGHNESS => return "Gray = linear roughness | Cyan tint = SGGX voxel alpha".into(),
-            Self::MOTION_VECTORS => return "RG = amplified screen-space velocity | Blue = moving tag".into(),
-            _ => {}
-        }
         debug_view_registry()
-            .describe(self)
-            .map(|d| d.legend)
+            .map_desc(self, |d| d.legend.clone())
             .unwrap_or_default()
     }
 
@@ -170,7 +146,7 @@ impl DebugViewRegistry {
         }
     }
 
-    /// Register (or return existing) open custom debug view for a render feature or plugin.
+    /// The first registration owns its CLI name and aliases.
     pub fn register(
         &self,
         cli_name: impl Into<String>,
@@ -179,23 +155,45 @@ impl DebugViewRegistry {
         aliases: &[&str],
     ) -> DebugViewId {
         let cli_lower = cli_name.into().to_ascii_lowercase();
-        let mut guard = self.entries.write().unwrap();
-        if let Some(existing) = guard.iter().find(|e| e.cli_name == cli_lower) {
-            return existing.id;
+        let label = label.into();
+        let legend = legend.into();
+        let mut entries = self.entries.write().unwrap();
+        if let Some(id) = Self::lookup(&entries, &cli_lower) {
+            return id;
         }
-        let id = DebugViewId(guard.len() as u32);
-        guard.push(DebugViewDesc {
+        let id = DebugViewId(entries.len() as u32);
+        let aliases = aliases
+            .iter()
+            .filter(|alias| Self::lookup(&entries, alias).is_none())
+            .map(|alias| alias.to_ascii_lowercase())
+            .collect();
+        entries.push(DebugViewDesc {
             id,
             cli_name: cli_lower,
-            aliases: aliases.iter().map(|a| a.to_ascii_lowercase()).collect(),
-            label: label.into(),
-            legend: legend.into(),
+            aliases,
+            label,
+            legend,
         });
         id
     }
 
+    fn lookup(entries: &[DebugViewDesc], key: &str) -> Option<DebugViewId> {
+        entries
+            .iter()
+            .find(|e| {
+                e.cli_name.eq_ignore_ascii_case(key)
+                    || e.aliases.iter().any(|a| a.eq_ignore_ascii_case(key))
+            })
+            .map(|e| e.id)
+    }
+
+    fn map_desc<T>(&self, id: DebugViewId, f: impl FnOnce(&DebugViewDesc) -> T) -> Option<T> {
+        let entries = self.entries.read().unwrap();
+        entries.get(id.0 as usize).map(f)
+    }
+
     pub fn describe(&self, id: DebugViewId) -> Option<DebugViewDesc> {
-        self.entries.read().unwrap().get(id.0 as usize).cloned()
+        self.map_desc(id, Clone::clone)
     }
 
     pub fn all(&self) -> Vec<DebugViewDesc> {
@@ -203,19 +201,11 @@ impl DebugViewRegistry {
     }
 
     pub fn parse_cli(&self, raw: &str) -> Option<DebugViewId> {
-        let key = raw.to_ascii_lowercase();
-        let guard = self.entries.read().unwrap();
-        guard
-            .iter()
-            .find(|e| e.cli_name == key || e.aliases.iter().any(|a| a == &key))
-            .map(|e| e.id)
+        Self::lookup(&self.entries.read().unwrap(), raw)
     }
 
     pub fn next(&self, current: DebugViewId) -> DebugViewId {
         let guard = self.entries.read().unwrap();
-        if guard.is_empty() {
-            return DebugViewId::LIT;
-        }
         let idx = (current.0 as usize + 1) % guard.len();
         guard[idx].id
     }
@@ -247,7 +237,15 @@ mod debug_view_tests {
         assert_eq!(reg.parse_cli("clod"), Some(DebugViewId::CLOD));
         assert_eq!(reg.parse_cli("voxels"), Some(DebugViewId::VOXELS));
         assert_eq!(reg.parse_cli("invalid"), None);
-        let custom = reg.register("rvt-tiles", "RVT", "RVT physical page heat", &["rvt"]);
+        let custom = reg.register(
+            "rvt-tiles",
+            "RVT",
+            "RVT physical page heat",
+            &["rvt", "LoD"],
+        );
+        assert_eq!(reg.parse_cli("LOD"), Some(DebugViewId::CLOD));
+        assert_eq!(reg.register("RVT", "duplicate", "", &[]), custom);
+        assert_eq!(reg.describe(custom).unwrap().aliases, ["rvt"]);
         assert_eq!(custom.as_u32(), 8);
         assert_eq!(reg.parse_cli("rvt"), Some(custom));
         assert_eq!(reg.parse_cli("rvt-tiles"), Some(custom));
@@ -256,13 +254,17 @@ mod debug_view_tests {
     }
 }
 
-#[cfg(feature = "bridge")]
+#[cfg(feature = "catalog")]
 mod assets;
 #[cfg(feature = "bridge")]
 mod bridge;
 #[cfg(feature = "bridge")]
+mod timeline;
+#[cfg(feature = "catalog")]
 pub use assets::*;
 #[cfg(feature = "bridge")]
 pub use bridge::*;
 #[cfg(feature = "bridge")]
 pub use engine_core::time::{FrameTime, TimeMode};
+#[cfg(feature = "bridge")]
+pub use timeline::*;

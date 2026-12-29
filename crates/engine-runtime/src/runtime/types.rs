@@ -2,11 +2,11 @@ use super::*;
 use engine_render_core::reconstruction::ReconstructionFactory;
 use std::path::PathBuf;
 
+pub use engine_sim::NpcMoverSystem;
 pub use engine_sim::agent::{
     AgentBehavior, AgentController, AgentMotion, AgentUpdate, AgentView, AnimationEvents,
     FrameTimings, MoverUafCheckpoint, NpcAgent,
 };
-pub use engine_sim::NpcMoverSystem;
 
 #[derive(Clone)]
 pub struct EngineConfig {

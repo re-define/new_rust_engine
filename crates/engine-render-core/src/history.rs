@@ -51,6 +51,7 @@ pub(crate) struct Inputs {
     caches: [bool; 2],
     flags: u32,
     taa: bool,
+    graded_history: bool,
     surface: u32,
     atmosphere: u32,
 }
@@ -85,6 +86,9 @@ impl Inputs {
             surface,
             atmosphere,
             taa: config.enable_taa,
+            graded_history: config.enable_taa
+                && options.reconstruction.mode == engine_render_api::ReconstructionMode::Native
+                && config.stylized.penumbra_enabled(),
             caches: [
                 demands.contains::<demand::WorldRadianceCacheDemand>(),
                 demands.contains::<demand::DirectionalRadianceCacheDemand>() && rays.surface,
@@ -123,6 +127,7 @@ impl Inputs {
             && indirect
             && reflection
             && self.taa == old.taa
+            && self.graded_history == old.graded_history
             && a.reconstruction == b.reconstruction
             && a.transmission == b.transmission
             && a.denoise == b.denoise
@@ -268,6 +273,11 @@ mod tests {
         assert!(r.shadow && !r.direct && r.indirect && r.reflection);
         assert_eq!(flags, CAMERA_FLAG_RESET_DISPLAY);
         b = a;
+        b.graded_history = !a.graded_history;
+        let (r, flags) = b.compare(a);
+        assert!(r.shadow && r.direct && r.indirect && r.reflection);
+        assert_eq!(flags, CAMERA_FLAG_RESET_DISPLAY);
+        b = a;
         b.options.transmission = SurfaceMode::Off;
         let (r, flags) = b.compare(a);
         assert!(r.shadow && r.direct && r.indirect && r.reflection);
@@ -311,9 +321,18 @@ mod tests {
             jitter_ndc: [0.0, 0.0],
         };
 
-        assert_ne!(hist.advance(&cam, t0, inputs).flags & CAMERA_FLAG_CAMERA_CUT, 0);
-        assert_eq!(hist.advance(&cam, t1, inputs).flags & CAMERA_FLAG_CAMERA_CUT, 0);
+        assert_ne!(
+            hist.advance(&cam, t0, inputs).flags & CAMERA_FLAG_CAMERA_CUT,
+            0
+        );
+        assert_eq!(
+            hist.advance(&cam, t1, inputs).flags & CAMERA_FLAG_CAMERA_CUT,
+            0
+        );
         cam.world_pos = DVec3::new(-500.0, 10.0, 800.0);
-        assert_ne!(hist.advance(&cam, t2, inputs).flags & CAMERA_FLAG_CAMERA_CUT, 0);
+        assert_ne!(
+            hist.advance(&cam, t2, inputs).flags & CAMERA_FLAG_CAMERA_CUT,
+            0
+        );
     }
 }

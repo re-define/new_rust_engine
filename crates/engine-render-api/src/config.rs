@@ -168,6 +168,7 @@ pub struct RenderOptions {
     pub shadow: ShadowMode,
     pub rays: SecondaryRays,
     pub ray_wind: RayWind,
+    /// Chosen when the GPU scene is created. Switch backends by reloading the scene.
     pub ray_backend: RayAccelBackend,
     pub local_shadows: LocalShadows,
     pub direct: DirectMode,
@@ -293,6 +294,8 @@ pub struct RenderConfig {
     pub enable_shadows: bool,
     /// Build diagnostic nodes, edges and queue assignments only for selected frames.
     pub capture_graph: bool,
+    /// Include transient allocation names and lifetimes without forcing synchronous graph capture.
+    pub capture_timeline: bool,
     /// Include raw visibility words in synchronous frame readback for culling audits.
     pub capture_visibility: bool,
     /// Optional diagnostic threshold on live device-local bytes. Zero disables it.
@@ -396,6 +399,7 @@ impl Default for RenderConfig {
             enable_shadows: true,
             geometry: Default::default(),
             capture_graph: false,
+            capture_timeline: false,
             capture_visibility: false,
             options: Default::default(),
             rdg: Default::default(),

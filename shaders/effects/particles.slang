@@ -1,4 +1,5 @@
 import core.common;
+#include "core/camera_response.slang"
 #include "sampling/sequence.slang"
 #include "raytracing/surface_trace.slang"
 
@@ -103,5 +104,7 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
     float3 tint = pc.mode == 0 ? float3(1,0.82,0.28) : float3(0.78,0.88,1);
     float4 hdr = gStorageImages[pc.hdr][id.xy];
     hdr.rgb += tint * min(amount*(1.0/1024.0),6.0);
+    // Keep the subpixel light's history on sky. The surface tag is already >= 1.
+    hdr.a = max(hdr.a, SKY_LIGHT_ALPHA);
     gStorageImages[pc.hdr][id.xy] = hdr;
 }

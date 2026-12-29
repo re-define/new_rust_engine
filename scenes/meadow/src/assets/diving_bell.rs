@@ -1,7 +1,7 @@
 //! Hero Landmark: Overgrown Rusted Diving Bell (Hull, Porthole, Ladder, Walkway, Buried Hatch).
 
 use super::MeshAcc;
-use engine_assets::MeshAsset;
+use engine_sim::authoring::MeshAsset;
 use glam::Vec3;
 use std::f32::consts::TAU;
 
@@ -100,16 +100,36 @@ pub fn build_diving_bell_hull_mesh() -> MeshAsset {
 
         let sag0 = (a0 * 3.0).sin() * 0.06;
         let sag1 = (a1 * 3.0).sin() * 0.06;
-        let top0 = Vec3::new(a0.cos() * (r_out + 0.04), y_walk + 0.96 + sag0, a0.sin() * (r_out + 0.04));
-        let top1 = Vec3::new(a1.cos() * (r_out + 0.04), y_walk + 0.96 + sag1, a1.sin() * (r_out + 0.04));
-        let mid0 = Vec3::new(a0.cos() * (r_out + 0.02), y_walk + 0.48 + sag0 * 0.6, a0.sin() * (r_out + 0.02));
-        let mid1 = Vec3::new(a1.cos() * (r_out + 0.02), y_walk + 0.48 + sag1 * 0.6, a1.sin() * (r_out + 0.02));
+        let top0 = Vec3::new(
+            a0.cos() * (r_out + 0.04),
+            y_walk + 0.96 + sag0,
+            a0.sin() * (r_out + 0.04),
+        );
+        let top1 = Vec3::new(
+            a1.cos() * (r_out + 0.04),
+            y_walk + 0.96 + sag1,
+            a1.sin() * (r_out + 0.04),
+        );
+        let mid0 = Vec3::new(
+            a0.cos() * (r_out + 0.02),
+            y_walk + 0.48 + sag0 * 0.6,
+            a0.sin() * (r_out + 0.02),
+        );
+        let mid1 = Vec3::new(
+            a1.cos() * (r_out + 0.02),
+            y_walk + 0.48 + sag1 * 0.6,
+            a1.sin() * (r_out + 0.02),
+        );
         acc.push_cylinder(top0, top1, 0.042, 0.042, 6);
         acc.push_cylinder(mid0, mid1, 0.032, 0.032, 6);
 
         if s % 2 == 0 {
             acc.push_cylinder(o0, top0, 0.038, 0.035, 6);
-            let bracket_base = Vec3::new(a0.cos() * (r_in - 0.08), y_walk - 0.55, a0.sin() * (r_in - 0.08));
+            let bracket_base = Vec3::new(
+                a0.cos() * (r_in - 0.08),
+                y_walk - 0.55,
+                a0.sin() * (r_in - 0.08),
+            );
             acc.push_cylinder(bracket_base, o0b, 0.04, 0.04, 5);
         }
     }
@@ -136,9 +156,27 @@ pub fn build_diving_bell_hull_mesh() -> MeshAsset {
         let h1 = 0.10 + ((i + 1) as f32 / lad_steps as f32) * 5.25;
         let c0 = ladder_pt(h0);
         let c1 = ladder_pt(h1);
-        acc.push_cylinder(c0 - lad_tan * lad_half_w, c1 - lad_tan * lad_half_w, 0.045, 0.045, 6);
-        acc.push_cylinder(c0 + lad_tan * lad_half_w, c1 + lad_tan * lad_half_w, 0.045, 0.045, 6);
-        acc.push_cylinder(c0 - lad_tan * lad_half_w, c0 + lad_tan * lad_half_w, 0.032, 0.032, 6);
+        acc.push_cylinder(
+            c0 - lad_tan * lad_half_w,
+            c1 - lad_tan * lad_half_w,
+            0.045,
+            0.045,
+            6,
+        );
+        acc.push_cylinder(
+            c0 + lad_tan * lad_half_w,
+            c1 + lad_tan * lad_half_w,
+            0.045,
+            0.045,
+            6,
+        );
+        acc.push_cylinder(
+            c0 - lad_tan * lad_half_w,
+            c0 + lad_tan * lad_half_w,
+            0.032,
+            0.032,
+            6,
+        );
     }
 
     // 5. Heavy circular Porthole Frame & 8 radial spokes on left-front flank (`angle ~ 2.15 rad`)
@@ -158,7 +196,8 @@ pub fn build_diving_bell_hull_mesh() -> MeshAsset {
     }
     for spoke in 0..8 {
         let a = (spoke as f32 / 8.0) * TAU;
-        let p_out = ph_center + (ph_right * a.cos() + ph_up * a.sin()) * (ph_rad - 0.04) + ph_n * 0.12;
+        let p_out =
+            ph_center + (ph_right * a.cos() + ph_up * a.sin()) * (ph_rad - 0.04) + ph_n * 0.12;
         acc.push_cylinder(ph_center + ph_n * 0.14, p_out, 0.035, 0.035, 6);
     }
     acc.push_sphere(ph_center + ph_n * 0.15, Vec3::splat(0.18), 6, 10);
@@ -169,7 +208,12 @@ pub fn build_diving_bell_hull_mesh() -> MeshAsset {
 /// Dark shadowed interior cavity & subtly reflective teal-slate porthole glass disk.
 pub(crate) fn build_diving_bell_glass_and_cavity_mesh() -> (MeshAsset, MeshAsset) {
     let mut cav = MeshAcc::default();
-    cav.push_sphere(Vec3::new(-0.35, 3.95, 0.15), Vec3::new(1.85, 1.55, 1.85), 10, 16);
+    cav.push_sphere(
+        Vec3::new(-0.35, 3.95, 0.15),
+        Vec3::new(1.85, 1.55, 1.85),
+        10,
+        16,
+    );
 
     let mut glass = MeshAcc::default();
     let ph_ang = 2.15_f32;
@@ -205,7 +249,12 @@ pub(crate) fn build_diving_bell_glass_and_cavity_mesh() -> (MeshAsset, MeshAsset
 /// Secondary half-buried rusted hull hatch peeking out of the foreground-right hill!
 pub(crate) fn build_buried_hatch_mesh() -> MeshAsset {
     let mut acc = MeshAcc::default();
-    acc.push_sphere(Vec3::new(0.0, -0.35, 0.0), Vec3::new(2.25, 1.75, 2.25), 14, 24);
+    acc.push_sphere(
+        Vec3::new(0.0, -0.35, 0.0),
+        Vec3::new(2.25, 1.75, 2.25),
+        14,
+        24,
+    );
     for s in 0..24 {
         let a0 = (s as f32 / 24.0) * TAU;
         let a1 = ((s + 1) as f32 / 24.0) * TAU;

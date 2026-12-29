@@ -62,9 +62,9 @@ def rounded_uv(size, bevel, steps):
 
 
 class Mesh:
-    def __init__(self, name, *, horizon=False, wind=False, indexed=False, cast=True):
+    def __init__(self, name, *, horizon=False, wind=False, cast=True):
         self.name = name
-        self.props = {"horizon": horizon, "wind": wind, "indexed": indexed, "cast": cast}
+        self.props = {"horizon": horizon, "wind": wind, "cast": cast}
         self.verts, self.faces, self.slots, self.shade = [], [], [], []
         self.mats = {}
         self.strips = []

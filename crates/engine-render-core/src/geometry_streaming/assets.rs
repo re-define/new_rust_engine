@@ -1,21 +1,30 @@
 //! NDAG asset metadata types, voxel ray-cut preloading, and asset registration / retirement.
 
 use super::clas_pool::PageClasEvent;
-use super::fixups::PageFlags;
+use super::fixups::{PageFlags, PageWrites};
 use super::hints::ViewHints;
 use super::{GeometryStreamingSystem, shared_root};
 use anyhow::{Context, Result};
 use engine_assets::{
-    FixupChunk, GpuClusterAsset, PageStreamingState, PagedDagMetadata, decode_streaming_page_blob,
+    FixupChunk, GpuBvhNode, GpuClusterAsset, GpuPagedClusterGroup, PageStreamingState,
+    PagedDagMetadata, decode_streaming_page_blob,
 };
 use engine_jobs::io::IoReceipt;
-use engine_rhi::{BufferCopy, BufferUsage};
+use engine_rhi::{BufferUsage, StagingCopyCmd};
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation,
+    StagingRingBuffer,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Hold the decoded tables until the initial residency cut is known.
+pub(super) struct PendingDagMetadata {
+    desc: GpuClusterAsset,
+    nodes: Vec<GpuBvhNode>,
+    groups: Vec<GpuPagedClusterGroup>,
+}
 
 /// Read-only `.ndag` asset metadata exposed to `DagBlasPool` and KHR fallback.
 #[derive(Clone, Copy, Debug)]
@@ -129,7 +138,8 @@ impl RootUploadPayload {
 }
 
 pub(super) struct PendingRootUpload {
-    pub(super) runtime_asset_id: u32,
+    /// A detached shared slice still carries the header for its surviving siblings.
+    pub(super) owner: Option<u32>,
     pub(super) phys_slot: u32,
     pub(super) shared_bin: Option<u32>,
     pub(super) cluster_base: u32,
@@ -186,15 +196,22 @@ fn collect_voxel_ray_fallback_pages(
         meta.file_path
             .as_ref()
             .map(|p| {
-                std::fs::File::open(p)
-                    .with_context(|| format!("open .ndag archive '{}' for voxel ray fallback", p.display()))
+                std::fs::File::open(p).with_context(|| {
+                    format!(
+                        "open .ndag archive '{}' for voxel ray fallback",
+                        p.display()
+                    )
+                })
             })
             .transpose()?
     } else {
         None
     };
     let mut load_stream_page = |page_idx: u32| -> Result<Option<(FixupChunk, Vec<u8>)>> {
-        let Some(s_idx) = page_idx.checked_sub(meta.num_root_pages).map(|i| i as usize) else {
+        let Some(s_idx) = page_idx
+            .checked_sub(meta.num_root_pages)
+            .map(|i| i as usize)
+        else {
             return Ok(None);
         };
         let Some(&st) = meta.page_states.get(page_idx as usize) else {
@@ -214,7 +231,11 @@ fn collect_voxel_ray_fallback_pages(
         let mut raw = vec![0u8; st.bulk_size as usize];
         file.read_exact(&mut raw)
             .with_context(|| format!("read .ndag streaming page {page_idx}"))?;
-        Ok(decode_streaming_page_blob(&raw, st.fixup_size, st.page_size))
+        Ok(decode_streaming_page_blob(
+            &raw,
+            st.fixup_size,
+            st.page_size,
+        ))
     };
 
     while let Some((_p_idx, payload)) = bfs.pop_front() {
@@ -312,9 +333,59 @@ impl GeometryStreamingSystem {
             .take()
     }
 
-    /// Upload immutable metadata, then queue root pages for the next transfer batch.
-    /// Returns the runtime asset index and descriptor address.
-    pub fn register_asset(
+    pub(super) fn metadata_bytes(&self) -> u64 {
+        self.pending_metadata
+            .iter()
+            .map(|m| {
+                (std::mem::size_of_val(m.nodes.as_slice())
+                    + std::mem::size_of_val(m.groups.as_slice())
+                    + size_of::<GpuClusterAsset>()) as u64
+            })
+            .sum()
+    }
+
+    /// Merge the first cut into each new group table. Later frames patch only
+    /// individual words. No two copies may write the same destination range.
+    pub(super) fn stage_page_batch(
+        &mut self,
+        mut writes: PageWrites,
+        staging: &mut StagingRingBuffer,
+        timeline: u64,
+        deletions: &DeferredDeletionQueue,
+    ) -> Result<Vec<StagingCopyCmd>> {
+        for upload in &mut self.pending_metadata {
+            let asset = self.assets[upload.desc.runtime_asset_id as usize]
+                .as_ref()
+                .expect("retirement cancels pending metadata");
+            writes.merge_initial_links(asset.groups_buf.handle, &mut upload.groups);
+        }
+        // Page installs already have a reserved budget. Required tables can
+        // spill to dedicated uploads if a ring wrap consumes the remaining space.
+        let mut copies = writes.stage(staging, timeline)?;
+        for upload in self.pending_metadata.drain(..) {
+            let asset = self.assets[upload.desc.runtime_asset_id as usize]
+                .as_ref()
+                .unwrap();
+            for (dst, bytes) in [
+                (asset.bvh_buf.handle, bytemuck::cast_slice(&upload.nodes)),
+                (
+                    asset.groups_buf.handle,
+                    bytemuck::cast_slice(&upload.groups),
+                ),
+                (
+                    asset.asset_desc_buf.handle,
+                    bytemuck::bytes_of(&upload.desc),
+                ),
+            ] {
+                staging.stage_required(dst, bytes, timeline, deletions, &mut copies)?;
+            }
+        }
+        Ok(copies)
+    }
+
+    /// Reserve device addresses now. Page installation publishes all pending metadata
+    /// in the same transfer batch, even on a frame with zero optional page budget.
+    pub(crate) fn queue_asset(
         &mut self,
         mesh_name: &str,
         meta: PagedDagMetadata,
@@ -338,15 +409,12 @@ impl GeometryStreamingSystem {
             &meta.page_states,
             &meta.page_dependencies,
         )?;
-        let shared_candidate = if nr == 1
-            && ns == 0
-            && !meta.has_voxel_bricks
-            && meta.voxel_cluster_count == 0
-        {
-            shared_root::ParsedSmallRoot::try_parse(&meta.root_pages[0].1)
-        } else {
-            None
-        };
+        let shared_candidate =
+            if nr == 1 && ns == 0 && !meta.has_voxel_bricks && meta.voxel_cluster_count == 0 {
+                shared_root::ParsedSmallRoot::try_parse(&meta.root_pages[0].1)
+            } else {
+                None
+            };
         let slots_needed = match &shared_candidate {
             Some(parsed) if self.shared_roots.fits_open_bin(parsed) => 0,
             Some(_) => 1,
@@ -390,46 +458,6 @@ impl GeometryStreamingSystem {
         };
         let desc_bytes = bytemuck::bytes_of(&desc);
         let asset_desc_buf = allocate("DagDesc", desc_bytes)?;
-        let uploads = [
-            (&bvh_buf, bvh_bytes),
-            (&groups_buf, group_bytes),
-            (&asset_desc_buf, desc_bytes),
-        ];
-        let mut staging = GpuBuffer::new(
-            Arc::clone(&self.device),
-            MemoryClass::Upload,
-            "StageDagMetadata",
-            uploads.iter().map(|(_, bytes)| bytes.len() as u64).sum(),
-            BufferUsage::TRANSFER_SRC,
-            MemoryLocation::CpuToGpu,
-        )?;
-        let mut offset = 0;
-        for (_, bytes) in uploads {
-            if !bytes.is_empty() {
-                staging.write_mapped(offset, bytes)?;
-                offset += bytes.len();
-            }
-        }
-        self.device.immediate_transfer_submit(|enc| {
-            let mut src_offset = 0;
-            for (buffer, bytes) in uploads {
-                if bytes.is_empty() {
-                    continue;
-                }
-                let size = bytes.len() as u64;
-                enc.copy_buffer(
-                    staging.handle,
-                    buffer.handle,
-                    &[BufferCopy {
-                        src_offset,
-                        dst_offset: 0,
-                        size,
-                    }],
-                );
-                src_offset += size;
-            }
-        })?;
-
         let has_voxel_bricks = meta.has_voxel_bricks || meta.voxel_cluster_count > 0;
         let (pinned_ray_pages, min_voxel_error, preloaded_ray_pages) = if has_voxel_bricks {
             self.voxel_asset_count += 1;
@@ -470,7 +498,7 @@ impl GeometryStreamingSystem {
                 flags: PageFlags::default(),
             });
             self.pending_root_uploads.push_back(PendingRootUpload {
-                runtime_asset_id,
+                owner: Some(runtime_asset_id),
                 phys_slot: place.phys_slot,
                 shared_bin: Some(place.bin_id),
                 cluster_base: place.cluster_base,
@@ -489,7 +517,7 @@ impl GeometryStreamingSystem {
                     flags: PageFlags::prepare(&mut payload, runtime_asset_id),
                 });
                 self.pending_root_uploads.push_back(PendingRootUpload {
-                    runtime_asset_id,
+                    owner: Some(runtime_asset_id),
                     phys_slot: slot,
                     shared_bin: None,
                     cluster_base: 0,
@@ -517,10 +545,7 @@ impl GeometryStreamingSystem {
                 self.ready_stream_pages.push(ready);
             }
         }
-        let root_clusters: u32 = meta.page_states[..nr]
-            .iter()
-            .map(|s| s.cluster_count)
-            .sum();
+        let root_clusters: u32 = meta.page_states[..nr].iter().map(|s| s.cluster_count).sum();
         let bounds_radius = meta
             .bvh_nodes
             .first()
@@ -568,6 +593,11 @@ impl GeometryStreamingSystem {
             self.assets.push(Some(asset));
         }
 
+        self.pending_metadata.push(PendingDagMetadata {
+            desc,
+            nodes: meta.bvh_nodes,
+            groups: meta.groups,
+        });
         Ok(Some((runtime_asset_id, asset_bda)))
     }
 
@@ -586,8 +616,17 @@ impl GeometryStreamingSystem {
         if asset.has_voxel_bricks {
             self.voxel_asset_count = self.voxel_asset_count.saturating_sub(1);
         }
-        self.pending_root_uploads
-            .retain(|r| r.runtime_asset_id != id || r.shared_bin.is_some());
+        self.pending_metadata
+            .retain(|m| m.desc.runtime_asset_id != id);
+        self.pending_root_uploads.retain_mut(|r| {
+            if r.owner != Some(id) {
+                return true;
+            }
+            // The first slice holds the full shared header. Preserve FIFO order
+            // without publishing links or CLAS events against a reused asset id.
+            r.owner = None;
+            r.shared_bin.is_some()
+        });
         self.streamer.cancel_where(|key| key.unit_id == id);
         self.ready_stream_pages.retain(|r| {
             if r.runtime_asset_id != id {

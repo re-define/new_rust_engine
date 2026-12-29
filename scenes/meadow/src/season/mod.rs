@@ -1,22 +1,18 @@
 //! Central UE5-style `SeasonController`, interactive `GroundTrailField` (grass flattening +
 //! winter snow footprints), Niagara seasonal weather VFX, and UAF runner behavior.
 
+pub(super) mod palette;
 mod trail;
 mod weather_vfx;
 
 use crate::{lerp3, terrain::terrain_height};
-use engine_assets::{AssetRegistry, GpuWorldSurfaceParams, MaterialAsset};
-use engine_core::{AssetId, EntityId};
-use engine_render_api::{
-    GpuAtmosphereParams, GpuRvtStamp, GpuStylizedParams, RvtVolumeId, RvtWorld,
+use engine_render_api::{GpuRvtStamp, GpuStylizedParams, RvtVolumeId, RvtWorld};
+use engine_sim::authoring::{
+    DataLayerId, DataLayerState, EntityId, GpuWorldSurfaceParams, VfxBurstEvent, VfxSystemId,
+    VfxWorld, World, smoothstep_range as smoothstep,
 };
-use engine_vfx::{VfxBurstEvent, VfxSystemId, VfxWorld};
-use engine_world::{DataLayerId, DataLayerState};
 use glam::{DVec3, Quat, Vec2, Vec3};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, OnceLock};
 use trail::{GroundTrailField, TrailEvents};
 
 pub use trail::MeadowRunnerBehavior;
@@ -28,8 +24,6 @@ pub use weather_vfx::{
 pub const SEASON_CYCLE_SECONDS: f64 = 18.0;
 pub const MEADOW_GRASS_LAYER: DataLayerId = DataLayerId(1);
 
-use engine_core::smoothstep_range as smoothstep;
-
 #[inline]
 pub(super) fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
@@ -37,22 +31,18 @@ pub(super) fn lerp(a: f32, b: f32, t: f32) -> f32 {
 
 /// Shared simulation clock aligning UAF runner choreography with `SeasonController` & camera track.
 pub struct MeadowClock {
-    start_s: AtomicU64,
+    start_s: OnceLock<f64>,
 }
 
 impl MeadowClock {
     pub fn new() -> Self {
         Self {
-            start_s: AtomicU64::new(u64::MAX),
+            start_s: OnceLock::new(),
         }
     }
 
     pub fn cycle_time(&self, game_s: f64) -> f64 {
-        let bits = game_s.to_bits();
-        let _ = self
-            .start_s
-            .compare_exchange(u64::MAX, bits, Ordering::AcqRel, Ordering::Acquire);
-        let t0 = f64::from_bits(self.start_s.load(Ordering::Acquire));
+        let t0 = *self.start_s.get_or_init(|| game_s);
         let elapsed = (game_s - t0).max(0.0);
         if (SEASON_CYCLE_SECONDS - 0.001..=SEASON_CYCLE_SECONDS + 0.05).contains(&elapsed) {
             SEASON_CYCLE_SECONDS - 0.001
@@ -80,21 +70,8 @@ pub struct SeasonalProp {
     pub base_scale: Vec3,
 }
 
-pub struct SeasonalMaterials {
-    pub terrain_id: AssetId,
-    pub terrain_base: MaterialAsset,
-    pub grass_id: AssetId,
-    pub grass_base: MaterialAsset,
-    pub canopy_id: AssetId,
-    pub canopy_base: MaterialAsset,
-    pub bush_id: AssetId,
-    pub bush_base: MaterialAsset,
-}
-
 pub(crate) struct SeasonControllerDesc {
     pub clock: Arc<MeadowClock>,
-    pub assets: Arc<AssetRegistry>,
-    pub materials: SeasonalMaterials,
     pub rvt_vol: RvtVolumeId,
     pub runner_entity: EntityId,
     pub canopy_stages: [SeasonalProp; 3],
@@ -110,75 +87,46 @@ pub(crate) struct SeasonControllerDesc {
 }
 
 pub(crate) struct SeasonController {
-    clock: Arc<MeadowClock>,
-    assets: Arc<AssetRegistry>,
-    materials: SeasonalMaterials,
-    rvt_vol: RvtVolumeId,
-    runner_entity: EntityId,
-    canopy_stages: [SeasonalProp; 3],
-    bush_stage0: Vec<SeasonalProp>,
-    bush_stage1: Vec<SeasonalProp>,
-    wildflowers: Vec<SeasonalProp>,
-    garments: Vec<HangingGarment>,
-    winter_props: Vec<SeasonalProp>,
-    vfx_pollen: VfxSystemId,
-    vfx_leaves: VfxSystemId,
-    vfx_snow: VfxSystemId,
-    vfx_step_puff: VfxSystemId,
+    scene: SeasonControllerDesc,
+    /// Authored initial scales for canopy stages, wildflowers and winter props.
+    group_scales: [f32; 5],
     trail: GroundTrailField,
     /// `0` = none, `1` = Summer/Autumn RVT grass trampling, `2` = Winter RVT snow footprints.
     active_stamp_mode: u8,
-    has_footpath_stamps: bool,
-    last_time: f64,
+    last_time: f32,
     vfx_accum: f32,
-    last_mat_key: (i32, i32),
 }
 
 impl SeasonController {
-    pub(crate) fn new(desc: SeasonControllerDesc) -> Self {
+    pub(crate) fn new(desc: SeasonControllerDesc, world: &mut World) -> Self {
+        desc.tint_leaves(world, 0.);
         Self {
-            clock: desc.clock,
-            assets: desc.assets,
-            materials: desc.materials,
-            rvt_vol: desc.rvt_vol,
-            runner_entity: desc.runner_entity,
-            canopy_stages: desc.canopy_stages,
-            bush_stage0: desc.bush_stage0,
-            bush_stage1: desc.bush_stage1,
-            wildflowers: desc.wildflowers,
-            garments: desc.garments,
-            winter_props: desc.winter_props,
-            vfx_pollen: desc.vfx_pollen,
-            vfx_leaves: desc.vfx_leaves,
-            vfx_snow: desc.vfx_snow,
-            vfx_step_puff: desc.vfx_step_puff,
+            scene: desc,
+            group_scales: [1.0, 1.0, 1.0, 1.0, 0.0],
             trail: GroundTrailField::default(),
             active_stamp_mode: 0,
-            has_footpath_stamps: true,
             last_time: -1.0,
             vfx_accum: 0.0,
-            last_mat_key: (-1, -1),
         }
     }
 
-    pub fn tick(&mut self, world: &mut engine_world::World, game_s: f64, dt: f32) {
-        let t = self.clock.cycle_time(game_s) as f32;
-        if self.last_time > t as f64 + 1.0 {
+    pub fn tick(&mut self, world: &mut World, game_s: f64, dt: f32) {
+        let t = self.scene.clock.cycle_time(game_s) as f32;
+        if self.last_time > t + 1.0 {
             self.trail.clear();
             if self.active_stamp_mode != 0 {
                 if let Some(rvt) = world.resource_mut::<RvtWorld>() {
-                    rvt.clear_dynamic_stamps(self.rvt_vol);
+                    rvt.clear_dynamic_stamps(self.scene.rvt_vol);
                 }
                 self.active_stamp_mode = 0;
             }
         }
-        self.last_time = t as f64;
+        self.last_time = t;
 
         let autumn_w = smoothstep(5.4, 6.8, t);
         let winter_w = smoothstep(11.2, 12.6, t);
 
-        self.update_environment_resources(world, t, dt, autumn_w, winter_w);
-        self.update_seasonal_materials(world, autumn_w, winter_w);
+        self.update_environment_resources(world, t, autumn_w, winter_w);
         self.update_seasonal_props(world, t, winter_w);
         let snow_step_pos = self.update_runner_and_trails(world, winter_w);
         self.emit_weather_vfx(world, dt, autumn_w, winter_w, snow_step_pos);
@@ -186,9 +134,8 @@ impl SeasonController {
 
     fn update_environment_resources(
         &mut self,
-        world: &mut engine_world::World,
+        world: &mut World,
         t: f32,
-        dt: f32,
         autumn_w: f32,
         winter_w: f32,
     ) {
@@ -231,7 +178,12 @@ impl SeasonController {
             penumbra_color_range: [pen_color[0], pen_color[1], pen_color[2], 1.15],
             shadow_tint_sky: [shd_tint[0], shd_tint[1], shd_tint[2], 1.0],
             sky_zenith_cloud: [zenith[0], zenith[1], zenith[2], cloud_cov],
-            sky_horizon_haze: [horizon[0], horizon[1], horizon[2], lerp(0.76, 0.88, winter_w)],
+            sky_horizon_haze: [
+                horizon[0],
+                horizon[1],
+                horizon[2],
+                lerp(0.76, 0.88, winter_w),
+            ],
             cloud_lit_params: [cloud_lit[0], cloud_lit[1], cloud_lit[2], cloud_puff],
             cloud_shadow_drift: [cloud_shd[0], cloud_shd[1], cloud_shd[2], t * 0.012],
         };
@@ -241,143 +193,67 @@ impl SeasonController {
             world.insert_resource(stylized);
         }
 
-        let world_surface = GpuWorldSurfaceParams {
-            triplanar_scales: [0.06, 0.08, 0.07, 0.05],
-            coat_altitude: [-12.0, -8.0, winter_w, 1.0],
-            coat_tint_rough: [0.88, 0.93, 1.0, 0.36],
-            strata_tint_strength: [1.0, 1.0, 1.0, 0.0],
-            strata_mask_params: [0.0, 100.0, 0.50, 0.85],
-            ground_mask_params: [100.0, 200.0, 0.65, 0.88],
-            ground_tint_prop_alt: [1.0, 1.0, 1.0, -12.0],
-            weather_and_globals: [0.0, -8.0, 0.0, dt.max(1.0 / 120.0)],
-        };
-        if let Some(res) = world.resource_mut::<GpuWorldSurfaceParams>() {
-            *res = world_surface;
-        } else {
-            world.insert_resource(world_surface);
-        }
-
-        let atmosphere = GpuAtmosphereParams {
-            aerial_and_airglow: [horizon[0], horizon[1], horizon[2], 0.22],
-            horizon_haze: [36.0, 145.0, 80.0, 0.0],
-            cloud_layer: [1250.0, 320.0, 0.0, 1.6],
-            cloud_wind: [4.0, 1.0, 6200.0, 0.95],
-            atmosphere_globals: [0.18, 0.0, 0.0, 0.0],
-        };
-        if let Some(res) = world.resource_mut::<GpuAtmosphereParams>() {
-            *res = atmosphere;
-        } else {
-            world.insert_resource(atmosphere);
-        }
-
-        if winter_w > 0.35 && self.has_footpath_stamps {
-            if let Some(rvt) = world.resource_mut::<RvtWorld>() {
-                rvt.clear_static_stamps(self.rvt_vol);
-            }
-            self.has_footpath_stamps = false;
-        } else if winter_w < 0.20 && !self.has_footpath_stamps {
-            if let Some(rvt) = world.resource_mut::<RvtWorld>() {
-                for stamp in meadow_footpath_stamps(self.rvt_vol) {
-                    rvt.add_static_stamp(self.rvt_vol, stamp);
-                }
-            }
-            self.has_footpath_stamps = true;
+        let surface = world
+            .resource_mut::<GpuWorldSurfaceParams>()
+            .expect("Meadow installs its world surface before the season controller");
+        // Ease the first bright film in linear light without shifting either endpoint.
+        surface.coat_altitude[2] = winter_w * winter_w;
+        if surface.palette_weight != autumn_w {
+            surface.palette_weight = autumn_w;
+            self.scene.tint_leaves(world, autumn_w);
         }
     }
 
-    fn update_seasonal_materials(
-        &mut self,
-        world: &mut engine_world::World,
-        autumn_w: f32,
-        winter_w: f32,
-    ) {
-        let key = (
-            (autumn_w * 50.0).round() as i32,
-            (winter_w * 50.0).round() as i32,
+    fn update_seasonal_props(&mut self, world: &mut World, t: f32, winter_w: f32) {
+        let scene = &self.scene;
+        let [lower, middle, upper, flowers, winter] = &mut self.group_scales;
+        update_group(
+            world,
+            lower,
+            1.0 - smoothstep(11.1, 12.1, t),
+            std::iter::once(&scene.canopy_stages[0]).chain(&scene.bush_stage0),
         );
-        if key == self.last_mat_key {
-            return;
-        }
-        self.last_mat_key = key;
-
-        let grass_pri = lerp3(
-            lerp3([0.13, 0.36, 0.07], [0.42, 0.25, 0.06], autumn_w),
-            [0.84, 0.89, 0.96],
-            winter_w,
+        update_group(
+            world,
+            middle,
+            1.0 - smoothstep(8.6, 9.8, t),
+            std::iter::once(&scene.canopy_stages[1]),
         );
-        let grass_sec = lerp3(
-            lerp3([0.34, 0.50, 0.08], [0.58, 0.34, 0.08], autumn_w),
-            [0.92, 0.95, 1.0],
-            winter_w,
+        update_group(
+            world,
+            upper,
+            1.0 - smoothstep(6.2, 7.3, t),
+            std::iter::once(&scene.canopy_stages[2]).chain(&scene.bush_stage1),
         );
-        let grass_tip = lerp3(
-            lerp3([0.48, 0.64, 0.12], [0.74, 0.46, 0.10], autumn_w),
-            [0.96, 0.98, 1.0],
-            winter_w,
+        update_group(
+            world,
+            flowers,
+            1.0 - smoothstep(5.2, 6.2, t),
+            scene.wildflowers.iter(),
         );
-
-        let mut terr = self.materials.terrain_base.clone();
-        terr.base_color = [grass_pri[0], grass_pri[1], grass_pri[2], 1.0];
-        terr.vertex_palette_secondary = grass_sec;
-        terr.vertex_palette_tip = grass_tip;
-        self.assets.insert_with_id(self.materials.terrain_id, terr);
-
-        let mut gr = self.materials.grass_base.clone();
-        gr.base_color = [grass_pri[0], grass_pri[1], grass_pri[2], 1.0];
-        gr.vertex_palette_secondary = grass_sec;
-        gr.vertex_palette_tip = grass_tip;
-        self.assets.insert_with_id(self.materials.grass_id, gr);
-
-        let leaf_can = lerp3([0.24, 0.56, 0.14], [0.76, 0.34, 0.09], autumn_w);
-        let leaf_bsh = lerp3([0.16, 0.44, 0.11], [0.64, 0.26, 0.07], autumn_w);
-
-        let mut can = self.materials.canopy_base.clone();
-        can.base_color = [leaf_can[0], leaf_can[1], leaf_can[2], 1.0];
-        self.assets.insert_with_id(self.materials.canopy_id, can);
-
-        let mut bush = self.materials.bush_base.clone();
-        bush.base_color = [leaf_bsh[0], leaf_bsh[1], leaf_bsh[2], 1.0];
-        self.assets.insert_with_id(self.materials.bush_id, bush);
-
-        if let Some(rvt) = world.resource_mut::<RvtWorld>() {
-            rvt.invalidate_all(self.rvt_vol);
-        }
-    }
-
-    fn update_seasonal_props(&self, world: &mut engine_world::World, t: f32, winter_w: f32) {
-        let stage2_vis = 1.0 - smoothstep(6.2, 7.3, t);
-        let stage1_vis = 1.0 - smoothstep(8.6, 9.8, t);
-        let stage0_vis = 1.0 - smoothstep(11.1, 12.1, t);
-        for (prop, s) in self.canopy_stages.iter().zip([stage0_vis, stage1_vis, stage2_vis]) {
-            apply_prop_visibility(world, *prop, s);
-        }
-        for &b in &self.bush_stage1 {
-            apply_prop_visibility(world, b, stage2_vis);
-        }
-        for &b in &self.bush_stage0 {
-            apply_prop_visibility(world, b, stage0_vis);
-        }
-
-        let flower_vis = 1.0 - smoothstep(5.2, 6.2, t);
-        for &fl in &self.wildflowers {
-            apply_prop_visibility(world, fl, flower_vis);
-        }
+        update_group(
+            world,
+            winter,
+            smoothstep(11.6, 12.6, t),
+            scene.winter_props.iter(),
+        );
 
         let clothes_vis = 1.0 - smoothstep(10.8, 11.7, t);
-        for &g in &self.garments {
+        for &g in &self.scene.garments {
             if clothes_vis < 0.02 {
                 world.set_visible(g.entity, false);
             } else {
                 world.set_visible(g.entity, true);
-                let sway = (t * 2.8 + g.phase).sin() * 0.16 + (t * 5.1 + g.phase * 1.7).sin() * 0.05;
+                let sway =
+                    (t * 2.8 + g.phase).sin() * 0.16 + (t * 5.1 + g.phase * 1.7).sin() * 0.05;
                 let rot = g.base_rot * Quat::from_rotation_x(sway);
-                world.set_world_transform(g.entity, g.base_pos, rot, Some(Vec3::splat(clothes_vis)));
+                world.set_world_transform(
+                    g.entity,
+                    g.base_pos,
+                    rot,
+                    Some(Vec3::splat(clothes_vis)),
+                );
             }
-        }
-
-        let snowman_vis = smoothstep(11.6, 12.6, t);
-        for &wp in &self.winter_props {
-            apply_prop_visibility(world, wp, snowman_vis);
         }
 
         let target_grass_state = if winter_w > 0.65 {
@@ -386,40 +262,36 @@ impl SeasonController {
             DataLayerState::Activated
         };
         if world.data_layer_state(MEADOW_GRASS_LAYER) != target_grass_state {
-            let _ = world.set_data_layer_state(MEADOW_GRASS_LAYER, target_grass_state);
+            world
+                .set_data_layer_state(MEADOW_GRASS_LAYER, target_grass_state)
+                .expect("Meadow always registers its grass-only FastGeo layer before ticking");
         }
     }
 
-    fn update_runner_and_trails(
-        &mut self,
-        world: &mut engine_world::World,
-        winter_w: f32,
-    ) -> Option<DVec3> {
+    fn update_runner_and_trails(&mut self, world: &mut World, winter_w: f32) -> Option<DVec3> {
         let desired_stamp_mode = if winter_w > 0.55 { 2u8 } else { 1u8 };
         if self.active_stamp_mode != 0 && self.active_stamp_mode != desired_stamp_mode {
             if let Some(rvt) = world.resource_mut::<RvtWorld>() {
-                rvt.clear_dynamic_stamps(self.rvt_vol);
+                rvt.clear_dynamic_stamps(self.scene.rvt_vol);
             }
             self.active_stamp_mode = 0;
         }
 
-        let rpos = world.world_position(self.runner_entity)?;
+        let runner = world.spatial_sample(self.scene.runner_entity)?;
+        let (rpos, rrot) = (runner.position, runner.rotation);
         let rx = rpos.x as f32;
         let rz = rpos.z as f32;
         let ground_y = terrain_height(rx, rz) as f64;
-        let rrot = world
-            .get_row(self.runner_entity)
-            .map_or(Quat::IDENTITY, |r| r.transform.rot());
         if (rpos.y - ground_y).abs() > 0.01 {
             world.set_world_transform(
-                self.runner_entity,
+                self.scene.runner_entity,
                 DVec3::new(rpos.x, ground_y, rpos.z),
                 rrot,
                 None,
             );
         }
         let fwd3 = rrot * Vec3::Z;
-        let fwd2 = Vec2::new(fwd3.x, fwd3.z).normalize_or(Vec2::X);
+        let fwd2 = Vec2::new(fwd3.x, fwd3.z);
         let TrailEvents {
             trample: trample_opt,
             step: step_opt,
@@ -429,9 +301,9 @@ impl SeasonController {
                 && let Some(rvt) = world.resource_mut::<RvtWorld>()
             {
                 rvt.add_dynamic_stamp(
-                    self.rvt_vol,
+                    self.scene.rvt_vol,
                     GpuRvtStamp::grass_trample(
-                        self.rvt_vol,
+                        self.scene.rvt_vol,
                         [pos_xz.x, pos_xz.y],
                         [dir_xz.x, dir_xz.y],
                         0.95,
@@ -448,9 +320,9 @@ impl SeasonController {
             let fy = terrain_height(fx, fz);
             if let Some(rvt) = world.resource_mut::<RvtWorld>() {
                 rvt.add_dynamic_stamp(
-                    self.rvt_vol,
+                    self.scene.rvt_vol,
                     GpuRvtStamp::snow_footprint(
-                        self.rvt_vol,
+                        self.scene.rvt_vol,
                         [fx, fz],
                         [step_dir.x, step_dir.y],
                         0.38,
@@ -460,7 +332,7 @@ impl SeasonController {
                         0.62,
                     ),
                 );
-                rvt.request_preload(self.rvt_vol, [f64::from(fx), f64::from(fz)], 4.5, 0);
+                rvt.request_preload(self.scene.rvt_vol, [f64::from(fx), f64::from(fz)], 4.5, 0);
             }
             self.active_stamp_mode = 2;
             Some(DVec3::new(fx as f64, fy as f64, fz as f64))
@@ -471,38 +343,41 @@ impl SeasonController {
 
     fn emit_weather_vfx(
         &mut self,
-        world: &mut engine_world::World,
+        world: &mut World,
         dt: f32,
         autumn_w: f32,
         winter_w: f32,
         snow_step_pos: Option<DVec3>,
     ) {
         self.vfx_accum += dt.clamp(0.0, 0.05);
+        let emit_interval = if winter_w > 0.4 {
+            0.14
+        } else if autumn_w > 0.4 {
+            0.18
+        } else {
+            0.35
+        };
+        if snow_step_pos.is_none() && self.vfx_accum < emit_interval {
+            return;
+        }
         if let Some(vfx) = world.resource_mut::<VfxWorld>() {
             if let Some(step_p) = snow_step_pos {
                 vfx.channel.publish_burst(VfxBurstEvent {
-                    system: self.vfx_step_puff,
+                    system: self.scene.vfx_step_puff,
                     position: step_p,
                     rotation: Quat::IDENTITY,
                     scale: 1.0,
                     color_tint: [1.0, 1.0, 1.0],
                 });
             }
-            let emit_interval = if winter_w > 0.4 {
-                0.14
-            } else if autumn_w > 0.4 {
-                0.18
-            } else {
-                0.35
-            };
             if self.vfx_accum >= emit_interval {
                 self.vfx_accum = 0.0;
                 let sys = if winter_w > 0.45 {
-                    self.vfx_snow
+                    self.scene.vfx_snow
                 } else if autumn_w > 0.45 {
-                    self.vfx_leaves
+                    self.scene.vfx_leaves
                 } else {
-                    self.vfx_pollen
+                    self.scene.vfx_pollen
                 };
                 vfx.channel.publish_burst(VfxBurstEvent {
                     system: sys,
@@ -516,19 +391,34 @@ impl SeasonController {
     }
 }
 
-fn apply_prop_visibility(world: &mut engine_world::World, prop: SeasonalProp, vis: f32) {
-    if vis < 0.02 {
-        world.set_visible(prop.entity, false);
-    } else {
-        let was_visible = world.is_visible(prop.entity);
-        world.set_visible(prop.entity, true);
-        if !was_visible || vis < 0.999 {
+/// The group owns these transforms. A stable weight does no entity lookups.
+/// Always publish the terminal full scale, even after a short final step.
+fn update_group<'a>(
+    world: &mut World,
+    previous: &mut f32,
+    next: f32,
+    props: impl Iterator<Item = &'a SeasonalProp>,
+) {
+    let next = if next < 0.02 { 0.0 } else { next };
+    if *previous == next {
+        return;
+    }
+    let visibility_changed = (*previous == 0.0) != (next == 0.0);
+    *previous = next;
+    for prop in props {
+        if visibility_changed {
+            world.set_visible(prop.entity, next != 0.0);
+        }
+        if next != 0.0 {
             world.set_world_transform(
                 prop.entity,
                 prop.base_pos,
                 prop.base_rot,
-                Some(prop.base_scale * vis),
+                Some(prop.base_scale * next),
             );
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

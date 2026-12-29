@@ -1,6 +1,5 @@
-//! Modular Hot-Switchable Denoiser (`RenderSystem`).
-//! Supports edge-stopping 3×3 À-trous indirect filtering (`RelaxAtrous`) and zero-overhead
-//! `Off` pass-through, consuming slim 16 B/px Octahedral Normal + canonical `vis64_buf` depth!
+//! Spatial and temporal filters. The diffuse stage also composites HDR lighting
+//! when a reconstruction provider owns denoising.
 
 mod pipelines;
 mod schedule;
@@ -9,8 +8,8 @@ mod temporal;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderContext, RenderSystem,
+    DenoiseMode, GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgImageAccess, RdgQueue,
+    RdgUsage, RenderBlackboard, RenderContext, RenderSystem, SkySpecular,
 };
 use temporal::Temporal;
 
@@ -33,6 +32,18 @@ engine_render_core::assert_push_abi!(DenoisePush => pipelines::shaders::DENOISE_
 
 pub(crate) struct RelaxAtrousDenoiser;
 
+/// Both temporal kernels and the spatial filter reconstruct receivers via BDA.
+fn receiver_buffers(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+) -> [(RdgBufferId, RdgBufferUsage); 2] {
+    [
+        env.frame_buffers().camera_buf.handle,
+        env.gpu_scene.viewport.targets.vis64_buf.handle,
+    ]
+    .map(|handle| (rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead))
+}
+
 impl RenderSystem for RelaxAtrousDenoiser {
     fn record(
         &self,
@@ -40,45 +51,50 @@ impl RenderSystem for RelaxAtrousDenoiser {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let dir_id = bb.raw_direct;
-        let ind_id = bb.raw_indirect;
-        let nrm_id = bb.gbuf_normal;
-        let out_id = bb.resolved_lighting;
-
-        let w = env.gpu_scene.viewport.targets.width;
-        let h = env.gpu_scene.viewport.targets.height;
-
-        let specular = bb.slot::<engine_render_core::SkySpecular>();
-        let pc = DenoisePush {
-            environment: specular.map_or(0, |b| b.0.address),
-            camera_bda: env.frame_buffers().camera_buf.device_address,
-            vis64_bda: env.gpu_scene.viewport.targets.vis64_buf.device_address,
-            in_direct_slot: rdg.image_info(dir_id).sampled_slot,
-            in_indirect_slot: rdg.image_info(ind_id).sampled_slot,
-            gbuf_normal_slot: rdg.image_info(nrm_id).sampled_slot,
-            out_resolved_slot: rdg.image_info(out_id).storage_slot,
-            width: w,
-            height: h,
-            mode: env.config.denoiser() as u32,
-            albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
-        };
-
-        let vis64_buf = rdg.track_buffer(env.gpu_scene.viewport.targets.vis64_buf.handle);
-        let mut buffers = vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)];
+        let targets = &env.gpu_scene.viewport.targets;
+        let (w, h) = (targets.width, targets.height);
+        let mode = env.config.denoiser();
+        let specular = bb.slot::<SkySpecular>();
+        let mut images = Vec::with_capacity(5);
+        images.extend(
+            [bb.raw_direct, bb.raw_indirect, bb.gbuf_albedo]
+                .map(|id| RdgImageAccess::all(id, RdgUsage::ShaderSampledRead)),
+        );
+        let mut buffers = Vec::with_capacity(3);
+        // The uniform pass-through branch does not touch any geometric guides.
+        if mode != DenoiseMode::Off {
+            images.push(RdgImageAccess::all(
+                bb.gbuf_normal,
+                RdgUsage::ShaderSampledRead,
+            ));
+            buffers.extend(receiver_buffers(env, rdg));
+        }
         if let Some(b) = specular {
             buffers.push((b.0.id, RdgBufferUsage::ComputeStorageRead));
         }
+        images.push(RdgImageAccess::all(
+            bb.resolved_lighting,
+            RdgUsage::ComputeStorageWrite,
+        ));
+        let pc = DenoisePush {
+            environment: specular.map_or(0, |b| b.0.address),
+            camera_bda: env.frame_buffers().camera_buf.device_address,
+            vis64_bda: targets.vis64_buf.device_address,
+            in_direct_slot: rdg.image_info(bb.raw_direct).sampled_slot,
+            in_indirect_slot: rdg.image_info(bb.raw_indirect).sampled_slot,
+            gbuf_normal_slot: rdg.image_info(bb.gbuf_normal).sampled_slot,
+            out_resolved_slot: rdg.image_info(bb.resolved_lighting).storage_slot,
+            width: w,
+            height: h,
+            mode: mode as u32,
+            albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
+        };
+
         let pipes = pipelines::DenoisePipelines::get(env)?;
         rdg.add_system(
             "DenoiseAtrousPass",
             RdgQueue::Graphics,
-            vec![
-                RdgImageAccess::all(dir_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(ind_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(out_id, RdgUsage::ComputeStorageWrite),
-            ],
+            images,
             buffers,
             GpuCommand::compute(pipes.denoise_atrous, &pc, [w.div_ceil(8), h.div_ceil(8), 1]),
             false,

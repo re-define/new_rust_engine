@@ -206,7 +206,7 @@ impl ExtractionCache {
             .reuse(entity_skin_slices.keys().len() + self.display.len());
         world.for_each_block(|bid, chunk_origin, residency, authored| {
             // UE 3-state World Partition: staged `Loaded` cells remain hidden from rendering
-            // until promoted to `Activated` (O(1) visibility toggle).
+            // until promoted to `Activated` (no I/O or entity respawn).
             if authored && residency != engine_world::ChunkResidency::Activated {
                 return;
             }

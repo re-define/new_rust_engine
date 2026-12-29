@@ -2,7 +2,7 @@
 //! crowd/vehicle awareness board (`TrafficBoard`).
 //!
 //! Architecture:
-//! - `TrafficBoard` is shared lock-free (`Arc` + atomics + double-buffered/RwLock snapshots)
+//! - `TrafficBoard` is shared via `Arc`, with atomic crosswalk bits and read-locked grids
 //!   between the `AfterlightTraffic` vehicle simulation, the `AfterlightCrowdGrid` ECS sync,
 //!   and all parallel `UrbanPedestrian` agents running on `WorkerPool` threads.
 //! - Every moving vehicle is spawned as a **single** Zero-Flatten `NaniteAssembly` ECS entity
@@ -16,9 +16,10 @@
 
 use super::{Inventory, library};
 use anyhow::{Context, Result};
-use engine_core::{AssetId, EntityTags as T};
+use engine_sim::authoring::{
+    AssetId, DrawDistance, EntitySpawnDesc, EntityTags as T, LightComponent, LightKind,
+};
 use engine_sim::scene::SceneBuilder;
-use engine_world::{DrawDistance, EntitySpawnDesc, LightComponent, LightKind};
 use glam::Vec3;
 use std::sync::Arc;
 
@@ -246,12 +247,11 @@ pub(super) fn paths_conflict(in_a: Dir, out_a: Dir, in_b: Dir, out_b: Dir) -> bo
     true
 }
 
-
 mod board;
 mod sim;
 #[cfg(test)]
 mod tests;
-pub(super) use board::{PedProbe, TrafficBoard, VehicleProbe};
+pub(super) use board::{PedProbe, TrafficBoard};
 pub(super) use sim::ParkedObstacle;
 use sim::{
     TrafficSimScratch, VehicleAgent, build_initial_segments, register_vehicle_assemblies,
@@ -358,16 +358,7 @@ pub(super) fn install(
     }
 
     // Publish initial vehicle positions so frame 0 pedestrian awareness has live data.
-    let initial_probes: Vec<VehicleProbe> = agents
-        .iter()
-        .map(|a| VehicleProbe {
-            x: a.pos.x as f32,
-            z: a.pos.z as f32,
-            vx: a.heading.x * a.speed as f32,
-            vz: a.heading.y * a.speed as f32,
-        })
-        .collect();
-    board.publish_vehicles(&initial_probes);
+    board.publish_vehicles(&agents);
 
     let mut fleet = agents;
     let mut scratch = TrafficSimScratch::with_capacity(vehicle_count);
@@ -416,10 +407,9 @@ pub(super) fn install(
                 }
             }
 
-            board.publish_vehicles(&scratch.probes);
+            board.publish_vehicles(&fleet);
         },
     );
 
     Ok(())
 }
-

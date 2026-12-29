@@ -16,6 +16,7 @@ pub(crate) struct StreamIndex {
     cells: Vec<Cell>,
     dirty: bool,
     resident: std::collections::BTreeSet<usize>,
+    retention_active: bool,
     candidates: Vec<usize>,
     lh_grid: LooseHierarchicalGrid<IVec3>,
     lh_hits: Vec<IVec3>,
@@ -27,6 +28,7 @@ impl Default for StreamIndex {
             cells: Vec::new(),
             dirty: false,
             resident: std::collections::BTreeSet::new(),
+            retention_active: false,
             candidates: Vec::new(),
             lh_grid: LooseHierarchicalGrid::new(LhGridConfig::default()),
             lh_hits: Vec::new(),
@@ -88,6 +90,10 @@ impl StreamIndex {
         }
     }
 
+    pub fn state(&self, i: usize) -> ChunkResidency {
+        self.cells[i].state
+    }
+
     pub fn set(&mut self, i: usize, state: ChunkResidency) {
         self.cells[i].state = state;
         if state == ChunkResidency::Unloaded {
@@ -103,9 +109,34 @@ impl StreamIndex {
     }
 
     pub fn has_active_retention(&self) -> bool {
-        self.resident
+        self.retention_active
+    }
+
+    /// Query the same Z/X/Y table that drives residency. The HLOD resolver runs
+    /// after visit and all committed transitions, so no second per-frame index is needed.
+    pub fn has_unready(&self, lo: IVec3, hi: IVec3) -> bool {
+        debug_assert!(!self.dirty);
+        let relevant = |c: &Cell| {
+            c.state != ChunkResidency::Activated
+                && c.coord.cmpge(lo).all()
+                && c.coord.cmple(hi).all()
+        };
+        let start = |z| {
+            self.cells
+                .partition_point(|c| (c.coord.z, c.coord.x) < (z, lo.x))
+        };
+        if hi.z.saturating_sub(lo.z) < 8 {
+            return (lo.z..=hi.z).any(|z| {
+                self.cells[start(z)..]
+                    .iter()
+                    .take_while(|c| c.coord.z == z && c.coord.x <= hi.x)
+                    .any(relevant)
+            });
+        }
+        self.cells[start(lo.z)..]
             .iter()
-            .any(|&i| self.cells[i].hold.is_ticking())
+            .take_while(|c| c.coord.z <= hi.z)
+            .any(relevant)
     }
 
     pub fn visit(
@@ -118,6 +149,9 @@ impl StreamIndex {
     ) {
         let cfg = &plan.cfg;
         let sources = plan.sources;
+        // Both the dense and indexed paths visit every resident. Fold this
+        // signal into the visit so a stationary view needs no resident scan.
+        self.retention_active = false;
         let mut consider = |i, c: &mut Cell| {
             let mut demand = plan.demand_with_sources(
                 c.coord,
@@ -126,7 +160,7 @@ impl StreamIndex {
                 extra,
                 weighted_sources,
             );
-            c.hold.apply(c.state, &mut demand, cfg, dt);
+            self.retention_active |= c.hold.apply(c.state, &mut demand, cfg, dt);
             if c.state != demand.state {
                 visit(Transition::new(i, c.coord, c.state, demand));
             }
@@ -245,7 +279,7 @@ impl Transition {
     pub(super) fn new(index: usize, coord: IVec3, current: ChunkResidency, demand: Demand) -> Self {
         use ChunkResidency::*;
         let desired = demand.state;
-        // Activation takes highest priority; O(1) Loaded<->Activated toggles beat cold loads;
+        // Activation takes highest priority; zero-I/O Loaded<->Activated toggles beat cold loads;
         // forward-sector Loaded preloads beat behind-camera preloads; unloads run last unless under memory pressure.
         let base_priority: u16 = match (current, desired) {
             (Loaded, Activated) => u16::MAX,
@@ -275,7 +309,7 @@ impl Transition {
         }
     }
 
-    /// True O(1) state flip between `Loaded` and `Activated` (no disk I/O or entity respawn).
+    /// Warm transition between `Loaded` and `Activated` (no disk I/O or entity respawn).
     #[inline]
     pub fn toggle(self) -> bool {
         self.current >= ChunkResidency::Loaded && self.desired >= ChunkResidency::Loaded
@@ -291,7 +325,7 @@ impl Transition {
         if !self.cold() {
             return false;
         }
-        if let ChunkSource::Memory(bp) = source {
+        if let ChunkSource::Memory { blueprint: bp, .. } = source {
             return !bp.detail_entities.is_empty()
                 || !bp.shared_entities.is_empty()
                 || bp.fast_geo.is_some();

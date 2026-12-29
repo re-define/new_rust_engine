@@ -108,8 +108,18 @@ impl AgentPolicy {
 
 /// Authoritative deterministic registration-order agent handle table stored directly as a
 /// `World` resource so `EngineRuntime` and pure-CPU `CpuSceneContext` share one ECS source of truth.
-#[derive(Default)]
-pub struct AgentRoster(pub Vec<EntityId>);
+#[derive(Clone, Default)]
+pub struct AgentRoster(std::sync::Arc<Vec<EntityId>>);
+
+impl AgentRoster {
+    pub fn ids(&self) -> &[EntityId] {
+        &self.0
+    }
+
+    pub(crate) fn snapshot(w: &World) -> Self {
+        w.resource::<Self>().cloned().unwrap_or_default()
+    }
+}
 
 /// Slot in the dense handle list, valid after lifecycle reconciliation.
 pub struct AgentActivity {
@@ -208,11 +218,11 @@ pub fn bind_agent(world: &mut World, npc: NpcAgent) -> bool {
     if world.resource::<AgentRoster>().is_none() {
         world.insert_resource(AgentRoster::default());
     }
-    let slot = world.resource::<AgentRoster>().unwrap().0.len();
+    let slot = world.resource::<AgentRoster>().unwrap().ids().len();
     if !npc.install_at(world, slot) {
         return false;
     }
-    world.resource_mut::<AgentRoster>().unwrap().0.push(id);
+    std::sync::Arc::make_mut(&mut world.resource_mut::<AgentRoster>().unwrap().0).push(id);
     true
 }
 /// Owned attachments are retired automatically with the owner's generation via the generic
