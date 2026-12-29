@@ -4,7 +4,6 @@
 import core.common;
 #include "core/weather.slang"
 #include "core/bsdf.slang"
-#include "sampling/sequence.slang"
 #include "sampling/ray_origin.slang"
 #include "lighting/world_cache/world_lights.slang"
 #include "lighting/radiance/probe_volume.slang"

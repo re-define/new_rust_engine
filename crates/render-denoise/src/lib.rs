@@ -3,15 +3,16 @@
 
 mod pipelines;
 mod schedule;
-pub use schedule::{add_diffuse_filter, add_reflection_filter, add_shadow_filter};
 mod temporal;
+
+pub use schedule::{add_diffuse_filter, add_reflection_filter, add_shadow_filter};
+
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     DenoiseMode, GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgImageAccess, RdgQueue,
     RdgUsage, RenderBlackboard, RenderContext, RenderSystem, SkySpecular,
 };
-use temporal::Temporal;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -77,9 +78,9 @@ impl RenderSystem for RelaxAtrousDenoiser {
             RdgUsage::ComputeStorageWrite,
         ));
         let pc = DenoisePush {
-            environment: specular.map_or(0, |b| b.0.address),
             camera_bda: env.frame_buffers().camera_buf.device_address,
             vis64_bda: targets.vis64_buf.device_address,
+            environment: specular.map_or(0, |b| b.0.address),
             in_direct_slot: rdg.image_info(bb.raw_direct).sampled_slot,
             in_indirect_slot: rdg.image_info(bb.raw_indirect).sampled_slot,
             gbuf_normal_slot: rdg.image_info(bb.gbuf_normal).sampled_slot,

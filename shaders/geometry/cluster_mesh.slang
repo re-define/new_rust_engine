@@ -1,5 +1,5 @@
 // Stage 3A: Decoupled Hardware `VK_EXT_mesh_shader` Visibility-Buffer Triangle Rasterizer (`cluster_mesh.slang`).
-// Consumes slim 24-byte `VertexData` + optional 8-byte `GpuSkinVertex` side-stream + 112-byte `GpuDrawInstance`!
+// Consumes slim 24-byte `VertexData` + optional 8-byte `GpuSkinVertex` side-stream + 96-byte `GpuDrawInstance`!
 import core.common;
 import core.skinning;
 import core.virtual_texture;

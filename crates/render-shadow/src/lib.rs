@@ -2,87 +2,21 @@
 //! Five clipmaps share a static/dynamic depth pool. A separate distant cascade
 //! covers the horizon and samples without an allocated virtual page.
 
+mod culling;
 mod pipelines;
+mod raster;
 mod schedule;
 mod vsm_state;
+
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderContext, RenderRequests, RenderSystem, cluster_args,
-    gpu_scene::{DrawIndexedIndirectCmd, GpuSceneCache},
-};
-use engine_rhi::{
-    ClearValue, DynamicAttachmentDesc, DynamicRenderingPassDesc, Extent2D, Format, ImageLayout,
-    LoadOp, Offset2D, Rect2D, StoreOp,
+    RenderBlackboard, RenderContext, RenderRequests, RenderSystem,
 };
 use pipelines::RayShadowPipeline;
 pub use schedule::add_shadow_systems;
 use vsm_state::VsmContext;
-
-#[derive(Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
-struct VsmRaster {
-    frame: u64,
-    mapping: u64,
-    depth: u64,
-}
-
-mod culling;
-
-#[derive(Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
-struct ShadowDepthPush {
-    raster: VsmRaster,
-    camera_bda: u64,
-    instances_bda: u64,
-    skin_mats_bda: u64,
-    visible_indices_bda: u64,
-    base_instance: u32,
-    _pad: u32,
-}
-
-#[derive(Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
-struct ClusterShadowPush {
-    raster: VsmRaster,
-    camera_bda: u64,
-    instances_bda: u64,
-    skin_mats_bda: u64,
-    shadow_clusters_bda: u64,
-    cluster_args_bda: u64,
-    count_word_idx: u32,
-    capacity: u32,
-}
-engine_render_core::assert_push_abi!(ClusterShadowPush =>
-    pipelines::shaders::CLUSTER_SHADOW_MESH_PUSH_BYTES,
-);
-
-#[derive(Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
-struct BrickShadowPush {
-    raster: VsmRaster,
-    camera_bda: u64,
-    instances_bda: u64,
-    skin_mats_bda: u64,
-    shadow_bricks_bda: u64,
-    cluster_args_bda: u64,
-    count_word_idx: u32,
-    capacity: u32,
-    _pad: u32,
-    shadow_res: u32,
-}
-engine_render_core::assert_push_abi!(VsmRaster =>
-    pipelines::shaders::VSM_BRICK_FRAG_PUSH_BYTES,
-);
-const _: () = assert!(
-    pipelines::shaders::BRICK_SHADOW_FRAG_PUSH_BYTES == 0
-        && pipelines::shaders::VSM_RASTER_FRAG_PUSH_BYTES == std::mem::size_of::<VsmRaster>() + 8
-        && pipelines::shaders::FAR_COVERAGE_FRAG_PUSH_BYTES == std::mem::size_of::<VsmRaster>() + 8
-);
-engine_render_core::assert_push_abi!(BrickShadowPush =>
-    pipelines::shaders::BRICK_SHADOW_MESH_PUSH_BYTES,
-);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -141,9 +75,6 @@ engine_render_core::assert_push_abi!(VsmTilePush =>
     pipelines::shaders::VSM_CLEAR_COMP_PUSH_BYTES,
     pipelines::shaders::VSM_POPULATE_COMP_PUSH_BYTES,
 );
-engine_render_core::assert_push_abi!(ShadowDepthPush =>
-    pipelines::shaders::SHADOW_DEPTH_VERT_PUSH_BYTES,
-);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -165,6 +96,22 @@ engine_render_core::assert_push_abi!(ShadowMaskPush =>
     pipelines::shaders::SHADOW_MASK_COMP_PUSH_BYTES,
 );
 
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct RayShadowPush {
+    camera: u64,
+    vis64: u64,
+    tlas: u64,
+    cutouts: u64,
+    normal: u32,
+    mask: u32,
+    albedo: u32,
+    _pad: u32,
+}
+engine_render_core::assert_push_abi!(RayShadowPush =>
+    pipelines::shaders::RAY_SHADOW_COMP_PUSH_BYTES,
+);
+
 pub(crate) struct RayShadows;
 
 impl RenderSystem for RayShadows {
@@ -180,21 +127,6 @@ impl RenderSystem for RayShadows {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        #[derive(Clone, Copy, Pod, Zeroable)]
-        #[repr(C)]
-        struct RayShadowPush {
-            camera: u64,
-            vis64: u64,
-            tlas: u64,
-            cutouts: u64,
-            normal: u32,
-            mask: u32,
-            albedo: u32,
-            _pad: u32,
-        }
-        engine_render_core::assert_push_abi!(RayShadowPush =>
-            pipelines::shaders::RAY_SHADOW_COMP_PUSH_BYTES,
-        );
         let targets = &env.gpu_scene.viewport.targets;
         let fb = env.frame_buffers();
         let normal = bb.gbuf_normal;
@@ -242,8 +174,6 @@ impl RenderSystem for RayShadows {
     }
 }
 
-mod raster;
-
 #[derive(Clone, Copy)]
 pub(crate) enum Vsm {
     ClearMask,
@@ -288,23 +218,22 @@ impl RenderSystem for Vsm {
             bb.insert_slot::<VsmContext>(VsmContext::bind(env, rdg)?);
         }
         let ctx = bb.require_slot::<VsmContext>()?;
-        match self {
-            ClearMask => {
-                rdg.fill_buffer_range(
-                    "ClearVsmDynamicMask",
-                    RdgQueue::AsyncCompute,
-                    ctx.dynamic_mask,
-                    0,
-                    engine_rhi::WHOLE_SIZE,
-                    0,
-                );
-            }
+        match *self {
+            ClearMask => rdg.fill_buffer_range(
+                "ClearVsmDynamicMask",
+                RdgQueue::AsyncCompute,
+                ctx.dynamic_mask,
+                0,
+                engine_rhi::WHOLE_SIZE,
+                0,
+            ),
             Invalidate => ctx.invalidate(env, rdg),
             Mark => ctx.mark(env, rdg),
             Allocate => ctx.allocate(env, rdg),
             Indexed => culling::indexed(env, rdg, ctx)?,
             Traverse => culling::walk(env, rdg, ctx)?,
-            Cull | Check | Retry | CheckRetry => culling::resolve(self, env, rdg, ctx)?,
+            Cull | Retry => culling::cull(*self, env, rdg, ctx)?,
+            Check | CheckRetry => culling::check(*self, env, rdg, ctx),
             ClearTiles | Merge => ctx.tiles(rdg, matches!(self, ClearTiles)),
             RasterNear | RasterFar => raster::record(env, rdg, ctx, matches!(self, RasterNear))?,
             Resolve => ctx.resolve(env, rdg, bb),
@@ -315,62 +244,62 @@ impl RenderSystem for Vsm {
 
 impl VsmContext {
     fn invalidate(&self, env: &RenderContext, rdg: &mut GpuSystemGraph) {
-        let vsm = &self.vsm;
         let fb = env.frame_buffers();
-        let cam_bda = fb.camera_buf.device_address;
-        let inst_bda = env.gpu_scene.world.instances_gpu_buf.device_address;
-        let inst_buf = rdg.track_buffer(env.gpu_scene.world.instances_gpu_buf.handle);
-        let dispatch_span = env.gpu_scene.active_dispatch_span();
-        let skins = rdg.track_buffer(fb.skins_gpu_buf.handle);
-        let materials = rdg.track_buffer(env.gpu_scene.world.material_table_buf.handle);
+        let world = &env.gpu_scene.world;
         let inv_pc = VsmInvalidPush {
             skin_mats_bda: fb.skins_gpu_buf.device_address,
-            camera_bda: cam_bda,
-            instances_bda: inst_bda,
+            camera_bda: fb.camera_buf.device_address,
+            instances_bda: world.instances_gpu_buf.device_address,
             vsm_frame_bda: fb.vsm_frame_buf.device_address,
-            vsm_dynamic_mask_bda: vsm.dynamic_mask_buf.device_address,
-            dyn_count: env.gpu_scene.world.active_dyn_span,
-            static_low: env.gpu_scene.world.active_static_low,
+            vsm_dynamic_mask_bda: self.vsm.dynamic_mask_buf.device_address,
+            dyn_count: world.active_dyn_span,
+            static_low: world.active_static_low,
         };
+        let buffers = vec![
+            (self.camera, RdgBufferUsage::ComputeStorageRead),
+            (self.frame, RdgBufferUsage::ComputeStorageRead),
+            (
+                rdg.track_buffer(world.instances_gpu_buf.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ),
+            (
+                rdg.track_buffer(fb.skins_gpu_buf.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ),
+            (
+                rdg.track_buffer(world.material_table_buf.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ),
+            (self.dynamic_mask, RdgBufferUsage::ComputeStorageReadWrite),
+        ];
         rdg.add_system(
             "VsmInvalidateDynamicPass",
             RdgQueue::AsyncCompute,
             vec![],
-            vec![
-                (self.camera, RdgBufferUsage::ComputeStorageRead),
-                (self.frame, RdgBufferUsage::ComputeStorageRead),
-                (inst_buf, RdgBufferUsage::ComputeStorageRead),
-                (skins, RdgBufferUsage::ComputeStorageRead),
-                (materials, RdgBufferUsage::ComputeStorageRead),
-                (self.dynamic_mask, RdgBufferUsage::ComputeStorageReadWrite),
-            ],
+            buffers,
             GpuCommand::compute(
                 self.pipes.vsm_invalidate,
                 &inv_pc,
-                [dispatch_span.div_ceil(64), 1, 1],
+                [env.gpu_scene.active_dispatch_span().div_ceil(64), 1, 1],
             ),
             false,
         );
     }
 
     fn mark(&self, env: &RenderContext, rdg: &mut GpuSystemGraph) {
-        let vsm = &self.vsm;
-        let vis64_bda = env.gpu_scene.viewport.targets.vis64_buf.device_address;
+        let targets = &env.gpu_scene.viewport.targets;
         let fb = env.frame_buffers();
-        let cam_bda = fb.camera_buf.device_address;
-        let vis64_buf = rdg.track_buffer(env.gpu_scene.viewport.targets.vis64_buf.handle);
+        let vis64_buf = rdg.track_buffer(targets.vis64_buf.handle);
         // Mark uses atomic OR. Its request mask belongs to the VSM
         // backend even when visibility comes from a custom renderer.
         rdg.fill_buffer("ClearVsmWantedBuf", self.wanted, 0);
-        let w = env.gpu_scene.viewport.targets.width;
-        let h = env.gpu_scene.viewport.targets.height;
         let mark_pc = VsmMarkPush {
-            camera_bda: cam_bda,
+            camera_bda: fb.camera_buf.device_address,
             vsm_frame_bda: fb.vsm_frame_buf.device_address,
-            vsm_wanted_bda: vsm.wanted_buf.device_address,
-            vis64_bda,
-            width: w,
-            height: h,
+            vsm_wanted_bda: self.vsm.wanted_buf.device_address,
+            vis64_bda: targets.vis64_buf.device_address,
+            width: targets.width,
+            height: targets.height,
         };
         rdg.add_system(
             "VsmMarkVisiblePagesPass",
@@ -385,7 +314,7 @@ impl VsmContext {
             GpuCommand::compute(
                 self.pipes.vsm_mark,
                 &mark_pc,
-                [w.div_ceil(8), h.div_ceil(8), 1],
+                [targets.width.div_ceil(8), targets.height.div_ceil(8), 1],
             ),
             false,
         );
@@ -425,72 +354,65 @@ impl VsmContext {
     }
 
     fn tiles(&self, rdg: &mut GpuSystemGraph, clear: bool) {
-        let vsm = &self.vsm;
-        let vsm_pool_id = self.pool;
         let tiles = VsmTilePush {
-            dirty_bda: vsm.dirty_buf.device_address,
-            depth_bda: vsm.depth_buf.device_address,
-            pool_slot: rdg.image_info(vsm_pool_id).storage_slot,
+            dirty_bda: self.vsm.dirty_buf.device_address,
+            depth_bda: self.vsm.depth_buf.device_address,
+            pool_slot: rdg.image_info(self.pool).storage_slot,
             _pad: 0,
         };
-        let tile_dispatch =
-            |pipeline| DispatchSize::indirect(self.args).command(pipeline, &tiles, false);
-        if clear {
-            rdg.add_system(
+        let (name, images, depth_usage, pipeline) = if clear {
+            (
                 "VsmClearDirtyLayers",
-                RdgQueue::Graphics,
                 vec![],
-                vec![
-                    (self.dirty, RdgBufferUsage::ComputeStorageRead),
-                    (self.depth, RdgBufferUsage::ComputeStorageReadWrite),
-                ],
-                tile_dispatch(self.pipes.vsm_clear),
-                false,
-            );
+                RdgBufferUsage::ComputeStorageReadWrite,
+                self.pipes.vsm_clear,
+            )
         } else {
-            rdg.add_system(
+            (
                 "VsmMergeDirtyPages",
-                RdgQueue::Graphics,
                 vec![RdgImageAccess::all(
-                    vsm_pool_id,
+                    self.pool,
                     RdgUsage::ComputeStorageWrite,
                 )],
-                vec![
-                    (self.dirty, RdgBufferUsage::ComputeStorageRead),
-                    (self.depth, RdgBufferUsage::ComputeStorageRead),
-                ],
-                tile_dispatch(self.pipes.vsm_populate),
-                false,
-            );
-        }
+                RdgBufferUsage::ComputeStorageRead,
+                self.pipes.vsm_populate,
+            )
+        };
+        rdg.add_system(
+            name,
+            RdgQueue::Graphics,
+            images,
+            vec![
+                (self.dirty, RdgBufferUsage::ComputeStorageRead),
+                (self.depth, depth_usage),
+            ],
+            DispatchSize::indirect(self.args).command(pipeline, &tiles, false),
+            false,
+        );
     }
 
     fn resolve(&self, env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &RenderBlackboard) {
-        let vsm = &self.vsm;
+        let targets = &env.gpu_scene.viewport.targets;
+        let fb = env.frame_buffers();
         let smap_far_id = self.far_map;
         let vsm_pool_id = self.pool;
         let smask_id = bb.shadow_mask;
         let nrm_id = bb.gbuf_normal;
-        let vis64_bda = env.gpu_scene.viewport.targets.vis64_buf.device_address;
-        let fb = env.frame_buffers();
-        let cam_bda = fb.camera_buf.device_address;
-        let vis64_buf = rdg.track_buffer(env.gpu_scene.viewport.targets.vis64_buf.handle);
-        let w = env.gpu_scene.viewport.targets.width;
-        let h = env.gpu_scene.viewport.targets.height;
+        let vis64_buf = rdg.track_buffer(targets.vis64_buf.handle);
         let smap_far_info = rdg.image_info(smap_far_id);
         let inv_shadow_far_res = 1.0 / (smap_far_info.extent.width.max(1) as f32);
         let mask_pc = ShadowMaskPush {
-            camera_bda: cam_bda,
+            camera_bda: fb.camera_buf.device_address,
             vsm_frame_bda: fb.vsm_frame_buf.device_address,
-            vsm_mapping_bda: vsm.mapping_buf.device_address,
-            vis64_bda,
+            vsm_mapping_bda: self.vsm.mapping_buf.device_address,
+            vis64_bda: targets.vis64_buf.device_address,
             gbuf_nrm_slot: rdg.image_info(nrm_id).sampled_slot,
             inv_shadow_far_res,
             shadow_map_far_slot: smap_far_info.sampled_slot,
             vsm_pool_slot: rdg.image_info(vsm_pool_id).sampled_slot,
             out_shadow_mask_slot: rdg.image_info(smask_id).storage_slot,
-            width: w,
-            height: h,
+            width: targets.width,
+            height: targets.height,
             _pad0: 0,
         };
         rdg.add_system(
@@ -511,7 +433,7 @@ impl VsmContext {
             GpuCommand::compute(
                 self.pipes.shadow_mask,
                 &mask_pc,
-                [w.div_ceil(8), h.div_ceil(8), 1],
+                [targets.width.div_ceil(8), targets.height.div_ceil(8), 1],
             ),
             false,
         );

@@ -4,9 +4,9 @@ use crate::PostPush;
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    BlackboardSlot, GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image,
-    RdgImageId, RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext, RenderRequests,
-    RenderSystem, SpecularSignal,
+    BlackboardSlot, DiffuseSignal, GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer,
+    RdgImageAccess as Image, RdgImageId, RdgQueue, RdgUsage as Access, RenderBlackboard,
+    RenderContext, RenderRequests, RenderSystem, SpecularSignal, TaaHistorySlot, prod,
     reconstruction::{RayGuides, ReconstructionFrame, ReconstructionMode},
 };
 
@@ -37,7 +37,7 @@ struct Inputs {
 }
 
 impl BlackboardSlot for Inputs {
-    type Product = engine_render_core::prod::ReconstructionInputs;
+    type Product = prod::ReconstructionInputs;
     type Value = Self;
 }
 
@@ -61,7 +61,7 @@ pub(super) fn resolve_mode(env: &RenderContext) -> u32 {
     }
 }
 
-pub(crate) struct ReconstructionGuides;
+pub(super) struct ReconstructionGuides;
 impl RenderSystem for ReconstructionGuides {
     fn request_resources(&self, requests: &mut RenderRequests<'_>) {
         if requests.config.options.reconstruction.mode == ReconstructionMode::RayReconstruction {
@@ -125,7 +125,7 @@ impl RenderSystem for ReconstructionGuides {
                 rdg.track_buffer(gpu.world.material_table_buf.handle),
                 Buffer::ComputeStorageRead,
             ));
-            if let Some(signal) = bb.slot::<engine_render_core::DiffuseSignal>() {
+            if let Some(signal) = bb.slot::<DiffuseSignal>() {
                 buffers.push((signal.0.id, Buffer::ComputeStorageRead));
                 pc.indirect = signal.0.address;
             }
@@ -171,20 +171,17 @@ pub(super) fn resolve(
     let input = &env.snapshot;
     let camera = &input.camera;
     let resolve = &gpu.viewport.reconstruction;
-    let taa_next = bb
-        .require_slot::<engine_render_core::TaaHistorySlot>()?
-        .next;
-    let mut images = vec![
-        Image::all(bb.hdr_color, Access::ShaderSampledRead),
-        Image::all(taa_next, Access::ExternalWrite),
-    ];
-    let groups = [pc.width.div_ceil(8), pc.height.div_ceil(8), 1];
+    let taa_next = bb.require_slot::<TaaHistorySlot>()?.next;
     let Inputs {
         depth,
         motion,
         rays,
     } = *bb.require_slot::<Inputs>()?;
+    let mut images = Vec::with_capacity(if rays.is_some() { 10 } else { 4 });
+    images.push(Image::all(bb.hdr_color, Access::ShaderSampledRead));
+    images.push(Image::all(taa_next, Access::ExternalWrite));
     images.extend([depth, motion].map(|id| Image::all(id, Access::ShaderSampledRead)));
+    let groups = [pc.width.div_ceil(8), pc.height.div_ceil(8), 1];
     let guides = rays.map(|ids| {
         images.extend(ids.map(|id| Image::all(id, Access::ShaderSampledRead)));
         let [

@@ -3,7 +3,6 @@
 import core.common;
 #include "lighting/direct/mega_quality.slang"
 #include "core/bsdf.slang"
-#include "sampling/distribution.slang"
 #include "sampling/metrics.slang"
 #include "core/lighting_exposure.slang"
 #include "lighting/world_cache/world_lights.slang"

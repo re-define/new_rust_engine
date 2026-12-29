@@ -1,6 +1,5 @@
 #ifndef STOCHASTIC_DIRECT_INCLUDED
 #define STOCHASTIC_DIRECT_INCLUDED
-#include "sampling/storage.slang"
 
 // Distinguish an unsupported sample from observed black (e.g. umbra).
 static const uint DIRECT_HOLE=0x80000000u;

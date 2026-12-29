@@ -5,7 +5,7 @@ use engine_render_core::{
     DenoiseMode, FilteredShadow, GpuCommand, GpuSystemGraph, HistorySignal,
     RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Access,
     RenderBlackboard, RenderConfig, RenderContext, RenderRequests, RenderSystem, SpecularSignal,
-    SurfaceMode,
+    SurfaceMode, buf,
 };
 
 #[repr(C)]
@@ -54,10 +54,15 @@ impl RenderSystem for Temporal {
     }
 
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        self.enabled(env.config)
-            && (!matches!(self, Self::Shadow)
-                || env.snapshot.scene.primary_shadow_light_idx
-                    < env.gpu_scene.world.active_light_count)
+        if !self.enabled(env.config) {
+            return false;
+        }
+        match self {
+            Self::Shadow => {
+                env.snapshot.scene.primary_shadow_light_idx < env.gpu_scene.world.active_light_count
+            }
+            Self::Reflection => true,
+        }
     }
 
     fn record(
@@ -83,18 +88,15 @@ impl RenderSystem for Temporal {
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             ..Push::zeroed()
         };
-        let (pass, pipeline, history) = match self {
+        let (pass, pipeline, history_signal, history_keys) = match self {
             Self::Shadow => {
                 images.push(Image::all(bb.shadow_mask, Access::ShaderSampledRead));
                 pc.image = rdg.image_info(bb.shadow_mask).sampled_slot;
                 (
                     "TemporalShadow",
                     pipes.temporal_shadow,
-                    env.pixel_history_typed(
-                        rdg,
-                        HistorySignal::Shadow,
-                        engine_render_core::buf::SHADOW_HISTORY,
-                    )?,
+                    HistorySignal::Shadow,
+                    buf::SHADOW_HISTORY,
                 )
             }
             Self::Reflection => {
@@ -115,14 +117,12 @@ impl RenderSystem for Temporal {
                 (
                     "TemporalReflections",
                     pipes.temporal_specular,
-                    env.pixel_history_typed(
-                        rdg,
-                        HistorySignal::Reflection,
-                        engine_render_core::buf::REFLECTION_HISTORY,
-                    )?,
+                    HistorySignal::Reflection,
+                    buf::REFLECTION_HISTORY,
                 )
             }
         };
+        let history = env.pixel_history_typed(rdg, history_signal, history_keys)?;
         history.declare(rdg, &mut buffers);
         pc.previous = history.previous_address();
         pc.current = history.current.address;

@@ -377,12 +377,7 @@ void cs_patch_split(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) 
             tp.table_offset = raw_tp.x;
             tp.pattern_verts_tris = raw_tp.y;
 
-            uint3 sub_vi = tp.getIndexes(cam, local_item);
-            uint4 child_enc;
-            child_enc.x = parent_enc.x;
-            child_enc.y = encodeBarycentrics(sp.transformBary(tp.getVert(cam, sub_vi.x)));
-            child_enc.z = encodeBarycentrics(sp.transformBary(tp.getVert(cam, sub_vi.y)));
-            child_enc.w = encodeBarycentrics(sp.transformBary(tp.getVert(cam, sub_vi.z)));
+            uint4 child_enc = encodeChildPatch(cam, parent_enc.x, sp, tp, local_item);
 
             bool valid_child = child_enc.y != child_enc.z
                 && child_enc.z != child_enc.w

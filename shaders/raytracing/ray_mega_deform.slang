@@ -1,10 +1,9 @@
 // Unified GPU-Driven Skinned & Wind MegaGeometry Pipeline (`ray_mega_deform.slang`).
 //
-// Replaces legacy `rigid_parts` 62-slot explosion, `SkinnedBatch`, and `wind::Pool` with ONE
 // `.ndag`-native MegaGeometry pipeline shared across all skinned characters and wind foliage:
 //   1. `cs_deform_select`: 1 workgroup (64 threads) per unique active pose `(aid, skin_slice, tier)`.
 //      Selects the watertight resident triangle cut from `.ndag` pages with precompiled NV cluster
-//      templates (`root_tpl_bda` / `stream_tpl_bda`), writes `DeformedPoseHeader` (48 B matching
+//      templates (`root_tpl_bda` / `stream_tpl_bda`), writes `DeformedPoseHeader` (32 B matching
 //      `RayGeometry`), `DeformClusterTask`, `DeformedClusterMeta`, `NvInstantiateInfo` (32 B),
 //      `NvClusterBottomInfo` (16 B), and indirect dispatch args `[inst_cluster_count, 1, 1]`.
 //   2. `cs_deform_skin`: Indirect compute (`[inst_cluster_count, 1, 1]`, 128 threads/group = 1 cluster).
@@ -107,22 +106,19 @@ struct DeformSelectPush {
 };
 [[vk::push_constant]] ConstantBuffer<DeformSelectPush> pc_dsel;
 
-uint64_t deformPageBda(uint64_t root_table_bda, uint64_t stream_table_bda, uint packed) {
-    uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
-    if ((packed & PHYS_PAGE_ROOT_BIT) != 0u) {
-        uint64_t base = ((uint64_t*)root_table_bda)[phys_slot / GEOM_ROOT_BANK_PAGES];
-        return base + uint64_t(phys_slot % GEOM_ROOT_BANK_PAGES) * uint64_t(ROOT_PAGE_BYTES);
+bool atomicReserveBounded(uint* counters, uint slot, uint amount, uint limit, out uint out_base) {
+    out_base = 0u;
+    uint cur = counters[slot];
+    while (cur <= limit && amount <= limit - cur) {
+        uint prev;
+        InterlockedCompareExchange(counters[slot], cur, cur + amount, prev);
+        if (prev == cur) {
+            out_base = cur;
+            return true;
+        }
+        cur = prev;
     }
-    uint64_t base = ((uint64_t*)stream_table_bda)[phys_slot / GEOM_STREAM_BANK_PAGES];
-    return base + uint64_t(phys_slot % GEOM_STREAM_BANK_PAGES) * uint64_t(STREAMING_PAGE_BYTES);
-}
-
-uint64_t lookupTplBda(uint64_t root_tpl_bda, uint64_t stream_tpl_bda, uint packed) {
-    uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
-    uint local_c = geomPageLocalCluster(packed);
-    uint64_t table = ((packed & PHYS_PAGE_ROOT_BIT) != 0u) ? root_tpl_bda : stream_tpl_bda;
-    if (table == 0ull) return 0ull;
-    return ((uint64_t*)table)[uint64_t(phys_slot) * 512ull + uint64_t(local_c)];
+    return false;
 }
 
 groupshared uint s_dc[64];
@@ -160,7 +156,7 @@ void cs_deform_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         if (g.resident_page_cluster == PHYS_PAGE_INVALID) continue;
         if (!(g.parent_error > eff_err)) continue;
         uint packed_base = g.resident_page_cluster;
-        uint64_t page_bda = deformPageBda(pc_dsel.root_table_bda, pc_dsel.stream_table_bda, packed_base);
+        uint64_t page_bda = geomPageBdaFromTables(pc_dsel.root_table_bda, pc_dsel.stream_table_bda, packed_base);
         if (page_bda == 0ull) continue;
         GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)page_bda;
         if (hdr.skin_verts_off == 0u || hdr.vertices_off == 0u) continue;
@@ -175,7 +171,7 @@ void cs_deform_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint vc = meshletVertexCount(m);
             if (vc == 0u || vc > 128u) continue;
             uint packed_c = (packed_base & ~0x1FFu) | ((c_start + k) & 0x1FFu);
-            if (lookupTplBda(pc_dsel.root_tpl_bda, pc_dsel.stream_tpl_bda, packed_c) != 0ull) {
+            if (lookupGeomPageClusterAddr(pc_dsel.root_tpl_bda, pc_dsel.stream_tpl_bda, packed_c) != 0ull) {
                 my_c += 1u;
                 my_v += vc;
             }
@@ -209,68 +205,31 @@ void cs_deform_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             // Bounded CAS reservations prevent any overflow from leaving unwritten holes
             // in `tasks[]`, `inst_infos[]`, or `blas_infos[]` read by indirect NV builds.
             uint vbase = 0u;
-            bool ok = false;
-            uint cur_v = counters[1];
-            while (cur_v + total_v <= desc.max_deformed_verts) {
-                uint prev_v;
-                InterlockedCompareExchange(counters[1], cur_v, cur_v + total_v, prev_v);
-                if (prev_v == cur_v) {
-                    vbase = cur_v;
-                    ok = true;
-                    break;
-                }
-                cur_v = prev_v;
-            }
             uint cbase = 0u;
-            if (ok) {
-                ok = false;
-                uint cur_c = counters[0];
-                while (cur_c + total_c <= desc.max_inst_clusters) {
-                    uint prev_c;
-                    InterlockedCompareExchange(counters[0], cur_c, cur_c + total_c, prev_c);
-                    if (prev_c == cur_c) {
-                        cbase = cur_c;
-                        ok = true;
-                        break;
-                    }
-                    cur_c = prev_c;
-                }
-            }
-            if (ok) {
-                uint blas_out = 0u;
-                bool blas_ok = false;
-                uint cur_b = counters[2];
-                while (cur_b < desc.max_poses) {
-                    uint prev_b;
-                    InterlockedCompareExchange(counters[2], cur_b, cur_b + 1u, prev_b);
-                    if (prev_b == cur_b) {
-                        blas_out = cur_b;
-                        blas_ok = true;
-                        break;
-                    }
-                    cur_b = prev_b;
-                }
-                if (blas_ok) {
-                    InterlockedMax(counters[4], cbase + total_c);
-                    s_valid = 1u;
-                    s_cbase = cbase;
-                    s_vbase = vbase;
+            uint blas_out = 0u;
+            if (atomicReserveBounded(counters, 1u, total_v, desc.max_deformed_verts, vbase)
+                && atomicReserveBounded(counters, 0u, total_c, desc.max_inst_clusters, cbase)
+                && atomicReserveBounded(counters, 2u, 1u, desc.max_poses, blas_out))
+            {
+                InterlockedMax(counters[4], cbase + total_c);
+                s_valid = 1u;
+                s_cbase = cbase;
+                s_vbase = vbase;
 
-                    DeformedPoseHeader ph;
-                    ph.cluster_meta_bda = desc.cluster_meta_bda + uint64_t(cbase) * 16ull;
-                    ph.deformed_verts_bda = desc.deformed_verts_bda;
-                    ph.topology = 0ull;
-                    ph.clusters = total_c;
-                    ph.vertices = desc.max_deformed_verts;
-                    ((DeformedPoseHeader*)desc.pose_headers_bda)[job.pose_slot] = ph;
+                DeformedPoseHeader ph;
+                ph.cluster_meta_bda = desc.cluster_meta_bda + uint64_t(cbase) * 16ull;
+                ph.deformed_verts_bda = desc.deformed_verts_bda;
+                ph.topology = 0ull;
+                ph.clusters = total_c;
+                ph.vertices = desc.max_deformed_verts;
+                ((DeformedPoseHeader*)desc.pose_headers_bda)[job.pose_slot] = ph;
 
-                    NvClusterBottomInfo bi;
-                    bi.count = total_c;
-                    bi.stride = 8u;
-                    bi.clusters = desc.tmp_clas_addrs_bda + uint64_t(cbase) * 8ull;
-                    ((NvClusterBottomInfo*)desc.blas_infos_bda)[blas_out] = bi;
-                    ((uint*)desc.blas_slots_bda)[blas_out] = job.pose_slot;
-                }
+                NvClusterBottomInfo bi;
+                bi.count = total_c;
+                bi.stride = 8u;
+                bi.clusters = desc.tmp_clas_addrs_bda + uint64_t(cbase) * 8ull;
+                ((NvClusterBottomInfo*)desc.blas_infos_bda)[blas_out] = bi;
+                ((uint*)desc.blas_slots_bda)[blas_out] = job.pose_slot;
             }
         }
     }
@@ -290,7 +249,7 @@ void cs_deform_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         if (g.resident_page_cluster == PHYS_PAGE_INVALID) continue;
         if (!(g.parent_error > eff_err)) continue;
         uint packed_base = g.resident_page_cluster;
-        uint64_t page_bda = deformPageBda(pc_dsel.root_table_bda, pc_dsel.stream_table_bda, packed_base);
+        uint64_t page_bda = geomPageBdaFromTables(pc_dsel.root_table_bda, pc_dsel.stream_table_bda, packed_base);
         if (page_bda == 0ull) continue;
         GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)page_bda;
         if (hdr.skin_verts_off == 0u || hdr.vertices_off == 0u) continue;
@@ -305,7 +264,7 @@ void cs_deform_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint vc = meshletVertexCount(m);
             if (vc == 0u || vc > 128u) continue;
             uint packed_c = (packed_base & ~0x1FFu) | ((c_start + k) & 0x1FFu);
-            uint64_t tpl = lookupTplBda(pc_dsel.root_tpl_bda, pc_dsel.stream_tpl_bda, packed_c);
+            uint64_t tpl = lookupGeomPageClusterAddr(pc_dsel.root_tpl_bda, pc_dsel.stream_tpl_bda, packed_c);
             if (tpl == 0ull) continue;
 
             uint global_c = s_cbase + c_local;

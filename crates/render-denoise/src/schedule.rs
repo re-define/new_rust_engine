@@ -1,5 +1,5 @@
 //! Logical products and replacement slots. Concrete GPU accesses live with each kernel.
-use crate::{RelaxAtrousDenoiser, Temporal};
+use crate::{RelaxAtrousDenoiser, temporal::Temporal};
 use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 
 pub fn add_shadow_filter(g: &mut RenderSystemGraph) {

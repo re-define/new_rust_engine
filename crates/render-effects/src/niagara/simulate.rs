@@ -1,6 +1,9 @@
 //! Niagara AsyncCompute particle simulation, indirect arg finalization, and 256-bucket depth sort.
 
-use super::state::{NiagaraFrameInfo, NiagaraGpuState, NiagaraSimPush};
+use super::state::{
+    ALPHA_DEPTH_BUCKETS, ALPHA_SCATTER_DISPATCH_OFFSET, NiagaraFrameInfo, NiagaraGpuState,
+    NiagaraSimPush, SIM_DISPATCH_OFFSET,
+};
 use crate::pipelines::NiagaraPipelines;
 use anyhow::Result;
 use engine_render_core::{
@@ -8,6 +11,30 @@ use engine_render_core::{
     RenderBlackboard, RenderContext,
 };
 use engine_vfx::{GPU_VFX_MAX_PARTICLES, VfxFramePacket};
+
+#[derive(Clone, Copy)]
+struct SimBuffers {
+    particles: RdgBufferId,
+    table: RdgBufferId,
+    state: RdgBufferId,
+    alive_in: RdgBufferId,
+    alive_out: RdgBufferId,
+    emitters: RdgBufferId,
+    spawns: RdgBufferId,
+    buckets: RdgBufferId,
+    alpha_unsorted: RdgBufferId,
+    alpha_sorted: RdgBufferId,
+    alive_add: RdgBufferId,
+}
+
+fn add_compute(
+    rdg: &mut GpuSystemGraph,
+    name: &'static str,
+    buffers: Vec<(RdgBufferId, RdgBufferUsage)>,
+    cmd: GpuCommand,
+) {
+    rdg.add_system(name, RdgQueue::AsyncCompute, vec![], buffers, cmd, false);
+}
 
 pub(super) fn record(
     env: &RenderContext,
@@ -17,35 +44,45 @@ pub(super) fn record(
     state: &NiagaraGpuState,
     pipes: &NiagaraPipelines,
 ) -> Result<()> {
+    let max_particles = u64::from(GPU_VFX_MAX_PARTICLES);
     let alive_alpha = env.transient_buffer_typed(
         rdg,
         engine_render_core::buf::NIAGARA_ALIVE_ALPHA,
-        u64::from(GPU_VFX_MAX_PARTICLES),
+        max_particles,
     )?;
     let alive_alpha_unsorted = env.transient_buffer_typed(
         rdg,
         engine_render_core::buf::NIAGARA_ALIVE_ALPHA_UNSORTED,
-        u64::from(GPU_VFX_MAX_PARTICLES),
+        max_particles,
     )?;
-    let alpha_buckets =
-        env.transient_buffer_typed(rdg, engine_render_core::buf::NIAGARA_ALPHA_BUCKETS, 256 * 2)?;
+    let alpha_buckets = env.transient_buffer_typed(
+        rdg,
+        engine_render_core::buf::NIAGARA_ALPHA_BUCKETS,
+        ALPHA_DEPTH_BUCKETS * 2,
+    )?;
     let alive_add = env.transient_buffer_typed(
         rdg,
         engine_render_core::buf::NIAGARA_ALIVE_ADD,
-        u64::from(GPU_VFX_MAX_PARTICLES),
+        max_particles,
     )?;
     let uploads = state.uploads.lock().unwrap().prepare(env, vfx)?;
+    debug_assert!(uploads.ribbon_add_count <= uploads.ribbons.count);
     let in_idx = uploads.step.alive_index;
     let alive_in_buf = &state.alive_ping_pong[in_idx];
     let alive_out_buf = &state.alive_ping_pong[in_idx ^ 1];
-    let particles_id = rdg.track_buffer(state.particles_buf.handle);
-    let table_id = rdg.track_buffer(state.emitter_table_buf.handle);
-    let state_id = rdg.track_buffer(state.state_buf.handle);
-    let input_id = rdg.track_buffer(alive_in_buf.handle);
-    let output_id = rdg.track_buffer(alive_out_buf.handle);
-    let emitters_id = rdg.track_buffer(uploads.emitters.handle);
-    let spawns_id = rdg.track_buffer(uploads.spawns.handle);
-    let buckets_id = alpha_buckets.id;
+    let buf = SimBuffers {
+        particles: rdg.track_buffer(state.particles_buf.handle),
+        table: rdg.track_buffer(state.emitter_table_buf.handle),
+        state: rdg.track_buffer(state.state_buf.handle),
+        alive_in: rdg.track_buffer(alive_in_buf.handle),
+        alive_out: rdg.track_buffer(alive_out_buf.handle),
+        emitters: rdg.track_buffer(uploads.emitters.handle),
+        spawns: rdg.track_buffer(uploads.spawns.handle),
+        buckets: alpha_buckets.id,
+        alpha_unsorted: alive_alpha_unsorted.id,
+        alpha_sorted: alive_alpha.id,
+        alive_add: alive_add.id,
+    };
     let pc = NiagaraSimPush {
         particles_bda: state.particles_buf.device_address,
         state_bda: state.state_buf.device_address,
@@ -66,101 +103,12 @@ pub(super) fn record(
         pad0: 0,
     };
 
-    if uploads.step.reset {
-        rdg.add_system(
-            "NiagaraResetPool",
-            RdgQueue::AsyncCompute,
-            vec![],
-            vec![
-                (particles_id, RdgBufferUsage::ComputeStorageWrite),
-                (table_id, RdgBufferUsage::ComputeStorageWrite),
-                (state_id, RdgBufferUsage::ComputeStorageWrite),
-            ],
-            GpuCommand::compute(
-                pipes.niagara_reset,
-                &pc,
-                [GPU_VFX_MAX_PARTICLES.div_ceil(64), 1, 1],
-            ),
-            false,
-        );
+    record_sim_passes(rdg, pipes, &pc, buf, uploads.step.reset);
+    record_sort(rdg, pipes, &pc, buf);
+
+    for id in [buf.particles, buf.table, buf.state, buf.alive_out] {
+        rdg.mark_external_buffer_output(id);
     }
-
-    rdg.add_system(
-        "NiagaraClearIndirect",
-        RdgQueue::AsyncCompute,
-        vec![],
-        vec![
-            (emitters_id, RdgBufferUsage::ComputeStorageRead),
-            (table_id, RdgBufferUsage::ComputeStorageReadWrite),
-            (state_id, RdgBufferUsage::ComputeStorageReadWrite),
-            (buckets_id, RdgBufferUsage::ComputeStorageWrite),
-        ],
-        GpuCommand::compute(pipes.niagara_clear_indirect, &pc, [1, 1, 1]),
-        false,
-    );
-
-    if pc.spawn_count > 0 {
-        rdg.add_system(
-            "NiagaraSpawn",
-            RdgQueue::AsyncCompute,
-            vec![],
-            vec![
-                (table_id, RdgBufferUsage::ComputeStorageRead),
-                (spawns_id, RdgBufferUsage::ComputeStorageRead),
-                (particles_id, RdgBufferUsage::ComputeStorageReadWrite),
-                (input_id, RdgBufferUsage::ComputeStorageReadWrite),
-                (state_id, RdgBufferUsage::ComputeStorageReadWrite),
-            ],
-            GpuCommand::compute(pipes.niagara_spawn, &pc, [pc.spawn_count, 1, 1]),
-            false,
-        );
-    }
-
-    rdg.add_system(
-        "NiagaraFinalizeSimArgs",
-        RdgQueue::AsyncCompute,
-        vec![],
-        vec![(state_id, RdgBufferUsage::ComputeStorageReadWrite)],
-        GpuCommand::compute(pipes.niagara_finalize_sim_args, &pc, [1, 1, 1]),
-        false,
-    );
-
-    rdg.add_system(
-        "NiagaraSimulate",
-        RdgQueue::AsyncCompute,
-        vec![],
-        vec![
-            (table_id, RdgBufferUsage::ComputeStorageRead),
-            (input_id, RdgBufferUsage::ComputeStorageRead),
-            (output_id, RdgBufferUsage::ComputeStorageWrite),
-            (particles_id, RdgBufferUsage::ComputeStorageReadWrite),
-            (state_id, RdgBufferUsage::ComputeStorageReadWrite),
-            (buckets_id, RdgBufferUsage::ComputeStorageReadWrite),
-            (alive_alpha_unsorted.id, RdgBufferUsage::ComputeStorageWrite),
-            (alive_add.id, RdgBufferUsage::ComputeStorageWrite),
-        ],
-        DispatchSize::Indirect {
-            args_buffer: state_id,
-            args_offset: 64,
-        }
-        .command(pipes.niagara_simulate, &pc, false),
-        false,
-    );
-
-    record_sort(
-        rdg,
-        pipes,
-        &pc,
-        state_id,
-        buckets_id,
-        alive_alpha_unsorted.id,
-        alive_alpha.id,
-    );
-
-    rdg.mark_external_buffer_output(particles_id);
-    rdg.mark_external_buffer_output(table_id);
-    rdg.mark_external_buffer_output(state_id);
-    rdg.mark_external_buffer_output(output_id);
 
     bb.insert_slot::<NiagaraFrameInfo>(NiagaraFrameInfo {
         ribbon_add_count: uploads.ribbon_add_count,
@@ -174,42 +122,114 @@ pub(super) fn record(
     Ok(())
 }
 
+fn record_sim_passes(
+    rdg: &mut GpuSystemGraph,
+    pipes: &NiagaraPipelines,
+    pc: &NiagaraSimPush,
+    buf: SimBuffers,
+    reset: bool,
+) {
+    if reset {
+        add_compute(
+            rdg,
+            "NiagaraResetPool",
+            vec![
+                (buf.particles, RdgBufferUsage::ComputeStorageWrite),
+                (buf.table, RdgBufferUsage::ComputeStorageWrite),
+                (buf.state, RdgBufferUsage::ComputeStorageWrite),
+            ],
+            GpuCommand::compute(
+                pipes.niagara_reset,
+                pc,
+                [GPU_VFX_MAX_PARTICLES.div_ceil(64), 1, 1],
+            ),
+        );
+    }
+
+    add_compute(
+        rdg,
+        "NiagaraClearIndirect",
+        vec![
+            (buf.emitters, RdgBufferUsage::ComputeStorageRead),
+            (buf.table, RdgBufferUsage::ComputeStorageReadWrite),
+            (buf.state, RdgBufferUsage::ComputeStorageReadWrite),
+            (buf.buckets, RdgBufferUsage::ComputeStorageWrite),
+        ],
+        GpuCommand::compute(pipes.niagara_clear_indirect, pc, [1, 1, 1]),
+    );
+
+    if pc.spawn_count > 0 {
+        add_compute(
+            rdg,
+            "NiagaraSpawn",
+            vec![
+                (buf.table, RdgBufferUsage::ComputeStorageRead),
+                (buf.spawns, RdgBufferUsage::ComputeStorageRead),
+                (buf.particles, RdgBufferUsage::ComputeStorageReadWrite),
+                (buf.alive_in, RdgBufferUsage::ComputeStorageReadWrite),
+                (buf.state, RdgBufferUsage::ComputeStorageReadWrite),
+            ],
+            GpuCommand::compute(pipes.niagara_spawn, pc, [pc.spawn_count, 1, 1]),
+        );
+    }
+
+    add_compute(
+        rdg,
+        "NiagaraFinalizeSimArgs",
+        vec![(buf.state, RdgBufferUsage::ComputeStorageReadWrite)],
+        GpuCommand::compute(pipes.niagara_finalize_sim_args, pc, [1, 1, 1]),
+    );
+
+    add_compute(
+        rdg,
+        "NiagaraSimulate",
+        vec![
+            (buf.table, RdgBufferUsage::ComputeStorageRead),
+            (buf.alive_in, RdgBufferUsage::ComputeStorageRead),
+            (buf.alive_out, RdgBufferUsage::ComputeStorageWrite),
+            (buf.particles, RdgBufferUsage::ComputeStorageReadWrite),
+            (buf.state, RdgBufferUsage::ComputeStorageReadWrite),
+            (buf.buckets, RdgBufferUsage::ComputeStorageReadWrite),
+            (buf.alpha_unsorted, RdgBufferUsage::ComputeStorageWrite),
+            (buf.alive_add, RdgBufferUsage::ComputeStorageWrite),
+        ],
+        DispatchSize::Indirect {
+            args_buffer: buf.state,
+            args_offset: SIM_DISPATCH_OFFSET,
+        }
+        .command(pipes.niagara_simulate, pc, false),
+    );
+}
+
 fn record_sort(
     rdg: &mut GpuSystemGraph,
     pipes: &NiagaraPipelines,
     pc: &NiagaraSimPush,
-    state_id: RdgBufferId,
-    buckets_id: RdgBufferId,
-    unsorted_id: RdgBufferId,
-    sorted_id: RdgBufferId,
+    buf: SimBuffers,
 ) {
-    rdg.add_system(
+    add_compute(
+        rdg,
         "NiagaraAlphaPrefix",
-        RdgQueue::AsyncCompute,
-        vec![],
         vec![
-            (state_id, RdgBufferUsage::ComputeStorageReadWrite),
-            (buckets_id, RdgBufferUsage::ComputeStorageReadWrite),
+            (buf.state, RdgBufferUsage::ComputeStorageReadWrite),
+            (buf.buckets, RdgBufferUsage::ComputeStorageReadWrite),
         ],
         GpuCommand::compute(pipes.niagara_alpha_prefix, pc, [1, 1, 1]),
-        false,
     );
 
-    rdg.add_system(
+    add_compute(
+        rdg,
         "NiagaraAlphaScatter",
-        RdgQueue::AsyncCompute,
-        vec![],
         vec![
-            (state_id, RdgBufferUsage::ComputeStorageRead),
-            (unsorted_id, RdgBufferUsage::ComputeStorageRead),
-            (buckets_id, RdgBufferUsage::ComputeStorageReadWrite),
-            (sorted_id, RdgBufferUsage::ComputeStorageWrite),
+            (buf.state, RdgBufferUsage::ComputeStorageRead),
+            (buf.alpha_unsorted, RdgBufferUsage::ComputeStorageRead),
+            (buf.buckets, RdgBufferUsage::ComputeStorageReadWrite),
+            (buf.alpha_sorted, RdgBufferUsage::ComputeStorageWrite),
         ],
         DispatchSize::Indirect {
-            args_buffer: state_id,
-            args_offset: 48,
+            args_buffer: buf.state,
+            args_offset: ALPHA_SCATTER_DISPATCH_OFFSET,
         }
         .command(pipes.niagara_alpha_scatter, pc, false),
-        false,
     );
 }

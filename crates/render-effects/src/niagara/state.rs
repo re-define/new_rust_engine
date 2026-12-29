@@ -64,6 +64,17 @@ engine_render_core::assert_push_abi!(NiagaraRenderPush =>
     crate::pipelines::shaders::NIAGARA_RIBBON_FRAG_PUSH_BYTES,
 );
 
+/// `VfxStateHeader` byte offsets matching `shaders/effects/niagara_common.slang`:
+/// `[0..15]` counters, `[16..31]` `draw_alpha`, `[32..47]` `draw_additive`,
+/// `[48..63]` `alpha_scatter_dispatch`, `[64..79]` `sim_dispatch`.
+const STATE_HEADER_BYTES: u64 = 128;
+pub(super) const DRAW_ALPHA_OFFSET: u64 = 16;
+pub(super) const DRAW_ADDITIVE_OFFSET: u64 = 32;
+pub(super) const ALPHA_SCATTER_DISPATCH_OFFSET: u64 = 48;
+pub(super) const SIM_DISPATCH_OFFSET: u64 = 64;
+pub(super) const DRAW_INDIRECT_STRIDE: u32 = 16;
+pub(super) const ALPHA_DEPTH_BUCKETS: u64 = 256;
+
 /// Per-viewport particle pool and upload ring. Each camera needs its own simulation history.
 /// Single-frame sorting & render lists (`alive_alpha`, `alive_alpha_unsorted`, `alpha_buckets`,
 /// `alive_add`) live in `TransientBufferPool` so they alias cleanly across frames (~1 MiB saved).
@@ -78,6 +89,7 @@ pub(super) struct NiagaraGpuState {
 impl NiagaraGpuState {
     pub(super) fn get_or_init(env: &RenderContext) -> Result<Arc<Self>> {
         env.gpu_scene.viewport.features.get_or_init(|| {
+            let storage_bda = BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS;
             let gpu_buf = |name: &str, size: u64, usage: BufferUsage| {
                 env.gpu_scene.create_buffer(
                     MemoryClass::Compute,
@@ -88,39 +100,25 @@ impl NiagaraGpuState {
                 )
             };
             let particles_bytes =
-                u64::from(GPU_VFX_MAX_PARTICLES) * std::mem::size_of::<GpuVfxParticle>() as u64;
-            let emitter_table_bytes = u64::from(GPU_VFX_PERSISTENT_EMITTERS)
-                * std::mem::size_of::<GpuVfxEmitterDesc>() as u64;
+                u64::from(GPU_VFX_MAX_PARTICLES) * size_of::<GpuVfxParticle>() as u64;
+            let emitter_table_bytes =
+                u64::from(GPU_VFX_PERSISTENT_EMITTERS) * size_of::<GpuVfxEmitterDesc>() as u64;
             let index_bytes = u64::from(GPU_VFX_MAX_PARTICLES) * 4;
             Ok(Self {
-                particles_buf: gpu_buf(
-                    "NiagaraParticles64B",
-                    particles_bytes,
-                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
-                )?,
+                particles_buf: gpu_buf("NiagaraParticles64B", particles_bytes, storage_bda)?,
                 emitter_table_buf: gpu_buf(
                     "NiagaraEmitterTable",
                     emitter_table_bytes,
-                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                    storage_bda,
                 )?,
                 state_buf: gpu_buf(
                     "NiagaraStateHeader",
-                    128,
-                    BufferUsage::STORAGE_BUFFER
-                        | BufferUsage::INDIRECT_BUFFER
-                        | BufferUsage::SHADER_DEVICE_ADDRESS,
+                    STATE_HEADER_BYTES,
+                    storage_bda | BufferUsage::INDIRECT_BUFFER,
                 )?,
                 alive_ping_pong: [
-                    gpu_buf(
-                        "NiagaraAlivePing",
-                        index_bytes,
-                        BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
-                    )?,
-                    gpu_buf(
-                        "NiagaraAlivePong",
-                        index_bytes,
-                        BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
-                    )?,
+                    gpu_buf("NiagaraAlivePing", index_bytes, storage_bda)?,
+                    gpu_buf("NiagaraAlivePong", index_bytes, storage_bda)?,
                 ],
                 uploads: Mutex::new(NiagaraUploads::new(env)?),
             })

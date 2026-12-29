@@ -162,7 +162,6 @@ float4 fs_sprite(SpriteVertOut inp) : SV_Target0 {
     float coreHot = 0.0;
 
     if (shape == VFX_SHAPE_SOFT_GLOW) {
-        if (r >= 1.0) discard;
         float halo = pow(saturate(1.0 - r), 2.2);
         float core = exp(-r * r * 11.0);
         float shimmer = 0.85 + 0.15 * fbm2(p * 3.0 + float2(seedF, -pc.time_s * uvScroll));
@@ -171,13 +170,11 @@ float4 fs_sprite(SpriteVertOut inp) : SV_Target0 {
     } else if (shape == VFX_SHAPE_SPARK_NEEDLE) {
         // Razor-sharp elongated glowing spark needle along +Y
         float d = length(float2(p.x * 3.4, p.y));
-        if (d >= 1.0) discard;
         float core = exp(-(p.x * p.x * 38.0 + p.y * p.y * 5.5));
         float halo = pow(saturate(1.0 - d), 2.5);
         mask = halo * 0.48 + core * 1.45;
         coreHot = core;
     } else if (shape == VFX_SHAPE_SHOCKWAVE_RING) {
-        if (r >= 1.0) discard;
         float ang = atan2(p.y, p.x);
         float n = fbm2(float2(ang * 2.5 + seedF, r * 6.0 - pc.time_s * uvScroll));
         float outerEdge = smoothstep(1.0, 0.88, r);
@@ -186,7 +183,6 @@ float4 fs_sprite(SpriteVertOut inp) : SV_Target0 {
         mask = outerEdge * (innerEdge * (0.55 + 0.65 * n) + crest * 1.35);
         coreHot = crest;
     } else if (shape == VFX_SHAPE_ARCANE_SIGIL) {
-        if (r >= 1.0) discard;
         float ang = atan2(p.y, p.x);
         // Outer double concentric rings
         float ring1 = exp(-pow((r - 0.92) / 0.022, 2.0));
@@ -209,7 +205,6 @@ float4 fs_sprite(SpriteVertOut inp) : SV_Target0 {
         mask = sigil + bed;
         coreHot = saturate(ring1 + hexagram * 0.7 + centerCore);
     } else if (shape == VFX_SHAPE_SMOKE_PUFF) {
-        if (r >= 1.0) discard;
         float n = fbm2(p * 2.2 + float2(seedF + normAge * 0.4, seedF * 1.7 - normAge * 0.3));
         float density = smoothstep(0.98, 0.22, r + (n - 0.5) * 0.45);
         // Soft top-rim shading for volumetric smoke depth
@@ -228,7 +223,6 @@ float4 fs_sprite(SpriteVertOut inp) : SV_Target0 {
         mask = crescent * tipTaper * (0.55 + 0.75 * n) + edgeCore * 1.8;
         coreHot = edgeCore;
     } else if (shape == VFX_SHAPE_STAR_FLARE) {
-        if (r >= 1.0) discard;
         float horiz = exp(-abs(p.y) * 18.0) * exp(-abs(p.x) * 2.4);
         float vert  = exp(-abs(p.x) * 18.0) * exp(-abs(p.y) * 3.8);
         float core  = exp(-r * r * 14.0);

@@ -79,15 +79,15 @@ fn hdr_vfx_pipeline_desc<'a>(
     vertex: &'a [u8],
     fragment: &'a [u8],
     blend: &'a [ColorBlendAttachment],
-    color_formats: &'a [Format],
 ) -> GraphicsPipelineDesc<'a> {
+    const HDR_FORMAT: &[Format] = &[Format::R16G16B16A16Sfloat];
     GraphicsPipelineDesc {
         stages: GraphicsShaderStages::Vertex {
             vertex,
             fragment: Some(fragment),
         },
         entry_point: "main",
-        color_formats,
+        color_formats: HDR_FORMAT,
         color_blends: blend,
         depth_format: Format::Undefined,
         depth_test: false,
@@ -125,50 +125,44 @@ impl NiagaraPipelines {
                 ],
             )?;
 
-            let hdr_fmt = [Format::R16G16B16A16Sfloat];
             // Preserve `HdrColor.a` (< 0.5 = sky, >= 1.0 = surface + TAA reactivity) on all Niagara draws.
-            let alpha_blend = [ColorBlendAttachment::alpha_blend_rgb()];
-            let add_blend = [ColorBlendAttachment::additive_rgb()];
-            let premul_alpha_blend = [ColorBlendAttachment::premultiplied_alpha_rgb()];
             let (
                 niagara_sprite_alpha,
                 niagara_sprite_additive,
                 niagara_ribbon_additive,
                 niagara_ribbon_alpha,
             ) = reg.compile_graphics_batch("render_effects_niagara", |pool| {
-                let sprite_alpha = pool
-                    .graphics(&hdr_vfx_pipeline_desc(
+                let mut compile = |name, vertex, fragment, blend| {
+                    let blends = [blend];
+                    pool.graphics(&hdr_vfx_pipeline_desc(vertex, fragment, &blends))
+                        .context(name)
+                };
+                Ok((
+                    compile(
+                        "niagara_sprite_alpha",
                         shaders::NIAGARA_SPRITE_VERT,
                         shaders::NIAGARA_SPRITE_FRAG,
-                        &alpha_blend,
-                        &hdr_fmt,
-                    ))
-                    .context("niagara_sprite_alpha")?;
-                let sprite_add = pool
-                    .graphics(&hdr_vfx_pipeline_desc(
+                        ColorBlendAttachment::alpha_blend_rgb(),
+                    )?,
+                    compile(
+                        "niagara_sprite_additive",
                         shaders::NIAGARA_SPRITE_VERT,
                         shaders::NIAGARA_SPRITE_FRAG,
-                        &add_blend,
-                        &hdr_fmt,
-                    ))
-                    .context("niagara_sprite_additive")?;
-                let ribbon_add = pool
-                    .graphics(&hdr_vfx_pipeline_desc(
+                        ColorBlendAttachment::additive_rgb(),
+                    )?,
+                    compile(
+                        "niagara_ribbon_additive",
                         shaders::NIAGARA_RIBBON_VERT,
                         shaders::NIAGARA_RIBBON_FRAG,
-                        &add_blend,
-                        &hdr_fmt,
-                    ))
-                    .context("niagara_ribbon_additive")?;
-                let ribbon_alpha = pool
-                    .graphics(&hdr_vfx_pipeline_desc(
+                        ColorBlendAttachment::additive_rgb(),
+                    )?,
+                    compile(
+                        "niagara_ribbon_alpha",
                         shaders::NIAGARA_RIBBON_VERT,
                         shaders::NIAGARA_RIBBON_FRAG,
-                        &premul_alpha_blend,
-                        &hdr_fmt,
-                    ))
-                    .context("niagara_ribbon_alpha")?;
-                Ok((sprite_alpha, sprite_add, ribbon_add, ribbon_alpha))
+                        ColorBlendAttachment::premultiplied_alpha_rgb(),
+                    )?,
+                ))
             })?;
 
             Ok(Self {

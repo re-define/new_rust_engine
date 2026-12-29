@@ -376,6 +376,13 @@ float3x3 invert3x3(float3x3 m) {
     return float3x3(r0 * inv_det, r1 * inv_det, r2 * inv_det);
 }
 
+float maxAxisScale(float4x4 m) {
+    float3 c0 = float3(m[0][0], m[1][0], m[2][0]);
+    float3 c1 = float3(m[0][1], m[1][1], m[2][1]);
+    float3 c2 = float3(m[0][2], m[1][2], m[2][2]);
+    return max(length(c0), max(length(c1), length(c2)));
+}
+
 float3 srgbToLinear(float3 c) {
     return pow(max(c, 0.0), 2.2);
 }

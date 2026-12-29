@@ -1,6 +1,5 @@
 // Camera-relative light projection and receiver tests for all shadow stages.
 import core.common;
-import geometry.ndag;
 
 // Orthographic projection keeps the footprint of a caster on the same
 // light rays regardless of its depth. Inflate for receiver normal bias,

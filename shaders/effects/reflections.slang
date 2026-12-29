@@ -5,7 +5,6 @@ import core.common;
 #include "sampling/sequence.slang"
 #include "sampling/ray_origin.slang"
 #include "sampling/distribution.slang"
-#include "raytracing/surface_trace.slang"
 #include "effects/reflections_common.slang"
 
 SpecularHit incoming(GpuCamera cam, uint2 pixel, float3 p, float3 n, float3 dir, float rough) {

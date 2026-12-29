@@ -3,8 +3,7 @@
 //! All 5 patch queues are acquired from `TransientBufferPool` on demand (zero VRAM when unused).
 
 use super::*;
-use engine_render_core::RdgImageAccess;
-use engine_render_core::layout::tess;
+use engine_render_core::{RdgImageAccess, layout::tess};
 
 const SPLIT_NAMES_P1: [&str; tess::MAX_PATCH_SPLIT_LEVELS as usize] = [
     "TessPatchSplitP1_L0",
@@ -28,18 +27,16 @@ impl Geometry<'_> {
     // All three stages consume the same two lookup buffers. Raster stages additionally
     // sample the material VT/SVT tables and current frame's RVT atlases.
     fn tess_inputs(&mut self) -> Vec<(RdgBufferId, RdgBufferUsage)> {
-        let scene = self.scene;
+        let (fb, scene) = (self.fb, self.scene);
         let table = &scene.shared.tess_table;
         let mut buffers = Vec::with_capacity(13);
-        buffers.push(self.compute_camera_read());
-        for buffer in [
-            &scene.world.instances_gpu_buf,
-            &self.fb.skins_gpu_buf,
-            &table.offsets_buf,
-            &table.verts_and_indices_buf,
-        ] {
-            buffers.push((self.gpu.track_buffer(buffer.handle), ComputeStorageRead));
-        }
+        buffers.extend([
+            self.compute_read(&fb.camera_buf),
+            self.compute_read(&scene.world.instances_gpu_buf),
+            self.compute_read(&fb.skins_gpu_buf),
+            self.compute_read(&table.offsets_buf),
+            self.compute_read(&table.verts_and_indices_buf),
+        ]);
         buffers
     }
 
@@ -81,39 +78,46 @@ impl Geometry<'_> {
         )
     }
 
+    fn tess_seed_occluded(
+        &mut self,
+        tess_pipes: &pipelines::TessPipelines,
+        split_queue: ComputeBuffer,
+        max_split_patches: u32,
+    ) -> Result<()> {
+        let occluded = self.tess_occluded_patches()?;
+        let fb = self.fb;
+        let seed_pc = PatchSplitPush {
+            split_queue_bda: split_queue.address,
+            occluded_patches_bda: occluded.address,
+            cluster_args_bda: fb.cluster_args_buf.device_address,
+            max_split_patches,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let buffers = vec![
+            (occluded.id, ComputeStorageRead),
+            (split_queue.id, ComputeStorageWrite),
+            self.access(&fb.cluster_args_buf, ComputeStorageReadWrite),
+        ];
+        self.emit_ids(
+            "TessSeedOccludedPatchesP2",
+            tess_pipes.tess_seed_occluded,
+            seed_pc,
+            Direct([128, 1, 1]),
+            buffers,
+        );
+        Ok(())
+    }
+
     /// Immediate Dice (`max(TessFactors) <= 8`) + `FClusterSplitTask` coarse patch seeding.
     /// In Recovery (Pass 2), first seeds `tess_split_queue_p2` from Pass-1 HZB-occluded patches.
     pub(super) fn tess_clusters(&mut self, phase: Phase) -> Result<()> {
-        let tess_pipes = crate::pipelines::TessPipelines::get(self.env)?;
+        let tess_pipes = pipelines::TessPipelines::get(self.env)?;
         let (split_queue, max_split_patches) = self.tess_split_queue(phase)?;
 
         // Pass 2: Seed Pass-2 SplitWorkQueue from Pass-1 HZB-occluded patches before appending
-        // newly-recovered Pass-2 clusters!
+        // newly-recovered Pass-2 clusters.
         if phase == Phase::Recovery {
-            let occluded = self.tess_occluded_patches()?;
-            let fb = self.fb;
-            let seed_pc = PatchSplitPush {
-                split_queue_bda: split_queue.address,
-                occluded_patches_bda: occluded.address,
-                cluster_args_bda: fb.cluster_args_buf.device_address,
-                max_split_patches,
-                ..bytemuck::Zeroable::zeroed()
-            };
-            let buffers = vec![
-                (occluded.id, ComputeStorageRead),
-                (split_queue.id, ComputeStorageWrite),
-                (
-                    self.gpu.track_buffer(fb.cluster_args_buf.handle),
-                    ComputeStorageReadWrite,
-                ),
-            ];
-            self.emit_ids(
-                "TessSeedOccludedPatchesP2",
-                tess_pipes.tess_seed_occluded,
-                seed_pc,
-                Direct([128, 1, 1]),
-                buffers,
-            );
+            self.tess_seed_occluded(&tess_pipes, split_queue, max_split_patches)?;
         }
 
         let (fb, scene) = (self.fb, self.scene);
@@ -140,20 +144,10 @@ impl Geometry<'_> {
 
         let mut buffers = self.tess_inputs();
         buffers.extend([
-            (
-                self.gpu.track_buffer(lists.soft_triangles.handle),
-                ComputeStorageRead,
-            ),
+            self.compute_read(lists.soft_triangles),
             (split_queue.id, ComputeStorageReadWrite),
-            (
-                self.gpu.track_buffer(fb.cluster_args_buf.handle),
-                ComputeStorageReadWrite,
-            ),
-            (
-                self.gpu
-                    .track_buffer(scene.viewport.targets.vis64_buf.handle),
-                ComputeAtomicOverlap,
-            ),
+            self.access(&fb.cluster_args_buf, ComputeStorageReadWrite),
+            self.access(&scene.viewport.targets.vis64_buf, ComputeAtomicOverlap),
         ]);
         let images = self.tess_surface_reads(&mut buffers);
         self.emit_raw(
@@ -170,7 +164,7 @@ impl Geometry<'_> {
     /// 6-level recursive UE6 `PatchSplit` with Nießner & Loop normal-cone `DisplaceBounds`,
     /// per-patch 5-plane frustum + Hi-Z occlusion culling, and Pass-1 `OccludedPatches` deferral.
     pub(super) fn tess_patch_split(&mut self, phase: Phase) -> Result<()> {
-        let tess_pipes = crate::pipelines::TessPipelines::get(self.env)?;
+        let tess_pipes = pipelines::TessPipelines::get(self.env)?;
         let (split_queue, max_split_patches) = self.tess_split_queue(phase)?;
         let (visible_patches, max_visible_patches) = self.tess_visible_patches(phase)?;
         let occluded = self.tess_occluded_patches()?;
@@ -212,36 +206,18 @@ impl Geometry<'_> {
 
         let mut buffers = self.tess_inputs();
         buffers.extend([
-            (
-                self.gpu.track_buffer(scene.world.material_table_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(fb.cluster_soft_tri_pass1_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(fb.prev_models_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(t.hiz_pyramid_buf.handle),
-                ComputeStorageRead,
-            ),
+            self.compute_read(&scene.world.material_table_buf),
+            self.compute_read(&fb.cluster_soft_tri_pass1_buf),
+            self.compute_read(&fb.prev_models_buf),
+            self.compute_read(&t.hiz_pyramid_buf),
             (split_queue.id, ComputeStorageReadWrite),
             (visible_patches.id, ComputeStorageWrite),
-            (
-                self.gpu.track_buffer(fb.cluster_args_buf.handle),
-                ComputeStorageReadWrite,
-            ),
+            self.access(&fb.cluster_args_buf, ComputeStorageReadWrite),
         ]);
         if phase == Phase::Main {
             buffers.push((occluded.id, ComputeStorageWrite));
         } else {
-            buffers.push((
-                self.gpu.track_buffer(fb.cluster_soft_tri_pass2_buf.handle),
-                ComputeStorageRead,
-            ));
+            buffers.push(self.compute_read(&fb.cluster_soft_tri_pass2_buf));
         }
         let names = phase.choose(&SPLIT_NAMES_P1, &SPLIT_NAMES_P2);
         let levels = tess::MAX_PATCH_SPLIT_LEVELS;
@@ -264,7 +240,7 @@ impl Geometry<'_> {
 
     /// UE6 `PatchRasterize`: 1 workgroup (64 threads) per visible leaf patch from `VisiblePatches`.
     pub(super) fn tess_patch_rasterize(&mut self, phase: Phase) -> Result<()> {
-        let tess_pipes = crate::pipelines::TessPipelines::get(self.env)?;
+        let tess_pipes = pipelines::TessPipelines::get(self.env)?;
         let (split_queue, _) = self.tess_split_queue(phase)?;
         let (visible_patches, max_visible_patches) = self.tess_visible_patches(phase)?;
         let (fb, scene) = (self.fb, self.scene);
@@ -291,27 +267,14 @@ impl Geometry<'_> {
 
         let mut buffers = self.tess_inputs();
         buffers.extend([
-            (
-                self.gpu.track_buffer(fb.cluster_soft_tri_pass1_buf.handle),
-                ComputeStorageRead,
-            ),
+            self.compute_read(&fb.cluster_soft_tri_pass1_buf),
             (split_queue.id, ComputeStorageRead),
             (visible_patches.id, ComputeStorageRead),
-            (
-                self.gpu.track_buffer(fb.cluster_args_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu
-                    .track_buffer(scene.viewport.targets.vis64_buf.handle),
-                ComputeAtomicOverlap,
-            ),
+            self.compute_read(&fb.cluster_args_buf),
+            self.access(&scene.viewport.targets.vis64_buf, ComputeAtomicOverlap),
         ]);
         if phase == Phase::Recovery {
-            buffers.push((
-                self.gpu.track_buffer(fb.cluster_soft_tri_pass2_buf.handle),
-                ComputeStorageRead,
-            ));
+            buffers.push(self.compute_read(&fb.cluster_soft_tri_pass2_buf));
         }
         let images = self.tess_surface_reads(&mut buffers);
         self.emit_raw(

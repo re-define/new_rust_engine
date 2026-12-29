@@ -16,10 +16,7 @@ struct RayShadowPush {
 void cs_main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
     // Morton ZOrder2D mapping inside each 8x8 tile keeps adjacent Wave32 lanes
     // spatially coherent across 2x2 quads during BVH traversal.
-    uint2 local = uint2(
-        (gtid & 1u) | ((gtid & 4u) >> 1u) | ((gtid & 16u) >> 2u),
-        ((gtid & 2u) >> 1u) | ((gtid & 8u) >> 2u) | ((gtid & 32u) >> 3u)
-    );
+    uint2 local = decodeMorton2D(gtid);
     uint2 px = gid.xy * 8u + local;
     GpuCamera cam = *(GpuCamera*)pc.camera;
     uint2 size = cam.screen_and_counts.xy;
@@ -44,10 +41,9 @@ void cs_main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
             bool loadedMat = false;
             GpuMaterial smat = (GpuMaterial)0;
             if (!shouldTrace && cam.surface_bda != 0 && cam.cull_materials_bda != 0) {
-                uint key = surfaceKey(cam, px);
-                smat = ((GpuMaterial*)cam.cull_materials_bda)[key & 1023u];
+                smat = surfaceMaterial(cam, surfaceKey(cam, px));
                 loadedMat = true;
-                Lobes layers = lobes(smat, key);
+                Lobes layers = lobes(smat, float3(0));
                 shouldTrace = layers.subsurface > 0.0 || (layers.thin && layers.transmission > 0.0);
             }
             if (shouldTrace) {
@@ -57,8 +53,7 @@ void cs_main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
                 float3 ray_orig = offsetSurface(p, n, dir);
                 // Prevent displaced micro-geometry valleys from self-shadowing against undisplaced TLAS proxy meshes.
                 if (!loadedMat && cam.surface_bda != 0 && cam.cull_materials_bda != 0) {
-                    uint mat_id = ((uint*)cam.surface_bda)[px.y * size.x + px.x] & 1023u;
-                    smat = ((GpuMaterial*)cam.cull_materials_bda)[mat_id];
+                    smat = surfaceMaterial(cam, surfaceKey(cam, px));
                     loadedMat = true;
                 }
                 if (loadedMat && (smat.extra_slots.w & MAT_FLAG_TESSELLATE_DISPLACE) != 0u) {

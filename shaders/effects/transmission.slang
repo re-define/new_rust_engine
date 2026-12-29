@@ -1,12 +1,12 @@
 // Scene-linear light before camera-path atmosphere. The first interface already
 // has its specular and residual diffuse terms in pc.lighting.
 import core.common;
-#include "core/weather.slang"
 #include "core/bsdf.slang"
 #include "core/dielectric.slang"
 #include "raytracing/surface_trace.slang"
 #include "sampling/dispatch_queue.slang"
 #ifdef USE_RAY_QUERY
+#include "core/weather.slang"
 #include "sampling/sequence.slang"
 #include "sampling/ray_origin.slang"
 #include "raytracing/ray_query.slang"

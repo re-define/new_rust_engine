@@ -3,7 +3,6 @@
 // completely decoupled from primary/fallback traversal, Material VM, and WorldCache.
 import core.common;
 #include "core/weather.slang"
-#include "sampling/sequence.slang"
 #include "sampling/ray_origin.slang"
 #include "lighting/world_cache/world_lights.slang"
 #include "sampling/dispatch_queue.slang"

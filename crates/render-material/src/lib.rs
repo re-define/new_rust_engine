@@ -5,12 +5,11 @@ mod registry;
 mod rvt_bake;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
-use engine_render_core::assert_push_abi;
 use engine_render_core::{
-    DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderContext, RenderSystem,
+    DispatchSize, GpuCommand, GpuSystemGraph, GraphProduct, RdgBufferId, RdgBufferUsage,
+    RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
+    RenderSystemGraph, SystemSpec as S, assert_push_abi, prod, track_visibility_lists,
 };
-use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 use pipelines::{MaterialPipelines, shaders};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -73,9 +72,26 @@ assert_push_abi!(MaterialResolvePush =>
 
 pub use registry::{MaterialBinDesc, MaterialBinId, MaterialPassRegistry};
 
+struct MaterialClearStage;
+
+impl RenderSystem for MaterialClearStage {
+    fn record(
+        &self,
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        _bb: &mut RenderBlackboard,
+    ) -> Result<()> {
+        let fb = env.frame_buffers();
+        let meta = rdg.track_buffer(fb.mat_bin_meta_buf.handle);
+        rdg.fill_buffer("ClearMatBinMetaBuf", meta, 0);
+        let feedback = rdg.track_buffer(fb.svt_feedback_buf.handle);
+        rdg.fill_buffer("ClearSvtFeedback", feedback, 0);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MaterialStage {
-    Clear,
     Count,
     Reserve,
     Scatter,
@@ -103,7 +119,7 @@ pub fn add_material_systems_with(g: &mut RenderSystemGraph, registry: &MaterialP
     );
     g.add(
         S::new("MaterialClear").writes(&[prod::BinMetadata::NAME, prod::SvtFeedback::NAME]),
-        Clear,
+        MaterialClearStage,
     );
     g.add(
         S::new("MaterialCount")
@@ -161,70 +177,266 @@ pub fn add_material_systems_with(g: &mut RenderSystemGraph, registry: &MaterialP
     }
 }
 
-impl MaterialStage {
-    fn declare_bin_io(
-        &self,
+struct PassAccess {
+    images: Vec<RdgImageAccess>,
+    buffers: Vec<(RdgBufferId, RdgBufferUsage)>,
+}
+
+impl PassAccess {
+    fn new(
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        image_cap: usize,
+        buffer_cap: usize,
+    ) -> Self {
+        let mut buffers = Vec::with_capacity(buffer_cap);
+        // Every compute entry dereferences the frame descriptor via its device address.
+        buffers.push((
+            rdg.track_buffer(env.frame_buffers().vis_frame_buf.handle),
+            RdgBufferUsage::ComputeStorageRead,
+        ));
+        Self {
+            images: Vec::with_capacity(image_cap),
+            buffers,
+        }
+    }
+
+    fn push_visibility_io(
+        &mut self,
         env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
-        images: &mut Vec<RdgImageAccess>,
-        buffers: &mut Vec<(engine_render_core::RdgBufferId, RdgBufferUsage)>,
+        gbuf_usage: RdgUsage,
     ) {
-        use RdgBufferUsage::*;
         let scene = env.gpu_scene;
         let fb = env.frame_buffers();
-        let t = &scene.viewport.targets;
-        if matches!(self, Count | Shade(_)) {
-            let gbuf_usage = if matches!(self, Shade(_)) {
-                RdgUsage::ComputeStorageOverlap
-            } else {
-                RdgUsage::ComputeStorageWrite
-            };
-            images.extend(
-                [bb.gbuf_albedo, bb.gbuf_normal, bb.motion_vectors]
-                    .map(|id| RdgImageAccess::all(id, gbuf_usage)),
-            );
-            // All bins consume the same visibility lists from both phases.
-            let vis_lists = engine_render_core::track_visibility_lists(env, rdg, bb);
-            buffers.extend(vis_lists.map(|id| (id, ComputeStorageRead)));
-            buffers.extend(
-                [
-                    fb.camera_buf.handle,
-                    scene.world.assembly_transforms_buf.handle,
-                    scene.world.instances_gpu_buf.handle,
-                ]
-                .map(|handle| (rdg.track_buffer(handle), ComputeStorageRead)),
-            );
-        }
-        if matches!(self, Count) {
-            if env.config.geometry.raster_audit {
-                buffers.push((
-                    rdg.track_buffer(fb.feedback_buf.handle),
-                    ComputeStorageReadWrite,
-                ));
-                // The audit variant reads the first word of each material program.
-                scene.material_reads(rdg, buffers);
-            } else {
-                buffers.push((
-                    rdg.track_buffer(scene.world.material_table_buf.handle),
-                    ComputeStorageRead,
-                ));
-            }
-        } else if matches!(self, Shade(_)) {
-            scene.material_reads(rdg, buffers);
-            buffers.extend(
-                [
-                    fb.skins_gpu_buf.handle,
-                    fb.prev_models_buf.handle,
-                    fb.world_surface_buf.handle,
-                    scene.world.mesh_table_buf.handle,
-                ]
-                .map(|handle| (rdg.track_buffer(handle), ComputeStorageRead)),
-            );
-            scene.rvt_read_accesses(env.frame_slot(), rdg, images, buffers, ComputeStorageRead);
-            buffers.push((rdg.track_buffer(t.surface_buf.handle), ComputeAtomicOverlap));
-        }
+        self.images.extend(
+            [bb.gbuf_albedo, bb.gbuf_normal, bb.motion_vectors]
+                .map(|id| RdgImageAccess::all(id, gbuf_usage)),
+        );
+        // All bins consume the same visibility lists from both phases.
+        let vis_lists = track_visibility_lists(env, rdg, bb);
+        self.buffers
+            .extend(vis_lists.map(|id| (id, RdgBufferUsage::ComputeStorageRead)));
+        self.buffers.extend(
+            [
+                fb.camera_buf.handle,
+                scene.world.assembly_transforms_buf.handle,
+                scene.world.instances_gpu_buf.handle,
+            ]
+            .map(|handle| (rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead)),
+        );
     }
+
+    fn submit(self, rdg: &mut GpuSystemGraph, label: &'static str, command: GpuCommand) {
+        rdg.add_system(
+            label,
+            RdgQueue::Graphics,
+            self.images,
+            self.buffers,
+            command,
+            false,
+        );
+    }
+}
+
+fn gbuffer_storage_slots(rdg: &GpuSystemGraph, bb: &RenderBlackboard) -> [u32; 3] {
+    [bb.gbuf_albedo, bb.gbuf_normal, bb.motion_vectors].map(|id| rdg.image_info(id).storage_slot)
+}
+
+fn record_count(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    bb: &mut RenderBlackboard,
+    pipes: &MaterialPipelines,
+    meta: RdgBufferId,
+) {
+    use RdgBufferUsage::*;
+    let scene = env.gpu_scene;
+    let fb = env.frame_buffers();
+    let t = &scene.viewport.targets;
+    let mut access = PassAccess::new(env, rdg, 3, 22);
+    access.push_visibility_io(env, rdg, bb, RdgUsage::ComputeStorageWrite);
+    let pipeline = if env.config.geometry.raster_audit {
+        access.buffers.push((
+            rdg.track_buffer(fb.feedback_buf.handle),
+            ComputeStorageReadWrite,
+        ));
+        // The audit variant reads the first word of each material program.
+        scene.material_reads(rdg, &mut access.buffers);
+        pipes.material_bin_count_audit
+    } else {
+        access.buffers.push((
+            rdg.track_buffer(scene.world.material_table_buf.handle),
+            ComputeStorageRead,
+        ));
+        pipes.material_bin_count
+    };
+    access.buffers.extend([
+        (meta, ComputeStorageReadWrite),
+        (
+            rdg.track_buffer(t.shading_mask_buf.handle),
+            ComputeStorageWrite,
+        ),
+    ]);
+    let [out_albedo_u, out_normal_u, out_motion_u] = gbuffer_storage_slots(rdg, bb);
+    let tiles_x = t.width.div_ceil(8);
+    let pc = MaterialBinPush {
+        vis_frame_bda: fb.vis_frame_buf.device_address,
+        width: t.width,
+        height: t.height,
+        out_albedo_u,
+        out_normal_u,
+        out_motion_u,
+        tiles_x,
+    };
+    access.submit(
+        rdg,
+        "MaterialBinCountPass",
+        GpuCommand::compute(pipeline, &pc, [tiles_x, t.height.div_ceil(8), 1]),
+    );
+}
+
+fn record_reserve(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    pipes: &MaterialPipelines,
+    meta: RdgBufferId,
+) {
+    use RdgBufferUsage::*;
+    let fb = env.frame_buffers();
+    let t = &env.gpu_scene.viewport.targets;
+    let mut access = PassAccess::new(env, rdg, 0, 4);
+    access.buffers.extend([
+        (meta, ComputeStorageReadWrite),
+        (
+            rdg.track_buffer(fb.mat_args_buf.handle),
+            ComputeStorageWrite,
+        ),
+        (
+            rdg.track_buffer(fb.cluster_args_buf.handle),
+            ComputeStorageReadWrite,
+        ),
+    ]);
+    let pc = MaterialReservePush {
+        vis_frame_bda: fb.vis_frame_buf.device_address,
+        max_shaded_pixels: t.width * t.height,
+        _pad0: 0,
+    };
+    access.submit(
+        rdg,
+        "MaterialBinReservePass",
+        GpuCommand::compute(pipes.material_bin_reserve, &pc, [1, 1, 1]),
+    );
+}
+
+fn record_scatter(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    pipes: &MaterialPipelines,
+    meta: RdgBufferId,
+) {
+    use RdgBufferUsage::*;
+    let fb = env.frame_buffers();
+    let t = &env.gpu_scene.viewport.targets;
+    let mut access = PassAccess::new(env, rdg, 0, 4);
+    access.buffers.extend([
+        (
+            rdg.track_buffer(t.shading_mask_buf.handle),
+            ComputeStorageRead,
+        ),
+        (meta, ComputeStorageReadWrite),
+        (
+            rdg.track_buffer(t.mat_pixel_list_buf.handle),
+            ComputeStorageWrite,
+        ),
+    ]);
+    let tiles_x = t.width.div_ceil(8);
+    let pc = MaterialBinScatterPush {
+        vis_frame_bda: fb.vis_frame_buf.device_address,
+        width: t.width,
+        height: t.height,
+        max_shaded_pixels: t.width * t.height,
+        tiles_x,
+    };
+    access.submit(
+        rdg,
+        "MaterialBinScatterPass",
+        GpuCommand::compute(
+            pipes.material_bin_scatter,
+            &pc,
+            [tiles_x, t.height.div_ceil(8), 1],
+        ),
+    );
+}
+
+fn record_shade(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    bb: &mut RenderBlackboard,
+    pipes: &MaterialPipelines,
+    meta: RdgBufferId,
+    desc: MaterialBinDesc,
+) -> Result<()> {
+    use RdgBufferUsage::*;
+    let scene = env.gpu_scene;
+    let fb = env.frame_buffers();
+    let t = &scene.viewport.targets;
+    let mut access = PassAccess::new(env, rdg, 6, 40);
+    access.push_visibility_io(env, rdg, bb, RdgUsage::ComputeStorageOverlap);
+    scene.material_reads(rdg, &mut access.buffers);
+    access.buffers.extend(
+        [
+            fb.skins_gpu_buf.handle,
+            fb.prev_models_buf.handle,
+            fb.world_surface_buf.handle,
+            scene.world.mesh_table_buf.handle,
+        ]
+        .map(|handle| (rdg.track_buffer(handle), ComputeStorageRead)),
+    );
+    scene.rvt_read_accesses(
+        env.frame_slot(),
+        rdg,
+        &mut access.images,
+        &mut access.buffers,
+        ComputeStorageRead,
+    );
+    access
+        .buffers
+        .push((rdg.track_buffer(t.surface_buf.handle), ComputeAtomicOverlap));
+    let args_buffer = rdg.track_buffer(fb.mat_args_buf.handle);
+    access.buffers.extend([
+        (meta, ComputeStorageRead),
+        (
+            rdg.track_buffer(t.mat_pixel_list_buf.handle),
+            ComputeStorageRead,
+        ),
+        (
+            rdg.track_buffer(fb.svt_feedback_buf.handle),
+            ComputeAtomicOverlap,
+        ),
+    ]);
+    let [out_albedo_u, out_normal_u, out_motion_u] = gbuffer_storage_slots(rdg, bb);
+    let pc = MaterialResolvePush {
+        vis_frame_bda: fb.vis_frame_buf.device_address,
+        width: t.width,
+        height: t.height,
+        max_shaded_pixels: t.width * t.height,
+        out_albedo_u,
+        out_normal_u,
+        out_motion_u,
+        // Use the display pixel footprint for primary shading.
+        // VT pressure and geometric visibility stay independent.
+        gradient_scale: scene.viewport.reconstruction.gradient_scale(),
+    };
+    // RDG registers IndirectArgsRead from the command itself.
+    let size = DispatchSize::Indirect {
+        args_buffer,
+        args_offset: (desc.id.0 as u64) * 16,
+    };
+    let command = desc.build_command(env, pipes, &pc, size)?;
+    access.submit(rdg, desc.name, command);
+    Ok(())
 }
 
 impl RenderSystem for MaterialStage {
@@ -234,144 +446,14 @@ impl RenderSystem for MaterialStage {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        use RdgBufferUsage::*;
-        let scene = env.gpu_scene;
-        let fb = env.frame_buffers();
-        let meta = rdg.track_buffer(fb.mat_bin_meta_buf.handle);
-        if matches!(self, Clear) {
-            rdg.fill_buffer("ClearMatBinMetaBuf", meta, 0);
-            let feedback = rdg.track_buffer(fb.svt_feedback_buf.handle);
-            rdg.fill_buffer("ClearSvtFeedback", feedback, 0);
-            return Ok(());
+        let meta = rdg.track_buffer(env.frame_buffers().mat_bin_meta_buf.handle);
+        let pipes = MaterialPipelines::get(env)?;
+        match *self {
+            Count => record_count(env, rdg, bb, &pipes, meta),
+            Reserve => record_reserve(env, rdg, &pipes, meta),
+            Scatter => record_scatter(env, rdg, &pipes, meta),
+            Shade(desc) => record_shade(env, rdg, bb, &pipes, meta, desc)?,
         }
-        let t = &scene.viewport.targets;
-        let p = MaterialPipelines::get(env)?;
-        let (width, height) = (t.width, t.height);
-        let tiles_x = width.div_ceil(8);
-        let tiles = [tiles_x, height.div_ceil(8), 1];
-        let vis_frame_bda = fb.vis_frame_buf.device_address;
-        let max_shaded_pixels = width * height;
-        let mut images = Vec::new();
-        let mut buffers = Vec::with_capacity(match self {
-            Shade(_) => 40,
-            Count => 22,
-            _ => 4,
-        });
-        // Every compute entry dereferences the frame descriptor via its device address.
-        buffers.push((
-            rdg.track_buffer(fb.vis_frame_buf.handle),
-            ComputeStorageRead,
-        ));
-        self.declare_bin_io(env, rdg, bb, &mut images, &mut buffers);
-        let (label, command) = match *self {
-            Clear => unreachable!(),
-            Count => {
-                let pipeline = if env.config.geometry.raster_audit {
-                    p.material_bin_count_audit
-                } else {
-                    p.material_bin_count
-                };
-                let pc = MaterialBinPush {
-                    vis_frame_bda,
-                    width,
-                    height,
-                    out_albedo_u: rdg.image_info(bb.gbuf_albedo).storage_slot,
-                    out_normal_u: rdg.image_info(bb.gbuf_normal).storage_slot,
-                    out_motion_u: rdg.image_info(bb.motion_vectors).storage_slot,
-                    tiles_x,
-                };
-                buffers.extend([
-                    (meta, ComputeStorageReadWrite),
-                    (
-                        rdg.track_buffer(t.shading_mask_buf.handle),
-                        ComputeStorageWrite,
-                    ),
-                ]);
-                (
-                    "MaterialBinCountPass",
-                    GpuCommand::compute(pipeline, &pc, tiles),
-                )
-            }
-            Reserve => {
-                let pc = MaterialReservePush {
-                    vis_frame_bda,
-                    max_shaded_pixels,
-                    _pad0: 0,
-                };
-                buffers.extend([
-                    (meta, ComputeStorageReadWrite),
-                    (
-                        rdg.track_buffer(fb.mat_args_buf.handle),
-                        ComputeStorageWrite,
-                    ),
-                    (
-                        rdg.track_buffer(fb.cluster_args_buf.handle),
-                        ComputeStorageReadWrite,
-                    ),
-                ]);
-                (
-                    "MaterialBinReservePass",
-                    GpuCommand::compute(p.material_bin_reserve, &pc, [1, 1, 1]),
-                )
-            }
-            Scatter => {
-                let pc = MaterialBinScatterPush {
-                    vis_frame_bda,
-                    width,
-                    height,
-                    max_shaded_pixels,
-                    tiles_x,
-                };
-                buffers.extend([
-                    (
-                        rdg.track_buffer(t.shading_mask_buf.handle),
-                        ComputeStorageRead,
-                    ),
-                    (meta, ComputeStorageReadWrite),
-                    (
-                        rdg.track_buffer(t.mat_pixel_list_buf.handle),
-                        ComputeStorageWrite,
-                    ),
-                ]);
-                (
-                    "MaterialBinScatterPass",
-                    GpuCommand::compute(p.material_bin_scatter, &pc, tiles),
-                )
-            }
-            Shade(desc) => {
-                let pc = MaterialResolvePush {
-                    // Use the display pixel footprint for primary shading.
-                    // VT pressure and geometric visibility stay independent.
-                    gradient_scale: scene.viewport.reconstruction.gradient_scale(),
-                    vis_frame_bda,
-                    width,
-                    height,
-                    max_shaded_pixels,
-                    out_albedo_u: rdg.image_info(bb.gbuf_albedo).storage_slot,
-                    out_normal_u: rdg.image_info(bb.gbuf_normal).storage_slot,
-                    out_motion_u: rdg.image_info(bb.motion_vectors).storage_slot,
-                };
-                let args_buffer = rdg.track_buffer(fb.mat_args_buf.handle);
-                buffers.extend([
-                    (meta, ComputeStorageRead),
-                    (
-                        rdg.track_buffer(t.mat_pixel_list_buf.handle),
-                        ComputeStorageRead,
-                    ),
-                    (
-                        rdg.track_buffer(fb.svt_feedback_buf.handle),
-                        ComputeAtomicOverlap,
-                    ),
-                ]);
-                // RDG registers IndirectArgsRead from the command itself.
-                let size = DispatchSize::Indirect {
-                    args_buffer,
-                    args_offset: (desc.id.0 as u64) * 16,
-                };
-                (desc.name, desc.build_command(env, &p, &pc, size)?)
-            }
-        };
-        rdg.add_system(label, RdgQueue::Graphics, images, buffers, command, false);
         Ok(())
     }
 }

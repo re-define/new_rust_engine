@@ -5,7 +5,6 @@
 import core.common;
 #include "core/bsdf.slang"
 #include "sampling/sequence.slang"
-#include "sampling/ray_origin.slang"
 #include "raytracing/surface_trace.slang"
 #include "lighting/world_cache/world_cache.slang"
 #include "lighting/radiance/probe_volume.slang"

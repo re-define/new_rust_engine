@@ -1,5 +1,11 @@
 //! Logical products and replacement slots. Concrete GPU accesses live with each kernel.
-use crate::{Atmosphere, NiagaraStage, ParticleStage, Reflections, Transmission, WorldScatter};
+use crate::{
+    Atmosphere,
+    niagara::NiagaraStage,
+    particles::{ParticleStage, WorldScatter},
+    reflections::Reflections,
+    transmission::Transmission,
+};
 use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 
 pub fn add_reflection_trace(g: &mut RenderSystemGraph) {

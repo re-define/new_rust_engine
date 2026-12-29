@@ -41,7 +41,7 @@ void cs_main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
         uint index = ((uint*)pc.indices)[tile.first + i];
         GpuHudPrimitive p = ((GpuHudPrimitive*)pc.primitives)[index];
         if (!covers(p, pixel)) continue;
-        float4 src = float4(uint4(p.rgba, p.rgba >> 8u, p.rgba >> 16u, p.rgba >> 24u) & 255u) / 255.0;
+        float4 src = unpackColorU8x4(p.rgba);
         color.rgb = lerp(color.rgb, src.rgb, src.a);
         color.a += (1.0 - color.a) * src.a;
         touched = true;

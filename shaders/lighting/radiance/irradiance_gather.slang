@@ -1,6 +1,5 @@
 import core.common;
 #define IRRADIANCE_FIELD 1
-#include "core/weather.slang"
 #include "core/bsdf.slang"
 #include "lighting/world_cache/world_cache.slang"
 #include "sampling/validation.slang"

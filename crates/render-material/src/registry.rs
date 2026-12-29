@@ -2,7 +2,10 @@
 use super::{MaterialPipelines, MaterialResolvePush};
 use anyhow::Result;
 use engine_assets::ShadingModel;
-use engine_render_core::{DispatchSize, GpuCommand, RenderContext, layout::MATERIAL_BIN_COUNT};
+use engine_render_core::{
+    DispatchSize, GpuCommand, RenderContext,
+    layout::{MATERIAL_BIN_COUNT, MATERIAL_PBR_EXTENDED},
+};
 use engine_rhi::PipelineHandle;
 
 /// Material dispatch slot. Plugins can replace its descriptor and pipeline through
@@ -17,7 +20,7 @@ impl MaterialBinId {
     pub const WATER: Self = Self(ShadingModel::WATER.id() as usize);
     pub const EMITTER: Self = Self(ShadingModel::EMITTER.id() as usize);
     pub const TERRAIN: Self = Self(ShadingModel::TERRAIN.id() as usize);
-    pub const PBR_EXTENDED: Self = Self(engine_render_core::layout::MATERIAL_PBR_EXTENDED);
+    pub const PBR_EXTENDED: Self = Self(MATERIAL_PBR_EXTENDED);
 }
 
 #[derive(Clone, Copy)]

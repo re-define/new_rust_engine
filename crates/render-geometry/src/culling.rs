@@ -8,32 +8,13 @@ impl Geometry<'_> {
     fn cluster_accesses(&mut self) -> [(RdgBufferId, RdgBufferUsage); 7] {
         let (fb, scene) = (self.fb, self.scene);
         [
-            self.compute_camera_read(),
-            (
-                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(scene.world.material_table_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(fb.skins_gpu_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(fb.prev_models_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu
-                    .track_buffer(scene.viewport.targets.hiz_pyramid_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(fb.cluster_args_buf.handle),
-                ComputeStorageReadWrite,
-            ),
+            self.compute_read(&fb.camera_buf),
+            self.compute_read(&scene.world.instances_gpu_buf),
+            self.compute_read(&scene.world.material_table_buf),
+            self.compute_read(&fb.skins_gpu_buf),
+            self.compute_read(&fb.prev_models_buf),
+            self.compute_read(&scene.viewport.targets.hiz_pyramid_buf),
+            self.access(&fb.cluster_args_buf, ComputeStorageReadWrite),
         ]
     }
 
@@ -61,35 +42,17 @@ impl Geometry<'_> {
             static_low: scene.world.active_static_low,
         };
         let buffers = vec![
-            self.compute_camera_read(),
-            (
-                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(t.hiz_pyramid_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(fb.draw_groups_buf.handle),
-                ComputeStorageRead,
-            ),
-            (
-                self.gpu.track_buffer(lists.indirect.handle),
-                ComputeStorageReadWrite,
-            ),
-            (
-                self.gpu.track_buffer(lists.visible.handle),
-                ComputeStorageWrite,
-            ),
+            self.compute_read(&fb.camera_buf),
+            self.compute_read(&scene.world.instances_gpu_buf),
+            self.compute_read(&t.hiz_pyramid_buf),
+            self.compute_read(&fb.draw_groups_buf),
+            self.access(lists.indirect, ComputeStorageReadWrite),
+            self.access(lists.visible, ComputeStorageWrite),
             (
                 deferred_occ.id,
                 phase.choose(ComputeStorageWrite, ComputeStorageRead),
             ),
-            (
-                self.gpu.track_buffer(fb.feedback_buf.handle),
-                ComputeStorageReadWrite,
-            ),
+            self.access(&fb.feedback_buf, ComputeStorageReadWrite),
         ];
         self.emit_ids(
             phase.choose(
@@ -136,10 +99,7 @@ impl Geometry<'_> {
         let mut buffers = Vec::with_capacity(common.len() + 4);
         buffers.extend(common);
         buffers.extend([
-            (
-                self.gpu.track_buffer(fb.dag_indices_buf.handle),
-                ComputeStorageRead,
-            ),
+            self.compute_read(&fb.dag_indices_buf),
             (bvh_a.id, ComputeStorageWrite),
             (bvh_deferred.id, ComputeStorageWrite),
             (candidates.id, ComputeStorageWrite),
@@ -232,24 +192,27 @@ impl Geometry<'_> {
         } else {
             cluster_deferred
         };
-        let has_voxels = self.scene.has_voxel_bricks();
-        let (brick_vis, brick_soft, max_vis_brick, soft_cap) = if has_voxels {
-            let hv = self.transient(
-                buf::VIS_BRICK_VIS_UNSORTED,
-                GpuSceneCache::MAX_BRICK_JOBS as u64,
-            )?;
-            let sw = self.transient(
-                buf::VIS_BRICK_SOFT_UNSORTED,
-                GpuSceneCache::MAX_SOFT_BRICKS as u64,
-            )?;
+        let brick_bufs = if self.scene.has_voxel_bricks() {
+            Some((
+                self.transient(
+                    buf::VIS_BRICK_VIS_UNSORTED,
+                    GpuSceneCache::MAX_BRICK_JOBS as u64,
+                )?,
+                self.transient(
+                    buf::VIS_BRICK_SOFT_UNSORTED,
+                    GpuSceneCache::MAX_SOFT_BRICKS as u64,
+                )?,
+            ))
+        } else {
+            None
+        };
+        let (max_vis_brick, soft_cap) = if brick_bufs.is_some() {
             (
-                Some(hv),
-                Some(sw),
                 GpuSceneCache::MAX_BRICK_JOBS as u32,
                 GpuSceneCache::MAX_SOFT_BRICKS as u32,
             )
         } else {
-            (None, None, 0, 0)
+            (0, 0)
         };
 
         let (fb, scene) = (self.fb, self.scene);
@@ -263,11 +226,11 @@ impl Geometry<'_> {
             out_deferred_bda: cluster_deferred.address,
             out_vis_tri_bda: lists.triangles.device_address,
             out_soft_tri_bda: lists.soft_triangles.device_address,
-            out_vis_brick_bda: brick_vis.map_or(0, |b| b.address),
-            out_soft_brick_bda: brick_soft.map_or(0, |b| b.address),
+            out_vis_brick_bda: brick_bufs.map_or(0, |(hv, _)| hv.address),
+            out_soft_brick_bda: brick_bufs.map_or(0, |(_, sw)| sw.address),
             hiz_bda: t.hiz_pyramid_buf.device_address,
             cluster_args_bda: fb.cluster_args_buf.device_address,
-            depth_buckets_bda: if has_voxels {
+            depth_buckets_bda: if brick_bufs.is_some() {
                 fb.brick_depth_buckets_buf.device_address
             } else {
                 0
@@ -285,28 +248,13 @@ impl Geometry<'_> {
         buffers.extend(common);
         buffers.extend([
             (candidates.id, ComputeStorageRead),
-            (
-                self.gpu.track_buffer(fb.geom_feedback_buf.handle),
-                ComputeAtomicOverlap,
-            ),
-            (
-                self.gpu.track_buffer(fb.geom_page_used_bits_buf.handle),
-                ComputeAtomicOverlap,
-            ),
-            (
-                self.gpu.track_buffer(lists.triangles.handle),
-                ComputeStorageWrite,
-            ),
-            (
-                self.gpu.track_buffer(lists.soft_triangles.handle),
-                ComputeStorageWrite,
-            ),
+            self.access(&fb.geom_feedback_buf, ComputeAtomicOverlap),
+            self.access(&fb.geom_page_used_bits_buf, ComputeAtomicOverlap),
+            self.access(lists.triangles, ComputeStorageWrite),
+            self.access(lists.soft_triangles, ComputeStorageWrite),
         ]);
-        if let (Some(hv), Some(sw)) = (brick_vis, brick_soft) {
-            buffers.push((
-                self.gpu.track_buffer(fb.brick_depth_buckets_buf.handle),
-                ComputeStorageReadWrite,
-            ));
+        if let Some((hv, sw)) = brick_bufs {
+            buffers.push(self.access(&fb.brick_depth_buckets_buf, ComputeStorageReadWrite));
             buffers.push((hv.id, ComputeStorageWrite));
             buffers.push((sw.id, ComputeStorageWrite));
         }

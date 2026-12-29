@@ -1,7 +1,6 @@
 import core.common;
 #include "core/camera_response.slang"
 #include "sampling/sequence.slang"
-#include "raytracing/surface_trace.slang"
 
 struct ParticlePush {
     uint64_t camera, vis, points, energy;

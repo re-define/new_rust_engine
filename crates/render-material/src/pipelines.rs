@@ -30,7 +30,7 @@ engine_render_core::define_compute_pipelines! {
     }
 }
 
-pub(super) const RVT_COLOR_FORMATS: [Format; 3] = [
+pub(crate) const RVT_COLOR_FORMATS: [Format; 3] = [
     Format::R8G8B8A8Unorm,
     Format::R8G8B8A8Unorm,
     Format::R16G16B16A16Sfloat,
@@ -45,41 +45,34 @@ pub(crate) struct RvtPipelines {
 impl RvtPipelines {
     pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
         env.gpu_scene.shared.features.get_or_init(|| {
-            let h = env
-                .gpu_scene
-                .shared
-                .pipeline_registry
-                .compile_compute_batch(
-                    env.workers,
-                    &[("rvt_finalize", shaders::RVT_FINALIZE_COMP)],
-                )?;
+            let registry = &env.gpu_scene.shared.pipeline_registry;
+            let h = registry.compile_compute_batch(
+                env.workers,
+                &[("rvt_finalize", shaders::RVT_FINALIZE_COMP)],
+            )?;
             let rvt_blends = [ColorBlendAttachment::opaque(); RVT_COLOR_FORMATS.len()];
-            let rvt_raster = env
-                .gpu_scene
-                .shared
-                .pipeline_registry
-                .compile_graphics_batch("render_material_rvt", |pool| {
-                    pool.graphics(&GraphicsPipelineDesc {
-                        stages: GraphicsShaderStages::Vertex {
-                            vertex: shaders::RVT_BAKE_VERT,
-                            fragment: Some(shaders::RVT_BAKE_FRAG),
-                        },
-                        entry_point: "main",
-                        color_formats: &RVT_COLOR_FORMATS,
-                        color_blends: &rvt_blends,
-                        depth_format: Format::D32Sfloat,
-                        depth_test: true,
-                        depth_write: true,
-                        depth_compare: CompareOp::Greater,
-                        cull_mode: CullMode::None,
-                        front_face: FrontFace::CounterClockwise,
-                        polygon_mode: PolygonMode::Fill,
-                        samples: SampleCount::Type1,
-                        depth_bias: None,
-                        specialization: &[],
-                    })
-                    .context("rvt_raster")
-                })?;
+            let rvt_raster = registry.compile_graphics_batch("render_material_rvt", |pool| {
+                pool.graphics(&GraphicsPipelineDesc {
+                    stages: GraphicsShaderStages::Vertex {
+                        vertex: shaders::RVT_BAKE_VERT,
+                        fragment: Some(shaders::RVT_BAKE_FRAG),
+                    },
+                    entry_point: "main",
+                    color_formats: &RVT_COLOR_FORMATS,
+                    color_blends: &rvt_blends,
+                    depth_format: Format::D32Sfloat,
+                    depth_test: true,
+                    depth_write: true,
+                    depth_compare: CompareOp::Greater,
+                    cull_mode: CullMode::None,
+                    front_face: FrontFace::CounterClockwise,
+                    polygon_mode: PolygonMode::Fill,
+                    samples: SampleCount::Type1,
+                    depth_bias: None,
+                    specialization: &[],
+                })
+                .context("rvt_raster")
+            })?;
             Ok(Self {
                 rvt_raster,
                 rvt_finalize: h[0],

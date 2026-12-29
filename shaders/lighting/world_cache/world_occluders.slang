@@ -1,6 +1,5 @@
 import core.common;
 #include "lighting/world_cache/world_lights.slang"
-#include "sampling/sequence.slang"
 
 struct OccupancyPush { uint64_t camera, instances, count; };
 [[vk::push_constant]] ConstantBuffer<OccupancyPush> pc;

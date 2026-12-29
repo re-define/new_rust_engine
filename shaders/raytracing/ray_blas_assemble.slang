@@ -44,24 +44,6 @@ struct BlasSelectPush {
 };
 [[vk::push_constant]] ConstantBuffer<BlasSelectPush> pc_sel;
 
-uint64_t pageBdaDirect(uint64_t root_table_bda, uint64_t stream_table_bda, uint packed) {
-    uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
-    if ((packed & PHYS_PAGE_ROOT_BIT) != 0u) {
-        uint64_t base = ((uint64_t*)root_table_bda)[phys_slot / GEOM_ROOT_BANK_PAGES];
-        return base + uint64_t(phys_slot % GEOM_ROOT_BANK_PAGES) * uint64_t(ROOT_PAGE_BYTES);
-    }
-    uint64_t base = ((uint64_t*)stream_table_bda)[phys_slot / GEOM_STREAM_BANK_PAGES];
-    return base + uint64_t(phys_slot % GEOM_STREAM_BANK_PAGES) * uint64_t(STREAMING_PAGE_BYTES);
-}
-
-uint64_t lookupClasBda(uint64_t root_clas_bda, uint64_t stream_clas_bda, uint packed) {
-    uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
-    uint local_c = geomPageLocalCluster(packed);
-    uint64_t table = ((packed & PHYS_PAGE_ROOT_BIT) != 0u) ? root_clas_bda : stream_clas_bda;
-    if (table == 0ull) return 0ull;
-    return ((uint64_t*)table)[uint64_t(phys_slot) * 512ull + uint64_t(local_c)];
-}
-
 groupshared uint s_lane_cnt[64];
 groupshared uint s_ref_base;
 groupshared uint s_out_idx;
@@ -88,7 +70,7 @@ void cs_blas_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         if (g.resident_page_cluster == PHYS_PAGE_INVALID) continue;
         if (!(g.parent_error > eff_err)) continue;
         uint packed_base = g.resident_page_cluster;
-        uint64_t page_bda = pageBdaDirect(pc_sel.root_table_bda, pc_sel.stream_table_bda, packed_base);
+        uint64_t page_bda = geomPageBdaFromTables(pc_sel.root_table_bda, pc_sel.stream_table_bda, packed_base);
         if (page_bda == 0ull) continue;
         GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)page_bda;
         GpuMeshlet* meshlets = (GpuMeshlet*)(page_bda + uint64_t(hdr.meshlets_off));
@@ -100,7 +82,7 @@ void cs_blas_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             bool selected = (m.cluster_error <= eff_err) || ((m.flags & MESHLET_FLAG_STREAMING_LEAF) != 0u);
             if (!selected) continue;
             uint packed_c = (packed_base & ~0x1FFu) | ((c_start + k) & 0x1FFu);
-            uint64_t clas = lookupClasBda(pc_sel.root_clas_bda, pc_sel.stream_clas_bda, packed_c);
+            uint64_t clas = lookupGeomPageClusterAddr(pc_sel.root_clas_bda, pc_sel.stream_clas_bda, packed_c);
             if (clas != 0ull) {
                 my_count += 1u;
             }
@@ -166,7 +148,7 @@ void cs_blas_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         if (g.resident_page_cluster == PHYS_PAGE_INVALID) continue;
         if (!(g.parent_error > eff_err)) continue;
         uint packed_base = g.resident_page_cluster;
-        uint64_t page_bda = pageBdaDirect(pc_sel.root_table_bda, pc_sel.stream_table_bda, packed_base);
+        uint64_t page_bda = geomPageBdaFromTables(pc_sel.root_table_bda, pc_sel.stream_table_bda, packed_base);
         if (page_bda == 0ull) continue;
         GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)page_bda;
         GpuMeshlet* meshlets = (GpuMeshlet*)(page_bda + uint64_t(hdr.meshlets_off));
@@ -178,7 +160,7 @@ void cs_blas_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             bool selected = (m.cluster_error <= eff_err) || ((m.flags & MESHLET_FLAG_STREAMING_LEAF) != 0u);
             if (!selected) continue;
             uint packed_c = (packed_base & ~0x1FFu) | ((c_start + k) & 0x1FFu);
-            uint64_t clas = lookupClasBda(pc_sel.root_clas_bda, pc_sel.stream_clas_bda, packed_c);
+            uint64_t clas = lookupGeomPageClusterAddr(pc_sel.root_clas_bda, pc_sel.stream_clas_bda, packed_c);
             if (clas != 0ull) {
                 refs[write_cursor++] = clas;
             }

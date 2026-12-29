@@ -1,6 +1,5 @@
 // Screen probe gather reads the current resolved world lighting.
 import core.common;
-#include "core/weather.slang"
 #include "core/lighting_exposure.slang"
 #include "core/bsdf.slang"
 #include "sampling/sequence.slang"
@@ -40,7 +39,6 @@ bool historyValid(GpuCamera cam) {
 
 
 #include "lighting/radiance/probe_directions.slang"
-#include "sampling/storage.slang"
 #include "lighting/gi/gi_history.slang"
 #include "lighting/gi/gi_temporal.slang"
 #include "lighting/gi/gi_brdf.slang"

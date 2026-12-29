@@ -1,7 +1,6 @@
 // Histories are pre-exposure HDR. Every dispatch writes all pixels, including
 // invalid or bypassed samples. A hole can never revive an old contribution.
 import core.common;
-#include "sampling/sequence.slang"
 #include "lighting/world_cache/world_lights.slang"
 #include "sampling/validation.slang"
 

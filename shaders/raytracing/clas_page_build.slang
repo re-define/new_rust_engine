@@ -100,6 +100,35 @@ groupshared uint s_idx_off;
 groupshared uint s_tri_cnt;
 groupshared uint s_tri_off;
 
+// Pack 4 padded uint32 triangles ([i0|i1<<8|i2<<16]) into 3 aligned uint32 words (12 tight u8 bytes).
+void packClusterTrianglesToU8(uint* src_tris, uint* dst_words, uint tri_off, uint tri_cnt, uint lane) {
+    uint quads = (tri_cnt + 3u) >> 2u;
+    for (uint q = lane; q < quads; q += 64u) {
+        uint tbase = q * 4u;
+        uint p0 = (tbase + 0u < tri_cnt) ? src_tris[tri_off + tbase + 0u] : 0u;
+        uint p1 = (tbase + 1u < tri_cnt) ? src_tris[tri_off + tbase + 1u] : 0u;
+        uint p2 = (tbase + 2u < tri_cnt) ? src_tris[tri_off + tbase + 2u] : 0u;
+        uint p3 = (tbase + 3u < tri_cnt) ? src_tris[tri_off + tbase + 3u] : 0u;
+
+        uint b0  = p0 & 0xFFu;
+        uint b1  = (p0 >> 8u) & 0xFFu;
+        uint b2  = (p0 >> 16u) & 0xFFu;
+        uint b3  = p1 & 0xFFu;
+        uint b4  = (p1 >> 8u) & 0xFFu;
+        uint b5  = (p1 >> 16u) & 0xFFu;
+        uint b6  = p2 & 0xFFu;
+        uint b7  = (p2 >> 8u) & 0xFFu;
+        uint b8  = (p2 >> 16u) & 0xFFu;
+        uint b9  = p3 & 0xFFu;
+        uint b10 = (p3 >> 8u) & 0xFFu;
+        uint b11 = (p3 >> 16u) & 0xFFu;
+
+        dst_words[q * 3u + 0u] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        dst_words[q * 3u + 1u] = b4 | (b5 << 8u) | (b6 << 16u) | (b7 << 24u);
+        dst_words[q * 3u + 2u] = b8 | (b9 << 8u) | (b10 << 16u) | (b11 << 24u);
+    }
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_clas_prepare(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
@@ -156,34 +185,13 @@ void cs_clas_prepare(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     if (s_out_idx == 0xFFFFFFFFu) return;
 
-    // Pack 4 padded uint32 triangles ([i0|i1<<8|i2<<16]) into 3 aligned uint32 words (12 tight u8 bytes).
-    uint quads = (s_tri_cnt + 3u) >> 2u;
-    uint* src_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
-    uint* dst_words = (uint*)(pc_prep.scratch_idx_bda + uint64_t(s_idx_off));
-    for (uint q = gtid.x; q < quads; q += 64u) {
-        uint tbase = q * 4u;
-        uint p0 = (tbase + 0u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 0u] : 0u;
-        uint p1 = (tbase + 1u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 1u] : 0u;
-        uint p2 = (tbase + 2u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 2u] : 0u;
-        uint p3 = (tbase + 3u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 3u] : 0u;
-
-        uint b0  = p0 & 0xFFu;
-        uint b1  = (p0 >> 8u) & 0xFFu;
-        uint b2  = (p0 >> 16u) & 0xFFu;
-        uint b3  = p1 & 0xFFu;
-        uint b4  = (p1 >> 8u) & 0xFFu;
-        uint b5  = (p1 >> 16u) & 0xFFu;
-        uint b6  = p2 & 0xFFu;
-        uint b7  = (p2 >> 8u) & 0xFFu;
-        uint b8  = (p2 >> 16u) & 0xFFu;
-        uint b9  = p3 & 0xFFu;
-        uint b10 = (p3 >> 8u) & 0xFFu;
-        uint b11 = (p3 >> 16u) & 0xFFu;
-
-        dst_words[q * 3u + 0u] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
-        dst_words[q * 3u + 1u] = b4 | (b5 << 8u) | (b6 << 16u) | (b7 << 24u);
-        dst_words[q * 3u + 2u] = b8 | (b9 << 8u) | (b10 << 16u) | (b11 << 24u);
-    }
+    packClusterTrianglesToU8(
+        (uint*)(page_bda + uint64_t(hdr.triangles_off)),
+        (uint*)(pc_prep.scratch_idx_bda + uint64_t(s_idx_off)),
+        s_tri_off,
+        s_tri_cnt,
+        gtid.x
+    );
 }
 
 [shader("compute")]
@@ -249,33 +257,13 @@ void cs_clas_prepare_templates(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThre
 
     if (s_out_idx == 0xFFFFFFFFu) return;
 
-    uint quads = (s_tri_cnt + 3u) >> 2u;
-    uint* src_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
-    uint* dst_words = (uint*)(pc_prep.scratch_idx_bda + uint64_t(s_idx_off));
-    for (uint q = gtid.x; q < quads; q += 64u) {
-        uint tbase = q * 4u;
-        uint p0 = (tbase + 0u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 0u] : 0u;
-        uint p1 = (tbase + 1u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 1u] : 0u;
-        uint p2 = (tbase + 2u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 2u] : 0u;
-        uint p3 = (tbase + 3u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 3u] : 0u;
-
-        uint b0  = p0 & 0xFFu;
-        uint b1  = (p0 >> 8u) & 0xFFu;
-        uint b2  = (p0 >> 16u) & 0xFFu;
-        uint b3  = p1 & 0xFFu;
-        uint b4  = (p1 >> 8u) & 0xFFu;
-        uint b5  = (p1 >> 16u) & 0xFFu;
-        uint b6  = p2 & 0xFFu;
-        uint b7  = (p2 >> 8u) & 0xFFu;
-        uint b8  = (p2 >> 16u) & 0xFFu;
-        uint b9  = p3 & 0xFFu;
-        uint b10 = (p3 >> 8u) & 0xFFu;
-        uint b11 = (p3 >> 16u) & 0xFFu;
-
-        dst_words[q * 3u + 0u] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
-        dst_words[q * 3u + 1u] = b4 | (b5 << 8u) | (b6 << 16u) | (b7 << 24u);
-        dst_words[q * 3u + 2u] = b8 | (b9 << 8u) | (b10 << 16u) | (b11 << 24u);
-    }
+    packClusterTrianglesToU8(
+        (uint*)(page_bda + uint64_t(hdr.triangles_off)),
+        (uint*)(pc_prep.scratch_idx_bda + uint64_t(s_idx_off)),
+        s_tri_off,
+        s_tri_cnt,
+        gtid.x
+    );
 }
 
 struct ClasPlanMovePush {

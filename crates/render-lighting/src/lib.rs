@@ -192,17 +192,7 @@ impl RenderSystem for SkyLut {
             }
             Self::Transmittance => state.as_ref().is_none_or(|s| !s.transmittance_ready()),
             Self::MultiScatter => state.as_ref().is_none_or(|s| !s.multiscatter_ready()),
-            Self::View | Self::Irradiance => {
-                if env.config.clouds_enabled() {
-                    return true;
-                }
-                let Some(s) = state else {
-                    return true;
-                };
-                let key = Self::dirty_key(env);
-                s.dynamic_cache.lock().unwrap().last_key != Some(key)
-            }
-            Self::Prefilter => {
+            Self::View | Self::Irradiance | Self::Prefilter => {
                 if env.config.clouds_enabled() {
                     return true;
                 }
@@ -211,7 +201,8 @@ impl RenderSystem for SkyLut {
                 };
                 let key = Self::dirty_key(env);
                 let cache = s.dynamic_cache.lock().unwrap();
-                cache.last_key != Some(key) || cache.prefilter_remaining_bands > 0
+                cache.last_key != Some(key)
+                    || (matches!(self, Self::Prefilter) && cache.prefilter_remaining_bands > 0)
             }
             Self::Aerial => true,
         }

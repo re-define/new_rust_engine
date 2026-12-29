@@ -116,10 +116,7 @@ void skinVertexDual<let BIN : uint>(
     {
         float3 abs_wp = mul(inst_model, float4(lp, 1.0)).xyz + cam.camera_world_pos.xyz;
         float dh = rvtSampleDisplacementDelta(cam, abs_wp.xz);
-        float3 col0 = float3(inst_model[0][0], inst_model[1][0], inst_model[2][0]);
-        float3 col1 = float3(inst_model[0][1], inst_model[1][1], inst_model[2][1]);
-        float3 col2 = float3(inst_model[0][2], inst_model[1][2], inst_model[2][2]);
-        float inv_s = rcp(max(max(length(col0), max(length(col1), length(col2))), 1e-4));
+        float inv_s = rcp(max(maxAxisScale(inst_model), 1e-4));
         lp += ln * (dh * inv_s);
         plp += prev_ln * (dh * inv_s);
     } else if (!skip_rvt_vert_disp
@@ -299,10 +296,7 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         vox_cls = float((vc.properties>>8)&255u)/255.0;
         uv = unpackVoxelUv(vc.exposed_mask);
 
-        float3 col0 = float3(curr_model[0][0], curr_model[1][0], curr_model[2][0]);
-        float3 col1 = float3(curr_model[0][1], curr_model[1][1], curr_model[2][1]);
-        float3 col2 = float3(curr_model[0][2], curr_model[1][2], curr_model[2][2]);
-        float inst_scale = max(length(col0), max(length(col1), length(col2)));
+        float inst_scale = maxAxisScale(curr_model);
         float dist = max(length(world_pos), 1.0);
         float px_per_cell = (br.origin_size.w * inst_scale * 0.5 * float(pc.height) * abs(cam.proj[1][1])) / dist;
         // Match voxel texture mip gradient closely to Triangle meshlet `ddx_uv` across the LOD seam,
@@ -408,10 +402,7 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         ddy_n  = wn0 * b.ddy.x + wn1 * b.ddy.y + wn2 * b.ddy.z;
 
         if (is_tess_dag && (mat.extra_slots.w & MAT_FLAG_TESSELLATE_HEIGHT_MAP) != 0u) {
-            float3 col0 = float3(inst_model[0][0], inst_model[1][0], inst_model[2][0]);
-            float3 col1 = float3(inst_model[0][1], inst_model[1][1], inst_model[2][1]);
-            float3 col2 = float3(inst_model[0][2], inst_model[1][2], inst_model[2][2]);
-            float inst_scale = max(length(col0), max(length(col1), length(col2)));
+            float inst_scale = maxAxisScale(inst_model);
             wn = perturbDisplacedHeightNormal(
                 cam, vf, mat, tess_local_hit, wn, (float3x3)inst_model,
                 ddx_wp, ddy_wp, uv, ddx_uv, ddy_uv, px, inst_scale

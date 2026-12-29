@@ -10,15 +10,13 @@ mod tessellation;
 use RdgBufferUsage::*;
 use anyhow::Result;
 use engine_render_core::{
-    BufferKey, BufferRef, ComputeBuffer, DispatchSize, GpuCommand, GpuSceneCache, GpuSystemGraph,
-    RdgBufferId, RdgBufferUsage, RdgQueue, RenderBlackboard, RenderContext, RenderSystem, buf,
-    cluster_args, gpu_scene::DynamicFrameBuffers,
+    BufferKey, BufferRef, ComputeBuffer, DispatchSize, GpuSceneCache, GpuSystemGraph, RdgBufferId,
+    RdgBufferUsage, RdgQueue, RenderContext, buf, cluster_args, gpu_scene::DynamicFrameBuffers,
 };
-use engine_rhi::{
-    ClearValue, DynamicAttachmentDesc, DynamicRenderingPassDesc, Extent2D, Format, ImageLayout,
-    LoadOp, Offset2D, PipelineHandle, Rect2D, StoreOp,
-};
+use engine_rhi::PipelineHandle;
 use push::*;
+use std::sync::Arc;
+
 pub use schedule::add_visibility_systems;
 
 /// A visibility phase determines all draw lists, offsets and the bit encoded into Vis64.
@@ -35,9 +33,13 @@ struct RasterLists {
     bricks: BufferRef,
     soft_triangles: BufferRef,
     soft_bricks: BufferRef,
-    hw_words: [u32; 2],
-    sw_words: [u32; 2],
-    names: [&'static str; 3],
+    hw_tri_word: u32,
+    hw_brick_word: u32,
+    sw_tri_word: u32,
+    sw_brick_word: u32,
+    hw_name: &'static str,
+    soft_tri_name: &'static str,
+    soft_brick_name: &'static str,
 }
 
 impl Phase {
@@ -51,13 +53,13 @@ impl Phase {
                 bricks: BufferRef::from(&fb.brick_vis_pass1_buf),
                 soft_triangles: BufferRef::from(&fb.cluster_soft_tri_pass1_buf),
                 soft_bricks: BufferRef::from(&fb.brick_soft_pass1_buf),
-                hw_words: [HW_TRI_PASS1, HW_BRICK_PASS1],
-                sw_words: [SW_TRI_PASS1, SW_BRICK_PASS1],
-                names: [
-                    "VisibilityGeometryPass1",
-                    "ClusterSoftRastPass1",
-                    "BrickSoftRastPass1",
-                ],
+                hw_tri_word: HW_TRI_PASS1,
+                hw_brick_word: HW_BRICK_PASS1,
+                sw_tri_word: SW_TRI_PASS1,
+                sw_brick_word: SW_BRICK_PASS1,
+                hw_name: "VisibilityGeometryPass1",
+                soft_tri_name: "ClusterSoftRastPass1",
+                soft_brick_name: "BrickSoftRastPass1",
             },
             Self::Recovery => RasterLists {
                 visible: BufferRef::from(&fb.visible_pass2_buf),
@@ -66,13 +68,13 @@ impl Phase {
                 bricks: BufferRef::from(&fb.brick_vis_pass2_buf),
                 soft_triangles: BufferRef::from(&fb.cluster_soft_tri_pass2_buf),
                 soft_bricks: BufferRef::from(&fb.brick_soft_pass2_buf),
-                hw_words: [HW_TRI_PASS2, HW_BRICK_PASS2],
-                sw_words: [SW_TRI_PASS2, SW_BRICK_PASS2],
-                names: [
-                    "VisibilityGeometryPass2_Recovered",
-                    "ClusterSoftRastPass2_Recovered",
-                    "BrickSoftRastPass2_Recovered",
-                ],
+                hw_tri_word: HW_TRI_PASS2,
+                hw_brick_word: HW_BRICK_PASS2,
+                sw_tri_word: SW_TRI_PASS2,
+                sw_brick_word: SW_BRICK_PASS2,
+                hw_name: "VisibilityGeometryPass2_Recovered",
+                soft_tri_name: "ClusterSoftRastPass2_Recovered",
+                soft_brick_name: "BrickSoftRastPass2_Recovered",
             },
         }
     }
@@ -92,7 +94,7 @@ struct Geometry<'a> {
     env: &'a RenderContext<'a>,
     scene: &'a GpuSceneCache,
     fb: &'a DynamicFrameBuffers,
-    pipes: std::sync::Arc<pipelines::GeometryPipelines>,
+    pipes: Arc<pipelines::GeometryPipelines>,
     gpu: &'a mut GpuSystemGraph,
     audit: bool,
 }
@@ -103,11 +105,20 @@ enum Dispatch {
 }
 use Dispatch::*;
 impl Geometry<'_> {
-    fn compute_camera_read(&mut self) -> (RdgBufferId, RdgBufferUsage) {
-        (
-            self.gpu.track_buffer(self.fb.camera_buf.handle),
-            ComputeStorageRead,
-        )
+    fn track(&mut self, buffer: impl Into<BufferRef>) -> RdgBufferId {
+        self.gpu.track_buffer(buffer.into().handle)
+    }
+
+    fn access(
+        &mut self,
+        buffer: impl Into<BufferRef>,
+        usage: RdgBufferUsage,
+    ) -> (RdgBufferId, RdgBufferUsage) {
+        (self.track(buffer), usage)
+    }
+
+    fn compute_read(&mut self, buffer: impl Into<BufferRef>) -> (RdgBufferId, RdgBufferUsage) {
+        self.access(buffer, ComputeStorageRead)
     }
 
     fn transient<T: 'static>(&mut self, key: BufferKey<T>, count: u64) -> Result<ComputeBuffer> {
@@ -124,7 +135,7 @@ impl Geometry<'_> {
     ) {
         let buffers = accesses
             .into_iter()
-            .map(|(b, u)| (self.gpu.track_buffer(b.into().handle), u))
+            .map(|(b, u)| self.access(b, u))
             .collect();
         self.emit_raw(name, pipeline, pc, dispatch, vec![], buffers);
     }
@@ -162,9 +173,9 @@ impl Geometry<'_> {
     }
 
     fn patches(&mut self) {
-        let scene = self.scene;
+        let (fb, scene) = (self.fb, self.scene);
         let pc = ScatterPush {
-            patches_bda: self.fb.dirty_patches_buf.device_address,
+            patches_bda: fb.dirty_patches_buf.device_address,
             instances_bda: scene.world.instances_gpu_buf.device_address,
             patch_count: scene.world.dirty_patch_count,
             max_instances: GpuSceneCache::MAX_INSTANCES as u32,
@@ -175,41 +186,41 @@ impl Geometry<'_> {
             pc,
             Direct([pc.patch_count.div_ceil(64), 1, 1]),
             [
-                (&self.fb.dirty_patches_buf, ComputeStorageRead),
+                (&fb.dirty_patches_buf, ComputeStorageRead),
                 (&scene.world.instances_gpu_buf, ComputeStorageWrite),
             ],
         );
-        let id = self.gpu.track_buffer(scene.world.instances_gpu_buf.handle);
+        let id = self.track(&scene.world.instances_gpu_buf);
         self.gpu.mark_external_buffer_output(id);
     }
     fn clear(&mut self) {
-        let fb = self.fb;
+        let (fb, scene) = (self.fb, self.scene);
         for (name, buffer) in [
-            ("ClearVisBuffer64", &self.scene.viewport.targets.vis64_buf),
+            ("ClearVisBuffer64", &scene.viewport.targets.vis64_buf),
             ("ClearGpuFeedbackBuf", &fb.feedback_buf),
             ("ClearClusterArgsBuf", &fb.cluster_args_buf),
             ("ClearGeomFeedbackBuf", &fb.geom_feedback_buf),
             ("ClearGeomUsedBitsBuf", &fb.geom_page_used_bits_buf),
         ] {
-            let id = self.gpu.track_buffer(buffer.handle);
+            let id = self.track(buffer);
             self.gpu.fill_buffer(name, id, 0);
         }
-        if self.scene.has_voxel_bricks() {
-            let id = self.gpu.track_buffer(fb.brick_depth_buckets_buf.handle);
+        if scene.has_voxel_bricks() {
+            let id = self.track(&fb.brick_depth_buckets_buf);
             self.gpu.fill_buffer("ClearBrickDepthBucketsBuf", id, 0);
         }
         // Reset the primary visibility `GpuOnly` indirect draw argument buffers directly on GPU
         // from the cached template (`indirect_near/far_buf` are owned and reset by `render-shadow`).
-        if !self.scene.world.draw_batches.is_empty() {
-            let byte_len = (self.scene.world.draw_batches.len()
+        if !scene.world.draw_batches.is_empty() {
+            let byte_len = (scene.world.draw_batches.len()
                 * std::mem::size_of::<engine_render_core::gpu_scene::DrawIndexedIndirectCmd>())
                 as u64;
-            let tmpl = self.gpu.track_buffer(fb.indirect_template_buf.handle);
+            let tmpl = self.track(&fb.indirect_template_buf);
             for (name, dst) in [
                 ("ResetIndirectMain", &fb.indirect_main_buf),
                 ("ResetIndirectPass2", &fb.indirect_pass2_buf),
             ] {
-                let dst_id = self.gpu.track_buffer(dst.handle);
+                let dst_id = self.track(dst);
                 self.gpu.copy_buffer(name, tmpl, dst_id, byte_len);
             }
         }
@@ -258,7 +269,7 @@ impl Geometry<'_> {
                     GpuSceneCache::MAX_SOFT_BRICKS as u64,
                 )?,
                 lists.soft_bricks,
-                lists.sw_words[1],
+                lists.sw_brick_word,
                 GpuSceneCache::MAX_SOFT_BRICKS,
             )
         };
@@ -274,15 +285,9 @@ impl Geometry<'_> {
         };
         let buffers = vec![
             (src.id, ComputeStorageRead),
-            (self.gpu.track_buffer(dst.handle), ComputeStorageWrite),
-            (
-                self.gpu.track_buffer(fb.brick_depth_buckets_buf.handle),
-                ComputeAtomicOverlap,
-            ),
-            (
-                self.gpu.track_buffer(fb.cluster_args_buf.handle),
-                ComputeStorageRead,
-            ),
+            self.access(dst, ComputeStorageWrite),
+            self.access(&fb.brick_depth_buckets_buf, ComputeAtomicOverlap),
+            self.compute_read(&fb.cluster_args_buf),
         ];
         self.emit_ids(
             name,

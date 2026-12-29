@@ -1,6 +1,5 @@
 import core.common;
 #include "lighting/world_cache/world_lights.slang"
-#include "sampling/sequence.slang"
 
 uint lightingRevision(GpuCamera cam,GpuLight l) {
     int3 q=int3(round((l.pos_and_range.xyz+cam.cacheFraction)*32.0))

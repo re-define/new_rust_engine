@@ -134,18 +134,13 @@ float fbm3(float3 p) {
     return v;
 }
 
-/// Smooth 3D signed value noise in `[-1, 1]`.
-float noise3(float3 x) {
-    return noise3_01(x) * 2.0 - 1.0;
-}
-
 /// Exact divergence-free analytical 3D Curl Noise (3 noise+grad evals = 24 hashes vs 144 finite-diff hashes!).
 float3 curlNoise3(float3 p) {
     float3 gx, gy, gz;
     noise3WithGrad(p, gx);
     noise3WithGrad(p + float3(19.19, 47.31, 11.73), gy);
     noise3WithGrad(p + float3(73.13, 29.41, 61.17), gz);
-    // Scale by 2.0 to match signed `noise3 = 2 * noise3_01 - 1` potential amplitude.
+    // Scale by 2.0 to match signed `2 * noise3_01 - 1` potential amplitude.
     return 2.0 * float3(gz.y - gy.z, gx.z - gz.x, gy.x - gx.y);
 }
 

@@ -1,6 +1,5 @@
 #ifndef WORLD_PATH_INCLUDED
 #define WORLD_PATH_INCLUDED
-#include "sampling/sequence.slang"
 
 // Absolute dimensions keep the path independent of skipped branches or
 // the order in which wavefronts resolve its material and direct lighting.

@@ -1,14 +1,14 @@
 import core.common;
-#include "core/weather.slang"
 #include "core/bsdf.slang"
 #include "lighting/world_cache/world_path.slang"
 #include "sampling/dispatch_queue.slang"
 #include "sampling/microfacet.slang"
-#include "sampling/ray_origin.slang"
 #include "raytracing/surface_trace.slang"
 #include "lighting/world_cache/world_cache.slang"
 #ifdef USE_RAY_QUERY
 #define PROBE_FAST_MATERIAL 1
+#include "core/weather.slang"
+#include "sampling/ray_origin.slang"
 #include "raytracing/ray_query.slang"
 #include "raytracing/ray_coverage.slang"
 #include "material/material_eval.slang"

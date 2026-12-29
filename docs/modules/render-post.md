@@ -23,16 +23,17 @@
 
 ```text
 crates/render-post/
-├── build.rs          # 10 个 Slang Compute 目标 (引导、曝光直方图/适应、Bloom 预滤/下/上采样、TAA、Tonemap、DebugView、HUD)
+├── build.rs           # 10 个 Slang Compute 目标 (引导、曝光直方图/适应、Bloom 预滤/下/上采样、TAA、Tonemap、DebugView、HUD)
 └── src/
-    ├── lib.rs        # 原生重构、自动曝光、6-Mip Bloom 与最终 Tonemap 系统分发
-    ├── debug_view.rs # 7 种 Nanite/Voxel/Motion 调试视图计算 Pass
-    ├── hud.rs        # 逐视口分块、按在途帧槽复用上传缓冲、录制 HudComposite
-    ├── reconstruct.rs# ReconstructionGuides 异步生成、重构模式选择及外部超分插件路由
-    └── pipelines.rs  # PostPipelines 10 条计算管线懒加载编译
+    ├── lib.rs         # 原生重构、自动曝光、Tonemap 系统分发与后处理图注册
+    ├── bloom.rs       # 6-Mip 曝光自适应 Karis 预滤与 Dual-Kawase Bloom 金字塔
+    ├── debug_view.rs  # 7 种 Nanite/Voxel/Motion 调试视图计算 Pass
+    ├── hud.rs         # 逐视口分块、按在途帧槽复用上传缓冲、录制 HudComposite
+    ├── reconstruct.rs # ReconstructionGuides 异步生成、重构模式选择及外部超分插件路由
+    └── pipelines.rs   # PostPipelines 10 条计算管线懒加载编译
 ```
 
-- **Push Constants（全部经 `assert_push_abi!` 与 SPIR-V 反射静态锁定）**：`ExposurePush` (32 B)、`DebugViewPush` (40 B)、`BloomPush` (**56 B**，含 `camera_bda`/`exposure_bda`/`inv_src_w`/`inv_src_h`/`firefly_cap` 零填充)、`PostPush` (64 B)、`GuidePush` (80 B)、`HudPush` (40 B)。
+- **Push Constants（全部经 `assert_push_abi!` 与 SPIR-V 反射静态锁定）**：`ExposurePush` (32 B)、`DebugViewPush` (40 B)、`BloomPush` (**48 B**，含 `camera_bda`/`exposure_bda`/`threshold`/`knee`/`blend_weight`/`firefly_cap` 零填充)、`PostPush` (64 B)、`GuidePush` (80 B)、`HudPush` (40 B)。
 
 ---
 

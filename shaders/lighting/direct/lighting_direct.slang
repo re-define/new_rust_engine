@@ -2,7 +2,6 @@ import core.common;
 #include "core/weather.slang"
 #include "core/bsdf.slang"
 #include "sampling/sequence.slang"
-#include "sampling/ray_origin.slang"
 #ifdef USE_RAY_QUERY
 #include "raytracing/ray_query.slang"
 #include "raytracing/ray_coverage.slang"
@@ -10,7 +9,6 @@ import core.common;
 #include "raytracing/surface_trace.slang"
 #endif
 #include "lighting/direct/light_visibility.slang"
-#include "lighting/direct/light_proposal.slang"
 #include "lighting/direct/light_screen_guide.slang"
 #include "lighting/direct/light_packet.slang"
 #include "core/lighting_exposure.slang"
@@ -44,7 +42,6 @@ uint lightBudget() { return (pc.flags>>4)&7u; }
 uint sampleStride() { return (pc.flags&8u)!=0?1u:2u; }
 
 #include "lighting/direct/mega_lights.slang"
-#include "lighting/direct/direct_signal.slang"
 
 [shader("compute")]
 [numthreads(8, 8, 1)]

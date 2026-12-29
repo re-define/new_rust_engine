@@ -6,8 +6,8 @@
 use crate::pipelines::VsmPipelines;
 use anyhow::Result;
 use engine_render_core::{
-    BlackboardSlot, GpuSystemGraph, MemoryClass, RdgBufferId, RdgImageId, RenderBuffer,
-    RenderContext, RenderImage, prod,
+    BlackboardSlot, GpuSceneCache, GpuSystemGraph, MemoryClass, RdgBufferId, RdgImageId,
+    RenderBuffer, RenderContext, RenderImage, prod,
 };
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferUsage, Format, ImageAspect, ImageBarrierDesc, ImageLayout,
@@ -15,9 +15,21 @@ use engine_rhi::{
 };
 use std::sync::Arc;
 
+pub(crate) const VSM_LEVELS: usize = engine_render_core::layout::VSM_PAGE_WIDTHS.len();
+const VSM_GRID_SIDE: u32 = 8;
+const VSM_PAGE_TEXELS: u32 = 128;
+pub(crate) const VSM_VIRTUAL_RES: u32 = VSM_GRID_SIDE * VSM_PAGE_TEXELS;
+pub(crate) const FAR_VISIBLE_SLOTS: u64 = GpuSceneCache::INDEXED_DRAW_SLOT_BYTES / 4;
+pub(crate) const NEAR_VISIBLE_SLOTS: u64 = FAR_VISIBLE_SLOTS * VSM_LEVELS as u64;
+const VSM_POOL_CAPACITY: u64 = 256;
+const VSM_POOL_TILES_X: u32 = 16;
+const VSM_TOTAL_PAGES: u64 = VSM_LEVELS as u64 * VSM_GRID_SIDE as u64 * VSM_GRID_SIDE as u64;
+const VSM_MASK_BYTES: u64 = VSM_LEVELS as u64 * 8;
+const VSM_FOOTPRINT_WORDS: u64 = VSM_LEVELS as u64 * 6;
+
 /// Bound once by VsmClearMask. The frame graph audits the producer, and
 /// every later VSM stage borrows the same resource and pipeline handles.
-pub(super) struct VsmContext {
+pub(crate) struct VsmContext {
     pub vsm: Arc<VsmShadowState>,
     pub pipes: Arc<VsmPipelines>,
     pub pool: RdgImageId,
@@ -46,11 +58,11 @@ pub(crate) struct VsmShadowState {
     pub args_buf: RenderBuffer,
     pub wanted_buf: RenderBuffer,
     pub dynamic_mask_buf: RenderBuffer,
-    pub vsm_pool: RenderImage,
-    pub shadow_map_far: RenderImage,
-    pub vsm_pool_s: u32,
-    pub vsm_pool_u: u32,
-    pub shadow_map_far_s: u32,
+    vsm_pool: RenderImage,
+    shadow_map_far: RenderImage,
+    vsm_pool_s: u32,
+    vsm_pool_u: u32,
+    shadow_map_far_s: u32,
 }
 
 impl VsmShadowState {
@@ -70,11 +82,24 @@ impl VsmShadowState {
                 };
                 let storage = BufferUsage::STORAGE_BUFFER;
                 let storage_dst = storage | BufferUsage::TRANSFER_DST;
-                let depth_buf = buf("VsmStaticDynamicDepth", 2 * 256 * 128 * 128 * 4, storage)?;
-                let tags_buf = buf("VsmPersistentTags256", 256 * (16 + 8), storage_dst)?;
+                let page_texels = u64::from(VSM_PAGE_TEXELS);
+                let depth_buf = buf(
+                    "VsmStaticDynamicDepth",
+                    2 * VSM_POOL_CAPACITY * page_texels * page_texels * 4,
+                    storage,
+                )?;
+                let tags_buf = buf(
+                    "VsmPersistentTags256",
+                    VSM_POOL_CAPACITY * (16 + 8),
+                    storage_dst,
+                )?;
                 // Allocation overwrites the entire page table and all 30 footprint words.
-                let mapping_buf = buf("VsmMapping320", (320 + 30) * 4, storage)?;
-                let dirty_buf = buf("VsmDirtyList256", 256 * 8, storage)?;
+                let mapping_buf = buf(
+                    "VsmMapping320",
+                    (VSM_TOTAL_PAGES + VSM_FOOTPRINT_WORDS) * 4,
+                    storage,
+                )?;
+                let dirty_buf = buf("VsmDirtyList256", VSM_POOL_CAPACITY * 8, storage)?;
                 let args_buf = buf(
                     "VsmDispatchArgs",
                     16,
@@ -82,11 +107,15 @@ impl VsmShadowState {
                 )?;
                 let wanted_buf = buf(
                     "VsmWanted",
-                    engine_render_core::layout::VSM_PAGE_WIDTHS.len() as u64 * 8
+                    VSM_MASK_BYTES
                         + u64::from(engine_render_core::layout::FAR_RECEIVER_SIDE).pow(2) / 8,
                     storage_dst,
                 )?;
-                let dynamic_mask_buf = buf("VsmCasterState", 40 + 320 * 8, storage_dst)?;
+                let dynamic_mask_buf = buf(
+                    "VsmCasterState",
+                    VSM_MASK_BYTES + VSM_TOTAL_PAGES * 8,
+                    storage_dst,
+                )?;
                 let shadow_map_far = scene.create_image_2d(
                     MemoryClass::Shadow,
                     "ShadowMap_Far",
@@ -100,8 +129,8 @@ impl VsmShadowState {
                 let vsm_pool = scene.create_image_2d(
                     MemoryClass::Shadow,
                     "VsmPhysicalPool_DualSlice_2048x4096",
-                    2048,
-                    4096,
+                    VSM_POOL_TILES_X * VSM_PAGE_TEXELS,
+                    2 * (VSM_POOL_CAPACITY as u32 / VSM_POOL_TILES_X) * VSM_PAGE_TEXELS,
                     Format::R32Sfloat,
                     ImageUsage::SAMPLED | ImageUsage::STORAGE,
                     ImageAspect::COLOR,

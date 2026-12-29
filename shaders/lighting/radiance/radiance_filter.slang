@@ -1,5 +1,4 @@
 import core.common;
-#include "sampling/sequence.slang"
 #include "lighting/world_cache/world_lights.slang"
 #include "lighting/radiance/probe_volume.slang"
 #include "lighting/radiance/radiance_push.slang"

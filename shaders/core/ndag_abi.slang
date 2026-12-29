@@ -41,18 +41,30 @@ static const uint MESH_ROW_GROUPS  = DAG_ROW_GROUPS;
 static const uint BVH_FANOUT       = DAG_FANOUT;
 static const uint BVH_NODES_PER_WG = 64u / BVH_FANOUT; // 64 threads / 8 lanes per node
 
-uint64_t geomPageBda(GpuCamera cam, uint packed) {
+uint64_t geomPageBdaFromTables(uint64_t root_table_bda, uint64_t stream_table_bda, uint packed) {
     uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
     if ((packed & PHYS_PAGE_ROOT_BIT) != 0u) {
-        uint64_t base = ((uint64_t*)cam.geom_root_table_bda)[phys_slot / GEOM_ROOT_BANK_PAGES];
+        uint64_t base = ((uint64_t*)root_table_bda)[phys_slot / GEOM_ROOT_BANK_PAGES];
         return base + uint64_t(phys_slot % GEOM_ROOT_BANK_PAGES) * uint64_t(ROOT_PAGE_BYTES);
     }
-    uint64_t base = ((uint64_t*)cam.geom_stream_pool_bda)[phys_slot / GEOM_STREAM_BANK_PAGES];
+    uint64_t base = ((uint64_t*)stream_table_bda)[phys_slot / GEOM_STREAM_BANK_PAGES];
     return base + uint64_t(phys_slot % GEOM_STREAM_BANK_PAGES) * uint64_t(STREAMING_PAGE_BYTES);
+}
+
+uint64_t geomPageBda(GpuCamera cam, uint packed) {
+    return geomPageBdaFromTables(cam.geom_root_table_bda, cam.geom_stream_pool_bda, packed);
 }
 
 uint geomPageLocalCluster(uint packed) {
     return packed & 0x1FFu;
+}
+
+uint64_t lookupGeomPageClusterAddr(uint64_t root_table_bda, uint64_t stream_table_bda, uint packed) {
+    uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
+    uint local_c = geomPageLocalCluster(packed);
+    uint64_t table = ((packed & PHYS_PAGE_ROOT_BIT) != 0u) ? root_table_bda : stream_table_bda;
+    if (table == 0ull) return 0ull;
+    return ((uint64_t*)table)[uint64_t(phys_slot) * 512ull + uint64_t(local_c)];
 }
 
 void fetchPagedCluster(

@@ -9,8 +9,9 @@ use bytemuck::{Pod, Zeroable};
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DiffuseExitance, DispatchSize, FilteredShadow, GpuCommand, GpuSystemGraph,
-    PixelHistory, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard,
-    RenderContext, RenderRequests, RenderSystem, SkySpecular,
+    PixelHistory, RdgBufferId, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    RenderBlackboard, RenderContext, RenderRequests, RenderSystem, SkySpecular,
+    pack_u16_pair as slots,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -125,7 +126,7 @@ impl LightProposals {
         self,
         stage: DirectLighting,
         pc: &mut LightingPush,
-        buffers: &mut Vec<(engine_render_core::RdgBufferId, RdgBufferUsage)>,
+        buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
     ) {
         use DirectLighting::*;
         use RdgBufferUsage::{
@@ -166,7 +167,100 @@ impl LightProposals {
     }
 }
 
-use engine_render_core::pack_u16_pair as slots;
+struct PassAccesses {
+    images: Vec<RdgImageAccess>,
+    buffers: Vec<(RdgBufferId, RdgBufferUsage)>,
+}
+
+fn bind_shade(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    bb: &mut RenderBlackboard,
+    resources: Option<LightProposals>,
+    pc: &mut LightingPush,
+    io: &mut PassAccesses,
+) -> Result<(&'static str, engine_rhi::PipelineHandle, DispatchSize)> {
+    use RdgBufferUsage::{ComputeStorageRead as Read, ComputeStorageWrite as Write};
+    use RdgUsage::{ComputeStorageWrite, ShaderSampledRead};
+    let scene = &env.gpu_scene;
+    let t = &scene.viewport.targets;
+    let fb = env.frame_buffers();
+    let opts = env.config.options;
+    let sampled = opts.direct.sampled();
+    let stride = opts.direct.sample_stride();
+    let (w, h) = (t.width, t.height);
+    let pixels = u64::from(w) * u64::from(h);
+    let sky_res = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
+    let gtao_filtered = bb.require_slot::<engine_render_core::GtaoSlot>()?.filtered;
+    io.images.extend([
+        RdgImageAccess::all(gtao_filtered, ShaderSampledRead),
+        RdgImageAccess::all(sky_res.prefilter, ShaderSampledRead),
+        RdgImageAccess::all(bb.raw_direct, ComputeStorageWrite),
+        RdgImageAccess::all(bb.raw_indirect, ComputeStorageWrite),
+    ]);
+    env.read_clouds(bb, &mut io.images);
+    io.buffers
+        .push((rdg.track_buffer(fb.atmosphere_buf.handle), Read));
+    io.buffers.push((sky_res.sky_sh_id, Read));
+    let mut shadow = 0;
+    if let Some(&FilteredShadow(filtered)) = bb.slot::<FilteredShadow>() {
+        io.buffers.push((filtered.id, Read));
+        pc.filtered_shadow = filtered.address;
+    } else if env.config.shadows_enabled() {
+        io.images
+            .push(RdgImageAccess::all(bb.shadow_mask, ShaderSampledRead));
+        shadow = rdg.image_info(bb.shadow_mask).sampled_slot;
+    }
+    let sky = env.transient_buffer_typed(rdg, engine_render_core::buf::SKY_SPECULAR, pixels)?;
+    io.buffers.push((sky.id, Write));
+    bb.insert_slot::<SkySpecular>(SkySpecular(sky));
+    pc.environment = sky.address;
+    if env.has_demand::<engine_render_core::demand::DiffuseExitanceDemand>() {
+        let diffuse =
+            env.transient_buffer_typed(rdg, engine_render_core::buf::DIFFUSE_EXITANCE, pixels)?;
+        io.buffers.push((diffuse.id, Write));
+        bb.insert_slot::<DiffuseExitance>(DiffuseExitance(diffuse));
+        pc.work = diffuse.address;
+    }
+    let history = match resources {
+        Some(cells) => cells.colors,
+        None => direct_history(env, rdg)?,
+    };
+    if let Some(history) = history {
+        let samples =
+            env.transient_buffer_typed(rdg, engine_render_core::buf::STOCHASTIC_DIRECT, pixels)?;
+        io.buffers.push((samples.id, Write));
+        pc.direct_samples = samples.address;
+        bb.insert_slot::<DirectSamples>(DirectSamples {
+            samples,
+            history,
+            stride,
+        });
+    }
+    pc.shadow_ao = slots(shadow, rdg.image_info(gtao_filtered).sampled_slot);
+    pc.sky_brdf = slots(
+        rdg.image_info(sky_res.prefilter).sampled_slot,
+        scene.shared.lighting_luts.brdf,
+    );
+    pc.outputs = slots(
+        rdg.image_info(bb.raw_direct).storage_slot,
+        rdg.image_info(bb.raw_indirect).storage_slot,
+    );
+    let pipes = crate::pipelines::DirectPipelines::get(env)?;
+    Ok((
+        if sampled {
+            "MegaLightsDirect"
+        } else {
+            "ClusteredDirect"
+        },
+        if pc.tlas != 0 {
+            pipes.lighting_rt
+        } else {
+            pipes.lighting_direct
+        },
+        DispatchSize::Groups([w.div_ceil(8), h.div_ceil(8), 1]),
+    ))
+}
 
 impl RenderSystem for DirectLighting {
     fn is_enabled(&self, env: &RenderContext) -> bool {
@@ -196,8 +290,8 @@ impl RenderSystem for DirectLighting {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         use DirectLighting::*;
-        use RdgBufferUsage::{ComputeStorageRead as Read, ComputeStorageWrite as Write};
-        use RdgUsage::{ComputeStorageWrite, ShaderSampledRead};
+        use RdgBufferUsage::ComputeStorageRead as Read;
+        use RdgUsage::ShaderSampledRead;
         let scene = &env.gpu_scene;
         let t = &scene.viewport.targets;
         let fb = env.frame_buffers();
@@ -205,38 +299,40 @@ impl RenderSystem for DirectLighting {
         let sampled = opts.direct.sampled();
         let stride = opts.direct.sample_stride();
         let (w, h) = (t.width, t.height);
-        let pixels = u64::from(w) * u64::from(h);
-        let mut buffers = vec![
-            (rdg.track_buffer(fb.camera_buf.handle), Read),
-            (rdg.track_buffer(t.vis64_buf.handle), Read),
-            (rdg.track_buffer(fb.lights_buf.handle), Read),
-            (
-                rdg.track_buffer(fb.feedback_buf.handle),
-                RdgBufferUsage::ComputeAtomicOverlap,
-            ),
-        ];
-        let mut images = vec![];
+        let mut io = PassAccesses {
+            images: Vec::new(),
+            buffers: vec![
+                (rdg.track_buffer(fb.camera_buf.handle), Read),
+                (rdg.track_buffer(t.vis64_buf.handle), Read),
+                (rdg.track_buffer(fb.lights_buf.handle), Read),
+                (
+                    rdg.track_buffer(fb.feedback_buf.handle),
+                    RdgBufferUsage::ComputeAtomicOverlap,
+                ),
+            ],
+        };
         let tlas = if matches!(self, Visibility) || (matches!(self, Shade) && !sampled) {
             scene.world.rays.local()
         } else {
             0
         };
         let cutouts = if tlas != 0 {
-            env.shadow_reads(rdg, &mut buffers)
+            env.shadow_reads(rdg, &mut io.buffers)
         } else {
             0
         };
         let screen_first = matches!(self, Visibility) && tlas != 0 && opts.rays.screen_first(true);
         if screen_first {
-            buffers.extend([
+            io.buffers.extend([
                 (rdg.track_buffer(t.hiz_pyramid_buf.handle), Read),
                 (rdg.track_buffer(t.shading_mask_buf.handle), Read),
             ]);
         }
         if cutouts == 0 {
-            buffers.push((rdg.track_buffer(fb.vis_frame_buf.handle), Read));
+            io.buffers
+                .push((rdg.track_buffer(fb.vis_frame_buf.handle), Read));
             if !matches!(self, Visibility) {
-                buffers.push((
+                io.buffers.push((
                     rdg.track_buffer(scene.world.material_table_buf.handle),
                     Read,
                 ));
@@ -244,14 +340,16 @@ impl RenderSystem for DirectLighting {
         }
         let mut light_grid_bda = 0;
         if !matches!(self, Visibility) {
-            buffers.push((rdg.track_buffer(t.surface_buf.handle), Read));
-            light_grid_bda = bb.read_light_grid(&mut buffers)?;
-            images.extend([
+            io.buffers
+                .push((rdg.track_buffer(t.surface_buf.handle), Read));
+            light_grid_bda = bb.read_light_grid(&mut io.buffers)?;
+            io.images.extend([
                 RdgImageAccess::all(bb.gbuf_albedo, ShaderSampledRead),
                 RdgImageAccess::all(bb.gbuf_normal, ShaderSampledRead),
             ]);
             if matches!(self, Generate) || (matches!(self, Shade) && sampled) {
-                images.push(RdgImageAccess::all(bb.motion_vectors, ShaderSampledRead));
+                io.images
+                    .push(RdgImageAccess::all(bb.motion_vectors, ShaderSampledRead));
             }
         }
 
@@ -285,107 +383,39 @@ impl RenderSystem for DirectLighting {
             ..LightingPush::zeroed()
         };
         if let Some(cells) = resources {
-            cells.bind(*self, &mut pc, &mut buffers);
+            cells.bind(*self, &mut pc, &mut io.buffers);
         }
         if pc.previous_colors != 0 {
-            buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
+            io.buffers
+                .push((rdg.track_buffer(fb.world_light_grid.handle), Read));
         }
         if !matches!(self, Visibility) {
-            pc.exposure = env.read_exposure(rdg, &mut buffers)?;
+            pc.exposure = env.read_exposure(rdg, &mut io.buffers)?;
         }
-        let pipes = crate::pipelines::DirectPipelines::get(env)?;
-        let groups = [w.div_ceil(8), h.div_ceil(8), 1];
         let (label, pipeline, size) = match self {
-            Generate => (
-                "MegaLightsGenerate",
-                pipes.mega_generate,
-                DispatchSize::Groups([w.div_ceil(8 * stride), h.div_ceil(8 * stride), 1]),
-            ),
-            Visibility => (
-                "MegaLightsVisibility",
-                if tlas != 0 {
-                    pipes.mega_visibility_rt
-                } else {
-                    pipes.mega_visibility
-                },
-                DispatchSize::indirect(resources.context("missing visibility dispatch")?.queue.id),
-            ),
-            Shade => {
-                let sky_res = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
-                let gtao_filtered = bb.require_slot::<engine_render_core::GtaoSlot>()?.filtered;
-                images.extend([
-                    RdgImageAccess::all(gtao_filtered, ShaderSampledRead),
-                    RdgImageAccess::all(sky_res.prefilter, ShaderSampledRead),
-                    RdgImageAccess::all(bb.raw_direct, ComputeStorageWrite),
-                    RdgImageAccess::all(bb.raw_indirect, ComputeStorageWrite),
-                ]);
-                env.read_clouds(bb, &mut images);
-                buffers.push((rdg.track_buffer(fb.atmosphere_buf.handle), Read));
-                buffers.push((sky_res.sky_sh_id, Read));
-                let mut shadow = 0;
-                if let Some(&FilteredShadow(filtered)) = bb.slot::<FilteredShadow>() {
-                    buffers.push((filtered.id, Read));
-                    pc.filtered_shadow = filtered.address;
-                } else if env.config.shadows_enabled() {
-                    images.push(RdgImageAccess::all(bb.shadow_mask, ShaderSampledRead));
-                    shadow = rdg.image_info(bb.shadow_mask).sampled_slot;
-                }
-                let sky =
-                    env.transient_buffer_typed(rdg, engine_render_core::buf::SKY_SPECULAR, pixels)?;
-                buffers.push((sky.id, Write));
-                bb.insert_slot::<SkySpecular>(SkySpecular(sky));
-                pc.environment = sky.address;
-                if env.has_demand::<engine_render_core::demand::DiffuseExitanceDemand>() {
-                    let diffuse = env.transient_buffer_typed(
-                        rdg,
-                        engine_render_core::buf::DIFFUSE_EXITANCE,
-                        pixels,
-                    )?;
-                    buffers.push((diffuse.id, Write));
-                    bb.insert_slot::<DiffuseExitance>(DiffuseExitance(diffuse));
-                    pc.work = diffuse.address;
-                }
-                let history = match resources {
-                    Some(cells) => cells.colors,
-                    None => direct_history(env, rdg)?,
-                };
-                if let Some(history) = history {
-                    let samples = env.transient_buffer_typed(
-                        rdg,
-                        engine_render_core::buf::STOCHASTIC_DIRECT,
-                        pixels,
-                    )?;
-                    buffers.push((samples.id, Write));
-                    pc.direct_samples = samples.address;
-                    bb.insert_slot::<DirectSamples>(DirectSamples {
-                        samples,
-                        history,
-                        stride,
-                    });
-                }
-                pc.shadow_ao = slots(shadow, rdg.image_info(gtao_filtered).sampled_slot);
-                pc.sky_brdf = slots(
-                    rdg.image_info(sky_res.prefilter).sampled_slot,
-                    scene.shared.lighting_luts.brdf,
-                );
-                pc.outputs = slots(
-                    rdg.image_info(bb.raw_direct).storage_slot,
-                    rdg.image_info(bb.raw_indirect).storage_slot,
-                );
+            Generate => {
+                let pipes = crate::pipelines::DirectPipelines::get(env)?;
                 (
-                    if sampled {
-                        "MegaLightsDirect"
-                    } else {
-                        "ClusteredDirect"
-                    },
-                    if tlas != 0 {
-                        pipes.lighting_rt
-                    } else {
-                        pipes.lighting_direct
-                    },
-                    DispatchSize::Groups(groups),
+                    "MegaLightsGenerate",
+                    pipes.mega_generate,
+                    DispatchSize::Groups([w.div_ceil(8 * stride), h.div_ceil(8 * stride), 1]),
                 )
             }
+            Visibility => {
+                let pipes = crate::pipelines::DirectPipelines::get(env)?;
+                (
+                    "MegaLightsVisibility",
+                    if tlas != 0 {
+                        pipes.mega_visibility_rt
+                    } else {
+                        pipes.mega_visibility
+                    },
+                    DispatchSize::indirect(
+                        resources.context("missing visibility dispatch")?.queue.id,
+                    ),
+                )
+            }
+            Shade => bind_shade(env, rdg, bb, resources, &mut pc, &mut io)?,
         };
         let command = size.command(pipeline, &pc, tlas != 0);
         let queue = if matches!(self, Generate | Visibility) {
@@ -393,7 +423,7 @@ impl RenderSystem for DirectLighting {
         } else {
             RdgQueue::Graphics
         };
-        rdg.add_system(label, queue, images, buffers, command, false);
+        rdg.add_system(label, queue, io.images, io.buffers, command, false);
         Ok(())
     }
 }
@@ -427,11 +457,11 @@ impl RenderSystem for FilterLightVisibility {
             hashes: history,
             ..
         } = *bb.require_slot::<LightProposals>()?;
-        let scene = env.gpu_scene;
-        let t = &scene.viewport.targets;
-        let camera = rdg.track_buffer(env.frame_buffers().camera_buf.handle);
+        let t = &env.gpu_scene.viewport.targets;
+        let fb = env.frame_buffers();
+        let camera = rdg.track_buffer(fb.camera_buf.handle);
         let pc = FilterLightVisibilityPush {
-            camera: env.frame_buffers().camera_buf.device_address,
+            camera: fb.camera_buf.device_address,
             votes: raw.address,
             history: history.current.address,
         };

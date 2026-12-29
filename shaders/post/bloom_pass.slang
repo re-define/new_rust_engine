@@ -13,8 +13,6 @@ struct BloomPush {
     uint dst_slot;
     uint dst_w;
     uint dst_h;
-    float inv_src_w;
-    float inv_src_h;
     float threshold;
     float knee;
     float blend_weight;

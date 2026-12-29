@@ -5,21 +5,34 @@ mod particles;
 mod pipelines;
 mod reflections;
 mod schedule;
+mod transmission;
+
 pub use schedule::{
     add_atmosphere, add_particle_systems, add_reflection_trace, add_surface_composition,
 };
-mod transmission;
+
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
-use niagara::NiagaraStage;
-use particles::{ParticleStage, WorldScatter};
 use pipelines::SkyEffectsPipelines;
-use reflections::Reflections;
-use transmission::Transmission;
+
+/// Common surface-query receiver buffers (`camera`, `vis64`, `surface`) shared by
+/// reflection and transmission compute kernels.
+pub(crate) fn surface_read_buffers(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+) -> [(RdgBufferId, RdgBufferUsage); 3] {
+    let targets = &env.gpu_scene.viewport.targets;
+    [
+        env.frame_buffers().camera_buf.handle,
+        targets.vis64_buf.handle,
+        targets.surface_buf.handle,
+    ]
+    .map(|handle| (rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead))
+}
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -51,29 +64,19 @@ impl RenderSystem for Atmosphere {
         let res_id = bb.resolved_lighting;
         let hdr_id = bb.hdr_color;
         let sky = engine_render_core::SkyState::bind_frame(env.gpu_scene, rdg, bb)?;
-        let sv_id = sky.view;
-        let aer_id = sky.aerial;
-
         let fb = env.frame_buffers();
-        let cam_bda = fb.camera_buf.device_address;
-        let atmo_bda = fb.atmosphere_buf.device_address;
-        let styl_bda = fb.stylized_buf.device_address;
-        let w = env.gpu_scene.viewport.targets.width;
-        let h = env.gpu_scene.viewport.targets.height;
+        let targets = &env.gpu_scene.viewport.targets;
+        let (w, h) = (targets.width, targets.height);
         let pipes = SkyEffectsPipelines::get(env)?;
 
-        let vis64_buf = rdg.track_buffer(env.gpu_scene.viewport.targets.vis64_buf.handle);
-        let camera = rdg.track_buffer(fb.camera_buf.handle);
-        let atmosphere = rdg.track_buffer(fb.atmosphere_buf.handle);
-        let styl_buf = rdg.track_buffer(fb.stylized_buf.handle);
         let pc = EffectsPush {
-            camera_bda: cam_bda,
-            vis64_bda: env.gpu_scene.viewport.targets.vis64_buf.device_address,
-            atmosphere_bda: atmo_bda,
-            stylized_bda: styl_bda,
+            camera_bda: fb.camera_buf.device_address,
+            vis64_bda: targets.vis64_buf.device_address,
+            atmosphere_bda: fb.atmosphere_buf.device_address,
+            stylized_bda: fb.stylized_buf.device_address,
             resolved_lighting_slot: rdg.image_info(res_id).sampled_slot,
-            sky_view_slot: rdg.image_info(sv_id).sampled_slot,
-            sky_aerial_slot: rdg.image_info(aer_id).sampled_slot,
+            sky_view_slot: rdg.image_info(sky.view).sampled_slot,
+            sky_aerial_slot: rdg.image_info(sky.aerial).sampled_slot,
             out_hdr_slot: rdg.image_info(hdr_id).storage_slot,
             width: w,
             height: h,
@@ -81,23 +84,27 @@ impl RenderSystem for Atmosphere {
 
         let mut images = vec![
             RdgImageAccess::all(res_id, RdgUsage::ShaderSampledRead),
-            RdgImageAccess::all(sv_id, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(sky.view, RdgUsage::ShaderSampledRead),
             RdgImageAccess::all(hdr_id, RdgUsage::ComputeStorageWrite),
-            RdgImageAccess::all(aer_id, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(sky.aerial, RdgUsage::ShaderSampledRead),
         ];
         env.read_clouds(bb, &mut images);
-        let sh = sky.sky_sh_id;
+        let mut buffers = Vec::with_capacity(5);
+        buffers.extend(
+            [
+                fb.camera_buf.handle,
+                fb.atmosphere_buf.handle,
+                targets.vis64_buf.handle,
+                fb.stylized_buf.handle,
+            ]
+            .map(|handle| (rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead)),
+        );
+        buffers.push((sky.sky_sh_id, RdgBufferUsage::ComputeStorageRead));
         rdg.add_system(
             "AtmosphereComposite",
             RdgQueue::Graphics,
             images,
-            vec![
-                (camera, RdgBufferUsage::ComputeStorageRead),
-                (atmosphere, RdgBufferUsage::ComputeStorageRead),
-                (vis64_buf, RdgBufferUsage::ComputeStorageRead),
-                (sh, RdgBufferUsage::ComputeStorageRead),
-                (styl_buf, RdgBufferUsage::ComputeStorageRead),
-            ],
+            buffers,
             GpuCommand::compute(pipes.sky_effects, &pc, [w.div_ceil(8), h.div_ceil(8), 1]),
             false,
         );

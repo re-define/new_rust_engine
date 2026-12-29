@@ -555,3 +555,13 @@ DisplacedBary computeDisplacedBary(
     out_b.ddy = rayTriIntersectBary(camera_local, pos_pixel_y - camera_local, p0, p1, p2) - out_b.lambda;
     return out_b;
 }
+
+uint4 encodeChildPatch(GpuCamera cam, uint header, SplitPatch sp, TessellatedPatch tp, uint local_item) {
+    uint3 sub_vi = tp.getIndexes(cam, local_item);
+    return uint4(
+        header,
+        encodeBarycentrics(sp.transformBary(tp.getVert(cam, sub_vi.x))),
+        encodeBarycentrics(sp.transformBary(tp.getVert(cam, sub_vi.y))),
+        encodeBarycentrics(sp.transformBary(tp.getVert(cam, sub_vi.z)))
+    );
+}

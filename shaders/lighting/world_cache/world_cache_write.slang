@@ -1,5 +1,4 @@
 #include "sampling/probes.slang"
-#include "sampling/budget.slang"
 
 // A sample carrying an invalid slot can illuminate its predecessor, but
 // cannot enter the world cache. Never wait on another lane's allocator.

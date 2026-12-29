@@ -2,6 +2,30 @@
 use crate::{RayShadows, Vsm};
 use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 
+const DAG_SHADOW_READS: &[&str] = &[
+    prod::View::NAME,
+    prod::ShadowView::NAME,
+    prod::GeometryPages::NAME,
+    prod::VsmMapping::NAME,
+    prod::WantedPages::NAME,
+    prod::Instances::NAME,
+    prod::Materials::NAME,
+    prod::SkinBuffer::NAME,
+];
+
+const CULL_WRITES: &[&str] = &[
+    prod::NodeQueue::NAME,
+    prod::ShadowJobs::NAME,
+    prod::ClusterArgs::NAME,
+    prod::GeometryFeedback::NAME,
+];
+
+const CHECK_WRITES: &[&str] = &[
+    prod::ShadowJobs::NAME,
+    prod::VsmMapping::NAME,
+    prod::ClusterArgs::NAME,
+];
+
 /// Both backends publish ShadowMask. Only the selected backend records work.
 pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
     g.add(
@@ -55,22 +79,11 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
         Vsm::Allocate,
     );
     g.add(
-        S::new("ShadowTraversal")
-            .reads(&[
-                prod::View::NAME,
-                prod::ShadowView::NAME,
-                prod::GeometryPages::NAME,
-                prod::VsmMapping::NAME,
-                prod::WantedPages::NAME,
-                prod::Instances::NAME,
-                prod::Materials::NAME,
-                prod::SkinBuffer::NAME,
-            ])
-            .writes(&[
-                prod::NodeQueue::NAME,
-                prod::Candidates::NAME,
-                prod::ClusterArgs::NAME,
-            ]),
+        S::new("ShadowTraversal").reads(DAG_SHADOW_READS).writes(&[
+            prod::NodeQueue::NAME,
+            prod::Candidates::NAME,
+            prod::ClusterArgs::NAME,
+        ]),
         Vsm::Traverse,
     );
     g.add(
@@ -86,48 +99,18 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
                 prod::Materials::NAME,
                 prod::SkinBuffer::NAME,
             ])
-            .writes(&[
-                prod::NodeQueue::NAME,
-                prod::ShadowJobs::NAME,
-                prod::ClusterArgs::NAME,
-                prod::GeometryFeedback::NAME,
-            ]),
+            .writes(CULL_WRITES),
         Vsm::Cull,
     );
-    g.add(
-        S::new("ShadowCheck").writes(&[
-            prod::ShadowJobs::NAME,
-            prod::VsmMapping::NAME,
-            prod::ClusterArgs::NAME,
-        ]),
-        Vsm::Check,
-    );
+    g.add(S::new("ShadowCheck").writes(CHECK_WRITES), Vsm::Check);
     g.add(
         S::new("ShadowRetry")
-            .reads(&[
-                prod::View::NAME,
-                prod::ShadowView::NAME,
-                prod::GeometryPages::NAME,
-                prod::VsmMapping::NAME,
-                prod::WantedPages::NAME,
-                prod::Instances::NAME,
-                prod::Materials::NAME,
-                prod::SkinBuffer::NAME,
-            ])
-            .writes(&[
-                prod::NodeQueue::NAME,
-                prod::ShadowJobs::NAME,
-                prod::ClusterArgs::NAME,
-                prod::GeometryFeedback::NAME,
-            ]),
+            .reads(DAG_SHADOW_READS)
+            .writes(CULL_WRITES),
         Vsm::Retry,
     );
     g.add(
-        S::new("ShadowCheckRetry").writes(&[
-            prod::ShadowJobs::NAME,
-            prod::VsmMapping::NAME,
-            prod::ClusterArgs::NAME,
-        ]),
+        S::new("ShadowCheckRetry").writes(CHECK_WRITES),
         Vsm::CheckRetry,
     );
     g.add(
