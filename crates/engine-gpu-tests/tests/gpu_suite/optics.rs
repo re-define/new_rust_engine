@@ -810,6 +810,27 @@ fn reflection_replaces_sky_even_for_an_offscreen_black_wall() -> Result<()> {
     assert!(red[0] > blue[0] + 60. && blue[2] > red[2] + 60.);
     assert!(black[2] + 5. < sky[2]);
     assert!((0..3).all(|i| (sky[i] - screen[i]).abs() < 2. && (sky[i] - miss[i]).abs() < 2.));
+
+    // A completely black dielectric still has a specular lobe. Mistaking the
+    // albedo buffer for the BRDF LUT drops the entire receiver in classification.
+    e.render_config.enable_taa = false;
+    e.render_config.options.rays = SecondaryRays::Auto;
+    assets.insert_with_id(
+        mirror.id,
+        MaterialAsset {
+            roughness: 0.09,
+            ..wall([0.; 3])
+        },
+    );
+    assets.insert_with_id(animated.id, wall([32., 0., 0.]));
+    let hybrid = capture(&mut e, &cam, phase, 10)?;
+    e.render_config.options.reflections = SurfaceMode::Screen;
+    let ssr = capture(&mut e, &cam, phase, 10)?;
+    println!("Black dielectric, offscreen red emitter: auto {hybrid:?}, screen {ssr:?}");
+    assert!(
+        hybrid[0] > ssr[0] + 60.,
+        "black dielectric {hybrid:?} vs {ssr:?}"
+    );
     Ok(())
 }
 

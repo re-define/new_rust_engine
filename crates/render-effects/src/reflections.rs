@@ -43,6 +43,28 @@ engine_render_core::assert_push_abi!(Push =>
     crate::pipelines::shaders::REFLECTIONS_RT_SHADE_COMP_PUSH_BYTES,
 );
 
+impl Push {
+    // Both passes call loadReflSurface, including its BRDF energy test.
+    // Classification runs before sky prefiltering and only uses the low half of luts.
+    fn surface(
+        env: &RenderContext,
+        rdg: &GpuSystemGraph,
+        bb: &RenderBlackboard,
+        sky_slot: u32,
+    ) -> Self {
+        let scene = env.gpu_scene;
+        let targets = &scene.viewport.targets;
+        Self {
+            camera: env.frame_buffers().camera_buf.device_address,
+            visibility: targets.vis64_buf.device_address,
+            gbuf: bb.gbuffer_slots(rdg),
+            luts: engine_render_core::pack_u16_pair(scene.shared.lighting_luts.brdf, sky_slot),
+            width_height: engine_render_core::pack_u16_pair(targets.width, targets.height),
+            ..Self::zeroed()
+        }
+    }
+}
+
 pub(crate) enum Reflections {
     Classify,
     Trace,
@@ -118,14 +140,10 @@ fn classify(
         16 + pixels * engine_render_core::layout::lighting_stride::REFL_PENDING_HIT,
     )?;
     let pc = Push {
-        camera: frame.camera_buf.device_address,
-        visibility: targets.vis64_buf.device_address,
         signal: signal.address,
         work: work.address,
         hits: hits.address,
-        gbuf: bb.gbuffer_slots(rdg),
-        width_height: engine_render_core::pack_u16_pair(w, h),
-        ..Push::zeroed()
+        ..Push::surface(env, rdg, bb, 0)
     };
     env.reset_indirect_queues(
         rdg,
@@ -235,13 +253,10 @@ fn trace(
         };
     let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
     let sky_slot = rdg.image_info(sky.prefilter).sampled_slot;
-    let brdf_slot = scene.shared.lighting_luts.brdf;
     let motion_slot = rdg.image_info(bb.motion_vectors).sampled_slot;
     let pc = Push {
         directional: directional.map_or(0, |b| b.address),
         cache: cache.map_or(0, |c| c.address),
-        camera: frame.camera_buf.device_address,
-        visibility: targets.vis64_buf.device_address,
         environment: env_specular.address,
         signal: signal.address,
         tlas,
@@ -249,14 +264,9 @@ fn trace(
         sky_sh: sky.sky_sh_bda,
         previous: paths.map_or(0, |p| p.previous_address()),
         current: paths.map_or(0, |p| p.current.address),
-        work: 0,
-        hits: 0,
         lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
-        gbuf: bb.gbuffer_slots(rdg),
-        luts: engine_render_core::pack_u16_pair(brdf_slot, sky_slot),
-        temporal: 0,
         output_motion: engine_render_core::pack_u16_pair(0, motion_slot),
-        width_height: engine_render_core::pack_u16_pair(w, h),
+        ..Push::surface(env, rdg, bb, sky_slot)
     };
 
     if let Some(work) = work_state {

@@ -83,6 +83,10 @@ Niagara 管线对象按设备共享，粒子池和上一帧相机位置保存在
 $$\text{cdf} = 0.75\,u_y, \qquad r_{\text{slope}} = \frac{\text{cdf}}{1 - \text{cdf}}$$
 重采样胜出的相位坐标 $\mathbf{u}^*$ 被重新映射回**当前接收像素**自身的局部切线镜面标架再评估 BRDF 权重；最终 `ReflectionComposite` 仅替换被遮挡的天空高光差量 $\mathbf{c} \leftarrow \mathbf{c} + w_{\text{conf}}(\mathbf{L}_{\text{hit}} - \mathbf{L}_{\text{sky\_spec}})$。
 
+#### 反射分类与查询顺序
+
+[分类与追踪](../../crates/render-effects/src/reflections.rs)共用 `Push::surface` 绑定相机、可见性、GBuffer、分辨率和 BRDF 查找表。两阶段都用 `loadReflSurface` 计算能量，`luts` 低 16 位必须是当前设备的 BRDF 槽。分类时高 16 位留零，追踪时写入预滤波天空槽。这样分类可与直接光并行，暗色表面也能按真实镜面响应入队。
+
 #### 粗糙反射的预算与天空高光替换
 
 `shaders/core/bsdf.slang` 的 `traceWeight` 同时供反射分类、命中着色和世界缓存方向提议使用。按材质的感知粗糙度 $r$ 计算 GGX 宽度 $\alpha=r^2$，每个波瓣分别使用
