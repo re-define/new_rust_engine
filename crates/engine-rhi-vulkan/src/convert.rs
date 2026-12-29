@@ -34,15 +34,6 @@ pub(crate) fn from_vk_image_view(h: vk::ImageView) -> ImageViewHandle {
 }
 
 #[inline]
-pub(crate) fn vk_sampler(h: SamplerHandle) -> vk::Sampler {
-    vk::Sampler::from_raw(h.as_raw())
-}
-#[inline]
-pub(crate) fn from_vk_sampler(h: vk::Sampler) -> SamplerHandle {
-    SamplerHandle::from_raw(h.as_raw())
-}
-
-#[inline]
 pub(crate) fn vk_pipeline(h: PipelineHandle) -> vk::Pipeline {
     vk::Pipeline::from_raw(h.as_raw())
 }
@@ -476,7 +467,7 @@ pub(crate) fn vk_sample_count(samples: SampleCount) -> vk::SampleCountFlags {
 }
 
 #[inline]
-pub(crate) fn vk_blend_factor(f: BlendFactor) -> vk::BlendFactor {
+fn vk_blend_factor(f: BlendFactor) -> vk::BlendFactor {
     match f {
         BlendFactor::Zero => vk::BlendFactor::ZERO,
         BlendFactor::One => vk::BlendFactor::ONE,
@@ -492,7 +483,7 @@ pub(crate) fn vk_blend_factor(f: BlendFactor) -> vk::BlendFactor {
 }
 
 #[inline]
-pub(crate) fn vk_blend_op(op: BlendOp) -> vk::BlendOp {
+fn vk_blend_op(op: BlendOp) -> vk::BlendOp {
     match op {
         BlendOp::Add => vk::BlendOp::ADD,
         BlendOp::Subtract => vk::BlendOp::SUBTRACT,

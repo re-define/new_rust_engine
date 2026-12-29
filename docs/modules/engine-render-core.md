@@ -43,20 +43,20 @@ crates/engine-render-core/
     ├── dispatch.rs              # dispatch_groups / dispatch_64，供光照和 HUD 共用的二维派发
     ├── history.rs & signals.rs  # 时域历史、跨特性信号与天空/曝光资源
     ├── blackboard.rs            # RenderBlackboard 帧内 RDG 句柄交换板与 TypeId 扩展槽
-    ├── context.rs               # RenderSystem 三阶段契约、RenderRequests、不透明 SecondaryRenderEncoder 与 RenderContext
+    ├── context.rs & context/    # RenderSystem 三阶段契约、RenderRequests、不透明 SecondaryRenderEncoder (secondary.rs)、类型化缓冲辅助 (buffers.rs) 与 RenderContext
     ├── pipeline_registry.rs     # PipelineRegistry (RhiPipelineBuilder + WorkerPool LPT 并行编译 + .vkcache) 与 FeatureStorage
     ├── systems/                 # RenderSystemGraph 拓扑执行、cached_lifetimes 缓存与多视口解耦 (mod.rs, world_tick.rs, record.rs, lifetimes.rs, output.rs, parallel.rs, stats.rs)
     ├── viewport.rs              # RenderViewport 与视口隔离 FeatureStorage
     ├── reconstruction.rs & reconstruction/ # 重建会话、输入图像与提供方路由
     ├── streaming.rs             # GpuStreamStats、几何页容量与传输统计
     ├── optics_tests.rs          # 真机 Slang 光学契约和 SVT 键一致性测试
-    ├── lighting_luts/           # STBN 8-帧分层模拟退火蓝噪声、Karis Split-Sum BRDF 与 Heitz 逆 LTC 表
+    ├── lighting_luts.rs & lighting_luts/ # STBN 8-帧分层模拟退火蓝噪声、Karis Split-Sum BRDF 与 Heitz 逆 LTC 表
     ├── tessellation/            # 560+120 规范三角形非等边欧氏嵌入重网格化与 snap_at_edges 无裂缝查表器 (mod.rs, table.rs, remesh.rs, tests.rs)
     ├── snapshot.rs & snapshot/  # GPU 侧材质编码 encode_material_gpu、ShadowView 阴影投影基、CameraPacket 与编译期 ABI 断言（重导出 engine-render-api::snapshot 数据模型）
-    ├── gpu_scene.rs & gpu_scene/ # 四层 GpuSceneCache (upload.rs, device_ops.rs, sync/{mod,batches,static_blocks,finalize}.rs, transient_pools/{mod,images,buffers}.rs)、双端 131,072 持久实例池、增量空间哈希、帧缓冲与瞬态堆池
+    ├── gpu_scene.rs & gpu_scene/ # 四层 GpuSceneCache (init.rs, upload.rs, device_ops.rs, targets.rs, targets/descriptors.rs, sync/{mod,batches,static_blocks,finalize}.rs, transient_pools/{mod,images,buffers}.rs)、双端 131,072 持久实例池 (instances/tests.rs)、增量空间哈希 (spatial_culling/tests.rs)、帧缓冲与瞬态堆池
     ├── ray_scene.rs & ray_scene/ # 共享 PersistentRayPool (persistent/{mod,static_sync,gpu_ops,tests}.rs, PTLAS 128 m 空间分区 cs_ptlas_emit + KHR TLAS cs_compact_tlas 压紧)、mega_frame/{mod,collect,submit}.rs 单帧 MegaGeometry 编排、dag_blas/{mod,slab,record}.rs (3 档 CLOD Cluster-BLAS)、deformed_mega/{mod,buffers,record}.rs (统一蒙皮/风场 MegaGeometry) 与 KHR 静态/动态 BLAS 池 (khr_blas/{mod,frame,draws,dynamic,tests}.rs)
-    ├── geometry_streaming.rs & geometry_streaming/ # .ndag v13 固定偏移共享 64 KiB RootPage 子分配 (shared_root.rs)、Per-Page NV CLAS 与蒙皮模板紧缩池 (clas_pool/{mod,arena,record}.rs)、体素树粗三角保底常驻切面、投射误差前瞻预取 (hints.rs)、资产注册管理 (assets.rs)、异步解码与原子 FixupChunk 水密割集更新
-    └── virtual_texture/         # SVT 8 步时间渐进页表编码 + RVT 3 层地形虚拟纹理 8 帧脏页旋转与图章管理
+    ├── geometry_streaming.rs & geometry_streaming/ # .ndag v13 固定偏移共享 64 KiB RootPage 子分配 (shared_root.rs)、Per-Page NV CLAS 与蒙皮模板紧缩池 (clas_pool/{mod,arena,record,compact}.rs)、体素树粗三角保底常驻切面 (assets/voxel_fallback.rs)、投射误差前瞻预取 (hints.rs)、资产注册管理 (assets.rs)、异步解码与原子 FixupChunk 水密割集更新
+    └── virtual_texture.rs & virtual_texture/ # SVT 8 步时间渐进页表编码 (registry.rs, upload.rs) + RVT 3 层地形虚拟纹理 8 帧脏页旋转与图章管理 (rvt_gpu.rs, rvt_gpu/resources.rs)
 ```
 
 ---

@@ -20,14 +20,22 @@ fn empty_batch(
     }
 }
 
-#[test]
-fn prepare_submission_preserves_independent_transfer_join_when_graphics_waits_only_compute() {
-    let mut packet = RhiFramePacket {
+fn frame_packet(frame_index: u64, batches: Vec<RhiSubmitBatch>) -> RhiFramePacket {
+    RhiFramePacket {
         resources: None,
-        frame_index: 1,
+        frame_index,
         transfer_copies: Vec::new(),
         image_copies: Vec::new(),
-        batches: vec![
+        batches,
+        present_blit_src: None,
+    }
+}
+
+#[test]
+fn prepare_submission_preserves_independent_transfer_join_when_graphics_waits_only_compute() {
+    let mut packet = frame_packet(
+        1,
+        vec![
             empty_batch(RhiQueueKind::Transfer, vec![], false),
             empty_batch(RhiQueueKind::AsyncCompute, vec![], true),
             empty_batch(
@@ -36,8 +44,7 @@ fn prepare_submission_preserves_independent_transfer_join_when_graphics_waits_on
                 false,
             ),
         ],
-        present_blit_src: None,
-    };
+    );
     packet.prepare_submission().unwrap();
     assert!(packet.batches[0].needs_signal);
     assert!(
@@ -51,12 +58,9 @@ fn prepare_submission_preserves_independent_transfer_join_when_graphics_waits_on
 
 #[test]
 fn prepare_submission_elides_transfer_join_when_transitively_covered_by_compute() {
-    let mut packet = RhiFramePacket {
-        resources: None,
-        frame_index: 2,
-        transfer_copies: Vec::new(),
-        image_copies: Vec::new(),
-        batches: vec![
+    let mut packet = frame_packet(
+        2,
+        vec![
             empty_batch(RhiQueueKind::Transfer, vec![], true),
             empty_batch(
                 RhiQueueKind::AsyncCompute,
@@ -69,8 +73,7 @@ fn prepare_submission_elides_transfer_join_when_transitively_covered_by_compute(
                 false,
             ),
         ],
-        present_blit_src: None,
-    };
+    );
     packet.prepare_submission().unwrap();
     assert_eq!(packet.batches[2].wait_batches.len(), 1);
     assert_eq!(packet.batches[2].wait_batches[0].0, 1);
@@ -79,20 +82,16 @@ fn prepare_submission_elides_transfer_join_when_transitively_covered_by_compute(
 #[test]
 fn join_accounts_for_late_work_and_dependencies_of_an_earlier_fifo_batch() {
     use RhiQueueKind::*;
-    let mut packet = RhiFramePacket {
-        resources: None,
-        frame_index: 1,
-        transfer_copies: vec![],
-        image_copies: vec![],
-        batches: vec![
+    let mut packet = frame_packet(
+        1,
+        vec![
             empty_batch(Transfer, vec![], true),
             empty_batch(AsyncCompute, vec![(0, StageFlags::ALL_COMMANDS)], false),
             empty_batch(AsyncCompute, vec![], true),
             empty_batch(Graphics, vec![(2, StageFlags::ALL_COMMANDS)], false),
             empty_batch(AsyncCompute, vec![], false),
         ],
-        present_blit_src: None,
-    };
+    );
     packet.prepare_submission().unwrap();
     assert_eq!(
         packet.batches[5].wait_batches,

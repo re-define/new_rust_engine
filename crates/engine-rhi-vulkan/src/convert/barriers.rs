@@ -31,31 +31,26 @@ pub(crate) fn build_vk_barriers_with_stats(
     let mut g_src_access = vk::AccessFlags2::NONE;
     let mut g_dst_stage = vk::PipelineStageFlags2::NONE;
     let mut g_dst_access = vk::AccessFlags2::NONE;
+    let mut merge_global = |src_stage, src_access, dst_stage, dst_access| {
+        has_global = true;
+        g_src_stage |= vk_stage_flags(src_stage);
+        g_src_access |= vk_access_flags(src_access);
+        g_dst_stage |= vk_stage_flags(dst_stage);
+        g_dst_access |= vk_access_flags(dst_access);
+    };
 
     for b in &plan.memory_barriers {
-        has_global = true;
-        g_src_stage |= vk_stage_flags(b.src_stage);
-        g_src_access |= vk_access_flags(b.src_access);
-        g_dst_stage |= vk_stage_flags(b.dst_stage);
-        g_dst_access |= vk_access_flags(b.dst_access);
+        merge_global(b.src_stage, b.src_access, b.dst_stage, b.dst_access);
     }
 
     for b in &plan.buffer_barriers {
-        has_global = true;
-        g_src_stage |= vk_stage_flags(b.src_stage);
-        g_src_access |= vk_access_flags(b.src_access);
-        g_dst_stage |= vk_stage_flags(b.dst_stage);
-        g_dst_access |= vk_access_flags(b.dst_access);
+        merge_global(b.src_stage, b.src_access, b.dst_stage, b.dst_access);
     }
 
     let mut img_barriers = Vec::with_capacity(plan.image_barriers.len());
     for b in &plan.image_barriers {
         if b.old_layout == b.new_layout {
-            has_global = true;
-            g_src_stage |= vk_stage_flags(b.src_stage);
-            g_src_access |= vk_access_flags(b.src_access);
-            g_dst_stage |= vk_stage_flags(b.dst_stage);
-            g_dst_access |= vk_access_flags(b.dst_access);
+            merge_global(b.src_stage, b.src_access, b.dst_stage, b.dst_access);
         } else {
             img_barriers.push(
                 vk::ImageMemoryBarrier2::default()

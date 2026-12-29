@@ -98,12 +98,14 @@ impl RayScene {
         let prepared_gpu = self.persistent.flush_to_gpu(
             d,
             rdg,
-            frame_slot,
-            input.update_pipes,
-            static_topology_changed,
-            None,
-            None,
-            cam_in_origin,
+            crate::ray_scene::persistent::FlushInput {
+                frame_slot,
+                pipelines: input.update_pipes,
+                force_rebuild: static_topology_changed,
+                asset_blas_table: None,
+                deform_blas_table: None,
+                cam_in_origin,
+            },
         )?;
         self.bindings = prepared_gpu.bindings_bda;
         self.fixed_opaque = prepared_gpu.fixed_opaque;

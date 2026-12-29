@@ -513,8 +513,8 @@ fn probe_ptlas_sizes(device: &VulkanDevice, ext: &PtlasDevice) -> Result<()> {
         let (storage, scratch) = ext.build_sizes(device, cfg)?;
         println!(
             "PTLAS {cfg:?} storage={:.2} MiB scratch={:.2} MiB",
-            storage as f64 / (1024.0 * 1024.0),
-            scratch as f64 / (1024.0 * 1024.0),
+            engine_telemetry::mib(storage),
+            engine_telemetry::mib(scratch),
         );
     }
     Ok(())

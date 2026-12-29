@@ -4,7 +4,7 @@
 use super::{RenderFrame, RenderSystemGraph, Step, WorldTickState, lifetimes, output, parallel};
 use crate::{RdgCompileReport, RenderBlackboard};
 use anyhow::{Context, Result, ensure};
-use engine_rhi::{RayTracingBackend, RhiFramePacket};
+use engine_rhi::RhiFramePacket;
 use std::time::Instant;
 
 impl RenderSystemGraph {
@@ -216,31 +216,12 @@ impl RenderSystemGraph {
             .load(std::sync::atomic::Ordering::Relaxed)
             + 1;
         let lifetime_plan = self.cached_lifetime_plan(&plan.order, effective.rdg.extend_lifetimes);
-        let device = &frame.gpu_scene.shared.device;
-        let mut gpu = std::mem::take(
-            frame
-                .gpu_scene
-                .slots
-                .rdg_scratch
-                .get_mut()
-                .expect("rdg_scratch mutex poisoned"),
+        let gpu = self.prepare_rdg_graph(
+            frame.gpu_scene,
+            &plan.order,
+            frame.snapshot.time.frame_id,
+            effective.rdg,
         );
-        gpu.reset();
-        gpu.set_group_order(plan.order.iter().map(|&idx| self.graph.specs()[idx].name));
-        gpu.validate_resources(
-            device
-                .validation
-                .frame(
-                    frame.snapshot.time.frame_id,
-                    frame.gpu_scene.shared.bindless.set,
-                )
-                .map(|f| f as Box<dyn engine_rhi::ResourceAuditFrame>),
-        );
-        let mut rdg_debug = effective.rdg;
-        rdg_debug.enable_async_compute &= device.queues.has_dedicated_compute;
-        rdg_debug.enable_compute_ray_query &= device.supports_ray_queries();
-        rdg_debug.enable_transfer_queue &= device.queues.has_dedicated_transfer;
-        gpu.set_debug_config(rdg_debug);
         frame
             .gpu_scene
             .write_view(slot, frame.snapshot, &effective, rays, &demands)?;

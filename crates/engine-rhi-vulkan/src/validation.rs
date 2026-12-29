@@ -1,5 +1,6 @@
 //! Optional device-local lifetime ledger. IDs are monotonically allocated
 //! generations. A recycled Vulkan handle or descriptor never inherits an ID.
+mod audit;
 mod frame;
 mod images;
 pub use frame::{ResourceFrame, ResourceSite};

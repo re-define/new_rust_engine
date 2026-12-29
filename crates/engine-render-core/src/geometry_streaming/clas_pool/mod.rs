@@ -11,7 +11,10 @@
 //!   RDG cursor initialization, 2-frame delayed readback, and strict `N - 2` deferred retirement.
 
 mod arena;
+mod compact;
 mod record;
+
+pub(crate) use record::ClasSyncInput;
 
 use arena::CompactArena;
 use bytemuck::{Pod, Zeroable};
@@ -26,8 +29,6 @@ pub(super) const MAX_CLAS_BATCH: usize = 2_048;
 pub(super) const MAX_TPL_BATCH: usize = 1_024;
 /// Worst-case packed 3-byte u8 indices per cluster (`128 tris -> 32 quads * 12 B = 384 B`).
 pub(super) const MAX_IDX_BYTES_PER_CLUSTER: u64 = 384;
-pub(super) const MAX_MESHLET_VERTS_U32: u32 = engine_gpu_abi::dag_limits::MAX_MESHLET_VERTS as u32;
-pub(super) const MAX_MESHLET_TRIS_U32: u32 = engine_gpu_abi::dag_limits::MAX_MESHLET_TRIS as u32;
 
 /// Lifecycle event emitted by `GeometryStreamingSystem` for `ClasPagePool`.
 #[derive(Clone, Copy, Debug)]

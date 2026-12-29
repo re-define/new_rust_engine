@@ -19,20 +19,26 @@
 
 ```text
 crates/engine-rdg/src/
-├── lib.rs          # GpuSystemGraph (线性竞技场 pass_images/pass_buffers/image_subresources + reset/compile_in_place) 与公开构建门面
+├── lib.rs          # GpuSystemGraph (线性竞技场 pass_images/pass_buffers/image_subresources + reset/compile_in_place) 与公开门面
+├── builder.rs      # GpuSystemGraph 资源登记、外部输出声明与命令构建器 (add_system*/fill_buffer*/copy_*)
 ├── types.rs        # RdgImageAccess、RdgBufferRange、RdgBufferUsage 与 RdgDebugConfig 等声明式图类型
 ├── command.rs      # GpuCommand、ImageStateTrack、BufferStateTrack、ObservedPassLifetimes 与 RdgCompileReport
-├── plan.rs         # 二维子资源槽 ImageSlotHistory (重叠写者追踪)、字节区间历史 RangedBufferHistory、覆盖感知死 Pass 剔除与生命周期采样
+├── plan.rs         # 覆盖感知死 Pass 剔除、依赖图组装与组锚定生命周期采样
+│   ├── hazards.rs  # 展开子资源槽 Slots、重叠写者追踪 ImageSlotHistory 与字节区间历史 RangedBufferHistory
+│   └── validate.rs # 编译前访问/偏移/拷贝范围校验与图像/缓冲物理别名冲突检查
 ├── batches.rs      # 双趟窗口收紧 + EDF 单调多波次 3 队列 (Graphics/AsyncCompute/Transfer) Fork/Join 调度器
 ├── validation.rs   # 3D 向量时钟等待链因果证明器 verify_waits 与 ResourceAuditFrame 导出
-├── transient.rs    # TransientImageDesc、TransientBufferDesc、TransientLifetimePlan、1D 区间装箱与 PlacedResourceCache
+├── transient.rs    # TransientInterval、TransientImageDesc、TransientBufferDesc、TransientLifetimePlan 与 RdgGanttBar
+│   ├── pack.rs     # 1D 生命周期区间装箱器 pack_transient_intervals、IntervalPackSpec 与 PackedPlacement
+│   └── cache.rs    # 多槽位 PlacedResourceCache 与帧代际垃圾回收
 ├── capture.rs      # RenderGraphCapture, QueueBatch 与 2D 显存别名甘特图诊断快照导出
 ├── lower.rs        # 屏障与指令下降主入口
-│   ├── alias.rs    # 泛型 AliasOccupant<Id>，统一维护图像与缓冲各自堆内的字节区间交接
+│   ├── alias.rs    # 泛型 AliasOccupant<Id> 与物理别名交接屏障，统一维护图像与缓冲各自堆内的字节区间交接
 │   ├── split.rs    # 每批的事件槽、生产者/消费者对、屏障计划和逐 Pass Set/Wait 位掩码
 │   ├── images.rs   # 子资源级布局转换、物理别名交接屏障与调试 Quiet-NaN Clobber 注入
 │   ├── buffers.rs  # 字节子区间级读写屏障、原子重叠免除 WAW 与 Buffer 别名交接
-│   └── finalize.rs # 合并渲染、插入事件、跨队列尾声局部缓冲刷新与最终输出布局
+│   ├── finalize.rs # 指令下降、事件插槽拼接与 MergeRenderPasses 动态渲染融合
+│   └── epilogue.rs # 跨队列尾声图像/局部缓冲刷新与帧尾外部输出最终布局转换
 └── tests/          # 按主题拆分的图编译/多队列调度/别名装箱/诊断单元测试 (mod.rs, async_queues.rs, barriers.rs, culling.rs, transient.rs)
 ```
 
@@ -62,7 +68,7 @@ crates/engine-rdg/src/
 - **抗漂移组锚定逻辑刻度**：每个高层 `RenderSystem` 绑定固定 `group_ordinal`，子 Pass 刻度编码为 $\text{tick} = \text{group\_ordinal} \times 256 + \min(\text{sub\_pass}, 255)$（系统级回退 `product_intervals` 同属 256-tick 坐标系 `[pos*256, pos*256+255]`）；跨异步波次的资源自动拓宽生命周期以包络完整 Graphics $[\text{fork\_tick}, \text{join\_tick}]$ 窗口。`PlacedResourceCache<K, V>` 采用每键多槽位桶 `HashMap<K, Vec<(V, u64)>>`，防止共享同一物理偏移 `(extent, format, usage, heap_id, byte_start)` 的多个不交叠瞬态资源在 `repack()` 释放回缓存时互相覆写触发提前 `Drop`。
 - **最大体积优先 1D 区间装箱（`pack_transient_intervals`）**：在同一物理内存类型桶内按 `(size_bytes DESC, effective_first_tick ASC, index ASC)` 排序，扫描时间有交集的已放置字节区间 $\{[a_k, b_k)\}$，取首个满足 $\operatorname{align\_up}(\text{cursor}, \text{align}_i) + \text{size}_i \le a_k$ 的空隙落位，并在交接处由区间分裂追踪器 `AliasOccupant` 自动注入精确 Alias Handoff 屏障。
 
-### 3.4 阶段 4：Split-Barrier 提升与 `MergeRenderPasses` 动态渲染融合（`lower/split.rs`、`lower/finalize.rs`）
+### 3.4 阶段 4：Split-Barrier 提升、`MergeRenderPasses` 融合与尾声屏障（`lower/split.rs`、`lower/finalize.rs`、`lower/epilogue.rs`）
 
 - **Split-Barrier 自动提升**。同一批内，上次写入的图像需要布局转换且生产者 $p$ 与消费者 $c$ 间距 $c - p \ge 2$ 时，按 $(p,c)$ 分配事件。相同点对的所有图像转换追加到同一份 `BarrierPlan`。每批最多 32 个事件，槽满后仍可向已有点对追加，新点对使用普通屏障。每个 Pass 用两个 32 位掩码记录 Set 与 Wait。编译器为每个槽生成一次 Set 和一次后续 Wait，二者携带相同的屏障，提交前由 `RhiFramePacket::prepare_submission` 校验配对与顺序。
 - **`MergeRenderPasses`**。相邻 `GraphicsSecondary` 共享渲染范围、附件视图和布局，且后继 `LoadOp` 为 `Load | DontCare` 时，编译器检查合并的同步条件。仅图形次级命令收集全部读写句柄。除可消除的同布局附件屏障外，后继屏障涉及的任何资源只要被前缀读过或写过，就禁止上提，避免将先读后写的依赖移到读取之前。合并后将 Set 下沉到渲染范围末尾，遇到 Wait 则结束合并并先发出待处理的 Set。

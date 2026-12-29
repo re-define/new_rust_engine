@@ -1,6 +1,8 @@
 //! Backend-agnostic graphics and compute pipeline descriptors.
 
+use crate::handles::PipelineHandle;
 use crate::types::Format;
+use anyhow::Result;
 use std::ops::{BitOr, BitOrAssign};
 
 /// Legacy two-stage raster source shorthand for depth-only visibility/shadow pipelines.
@@ -383,70 +385,24 @@ impl<'a> ComputePipelineDesc<'a> {
 /// Backend-agnostic graphics and compute pipeline builder passed to `render-*` feature
 /// crates by `PipelineRegistry::compile_graphics_batch`, eliminating direct Vulkan `PipelinePool` exposure.
 pub trait RhiPipelineBuilder {
-    fn compute_desc(
-        &mut self,
-        desc: &ComputePipelineDesc<'_>,
-    ) -> anyhow::Result<crate::PipelineHandle>;
+    fn compute_desc(&mut self, desc: &ComputePipelineDesc<'_>) -> Result<PipelineHandle>;
 
-    fn compute(&mut self, code: &[u8]) -> anyhow::Result<crate::PipelineHandle> {
+    fn compute(&mut self, code: &[u8]) -> Result<PipelineHandle> {
         self.compute_desc(&ComputePipelineDesc::new(code))
     }
 
-    fn graphics(
-        &mut self,
-        desc: &GraphicsPipelineDesc<'_>,
-    ) -> anyhow::Result<crate::PipelineHandle>;
+    fn graphics(&mut self, desc: &GraphicsPipelineDesc<'_>) -> Result<PipelineHandle>;
 
     fn raster(
         &mut self,
         source: RasterSource<'_>,
         fragment: Option<&[u8]>,
         depth_format: Format,
-    ) -> anyhow::Result<crate::PipelineHandle> {
+    ) -> Result<PipelineHandle> {
         self.graphics(&GraphicsPipelineDesc::depth_only(
             source,
             fragment,
             depth_format,
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::encoder::{DeviceCapabilities, RayTracingCapabilities, RayTracingTier};
-
-    #[test]
-    fn ray_tracing_tiers_classify_all_vendor_profiles() {
-        let none = RayTracingCapabilities::default();
-        assert_eq!(none.tier(), RayTracingTier::None);
-        assert!(!none.supports_standard_khr());
-
-        let amd_rdna = RayTracingCapabilities {
-            ray_query: true,
-            acceleration_structure: true,
-            ..Default::default()
-        };
-        assert_eq!(amd_rdna.tier(), RayTracingTier::StandardKhr);
-        assert!(amd_rdna.supports_standard_khr());
-
-        let nv_clas = RayTracingCapabilities {
-            cluster_acceleration: true,
-            ..amd_rdna
-        };
-        assert_eq!(nv_clas.tier(), RayTracingTier::ClusterAccelerated);
-
-        let ser = RayTracingCapabilities {
-            ray_tracing_pipeline: true,
-            invocation_reorder: true,
-            ..nv_clas
-        };
-        assert_eq!(ser.tier(), RayTracingTier::PathTracingSer);
-
-        let caps = DeviceCapabilities {
-            max_push_constants_size: 256,
-            ray_tracing: ser,
-            ..Default::default()
-        };
-        assert_eq!(caps.ray_tracing.tier(), RayTracingTier::PathTracingSer);
     }
 }

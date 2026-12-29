@@ -97,14 +97,6 @@ fn build_khr_surface_data_slices(
     Ok(surface_data)
 }
 
-fn build_khr_surface_data(
-    d: &Arc<VulkanDevice>,
-    blas: &KhrBlas,
-    mesh: &MeshAsset,
-) -> Result<GpuBuffer> {
-    build_khr_surface_data_slices(d, blas, &mesh.normals, &mesh.uvs, mesh.positions.len())
-}
-
 /// Evaluate CPU linear-blend skinning matching GPU `shaders/core/skinning.slang` for KHR dynamic BLAS refit.
 pub(super) fn skin_mesh_positions(mesh: &MeshAsset, palette: &[Mat4], out: &mut Vec<[f32; 3]>) {
     out.clear();
@@ -146,10 +138,48 @@ pub struct KhrBlasPool {
     poses: dynamic::PosePool,
 }
 
+struct StaticMeshSlices<'a> {
+    positions: &'a [[f32; 3]],
+    indices: &'a [u32],
+    normals: &'a [[f32; 3]],
+    uvs: &'a [[f32; 2]],
+}
+
 impl KhrBlasPool {
     #[inline]
     pub(crate) fn has_static(&self, id: AssetId) -> bool {
         self.static_entries.contains_key(&id)
+    }
+
+    fn build_and_insert_static(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        id: AssetId,
+        slices: StaticMeshSlices<'_>,
+        opaque: bool,
+        builds: &mut Vec<AccelerationBuild>,
+    ) -> Result<Option<Blas>> {
+        if slices.positions.is_empty() || slices.indices.len() < 3 {
+            return Ok(None);
+        }
+        let tri_indices = &slices.indices[..(slices.indices.len() / 3) * 3];
+        let (blas, build_cmd) = KhrBlas::build_static(d, slices.positions, tri_indices, opaque)?;
+        let surface_data = build_khr_surface_data_slices(
+            d,
+            &blas,
+            slices.normals,
+            slices.uvs,
+            slices.positions.len(),
+        )?;
+        let handle = Blas {
+            address: blas.address,
+            data: surface_data.device_address,
+        };
+        builds.push(build_cmd);
+        self.static_entries
+            .insert(id, KhrBlasEntry { blas, surface_data });
+        self.static_blas_map.insert(id, handle);
+        Ok(Some(handle))
     }
 
     /// Ensure a static `PREFER_FAST_TRACE` standard KHR BLAS exists for `id`, falling back to
@@ -181,27 +211,18 @@ impl KhrBlasPool {
         let Some(unpacked) = geom.take_khr_root_triangles(aid) else {
             return Ok(None);
         };
-        if unpacked.positions.is_empty() || unpacked.indices.len() < 3 {
-            return Ok(None);
-        }
-        let tri_indices = &unpacked.indices[..(unpacked.indices.len() / 3) * 3];
-        let (blas, build_cmd) = KhrBlas::build_static(d, &unpacked.positions, tri_indices, opaque)?;
-        let surface_data = build_khr_surface_data_slices(
+        self.build_and_insert_static(
             d,
-            &blas,
-            &unpacked.normals,
-            &unpacked.uvs,
-            unpacked.positions.len(),
-        )?;
-        let handle = Blas {
-            address: blas.address,
-            data: surface_data.device_address,
-        };
-        builds.push(build_cmd);
-        self.static_entries
-            .insert(id, KhrBlasEntry { blas, surface_data });
-        self.static_blas_map.insert(id, handle);
-        Ok(Some(handle))
+            id,
+            StaticMeshSlices {
+                positions: &unpacked.positions,
+                indices: &unpacked.indices,
+                normals: &unpacked.normals,
+                uvs: &unpacked.uvs,
+            },
+            opaque,
+            builds,
+        )
     }
 
     /// Ensure a static `PREFER_FAST_TRACE` standard KHR BLAS exists for `(id, mesh)`.
@@ -217,21 +238,18 @@ impl KhrBlasPool {
         if let Some(&handle) = self.static_blas_map.get(&id) {
             return Ok(Some(handle));
         }
-        if mesh.positions.is_empty() || mesh.indices.len() < 3 {
-            return Ok(None);
-        }
-        let tri_indices = &mesh.indices[..(mesh.indices.len() / 3) * 3];
-        let (blas, build_cmd) = KhrBlas::build_static(d, &mesh.positions, tri_indices, opaque)?;
-        let surface_data = build_khr_surface_data(d, &blas, mesh)?;
-        let handle = Blas {
-            address: blas.address,
-            data: surface_data.device_address,
-        };
-        builds.push(build_cmd);
-        self.static_entries
-            .insert(id, KhrBlasEntry { blas, surface_data });
-        self.static_blas_map.insert(id, handle);
-        Ok(Some(handle))
+        self.build_and_insert_static(
+            d,
+            id,
+            StaticMeshSlices {
+                positions: &mesh.positions,
+                indices: &mesh.indices,
+                normals: &mesh.normals,
+                uvs: &mesh.uvs,
+            },
+            opaque,
+            builds,
+        )
     }
 
     /// Release one-shot build scratch buffers for static (`!allow_update`) KHR BLASes after

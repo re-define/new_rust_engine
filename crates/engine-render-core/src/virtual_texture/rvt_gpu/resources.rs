@@ -1,0 +1,287 @@
+//! GPU allocations for Runtime Virtual Texture scratch MRTs and persistent physical atlas volumes.
+
+use crate::layout::rvt::FEEDBACK_SLOT_BASE;
+use crate::virtual_texture::rvt::{GpuRvtVolume, RuntimeVirtualTexture, RvtVolumeDesc};
+use anyhow::Result;
+use engine_assets::SVT_TILE_STRIDE;
+use engine_rhi::{
+    AccessFlags, BarrierPlan, BufferUsage, Format, ImageAspect, ImageBarrierDesc, ImageLayout,
+    ImageUsage, StageFlags,
+};
+use engine_rhi_vulkan::{
+    BindlessHeap, GpuBuffer, GpuImage, MemoryClass, MemoryLocation, VulkanDevice,
+};
+use std::sync::Arc;
+
+/// Shared `136×136` scratch MRT used by `RvtBakeStage` when rasterizing RVT writer meshes
+/// top-down before `cs_rvt_finalize` composites dynamic stamps into persistent physical atlases.
+pub struct RvtScratchTargets {
+    pub color: GpuImage,
+    pub color_sampled_slot: u32,
+    pub normal_rough: GpuImage,
+    pub normal_sampled_slot: u32,
+    pub height: GpuImage,
+    pub height_sampled_slot: u32,
+    pub depth: GpuImage,
+}
+
+impl RvtScratchTargets {
+    pub(super) fn new(device: &Arc<VulkanDevice>, bindless: &BindlessHeap) -> Result<Self> {
+        let dim = SVT_TILE_STRIDE;
+        let make = |name, format, usage, aspect| {
+            GpuImage::new_2d(
+                Arc::clone(device),
+                MemoryClass::Target,
+                name,
+                dim,
+                dim,
+                format,
+                usage,
+                aspect,
+                1,
+            )
+        };
+        let mrt = ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED;
+        let color = make(
+            "RvtScratch_Color",
+            Format::R8G8B8A8Unorm,
+            mrt,
+            ImageAspect::COLOR,
+        )?;
+        let normal_rough = make(
+            "RvtScratch_NormalRough",
+            Format::R8G8B8A8Unorm,
+            mrt,
+            ImageAspect::COLOR,
+        )?;
+        let height = make(
+            "RvtScratch_Height",
+            Format::R16G16B16A16Sfloat,
+            mrt,
+            ImageAspect::COLOR,
+        )?;
+        let depth = make(
+            "RvtScratch_Depth",
+            Format::D32Sfloat,
+            ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+            ImageAspect::DEPTH,
+        )?;
+        let ro = ImageLayout::ShaderReadOnlyOptimal;
+        let color_sampled_slot = bindless.register_sampled_image(color.view, ro);
+        let normal_sampled_slot = bindless.register_sampled_image(normal_rough.view, ro);
+        let height_sampled_slot = bindless.register_sampled_image(height.view, ro);
+        Ok(Self {
+            color,
+            color_sampled_slot,
+            normal_rough,
+            normal_sampled_slot,
+            height,
+            height_sampled_slot,
+            depth,
+        })
+    }
+
+    pub(super) fn retire_slots(&self, bindless: &BindlessHeap, retire_tl: u64) {
+        bindless.retire_sampled_image(self.color_sampled_slot, retire_tl);
+        bindless.retire_sampled_image(self.normal_sampled_slot, retire_tl);
+        bindless.retire_sampled_image(self.height_sampled_slot, retire_tl);
+    }
+}
+
+pub(super) struct RvtGpuVolume {
+    pub(super) desc: RvtVolumeDesc,
+    pub(super) cpu: RuntimeVirtualTexture,
+    pub(super) page_table_buf: GpuBuffer,
+    color_atlas: Option<GpuImage>,
+    color_sampled_slot: u32,
+    pub(super) color_storage_slot: u32,
+    normal_atlas: Option<GpuImage>,
+    normal_sampled_slot: u32,
+    pub(super) normal_storage_slot: u32,
+    height_atlas: Option<GpuImage>,
+    height_sampled_slot: u32,
+    pub(super) height_storage_slot: u32,
+    /// Tracks `SurfacePool::edits` so live material palette edits auto-invalidate baked tiles.
+    pub(super) last_surface_edits: u32,
+    /// Tracks SVT tile uploads so multi-layer terrain tiles refresh once crisp BC7/BC5 SVT mips arrive.
+    pub(super) pending_svt_refresh_frames: u32,
+}
+
+impl RvtGpuVolume {
+    pub(super) fn new(
+        idx: u16,
+        desc: RvtVolumeDesc,
+        device: &Arc<VulkanDevice>,
+        bindless: &BindlessHeap,
+    ) -> Result<Self> {
+        let cpu = RuntimeVirtualTexture::new(idx, desc.config);
+        let pt_bytes = std::mem::size_of_val(cpu.page_table_slice()) as u64;
+        let page_table_buf = GpuBuffer::new(
+            Arc::clone(device),
+            MemoryClass::TexturePool,
+            &format!("RvtPageTable_{idx}"),
+            pt_bytes.max(16),
+            BufferUsage::TRANSFER_DST | BufferUsage::STORAGE_BUFFER,
+            MemoryLocation::GpuOnly,
+        )?;
+
+        let dim = desc.config.physical_tiles_per_row.max(1) * SVT_TILE_STRIDE;
+        let mut init_barriers = Vec::with_capacity(3);
+        let mut make_atlas = |label: &str, format: Format| -> Result<GpuImage> {
+            let img = GpuImage::new_2d(
+                Arc::clone(device),
+                MemoryClass::TexturePool,
+                label,
+                dim,
+                dim,
+                format,
+                ImageUsage::SAMPLED | ImageUsage::STORAGE,
+                ImageAspect::COLOR,
+                1,
+            )?;
+            init_barriers.push(ImageBarrierDesc::full_range(
+                img.handle,
+                ImageAspect::COLOR,
+                StageFlags::TOP_OF_PIPE,
+                AccessFlags::NONE,
+                StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
+                AccessFlags::SHADER_SAMPLED_READ,
+                ImageLayout::Undefined,
+                ImageLayout::ShaderReadOnlyOptimal,
+            ));
+            Ok(img)
+        };
+
+        let (color_atlas, normal_atlas) = if desc.material_type.has_surface() {
+            let ca = make_atlas(&format!("RvtAtlas_Color_{idx}"), Format::R8G8B8A8Unorm)?;
+            let na = make_atlas(
+                &format!("RvtAtlas_NormalRough_{idx}"),
+                Format::R8G8B8A8Unorm,
+            )?;
+            (Some(ca), Some(na))
+        } else {
+            (None, None)
+        };
+
+        let height_atlas = if desc.material_type.has_height() {
+            Some(make_atlas(
+                &format!("RvtAtlas_HeightDisp_{idx}"),
+                Format::R16G16B16A16Sfloat,
+            )?)
+        } else {
+            None
+        };
+
+        if !init_barriers.is_empty() {
+            device.immediate_submit(|enc| {
+                enc.pipeline_barrier(&BarrierPlan {
+                    image_barriers: init_barriers,
+                    ..Default::default()
+                });
+            })?;
+        }
+
+        // Register bindless slots only after all fallible allocations & init barriers succeed.
+        let register_pair = |img: &Option<GpuImage>| -> (u32, u32) {
+            match img {
+                Some(i) => (
+                    bindless.register_sampled_image(i.view, ImageLayout::ShaderReadOnlyOptimal),
+                    bindless.register_storage_image(i.view),
+                ),
+                None => (u32::MAX, u32::MAX),
+            }
+        };
+        let (color_sampled_slot, color_storage_slot) = register_pair(&color_atlas);
+        let (normal_sampled_slot, normal_storage_slot) = register_pair(&normal_atlas);
+        let (height_sampled_slot, height_storage_slot) = register_pair(&height_atlas);
+
+        Ok(Self {
+            desc,
+            cpu,
+            page_table_buf,
+            color_atlas,
+            color_sampled_slot,
+            color_storage_slot,
+            normal_atlas,
+            normal_sampled_slot,
+            normal_storage_slot,
+            height_atlas,
+            height_sampled_slot,
+            height_storage_slot,
+            last_surface_edits: 0,
+            pending_svt_refresh_frames: 0,
+        })
+    }
+
+    pub(super) fn atlases(&self) -> [Option<(&GpuImage, u32, u32)>; 3] {
+        [
+            self.color_atlas
+                .as_ref()
+                .map(|img| (img, self.color_sampled_slot, self.color_storage_slot)),
+            self.normal_atlas
+                .as_ref()
+                .map(|img| (img, self.normal_sampled_slot, self.normal_storage_slot)),
+            self.height_atlas
+                .as_ref()
+                .map(|img| (img, self.height_sampled_slot, self.height_storage_slot)),
+        ]
+    }
+
+    pub(super) fn retire_slots(&self, bindless: &BindlessHeap, retire_tl: u64) {
+        for (_, s_slot, u_slot) in self.atlases().into_iter().flatten() {
+            if s_slot != u32::MAX {
+                bindless.retire_sampled_image(s_slot, retire_tl);
+            }
+            if u_slot != u32::MAX {
+                bindless.retire_storage_image(u_slot, retire_tl);
+            }
+        }
+    }
+
+    pub(super) fn gpu_descriptor(
+        &self,
+        idx: usize,
+        stamps_bda: u64,
+        stamp_count: u32,
+    ) -> GpuRvtVolume {
+        let cfg = &self.desc.config;
+        let span = cfg.world_size_m.max(1e-3);
+        let mut flags = 1u32; // RVT_VOL_FLAG_ACTIVE
+        if self.desc.material_type.has_surface() {
+            flags |= 1u32 << 1;
+        }
+        if self.desc.material_type.has_height() {
+            flags |= 1u32 << 2;
+        }
+        GpuRvtVolume {
+            world_bounds: [
+                cfg.world_origin_xz[0] as f32,
+                cfg.world_origin_xz[1] as f32,
+                1.0 / span,
+                span,
+            ],
+            dims_and_id: [
+                cfg.virtual_resolution,
+                u32::from(cfg.mip_count()),
+                cfg.physical_tiles_per_row.max(1),
+                FEEDBACK_SLOT_BASE + idx as u32,
+            ],
+            atlas_slots_flags: [
+                self.color_sampled_slot,
+                self.normal_sampled_slot,
+                self.height_sampled_slot,
+                flags,
+            ],
+            height_and_blend: [
+                self.desc.height_bounds_y[0],
+                self.desc.height_bounds_y[1],
+                self.desc.surface_blend_height_m,
+                stamp_count as f32,
+            ],
+            page_table_bda: self.page_table_buf.device_address,
+            stamps_bda,
+            reserved0: 0,
+            reserved1: 0,
+        }
+    }
+}

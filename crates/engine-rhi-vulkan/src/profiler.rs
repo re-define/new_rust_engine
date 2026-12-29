@@ -50,7 +50,7 @@ impl GpuProfiler {
     }
 
     pub fn latest(&self) -> Option<Arc<GpuFrame>> {
-        if self.0.config.load(Ordering::Relaxed) as u32 == 0 {
+        if !self.is_enabled() {
             return None;
         }
         self.0.frames.lock().unwrap().back().cloned()
@@ -114,7 +114,7 @@ pub(crate) struct TimestampSlot {
 }
 
 impl TimestampSlot {
-    pub fn new(device: Arc<VulkanDevice>, output: GpuProfiler) -> Self {
+    pub(crate) fn new(device: Arc<VulkanDevice>, output: GpuProfiler) -> Self {
         let props = unsafe {
             device
                 .instance
@@ -144,7 +144,7 @@ impl TimestampSlot {
     }
 
     /// Called only after the previous owner of this in-flight slot has retired.
-    pub fn begin(&mut self, packet: &RhiFramePacket) {
+    pub(crate) fn begin(&mut self, packet: &RhiFramePacket) {
         let config = self.output.0.config.load(Ordering::Acquire);
         let stride = u64::from(config as u32);
         let profile = stride != 0 && packet.frame_index.is_multiple_of(stride);
@@ -194,11 +194,11 @@ impl TimestampSlot {
         }
     }
 
-    pub fn enabled(&self) -> bool {
+    pub(crate) fn enabled(&self) -> bool {
         self.capture.is_some()
     }
 
-    pub fn begin_batch(
+    pub(crate) fn begin_batch(
         &mut self,
         cmd: vk::CommandBuffer,
         index: Option<usize>,
@@ -268,14 +268,14 @@ impl TimestampSlot {
         self.used += 1;
     }
 
-    pub fn end_pass(&mut self, cmd: vk::CommandBuffer, pass: &CompiledPassSubmit) {
+    pub(crate) fn end_pass(&mut self, cmd: vk::CommandBuffer, pass: &CompiledPassSubmit) {
         if self.enabled() {
             let (name, kind) = pass_label(pass);
             self.mark(cmd, name, kind);
         }
     }
 
-    pub fn mark(
+    pub(crate) fn mark(
         &mut self,
         cmd: vk::CommandBuffer,
         name: impl Into<Cow<'static, str>>,
@@ -293,7 +293,7 @@ impl TimestampSlot {
         });
     }
 
-    pub fn resolve(&mut self) {
+    pub(crate) fn resolve(&mut self) {
         if !self.enabled() {
             return;
         }

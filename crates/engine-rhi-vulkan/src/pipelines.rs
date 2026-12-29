@@ -83,6 +83,41 @@ impl Drop for Shader<'_> {
     }
 }
 
+fn compile_graphics_stages<'a>(
+    device: &'a VulkanDevice,
+    stages: GraphicsShaderStages<'_>,
+) -> Result<(Vec<(vk::ShaderStageFlags, Shader<'a>)>, bool)> {
+    let mut owned_shaders: Vec<(vk::ShaderStageFlags, Shader<'a>)> = Vec::with_capacity(3);
+    let is_vertex_pipeline = match stages {
+        GraphicsShaderStages::Vertex { vertex, fragment } => {
+            owned_shaders.push((vk::ShaderStageFlags::VERTEX, Shader::new(device, vertex)?));
+            if let Some(fs) = fragment {
+                owned_shaders.push((vk::ShaderStageFlags::FRAGMENT, Shader::new(device, fs)?));
+            }
+            true
+        }
+        GraphicsShaderStages::Mesh {
+            task,
+            mesh,
+            fragment,
+        } => {
+            if let Some(ts) = task {
+                ensure!(
+                    device.supports_task_shader,
+                    "task shader stage requested on device without task_shader support"
+                );
+                owned_shaders.push((vk::ShaderStageFlags::TASK_EXT, Shader::new(device, ts)?));
+            }
+            owned_shaders.push((vk::ShaderStageFlags::MESH_EXT, Shader::new(device, mesh)?));
+            if let Some(fs) = fragment {
+                owned_shaders.push((vk::ShaderStageFlags::FRAGMENT, Shader::new(device, fs)?));
+            }
+            false
+        }
+    };
+    Ok((owned_shaders, is_vertex_pipeline))
+}
+
 /// Returned `PipelineHandle`s are borrowed by render systems. Keep the pool alive
 /// until every submission using its pipelines has completed.
 pub struct PipelinePool {
@@ -95,19 +130,7 @@ pub struct PipelinePool {
 
 impl PipelinePool {
     pub fn new(device: Arc<VulkanDevice>, layout: PipelineLayoutHandle) -> Self {
-        let cache = unsafe {
-            device
-                .device
-                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-        }
-        .unwrap_or(vk::PipelineCache::null());
-        Self {
-            device,
-            layout: vk_pipeline_layout(layout),
-            cache,
-            cache_path: None,
-            handles: Vec::new(),
-        }
+        Self::with_initial_cache(device, layout, None, &[])
     }
 
     /// Create a pipeline pool backed by a persistent on-disk `VkPipelineCache`.
@@ -128,14 +151,18 @@ impl PipelinePool {
         cache_path: Option<PathBuf>,
         initial_bytes: &[u8],
     ) -> Self {
-        let info = vk::PipelineCacheCreateInfo::default().initial_data(initial_bytes);
-        let cache = unsafe { device.device.create_pipeline_cache(&info, None) }
-            .or_else(|_| unsafe {
-                device
-                    .device
-                    .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-            })
-            .unwrap_or(vk::PipelineCache::null());
+        let empty = || unsafe {
+            device
+                .device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+        };
+        let cache = if initial_bytes.is_empty() {
+            empty()
+        } else {
+            let info = vk::PipelineCacheCreateInfo::default().initial_data(initial_bytes);
+            unsafe { device.device.create_pipeline_cache(&info, None) }.or_else(|_| empty())
+        }
+        .unwrap_or(vk::PipelineCache::null());
         Self {
             device,
             layout: vk_pipeline_layout(layout),
@@ -216,50 +243,8 @@ impl PipelinePool {
             desc.color_formats.len()
         );
         let entry = CString::new(desc.entry_point)?;
-
-        let mut owned_shaders: Vec<(vk::ShaderStageFlags, Shader<'_>)> = Vec::with_capacity(3);
-        let is_vertex_pipeline = match desc.stages {
-            GraphicsShaderStages::Vertex { vertex, fragment } => {
-                owned_shaders.push((
-                    vk::ShaderStageFlags::VERTEX,
-                    Shader::new(&self.device, vertex)?,
-                ));
-                if let Some(fs) = fragment {
-                    owned_shaders.push((
-                        vk::ShaderStageFlags::FRAGMENT,
-                        Shader::new(&self.device, fs)?,
-                    ));
-                }
-                true
-            }
-            GraphicsShaderStages::Mesh {
-                task,
-                mesh,
-                fragment,
-            } => {
-                if let Some(ts) = task {
-                    ensure!(
-                        self.device.supports_task_shader,
-                        "task shader stage requested on device without task_shader support"
-                    );
-                    owned_shaders.push((
-                        vk::ShaderStageFlags::TASK_EXT,
-                        Shader::new(&self.device, ts)?,
-                    ));
-                }
-                owned_shaders.push((
-                    vk::ShaderStageFlags::MESH_EXT,
-                    Shader::new(&self.device, mesh)?,
-                ));
-                if let Some(fs) = fragment {
-                    owned_shaders.push((
-                        vk::ShaderStageFlags::FRAGMENT,
-                        Shader::new(&self.device, fs)?,
-                    ));
-                }
-                false
-            }
-        };
+        let (owned_shaders, is_vertex_pipeline) =
+            compile_graphics_stages(&self.device, desc.stages)?;
 
         let packed_spec = PackedSpecialization::from_slice(desc.specialization);
         let spec_info = packed_spec.as_ref().map(PackedSpecialization::as_vk_info);

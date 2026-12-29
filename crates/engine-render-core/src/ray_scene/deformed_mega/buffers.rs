@@ -2,10 +2,10 @@
 
 use super::{
     DEFORMED_VERTEX_BYTES, DeformSlotDesc, DeformedPoseJob, MAX_DEFORMED_CLUSTERS,
-    MAX_DEFORMED_POSES, MAX_DEFORMED_VERTS, MAX_MESHLET_TRIS_U32, MAX_MESHLET_VERTS_U32,
-    POSE_HEADER_BYTES,
+    MAX_DEFORMED_POSES, MAX_DEFORMED_VERTS, POSE_HEADER_BYTES,
 };
 use anyhow::{Context, Result};
+use engine_gpu_abi::{DAG_MAX_TRIANGLES, DAG_MAX_VERTICES};
 use engine_rhi::{BufferUsage, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{
     GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice,
@@ -54,9 +54,9 @@ impl DeformedSlotBuffers {
             ClusterOp::InstantiateTriangleCluster,
             ClusterOpMode::ImplicitDestinations,
             cc as u32,
-            [MAX_MESHLET_TRIS_U32, MAX_MESHLET_VERTS_U32],
+            [DAG_MAX_TRIANGLES, DAG_MAX_VERTICES],
             [
-                (cc as u32).saturating_mul(MAX_MESHLET_TRIS_U32),
+                (cc as u32).saturating_mul(DAG_MAX_TRIANGLES),
                 (cv as u32).max(cc as u32),
             ],
             true,

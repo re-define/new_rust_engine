@@ -1,10 +1,8 @@
 //! Compacted NV CLAS / Template arena slabs, scratch buffers, and deferred slab retirement.
 
-use super::{
-    MAX_CLAS_BATCH, MAX_IDX_BYTES_PER_CLUSTER, MAX_MESHLET_TRIS_U32, MAX_MESHLET_VERTS_U32,
-    MAX_TPL_BATCH,
-};
+use super::{MAX_CLAS_BATCH, MAX_IDX_BYTES_PER_CLUSTER, MAX_TPL_BATCH};
 use anyhow::{Context, Result};
+use engine_gpu_abi::{DAG_MAX_TRIANGLES, DAG_MAX_VERTICES};
 use engine_rhi::{BufferUsage, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation,
@@ -154,10 +152,10 @@ impl ScratchBuffers {
             op,
             ClusterOpMode::ImplicitDestinations,
             cap as u32,
-            [MAX_MESHLET_TRIS_U32, MAX_MESHLET_VERTS_U32],
+            [DAG_MAX_TRIANGLES, DAG_MAX_VERTICES],
             [
-                cap as u32 * MAX_MESHLET_TRIS_U32,
-                cap as u32 * MAX_MESHLET_VERTS_U32,
+                cap as u32 * DAG_MAX_TRIANGLES,
+                cap as u32 * DAG_MAX_VERTICES,
             ],
             false,
         );

@@ -8,6 +8,7 @@ use crate::types::{
     AccessFlags, ClearValue, Extent2D, Extent3D, ImageAspect, ImageLayout, LoadOp, PushConstants,
     Rect2D, StageFlags, StoreOp,
 };
+use anyhow::{Result, anyhow, bail, ensure};
 use std::any::Any;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -155,7 +156,7 @@ pub trait ExternalKernel: Send + Sync {
     /// # Safety
     /// The graph must keep every declared resource alive in its stated
     /// layout. The command buffer must be a recording graphics primary.
-    unsafe fn record(&self, cmd: CommandBufferHandle) -> anyhow::Result<()>;
+    unsafe fn record(&self, cmd: CommandBufferHandle) -> Result<()>;
 }
 
 /// A failed evaluation must still produce a valid image for later passes.
@@ -210,27 +211,27 @@ pub trait ResourceAuditFrame: Send + Sync {
         image: ImageHandle,
         site: ResourceSiteDesc,
         write: bool,
-    ) -> anyhow::Result<()>;
+    ) -> Result<()>;
     fn audit_buffer(
         &mut self,
         buffer: BufferHandle,
         site: ResourceSiteDesc,
         write: bool,
-    ) -> anyhow::Result<()>;
-    fn audit_sampled_slot(&mut self, slot: u32, site: ResourceSiteDesc) -> anyhow::Result<()>;
+    ) -> Result<()>;
+    fn audit_sampled_slot(&mut self, slot: u32, site: ResourceSiteDesc) -> Result<()>;
     fn audit_device_address(
         &mut self,
         address: u64,
         size: u64,
         site: ResourceSiteDesc,
         write: bool,
-    ) -> anyhow::Result<()>;
+    ) -> Result<()>;
     /// Validate a compiled pass prior to execution or parallel secondary-command folding.
-    fn audit_pass(&mut self, queue: RhiQueueKind, pass: &CompiledPassSubmit) -> anyhow::Result<()> {
+    fn audit_pass(&mut self, queue: RhiQueueKind, pass: &CompiledPassSubmit) -> Result<()> {
         let _ = (queue, pass);
         Ok(())
     }
-    fn before_execute(&self, signal: u64) -> anyhow::Result<()>;
+    fn before_execute(&self, signal: u64) -> Result<()>;
 }
 
 /// Compiled backend-agnostic GPU command emitted by the RDG lowering compiler.
@@ -366,7 +367,7 @@ pub struct RhiFramePacket {
 }
 
 impl RhiQueueKind {
-    fn index(self) -> usize {
+    const fn index(self) -> usize {
         match self {
             Self::Graphics => 0,
             Self::AsyncCompute => 1,
@@ -376,22 +377,22 @@ impl RhiQueueKind {
 }
 
 impl RhiSubmitBatch {
-    fn validate_passes(&self, i: usize) -> anyhow::Result<()> {
+    fn validate_passes(&self, i: usize) -> Result<()> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Event {
             Unset,
             Set,
             Waited,
         }
-        anyhow::ensure!(
-            (self.used_split_events as usize) <= self.passes.len()
-                && (self.used_split_events as usize) <= MAX_SPLIT_BARRIER_EVENTS,
+        let used_events = self.used_split_events as usize;
+        ensure!(
+            used_events <= self.passes.len() && used_events <= MAX_SPLIT_BARRIER_EVENTS,
             "invalid event count {} in batch {i} (passes={}, max={MAX_SPLIT_BARRIER_EVENTS})",
             self.used_split_events,
             self.passes.len()
         );
         let mut slots = [Event::Unset; MAX_SPLIT_BARRIER_EVENTS];
-        let slots = &mut slots[..self.used_split_events as usize];
+        let slots = &mut slots[..used_events];
         for pass in &self.passes {
             match pass {
                 CompiledPassSubmit::External {
@@ -400,11 +401,11 @@ impl RhiSubmitBatch {
                     dispatch,
                     ..
                 } => {
-                    anyhow::ensure!(
+                    ensure!(
                         self.queue == RhiQueueKind::Graphics,
                         "{name} needs a graphics primary command buffer"
                     );
-                    anyhow::ensure!(
+                    ensure!(
                         images.iter().any(|(_, _, write)| *write)
                             && !dispatch.fallback_pipeline.is_null()
                             && !dispatch.groups.contains(&0),
@@ -415,15 +416,15 @@ impl RhiSubmitBatch {
                 | CompiledPassSubmit::WaitSplitEvent { event_idx, .. } => {
                     let slot = slots
                         .get_mut(*event_idx as usize)
-                        .ok_or_else(|| anyhow::anyhow!("invalid event {event_idx} in batch {i}"))?;
+                        .ok_or_else(|| anyhow!("invalid event {event_idx} in batch {i}"))?;
                     if matches!(pass, CompiledPassSubmit::SetSplitEvent { .. }) {
-                        anyhow::ensure!(
+                        ensure!(
                             *slot == Event::Unset,
                             "event {event_idx} set twice in batch {i}"
                         );
                         *slot = Event::Set;
                     } else {
-                        anyhow::ensure!(
+                        ensure!(
                             *slot != Event::Unset,
                             "wait before set on event {event_idx} in batch {i}"
                         );
@@ -434,7 +435,7 @@ impl RhiSubmitBatch {
             }
         }
         if let Some(index) = slots.iter().position(|state| *state != Event::Waited) {
-            anyhow::bail!("unpaired event {index} in batch {i}");
+            bail!("unpaired event {index} in batch {i}");
         }
         Ok(())
     }
@@ -443,10 +444,10 @@ impl RhiSubmitBatch {
 impl RhiFramePacket {
     /// Validate submission invariants before reserving timeline values. Ensures the final graphics
     /// signal transitively covers ALL outstanding AsyncCompute and Transfer batches.
-    pub fn prepare_submission(&mut self) -> anyhow::Result<()> {
+    pub fn prepare_submission(&mut self) -> Result<()> {
         for (i, batch) in self.batches.iter().enumerate() {
             for &(source, _) in &batch.wait_batches {
-                anyhow::ensure!(
+                ensure!(
                     source < i && self.batches[source].needs_signal,
                     "batch {i} waits on invalid producer {source}"
                 );
@@ -460,8 +461,8 @@ impl RhiFramePacket {
         {
             self.batches.push(RhiSubmitBatch {
                 queue: RhiQueueKind::Graphics,
-                passes: vec![],
-                wait_batches: vec![],
+                passes: Vec::new(),
+                wait_batches: Vec::new(),
                 needs_signal: false,
                 used_split_events: 0,
             });

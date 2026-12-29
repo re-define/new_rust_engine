@@ -114,7 +114,59 @@ pub struct DynamicFrameBuffers {
     pub cluster_args_readback_buf: GpuBuffer,
 }
 
+struct GrowSpec {
+    name: String,
+    needed_bytes: u64,
+    max_bytes: u64,
+    usage: Usage,
+    location: MemoryLocation,
+}
+
 impl DynamicFrameBuffers {
+    fn init_uniform<T: bytemuck::Pod>(
+        device: &Arc<VulkanDevice>,
+        slot: usize,
+        name: &str,
+        initial: &T,
+    ) -> Result<GpuBuffer> {
+        let mut buf = GpuBuffer::new(
+            Arc::clone(device),
+            MemoryClass::Frame,
+            &format!("{name}_{slot}"),
+            std::mem::size_of::<T>() as u64,
+            Usage::STORAGE_BUFFER | Usage::UNIFORM_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        buf.write_mapped(0, bytemuck::bytes_of(initial))?;
+        Ok(buf)
+    }
+
+    fn grow_slot_buffer(
+        buf: &mut GpuBuffer,
+        device: &Arc<VulkanDevice>,
+        deletions: &DeferredDeletionQueue,
+        retire_tl: u64,
+        spec: GrowSpec,
+    ) -> Result<()> {
+        if spec.needed_bytes <= buf.size {
+            return Ok(());
+        }
+        let next_bytes = (buf.size.saturating_mul(2))
+            .max(spec.needed_bytes)
+            .min(spec.max_bytes);
+        let fresh = GpuBuffer::new(
+            Arc::clone(device),
+            MemoryClass::Frame,
+            &spec.name,
+            next_bytes,
+            spec.usage,
+            spec.location,
+        )?;
+        let old = std::mem::replace(buf, fresh);
+        deletions.push(retire_tl, old);
+        Ok(())
+    }
+
     /// Grow `dirty_patches_buf` by 2× (capped at `MAX_INSTANCES`) when a frame produces more
     /// dirty patches than current capacity, retiring the replaced buffer safely behind `retire_tl`.
     pub(crate) fn ensure_dirty_patches_capacity(
@@ -125,25 +177,20 @@ impl DynamicFrameBuffers {
         slot: usize,
         needed_bytes: u64,
     ) -> Result<()> {
-        if needed_bytes <= self.dirty_patches_buf.size {
-            return Ok(());
-        }
-        let max_bytes =
-            (GpuSceneCache::MAX_INSTANCES * std::mem::size_of::<GpuInstancePatch>()) as u64;
-        let next_bytes = (self.dirty_patches_buf.size.saturating_mul(2))
-            .max(needed_bytes)
-            .min(max_bytes);
-        let fresh = GpuBuffer::new(
-            Arc::clone(device),
-            MemoryClass::Frame,
-            &format!("DirtyPatches_{slot}"),
-            next_bytes,
-            Usage::STORAGE_BUFFER,
-            MemoryLocation::CpuToGpu,
-        )?;
-        let old = std::mem::replace(&mut self.dirty_patches_buf, fresh);
-        deletions.push(retire_tl, old);
-        Ok(())
+        Self::grow_slot_buffer(
+            &mut self.dirty_patches_buf,
+            device,
+            deletions,
+            retire_tl,
+            GrowSpec {
+                name: format!("DirtyPatches_{slot}"),
+                needed_bytes,
+                max_bytes: (GpuSceneCache::MAX_INSTANCES * std::mem::size_of::<GpuInstancePatch>())
+                    as u64,
+                usage: Usage::STORAGE_BUFFER,
+                location: MemoryLocation::CpuToGpu,
+            },
+        )
     }
 
     /// Grow `skins_gpu_buf` by 2× (capped at `MAX_SKIN_MATRICES`) on demand, retiring the old
@@ -156,25 +203,20 @@ impl DynamicFrameBuffers {
         slot: usize,
         needed_bytes: u64,
     ) -> Result<()> {
-        if needed_bytes <= self.skins_gpu_buf.size {
-            return Ok(());
-        }
-        let max_bytes =
-            (GpuSceneCache::MAX_SKIN_MATRICES * std::mem::size_of::<[[f32; 4]; 4]>()) as u64;
-        let next_bytes = (self.skins_gpu_buf.size.saturating_mul(2))
-            .max(needed_bytes)
-            .min(max_bytes);
-        let fresh = GpuBuffer::new(
-            Arc::clone(device),
-            MemoryClass::Frame,
-            &format!("SkinsBank_GpuOnly_{slot}"),
-            next_bytes,
-            Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
-            MemoryLocation::GpuOnly,
-        )?;
-        let old = std::mem::replace(&mut self.skins_gpu_buf, fresh);
-        deletions.push(retire_tl, old);
-        Ok(())
+        Self::grow_slot_buffer(
+            &mut self.skins_gpu_buf,
+            device,
+            deletions,
+            retire_tl,
+            GrowSpec {
+                name: format!("SkinsBank_GpuOnly_{slot}"),
+                needed_bytes,
+                max_bytes: (GpuSceneCache::MAX_SKIN_MATRICES * std::mem::size_of::<[[f32; 4]; 4]>())
+                    as u64,
+                usage: Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
+                location: MemoryLocation::GpuOnly,
+            },
+        )
     }
 
     /// Lazily promote the shared voxel-brick visibility output queues from the 64 B dummy sentinel
@@ -422,50 +464,30 @@ impl DynamicFrameBuffers {
                 usage,
                 MemoryLocation::CpuToGpu,
             )?,
-            world_surface_buf: {
-                let mut b = buffer(
-                    MemoryClass::Frame,
-                    "WorldSurfaceParams",
-                    std::mem::size_of::<GpuWorldSurfaceParams>() as u64,
-                    usage,
-                    MemoryLocation::CpuToGpu,
-                )?;
-                b.write_mapped(0, bytemuck::bytes_of(&GpuWorldSurfaceParams::default()))?;
-                b
-            },
-            atmosphere_buf: {
-                let mut b = buffer(
-                    MemoryClass::Frame,
-                    "AtmosphereParams",
-                    std::mem::size_of::<AtmosphereFrame>() as u64,
-                    usage,
-                    MemoryLocation::CpuToGpu,
-                )?;
-                b.write_mapped(0, bytemuck::bytes_of(&AtmosphereFrame::default()))?;
-                b
-            },
-            stylized_buf: {
-                let mut b = buffer(
-                    MemoryClass::Frame,
-                    "StylizedParams",
-                    std::mem::size_of::<crate::GpuStylizedParams>() as u64,
-                    usage,
-                    MemoryLocation::CpuToGpu,
-                )?;
-                b.write_mapped(0, bytemuck::bytes_of(&crate::GpuStylizedParams::default()))?;
-                b
-            },
-            rvt_table_buf: {
-                let mut b = buffer(
-                    MemoryClass::Frame,
-                    "RvtVolumeTable",
-                    std::mem::size_of::<crate::GpuRvtVolumeTable>() as u64,
-                    usage,
-                    MemoryLocation::CpuToGpu,
-                )?;
-                b.write_mapped(0, bytemuck::bytes_of(&crate::GpuRvtVolumeTable::default()))?;
-                b
-            },
+            world_surface_buf: Self::init_uniform(
+                device,
+                slot,
+                "WorldSurfaceParams",
+                &GpuWorldSurfaceParams::default(),
+            )?,
+            atmosphere_buf: Self::init_uniform(
+                device,
+                slot,
+                "AtmosphereParams",
+                &AtmosphereFrame::default(),
+            )?,
+            stylized_buf: Self::init_uniform(
+                device,
+                slot,
+                "StylizedParams",
+                &crate::GpuStylizedParams::default(),
+            )?,
+            rvt_table_buf: Self::init_uniform(
+                device,
+                slot,
+                "RvtVolumeTable",
+                &crate::GpuRvtVolumeTable::default(),
+            )?,
             rvt_stamps_buf: buffer(
                 MemoryClass::Frame,
                 "RvtStamps",

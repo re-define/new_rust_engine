@@ -3,6 +3,7 @@
 
 mod alias;
 mod buffers;
+mod epilogue;
 mod finalize;
 mod images;
 mod split;
@@ -21,6 +22,20 @@ struct LowerMetrics {
     merged_render_passes: usize,
     merged_render_passes_hoisted: usize,
     clobber_passes_injected: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PassLowerCtx {
+    queue: RhiQueueKind,
+    batch_idx: usize,
+    local_pos: usize,
+    debug: RdgDebugConfig,
+}
+
+struct PassOutput<'a> {
+    barriers: &'a mut BarrierPlan,
+    clobbers: &'a mut Vec<CompiledPassSubmit>,
+    metrics: &'a mut LowerMetrics,
 }
 
 impl GpuSystemGraph {
@@ -66,38 +81,39 @@ impl GpuSystemGraph {
                     .expect("each surviving pass scheduled once");
                 let mut barriers = BarrierPlan::default();
                 let mut clobbers: Vec<CompiledPassSubmit> = Vec::new();
+                let ctx = PassLowerCtx {
+                    queue,
+                    batch_idx: b_idx,
+                    local_pos,
+                    debug: self.debug,
+                };
+                let mut out = PassOutput {
+                    barriers: &mut barriers,
+                    clobbers: &mut clobbers,
+                    metrics: &mut metrics,
+                };
 
                 // 5A. Per-Subresource Image Barriers + Read->Read Elision + Transient Aliasing + Clobber
                 images::lower_image_accesses(
-                    &mut self.images,
+                    &self.images,
                     &mut self.image_subresources,
                     pass.image_slice(&self.pass_images),
-                    queue,
-                    b_idx,
-                    local_pos,
-                    self.debug,
+                    ctx,
                     &mut alias_occupants,
                     &mut splits,
-                    &mut barriers,
-                    &mut clobbers,
-                    &mut metrics,
+                    &mut out,
                 );
 
                 // 5B. First-Class Byte-Range Buffer Barriers + Buffer Aliasing Handoff + Clobber
                 buffers::lower_buffer_accesses(
                     &mut self.buffers,
                     pass.buffer_slice(&self.pass_buffers),
-                    queue,
-                    b_idx,
-                    local_pos,
-                    self.debug.clobber_resources,
+                    ctx,
                     &mut alias_buf_occupants,
-                    &mut barriers,
-                    &mut clobbers,
-                    &mut metrics,
+                    &mut out,
                 );
 
-                // 5C. Evaluate Deferred callback (if any) and emit LoweredPass
+                // 5C. Lower command payload and record graphics resource handles for RenderPass merging
                 let compiled = finalize::lower_command(
                     &self.images,
                     &self.buffers,
@@ -119,22 +135,21 @@ impl GpuSystemGraph {
                 &mut metrics,
             );
 
-            // 5E. Per-Subresource/Usage Cross-Queue Epilogue Transitions (before Fork/Join Signal!)
-            finalize::emit_cross_queue_epilogue(
-                &mut self.images,
+            // 5E. Per-Subresource/Usage Cross-Queue Epilogue Transitions (before Fork/Join Signal)
+            epilogue::emit_cross_queue_epilogue(
+                &self.images,
                 &mut self.image_subresources,
                 &mut self.buffers,
                 &bplan,
                 b_idx,
-                queue,
                 &mut batch_passes,
                 &mut metrics,
             );
 
             // 5F. Frame-End External Output Final Transitions (on the last Graphics batch)
             if b_idx == last_gfx_batch_idx {
-                finalize::emit_external_final_transitions(
-                    &mut self.images,
+                epilogue::emit_external_final_transitions(
+                    &self.images,
                     &mut self.image_subresources,
                     &self.external_final_usages,
                     b_idx,
@@ -158,8 +173,9 @@ impl GpuSystemGraph {
             + metrics.generated_aliasing_barriers;
         let submit_batches = compiled_batches.len();
         let total_saved = self
-            .transient_image_saved_bytes
-            .saturating_add(self.transient_buffer_saved_bytes);
+            .telemetry
+            .image_saved_bytes
+            .saturating_add(self.telemetry.buffer_saved_bytes);
 
         let report = RdgCompileReport {
             graph,
@@ -183,13 +199,13 @@ impl GpuSystemGraph {
             parallel_secondary_cmds: 0,
             clobber_passes_injected: metrics.clobber_passes_injected,
             transient_heap_saved_bytes: total_saved,
-            transient_image_physical_bytes: self.transient_image_physical_bytes,
-            transient_image_saved_bytes: self.transient_image_saved_bytes,
-            transient_buffer_physical_bytes: self.transient_buffer_physical_bytes,
-            transient_buffer_saved_bytes: self.transient_buffer_saved_bytes,
-            placed_cache_hits: self.placed_cache_hits,
-            placed_cache_misses: self.placed_cache_misses,
-            gantt: std::mem::take(&mut self.gantt_bars),
+            transient_image_physical_bytes: self.telemetry.image_physical_bytes,
+            transient_image_saved_bytes: self.telemetry.image_saved_bytes,
+            transient_buffer_physical_bytes: self.telemetry.buffer_physical_bytes,
+            transient_buffer_saved_bytes: self.telemetry.buffer_saved_bytes,
+            placed_cache_hits: self.telemetry.placed_cache_hits,
+            placed_cache_misses: self.telemetry.placed_cache_misses,
+            gantt: std::mem::take(&mut self.telemetry.gantt_bars),
             observed_lifetimes,
         };
         let packet = RhiFramePacket {

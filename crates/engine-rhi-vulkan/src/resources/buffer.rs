@@ -136,13 +136,6 @@ impl GpuBuffer {
         Ok(buffer)
     }
 
-    pub fn transient_heap(&self) -> Option<&TransientMemoryHeap> {
-        match &self.allocation {
-            Some(BufferMemory::Shared(heap)) => Some(heap),
-            _ => None,
-        }
-    }
-
     pub fn memory_class(&self) -> MemoryClass {
         self.allocation
             .as_ref()

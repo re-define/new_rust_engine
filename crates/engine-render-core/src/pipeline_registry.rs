@@ -158,10 +158,13 @@ impl PipelineRegistry {
     }
 }
 
+type RetireHook = Box<dyn FnOnce(u64) + Send + Sync>;
+type MakeRetire<T> = Box<dyn FnOnce(Arc<T>) -> RetireHook>;
+
 struct FeatureEntry {
     value: Arc<dyn Any + Send + Sync>,
     extent_dependent: bool,
-    on_retire: Option<Box<dyn FnOnce(u64) + Send + Sync>>,
+    on_retire: Option<RetireHook>,
 }
 
 /// Thread-safe typed resource container (`TypeMap`) owned by `GpuSceneCache`.
@@ -193,8 +196,7 @@ impl FeatureStorage {
             false,
             init,
             Some(Box::new(|val: Arc<T>| {
-                Box::new(move |retire_tl: u64| on_retire(&val, retire_tl))
-                    as Box<dyn FnOnce(u64) + Send + Sync>
+                Box::new(move |retire_tl: u64| on_retire(&val, retire_tl)) as RetireHook
             })),
         )
     }
@@ -208,12 +210,11 @@ impl FeatureStorage {
         self.get_or_init_inner(true, init, None)
     }
 
-    #[allow(clippy::type_complexity)]
     fn get_or_init_inner<T: Send + Sync + 'static>(
         &self,
         extent_dependent: bool,
         init: impl FnOnce() -> Result<T>,
-        make_retire: Option<Box<dyn FnOnce(Arc<T>) -> Box<dyn FnOnce(u64) + Send + Sync>>>,
+        make_retire: Option<MakeRetire<T>>,
     ) -> Result<Arc<T>> {
         let key = TypeId::of::<T>();
         if let Some(existing) = self.entries.lock().unwrap().get(&key) {
@@ -260,16 +261,7 @@ impl FeatureStorage {
                 .collect();
             keys.into_iter().filter_map(|k| map.remove(&k)).collect()
         };
-        let mut retired = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if let Some(hook) = entry.on_retire {
-                hook(retire_timeline);
-            }
-            retired.push(entry.value);
-        }
-        if !retired.is_empty() {
-            deletions.push(retire_timeline, retired);
-        }
+        Self::retire_entries(entries, deletions, retire_timeline);
     }
 
     /// Retire every feature entry (pipelines and feature state) via `DeferredDeletionQueue`
@@ -279,6 +271,14 @@ impl FeatureStorage {
             let mut map = self.entries.lock().unwrap();
             map.drain().map(|(_, entry)| entry).collect()
         };
+        Self::retire_entries(entries, deletions, retire_timeline);
+    }
+
+    fn retire_entries(
+        entries: Vec<FeatureEntry>,
+        deletions: &DeferredDeletionQueue,
+        retire_timeline: u64,
+    ) {
         let mut retired = Vec::with_capacity(entries.len());
         for entry in entries {
             if let Some(hook) = entry.on_retire {

@@ -1,6 +1,34 @@
 //! Byte-interval ownership shared by the image and buffer heaps. IDs are
 //! typed so the two sets of physical regions can never be mixed.
-use crate::{AccessFlags, RdgAliasRegion, RhiQueueKind, StageFlags};
+use crate::{AccessFlags, MemoryBarrierDesc, RdgAliasRegion, RhiQueueKind, StageFlags};
+
+/// Build the physical-memory handoff barrier emitted when a new aliased resource claims
+/// a byte range previously occupied by another resource in the same transient heap.
+pub(super) fn handoff_barrier(
+    prev_stage: StageFlags,
+    prev_access: AccessFlags,
+    dst_stage: StageFlags,
+    dst_access: AccessFlags,
+    clobber_stage: Option<StageFlags>,
+) -> MemoryBarrierDesc {
+    let (dst_stage, dst_access) = match clobber_stage {
+        Some(stage) => (
+            stage,
+            AccessFlags::TRANSFER_WRITE | AccessFlags::MEMORY_READ,
+        ),
+        None => (dst_stage, dst_access | AccessFlags::MEMORY_READ),
+    };
+    MemoryBarrierDesc {
+        src_stage: if prev_stage == StageFlags::NONE {
+            StageFlags::TOP_OF_PIPE
+        } else {
+            prev_stage
+        },
+        src_access: prev_access,
+        dst_stage,
+        dst_access,
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct AliasOccupant<Id> {

@@ -4,11 +4,12 @@ use crate::capture::RenderGraphCapture;
 use crate::transient::{RdgGanttBar, TransientInterval};
 use crate::types::{
     RdgAliasRegion, RdgBufferId, RdgBufferRange, RdgImageAccess, RdgImageId, RdgQueue,
-    RenderImageResource,
+    RenderImageResource, ranges_overlap,
 };
 use engine_rhi::{
     AccelerationKernel, AccessFlags, BufferHandle, CommandBufferHandle, DeviceSize,
     DynamicRenderingPassDesc, ImageLayout, PipelineHandle, PushConstants, RhiQueueKind, StageFlags,
+    WHOLE_SIZE,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -112,7 +113,7 @@ impl GpuSystem {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SubresourceTrack {
     pub(crate) layout: ImageLayout,
     pub(crate) stage: StageFlags,
@@ -125,6 +126,25 @@ pub(crate) struct SubresourceTrack {
     pub(crate) last_pass_in_batch: Option<usize>,
     pub(crate) last_batch_idx: Option<usize>,
     pub(crate) last_queue: RhiQueueKind,
+}
+
+impl SubresourceTrack {
+    #[inline]
+    pub(crate) const fn new(layout: ImageLayout) -> Self {
+        Self {
+            layout,
+            stage: StageFlags::TOP_OF_PIPE,
+            access: AccessFlags::NONE,
+            visible_stages: StageFlags::NONE,
+            visible_accesses: AccessFlags::NONE,
+            ever_written: false,
+            last_was_write: false,
+            last_was_overlap: false,
+            last_pass_in_batch: None,
+            last_batch_idx: None,
+            last_queue: RhiQueueKind::Graphics,
+        }
+    }
 }
 
 pub(crate) struct ImageStateTrack {
@@ -163,9 +183,15 @@ impl ImageStateTrack {
     ) -> &'a mut [SubresourceTrack] {
         &mut arena[self.subresources.start as usize..self.subresources.end as usize]
     }
+
+    #[inline]
+    pub(crate) fn is_uniform(&self, arena: &[SubresourceTrack]) -> bool {
+        let subs = self.sub_slice(arena);
+        subs[1..].iter().all(|s| *s == subs[0])
+    }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct BufferSubrangeTrack {
     pub(crate) offset: DeviceSize,
     pub(crate) size: DeviceSize,
@@ -176,9 +202,32 @@ pub(crate) struct BufferSubrangeTrack {
     pub(crate) ever_written: bool,
     pub(crate) last_was_write: bool,
     pub(crate) last_was_atomic_overlap: bool,
-    pub(crate) last_pass_in_batch: Option<usize>,
-    pub(crate) last_batch_idx: Option<usize>,
+    pub(crate) accessed: bool,
     pub(crate) last_queue: RhiQueueKind,
+}
+
+impl BufferSubrangeTrack {
+    #[inline]
+    pub(crate) const fn whole_default() -> Self {
+        Self {
+            offset: 0,
+            size: WHOLE_SIZE,
+            stage: StageFlags::TOP_OF_PIPE,
+            access: AccessFlags::NONE,
+            visible_stages: StageFlags::NONE,
+            visible_accesses: AccessFlags::NONE,
+            ever_written: false,
+            last_was_write: false,
+            last_was_atomic_overlap: false,
+            accessed: false,
+            last_queue: RhiQueueKind::Graphics,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn overlaps(self, range: RdgBufferRange) -> bool {
+        ranges_overlap(self.offset, self.size, range.offset, range.size)
+    }
 }
 
 pub(crate) struct BufferStateTrack {

@@ -51,7 +51,7 @@ pub struct RayTopLevel {
     storage: GpuBuffer,
     scratch: GpuBuffer,
     input: Option<GpuBuffer>,
-    pub(crate) handle: vk::AccelerationStructureKHR,
+    handle: vk::AccelerationStructureKHR,
     pub address: u64,
     capacity: usize,
     pub built_count: Option<u32>,

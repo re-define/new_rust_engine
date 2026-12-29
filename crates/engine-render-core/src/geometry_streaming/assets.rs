@@ -1,10 +1,12 @@
-//! NDAG asset metadata types, voxel ray-cut preloading, and asset registration / retirement.
+//! NDAG asset metadata types, root page placement, and asset registration / retirement.
+
+mod voxel_fallback;
 
 use super::clas_pool::PageClasEvent;
 use super::fixups::{PageFlags, PageWrites};
 use super::hints::ViewHints;
 use super::{GeometryStreamingSystem, shared_root};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use engine_assets::{
     FixupChunk, GpuBvhNode, GpuClusterAsset, GpuPagedClusterGroup, PageStreamingState,
     PagedDagMetadata, decode_streaming_page_blob,
@@ -15,9 +17,9 @@ use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation,
     StagingRingBuffer,
 };
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use voxel_fallback::collect_voxel_ray_fallback_pages;
 
 /// Hold the decoded tables until the initial residency cut is known.
 pub(super) struct PendingDagMetadata {
@@ -174,138 +176,6 @@ impl ReadyStreamingPage {
     }
 }
 
-/// Discover the minimal watertight triangle cut directly beneath every voxel cluster in `meta`,
-/// returning `(pinned_ray_pages, min_voxel_error, preloaded_ray_pages)`.
-fn collect_voxel_ray_fallback_pages(
-    meta: &PagedDagMetadata,
-    runtime_asset_id: u32,
-) -> Result<(Vec<bool>, f32, Vec<ReadyStreamingPage>)> {
-    let nr = meta.num_root_pages as usize;
-    let ns = meta.num_streaming_pages as usize;
-    let mut pinned_ray_pages = vec![false; ns];
-    let mut min_voxel_error = f32::INFINITY;
-    let mut visited_pages = vec![false; nr + ns];
-    let mut bfs: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
-    for (p_idx, (_, payload)) in meta.root_pages.iter().enumerate() {
-        visited_pages[p_idx] = true;
-        bfs.push_back((p_idx as u32, payload.clone()));
-    }
-    let mut decoded_streams: std::collections::BTreeMap<u32, (FixupChunk, Vec<u8>)> =
-        std::collections::BTreeMap::new();
-    let mut disk_file = if meta.in_memory_streaming_blobs.is_none() {
-        meta.file_path
-            .as_ref()
-            .map(|p| {
-                std::fs::File::open(p).with_context(|| {
-                    format!(
-                        "open .ndag archive '{}' for voxel ray fallback",
-                        p.display()
-                    )
-                })
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    let mut load_stream_page = |page_idx: u32| -> Result<Option<(FixupChunk, Vec<u8>)>> {
-        let Some(s_idx) = page_idx
-            .checked_sub(meta.num_root_pages)
-            .map(|i| i as usize)
-        else {
-            return Ok(None);
-        };
-        let Some(&st) = meta.page_states.get(page_idx as usize) else {
-            return Ok(None);
-        };
-        if let Some(blobs) = meta.in_memory_streaming_blobs.as_ref() {
-            return Ok(blobs
-                .get(s_idx)
-                .and_then(|raw| decode_streaming_page_blob(raw, st.fixup_size, st.page_size)));
-        }
-        let Some(file) = disk_file.as_mut() else {
-            return Ok(None);
-        };
-        use std::io::{Read, Seek, SeekFrom};
-        file.seek(SeekFrom::Start(st.bulk_offset))
-            .with_context(|| format!("seek .ndag streaming page {page_idx}"))?;
-        let mut raw = vec![0u8; st.bulk_size as usize];
-        file.read_exact(&mut raw)
-            .with_context(|| format!("read .ndag streaming page {page_idx}"))?;
-        Ok(decode_streaming_page_blob(
-            &raw,
-            st.fixup_size,
-            st.page_size,
-        ))
-    };
-
-    while let Some((_p_idx, payload)) = bfs.pop_front() {
-        let hdr_sz = std::mem::size_of::<engine_assets::GpuGeomPageHeader>();
-        if payload.len() < hdr_sz {
-            continue;
-        }
-        let hdr: engine_assets::GpuGeomPageHeader =
-            bytemuck::pod_read_unaligned(&payload[..hdr_sz]);
-        let m_off = hdr.meshlets_off as usize;
-        let m_sz = std::mem::size_of::<engine_assets::GpuMeshlet>();
-        let Some(m_end) = m_off.checked_add(hdr.cluster_count as usize * m_sz) else {
-            continue;
-        };
-        if m_end > payload.len() {
-            continue;
-        }
-        for chunk in payload[m_off..m_end].chunks_exact(m_sz) {
-            let m: engine_assets::GpuMeshlet = bytemuck::pod_read_unaligned(chunk);
-            if (m.flags & engine_assets::MESHLET_FLAG_VOXEL_BRICKS) == 0 {
-                continue;
-            }
-            if m.cluster_error.is_finite() {
-                min_voxel_error = min_voxel_error.min(m.cluster_error);
-            }
-            let child_page = m.flags >> 16;
-            if child_page == engine_assets::CHILD_PAGE_NONE || (child_page as usize) >= nr + ns {
-                continue;
-            }
-            let mut stack = vec![child_page];
-            while let Some(req) = stack.pop() {
-                if req < meta.num_root_pages || visited_pages[req as usize] {
-                    continue;
-                }
-                visited_pages[req as usize] = true;
-                let s_idx = (req - meta.num_root_pages) as usize;
-                pinned_ray_pages[s_idx] = true;
-                let st = meta.page_states[req as usize];
-                let d_start = st.deps_start as usize;
-                let d_end = d_start + st.deps_count as usize;
-                if let Some(deps) = meta.page_dependencies.get(d_start..d_end) {
-                    for &dep in deps {
-                        if dep >= meta.num_root_pages && !visited_pages[dep as usize] {
-                            stack.push(dep);
-                        }
-                    }
-                }
-                if let Some((fixup, child_payload)) = load_stream_page(req)? {
-                    bfs.push_back((req, child_payload.clone()));
-                    decoded_streams.insert(req, (fixup, child_payload));
-                }
-            }
-        }
-    }
-    let preloaded_ray_pages = decoded_streams
-        .into_iter()
-        .map(|(page_idx, (fixup, payload))| ReadyStreamingPage {
-            receipt: None,
-            runtime_asset_id,
-            resource_page_idx: page_idx,
-            fixup,
-            payload,
-        })
-        .collect();
-    if !min_voxel_error.is_finite() {
-        min_voxel_error = 0.0;
-    }
-    Ok((pinned_ray_pages, min_voxel_error, preloaded_ray_pages))
-}
-
 impl GeometryStreamingSystem {
     pub(crate) fn asset_ray_info(&self, aid: u32) -> Option<DagAssetRayInfo> {
         let asset = self.assets.get(aid as usize)?.as_ref()?;
@@ -383,6 +253,69 @@ impl GeometryStreamingSystem {
         Ok(copies)
     }
 
+    fn place_root_pages(
+        &mut self,
+        runtime_asset_id: u32,
+        shared_candidate: Option<shared_root::ParsedSmallRoot>,
+        root_pages: Vec<(FixupChunk, Vec<u8>)>,
+        page_states: &[PageStreamingState],
+    ) -> Vec<RootPage> {
+        let nr = root_pages.len();
+        let mut roots = Vec::with_capacity(nr);
+        if let Some(parsed) = shared_candidate {
+            let (mut fixup, _raw_payload) = root_pages.into_iter().next().unwrap();
+            let free_slots = &mut self.free_root_slots;
+            let resident_bits = &mut self.root_slot_resident;
+            let (place, allocated_new) = self
+                .shared_roots
+                .allocate(parsed, &mut fixup, || {
+                    let s = free_slots.pop()?;
+                    resident_bits[s as usize] = true;
+                    Some(s)
+                })
+                .expect("reserved root slot for shared bin");
+            if allocated_new {
+                self.stats.root_pages_resident += 1;
+            }
+            roots.push(RootPage {
+                slot: place.phys_slot,
+                shared_bin: Some(place.bin_id),
+                flags: PageFlags::default(),
+            });
+            self.pending_root_uploads.push_back(PendingRootUpload {
+                owner: Some(runtime_asset_id),
+                phys_slot: place.phys_slot,
+                shared_bin: Some(place.bin_id),
+                cluster_base: place.cluster_base,
+                cluster_count: place.cluster_count,
+                payload: RootUploadPayload::Slices(place.slices),
+                fixup,
+            });
+        } else {
+            for (page_i, (fixup, mut payload)) in root_pages.into_iter().enumerate() {
+                let slot = self.free_root_slots.pop().unwrap();
+                self.root_slot_resident[slot as usize] = true;
+                let cluster_count = page_states[page_i].cluster_count;
+                roots.push(RootPage {
+                    slot,
+                    shared_bin: None,
+                    flags: PageFlags::prepare(&mut payload, runtime_asset_id),
+                });
+                self.pending_root_uploads.push_back(PendingRootUpload {
+                    owner: Some(runtime_asset_id),
+                    phys_slot: slot,
+                    shared_bin: None,
+                    cluster_base: 0,
+                    cluster_count,
+                    payload: RootUploadPayload::Full(payload),
+                    fixup,
+                });
+            }
+            self.stats.root_pages_resident += nr as u32;
+        }
+        roots
+    }
+
     /// Reserve device addresses now. Page installation publishes all pending metadata
     /// in the same transfer batch, even on a frame with zero optional page budget.
     pub(crate) fn queue_asset(
@@ -436,10 +369,8 @@ impl GeometryStreamingSystem {
                 MemoryLocation::GpuOnly,
             )
         };
-        let bvh_bytes = bytemuck::cast_slice(&meta.bvh_nodes);
-        let group_bytes = bytemuck::cast_slice(&meta.groups);
-        let bvh_buf = allocate("DagBvh", bvh_bytes)?;
-        let groups_buf = allocate("DagGrp", group_bytes)?;
+        let bvh_buf = allocate("DagBvh", bytemuck::cast_slice(&meta.bvh_nodes))?;
+        let groups_buf = allocate("DagGrp", bytemuck::cast_slice(&meta.groups))?;
         let desc = GpuClusterAsset {
             bvh_bda: bvh_buf.device_address,
             groups_bda: groups_buf.device_address,
@@ -456,8 +387,7 @@ impl GeometryStreamingSystem {
             num_streaming_pages: meta.num_streaming_pages,
             flags: u32::from(meta.has_voxel_bricks) | (u32::from(meta.has_skin_stream) << 1),
         };
-        let desc_bytes = bytemuck::bytes_of(&desc);
-        let asset_desc_buf = allocate("DagDesc", desc_bytes)?;
+        let asset_desc_buf = allocate("DagDesc", bytemuck::bytes_of(&desc))?;
         let has_voxel_bricks = meta.has_voxel_bricks || meta.voxel_cluster_count > 0;
         let (pinned_ray_pages, min_voxel_error, preloaded_ray_pages) = if has_voxel_bricks {
             self.voxel_asset_count += 1;
@@ -476,58 +406,12 @@ impl GeometryStreamingSystem {
             None
         };
 
-        let mut roots = Vec::with_capacity(nr);
-        if let Some(parsed) = shared_candidate {
-            let (mut fixup, _raw_payload) = meta.root_pages.into_iter().next().unwrap();
-            let free_slots = &mut self.free_root_slots;
-            let resident_bits = &mut self.root_slot_resident;
-            let (place, allocated_new) = self
-                .shared_roots
-                .allocate(parsed, &mut fixup, || {
-                    let s = free_slots.pop()?;
-                    resident_bits[s as usize] = true;
-                    Some(s)
-                })
-                .expect("reserved root slot for shared bin");
-            if allocated_new {
-                self.stats.root_pages_resident += 1;
-            }
-            roots.push(RootPage {
-                slot: place.phys_slot,
-                shared_bin: Some(place.bin_id),
-                flags: PageFlags::default(),
-            });
-            self.pending_root_uploads.push_back(PendingRootUpload {
-                owner: Some(runtime_asset_id),
-                phys_slot: place.phys_slot,
-                shared_bin: Some(place.bin_id),
-                cluster_base: place.cluster_base,
-                cluster_count: place.cluster_count,
-                payload: RootUploadPayload::Slices(place.slices),
-                fixup,
-            });
-        } else {
-            for (page_i, (fixup, mut payload)) in meta.root_pages.into_iter().enumerate() {
-                let slot = self.free_root_slots.pop().unwrap();
-                self.root_slot_resident[slot as usize] = true;
-                let cluster_count = meta.page_states[page_i].cluster_count;
-                roots.push(RootPage {
-                    slot,
-                    shared_bin: None,
-                    flags: PageFlags::prepare(&mut payload, runtime_asset_id),
-                });
-                self.pending_root_uploads.push_back(PendingRootUpload {
-                    owner: Some(runtime_asset_id),
-                    phys_slot: slot,
-                    shared_bin: None,
-                    cluster_base: 0,
-                    cluster_count,
-                    payload: RootUploadPayload::Full(payload),
-                    fixup,
-                });
-            }
-            self.stats.root_pages_resident += nr as u32;
-        }
+        let roots = self.place_root_pages(
+            runtime_asset_id,
+            shared_candidate,
+            meta.root_pages,
+            &meta.page_states,
+        );
 
         let streamable_bytes: u64 = meta.page_states[nr..]
             .iter()

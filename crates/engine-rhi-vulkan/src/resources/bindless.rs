@@ -1,17 +1,148 @@
 use crate::convert::{
-    from_vk_descriptor_set, from_vk_pipeline_layout, from_vk_sampler, vk_image_layout,
-    vk_image_view, vk_sampler,
+    from_vk_descriptor_set, from_vk_pipeline_layout, vk_image_layout, vk_image_view,
 };
 use crate::device::VulkanDevice;
 use anyhow::Result;
 use ash::vk;
-use engine_rhi::{
-    DescriptorSetHandle, ImageLayout, ImageViewHandle, PipelineLayoutHandle, SamplerHandle,
-};
+use engine_rhi::{DescriptorSetHandle, ImageLayout, ImageViewHandle, PipelineLayoutHandle};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},
 };
+
+struct DescriptorSlots {
+    binding: u32,
+    capacity: u32,
+    next: AtomicU32,
+    /// Timeline-gated free list preventing descriptor exhaustion on resize / streaming eviction.
+    free: Mutex<Vec<u32>>,
+    retired: Mutex<Vec<(u64, u32)>>,
+}
+
+impl DescriptorSlots {
+    fn new(binding: u32, capacity: u32) -> Self {
+        Self {
+            binding,
+            capacity,
+            next: AtomicU32::new(0),
+            free: Mutex::new(Vec::new()),
+            retired: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn alloc(&self, kind: &str) -> u32 {
+        let slot = if let Some(reused) = self.free.lock().unwrap().pop() {
+            reused
+        } else {
+            self.next.fetch_add(1, Ordering::Relaxed)
+        };
+        assert!(slot < self.capacity, "Bindless {kind} heap full");
+        slot
+    }
+
+    fn retire(
+        &self,
+        device: &VulkanDevice,
+        set: DescriptorSetHandle,
+        slot: u32,
+        retire_timeline: u64,
+    ) {
+        if slot < self.capacity
+            && device
+                .validation
+                .retire(set, self.binding, slot, retire_timeline)
+        {
+            self.retired.lock().unwrap().push((retire_timeline, slot));
+        }
+    }
+
+    fn reclaim(
+        &self,
+        device: &VulkanDevice,
+        set: DescriptorSetHandle,
+        completed_timeline: u64,
+    ) -> usize {
+        let mut reclaimed = 0usize;
+        let mut retired = self.retired.lock().unwrap();
+        let mut free = self.free.lock().unwrap();
+        retired.retain(|&(tl, slot)| {
+            if tl <= completed_timeline {
+                device
+                    .validation
+                    .reclaim(set, self.binding, slot, completed_timeline);
+                free.push(slot);
+                reclaimed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        reclaimed
+    }
+}
+
+fn create_sampler(
+    device: &ash::Device,
+    filter: vk::Filter,
+    mipmap: vk::SamplerMipmapMode,
+    address: vk::SamplerAddressMode,
+    anisotropy: Option<f32>,
+    max_lod: f32,
+) -> Result<vk::Sampler> {
+    let mut info = vk::SamplerCreateInfo::default()
+        .mag_filter(filter)
+        .min_filter(filter)
+        .mipmap_mode(mipmap)
+        .address_mode_u(address)
+        .address_mode_v(address)
+        .address_mode_w(address)
+        .max_lod(max_lod);
+    if let Some(max_aniso) = anisotropy {
+        info = info.anisotropy_enable(true).max_anisotropy(max_aniso);
+    }
+    Ok(unsafe { device.create_sampler(&info, None) }?)
+}
+
+fn create_builtin_samplers(device: &ash::Device) -> Result<[vk::Sampler; 4]> {
+    Ok([
+        // Slot 0: Linear + Repeat + 8x Anisotropy
+        create_sampler(
+            device,
+            vk::Filter::LINEAR,
+            vk::SamplerMipmapMode::LINEAR,
+            vk::SamplerAddressMode::REPEAT,
+            Some(8.0),
+            vk::LOD_CLAMP_NONE,
+        )?,
+        // Slot 1: Nearest + ClampToEdge
+        create_sampler(
+            device,
+            vk::Filter::NEAREST,
+            vk::SamplerMipmapMode::NEAREST,
+            vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            None,
+            0.0,
+        )?,
+        // Slot 2: Linear + ClampToEdge + 8x Anisotropy for bordered SVT Physical Tile Atlases
+        create_sampler(
+            device,
+            vk::Filter::LINEAR,
+            vk::SamplerMipmapMode::LINEAR,
+            vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            Some(8.0),
+            vk::LOD_CLAMP_NONE,
+        )?,
+        // Slot 3: Linear + ClampToEdge
+        create_sampler(
+            device,
+            vk::Filter::LINEAR,
+            vk::SamplerMipmapMode::LINEAR,
+            vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            None,
+            vk::LOD_CLAMP_NONE,
+        )?,
+    ])
+}
 
 /// Global Bindless Descriptor Heap (single long-lived DescriptorSet bound once per pass).
 /// - Binding 0: `SAMPLED_IMAGE[4096]`
@@ -21,24 +152,15 @@ use std::sync::{
 /// All buffers are addressed directly via 64-bit Buffer Device Address (BDA) in push constants.
 pub struct BindlessHeap {
     pub device: Arc<VulkanDevice>,
-    pub(crate) pool: vk::DescriptorPool,
-    pub(crate) set_layout: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    set_layout: vk::DescriptorSetLayout,
     pub(crate) vk_set: vk::DescriptorSet,
     pub(crate) vk_pipeline_layout: vk::PipelineLayout,
     pub set: DescriptorSetHandle,
     pub pipeline_layout: PipelineLayoutHandle,
-    linear_sampler: SamplerHandle,
-    nearest_sampler: SamplerHandle,
-    linear_clamp_aniso_sampler: SamplerHandle,
-    linear_clamp_sampler: SamplerHandle,
-    next_sampled: AtomicU32,
-    next_storage: AtomicU32,
-    next_sampler: AtomicU32,
-    /// Timeline-gated Free-List preventing descriptor exhaustion on resize / streaming eviction!
-    free_sampled: Mutex<Vec<u32>>,
-    free_storage: Mutex<Vec<u32>>,
-    retired_sampled: Mutex<Vec<(u64, u32)>>,
-    retired_storage: Mutex<Vec<(u64, u32)>>,
+    samplers: [vk::Sampler; 4],
+    sampled: DescriptorSlots,
+    storage: DescriptorSlots,
 }
 
 impl BindlessHeap {
@@ -66,17 +188,10 @@ impl BindlessHeap {
                 .stage_flags(vk::ShaderStageFlags::ALL),
         ];
 
-        let binding_flags = [
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING,
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING,
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING,
-        ];
+        let flags = vk::DescriptorBindingFlags::PARTIALLY_BOUND
+            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
+        let binding_flags = [flags; 3];
         let mut ext_flags =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
         let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
@@ -125,67 +240,18 @@ impl BindlessHeap {
             .push_constant_ranges(&pc_range);
         let vk_pipeline_layout = unsafe { device.device.create_pipeline_layout(&pl_info, None) }?;
 
-        let linear_sampler = from_vk_sampler(unsafe {
-            device.device.create_sampler(
-                &vk::SamplerCreateInfo::default()
-                    .mag_filter(vk::Filter::LINEAR)
-                    .min_filter(vk::Filter::LINEAR)
-                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-                    .address_mode_u(vk::SamplerAddressMode::REPEAT)
-                    .address_mode_v(vk::SamplerAddressMode::REPEAT)
-                    .address_mode_w(vk::SamplerAddressMode::REPEAT)
-                    .anisotropy_enable(true)
-                    .max_anisotropy(8.0)
-                    .max_lod(vk::LOD_CLAMP_NONE),
-                None,
-            )
-        }?);
+        let samplers = create_builtin_samplers(&device.device)?;
+        let sampler_infos =
+            samplers.map(|sampler| vk::DescriptorImageInfo::default().sampler(sampler));
+        let sampler_write = [vk::WriteDescriptorSet::default()
+            .dst_set(vk_set)
+            .dst_binding(2)
+            .dst_array_element(0)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .image_info(&sampler_infos)];
+        unsafe { device.device.update_descriptor_sets(&sampler_write, &[]) };
 
-        let nearest_sampler = from_vk_sampler(unsafe {
-            device.device.create_sampler(
-                &vk::SamplerCreateInfo::default()
-                    .mag_filter(vk::Filter::NEAREST)
-                    .min_filter(vk::Filter::NEAREST)
-                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
-                None,
-            )
-        }?);
-
-        // Slot 2: Linear + ClampToEdge + 8× Anisotropy for bordered SVT Physical Tile Atlases!
-        let linear_clamp_aniso_sampler = from_vk_sampler(unsafe {
-            device.device.create_sampler(
-                &vk::SamplerCreateInfo::default()
-                    .mag_filter(vk::Filter::LINEAR)
-                    .min_filter(vk::Filter::LINEAR)
-                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .anisotropy_enable(true)
-                    .max_anisotropy(8.0)
-                    .max_lod(vk::LOD_CLAMP_NONE),
-                None,
-            )
-        }?);
-
-        let linear_clamp_sampler = from_vk_sampler(unsafe {
-            device.device.create_sampler(
-                &vk::SamplerCreateInfo::default()
-                    .mag_filter(vk::Filter::LINEAR)
-                    .min_filter(vk::Filter::LINEAR)
-                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .max_lod(vk::LOD_CLAMP_NONE),
-                None,
-            )
-        }?);
-
-        let heap = Arc::new(Self {
+        Ok(Arc::new(Self {
             device,
             pool,
             set_layout,
@@ -193,163 +259,77 @@ impl BindlessHeap {
             vk_pipeline_layout,
             set: from_vk_descriptor_set(vk_set),
             pipeline_layout: from_vk_pipeline_layout(vk_pipeline_layout),
-            linear_sampler,
-            nearest_sampler,
-            linear_clamp_aniso_sampler,
-            linear_clamp_sampler,
-            next_sampled: AtomicU32::new(0),
-            next_storage: AtomicU32::new(0),
-            next_sampler: AtomicU32::new(0),
-            free_sampled: Mutex::new(Vec::new()),
-            free_storage: Mutex::new(Vec::new()),
-            retired_sampled: Mutex::new(Vec::new()),
-            retired_storage: Mutex::new(Vec::new()),
-        });
-
-        // Register built-in samplers at fixed indices 0, 1, 2, 3
-        heap.register_sampler(linear_sampler);
-        heap.register_sampler(nearest_sampler);
-        heap.register_sampler(linear_clamp_aniso_sampler);
-        heap.register_sampler(linear_clamp_sampler);
-        Ok(heap)
+            samplers,
+            sampled: DescriptorSlots::new(0, Self::MAX_SAMPLED_IMAGES),
+            storage: DescriptorSlots::new(1, Self::MAX_STORAGE_IMAGES),
+        }))
     }
 
     pub fn register_sampled_image(&self, view: ImageViewHandle, layout: ImageLayout) -> u32 {
-        let slot = if let Some(reused) = self.free_sampled.lock().unwrap().pop() {
-            reused
-        } else {
-            self.next_sampled.fetch_add(1, Ordering::Relaxed)
-        };
-        assert!(
-            slot < Self::MAX_SAMPLED_IMAGES,
-            "Bindless sampled image heap full"
-        );
+        let slot = self.sampled.alloc("sampled image");
         self.device.validation.binding(self.set, 0, slot, view);
-        self.write_sampled_image(slot, view, layout);
+        self.write_image_descriptor(
+            0,
+            slot,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            view,
+            vk_image_layout(layout),
+        );
         slot
     }
 
     /// Schedule a sampled bindless slot for reuse once the GPU reaches `retire_timeline`.
     pub fn retire_sampled_image(&self, slot: u32, retire_timeline: u64) {
-        if slot < Self::MAX_SAMPLED_IMAGES
-            && self
-                .device
-                .validation
-                .retire(self.set, 0, slot, retire_timeline)
-        {
-            self.retired_sampled
-                .lock()
-                .unwrap()
-                .push((retire_timeline, slot));
-        }
-    }
-
-    fn write_sampled_image(&self, slot: u32, view: ImageViewHandle, layout: ImageLayout) {
-        let img = [vk::DescriptorImageInfo::default()
-            .image_view(vk_image_view(view))
-            .image_layout(vk_image_layout(layout))];
-        let write = [vk::WriteDescriptorSet::default()
-            .dst_set(self.vk_set)
-            .dst_binding(0)
-            .dst_array_element(slot)
-            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-            .image_info(&img)];
-        unsafe { self.device.device.update_descriptor_sets(&write, &[]) };
+        self.sampled
+            .retire(&self.device, self.set, slot, retire_timeline);
     }
 
     pub fn register_storage_image(&self, view: ImageViewHandle) -> u32 {
-        let slot = if let Some(reused) = self.free_storage.lock().unwrap().pop() {
-            reused
-        } else {
-            self.next_storage.fetch_add(1, Ordering::Relaxed)
-        };
-        assert!(
-            slot < Self::MAX_STORAGE_IMAGES,
-            "Bindless storage image heap full"
-        );
+        let slot = self.storage.alloc("storage image");
         self.device.validation.binding(self.set, 1, slot, view);
-        self.write_storage_image(slot, view);
+        self.write_image_descriptor(
+            1,
+            slot,
+            vk::DescriptorType::STORAGE_IMAGE,
+            view,
+            vk::ImageLayout::GENERAL,
+        );
         slot
     }
 
     /// Schedule a storage bindless slot for reuse once the GPU reaches `retire_timeline`.
     pub fn retire_storage_image(&self, slot: u32, retire_timeline: u64) {
-        if slot < Self::MAX_STORAGE_IMAGES
-            && self
-                .device
-                .validation
-                .retire(self.set, 1, slot, retire_timeline)
-        {
-            self.retired_storage
-                .lock()
-                .unwrap()
-                .push((retire_timeline, slot));
-        }
+        self.storage
+            .retire(&self.device, self.set, slot, retire_timeline);
     }
 
     /// Reclaim all retired sampled/storage bindless slots whose timeline has completed on the GPU.
     pub fn reclaim_completed(&self, completed_timeline: u64) -> usize {
-        let mut reclaimed = 0usize;
-        {
-            let mut retired = self.retired_sampled.lock().unwrap();
-            let mut free = self.free_sampled.lock().unwrap();
-            retired.retain(|&(tl, slot)| {
-                if tl <= completed_timeline {
-                    self.device
-                        .validation
-                        .reclaim(self.set, 0, slot, completed_timeline);
-                    free.push(slot);
-                    reclaimed += 1;
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        {
-            let mut retired = self.retired_storage.lock().unwrap();
-            let mut free = self.free_storage.lock().unwrap();
-            retired.retain(|&(tl, slot)| {
-                if tl <= completed_timeline {
-                    self.device
-                        .validation
-                        .reclaim(self.set, 1, slot, completed_timeline);
-                    free.push(slot);
-                    reclaimed += 1;
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        reclaimed
+        self.sampled
+            .reclaim(&self.device, self.set, completed_timeline)
+            + self
+                .storage
+                .reclaim(&self.device, self.set, completed_timeline)
     }
 
-    fn write_storage_image(&self, slot: u32, view: ImageViewHandle) {
+    fn write_image_descriptor(
+        &self,
+        binding: u32,
+        slot: u32,
+        ty: vk::DescriptorType,
+        view: ImageViewHandle,
+        layout: vk::ImageLayout,
+    ) {
         let img = [vk::DescriptorImageInfo::default()
             .image_view(vk_image_view(view))
-            .image_layout(vk::ImageLayout::GENERAL)];
+            .image_layout(layout)];
         let write = [vk::WriteDescriptorSet::default()
             .dst_set(self.vk_set)
-            .dst_binding(1)
+            .dst_binding(binding)
             .dst_array_element(slot)
-            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_type(ty)
             .image_info(&img)];
         unsafe { self.device.device.update_descriptor_sets(&write, &[]) };
-    }
-
-    fn register_sampler(&self, sampler: SamplerHandle) -> u32 {
-        let slot = self.next_sampler.fetch_add(1, Ordering::Relaxed);
-        assert!(slot < Self::MAX_SAMPLERS, "Bindless sampler heap full");
-        let img = [vk::DescriptorImageInfo::default().sampler(vk_sampler(sampler))];
-        let write = [vk::WriteDescriptorSet::default()
-            .dst_set(self.vk_set)
-            .dst_binding(2)
-            .dst_array_element(slot)
-            .descriptor_type(vk::DescriptorType::SAMPLER)
-            .image_info(&img)];
-        unsafe { self.device.device.update_descriptor_sets(&write, &[]) };
-        slot
     }
 }
 
@@ -357,18 +337,9 @@ impl Drop for BindlessHeap {
     fn drop(&mut self) {
         self.device.release_heap(self.set);
         unsafe {
-            self.device
-                .device
-                .destroy_sampler(vk_sampler(self.linear_sampler), None);
-            self.device
-                .device
-                .destroy_sampler(vk_sampler(self.nearest_sampler), None);
-            self.device
-                .device
-                .destroy_sampler(vk_sampler(self.linear_clamp_aniso_sampler), None);
-            self.device
-                .device
-                .destroy_sampler(vk_sampler(self.linear_clamp_sampler), None);
+            for sampler in self.samplers {
+                self.device.device.destroy_sampler(sampler, None);
+            }
             self.device
                 .device
                 .destroy_pipeline_layout(self.vk_pipeline_layout, None);

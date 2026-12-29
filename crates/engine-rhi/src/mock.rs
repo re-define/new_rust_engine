@@ -82,76 +82,88 @@ pub enum MockCmd {
     Dispatch([u32; 3]),
 }
 
+#[derive(Debug, Default)]
+struct CommandLog(Mutex<Vec<MockCmd>>);
+
+impl CommandLog {
+    fn push(&self, cmd: MockCmd) {
+        self.0.lock().unwrap().push(cmd);
+    }
+
+    fn snapshot(&self) -> Vec<MockCmd> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn take(&self) -> Vec<MockCmd> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+
+    fn count(&self, predicate: impl Fn(&MockCmd) -> bool) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&cmd| predicate(cmd))
+            .count()
+    }
+}
+
 /// Recording mock for [`RenderEncoder`] usable in pure-CPU tests.
 #[derive(Debug, Default)]
 pub struct MockRenderEncoder {
-    commands: Mutex<Vec<MockCmd>>,
+    commands: CommandLog,
     mesh_tasks: bool,
 }
 
 impl MockRenderEncoder {
     pub fn new(mesh_tasks: bool) -> Self {
         Self {
-            commands: Mutex::new(Vec::new()),
+            commands: CommandLog::default(),
             mesh_tasks,
         }
     }
 
     pub fn commands(&self) -> Vec<MockCmd> {
-        self.commands.lock().unwrap().clone()
+        self.commands.snapshot()
     }
 
     pub fn take_commands(&self) -> Vec<MockCmd> {
-        std::mem::take(&mut *self.commands.lock().unwrap())
+        self.commands.take()
     }
 
     pub fn draw_count(&self) -> usize {
-        self.commands
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c,
-                    MockCmd::Draw { .. }
-                        | MockCmd::DrawIndirect { .. }
-                        | MockCmd::DrawIndexed { .. }
-                        | MockCmd::DrawIndexedIndirect { .. }
-                        | MockCmd::DrawMeshTasksIndirect { .. }
-                )
-            })
-            .count()
+        self.commands.count(|c| {
+            matches!(
+                c,
+                MockCmd::Draw { .. }
+                    | MockCmd::DrawIndirect { .. }
+                    | MockCmd::DrawIndexed { .. }
+                    | MockCmd::DrawIndexedIndirect { .. }
+                    | MockCmd::DrawMeshTasksIndirect { .. }
+            )
+        })
     }
 }
 
 impl RenderEncoder for MockRenderEncoder {
     fn bind_graphics_pipeline(&self, pipeline: PipelineHandle) {
-        self.commands
-            .lock()
-            .unwrap()
-            .push(MockCmd::BindGraphicsPipeline(pipeline));
+        self.commands.push(MockCmd::BindGraphicsPipeline(pipeline));
     }
 
     fn push_constants_bytes(&self, bytes: &[u8]) {
-        self.commands
-            .lock()
-            .unwrap()
-            .push(MockCmd::PushConstants(bytes.to_vec()));
+        self.commands.push(MockCmd::PushConstants(bytes.to_vec()));
     }
 
     fn bind_index_buffer(&self, buffer: BufferHandle, offset: u64, index_type: IndexType) {
-        self.commands
-            .lock()
-            .unwrap()
-            .push(MockCmd::BindIndexBuffer {
-                buffer,
-                offset,
-                index_type,
-            });
+        self.commands.push(MockCmd::BindIndexBuffer {
+            buffer,
+            offset,
+            index_type,
+        });
     }
 
     fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
-        self.commands.lock().unwrap().push(MockCmd::Draw {
+        self.commands.push(MockCmd::Draw {
             vertex_count,
             instance_count,
             first_vertex,
@@ -166,7 +178,7 @@ impl RenderEncoder for MockRenderEncoder {
         draw_count: u32,
         stride: u32,
     ) {
-        self.commands.lock().unwrap().push(MockCmd::DrawIndirect {
+        self.commands.push(MockCmd::DrawIndirect {
             buffer,
             offset,
             draw_count,
@@ -182,7 +194,7 @@ impl RenderEncoder for MockRenderEncoder {
         vertex_offset: i32,
         first_instance: u32,
     ) {
-        self.commands.lock().unwrap().push(MockCmd::DrawIndexed {
+        self.commands.push(MockCmd::DrawIndexed {
             index_count,
             instance_count,
             first_index,
@@ -198,15 +210,12 @@ impl RenderEncoder for MockRenderEncoder {
         draw_count: u32,
         stride: u32,
     ) {
-        self.commands
-            .lock()
-            .unwrap()
-            .push(MockCmd::DrawIndexedIndirect {
-                buffer,
-                offset,
-                draw_count,
-                stride,
-            });
+        self.commands.push(MockCmd::DrawIndexedIndirect {
+            buffer,
+            offset,
+            draw_count,
+            stride,
+        });
     }
 
     fn draw_mesh_tasks_indirect(
@@ -216,15 +225,12 @@ impl RenderEncoder for MockRenderEncoder {
         draw_count: u32,
         stride: u32,
     ) {
-        self.commands
-            .lock()
-            .unwrap()
-            .push(MockCmd::DrawMeshTasksIndirect {
-                buffer,
-                offset,
-                draw_count,
-                stride,
-            });
+        self.commands.push(MockCmd::DrawMeshTasksIndirect {
+            buffer,
+            offset,
+            draw_count,
+            stride,
+        });
     }
 
     fn supports_mesh_tasks(&self) -> bool {
@@ -235,7 +241,7 @@ impl RenderEncoder for MockRenderEncoder {
 /// Recording mock for [`ImmediateEncoder`] usable in pure-CPU upload/compute tests.
 #[derive(Debug, Default)]
 pub struct MockImmediateEncoder {
-    commands: Mutex<Vec<MockCmd>>,
+    commands: CommandLog,
 }
 
 impl MockImmediateEncoder {
@@ -244,42 +250,30 @@ impl MockImmediateEncoder {
     }
 
     pub fn commands(&self) -> Vec<MockCmd> {
-        self.commands.lock().unwrap().clone()
+        self.commands.snapshot()
     }
 
     pub fn take_commands(&self) -> Vec<MockCmd> {
-        std::mem::take(&mut *self.commands.lock().unwrap())
+        self.commands.take()
     }
 
     pub fn dispatch_count(&self) -> usize {
-        self.commands
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| matches!(c, MockCmd::Dispatch(_)))
-            .count()
+        self.commands.count(|c| matches!(c, MockCmd::Dispatch(_)))
     }
 
     pub fn barrier_count(&self) -> usize {
         self.commands
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| matches!(c, MockCmd::PipelineBarrier(_)))
-            .count()
+            .count(|c| matches!(c, MockCmd::PipelineBarrier(_)))
     }
 }
 
 impl ImmediateEncoder for MockImmediateEncoder {
     fn pipeline_barrier(&self, plan: &BarrierPlan) {
-        self.commands
-            .lock()
-            .unwrap()
-            .push(MockCmd::PipelineBarrier(plan.clone()));
+        self.commands.push(MockCmd::PipelineBarrier(plan.clone()));
     }
 
     fn copy_buffer(&self, src: BufferHandle, dst: BufferHandle, regions: &[BufferCopy]) {
-        self.commands.lock().unwrap().push(MockCmd::CopyBuffer {
+        self.commands.push(MockCmd::CopyBuffer {
             src,
             dst,
             regions: regions.to_vec(),
@@ -287,7 +281,7 @@ impl ImmediateEncoder for MockImmediateEncoder {
     }
 
     fn fill_buffer(&self, buffer: BufferHandle, offset: u64, size: u64, value: u32) {
-        self.commands.lock().unwrap().push(MockCmd::FillBuffer {
+        self.commands.push(MockCmd::FillBuffer {
             buffer,
             offset,
             size,
@@ -302,22 +296,16 @@ impl ImmediateEncoder for MockImmediateEncoder {
         dst_layout: ImageLayout,
         regions: &[BufferImageCopy],
     ) {
-        self.commands
-            .lock()
-            .unwrap()
-            .push(MockCmd::CopyBufferToImage {
-                src_buffer,
-                dst_image,
-                dst_layout,
-                regions: regions.to_vec(),
-            });
+        self.commands.push(MockCmd::CopyBufferToImage {
+            src_buffer,
+            dst_image,
+            dst_layout,
+            regions: regions.to_vec(),
+        });
     }
 
     fn bind_compute_pipeline(&self, pipeline: PipelineHandle) {
-        self.commands
-            .lock()
-            .unwrap()
-            .push(MockCmd::BindComputePipeline(pipeline));
+        self.commands.push(MockCmd::BindComputePipeline(pipeline));
     }
 
     fn push_constants_bytes(
@@ -327,22 +315,16 @@ impl ImmediateEncoder for MockImmediateEncoder {
         offset: u32,
         bytes: &[u8],
     ) {
-        self.commands
-            .lock()
-            .unwrap()
-            .push(MockCmd::ComputePushConstants {
-                layout,
-                stages,
-                offset,
-                bytes: bytes.to_vec(),
-            });
+        self.commands.push(MockCmd::ComputePushConstants {
+            layout,
+            stages,
+            offset,
+            bytes: bytes.to_vec(),
+        });
     }
 
     fn dispatch(&self, x: u32, y: u32, z: u32) {
-        self.commands
-            .lock()
-            .unwrap()
-            .push(MockCmd::Dispatch([x, y, z]));
+        self.commands.push(MockCmd::Dispatch([x, y, z]));
     }
 }
 
@@ -371,10 +353,7 @@ impl MockRayTracingBackend {
             capabilities: RayTracingCapabilities {
                 ray_query: true,
                 acceleration_structure: true,
-                cluster_acceleration: false,
-                partitioned_acceleration: false,
-                ray_tracing_pipeline: false,
-                invocation_reorder: false,
+                ..Self::none().capabilities
             },
         }
     }
@@ -382,12 +361,9 @@ impl MockRayTracingBackend {
     pub const fn cluster_accelerated() -> Self {
         Self {
             capabilities: RayTracingCapabilities {
-                ray_query: true,
-                acceleration_structure: true,
                 cluster_acceleration: true,
                 partitioned_acceleration: true,
-                ray_tracing_pipeline: false,
-                invocation_reorder: false,
+                ..Self::standard_khr().capabilities
             },
         }
     }
@@ -395,12 +371,9 @@ impl MockRayTracingBackend {
     pub const fn path_tracing_ser() -> Self {
         Self {
             capabilities: RayTracingCapabilities {
-                ray_query: true,
-                acceleration_structure: true,
-                cluster_acceleration: true,
-                partitioned_acceleration: true,
                 ray_tracing_pipeline: true,
                 invocation_reorder: true,
+                ..Self::cluster_accelerated().capabilities
             },
         }
     }
@@ -483,9 +456,7 @@ impl ResourceAuditFrame for MockResourceAudit {
         if self.strict_imports {
             ensure!(
                 self.imported_images.contains_key(&image),
-                "MockResourceAudit: image {:?} used at {:?} was never imported",
-                image,
-                site
+                "MockResourceAudit: image {image:?} used at {site:?} was never imported"
             );
         }
         self.image_audits
@@ -502,9 +473,7 @@ impl ResourceAuditFrame for MockResourceAudit {
         if self.strict_imports {
             ensure!(
                 self.imported_buffers.contains_key(&buffer),
-                "MockResourceAudit: buffer {:?} used at {:?} was never imported",
-                buffer,
-                site
+                "MockResourceAudit: buffer {buffer:?} used at {site:?} was never imported"
             );
         }
         self.buffer_audits

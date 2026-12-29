@@ -7,8 +7,8 @@ use crate::{GpuBuffer, VulkanDevice};
 use anyhow::Result;
 use ash::vk;
 
-/// Full GPU-indirect `VK_NV_cluster_acceleration_structure` build/move/size command supporting
-/// `IMPLICIT_DESTINATIONS`, `EXPLICIT_DESTINATIONS`, `COMPUTE_SIZES`, `MOVE_OBJECTS`,
+/// Full GPU-indirect `VK_NV_cluster_acceleration_structure` build/move command supporting
+/// `IMPLICIT_DESTINATIONS`, `EXPLICIT_DESTINATIONS`, `MOVE_OBJECTS`,
 /// `BUILD_TRIANGLE_CLUSTER`, `BUILD_TRIANGLE_CLUSTER_TEMPLATE`, `INSTANTIATE_TRIANGLE_CLUSTER`,
 /// `BUILD_CLUSTERS_BOTTOM_LEVEL`, and GPU-driven `count_address`.
 #[derive(Clone)]
@@ -206,7 +206,7 @@ impl AccelerationBuild {
 
 /// Temporary host inputs and retired tables kept alive until the active frame slot completes.
 #[derive(Default)]
-pub struct BuildResources(Vec<(GpuBuffer, bool)>);
+pub struct BuildResources(Vec<GpuBuffer>);
 
 impl BuildResources {
     pub fn declare(
@@ -214,20 +214,20 @@ impl BuildResources {
         frame: &mut dyn engine_rhi::ResourceAuditFrame,
         site: engine_rhi::ResourceSiteDesc,
     ) -> Result<()> {
-        for (buffer, written) in &self.0 {
-            frame.audit_buffer(buffer.handle, site, *written)?;
+        for buffer in &self.0 {
+            frame.audit_buffer(buffer.handle, site, false)?;
         }
         Ok(())
     }
 
     pub fn keep_buffer(&mut self, b: GpuBuffer) {
-        self.0.push((b, false));
+        self.0.push(b);
     }
 
     #[cfg(test)]
     pub(super) fn keep(&mut self, b: GpuBuffer) -> u64 {
         let address = b.device_address;
-        self.0.push((b, false));
+        self.0.push(b);
         address
     }
 }

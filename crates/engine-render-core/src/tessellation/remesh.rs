@@ -81,13 +81,51 @@ impl PatchMetric {
     }
 }
 
+#[inline]
+fn edge_key(a: u32, b: u32) -> (u32, u32) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+#[inline]
+fn tri_has_directed_edge(tri: [u32; 3], u: u32, v: u32) -> bool {
+    (tri[0] == u && tri[1] == v) || (tri[1] == u && tri[2] == v) || (tri[2] == u && tri[0] == v)
+}
+
+#[inline]
+fn tri_area_positive(verts: &[[f64; 3]], tri: [u32; 3]) -> bool {
+    bary_area2(
+        verts[tri[0] as usize],
+        verts[tri[1] as usize],
+        verts[tri[2] as usize],
+    ) > AREA_EPS
+}
+
+fn try_flip_diagonal(
+    verts: &[[f64; 3]],
+    tris: &mut [[u32; 3]],
+    (u, v): (u32, u32),
+    [(t0, o0), (t1, o1)]: [(usize, u32); 2],
+) -> bool {
+    let (nt0, nt1) = if tri_has_directed_edge(tris[t0], u, v) {
+        ([u, o1, o0], [v, o0, o1])
+    } else {
+        ([v, o1, o0], [u, o0, o1])
+    };
+    if tri_area_positive(verts, nt0) && tri_area_positive(verts, nt1) {
+        tris[t0] = nt0;
+        tris[t1] = nt1;
+        true
+    } else {
+        false
+    }
+}
+
 fn build_edge_map(tris: &[[u32; 3]]) -> HashMap<(u32, u32), Vec<(usize, u32)>> {
     let mut edge_map: HashMap<(u32, u32), Vec<(usize, u32)>> =
         HashMap::with_capacity(tris.len() * 2);
     for (ti, &[a, b, c]) in tris.iter().enumerate() {
         for (u, v, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
-            let key = if u < v { (u, v) } else { (v, u) };
-            edge_map.entry(key).or_default().push((ti, opp));
+            edge_map.entry(edge_key(u, v)).or_default().push((ti, opp));
         }
     }
     edge_map
@@ -104,42 +142,21 @@ fn pre_flip_chords(verts: &[[f64; 3]], tris: &mut [[u32; 3]], metric: &PatchMetr
             }
             let (t0, o0) = inc[0];
             let (t1, o1) = inc[1];
-            if touched.contains(&t0) || touched.contains(&t1) || o0 == o1 {
-                continue;
-            }
-            let opp_key = if o0 < o1 { (o0, o1) } else { (o1, o0) };
-            if edge_map.contains_key(&opp_key) {
+            if touched.contains(&t0)
+                || touched.contains(&t1)
+                || o0 == o1
+                || edge_map.contains_key(&edge_key(o0, o1))
+            {
                 continue;
             }
             let len_sqr = metric.length_sqr(verts[u as usize], verts[v as usize]);
             let flip_sqr = metric.length_sqr(verts[o0 as usize], verts[o1 as usize]);
-            if flip_sqr < 0.98 * len_sqr {
-                let tri0 = tris[t0];
-                let u_then_v = (tri0[0] == u && tri0[1] == v)
-                    || (tri0[1] == u && tri0[2] == v)
-                    || (tri0[2] == u && tri0[0] == v);
-                let (nt0, nt1) = if u_then_v {
-                    ([u, o1, o0], [v, o0, o1])
-                } else {
-                    ([v, o1, o0], [u, o0, o1])
-                };
-                if bary_area2(
-                    verts[nt0[0] as usize],
-                    verts[nt0[1] as usize],
-                    verts[nt0[2] as usize],
-                ) > AREA_EPS
-                    && bary_area2(
-                        verts[nt1[0] as usize],
-                        verts[nt1[1] as usize],
-                        verts[nt1[2] as usize],
-                    ) > AREA_EPS
-                {
-                    tris[t0] = nt0;
-                    tris[t1] = nt1;
-                    touched.insert(t0);
-                    touched.insert(t1);
-                    flipped = true;
-                }
+            if flip_sqr < 0.98 * len_sqr
+                && try_flip_diagonal(verts, tris, (u, v), [(t0, o0), (t1, o1)])
+            {
+                touched.insert(t0);
+                touched.insert(t1);
+                flipped = true;
             }
         }
         if !flipped {
@@ -214,13 +231,21 @@ fn relax_interior_vertices(verts: &mut [[f64; 3]], is_boundary: &[bool], tris: &
     max_move
 }
 
-/// Crack-free unequal-edge remesher:
-/// 1. Locks the exact `tx, ty, tz` boundary subdivisions on all 3 edges (100% crack-free guarantee).
-/// 2. Triangulates the interior with strictly positive-area CCW triangles.
-/// 3. Iteratively applies UE6-style interior edge split (`L > 1.33`), interior edge collapse (`L < 0.66`),
-///    Delaunay/shorter-diagonal edge flip (`FlipL^2 < 0.90 * EdgeL^2`), and 1-ring centroid relaxation.
-pub(super) fn build_remeshed_patch(tf: [u32; 3]) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
-    let metric = PatchMetric::new(tf);
+struct RemeshMesh {
+    verts: Vec<[f64; 3]>,
+    is_boundary: Vec<bool>,
+    tris: Vec<[u32; 3]>,
+}
+
+#[derive(Default)]
+struct IterScratch {
+    touched_tris: HashSet<usize>,
+    touched_verts: HashSet<u32>,
+    removed_tris: HashSet<usize>,
+    new_tris: Vec<[u32; 3]>,
+}
+
+fn init_patch_mesh(tf: [u32; 3]) -> RemeshMesh {
     let mut verts: Vec<[f64; 3]> = Vec::new();
     let mut is_boundary: Vec<bool> = Vec::new();
     let mut tris: Vec<[u32; 3]> = Vec::new();
@@ -262,11 +287,174 @@ pub(super) fn build_remeshed_patch(tf: [u32; 3]) -> (Vec<[f64; 3]>, Vec<[u32; 3]
         }
     }
 
+    RemeshMesh {
+        verts,
+        is_boundary,
+        tris,
+    }
+}
+
+fn try_collapse_edge(
+    mesh: &mut RemeshMesh,
+    scratch: &mut IterScratch,
+    (u, v): (u32, u32),
+    (t0, t1): (usize, usize),
+) -> bool {
+    let (keep, remove, target_pos) =
+        match (mesh.is_boundary[u as usize], mesh.is_boundary[v as usize]) {
+            (true, false) => (u, v, mesh.verts[u as usize]),
+            (false, true) => (v, u, mesh.verts[v as usize]),
+            _ => (
+                u,
+                v,
+                [
+                    0.5 * (mesh.verts[u as usize][0] + mesh.verts[v as usize][0]),
+                    0.5 * (mesh.verts[u as usize][1] + mesh.verts[v as usize][1]),
+                    0.5 * (mesh.verts[u as usize][2] + mesh.verts[v as usize][2]),
+                ],
+            ),
+        };
+    let mut n_keep: HashSet<u32> = HashSet::new();
+    let mut n_rem: HashSet<u32> = HashSet::new();
+    let mut incident_any: Vec<usize> = Vec::new();
+    for (ti, &tri) in mesh.tris.iter().enumerate() {
+        if scratch.removed_tris.contains(&ti) {
+            continue;
+        }
+        if tri.contains(&keep) || tri.contains(&remove) {
+            if scratch.touched_tris.contains(&ti) {
+                return false;
+            }
+            incident_any.push(ti);
+            for &(x, y) in &[
+                (tri[0], tri[1]),
+                (tri[1], tri[2]),
+                (tri[2], tri[0]),
+                (tri[1], tri[0]),
+                (tri[2], tri[1]),
+                (tri[0], tri[2]),
+            ] {
+                if x == keep {
+                    n_keep.insert(y);
+                }
+                if x == remove {
+                    n_rem.insert(y);
+                }
+            }
+        }
+    }
+    if n_keep.intersection(&n_rem).count() != 2 {
+        return false;
+    }
+    for &ti in &incident_any {
+        if ti == t0 || ti == t1 {
+            continue;
+        }
+        let tri = mesh.tris[ti];
+        let mut p = [
+            mesh.verts[tri[0] as usize],
+            mesh.verts[tri[1] as usize],
+            mesh.verts[tri[2] as usize],
+        ];
+        for k in 0..3 {
+            if tri[k] == keep || tri[k] == remove {
+                p[k] = target_pos;
+            }
+        }
+        if bary_area2(p[0], p[1], p[2]) <= AREA_EPS {
+            return false;
+        }
+    }
+    mesh.verts[keep as usize] = target_pos;
+    for &ti in &incident_any {
+        scratch.touched_tris.insert(ti);
+        if ti == t0 || ti == t1 {
+            scratch.removed_tris.insert(ti);
+        } else {
+            for idx in mesh.tris[ti].iter_mut() {
+                if *idx == remove {
+                    *idx = keep;
+                }
+            }
+        }
+    }
+    scratch.touched_verts.insert(keep);
+    scratch.touched_verts.insert(remove);
+    true
+}
+
+fn try_split_edge(
+    mesh: &mut RemeshMesh,
+    scratch: &mut IterScratch,
+    (u, v): (u32, u32),
+    [(t0, o0), (t1, o1)]: [(usize, u32); 2],
+) -> bool {
+    let mid = [
+        0.5 * (mesh.verts[u as usize][0] + mesh.verts[v as usize][0]),
+        0.5 * (mesh.verts[u as usize][1] + mesh.verts[v as usize][1]),
+        0.5 * (mesh.verts[u as usize][2] + mesh.verts[v as usize][2]),
+    ];
+    if mid[0] <= INTERIOR_MARGIN || mid[1] <= INTERIOR_MARGIN || mid[2] <= INTERIOR_MARGIN {
+        return false;
+    }
+    let m = mesh.verts.len() as u32;
+    let (c0, c1, c2, c3) = if tri_has_directed_edge(mesh.tris[t0], u, v) {
+        ([u, m, o0], [m, v, o0], [v, m, o1], [m, u, o1])
+    } else {
+        ([v, m, o0], [m, u, o0], [u, m, o1], [m, v, o1])
+    };
+    mesh.verts.push(mid);
+    mesh.is_boundary.push(false);
+    if tri_area_positive(&mesh.verts, c0)
+        && tri_area_positive(&mesh.verts, c1)
+        && tri_area_positive(&mesh.verts, c2)
+        && tri_area_positive(&mesh.verts, c3)
+    {
+        mesh.tris[t0] = c0;
+        mesh.tris[t1] = c2;
+        scratch.new_tris.push(c1);
+        scratch.new_tris.push(c3);
+        scratch.touched_tris.insert(t0);
+        scratch.touched_tris.insert(t1);
+        scratch.touched_verts.extend([u, v, o0, o1]);
+        true
+    } else {
+        mesh.verts.pop();
+        mesh.is_boundary.pop();
+        false
+    }
+}
+
+fn compact_vertices(verts: Vec<[f64; 3]>, tris: &mut [[u32; 3]]) -> Vec<[f64; 3]> {
+    let mut remap = vec![u32::MAX; verts.len()];
+    let mut out_verts = Vec::with_capacity(verts.len());
+    for tri in tris {
+        for idx in tri.iter_mut() {
+            let r = &mut remap[*idx as usize];
+            if *r == u32::MAX {
+                *r = out_verts.len() as u32;
+                out_verts.push(verts[*idx as usize]);
+            }
+            *idx = *r;
+        }
+    }
+    out_verts
+}
+
+/// Crack-free unequal-edge remesher:
+/// 1. Locks the exact `tx, ty, tz` boundary subdivisions on all 3 edges (100% crack-free guarantee).
+/// 2. Triangulates the interior with strictly positive-area CCW triangles.
+/// 3. Iteratively applies UE6-style interior edge split (`L > 1.33`), interior edge collapse (`L < 0.66`),
+///    Delaunay/shorter-diagonal edge flip (`FlipL^2 < 0.90 * EdgeL^2`), and 1-ring centroid relaxation.
+pub(super) fn build_remeshed_patch(tf: [u32; 3]) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+    let metric = PatchMetric::new(tf);
+    let mut mesh = init_patch_mesh(tf);
+
     // Pre-pass: flip initial fan chords to short Delaunay diagonals before splitting!
-    pre_flip_chords(&verts, &mut tris, &metric);
+    pre_flip_chords(&mesh.verts, &mut mesh.tris, &metric);
 
     for iter in 0..48usize {
-        let edge_map = build_edge_map(&tris);
+        let edge_map = build_edge_map(&mesh.tris);
         let mut interior_edges: Vec<(u32, u32)> = edge_map
             .iter()
             .filter_map(|(&k, inc)| (inc.len() == 2).then_some(k))
@@ -277,10 +465,7 @@ pub(super) fn build_remeshed_patch(tf: [u32; 3]) -> (Vec<[f64; 3]>, Vec<[u32; 3]
             interior_edges.rotate_left((iter * 7) % len);
         }
 
-        let mut touched_tris: HashSet<usize> = HashSet::new();
-        let mut touched_verts: HashSet<u32> = HashSet::new();
-        let mut removed_tris: HashSet<usize> = HashSet::new();
-        let mut new_tris: Vec<[u32; 3]> = Vec::new();
+        let mut scratch = IterScratch::default();
         let mut any_topo_change = false;
 
         // Exact UE6 `ProcessEdge` priority order: Collapse -> Flip -> Split (never mutating boundary edges!).
@@ -293,242 +478,69 @@ pub(super) fn build_remeshed_patch(tf: [u32; 3]) -> (Vec<[f64; 3]>, Vec<[u32; 3]
             }
             let (t0, o0) = inc[0];
             let (t1, o1) = inc[1];
-            if touched_tris.contains(&t0)
-                || touched_tris.contains(&t1)
-                || touched_verts.contains(&u)
-                || touched_verts.contains(&v)
-                || touched_verts.contains(&o0)
-                || touched_verts.contains(&o1)
+            if scratch.touched_tris.contains(&t0)
+                || scratch.touched_tris.contains(&t1)
+                || scratch.touched_verts.contains(&u)
+                || scratch.touched_verts.contains(&v)
+                || scratch.touched_verts.contains(&o0)
+                || scratch.touched_verts.contains(&o1)
                 || o0 == o1
             {
                 continue;
             }
 
-            let len_sqr = metric.length_sqr(verts[u as usize], verts[v as usize]);
+            let len_sqr = metric.length_sqr(mesh.verts[u as usize], mesh.verts[v as usize]);
 
             // 1. Collapse short interior edge (`len_sqr < 0.66^2`) if at least one endpoint is interior.
-            if len_sqr < MIN_LEN_SQR && (!is_boundary[u as usize] || !is_boundary[v as usize]) {
-                let (keep, remove, target_pos) =
-                    match (is_boundary[u as usize], is_boundary[v as usize]) {
-                        (true, false) => (u, v, verts[u as usize]),
-                        (false, true) => (v, u, verts[v as usize]),
-                        _ => (
-                            u,
-                            v,
-                            [
-                                0.5 * (verts[u as usize][0] + verts[v as usize][0]),
-                                0.5 * (verts[u as usize][1] + verts[v as usize][1]),
-                                0.5 * (verts[u as usize][2] + verts[v as usize][2]),
-                            ],
-                        ),
-                    };
-                let mut n_keep: HashSet<u32> = HashSet::new();
-                let mut n_rem: HashSet<u32> = HashSet::new();
-                let mut incident_any: Vec<usize> = Vec::new();
-                let mut conflict = false;
-                for (ti, &tri) in tris.iter().enumerate() {
-                    if removed_tris.contains(&ti) {
-                        continue;
-                    }
-                    let has_k = tri.contains(&keep);
-                    let has_r = tri.contains(&remove);
-                    if has_k || has_r {
-                        if touched_tris.contains(&ti) {
-                            conflict = true;
-                            break;
-                        }
-                        incident_any.push(ti);
-                        for &(x, y) in &[
-                            (tri[0], tri[1]),
-                            (tri[1], tri[2]),
-                            (tri[2], tri[0]),
-                            (tri[1], tri[0]),
-                            (tri[2], tri[1]),
-                            (tri[0], tri[2]),
-                        ] {
-                            if x == keep {
-                                n_keep.insert(y);
-                            }
-                            if x == remove {
-                                n_rem.insert(y);
-                            }
-                        }
-                    }
-                }
-                if !conflict && n_keep.intersection(&n_rem).count() == 2 {
-                    let mut ok = true;
-                    for &ti in &incident_any {
-                        if ti == t0 || ti == t1 {
-                            continue;
-                        }
-                        let tri = tris[ti];
-                        let mut p = [
-                            verts[tri[0] as usize],
-                            verts[tri[1] as usize],
-                            verts[tri[2] as usize],
-                        ];
-                        for k in 0..3 {
-                            if tri[k] == keep || tri[k] == remove {
-                                p[k] = target_pos;
-                            }
-                        }
-                        if bary_area2(p[0], p[1], p[2]) <= AREA_EPS {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        verts[keep as usize] = target_pos;
-                        for &ti in &incident_any {
-                            touched_tris.insert(ti);
-                            if ti == t0 || ti == t1 {
-                                removed_tris.insert(ti);
-                            } else {
-                                for idx in tris[ti].iter_mut() {
-                                    if *idx == remove {
-                                        *idx = keep;
-                                    }
-                                }
-                            }
-                        }
-                        touched_verts.insert(keep);
-                        touched_verts.insert(remove);
-                        any_topo_change = true;
-                        continue;
-                    }
-                }
+            if len_sqr < MIN_LEN_SQR
+                && (!mesh.is_boundary[u as usize] || !mesh.is_boundary[v as usize])
+                && try_collapse_edge(&mut mesh, &mut scratch, (u, v), (t0, t1))
+            {
+                any_topo_change = true;
+                continue;
             }
 
             // 2. Flip interior edge when opposite diagonal is shorter (`< 0.90 * len_sqr`).
-            let flip_sqr = metric.length_sqr(verts[o0 as usize], verts[o1 as usize]);
-            let opp_key = if o0 < o1 { (o0, o1) } else { (o1, o0) };
-            if flip_sqr < 0.90 * len_sqr && !edge_map.contains_key(&opp_key) {
-                let tri0 = tris[t0];
-                let u_then_v = (tri0[0] == u && tri0[1] == v)
-                    || (tri0[1] == u && tri0[2] == v)
-                    || (tri0[2] == u && tri0[0] == v);
-                let (nt0, nt1) = if u_then_v {
-                    ([u, o1, o0], [v, o0, o1])
-                } else {
-                    ([v, o1, o0], [u, o0, o1])
-                };
-                if bary_area2(
-                    verts[nt0[0] as usize],
-                    verts[nt0[1] as usize],
-                    verts[nt0[2] as usize],
-                ) > AREA_EPS
-                    && bary_area2(
-                        verts[nt1[0] as usize],
-                        verts[nt1[1] as usize],
-                        verts[nt1[2] as usize],
-                    ) > AREA_EPS
-                {
-                    tris[t0] = nt0;
-                    tris[t1] = nt1;
-                    touched_tris.insert(t0);
-                    touched_tris.insert(t1);
-                    touched_verts.insert(u);
-                    touched_verts.insert(v);
-                    touched_verts.insert(o0);
-                    touched_verts.insert(o1);
-                    any_topo_change = true;
-                    continue;
-                }
+            let flip_sqr = metric.length_sqr(mesh.verts[o0 as usize], mesh.verts[o1 as usize]);
+            if flip_sqr < 0.90 * len_sqr
+                && !edge_map.contains_key(&edge_key(o0, o1))
+                && try_flip_diagonal(&mesh.verts, &mut mesh.tris, (u, v), [(t0, o0), (t1, o1)])
+            {
+                scratch.touched_tris.insert(t0);
+                scratch.touched_tris.insert(t1);
+                scratch.touched_verts.extend([u, v, o0, o1]);
+                any_topo_change = true;
+                continue;
             }
 
             // 3. Split long interior edge (`len_sqr > 1.33^2`) while respecting table capacity.
-            if len_sqr > MAX_LEN_SQR && verts.len() < 360 && tris.len() + new_tris.len() < 512 {
-                let mid = [
-                    0.5 * (verts[u as usize][0] + verts[v as usize][0]),
-                    0.5 * (verts[u as usize][1] + verts[v as usize][1]),
-                    0.5 * (verts[u as usize][2] + verts[v as usize][2]),
-                ];
-                if mid[0] <= INTERIOR_MARGIN
-                    || mid[1] <= INTERIOR_MARGIN
-                    || mid[2] <= INTERIOR_MARGIN
-                {
-                    continue;
-                }
-                let m = verts.len() as u32;
-                let tri0 = tris[t0];
-                let u_then_v = (tri0[0] == u && tri0[1] == v)
-                    || (tri0[1] == u && tri0[2] == v)
-                    || (tri0[2] == u && tri0[0] == v);
-                let (c0, c1, c2, c3) = if u_then_v {
-                    ([u, m, o0], [m, v, o0], [v, m, o1], [m, u, o1])
-                } else {
-                    ([v, m, o0], [m, u, o0], [u, m, o1], [m, v, o1])
-                };
-                verts.push(mid);
-                is_boundary.push(false);
-                if bary_area2(
-                    verts[c0[0] as usize],
-                    verts[c0[1] as usize],
-                    verts[c0[2] as usize],
-                ) > AREA_EPS
-                    && bary_area2(
-                        verts[c1[0] as usize],
-                        verts[c1[1] as usize],
-                        verts[c1[2] as usize],
-                    ) > AREA_EPS
-                    && bary_area2(
-                        verts[c2[0] as usize],
-                        verts[c2[1] as usize],
-                        verts[c2[2] as usize],
-                    ) > AREA_EPS
-                    && bary_area2(
-                        verts[c3[0] as usize],
-                        verts[c3[1] as usize],
-                        verts[c3[2] as usize],
-                    ) > AREA_EPS
-                {
-                    tris[t0] = c0;
-                    tris[t1] = c2;
-                    new_tris.push(c1);
-                    new_tris.push(c3);
-                    touched_tris.insert(t0);
-                    touched_tris.insert(t1);
-                    touched_verts.insert(u);
-                    touched_verts.insert(v);
-                    touched_verts.insert(o0);
-                    touched_verts.insert(o1);
-                    any_topo_change = true;
-                } else {
-                    verts.pop();
-                    is_boundary.pop();
-                }
+            if len_sqr > MAX_LEN_SQR
+                && mesh.verts.len() < 360
+                && mesh.tris.len() + scratch.new_tris.len() < 512
+                && try_split_edge(&mut mesh, &mut scratch, (u, v), [(t0, o0), (t1, o1)])
+            {
+                any_topo_change = true;
             }
         }
 
-        if !removed_tris.is_empty() {
-            let mut compacted = Vec::with_capacity(tris.len());
-            for (ti, tri) in tris.into_iter().enumerate() {
-                if !removed_tris.contains(&ti) {
+        if !scratch.removed_tris.is_empty() {
+            let mut compacted = Vec::with_capacity(mesh.tris.len());
+            for (ti, tri) in mesh.tris.into_iter().enumerate() {
+                if !scratch.removed_tris.contains(&ti) {
                     compacted.push(tri);
                 }
             }
-            tris = compacted;
+            mesh.tris = compacted;
         }
-        tris.extend(new_tris);
+        mesh.tris.extend(scratch.new_tris);
 
-        let max_move = relax_interior_vertices(&mut verts, &is_boundary, &tris);
+        let max_move = relax_interior_vertices(&mut mesh.verts, &mesh.is_boundary, &mesh.tris);
         if !any_topo_change && max_move < 1e-4 {
             break;
         }
     }
 
     // Compact away any orphaned collapsed vertices so `verts` is strictly dense.
-    let mut remap = vec![u32::MAX; verts.len()];
-    let mut out_verts = Vec::with_capacity(verts.len());
-    for tri in &mut tris {
-        for idx in tri.iter_mut() {
-            let r = &mut remap[*idx as usize];
-            if *r == u32::MAX {
-                *r = out_verts.len() as u32;
-                out_verts.push(verts[*idx as usize]);
-            }
-            *idx = *r;
-        }
-    }
-    (out_verts, tris)
+    let out_verts = compact_vertices(mesh.verts, &mut mesh.tris);
+    (out_verts, mesh.tris)
 }

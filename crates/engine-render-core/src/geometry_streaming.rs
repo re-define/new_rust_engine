@@ -16,7 +16,7 @@ use assets::{
     PendingDagMetadata, PendingRootUpload, ReadyStreamingPage, RegisteredDagAsset,
     ResidentStreamingPage, RootUploadPayload,
 };
-pub(crate) use clas_pool::{ClasPagePool, ClasPipelines, PageClasEvent};
+pub(crate) use clas_pool::{ClasPagePool, ClasPipelines, ClasSyncInput, PageClasEvent};
 #[cfg(test)]
 use hints::ViewHints;
 

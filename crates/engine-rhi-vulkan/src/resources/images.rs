@@ -74,24 +74,7 @@ impl TransientMemoryHeap {
             mem_type_bits != 0,
             "TransientMemoryHeap '{name}' images have incompatible Vulkan memory_type_bits"
         );
-        let heap_reqs = vk::MemoryRequirements {
-            size: total_size,
-            alignment: max_align,
-            memory_type_bits: mem_type_bits,
-        };
-        let allocation = device.allocate(
-            MemoryClass::Transient,
-            name,
-            heap_reqs,
-            MemoryLocation::GpuOnly,
-            false,
-        )?;
-        Ok(Arc::new(Self {
-            allocation,
-            size_bytes: total_size,
-            memory_type_bits: mem_type_bits,
-            linear: false,
-        }))
+        Self::allocate_raw(device, name, total_size, max_align, mem_type_bits, false)
     }
 }
 

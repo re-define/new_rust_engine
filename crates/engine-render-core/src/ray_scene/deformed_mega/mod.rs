@@ -9,7 +9,7 @@
 mod buffers;
 mod record;
 
-pub(crate) use record::{DeformedMegaPool, DeformedRecordOutput};
+pub(crate) use record::{DeformRecordInput, DeformedMegaPool, DeformedRecordOutput};
 
 use crate::geometry_streaming::GeometryStreamingSystem;
 use bytemuck::{Pod, Zeroable};
@@ -32,8 +32,6 @@ pub(crate) const SKIN_MAX_DIST_M: f32 = 140.0;
 pub(super) const MAX_DEFORMED_POSES: usize = 1_024;
 pub(super) const MAX_DEFORMED_CLUSTERS: usize = 24_576;
 pub(super) const MAX_DEFORMED_VERTS: usize = 1_048_576;
-pub(super) const MAX_MESHLET_VERTS_U32: u32 = engine_gpu_abi::dag_limits::MAX_MESHLET_VERTS as u32;
-pub(super) const MAX_MESHLET_TRIS_U32: u32 = engine_gpu_abi::dag_limits::MAX_MESHLET_TRIS as u32;
 pub(super) const DEFORMED_VERTEX_BYTES: u64 = 32;
 pub(super) const POSE_HEADER_BYTES: u64 = 32;
 
@@ -232,6 +230,17 @@ pub(crate) struct DeformedFramePlan {
     pub(crate) wind_est_tris: u32,
 }
 
+/// Single skinned actor or near-field wind pose request for [`DeformedFramePlan::request_pose`].
+pub(crate) struct PoseRequest {
+    pub aid: u32,
+    pub skin_offset: u32,
+    pub prev_skin_offset: u32,
+    pub skin_count: u32,
+    pub strength: f32,
+    pub clod_tier: u8,
+    pub is_wind: bool,
+}
+
 impl DeformedFramePlan {
     pub(crate) fn new() -> Self {
         Self {
@@ -245,23 +254,16 @@ impl DeformedFramePlan {
     }
 
     /// Deduplicate & enqueue a pose, returning its `pose_slot` (or `None` if budget reached or asset not ready).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn request_pose(
         &mut self,
         geom: &GeometryStreamingSystem,
-        aid: u32,
-        skin_offset: u32,
-        prev_skin_offset: u32,
-        skin_count: u32,
-        strength: f32,
-        clod_tier: u8,
-        is_wind: bool,
+        req: PoseRequest,
     ) -> Option<u32> {
         let key = DeformedPoseKey {
-            aid,
-            skin_offset,
-            skin_count,
-            clod_tier,
+            aid: req.aid,
+            skin_offset: req.skin_offset,
+            skin_count: req.skin_count,
+            clod_tier: req.clod_tier,
         };
         if let Some(&slot) = self.key_to_slot.get(&key) {
             return Some(slot);
@@ -269,23 +271,23 @@ impl DeformedFramePlan {
         if self.jobs.len() >= MAX_DEFORMED_POSES {
             return None;
         }
-        let info = geom.asset_ray_info(aid)?;
+        let info = geom.asset_ray_info(req.aid)?;
         if !info.has_skin_stream || !info.root_uploaded {
             return None;
         }
-        let root_only = clod_tier > 0 && !info.min_voxel_error.is_finite();
+        let root_only = req.clod_tier > 0 && !info.min_voxel_error.is_finite();
         let est_c = if root_only {
             info.root_clusters.max(1) as usize
         } else {
             info.resident_clusters.max(1) as usize
         };
-        let est_v = est_c * (MAX_MESHLET_VERTS_U32 as usize);
+        let est_v = est_c * (engine_gpu_abi::DAG_MAX_VERTICES as usize);
         if self.est_clusters + est_c > MAX_DEFORMED_CLUSTERS
             || self.est_verts + est_v > MAX_DEFORMED_VERTS
         {
             return None;
         }
-        let error_threshold = if clod_tier == 0 {
+        let error_threshold = if req.clod_tier == 0 {
             0.0
         } else if root_only {
             1e30
@@ -298,10 +300,10 @@ impl DeformedFramePlan {
             DeformedPoseJob {
                 asset_desc_bda: info.asset_desc_bda,
                 pose_slot: slot,
-                skin_offset,
-                prev_skin_offset,
-                skin_count,
-                strength,
+                skin_offset: req.skin_offset,
+                prev_skin_offset: req.prev_skin_offset,
+                skin_count: req.skin_count,
+                strength: req.strength,
                 error_threshold,
                 min_voxel_error: info.min_voxel_error,
                 _pad0: 0,
@@ -310,7 +312,7 @@ impl DeformedFramePlan {
         ));
         self.est_clusters += est_c;
         self.est_verts += est_v;
-        if is_wind {
+        if req.is_wind {
             self.wind_poses += 1;
             self.wind_est_tris = self.wind_est_tris.saturating_add((est_c as u32) * 96);
         }

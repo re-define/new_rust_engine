@@ -3,11 +3,16 @@
 mod collect;
 mod submit;
 
-use super::deformed_mega::{DeformedFramePlan, DeformedMegaPool, WindRequests};
+use super::dag_blas::DagBlasSyncInput;
+use super::deformed_mega::{
+    DeformRecordInput, DeformedFramePlan, DeformedMegaPool, PoseRequest, WindRequests,
+};
 use super::surfaces::{Blas, Surface};
 use super::{RayInput, RayPageTables, RayScene};
+use crate::geometry_streaming::ClasSyncInput;
 use crate::{GpuCommand, GpuSystemGraph, RdgQueue, RenderSnapshot};
 use anyhow::Result;
+use collect::CollectMegaInput;
 use engine_assets::{AssetRegistry, MeshAsset};
 use engine_core::{AssetHandle, AssetId};
 use engine_rhi::RayTracingBackend;
@@ -17,14 +22,27 @@ use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
 };
+use submit::MegaSubmitInput;
 
-#[allow(clippy::type_complexity)]
+pub(super) struct SkinnedDraw {
+    pub(super) id: AssetId,
+    pub(super) aid: u32,
+    pub(super) skin_offset: u32,
+    pub(super) prev_skin_offset: u32,
+    pub(super) skin_count: u32,
+    pub(super) tier: u8,
+    pub(super) dist_sq: f32,
+    pub(super) model: Mat4,
+    pub(super) previous: Mat4,
+    pub(super) surface: Surface,
+}
+
 pub(super) struct CollectedMegaFrame {
     pub(super) missing_khr: BTreeSet<AssetId>,
     pub(super) active_aids: Vec<u32>,
     pub(super) wind_requests: WindRequests,
     pub(super) wind_rows: Vec<(AssetId, u32, Mat4, Mat4, Surface)>,
-    pub(super) skinned_draws: Vec<(AssetId, u32, u32, u32, u32, u8, f32, Mat4, Mat4, Surface)>,
+    pub(super) skinned_draws: Vec<SkinnedDraw>,
     pub(super) static_placements: Vec<(AssetId, Mat4, Surface)>,
     pub(super) placements: Vec<(AssetId, Mat4, Mat4, Surface)>,
     pub(super) wind_base: Option<u32>,
@@ -69,39 +87,43 @@ impl RayScene {
         self.clas_pool.sync_pages(
             d,
             rdg,
-            geom_streaming,
-            clas_pipes,
-            &mut self.slots[frame_slot].resources,
-            frame_slot,
-            cur_tl,
-            deletions,
+            ClasSyncInput {
+                geom: geom_streaming,
+                pipes: clas_pipes,
+                slot_resources: &mut self.slots[frame_slot].resources,
+                frame_slot,
+                cur_tl,
+                deferred: deletions,
+            },
         )?;
 
         let cam_in_origin = (snapshot.camera.world_pos - scene_origin).as_vec3();
-        let mut collected = self.collect_mega_instances(
+        let mut collected = self.collect_mega_instances(CollectMegaInput {
             snapshot,
             assets,
-            scene_origin,
+            origin: scene_origin,
             cam_in_origin,
             prep_epoch,
             use_wind,
             asset_dag_id,
             materials,
-        );
+        });
 
         // 2. Build compacted 3-tier `.ndag` Cluster-BLASes on GPU for any dirty static assets.
         let page_tables = RayPageTables::bind(rdg, camera_packet);
         let dag_blas_rebuilt = self.dag_blas.sync_assets(
             d,
             rdg,
-            geom_streaming,
-            &self.clas_pool,
-            &collected.active_aids,
-            page_tables,
-            blas_pipes,
-            frame_slot,
-            cur_tl,
-            deletions,
+            DagBlasSyncInput {
+                geom: geom_streaming,
+                clas_pool: &self.clas_pool,
+                active_aids: &collected.active_aids,
+                page_tables,
+                pipes: blas_pipes,
+                frame_slot,
+                cur_tl,
+                deferred: deletions,
+            },
         )?;
 
         // 3. Build standard KHR BLASes ONLY for rare non-DAG static meshes (e.g. `WATER` quads).
@@ -131,32 +153,43 @@ impl RayScene {
         // 4. Plan & record unified GPU deformed poses (near-field wind + skinned actors).
         collected
             .skinned_draws
-            .sort_unstable_by(|a, b| a.6.total_cmp(&b.6));
+            .sort_unstable_by(|a, b| a.dist_sq.total_cmp(&b.dist_sq));
         let mut deform_plan = DeformedFramePlan::new();
         let chosen_wind =
             collected
                 .wind_requests
                 .select(asset_dag_id, geom_streaming, &mut self.selected_wind);
         let mut wind_pose_keys: Vec<(AssetId, u32, u32)> = Vec::with_capacity(chosen_wind.len());
-        for (id, aid, off, prev, cnt, strength) in chosen_wind {
-            if let Some(pslot) =
-                deform_plan.request_pose(geom_streaming, aid, off, prev, cnt, strength, 0, true)
-            {
-                wind_pose_keys.push((id, off, pslot));
+        for (id, aid, skin_offset, prev_skin_offset, skin_count, strength) in chosen_wind {
+            if let Some(pslot) = deform_plan.request_pose(
+                geom_streaming,
+                PoseRequest {
+                    aid,
+                    skin_offset,
+                    prev_skin_offset,
+                    skin_count,
+                    strength,
+                    clod_tier: 0,
+                    is_wind: true,
+                },
+            ) {
+                wind_pose_keys.push((id, skin_offset, pslot));
             }
         }
         let mut skinned_pose_slots: Vec<Option<u32>> =
             Vec::with_capacity(collected.skinned_draws.len());
-        for &(_, aid, skin_off, prev_off, skin_cnt, tier, ..) in &collected.skinned_draws {
+        for draw in &collected.skinned_draws {
             let pslot = deform_plan.request_pose(
                 geom_streaming,
-                aid,
-                skin_off,
-                prev_off,
-                skin_cnt,
-                1.0,
-                tier,
-                false,
+                PoseRequest {
+                    aid: draw.aid,
+                    skin_offset: draw.skin_offset,
+                    prev_skin_offset: draw.prev_skin_offset,
+                    skin_count: draw.skin_count,
+                    strength: 1.0,
+                    clod_tier: draw.tier,
+                    is_wind: false,
+                },
             );
             skinned_pose_slots.push(pslot);
         }
@@ -169,13 +202,15 @@ impl RayScene {
         let deform_out = self.deformed.record(
             d,
             rdg,
-            geom_streaming,
-            &self.clas_pool,
-            &deform_plan,
-            frame_slot,
-            page_tables,
-            skins_buf,
-            deform_pipes,
+            DeformRecordInput {
+                geom: geom_streaming,
+                clas_pool: &self.clas_pool,
+                plan: &deform_plan,
+                frame_slot,
+                page_tables,
+                skins_buf,
+                pipes: deform_pipes,
+            },
         )?;
         let mut wind_map: HashMap<(AssetId, u32), Blas> =
             HashMap::with_capacity(wind_pose_keys.len());
@@ -201,9 +236,7 @@ impl RayScene {
                     .emit_dynamic_animated(model, previous, blas, surface);
             }
         }
-        for ((id, _, _, _, _, _, _, model, prev_m, surface), pose_slot) in
-            collected.skinned_draws.into_iter().zip(skinned_pose_slots)
-        {
+        for (draw, pose_slot) in collected.skinned_draws.into_iter().zip(skinned_pose_slots) {
             let blas = if let (Some(pslot), Some(base_bda)) = (pose_slot, pose_headers_base_bda) {
                 Some(Blas {
                     address: DeformedMegaPool::encode_indirect_blas(pslot),
@@ -211,11 +244,15 @@ impl RayScene {
                 })
             } else {
                 self.static_emit_cache
-                    .lookup_blas(prep_epoch, id, &self.bottom)
+                    .lookup_blas(prep_epoch, draw.id, &self.bottom)
             };
             if let Some(blas) = blas {
-                self.persistent
-                    .emit_dynamic_animated(model, prev_m, blas, surface);
+                self.persistent.emit_dynamic_animated(
+                    draw.model,
+                    draw.previous,
+                    blas,
+                    draw.surface,
+                );
             }
         }
         let dist2 = |m: &Mat4| (m.w_axis.truncate() - cam_in_origin).length_squared();
@@ -262,27 +299,33 @@ impl RayScene {
             self.emit_mega_ptlas(
                 d,
                 rdg,
-                geom_streaming,
-                frame_slot,
-                update_pipes,
-                dag_blas_rebuilt,
-                deform_out.as_ref(),
-                cam_in_origin,
-                cur_tl,
-                deletions,
+                MegaSubmitInput {
+                    geom_streaming,
+                    frame_slot,
+                    update_pipes,
+                    force_rebuild: dag_blas_rebuilt,
+                    deform_out: deform_out.as_ref(),
+                    cam_in_origin,
+                    cur_tl,
+                    deletions,
+                },
             )
         } else {
             self.emit_mega_khr_tlas(
                 d,
                 rdg,
-                geom_streaming,
-                frame_slot,
-                update_pipes,
-                static_topology_changed || dag_blas_rebuilt || deform_out.is_some(),
-                deform_out.as_ref(),
-                cam_in_origin,
-                cur_tl,
-                deletions,
+                MegaSubmitInput {
+                    geom_streaming,
+                    frame_slot,
+                    update_pipes,
+                    force_rebuild: static_topology_changed
+                        || dag_blas_rebuilt
+                        || deform_out.is_some(),
+                    deform_out: deform_out.as_ref(),
+                    cam_in_origin,
+                    cur_tl,
+                    deletions,
+                },
             )
         }
     }

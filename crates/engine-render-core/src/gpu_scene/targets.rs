@@ -1,8 +1,14 @@
 //! Screen-sized persistent targets and dynamically interval-packed transient targets.
+
+mod descriptors;
+
+pub use descriptors::{BuiltInTransient, HiZLayout};
+
 use crate::blackboard::{MAX_BLOOM_MIPS, RenderImageResource};
 use crate::gpu_scene::transient_pools::{TransientBufferPool, TransientTargetPool};
-use crate::rdg::transient::{TransientExtent, TransientImageDesc, TransientLifetimePlan};
+use crate::rdg::transient::TransientLifetimePlan;
 use anyhow::Result;
+use descriptors::all_transient_descs;
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferUsage, Extent2D, Format, ImageAspect, ImageBarrierDesc,
     ImageLayout, ImageUsage, StageFlags, WHOLE_SIZE,
@@ -12,188 +18,6 @@ use engine_rhi_vulkan::{
     VulkanDevice,
 };
 use std::{collections::HashMap, sync::Arc};
-
-/// Flat BDA Reverse-Z Furthest-Depth Hi-Z Pyramid mip-chain layout (`mip 0` = half-res down to `1×1` + 24-float footer).
-#[derive(Clone, Debug)]
-pub struct HiZLayout {
-    pub mip0_width: u32,
-    pub mip0_height: u32,
-    /// `(width, height, float_offset)` for each mip level starting at half-res.
-    pub mips: Vec<(u32, u32, u32)>,
-    pub footer_offset: u32,
-    /// Same level offsets as the culling pyramid. Reverse Z stores maxima here.
-    pub nearest_offset: u32,
-    pub total_floats: u32,
-}
-
-impl HiZLayout {
-    pub fn for_extent(width: u32, height: u32) -> Self {
-        let mut w = width.max(1).div_ceil(2);
-        let mut h = height.max(1).div_ceil(2);
-        let mip0_width = w.max(1);
-        let mip0_height = h.max(1);
-        let mut mips = Vec::with_capacity(14);
-        let mut offset = 0u32;
-        loop {
-            mips.push((w, h, offset));
-            offset += w * h;
-            if w == 1 && h == 1 {
-                break;
-            }
-            w = w.div_ceil(2).max(1);
-            h = h.div_ceil(2).max(1);
-        }
-        let footer_offset = offset;
-        let nearest_offset = (footer_offset + 24).next_multiple_of(4);
-        let total_floats = nearest_offset + offset;
-        Self {
-            mip0_width,
-            mip0_height,
-            mips,
-            footer_offset,
-            nearest_offset,
-            total_floats,
-        }
-    }
-}
-
-/// Stable indices of the 11 built-in transient targets inside `FrameRenderTargets::transient`.
-/// Additional plugin-declared transient images follow at indices `>= BuiltInTransient::COUNT`.
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuiltInTransient {
-    GBufAlbedo = 0,
-    HdrColor = 1,
-    LdrOutput = 2,
-    RawDirect = 3,
-    Reflections = 4,
-    BloomPyramid = 5,
-    ShadowMask = 6,
-    GtaoRaw = 7,
-    GtaoFiltered = 8,
-    ResolvedLighting = 9,
-    RawIndirect = 10,
-}
-
-impl BuiltInTransient {
-    pub const COUNT: usize = 11;
-
-    #[inline]
-    pub const fn index(self) -> usize {
-        self as usize
-    }
-
-    /// Declarative descriptors for all 11 built-in transient targets.
-    /// Physical memory offsets and heap aliasing are computed automatically by
-    /// `pack_transient_intervals` from the compiled `RenderSystemGraph`.
-    pub fn descriptors(bloom_format: Format) -> Vec<TransientImageDesc> {
-        use crate::products::prod;
-        use engine_core::system_graph::GraphProduct;
-        let compute_s_u = ImageUsage::SAMPLED | ImageUsage::STORAGE;
-        let rgba = Format::R16G16B16A16Sfloat;
-        let mut ldr = TransientImageDesc::color_2d(
-            "LdrOutput_RGBA8",
-            TransientExtent::Display,
-            Format::R8G8B8A8Unorm,
-            compute_s_u | ImageUsage::TRANSFER_SRC,
-            &[prod::Ldr::NAME],
-        );
-        ldr.external_output = true;
-
-        let mut bloom = TransientImageDesc::color_2d(
-            "BloomPyramid",
-            TransientExtent::HalfDisplay,
-            bloom_format,
-            compute_s_u,
-            &[
-                prod::Bloom0::NAME,
-                prod::Bloom1::NAME,
-                prod::Bloom2::NAME,
-                prod::Bloom3::NAME,
-                prod::Bloom4::NAME,
-                prod::Bloom5::NAME,
-            ],
-        );
-        bloom.mip_levels = 0;
-        bloom.max_mips = MAX_BLOOM_MIPS as u32;
-        bloom.per_mip_views = true;
-
-        vec![
-            TransientImageDesc::color_2d(
-                "GBuf_Albedo",
-                TransientExtent::FullInput,
-                rgba,
-                compute_s_u,
-                &[prod::GBuffer::NAME],
-            ),
-            TransientImageDesc::color_2d(
-                "HdrColor",
-                TransientExtent::FullInput,
-                rgba,
-                compute_s_u | ImageUsage::COLOR_ATTACHMENT,
-                &[prod::Hdr::NAME],
-            ),
-            ldr,
-            TransientImageDesc::color_2d(
-                "RawDirect",
-                TransientExtent::FullInput,
-                rgba,
-                compute_s_u,
-                &[prod::Direct::NAME],
-            ),
-            TransientImageDesc::color_2d(
-                "ScreenReflections",
-                TransientExtent::FullInput,
-                rgba,
-                compute_s_u,
-                &[
-                    prod::ReflectedLighting::NAME,
-                    prod::TransmittedLighting::NAME,
-                ],
-            ),
-            bloom,
-            TransientImageDesc::color_2d(
-                "ShadowMaskSlot",
-                TransientExtent::FullInput,
-                Format::R8Unorm,
-                compute_s_u,
-                &[prod::ShadowMask::NAME],
-            ),
-            TransientImageDesc::color_2d(
-                "GtaoRaw_HalfRes",
-                TransientExtent::HalfInput,
-                rgba,
-                compute_s_u,
-                &[prod::RawAO::NAME],
-            ),
-            TransientImageDesc::color_2d(
-                "GtaoFiltered_HalfRes",
-                TransientExtent::HalfInput,
-                rgba,
-                compute_s_u,
-                &[prod::AO::NAME],
-            ),
-            TransientImageDesc::color_2d(
-                "ResolvedLighting",
-                TransientExtent::FullInput,
-                rgba,
-                compute_s_u,
-                &[
-                    prod::ResolvedLighting::NAME,
-                    prod::ReflectedLighting::NAME,
-                    prod::TransmittedLighting::NAME,
-                ],
-            ),
-            TransientImageDesc::color_2d(
-                "RawIndirect",
-                TransientExtent::FullInput,
-                rgba,
-                compute_s_u,
-                &[prod::Indirect::NAME],
-            ),
-        ]
-    }
-}
 
 /// Bindless descriptor slots for the persistent (non-aliased) screen targets.
 #[derive(Clone, Copy, Debug)]
@@ -415,22 +239,6 @@ impl FrameRenderTargets {
         Ok(())
     }
 
-    fn all_transient_descs(
-        device: &VulkanDevice,
-        plan: Option<&TransientLifetimePlan>,
-    ) -> Vec<TransientImageDesc> {
-        let bloom_fmt = if device.capabilities().r11g11b10_storage {
-            Format::B10G11R11UfloatPack32
-        } else {
-            Format::R16G16B16A16Sfloat
-        };
-        let mut descs = BuiltInTransient::descriptors(bloom_fmt);
-        if let Some(plan) = plan {
-            descs.extend(plan.custom_images.iter().cloned());
-        }
-        descs
-    }
-
     /// Repack the dynamic transient image pool in place whenever the graph topology,
     /// Pass-level lifetimes, or `--rdg-extend-lifetimes` setting changes (reusing pooled heaps & cache).
     pub(crate) fn ensure_transient_plan(
@@ -452,7 +260,7 @@ impl FrameRenderTargets {
         if !self.transient.prepare_plan(plan, config_hash) {
             return Ok(());
         }
-        let descs = Self::all_transient_descs(device, Some(plan));
+        let descs = all_transient_descs(device, Some(plan));
         let mut refined = plan.clone();
         refined
             .pass_image_intervals
@@ -488,23 +296,22 @@ impl FrameRenderTargets {
             "render extent {w}x{h} exceeds packed visibility coordinates"
         );
         let compute_s_u = ImageUsage::SAMPLED | ImageUsage::STORAGE;
-
         let full = [w, h];
         let rgba = Format::R16G16B16A16Sfloat;
-        let persistent = |class, name, [width, height]: [u32; 2], format| {
+        let make_color = |name, [iw, ih]: [u32; 2], usage| {
             GpuImage::new_2d(
                 Arc::clone(&device),
-                class,
+                MemoryClass::Target,
                 name,
-                width,
-                height,
-                format,
-                compute_s_u,
+                iw,
+                ih,
+                rgba,
+                usage,
                 ImageAspect::COLOR,
                 1,
             )
         };
-        let gbuf_normal = persistent(MemoryClass::Target, "GBuf_Normal", full, rgba)?;
+        let gbuf_normal = make_color("GBuf_Normal", full, compute_s_u)?;
         let depth = GpuImage::new_2d(
             Arc::clone(&device),
             MemoryClass::Target,
@@ -516,69 +323,52 @@ impl FrameRenderTargets {
             ImageAspect::DEPTH,
             1,
         )?;
-        let motion = persistent(MemoryClass::Target, "MotionVectors", full, rgba)?;
+        let motion = make_color("MotionVectors", full, compute_s_u)?;
 
-        let descs = Self::all_transient_descs(&device, plan);
+        let descs = all_transient_descs(&device, plan);
         let transient =
             TransientTargetPool::allocate(&device, bindless, full, display, &descs, plan)?;
 
         let hiz_layout = HiZLayout::for_extent(w, h);
-        let vis64_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Visibility,
+        let pixels = u64::from(w) * u64::from(h);
+        let vis_buf = |name, bytes, usage| {
+            GpuBuffer::new(
+                Arc::clone(&device),
+                MemoryClass::Visibility,
+                name,
+                bytes,
+                usage,
+                MemoryLocation::GpuOnly,
+            )
+        };
+        let vis64_buf = vis_buf(
             "VisBuffer64",
-            (w as u64) * (h as u64) * 8,
+            pixels * 8,
             BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST | BufferUsage::TRANSFER_SRC,
-            MemoryLocation::GpuOnly,
         )?;
-        let surface_buf = GpuBuffer::new(
-            device.clone(),
-            MemoryClass::Visibility,
-            "SurfaceIdentity",
-            u64::from(w) * u64::from(h) * 4,
-            BufferUsage::STORAGE_BUFFER,
-            MemoryLocation::GpuOnly,
-        )?;
-        let mat_pixel_list_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Visibility,
-            "MatPixelList",
-            u64::from(w) * u64::from(h) * 4,
-            BufferUsage::STORAGE_BUFFER,
-            MemoryLocation::GpuOnly,
-        )?;
+        let surface_buf = vis_buf("SurfaceIdentity", pixels * 4, BufferUsage::STORAGE_BUFFER)?;
+        let mat_pixel_list_buf = vis_buf("MatPixelList", pixels * 4, BufferUsage::STORAGE_BUFFER)?;
         let shading_mask_bytes = (w.div_ceil(8) as u64) * (h.div_ceil(8) as u64) * 32;
-        let shading_mask_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Visibility,
+        let shading_mask_buf = vis_buf(
             "ShadingMask4Bit",
             shading_mask_bytes,
             BufferUsage::STORAGE_BUFFER,
-            MemoryLocation::GpuOnly,
         )?;
-        let hiz_pyramid_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Visibility,
+        let hiz_pyramid_buf = vis_buf(
             "HiZPyramidBuf",
-            (hiz_layout.total_floats as u64) * 4,
+            u64::from(hiz_layout.total_floats) * 4,
             BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
-            MemoryLocation::GpuOnly,
         )?;
-        let history = |name| {
-            GpuImage::new_2d(
-                device.clone(),
-                MemoryClass::Target,
-                name,
-                display[0],
-                display[1],
-                rgba,
-                compute_s_u | ImageUsage::TRANSFER_DST,
-                ImageAspect::COLOR,
-                1,
-            )
-        };
-        let taa0 = history("TaaHistory_0")?;
-        let taa1 = history("TaaHistory_1")?;
+        let taa0 = make_color(
+            "TaaHistory_0",
+            display,
+            compute_s_u | ImageUsage::TRANSFER_DST,
+        )?;
+        let taa1 = make_color(
+            "TaaHistory_1",
+            display,
+            compute_s_u | ImageUsage::TRANSFER_DST,
+        )?;
         let readback_rgba8 = GpuBuffer::new(
             Arc::clone(&device),
             MemoryClass::Readback,

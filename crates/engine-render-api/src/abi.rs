@@ -391,13 +391,12 @@ impl CameraSnapshot {
     /// camera-relative world space for GPU-driven Compute Frustum Culling (`shaders/geometry/cull_frustum.slang`).
     pub fn frustum_planes(&self) -> [[f32; 4]; 6] {
         let m = self.proj_matrix_unjittered() * self.view_matrix();
-        let row = |i: usize| Vec4::new(m.x_axis[i], m.y_axis[i], m.z_axis[i], m.w_axis[i]);
-        let r0 = row(0);
-        let r1 = row(1);
-        let r2 = row(2);
-        let r3 = row(3);
+        let r0 = m.row(0);
+        let r1 = m.row(1);
+        let r2 = m.row(2);
+        let r3 = m.row(3);
         let norm_p = |p: Vec4| -> [f32; 4] {
-            let len = Vec3::new(p.x, p.y, p.z).length().max(1e-6);
+            let len = p.truncate().length().max(1e-6);
             (p / len).to_array()
         };
         [

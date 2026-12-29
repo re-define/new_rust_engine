@@ -8,9 +8,11 @@
 //!   matching `shaders/core/common.slang` and `shaders/core/rvt.slang`.
 
 mod abi;
+mod page_table;
 #[cfg(test)]
 mod tests;
 mod world;
 
 pub use abi::*;
+pub use page_table::*;
 pub use world::*;

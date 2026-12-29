@@ -1,10 +1,13 @@
 use super::{MockCmd, MockImmediateEncoder};
-use crate::{BufferHandle, ImageHandle, ImageLayout, ImageViewHandle, ImmediateEncoder};
+use crate::{
+    BufferHandle, DeviceCapabilities, Extent3D, Format, ImageAspect, ImageHandle, ImageLayout,
+    ImageViewHandle, ImmediateEncoder, RhiBuffer, RhiBufferDesc, RhiDevice, RhiImage, RhiImageDesc,
+};
 use anyhow::{Result, ensure};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Headless mock buffer implementing [`crate::RhiBuffer`] for zero-GPU unit tests.
+/// Headless mock buffer implementing [`RhiBuffer`] for zero-GPU unit tests.
 pub struct MockRhiBuffer {
     pub name: String,
     pub handle: BufferHandle,
@@ -12,7 +15,7 @@ pub struct MockRhiBuffer {
     pub bytes: Vec<u8>,
 }
 
-impl crate::RhiBuffer for MockRhiBuffer {
+impl RhiBuffer for MockRhiBuffer {
     fn handle(&self) -> BufferHandle {
         self.handle
     }
@@ -35,31 +38,31 @@ impl crate::RhiBuffer for MockRhiBuffer {
     }
 }
 
-/// Headless mock 2D image implementing [`crate::RhiImage`] for zero-GPU unit tests.
+/// Headless mock 2D image implementing [`RhiImage`] for zero-GPU unit tests.
 pub struct MockRhiImage {
     pub name: String,
     pub handle: ImageHandle,
     pub view: ImageViewHandle,
-    pub extent: crate::Extent3D,
-    pub format: crate::Format,
-    pub aspect: crate::ImageAspect,
+    pub extent: Extent3D,
+    pub format: Format,
+    pub aspect: ImageAspect,
     pub mip_levels: u32,
 }
 
-impl crate::RhiImage for MockRhiImage {
+impl RhiImage for MockRhiImage {
     fn handle(&self) -> ImageHandle {
         self.handle
     }
     fn view(&self) -> ImageViewHandle {
         self.view
     }
-    fn extent(&self) -> crate::Extent3D {
+    fn extent(&self) -> Extent3D {
         self.extent
     }
-    fn format(&self) -> crate::Format {
+    fn format(&self) -> Format {
         self.format
     }
-    fn aspect(&self) -> crate::ImageAspect {
+    fn aspect(&self) -> ImageAspect {
         self.aspect
     }
     fn mip_levels(&self) -> u32 {
@@ -67,9 +70,9 @@ impl crate::RhiImage for MockRhiImage {
     }
 }
 
-/// Headless mock [`crate::RhiDevice`] assigning deterministic handles, BDAs, and bindless slots.
+/// Headless mock [`RhiDevice`] assigning deterministic handles, BDAs, and bindless slots.
 pub struct MockRhiDevice {
-    capabilities: crate::DeviceCapabilities,
+    capabilities: DeviceCapabilities,
     next_id: AtomicU64,
     next_address: AtomicU64,
     next_sampled: AtomicU32,
@@ -79,12 +82,12 @@ pub struct MockRhiDevice {
 
 impl Default for MockRhiDevice {
     fn default() -> Self {
-        Self::new(crate::DeviceCapabilities::default())
+        Self::new(DeviceCapabilities::default())
     }
 }
 
 impl MockRhiDevice {
-    pub fn new(capabilities: crate::DeviceCapabilities) -> Self {
+    pub fn new(capabilities: DeviceCapabilities) -> Self {
         Self {
             capabilities,
             next_id: AtomicU64::new(1),
@@ -96,12 +99,12 @@ impl MockRhiDevice {
     }
 }
 
-impl crate::RhiDevice for MockRhiDevice {
-    fn capabilities(&self) -> crate::DeviceCapabilities {
+impl RhiDevice for MockRhiDevice {
+    fn capabilities(&self) -> DeviceCapabilities {
         self.capabilities
     }
 
-    fn create_buffer(&self, desc: crate::RhiBufferDesc<'_>) -> Result<Box<dyn crate::RhiBuffer>> {
+    fn create_buffer(&self, desc: RhiBufferDesc<'_>) -> Result<Box<dyn RhiBuffer>> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let size = usize::try_from(desc.size.max(16))?;
         let mut bytes = Vec::new();
@@ -119,13 +122,13 @@ impl crate::RhiDevice for MockRhiDevice {
         }))
     }
 
-    fn create_image_2d(&self, desc: crate::RhiImageDesc<'_>) -> Result<Box<dyn crate::RhiImage>> {
+    fn create_image_2d(&self, desc: RhiImageDesc<'_>) -> Result<Box<dyn RhiImage>> {
         let id = self.next_id.fetch_add(2, Ordering::Relaxed);
         Ok(Box::new(MockRhiImage {
             name: desc.name.to_owned(),
             handle: ImageHandle::from_raw(id),
             view: ImageViewHandle::from_raw(id + 1),
-            extent: crate::Extent3D {
+            extent: Extent3D {
                 width: desc.width,
                 height: desc.height,
                 depth: 1,

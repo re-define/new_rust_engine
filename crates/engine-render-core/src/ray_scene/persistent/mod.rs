@@ -56,6 +56,8 @@ mod static_sync;
 #[cfg(test)]
 mod tests;
 
+pub(in crate::ray_scene) use gpu_ops::FlushInput;
+
 #[derive(Clone, Copy)]
 pub(crate) struct RayUpdatePipelines {
     pub patch: PipelineHandle,

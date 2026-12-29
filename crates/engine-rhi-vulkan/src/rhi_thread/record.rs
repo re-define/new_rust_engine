@@ -8,7 +8,10 @@ use crate::convert::{
 use crate::mega::AccelerationBuild;
 use crate::{
     BindlessHeap, VulkanDevice,
-    commands::{BarrierPlan, CompiledPassSubmit, DynamicAttachmentDesc},
+    commands::{
+        BarrierPlan, CompiledPassSubmit, DynamicAttachmentDesc, DynamicRenderingPassDesc,
+        ExternalDispatch,
+    },
 };
 use anyhow::Result;
 use ash::vk;
@@ -80,6 +83,106 @@ unsafe fn record_compute_bind(
     }
 }
 
+unsafe fn execute_secondary_cmds(
+    vk: &ash::Device,
+    cmd: vk::CommandBuffer,
+    secondary_cmds: &[CommandBufferHandle],
+) {
+    let mut stack_cmds = [vk::CommandBuffer::null(); 16];
+    if secondary_cmds.len() <= stack_cmds.len() {
+        for (dst, &src) in stack_cmds.iter_mut().zip(secondary_cmds) {
+            *dst = vk_cmd(src);
+        }
+        unsafe { vk.cmd_execute_commands(cmd, &stack_cmds[..secondary_cmds.len()]) };
+    } else {
+        let vk_cmds: Vec<vk::CommandBuffer> = secondary_cmds.iter().copied().map(vk_cmd).collect();
+        unsafe { vk.cmd_execute_commands(cmd, &vk_cmds) };
+    }
+}
+
+unsafe fn record_external_pass(
+    vk: &ash::Device,
+    bindless: &BindlessHeap,
+    cmd: vk::CommandBuffer,
+    name: &str,
+    dispatch: &ExternalDispatch,
+    state: &mut RecordState,
+) {
+    // External kernels (e.g. NGX DLSS) may freely modify compute bind state.
+    state.invalidate_compute();
+    if let Err(err) = unsafe { dispatch.kernel.record(from_vk_cmd(cmd)) } {
+        eprintln!("[RHI] {name} evaluation failed, using spatial resolve: {err:#}");
+        let dependency = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(
+                vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::SHADER_SAMPLED_READ,
+            )];
+        unsafe {
+            vk.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&dependency),
+            );
+            record_compute_bind(
+                vk,
+                bindless,
+                cmd,
+                dispatch.fallback_pipeline,
+                dispatch.fallback_push.as_slice(),
+                state,
+            );
+            let [x, y, z] = dispatch.groups;
+            vk.cmd_dispatch(cmd, x, y, z);
+        }
+    } else {
+        state.invalidate_compute();
+    }
+}
+
+unsafe fn record_graphics_secondary(
+    vk: &ash::Device,
+    cmd: vk::CommandBuffer,
+    rendering: &DynamicRenderingPassDesc,
+    secondary_cmds: &[CommandBufferHandle],
+    state: &mut RecordState,
+) -> u32 {
+    let mut stack_colors = [vk::RenderingAttachmentInfo::default(); 8];
+    let heap_colors: Vec<vk::RenderingAttachmentInfo<'_>>;
+    let color_slice: &[vk::RenderingAttachmentInfo<'_>] =
+        if rendering.color_attachments.len() <= stack_colors.len() {
+            for (dst, src) in stack_colors.iter_mut().zip(&rendering.color_attachments) {
+                *dst = attachment(src);
+            }
+            &stack_colors[..rendering.color_attachments.len()]
+        } else {
+            heap_colors = rendering.color_attachments.iter().map(attachment).collect();
+            &heap_colors
+        };
+    let depth_info = rendering.depth_attachment.as_ref().map(attachment);
+    let mut render_info = vk::RenderingInfo::default()
+        .render_area(vk_rect2d(rendering.render_area))
+        .layer_count(1)
+        .color_attachments(color_slice);
+    if !secondary_cmds.is_empty() {
+        render_info = render_info.flags(vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    }
+    if let Some(ref di) = depth_info {
+        render_info = render_info.depth_attachment(di);
+    }
+    let mut executed = 0u32;
+    unsafe {
+        vk.cmd_begin_rendering(cmd, &render_info);
+        if !secondary_cmds.is_empty() {
+            execute_secondary_cmds(vk, cmd, secondary_cmds);
+            executed = secondary_cmds.len() as u32;
+            state.invalidate_compute();
+        }
+        vk.cmd_end_rendering(cmd);
+    }
+    executed
+}
+
 /// Record a self-contained slice of compute/fill/copy/barrier passes on a worker thread into
 /// a Vulkan Secondary Command Buffer (outside any RenderPass) for `vkCmdExecuteCommands`.
 /// Returns `(secondary_cmd, bind_calls_saved, barriers_input, barriers_submitted)`.
@@ -143,35 +246,7 @@ pub(super) fn record_pass(
                 ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
-                // External kernels (e.g. NGX DLSS) may freely modify compute bind state.
-                state.invalidate_compute();
-                if let Err(err) = dispatch.kernel.record(from_vk_cmd(cmd)) {
-                    eprintln!("[RHI] {name} evaluation failed, using spatial resolve: {err:#}");
-                    let dependency = [vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                        .dst_access_mask(
-                            vk::AccessFlags2::SHADER_STORAGE_WRITE
-                                | vk::AccessFlags2::SHADER_SAMPLED_READ,
-                        )];
-                    vk.cmd_pipeline_barrier2(
-                        cmd,
-                        &vk::DependencyInfo::default().memory_barriers(&dependency),
-                    );
-                    record_compute_bind(
-                        vk,
-                        bindless,
-                        cmd,
-                        dispatch.fallback_pipeline,
-                        dispatch.fallback_push.as_slice(),
-                        state,
-                    );
-                    let [x, y, z] = dispatch.groups;
-                    vk.cmd_dispatch(cmd, x, y, z);
-                } else {
-                    state.invalidate_compute();
-                }
+                record_external_pass(vk, bindless, cmd, name, dispatch, state);
             }
             CompiledPassSubmit::Acceleration {
                 barriers, build, ..
@@ -251,17 +326,7 @@ pub(super) fn record_pass(
                 fold_stats.input_barriers += *barriers_input as usize;
                 fold_stats.output_barriers += *barriers_submitted as usize;
                 if !secondary_cmds.is_empty() {
-                    let mut stack_cmds = [vk::CommandBuffer::null(); 16];
-                    if secondary_cmds.len() <= stack_cmds.len() {
-                        for (dst, &src) in stack_cmds.iter_mut().zip(secondary_cmds) {
-                            *dst = vk_cmd(src);
-                        }
-                        vk.cmd_execute_commands(cmd, &stack_cmds[..secondary_cmds.len()]);
-                    } else {
-                        let vk_cmds: Vec<vk::CommandBuffer> =
-                            secondary_cmds.iter().copied().map(vk_cmd).collect();
-                        vk.cmd_execute_commands(cmd, &vk_cmds);
-                    }
+                    execute_secondary_cmds(vk, cmd, secondary_cmds);
                     let count = secondary_cmds.len() as u32;
                     secondary_executed += count;
                     parallel_secondary += count;
@@ -277,48 +342,8 @@ pub(super) fn record_pass(
                 ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
-                let mut stack_colors = [vk::RenderingAttachmentInfo::default(); 8];
-                let heap_colors: Vec<vk::RenderingAttachmentInfo<'_>>;
-                let color_slice: &[vk::RenderingAttachmentInfo<'_>] =
-                    if rendering.color_attachments.len() <= stack_colors.len() {
-                        for (dst, src) in stack_colors.iter_mut().zip(&rendering.color_attachments)
-                        {
-                            *dst = attachment(src);
-                        }
-                        &stack_colors[..rendering.color_attachments.len()]
-                    } else {
-                        heap_colors = rendering.color_attachments.iter().map(attachment).collect();
-                        &heap_colors
-                    };
-                let depth_info = rendering.depth_attachment.as_ref().map(attachment);
-                let mut render_info = vk::RenderingInfo::default()
-                    .render_area(vk_rect2d(rendering.render_area))
-                    .layer_count(1)
-                    .color_attachments(color_slice);
-                if !secondary_cmds.is_empty() {
-                    render_info =
-                        render_info.flags(vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS);
-                }
-                if let Some(ref di) = depth_info {
-                    render_info = render_info.depth_attachment(di);
-                }
-                vk.cmd_begin_rendering(cmd, &render_info);
-                if !secondary_cmds.is_empty() {
-                    let mut stack_cmds = [vk::CommandBuffer::null(); 16];
-                    if secondary_cmds.len() <= stack_cmds.len() {
-                        for (dst, &src) in stack_cmds.iter_mut().zip(secondary_cmds) {
-                            *dst = vk_cmd(src);
-                        }
-                        vk.cmd_execute_commands(cmd, &stack_cmds[..secondary_cmds.len()]);
-                    } else {
-                        let vk_cmds: Vec<vk::CommandBuffer> =
-                            secondary_cmds.iter().copied().map(vk_cmd).collect();
-                        vk.cmd_execute_commands(cmd, &vk_cmds);
-                    }
-                    secondary_executed += secondary_cmds.len() as u32;
-                    state.invalidate_compute();
-                }
-                vk.cmd_end_rendering(cmd);
+                secondary_executed +=
+                    record_graphics_secondary(vk, cmd, rendering, secondary_cmds, state);
             }
             CompiledPassSubmit::CopyImageToBuffer {
                 barriers,

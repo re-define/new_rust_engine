@@ -73,6 +73,20 @@ impl SurfacePool {
         self.slot_touched[i] = self.epoch;
     }
 
+    fn set_slot_flags(&mut self, slot: u32, double_sided: bool, cutout: bool, rvt_writer: bool) {
+        let idx = slot as usize;
+        for (table, val) in [
+            (&mut self.slot_double_sided, double_sided),
+            (&mut self.slot_cutout, cutout),
+            (&mut self.slot_rvt_writer, rvt_writer),
+        ] {
+            if table.len() <= idx {
+                table.resize(idx + 1, false);
+            }
+            table[idx] = val;
+        }
+    }
+
     #[inline]
     fn effective_touched(&self, entry: &Entry) -> u64 {
         entry.touched.max(
@@ -338,25 +352,12 @@ impl GpuSceneCache {
         encoded.revision = self.world.surfaces.revision;
         let double_sided =
             (encoded.extra_slots[3] & engine_assets::MaterialFlags::DOUBLE_SIDED.0) != 0;
-        let s_idx = slot as usize;
-        if self.world.surfaces.slot_double_sided.len() <= s_idx {
-            self.world
-                .surfaces
-                .slot_double_sided
-                .resize(s_idx + 1, false);
-        }
-        self.world.surfaces.slot_double_sided[s_idx] = double_sided;
         let is_cutout = m.alpha_cutoff > 0.;
-        if self.world.surfaces.slot_cutout.len() <= s_idx {
-            self.world.surfaces.slot_cutout.resize(s_idx + 1, false);
-        }
-        self.world.surfaces.slot_cutout[s_idx] = is_cutout;
         let is_rvt_writer =
             (encoded.extra_slots[3] & engine_assets::MaterialFlags::RVT_WRITER.0) != 0;
-        if self.world.surfaces.slot_rvt_writer.len() <= s_idx {
-            self.world.surfaces.slot_rvt_writer.resize(s_idx + 1, false);
-        }
-        self.world.surfaces.slot_rvt_writer[s_idx] = is_rvt_writer;
+        self.world
+            .surfaces
+            .set_slot_flags(slot, double_sided, is_cutout, is_rvt_writer);
         let entry = self.world.surfaces.entries.get_mut(&key).unwrap();
         entry.cutout = is_cutout;
         entry.interpreted = encoded.program != 0;

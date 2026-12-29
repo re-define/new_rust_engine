@@ -68,6 +68,19 @@ pub struct GpuRvtStamp {
 }
 const _: () = assert!(std::mem::size_of::<GpuRvtStamp>() == 64);
 
+#[inline]
+fn normalize_dir_xz(dir_xz: [f32; 2]) -> [f32; 2] {
+    let len = (dir_xz[0] * dir_xz[0] + dir_xz[1] * dir_xz[1])
+        .sqrt()
+        .max(1e-4);
+    [dir_xz[0] / len, dir_xz[1] / len]
+}
+
+#[inline]
+fn volume_mask(vol: RvtVolumeId) -> f32 {
+    (1u32 << (vol.0 & 3)) as f32
+}
+
 impl GpuRvtStamp {
     /// Directional winter snow boot impression: deep elliptical pit + displaced outer snow rim + cavity AO.
     #[allow(clippy::too_many_arguments)]
@@ -81,9 +94,7 @@ impl GpuRvtStamp {
         rim_height_m: f32,
         cavity_ao: f32,
     ) -> Self {
-        let len = (dir_xz[0] * dir_xz[0] + dir_xz[1] * dir_xz[1])
-            .sqrt()
-            .max(1e-4);
+        let dir = normalize_dir_xz(dir_xz);
         Self {
             center_extents: [
                 center_xz[0],
@@ -91,16 +102,11 @@ impl GpuRvtStamp {
                 half_length_m.max(0.05),
                 half_width_m.max(0.05),
             ],
-            dir_strength: [
-                dir_xz[0] / len,
-                dir_xz[1] / len,
-                -pit_depth_m.abs(),
-                rim_height_m.abs(),
-            ],
+            dir_strength: [dir[0], dir[1], -pit_depth_m.abs(), rim_height_m.abs()],
             color_rough: [0.64, 0.78, 1.14, 0.44],
             meta: [
                 RvtStampKind::SnowFootprint as u32 as f32,
-                (1u32 << (vol.0 & 3)) as f32,
+                volume_mask(vol),
                 cavity_ao.clamp(0.0, 0.95),
                 0.0,
             ],
@@ -120,9 +126,7 @@ impl GpuRvtStamp {
         color_rgb: [f32; 3],
         roughness: f32,
     ) -> Self {
-        let len = (dir_xz[0] * dir_xz[0] + dir_xz[1] * dir_xz[1])
-            .sqrt()
-            .max(1e-4);
+        let dir = normalize_dir_xz(dir_xz);
         Self {
             center_extents: [
                 center_xz[0],
@@ -131,15 +135,15 @@ impl GpuRvtStamp {
                 half_width_m.max(0.05),
             ],
             dir_strength: [
-                dir_xz[0] / len,
-                dir_xz[1] / len,
+                dir[0],
+                dir[1],
                 blend.clamp(0.0, 1.0),
                 softness.clamp(0.05, 1.0),
             ],
             color_rough: [color_rgb[0], color_rgb[1], color_rgb[2], roughness],
             meta: [
                 RvtStampKind::ColorDecal as u32 as f32,
-                (1u32 << (vol.0 & 3)) as f32,
+                volume_mask(vol),
                 0.0,
                 0.0,
             ],
@@ -155,17 +159,15 @@ impl GpuRvtStamp {
         radius_m: f32,
         strength: f32,
     ) -> Self {
-        let len = (dir_xz[0] * dir_xz[0] + dir_xz[1] * dir_xz[1])
-            .sqrt()
-            .max(1e-4);
+        let dir = normalize_dir_xz(dir_xz);
         let r = radius_m.max(0.15);
         Self {
             center_extents: [center_xz[0], center_xz[1], r, r * 0.85],
-            dir_strength: [dir_xz[0] / len, dir_xz[1] / len, 0.0, 0.0],
+            dir_strength: [dir[0], dir[1], 0.0, 0.0],
             color_rough: [1.0, 1.0, 1.0, -1.0],
             meta: [
                 RvtStampKind::HeightSculpt as u32 as f32,
-                (1u32 << (vol.0 & 3)) as f32,
+                volume_mask(vol),
                 strength.clamp(0.0, 0.92),
                 0.0,
             ],
@@ -276,7 +278,8 @@ impl RvtConfig {
 
     #[inline]
     pub fn physical_capacity(&self) -> u32 {
-        self.physical_tiles_per_row.max(1) * self.physical_tiles_per_row.max(1)
+        let side = self.physical_tiles_per_row.max(1);
+        side * side
     }
 }
 

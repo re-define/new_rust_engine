@@ -1,6 +1,16 @@
 //! Build one transfer batch. Keep physical page ownership, uploads and
 //! descriptor publication on the render thread. Disk jobs never own a slot.
-use super::*;
+use super::encoding::TILE_GRACE;
+use super::pool::{PageLease, TileFeedback, TileSource, VtBacking};
+use super::{GpuVtDescriptor, VirtualTextureSystem, unpack_svt_tile_key};
+use crate::paging::PageBudgets;
+use anyhow::Result;
+use engine_assets::SVT_TILE_STRIDE;
+use engine_rhi::{Extent3D, ImageLayout};
+use engine_rhi_vulkan::{
+    StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer,
+};
+use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
 enum Origin {

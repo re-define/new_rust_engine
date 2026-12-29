@@ -16,6 +16,19 @@ pub(super) struct EpilogueImageTransition {
     pub target_usage: RdgUsage,
 }
 
+impl EpilogueImageTransition {
+    fn from_access(a: RdgImageAccess) -> Self {
+        Self {
+            id: a.id,
+            base_mip: a.base_mip,
+            mip_count: a.mip_count,
+            base_layer: a.base_layer,
+            layer_count: a.layer_count,
+            target_usage: a.usage,
+        }
+    }
+}
+
 pub(super) struct BatchPlan {
     pub queue: RhiQueueKind,
     pub pass_indices: Vec<usize>,
@@ -40,7 +53,7 @@ impl BatchPlan {
 
 /// Explicit cross-queue synchronization fence record emitted by two-pass monotonic Fork/Join analysis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CrossQueueWaveFence {
+pub(super) struct CrossQueueWaveFence {
     pub fork_pass: usize,
     pub join_pass: usize,
 }
@@ -339,40 +352,7 @@ pub(super) fn schedule_batches(
             );
             wave_join_stages[wi] = join_stages;
 
-            let mut wait_stage = if w.queue == Transfer {
-                StageFlags::COPY
-            } else {
-                StageFlags::COMPUTE_SHADER
-            };
-            if w.queue == AsyncCompute
-                && off.pass_indices.iter().any(|&i| {
-                    matches!(
-                        systems[i].kind,
-                        GpuCommand::FillBuffer { .. } | GpuCommand::CopyBuffer { .. }
-                    )
-                })
-            {
-                wait_stage |= StageFlags::COPY;
-            }
-            if w.queue == AsyncCompute
-                && off
-                    .pass_indices
-                    .iter()
-                    .any(|&i| matches!(systems[i].kind, GpuCommand::Acceleration(_)))
-            {
-                wait_stage |= StageFlags::ACCELERATION_STRUCTURE_BUILD;
-            }
-            if off.pass_indices.iter().any(|&i| {
-                matches!(
-                    systems[i].kind,
-                    GpuCommand::Dispatch {
-                        size: DispatchSize::Indirect { .. },
-                        ..
-                    }
-                )
-            }) {
-                wait_stage |= StageFlags::DRAW_INDIRECT;
-            }
+            let wait_stage = offload_wait_stage(w.queue, &off.pass_indices, systems);
             off.wait_batches.push((gfx_batch_idx, wait_stage));
 
             // If this offload wave also depends on an earlier wave on a DIFFERENT offloaded queue,
@@ -395,17 +375,42 @@ pub(super) fn schedule_batches(
         }
     }
 
-    let mut fence_plan = CrossQueueFencePlan {
-        waves: Vec::with_capacity(waves.len()),
+    let fence_plan = CrossQueueFencePlan {
+        waves: waves
+            .iter()
+            .map(|w| CrossQueueWaveFence {
+                fork_pass: graphics[w.fork],
+                join_pass: graphics[w.join],
+            })
+            .collect(),
     };
-    for w in &waves {
-        fence_plan.waves.push(CrossQueueWaveFence {
-            fork_pass: graphics[w.fork],
-            join_pass: graphics[w.join],
-        });
-    }
 
     (batches, async_count, transfer_count, fence_plan)
+}
+
+fn offload_wait_stage(queue: RhiQueueKind, members: &[usize], systems: &[GpuSystem]) -> StageFlags {
+    if queue == RhiQueueKind::Transfer {
+        return StageFlags::COPY;
+    }
+    let mut wait_stage = StageFlags::COMPUTE_SHADER;
+    for &i in members {
+        match systems[i].kind {
+            GpuCommand::FillBuffer { .. } | GpuCommand::CopyBuffer { .. } => {
+                wait_stage |= StageFlags::COPY;
+            }
+            GpuCommand::Acceleration(_) => {
+                wait_stage |= StageFlags::ACCELERATION_STRUCTURE_BUILD;
+            }
+            GpuCommand::Dispatch {
+                size: DispatchSize::Indirect { .. },
+                ..
+            } => {
+                wait_stage |= StageFlags::DRAW_INDIRECT;
+            }
+            _ => {}
+        }
+    }
+    wait_stage
 }
 
 fn push_epilogue_image(list: &mut Vec<EpilogueImageTransition>, entry: EpilogueImageTransition) {
@@ -435,14 +440,7 @@ fn handoff(
                 read_image_ids.insert(a.id);
                 push_epilogue_image(
                     &mut fork.epilogue_read_images,
-                    EpilogueImageTransition {
-                        id: a.id,
-                        base_mip: a.base_mip,
-                        mip_count: a.mip_count,
-                        base_layer: a.base_layer,
-                        layer_count: a.layer_count,
-                        target_usage: a.usage,
-                    },
+                    EpilogueImageTransition::from_access(a),
                 );
             }
         }
@@ -472,22 +470,13 @@ fn handoff(
                 || (a.usage.is_write() && read_image_ids.contains(&a.id))
             {
                 stages |= a.usage.rhi_state_for_queue(RhiQueueKind::Graphics).1;
-                if !a.usage.is_write() {
-                    // Only transition the exact subresource & target usage on queues that support it
-                    // (Transfer-only queues cannot perform SHADER_READ_ONLY layout transitions).
-                    if offload.queue != RhiQueueKind::Transfer {
-                        push_epilogue_image(
-                            &mut offload.epilogue_read_images,
-                            EpilogueImageTransition {
-                                id: a.id,
-                                base_mip: a.base_mip,
-                                mip_count: a.mip_count,
-                                base_layer: a.base_layer,
-                                layer_count: a.layer_count,
-                                target_usage: a.usage,
-                            },
-                        );
-                    }
+                // Only transition the exact subresource & target usage on queues that support it
+                // (Transfer-only queues cannot perform SHADER_READ_ONLY layout transitions).
+                if !a.usage.is_write() && offload.queue != RhiQueueKind::Transfer {
+                    push_epilogue_image(
+                        &mut offload.epilogue_read_images,
+                        EpilogueImageTransition::from_access(a),
+                    );
                 }
             }
         }

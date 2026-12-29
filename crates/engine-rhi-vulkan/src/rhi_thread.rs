@@ -1,3 +1,4 @@
+mod batch;
 mod frame_slot;
 mod present;
 mod record;
@@ -94,20 +95,19 @@ impl RhiThread {
         let output = gpu_profiler.clone();
 
         let (replies, mut worker) = replies::channel();
+        let loop_args = submit::RhiLoopArgs {
+            device: dev_clone,
+            bindless,
+            deletion_queue,
+            swapchain,
+            last_stats: stats_clone,
+            desired_extent: extent_clone,
+            output,
+        };
         let join = thread::Builder::new()
             .name("engine-rhi-thread".into())
             .spawn(move || {
-                if let Err(e) = submit::rhi_thread_loop(
-                    dev_clone,
-                    bindless,
-                    deletion_queue,
-                    swapchain,
-                    rx,
-                    stats_clone,
-                    extent_clone,
-                    output,
-                    &mut worker,
-                ) {
+                if let Err(e) = submit::rhi_thread_loop(loop_args, rx, &mut worker) {
                     worker.fail(format!("{e:#}"));
                     eprintln!("[RHI Thread] fatal error: {e:#}");
                 }

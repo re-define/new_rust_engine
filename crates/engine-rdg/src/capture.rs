@@ -173,7 +173,7 @@ impl GpuPlan {
             systems,
             gpu,
             batches,
-            transient_gantt: resources.gantt_bars.clone(),
+            transient_gantt: resources.telemetry.gantt_bars.clone(),
         }
     }
 }

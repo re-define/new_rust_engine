@@ -4,7 +4,9 @@ use crate::commands::BarrierPlan;
 use crate::handles::{BufferHandle, DeviceSize, ImageHandle, PipelineHandle, PipelineLayoutHandle};
 use crate::types::{BufferCopy, BufferImageCopy, ImageLayout, IndexType, ShaderStage};
 use anyhow::Result;
+use std::any::Any;
 use std::ffi::CString;
+use std::sync::Arc;
 
 /// Backend-agnostic graphics command encoder implemented by secondary/primary render recorders.
 pub trait RenderEncoder {
@@ -110,7 +112,7 @@ impl RayTracingCapabilities {
     /// Classify the highest supported hardware ray-tracing tier.
     #[inline]
     pub const fn tier(self) -> RayTracingTier {
-        if !(self.ray_query && self.acceleration_structure) {
+        if !self.supports_standard_khr() {
             return RayTracingTier::None;
         }
         if self.ray_tracing_pipeline && self.invocation_reorder {
@@ -181,17 +183,17 @@ pub enum NativeDeviceProbe {
 /// Type-erased handle to the underlying native RHI device passed to external SDK
 /// bridges (e.g. NVIDIA NGX) without leaking concrete Vulkan types into `engine-render-core`.
 #[derive(Clone)]
-pub struct NativeDeviceHandle(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+pub struct NativeDeviceHandle(Arc<dyn Any + Send + Sync>);
 
 impl NativeDeviceHandle {
     #[inline]
-    pub fn new<T: Send + Sync + 'static>(device: std::sync::Arc<T>) -> Self {
+    pub fn new<T: Send + Sync + 'static>(device: Arc<T>) -> Self {
         Self(device)
     }
 
     #[inline]
-    pub fn downcast_arc<T: Send + Sync + 'static>(&self) -> Option<std::sync::Arc<T>> {
-        std::sync::Arc::clone(&self.0).downcast::<T>().ok()
+    pub fn downcast_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        Arc::clone(&self.0).downcast::<T>().ok()
     }
 }
 
@@ -203,5 +205,45 @@ pub trait ExtensionRequest {
 
     fn device_extensions(&mut self, _probe: NativeDeviceProbe) -> Result<Vec<CString>> {
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeviceCapabilities, RayTracingCapabilities, RayTracingTier};
+
+    #[test]
+    fn ray_tracing_tiers_classify_all_vendor_profiles() {
+        let none = RayTracingCapabilities::default();
+        assert_eq!(none.tier(), RayTracingTier::None);
+        assert!(!none.supports_standard_khr());
+
+        let amd_rdna = RayTracingCapabilities {
+            ray_query: true,
+            acceleration_structure: true,
+            ..Default::default()
+        };
+        assert_eq!(amd_rdna.tier(), RayTracingTier::StandardKhr);
+        assert!(amd_rdna.supports_standard_khr());
+
+        let nv_clas = RayTracingCapabilities {
+            cluster_acceleration: true,
+            ..amd_rdna
+        };
+        assert_eq!(nv_clas.tier(), RayTracingTier::ClusterAccelerated);
+
+        let ser = RayTracingCapabilities {
+            ray_tracing_pipeline: true,
+            invocation_reorder: true,
+            ..nv_clas
+        };
+        assert_eq!(ser.tier(), RayTracingTier::PathTracingSer);
+
+        let caps = DeviceCapabilities {
+            max_push_constants_size: 256,
+            ray_tracing: ser,
+            ..Default::default()
+        };
+        assert_eq!(caps.ray_tracing.tier(), RayTracingTier::PathTracingSer);
     }
 }

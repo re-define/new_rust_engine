@@ -7,7 +7,7 @@ use super::{
 };
 use crate::geometry_streaming::{ClasPagePool, GeometryStreamingSystem};
 use crate::ray_scene::RayPageTables;
-use crate::{GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue};
+use crate::{GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgQueue};
 use anyhow::{Context, Result};
 use engine_rhi::BufferUsage;
 use engine_rhi_vulkan::{
@@ -19,6 +19,43 @@ use engine_rhi_vulkan::{
     },
 };
 use std::sync::Arc;
+
+/// Frame inputs for [`DagBlasPool::sync_assets`].
+pub(in crate::ray_scene) struct DagBlasSyncInput<'a> {
+    pub geom: &'a GeometryStreamingSystem,
+    pub clas_pool: &'a ClasPagePool,
+    pub active_aids: &'a [u32],
+    pub page_tables: RayPageTables,
+    pub pipes: BlasPipelines,
+    pub frame_slot: usize,
+    pub cur_tl: u64,
+    pub deferred: &'a DeferredDeletionQueue,
+}
+
+struct ChunkSharedCtx<'a> {
+    jobs_id: RdgBufferId,
+    jobs_base_bda: u64,
+    table_bda: u64,
+    table_id: RdgBufferId,
+    root_clas_bda: u64,
+    stream_clas_bda: u64,
+    root_clas_id: Option<RdgBufferId>,
+    stream_clas_id: Option<RdgBufferId>,
+    bank_ids: &'a [RdgBufferId],
+    clas_slab_ids: &'a [RdgBufferId],
+    page_tables: RayPageTables,
+    pipes: BlasPipelines,
+    align: u64,
+    scratch_align: u64,
+    flight_slot: usize,
+}
+
+struct ChunkDispatchSpec {
+    offset: usize,
+    chunk_len: usize,
+    blas_limits: ClusterBuildLimits,
+    as_size: u64,
+}
 
 impl DagBlasPool {
     fn ensure_table(&mut self, d: &Arc<VulkanDevice>, rdg: &mut GpuSystemGraph) -> Result<()> {
@@ -129,34 +166,12 @@ impl DagBlasPool {
         }
     }
 
-    /// Rebuild compacted Cluster-BLASes for all active `.ndag` assets whose pages changed this frame.
-    /// Returns `true` if any Cluster-BLAS was rebuilt (forcing clean TLAS `BUILD` instead of refit).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sync_assets(
-        &mut self,
-        d: &Arc<VulkanDevice>,
-        rdg: &mut GpuSystemGraph,
+    fn collect_dirty_jobs(
+        &self,
         geom: &GeometryStreamingSystem,
-        clas_pool: &ClasPagePool,
         active_aids: &[u32],
-        page_tables: RayPageTables,
-        pipes: BlasPipelines,
-        frame_slot: usize,
-        cur_tl: u64,
-        deferred: &DeferredDeletionQueue,
-    ) -> Result<bool> {
-        let Some(ext) = d.mega_device() else {
-            return Ok(false);
-        };
-        self.ensure_table(d, rdg)?;
-        let align = ext.blas_alignment;
-        let retire_tl = cur_tl + MAX_FRAMES_IN_FLIGHT as u64;
-
-        for slab in &mut self.slabs {
-            slab.poll_completed_slot(frame_slot);
-        }
-
-        let mut jobs: Vec<(BlasSelectJob, u32, u32, u32)> = Vec::new();
+    ) -> (Vec<(BlasSelectJob, u32, u32, u32)>, usize) {
+        let mut jobs = Vec::new();
         let mut total_refs_est: usize = 0;
         for &aid in active_aids {
             let idx = aid as usize;
@@ -210,42 +225,55 @@ impl DagBlasPool {
                 }
             }
         }
+        (jobs, total_refs_est)
+    }
 
-        if jobs.is_empty() {
-            self.retire_empty_slabs(retire_tl, deferred);
-            return Ok(false);
-        }
-
-        let batch_cap = jobs.len().min(MAX_BLAS_BATCH);
-        let batch_refs = total_refs_est.min(MAX_CLUSTER_REFS_PER_BATCH);
+    fn ensure_scratch(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        batch_cap: usize,
+        batch_refs: usize,
+        retire_tl: u64,
+        deferred: &DeferredDeletionQueue,
+    ) -> Result<()> {
         if self
             .scratch
             .as_ref()
-            .is_none_or(|s| s.capacity < batch_cap || s.max_refs < batch_refs)
+            .is_some_and(|s| s.capacity >= batch_cap && s.max_refs >= batch_refs)
         {
-            let target_cap = self
-                .scratch
-                .as_ref()
-                .map_or(0, |s| s.capacity)
-                .max(batch_cap.next_power_of_two())
-                .min(MAX_BLAS_BATCH);
-            let target_refs = self
-                .scratch
-                .as_ref()
-                .map_or(0, |s| s.max_refs)
-                .max(batch_refs.next_power_of_two())
-                .min(MAX_CLUSTER_REFS_PER_BATCH);
-            if let Some(old) = self
-                .scratch
-                .replace(BlasScratch::new(d, target_cap, target_refs)?)
-            {
-                deferred.push(retire_tl, old);
-            }
+            return Ok(());
         }
+        let target_cap = self
+            .scratch
+            .as_ref()
+            .map_or(0, |s| s.capacity)
+            .max(batch_cap.next_power_of_two())
+            .min(MAX_BLAS_BATCH);
+        let target_refs = self
+            .scratch
+            .as_ref()
+            .map_or(0, |s| s.max_refs)
+            .max(batch_refs.next_power_of_two())
+            .min(MAX_CLUSTER_REFS_PER_BATCH);
+        if let Some(old) = self
+            .scratch
+            .replace(BlasScratch::new(d, target_cap, target_refs)?)
+        {
+            deferred.push(retire_tl, old);
+        }
+        Ok(())
+    }
 
-        let raw_jobs: Vec<BlasSelectJob> = jobs.iter().map(|(j, _, _, _)| *j).collect();
-        let req_bytes = (raw_jobs.len() * size_of::<BlasSelectJob>()) as u64;
-        let up_slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
+    fn upload_jobs(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        rdg: &mut GpuSystemGraph,
+        raw_jobs: &[BlasSelectJob],
+        up_slot: usize,
+        retire_tl: u64,
+        deferred: &DeferredDeletionQueue,
+    ) -> Result<(RdgBufferId, u64)> {
+        let req_bytes = std::mem::size_of_val(raw_jobs) as u64;
         if self.jobs_upload[up_slot]
             .as_ref()
             .is_none_or(|b| b.size < req_bytes)
@@ -266,16 +294,57 @@ impl DagBlasPool {
             }
         }
         let jobs_buf = self.jobs_upload[up_slot].as_mut().unwrap();
-        jobs_buf.write_mapped(0, bytemuck::cast_slice(&raw_jobs))?;
-        let jobs_id = rdg.track_buffer(jobs_buf.handle);
-        let jobs_base_bda = jobs_buf.device_address;
+        jobs_buf.write_mapped(0, bytemuck::cast_slice(raw_jobs))?;
+        Ok((rdg.track_buffer(jobs_buf.handle), jobs_buf.device_address))
+    }
 
-        let table_bda = self.table_bda();
-        let table_id = rdg.track_buffer(self.table_handle().unwrap());
-        let root_clas_bda = clas_pool.root_clas_bda();
-        let stream_clas_bda = clas_pool.stream_clas_bda();
-        let root_clas_id = clas_pool.root_clas_handle().map(|h| rdg.track_buffer(h));
-        let stream_clas_id = clas_pool.stream_clas_handle().map(|h| rdg.track_buffer(h));
+    /// Rebuild compacted Cluster-BLASes for all active `.ndag` assets whose pages changed this frame.
+    /// Returns `true` if any Cluster-BLAS was rebuilt (forcing clean TLAS `BUILD` instead of refit).
+    pub(crate) fn sync_assets(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        rdg: &mut GpuSystemGraph,
+        input: DagBlasSyncInput<'_>,
+    ) -> Result<bool> {
+        let Some(ext) = d.mega_device() else {
+            return Ok(false);
+        };
+        let DagBlasSyncInput {
+            geom,
+            clas_pool,
+            active_aids,
+            page_tables,
+            pipes,
+            frame_slot,
+            cur_tl,
+            deferred,
+        } = input;
+        self.ensure_table(d, rdg)?;
+        let align = ext.blas_alignment;
+        let retire_tl = cur_tl + MAX_FRAMES_IN_FLIGHT as u64;
+
+        for slab in &mut self.slabs {
+            slab.poll_completed_slot(frame_slot);
+        }
+
+        let (jobs, total_refs_est) = self.collect_dirty_jobs(geom, active_aids);
+        if jobs.is_empty() {
+            self.retire_empty_slabs(retire_tl, deferred);
+            return Ok(false);
+        }
+
+        self.ensure_scratch(
+            d,
+            jobs.len().min(MAX_BLAS_BATCH),
+            total_refs_est.min(MAX_CLUSTER_REFS_PER_BATCH),
+            retire_tl,
+            deferred,
+        )?;
+
+        let flight_slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
+        let raw_jobs: Vec<BlasSelectJob> = jobs.iter().map(|(j, _, _, _)| *j).collect();
+        let (jobs_id, jobs_base_bda) =
+            self.upload_jobs(d, rdg, &raw_jobs, flight_slot, retire_tl, deferred)?;
 
         let bank_ids: Vec<_> = geom
             .root_bank_handles()
@@ -287,6 +356,24 @@ impl DagBlasPool {
             .slab_handles()
             .map(|h| rdg.track_buffer(h))
             .collect();
+
+        let shared_ctx = ChunkSharedCtx {
+            jobs_id,
+            jobs_base_bda,
+            table_bda: self.table_bda(),
+            table_id: rdg.track_buffer(self.table_handle().unwrap()),
+            root_clas_bda: clas_pool.root_clas_bda(),
+            stream_clas_bda: clas_pool.stream_clas_bda(),
+            root_clas_id: clas_pool.root_clas_handle().map(|h| rdg.track_buffer(h)),
+            stream_clas_id: clas_pool.stream_clas_handle().map(|h| rdg.track_buffer(h)),
+            bank_ids: &bank_ids,
+            clas_slab_ids: &clas_slab_ids,
+            page_tables,
+            pipes,
+            align,
+            scratch_align: ext.scratch_alignment,
+            flight_slot,
+        };
 
         let mut offset = 0usize;
         while offset < jobs.len() {
@@ -314,9 +401,9 @@ impl DagBlasPool {
             let upper_blocks = blas_sizes.acceleration_structure_size.div_ceil(align) as u32;
             let slab_idx = self.ensure_active_slab(d, upper_blocks)?;
             let slab_id = self.slabs[slab_idx].id;
-            self.slabs[slab_idx].in_flight_upper_blocks[frame_slot % MAX_FRAMES_IN_FLIGHT] =
-                self.slabs[slab_idx].in_flight_upper_blocks[frame_slot % MAX_FRAMES_IN_FLIGHT]
-                    .saturating_add(upper_blocks);
+            self.slabs[slab_idx].in_flight_upper_blocks[flight_slot] = self.slabs[slab_idx]
+                .in_flight_upper_blocks[flight_slot]
+                .saturating_add(upper_blocks);
 
             for &(job, aid, rev, _) in &jobs[offset..offset + chunk_len] {
                 let wcnt = job.write_count.max(1) as usize;
@@ -334,206 +421,221 @@ impl DagBlasPool {
 
             let sc = self.scratch.as_ref().unwrap();
             let slab = &mut self.slabs[slab_idx];
-
-            let counters_id = rdg.track_buffer(sc.counters.handle);
-            let blas_infos_id = rdg.track_buffer(sc.blas_infos.handle);
-            let blas_slots_id = rdg.track_buffer(sc.blas_slots.handle);
-            let refs_id = rdg.track_buffer(sc.cluster_refs.handle);
-            let tmp_addrs_id = rdg.track_buffer(sc.tmp_addrs.handle);
-            let tmp_sizes_id = rdg.track_buffer(sc.tmp_sizes.handle);
-            let move_srcs_id = rdg.track_buffer(sc.move_srcs.handle);
-            let move_dsts_id = rdg.track_buffer(sc.move_dsts.handle);
-            let implicit_id = rdg.track_buffer(sc.implicit_tmp.handle);
-            let scratch_id = rdg.track_buffer(sc.build_scratch.handle);
-            let slab_buf_id = rdg.track_buffer(slab.storage.handle);
-            let cursor_id = rdg.track_buffer(slab.cursor_gpu.handle);
-            let rb_id =
-                rdg.track_buffer(slab.cursor_readback[frame_slot % MAX_FRAMES_IN_FLIGHT].handle);
-            if slab.needs_init {
-                rdg.fill_buffer_range(
-                    "DagBlasInitSlabCursor",
-                    RdgQueue::AsyncCompute,
-                    cursor_id,
-                    0,
-                    16,
-                    0,
-                );
-                slab.needs_init = false;
-            }
-
-            rdg.fill_buffer_range(
-                "DagBlasResetCounters",
-                RdgQueue::AsyncCompute,
-                counters_id,
-                0,
-                8,
-                0,
+            record_blas_chunk(
+                rdg,
+                &shared_ctx,
+                sc,
+                slab,
+                ChunkDispatchSpec {
+                    offset,
+                    chunk_len,
+                    blas_limits,
+                    as_size: blas_sizes.acceleration_structure_size,
+                },
             );
-
-            let mut sel_deps = Vec::with_capacity(bank_ids.len() + 9);
-            let (root_table_bda, stream_table_bda) = page_tables.read(&mut sel_deps);
-            for &bid in &bank_ids {
-                sel_deps.push((bid, RdgBufferUsage::ComputeStorageRead));
-            }
-            if let Some(id) = root_clas_id {
-                sel_deps.push((id, RdgBufferUsage::ComputeStorageRead));
-            }
-            if let Some(id) = stream_clas_id {
-                sel_deps.push((id, RdgBufferUsage::ComputeStorageRead));
-            }
-            sel_deps.push((jobs_id, RdgBufferUsage::ComputeStorageRead));
-            sel_deps.push((table_id, RdgBufferUsage::ComputeStorageWrite));
-            sel_deps.push((blas_infos_id, RdgBufferUsage::ComputeStorageWrite));
-            sel_deps.push((blas_slots_id, RdgBufferUsage::ComputeStorageWrite));
-            sel_deps.push((refs_id, RdgBufferUsage::ComputeStorageWrite));
-            sel_deps.push((counters_id, RdgBufferUsage::ComputeStorageReadWrite));
-
-            let sel_pc = BlasSelectPush {
-                jobs_bda: jobs_base_bda + (offset * size_of::<BlasSelectJob>()) as u64,
-                root_table_bda,
-                stream_table_bda,
-                root_clas_bda,
-                stream_clas_bda,
-                asset_blas_table_bda: table_bda,
-                blas_infos_bda: sc.blas_infos.device_address,
-                blas_slots_bda: sc.blas_slots.device_address,
-                cluster_refs_bda: sc.cluster_refs.device_address,
-                counters_bda: sc.counters.device_address,
-                job_count: chunk_len as u32,
-                max_cluster_refs: sc.max_refs as u32,
-            };
-            rdg.add_system(
-                "DagBlasSelectClusters",
-                RdgQueue::AsyncCompute,
-                vec![],
-                sel_deps,
-                GpuCommand::compute(pipes.select, &sel_pc, [chunk_len as u32, 1, 1]),
-                false,
-            );
-
-            let mut build_deps = Vec::with_capacity(clas_slab_ids.len() + 7);
-            for &sid in &clas_slab_ids {
-                build_deps.push((sid, RdgBufferUsage::AccelerationInput));
-            }
-            build_deps.push((blas_infos_id, RdgBufferUsage::AccelerationIndirectInput));
-            build_deps.push((refs_id, RdgBufferUsage::AccelerationInput));
-            build_deps.push((counters_id, RdgBufferUsage::AccelerationIndirectInput));
-            build_deps.push((implicit_id, RdgBufferUsage::AccelerationOutput));
-            build_deps.push((scratch_id, RdgBufferUsage::AccelerationScratch));
-            build_deps.push((tmp_addrs_id, RdgBufferUsage::AccelerationOutput));
-            build_deps.push((tmp_sizes_id, RdgBufferUsage::AccelerationOutput));
-
-            let build_cmd = AccelerationBuild::clusters_indirect(NvIndirectBuild {
-                limits: blas_limits,
-                implicit: sc.implicit_tmp.device_address.next_multiple_of(align),
-                implicit_bytes: sc.implicit_bytes,
-                scratch: sc
-                    .build_scratch
-                    .device_address
-                    .next_multiple_of(ext.scratch_alignment),
-                scratch_bytes: sc.build_scratch_bytes,
-                dst_addresses: sc.tmp_addrs.device_address,
-                dst_addresses_stride: 8,
-                dst_addresses_bytes: (chunk_len * 8) as u64,
-                dst_sizes: sc.tmp_sizes.device_address,
-                dst_sizes_stride: 4,
-                dst_sizes_bytes: (chunk_len * 4) as u64,
-                src_infos: sc.blas_infos.device_address,
-                src_infos_stride: size_of::<Bottom>() as u64,
-                src_infos_bytes: (chunk_len * size_of::<Bottom>()) as u64,
-                count_address: sc.counters.device_address,
-                resolution_flags: 0,
-            });
-            rdg.add_system(
-                "DagBlasBuildImplicit",
-                RdgQueue::AsyncCompute,
-                vec![],
-                build_deps,
-                GpuCommand::acceleration(build_cmd),
-                true,
-            );
-
-            let plan_pc = BlasPlanMovePush {
-                counters_bda: sc.counters.device_address,
-                tmp_addrs_bda: sc.tmp_addrs.device_address,
-                tmp_sizes_bda: sc.tmp_sizes.device_address,
-                blas_slots_bda: sc.blas_slots.device_address,
-                move_srcs_bda: sc.move_srcs.device_address,
-                move_dsts_bda: sc.move_dsts.device_address,
-                asset_blas_table_bda: table_bda,
-                slab_cursor_bda: slab.cursor_gpu.device_address,
-                readback_cursor_bda: slab.cursor_readback[frame_slot % MAX_FRAMES_IN_FLIGHT]
-                    .device_address,
-                slab_base_bda: slab.base_bda,
-                slab_capacity_blocks: slab.capacity_blocks,
-                align_bytes: align as u32,
-            };
-            rdg.add_system(
-                "DagBlasPlanMove",
-                RdgQueue::AsyncCompute,
-                vec![],
-                vec![
-                    (counters_id, RdgBufferUsage::ComputeStorageReadWrite),
-                    (tmp_addrs_id, RdgBufferUsage::ComputeStorageRead),
-                    (tmp_sizes_id, RdgBufferUsage::ComputeStorageRead),
-                    (blas_slots_id, RdgBufferUsage::ComputeStorageRead),
-                    (move_srcs_id, RdgBufferUsage::ComputeStorageWrite),
-                    (move_dsts_id, RdgBufferUsage::ComputeStorageWrite),
-                    (table_id, RdgBufferUsage::ComputeStorageWrite),
-                    (cursor_id, RdgBufferUsage::ComputeStorageReadWrite),
-                    (rb_id, RdgBufferUsage::ComputeStorageWrite),
-                ],
-                GpuCommand::compute(pipes.plan_move, &plan_pc, [1, 1, 1]),
-                false,
-            );
-
-            let move_limits = ClusterBuildLimits::move_objects(
-                ClusterType::ClustersBottomLevel,
-                chunk_len as u32,
-                blas_sizes.acceleration_structure_size,
-                true,
-            );
-            let move_cmd = AccelerationBuild::clusters_indirect(NvIndirectBuild {
-                limits: move_limits,
-                implicit: 0,
-                implicit_bytes: 0,
-                scratch: sc
-                    .build_scratch
-                    .device_address
-                    .next_multiple_of(ext.scratch_alignment),
-                scratch_bytes: sc.build_scratch_bytes,
-                dst_addresses: sc.move_dsts.device_address,
-                dst_addresses_stride: 8,
-                dst_addresses_bytes: (chunk_len * 8) as u64,
-                dst_sizes: 0,
-                dst_sizes_stride: 0,
-                dst_sizes_bytes: 0,
-                src_infos: sc.move_srcs.device_address,
-                src_infos_stride: size_of::<MoveObjectsInfo>() as u64,
-                src_infos_bytes: (chunk_len * size_of::<MoveObjectsInfo>()) as u64,
-                count_address: sc.counters.device_address,
-                resolution_flags: 0,
-            });
-            rdg.add_system(
-                "DagBlasMoveCompact",
-                RdgQueue::AsyncCompute,
-                vec![],
-                vec![
-                    (counters_id, RdgBufferUsage::AccelerationIndirectInput),
-                    (move_srcs_id, RdgBufferUsage::AccelerationIndirectInput),
-                    (move_dsts_id, RdgBufferUsage::AccelerationInput),
-                    (implicit_id, RdgBufferUsage::AccelerationInput),
-                    (scratch_id, RdgBufferUsage::AccelerationScratch),
-                    (slab_buf_id, RdgBufferUsage::AccelerationOutput),
-                ],
-                GpuCommand::acceleration(move_cmd),
-                true,
-            );
-
             offset += chunk_len;
         }
 
         self.retire_empty_slabs(retire_tl, deferred);
         Ok(true)
     }
+}
+
+fn record_blas_chunk(
+    rdg: &mut GpuSystemGraph,
+    ctx: &ChunkSharedCtx<'_>,
+    sc: &BlasScratch,
+    slab: &mut BlasSlab,
+    spec: ChunkDispatchSpec,
+) {
+    let counters_id = rdg.track_buffer(sc.counters.handle);
+    let blas_infos_id = rdg.track_buffer(sc.blas_infos.handle);
+    let blas_slots_id = rdg.track_buffer(sc.blas_slots.handle);
+    let refs_id = rdg.track_buffer(sc.cluster_refs.handle);
+    let tmp_addrs_id = rdg.track_buffer(sc.tmp_addrs.handle);
+    let tmp_sizes_id = rdg.track_buffer(sc.tmp_sizes.handle);
+    let move_srcs_id = rdg.track_buffer(sc.move_srcs.handle);
+    let move_dsts_id = rdg.track_buffer(sc.move_dsts.handle);
+    let implicit_id = rdg.track_buffer(sc.implicit_tmp.handle);
+    let scratch_id = rdg.track_buffer(sc.build_scratch.handle);
+    let slab_buf_id = rdg.track_buffer(slab.storage.handle);
+    let cursor_id = rdg.track_buffer(slab.cursor_gpu.handle);
+    let rb_id = rdg.track_buffer(slab.cursor_readback[ctx.flight_slot].handle);
+
+    if slab.needs_init {
+        rdg.fill_buffer_range(
+            "DagBlasInitSlabCursor",
+            RdgQueue::AsyncCompute,
+            cursor_id,
+            0,
+            16,
+            0,
+        );
+        slab.needs_init = false;
+    }
+    rdg.fill_buffer_range(
+        "DagBlasResetCounters",
+        RdgQueue::AsyncCompute,
+        counters_id,
+        0,
+        8,
+        0,
+    );
+
+    let mut sel_deps = Vec::with_capacity(ctx.bank_ids.len() + 9);
+    let (root_table_bda, stream_table_bda) = ctx.page_tables.read(&mut sel_deps);
+    for &bid in ctx.bank_ids {
+        sel_deps.push((bid, RdgBufferUsage::ComputeStorageRead));
+    }
+    if let Some(id) = ctx.root_clas_id {
+        sel_deps.push((id, RdgBufferUsage::ComputeStorageRead));
+    }
+    if let Some(id) = ctx.stream_clas_id {
+        sel_deps.push((id, RdgBufferUsage::ComputeStorageRead));
+    }
+    sel_deps.push((ctx.jobs_id, RdgBufferUsage::ComputeStorageRead));
+    sel_deps.push((ctx.table_id, RdgBufferUsage::ComputeStorageWrite));
+    sel_deps.push((blas_infos_id, RdgBufferUsage::ComputeStorageWrite));
+    sel_deps.push((blas_slots_id, RdgBufferUsage::ComputeStorageWrite));
+    sel_deps.push((refs_id, RdgBufferUsage::ComputeStorageWrite));
+    sel_deps.push((counters_id, RdgBufferUsage::ComputeStorageReadWrite));
+
+    let sel_pc = BlasSelectPush {
+        jobs_bda: ctx.jobs_base_bda + (spec.offset * size_of::<BlasSelectJob>()) as u64,
+        root_table_bda,
+        stream_table_bda,
+        root_clas_bda: ctx.root_clas_bda,
+        stream_clas_bda: ctx.stream_clas_bda,
+        asset_blas_table_bda: ctx.table_bda,
+        blas_infos_bda: sc.blas_infos.device_address,
+        blas_slots_bda: sc.blas_slots.device_address,
+        cluster_refs_bda: sc.cluster_refs.device_address,
+        counters_bda: sc.counters.device_address,
+        job_count: spec.chunk_len as u32,
+        max_cluster_refs: sc.max_refs as u32,
+    };
+    rdg.add_system(
+        "DagBlasSelectClusters",
+        RdgQueue::AsyncCompute,
+        vec![],
+        sel_deps,
+        GpuCommand::compute(ctx.pipes.select, &sel_pc, [spec.chunk_len as u32, 1, 1]),
+        false,
+    );
+
+    let mut build_deps = Vec::with_capacity(ctx.clas_slab_ids.len() + 7);
+    for &sid in ctx.clas_slab_ids {
+        build_deps.push((sid, RdgBufferUsage::AccelerationInput));
+    }
+    build_deps.push((blas_infos_id, RdgBufferUsage::AccelerationIndirectInput));
+    build_deps.push((refs_id, RdgBufferUsage::AccelerationInput));
+    build_deps.push((counters_id, RdgBufferUsage::AccelerationIndirectInput));
+    build_deps.push((implicit_id, RdgBufferUsage::AccelerationOutput));
+    build_deps.push((scratch_id, RdgBufferUsage::AccelerationScratch));
+    build_deps.push((tmp_addrs_id, RdgBufferUsage::AccelerationOutput));
+    build_deps.push((tmp_sizes_id, RdgBufferUsage::AccelerationOutput));
+
+    let aligned_scratch = sc
+        .build_scratch
+        .device_address
+        .next_multiple_of(ctx.scratch_align);
+    let build_cmd = AccelerationBuild::clusters_indirect(NvIndirectBuild {
+        limits: spec.blas_limits,
+        implicit: sc.implicit_tmp.device_address.next_multiple_of(ctx.align),
+        implicit_bytes: sc.implicit_bytes,
+        scratch: aligned_scratch,
+        scratch_bytes: sc.build_scratch_bytes,
+        dst_addresses: sc.tmp_addrs.device_address,
+        dst_addresses_stride: 8,
+        dst_addresses_bytes: (spec.chunk_len * 8) as u64,
+        dst_sizes: sc.tmp_sizes.device_address,
+        dst_sizes_stride: 4,
+        dst_sizes_bytes: (spec.chunk_len * 4) as u64,
+        src_infos: sc.blas_infos.device_address,
+        src_infos_stride: size_of::<Bottom>() as u64,
+        src_infos_bytes: (spec.chunk_len * size_of::<Bottom>()) as u64,
+        count_address: sc.counters.device_address,
+        resolution_flags: 0,
+    });
+    rdg.add_system(
+        "DagBlasBuildImplicit",
+        RdgQueue::AsyncCompute,
+        vec![],
+        build_deps,
+        GpuCommand::acceleration(build_cmd),
+        true,
+    );
+
+    let plan_pc = BlasPlanMovePush {
+        counters_bda: sc.counters.device_address,
+        tmp_addrs_bda: sc.tmp_addrs.device_address,
+        tmp_sizes_bda: sc.tmp_sizes.device_address,
+        blas_slots_bda: sc.blas_slots.device_address,
+        move_srcs_bda: sc.move_srcs.device_address,
+        move_dsts_bda: sc.move_dsts.device_address,
+        asset_blas_table_bda: ctx.table_bda,
+        slab_cursor_bda: slab.cursor_gpu.device_address,
+        readback_cursor_bda: slab.cursor_readback[ctx.flight_slot].device_address,
+        slab_base_bda: slab.base_bda,
+        slab_capacity_blocks: slab.capacity_blocks,
+        align_bytes: ctx.align as u32,
+    };
+    rdg.add_system(
+        "DagBlasPlanMove",
+        RdgQueue::AsyncCompute,
+        vec![],
+        vec![
+            (counters_id, RdgBufferUsage::ComputeStorageReadWrite),
+            (tmp_addrs_id, RdgBufferUsage::ComputeStorageRead),
+            (tmp_sizes_id, RdgBufferUsage::ComputeStorageRead),
+            (blas_slots_id, RdgBufferUsage::ComputeStorageRead),
+            (move_srcs_id, RdgBufferUsage::ComputeStorageWrite),
+            (move_dsts_id, RdgBufferUsage::ComputeStorageWrite),
+            (ctx.table_id, RdgBufferUsage::ComputeStorageWrite),
+            (cursor_id, RdgBufferUsage::ComputeStorageReadWrite),
+            (rb_id, RdgBufferUsage::ComputeStorageWrite),
+        ],
+        GpuCommand::compute(ctx.pipes.plan_move, &plan_pc, [1, 1, 1]),
+        false,
+    );
+
+    let move_limits = ClusterBuildLimits::move_objects(
+        ClusterType::ClustersBottomLevel,
+        spec.chunk_len as u32,
+        spec.as_size,
+        true,
+    );
+    let move_cmd = AccelerationBuild::clusters_indirect(NvIndirectBuild {
+        limits: move_limits,
+        implicit: 0,
+        implicit_bytes: 0,
+        scratch: aligned_scratch,
+        scratch_bytes: sc.build_scratch_bytes,
+        dst_addresses: sc.move_dsts.device_address,
+        dst_addresses_stride: 8,
+        dst_addresses_bytes: (spec.chunk_len * 8) as u64,
+        dst_sizes: 0,
+        dst_sizes_stride: 0,
+        dst_sizes_bytes: 0,
+        src_infos: sc.move_srcs.device_address,
+        src_infos_stride: size_of::<MoveObjectsInfo>() as u64,
+        src_infos_bytes: (spec.chunk_len * size_of::<MoveObjectsInfo>()) as u64,
+        count_address: sc.counters.device_address,
+        resolution_flags: 0,
+    });
+    rdg.add_system(
+        "DagBlasMoveCompact",
+        RdgQueue::AsyncCompute,
+        vec![],
+        vec![
+            (counters_id, RdgBufferUsage::AccelerationIndirectInput),
+            (move_srcs_id, RdgBufferUsage::AccelerationIndirectInput),
+            (move_dsts_id, RdgBufferUsage::AccelerationInput),
+            (implicit_id, RdgBufferUsage::AccelerationInput),
+            (scratch_id, RdgBufferUsage::AccelerationScratch),
+            (slab_buf_id, RdgBufferUsage::AccelerationOutput),
+        ],
+        GpuCommand::acceleration(move_cmd),
+        true,
+    );
 }

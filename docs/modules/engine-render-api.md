@@ -33,9 +33,16 @@ crates/engine-render-api/src/
 ├── extractor.rs      # SnapshotExtensions 类型安全不可变每帧快照扩展包
 ├── paging.rs         # PageBudgets, PageLru, QualityScale, FEEDBACK_* 与 read_feedback
 ├── paging/ranges.rs  # TableRanges 有界 GPU 表片段分配与左右合并
-├── products.rs       # prod::*, buf::*, demand::*, BufferKey<T>, DemandSet, RenderDemand
+├── products.rs       # prod::*, BufferKey<T>, BlackboardSlot 与内建槽位契约
+│   ├── buf.rs        # buf::* 强类型 GPU 缓冲键与布局标记
+│   └── demands.rs    # RenderDemand, demand::* 与栈内联 16 槽 DemandSet
 ├── reconstruction.rs # ReconstructionProvider, Reconstruction, RayGuides 与 Halton jitter
-├── rvt/              # RvtWorld, RuntimeVirtualTexture 与脏页旋转状态机 (mod.rs, abi.rs 64/96/400B GPU 结构体, world.rs, tests.rs)
+├── rvt/              # Runtime Virtual Texturing (UE6 风格世界印记与 CPU 页表状态机)
+│   ├── mod.rs        # RVT 契约统一重导出
+│   ├── abi.rs        # GpuRvtStamp (64 B), GpuRvtVolume (96 B), GpuRvtVolumeTable (400 B) 与配置描述符
+│   ├── world.rs      # RvtWorld 游戏线程卷注册、静态/动态印记环形池与每帧命令包提取
+│   ├── page_table.rs # RuntimeVirtualTexture 渲染线程 CPU 页表、LRU 淘汰与脏页旋转烘焙调度
+│   └── tests.rs      # RVT 祖先回退、脏页旋转、LRU 淘汰与多卷印记单元测试
 ├── snapshot.rs       # RenderSnapshot, RenderScene, RenderBatch, SnapshotBuffers, GpuLightHistory, RenderPageStats
 │   ├── columns.rs    # RenderColumns 不可变列式几何/材质/64 B RenderTransform (DVec3 + Mat3)/包围球/蒙皮/运动历史切片视图
 │   └── frame_column.rs # FrameColumn<T> / SkinSlices 代际分页稀疏表 (含 FAST_GEO_GEN_BIT 隔离命名空间)

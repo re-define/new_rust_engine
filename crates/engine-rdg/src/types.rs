@@ -52,7 +52,7 @@ pub enum RdgUsage {
 impl RdgUsage {
     /// Queue-aware synchronization state: strips graphics-only stages (`FRAGMENT_SHADER`, etc.)
     /// when executing on a dedicated `AsyncCompute` or `Transfer` queue.
-    pub fn rhi_state_for_queue(
+    pub(crate) fn rhi_state_for_queue(
         self,
         queue: RhiQueueKind,
     ) -> (ImageLayout, StageFlags, AccessFlags) {
@@ -174,7 +174,7 @@ pub enum RdgBufferUsage {
 }
 
 impl RdgBufferUsage {
-    pub fn rhi_state_for_queue(self, queue: RhiQueueKind) -> (StageFlags, AccessFlags) {
+    pub(crate) fn rhi_state_for_queue(self, queue: RhiQueueKind) -> (StageFlags, AccessFlags) {
         let is_async = queue == RhiQueueKind::AsyncCompute;
         let is_transfer = queue == RhiQueueKind::Transfer;
         let gfx_stages =
@@ -264,6 +264,14 @@ impl RdgBufferUsage {
             ),
             Self::TransferDst => (StageFlags::TRANSFER, AccessFlags::TRANSFER_WRITE),
         }
+    }
+
+    #[inline]
+    pub(crate) const fn is_atomic_overlap(self) -> bool {
+        matches!(
+            self,
+            Self::ComputeAtomicOverlap | Self::GraphicsAtomicOverlap
+        )
     }
 
     #[inline]
@@ -364,6 +372,16 @@ impl RdgImageAccess {
     }
 
     #[inline]
+    pub(crate) fn is_pure_overwrite(self) -> bool {
+        self.full_overwrite
+            && self.usage.is_write()
+            && !matches!(
+                self.usage,
+                RdgUsage::ComputeStorageReadWrite | RdgUsage::ComputeStorageOverlap
+            )
+    }
+
+    #[inline]
     pub(crate) fn resolved_mip_range(self, total_mips: u32) -> (u32, u32) {
         let mips = total_mips.max(1);
         if self.mip_count == 0 {
@@ -438,28 +456,43 @@ impl RdgBufferRange {
     }
 
     #[inline]
-    pub const fn is_whole(self) -> bool {
+    pub(crate) const fn is_whole(self) -> bool {
         self.offset == 0 && self.size == WHOLE_SIZE
+    }
+
+    #[inline]
+    pub(crate) fn is_pure_overwrite(self) -> bool {
+        self.full_overwrite && self.is_whole() && self.usage.is_write_only()
     }
 
     /// True iff two byte ranges on the same buffer can overlap in memory.
     #[inline]
     pub const fn overlaps(self, other: Self) -> bool {
-        if self.size == 0 || other.size == 0 {
-            return false;
-        }
-        let a_end = if self.size == WHOLE_SIZE {
-            u64::MAX
-        } else {
-            self.offset.saturating_add(self.size)
-        };
-        let b_end = if other.size == WHOLE_SIZE {
-            u64::MAX
-        } else {
-            other.offset.saturating_add(other.size)
-        };
-        self.offset < b_end && other.offset < a_end
+        ranges_overlap(self.offset, self.size, other.offset, other.size)
     }
+}
+
+#[inline]
+pub(crate) const fn ranges_overlap(
+    a_offset: DeviceSize,
+    a_size: DeviceSize,
+    b_offset: DeviceSize,
+    b_size: DeviceSize,
+) -> bool {
+    if a_size == 0 || b_size == 0 {
+        return false;
+    }
+    let a_end = if a_size == WHOLE_SIZE {
+        u64::MAX
+    } else {
+        a_offset.saturating_add(a_size)
+    };
+    let b_end = if b_size == WHOLE_SIZE {
+        u64::MAX
+    } else {
+        b_offset.saturating_add(b_size)
+    };
+    a_offset < b_end && b_offset < a_end
 }
 
 impl From<(RdgBufferId, RdgBufferUsage)> for RdgBufferRange {

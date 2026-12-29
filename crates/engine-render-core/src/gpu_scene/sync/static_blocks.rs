@@ -3,6 +3,59 @@
 use super::{StaticBindings, SyncAccum, SyncContext, draw_flags};
 use crate::gpu_scene::*;
 
+struct ResolvedStaticPage {
+    mesh: MeshDrawInfo,
+    material: u32,
+    two_sided: bool,
+    has_discard: bool,
+    cached: Option<blocks::CachedResolve>,
+}
+
+fn push_static_block<'a>(
+    page: &'a Arc<engine_assets::StaticPage>,
+    resolved: ResolvedStaticPage,
+    wind: Option<(u32, u32)>,
+    acc: &mut SyncAccum,
+    stats: &mut crate::StaticBlockStats,
+    blocks: &mut Vec<blocks::Block<'a>>,
+) {
+    let n = page.rows.len() as u32;
+    stats.pages += 1;
+    stats.rows += n;
+    let flags = draw_flags(page.cast_shadow, page.far_shadow, page.wind);
+    if resolved.mesh.dag.is_some() {
+        acc.dag_inst_cnt += n;
+        acc.max_bvh_depth = acc.max_bvh_depth.max(resolved.mesh.bvh_depth);
+    } else {
+        stats.indexed_rows += n;
+    }
+    if page.wind {
+        acc.skeletal_foliage_cnt += n;
+    }
+    acc.tri_sum += u64::from(n) * u64::from(resolved.mesh.index_count / 3);
+    let binding = blocks::Binding {
+        mesh: resolved.mesh.mesh_idx,
+        material: resolved.material,
+        revision: resolved.mesh.revision,
+        group: acc.indexed.add(
+            &resolved.mesh,
+            flags,
+            n,
+            resolved.two_sided,
+            resolved.has_discard,
+        ),
+        flags,
+        dag: resolved.mesh.dag.is_some(),
+        wind: if page.wind { wind } else { None },
+        paired: false,
+    };
+    blocks.push(blocks::Block {
+        page,
+        binding,
+        resolved: resolved.cached,
+    });
+}
+
 impl GpuSceneCache {
     pub(super) fn bind_static_blocks<'a>(
         &mut self,
@@ -47,14 +100,12 @@ impl GpuSceneCache {
         // 1. Bind HLOD / representation pages first so `blocks[0..frame.pages.len()]` matches
         //    `frame.overlap` / `frame.boundary` incoming indices 1:1.
         for page in &frame.pages {
-            let Some((mesh, material, two_sided, has_discard, resolved)) =
-                self.resolve_static_page(page, &mut bindings)?
-            else {
+            let Some(resolved) = self.resolve_static_page(page, &mut bindings)? else {
                 continue;
             };
             let was_resident = self.world.resident_page_bits[page.id as usize];
             self.world.resident_page_frame_mark[page.id as usize] = true;
-            if let Some(dag) = mesh.dag
+            if let Some(dag) = resolved.mesh.dag
                 && !was_resident
             {
                 let delta = (page.center - ctx.cam_wp).as_vec3();
@@ -65,37 +116,9 @@ impl GpuSceneCache {
                     );
                 }
             }
-            let n = page.rows.len() as u32;
-            stats.pages += 1;
-            stats.rows += n;
             stats.aggregated_pages += u32::from(page.is_aggregate());
-            stats.merged_rows_saved += page.original_rows - n;
-            let flags = draw_flags(page.cast_shadow, page.far_shadow, page.wind);
-            if mesh.dag.is_some() {
-                acc.dag_inst_cnt += n;
-                acc.max_bvh_depth = acc.max_bvh_depth.max(mesh.bvh_depth);
-            } else {
-                stats.indexed_rows += n;
-            }
-            if page.wind {
-                acc.skeletal_foliage_cnt += n;
-            }
-            acc.tri_sum += u64::from(n) * u64::from(mesh.index_count / 3);
-            let binding = blocks::Binding {
-                mesh: mesh.mesh_idx,
-                material,
-                revision: mesh.revision,
-                group: acc.indexed.add(&mesh, flags, n, two_sided, has_discard),
-                flags,
-                dag: mesh.dag.is_some(),
-                wind: if page.wind { wind } else { None },
-                paired: false,
-            };
-            blocks.push(blocks::Block {
-                page,
-                binding,
-                resolved,
-            });
+            stats.merged_rows_saved += page.original_rows - page.rows.len() as u32;
+            push_static_block(page, resolved, wind, acc, &mut stats, &mut blocks);
         }
         let hlod_complete = blocks.len() == frame.pages.len();
 
@@ -104,40 +127,10 @@ impl GpuSceneCache {
 
         // 2. Bind zero-entity `FastGeoStaticCluster` pages directly into the persistent `Blocks` pool.
         for page in &frame.fast_geo_pages {
-            let Some((mesh, material, two_sided, has_discard, resolved)) =
-                self.resolve_static_page(page, &mut bindings)?
-            else {
+            let Some(resolved) = self.resolve_static_page(page, &mut bindings)? else {
                 continue;
             };
-            let n = page.rows.len() as u32;
-            stats.pages += 1;
-            stats.rows += n;
-            let flags = draw_flags(page.cast_shadow, page.far_shadow, page.wind);
-            if mesh.dag.is_some() {
-                acc.dag_inst_cnt += n;
-                acc.max_bvh_depth = acc.max_bvh_depth.max(mesh.bvh_depth);
-            } else {
-                stats.indexed_rows += n;
-            }
-            if page.wind {
-                acc.skeletal_foliage_cnt += n;
-            }
-            acc.tri_sum += u64::from(n) * u64::from(mesh.index_count / 3);
-            let binding = blocks::Binding {
-                mesh: mesh.mesh_idx,
-                material,
-                revision: mesh.revision,
-                group: acc.indexed.add(&mesh, flags, n, two_sided, has_discard),
-                flags,
-                dag: mesh.dag.is_some(),
-                wind: if page.wind { wind } else { None },
-                paired: false,
-            };
-            blocks.push(blocks::Block {
-                page,
-                binding,
-                resolved,
-            });
+            push_static_block(page, resolved, wind, acc, &mut stats, &mut blocks);
         }
 
         // 3. Stage HLOD tree-cut overlap and boundary transitions.
@@ -165,20 +158,26 @@ impl GpuSceneCache {
         Ok((blocks, stats))
     }
 
-    #[allow(clippy::type_complexity)]
     fn resolve_static_page(
         &mut self,
         page: &Arc<engine_assets::StaticPage>,
         bindings: &mut StaticBindings<'_>,
-    ) -> Result<Option<(MeshDrawInfo, u32, bool, bool, Option<blocks::CachedResolve>)>> {
-        if let Some((m, mat, ts, hd)) = self.world.instances.blocks.lookup_cached(
-            page,
-            self.world.mesh_edits,
-            self.world.surfaces.pool_edits,
-        ) {
-            self.touch_mesh_slot(m.mesh_idx);
-            self.world.surfaces.touch_slot(mat);
-            return Ok(Some((m, mat, ts, hd, None)));
+    ) -> Result<Option<ResolvedStaticPage>> {
+        if let Some((mesh, material, two_sided, has_discard)) = self
+            .world
+            .instances
+            .blocks
+            .lookup_cached(page, self.world.mesh_edits, self.world.surfaces.pool_edits)
+        {
+            self.touch_mesh_slot(mesh.mesh_idx);
+            self.world.surfaces.touch_slot(material);
+            return Ok(Some(ResolvedStaticPage {
+                mesh,
+                material,
+                two_sided,
+                has_discard,
+                cached: None,
+            }));
         }
         let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, bindings)? else {
             return Ok(None);
@@ -189,7 +188,7 @@ impl GpuSceneCache {
                 || self.world.surfaces.is_double_sided(material)
                 || page.has_mirrored_rows());
         let has_discard = mesh.dag.is_none() && self.world.surfaces.is_cutout(material);
-        let res = blocks::CachedResolve {
+        let cached = blocks::CachedResolve {
             mesh_edits: self.world.mesh_edits,
             surface_edits: self.world.surfaces.pool_edits,
             mesh,
@@ -197,7 +196,13 @@ impl GpuSceneCache {
             two_sided,
             has_discard,
         };
-        Ok(Some((mesh, material, two_sided, has_discard, Some(res))))
+        Ok(Some(ResolvedStaticPage {
+            mesh,
+            material,
+            two_sided,
+            has_discard,
+            cached: Some(cached),
+        }))
     }
 
     fn process_prewarm_and_residency_diff(

@@ -1,4 +1,9 @@
+use super::encoding::{FADE_SHIFT, FADE_STEPS, PRIOR_MIP_SHIFT, advance_refinement, next_bias};
+use super::pool::PoolKind;
 use super::*;
+use crate::paging::PageBudgets;
+use engine_assets::{AssetRegistry, SvtMipDesc, TextureAsset};
+use engine_rhi_vulkan::StagingRingBuffer;
 
 #[test]
 fn refinement_follows_mips_and_finishes_without_retaining_a_physical_slot() {

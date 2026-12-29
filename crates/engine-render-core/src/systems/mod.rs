@@ -363,4 +363,35 @@ impl RenderSystemGraph {
         let world_state = self.tick_world_scene(&mut frame)?;
         self.record_viewport(frame, world_state)
     }
+
+    pub(super) fn prepare_rdg_graph(
+        &self,
+        gpu_scene: &mut GpuSceneCache,
+        order: &[usize],
+        frame_id: u64,
+        mut rdg_debug: crate::RdgDebugConfig,
+    ) -> crate::GpuSystemGraph {
+        use engine_rhi::RayTracingBackend;
+        let device = &gpu_scene.shared.device;
+        let mut gpu = std::mem::take(
+            gpu_scene
+                .slots
+                .rdg_scratch
+                .get_mut()
+                .expect("rdg_scratch mutex poisoned"),
+        );
+        gpu.reset();
+        gpu.set_group_order(order.iter().map(|&idx| self.graph.specs()[idx].name));
+        gpu.validate_resources(
+            device
+                .validation
+                .frame(frame_id, gpu_scene.shared.bindless.set)
+                .map(|f| f as Box<dyn engine_rhi::ResourceAuditFrame>),
+        );
+        rdg_debug.enable_async_compute &= device.queues.has_dedicated_compute;
+        rdg_debug.enable_compute_ray_query &= device.supports_ray_queries();
+        rdg_debug.enable_transfer_queue &= device.queues.has_dedicated_transfer;
+        gpu.set_debug_config(rdg_debug);
+        gpu
+    }
 }

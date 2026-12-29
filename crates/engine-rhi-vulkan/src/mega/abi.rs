@@ -362,22 +362,14 @@ impl ClusterBuildLimits {
     }
 
     pub fn build_sizes(self, d: &VulkanDevice) -> ClusterBuildSizes {
-        let s = self.sizes(d);
-        ClusterBuildSizes {
-            acceleration_structure_size: s.acceleration_structure_size,
-            build_scratch_size: s.build_scratch_size,
-        }
-    }
-
-    pub(super) fn sizes(
-        self,
-        d: &VulkanDevice,
-    ) -> vk::AccelerationStructureBuildSizesInfoKHR<'static> {
         let mut s = vk::AccelerationStructureBuildSizesInfoKHR::default();
         self.with_input(|info| unsafe {
             (d.mega.as_ref().unwrap().sizes)(d.device.handle(), &info, &mut s)
         });
-        s
+        ClusterBuildSizes {
+            acceleration_structure_size: s.acceleration_structure_size,
+            build_scratch_size: s.build_scratch_size,
+        }
     }
 }
 

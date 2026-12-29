@@ -1,10 +1,10 @@
 use super::{Access, ImageInfo, Key, Registry, ResourceValidation};
-use crate::{CompiledPassSubmit, RhiFramePacket, mega::AccelerationBuild};
+use crate::{CompiledPassSubmit, RhiFramePacket};
 use anyhow::{Context, Result, ensure};
 use ash::vk::{self, Handle};
 use engine_rhi::{
-    BufferHandle, DescriptorSetHandle, ImageHandle, ImageLayout, ImageViewHandle,
-    ResourceAuditFrame, ResourceSiteDesc, WHOLE_SIZE,
+    BufferHandle, DescriptorSetHandle, ImageHandle, ImageViewHandle, ResourceAuditFrame,
+    ResourceSiteDesc, WHOLE_SIZE,
 };
 use serde::Serialize;
 use std::{
@@ -87,12 +87,51 @@ impl ResourceValidation {
         result.inspect_err(|e| registry.lock().unwrap().reject(packet.frame_index, e))
     }
 }
+fn validate_alias(
+    frame: u64,
+    alias_heaps: &mut HashMap<u32, u64>,
+    r: &mut Registry,
+    id: u64,
+    kind: &str,
+    alias: Option<(u32, Range<u64>)>,
+) {
+    let Some((is_shared, allocation, actual)) = r.live.get(&id).map(|rec| {
+        (
+            rec.shared_buffer || rec.shared_image,
+            rec.parent.unwrap_or(0),
+            rec.offset..rec.offset + rec.bytes,
+        )
+    }) else {
+        return;
+    };
+    if alias.is_none() && is_shared {
+        let name = &r.live[&id].name;
+        let msg = format!("frame {frame}: missing alias region for {kind} #{id} ({name})");
+        r.fault(msg);
+    }
+    if let Some((heap, range)) = alias {
+        if range != actual
+            || alias_heaps.get(&heap).is_some_and(|&v| v != allocation)
+            || alias_heaps
+                .iter()
+                .any(|(&h, &a)| a == allocation && h != heap)
+        {
+            let name = &r.live[&id].name;
+            let msg = format!(
+                "{name} #{id}: declared {kind} heap {heap} {range:?}, bound allocation {allocation} {actual:?}"
+            );
+            r.fault(msg);
+        }
+        alias_heaps.insert(heap, allocation);
+    }
+}
+
 impl ResourceFrame {
     /// Keep rejected graph/submit checks in the report even if no signal was reserved.
     pub fn record_rejection(&self, error: &anyhow::Error) {
         self.registry.lock().unwrap().reject(self.frame, error);
     }
-    fn image_info(&self, image: ImageHandle) -> Result<ImageInfo> {
+    pub(super) fn image_info(&self, image: ImageHandle) -> Result<ImageInfo> {
         let id = self.expected[&Key::Image(image.as_raw())];
         self.registry
             .lock()
@@ -120,39 +159,14 @@ impl ResourceFrame {
         if id == 0 {
             return;
         }
-        if let Some((shared_buffer, name, allocation, actual)) = r.live.get(&id).map(|rec| {
-            (
-                rec.shared_buffer,
-                rec.name.clone(),
-                rec.parent.unwrap_or(0),
-                rec.offset..rec.offset + rec.bytes,
-            )
-        }) {
-            if alias.is_none() && shared_buffer {
-                r.fault(format!(
-                    "frame {}: missing alias region for buffer #{id} ({name})",
-                    self.frame
-                ));
-            }
-            if let Some((heap, range)) = alias {
-                if range != actual
-                    || self
-                        .alias_heaps
-                        .get(&heap)
-                        .is_some_and(|&v| v != allocation)
-                    || self
-                        .alias_heaps
-                        .iter()
-                        .any(|(&h, &a)| a == allocation && h != heap)
-                {
-                    let msg = format!(
-                        "{name} #{id}: declared buffer heap {heap} {range:?}, bound allocation {allocation} {actual:?}",
-                    );
-                    r.fault(msg);
-                }
-                self.alias_heaps.insert(heap, allocation);
-            }
-        }
+        validate_alias(
+            self.frame,
+            &mut self.alias_heaps,
+            &mut r,
+            id,
+            "buffer",
+            alias,
+        );
     }
     pub fn import_image(
         &mut self,
@@ -167,34 +181,14 @@ impl ResourceFrame {
             return;
         };
         self.expected.entry(key).or_insert(id);
-        if alias.is_none() && r.live[&id].shared_image {
-            r.fault(format!(
-                "frame {}: missing alias region for image #{id}",
-                self.frame
-            ));
-        }
-        if let Some((heap, range)) = alias {
-            let record = &r.live[&id];
-            let allocation = record.parent.unwrap();
-            let actual = record.offset..record.offset + record.bytes;
-            if range != actual
-                || self
-                    .alias_heaps
-                    .get(&heap)
-                    .is_some_and(|&v| v != allocation)
-                || self
-                    .alias_heaps
-                    .iter()
-                    .any(|(&h, &a)| a == allocation && h != heap)
-            {
-                let msg = format!(
-                    "{} #{id}: declared heap {heap} {range:?}, bound allocation {allocation} {actual:?}",
-                    record.name
-                );
-                r.fault(msg);
-            }
-            self.alias_heaps.insert(heap, allocation);
-        }
+        validate_alias(
+            self.frame,
+            &mut self.alias_heaps,
+            &mut r,
+            id,
+            "image",
+            alias,
+        );
         let vk = Key::View(view.as_raw());
         if let Some(&v) = r.current.get(&vk)
             && r.live[&v].parent == Some(id)
@@ -233,7 +227,7 @@ impl ResourceFrame {
         self.touch(Key::slot(self.set, 0, slot), site, false)
             .map(|_| ())
     }
-    fn touch(&mut self, key: Key, site: ResourceSite, write: bool) -> Result<u64> {
+    pub(super) fn touch(&mut self, key: Key, site: ResourceSite, write: bool) -> Result<u64> {
         let r = self.registry.lock().unwrap();
         let Some(&id) = r.current.get(&key) else {
             anyhow::bail!("frame {} {site:?}: use of unregistered {key:?}", self.frame)
@@ -319,7 +313,7 @@ impl ResourceFrame {
         self.touch(Key::Acceleration(handle.as_raw()), site, true)
             .map(|_| ())
     }
-    fn range(
+    pub(super) fn range(
         &mut self,
         key: Key,
         offset: u64,
@@ -355,183 +349,6 @@ impl ResourceFrame {
             record.name,
             record.bytes
         );
-        Ok(())
-    }
-    fn inspect_commands(&mut self, packet: &RhiFramePacket) -> Result<()> {
-        let copy = ResourceSite::new("Uploads", "BufferCopy", "Transfer");
-        for c in &packet.transfer_copies {
-            self.range(
-                Key::Buffer(c.src_buffer.as_raw()),
-                c.src_offset,
-                c.size,
-                copy,
-                false,
-            )?;
-            self.range(
-                Key::Buffer(c.dst_buffer.as_raw()),
-                c.dst_offset,
-                c.size,
-                copy,
-                true,
-            )?;
-        }
-        for c in &packet.image_copies {
-            let queue = if c.old_layout == ImageLayout::Undefined {
-                "Transfer"
-            } else {
-                "Graphics"
-            };
-            let site = ResourceSite::new("Uploads", "ImageCopy", queue);
-            self.image(c.dst_image, site, true)?;
-            let layout = self.image_info(c.dst_image)?;
-            ensure!(
-                c.mip_levels <= layout.mips && !c.regions.is_empty(),
-                "{site:?}: invalid mip range or empty upload"
-            );
-            for region in &c.regions {
-                ensure!(
-                    region.mip_level < c.mip_levels,
-                    "{site:?}: invalid mip level {}",
-                    region.mip_level
-                );
-                self.range(
-                    Key::Buffer(c.src_buffer.as_raw()),
-                    region.buffer_offset,
-                    layout
-                        .bytes(region.mip_level, region.dst_offset, region.extent)
-                        .with_context(|| format!("{site:?} uploading {:?}", c.dst_image))?,
-                    site,
-                    false,
-                )?;
-            }
-        }
-        for batch in &packet.batches {
-            for pass in &batch.passes {
-                self.audit_compiled_pass(batch.queue, pass)?;
-            }
-        }
-        if let Some((image, _)) = packet.present_blit_src {
-            self.image(
-                image,
-                ResourceSite::new("Present", "Blit", "Graphics"),
-                false,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn audit_compiled_pass(
-        &mut self,
-        queue_kind: crate::RhiQueueKind,
-        pass: &CompiledPassSubmit,
-    ) -> Result<()> {
-        let queue = match queue_kind {
-            crate::RhiQueueKind::Graphics => "Graphics",
-            crate::RhiQueueKind::AsyncCompute => "Compute",
-            crate::RhiQueueKind::Transfer => "Transfer",
-        };
-        let site = |name| ResourceSite::new("RHI", name, queue);
-        use CompiledPassSubmit::*;
-        match pass {
-            External { name, images, .. } => {
-                for &(image, view, write) in images {
-                    self.image(image, site(name), write)?;
-                    self.touch(Key::View(view.as_raw()), site(name), write)?;
-                }
-            }
-            Acceleration { name, build, .. } => {
-                let vk_build = build
-                    .as_any()
-                    .downcast_ref::<AccelerationBuild>()
-                    .context("expected Vulkan AccelerationBuild")?;
-                vk_build.validate(self, site(name))?;
-            }
-            GraphicsSecondary { rendering, .. } => {
-                for a in rendering
-                    .color_attachments
-                    .iter()
-                    .chain(rendering.depth_attachment.iter())
-                {
-                    self.touch(Key::View(a.view.as_raw()), site("Attachment"), true)?;
-                }
-            }
-            ComputeDispatchIndirect {
-                name,
-                args_buffer,
-                args_offset,
-                ..
-            } => {
-                self.range(
-                    Key::Buffer(args_buffer.as_raw()),
-                    *args_offset,
-                    12,
-                    site(name),
-                    false,
-                )?;
-            }
-            CopyImageToBuffer {
-                name,
-                src_image,
-                dst_buffer,
-                extent,
-                ..
-            } => {
-                self.image(*src_image, site(name), false)?;
-                let bytes = self.image_info(*src_image)?.bytes(0, [0; 3], *extent)?;
-                self.range(Key::Buffer(dst_buffer.as_raw()), 0, bytes, site(name), true)?;
-            }
-            ClearColorImage { name, image, .. } => {
-                self.image(*image, site(name), true)?;
-            }
-            CopyBuffer {
-                name,
-                src,
-                src_offset,
-                dst,
-                dst_offset,
-                size,
-                ..
-            } => {
-                self.range(
-                    Key::Buffer(src.as_raw()),
-                    *src_offset,
-                    *size,
-                    site(name),
-                    false,
-                )?;
-                self.range(
-                    Key::Buffer(dst.as_raw()),
-                    *dst_offset,
-                    *size,
-                    site(name),
-                    true,
-                )?;
-            }
-            FillBuffer {
-                name,
-                buffer,
-                offset,
-                size,
-                ..
-            } => {
-                if *offset == 0 && *size == WHOLE_SIZE {
-                    self.buffer(*buffer, site(name), true)?;
-                } else {
-                    self.range(
-                        Key::Buffer(buffer.as_raw()),
-                        *offset,
-                        *size,
-                        site(name),
-                        true,
-                    )?;
-                }
-            }
-            ComputeDispatch { .. }
-            | ParallelSecondary { .. }
-            | BarrierOnly { .. }
-            | SetSplitEvent { .. }
-            | WaitSplitEvent { .. } => {}
-        }
         Ok(())
     }
     fn commit(&self, timeline: &AtomicU64) -> Result<u64> {

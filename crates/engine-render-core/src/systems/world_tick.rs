@@ -2,6 +2,7 @@
 //! `GPUScene` instance/skin/light uploads, `.ndag`/SVT/RVT streaming, and `RayScene` updates.
 
 use super::{RenderFrame, RenderSystemGraph, Step, WorldTickState, stats};
+use crate::virtual_texture::rvt_gpu::RvtTickInput;
 use anyhow::Result;
 use engine_rhi::RayTracingBackend;
 use std::time::Instant;
@@ -17,11 +18,12 @@ impl RenderSystemGraph {
         );
         let plan = self.graph.plan()?;
         let snapshot = frame.snapshot;
+        let assets = frame.assets;
+        let workers = frame.workers;
         let mut effective = *frame.config;
         effective.options.reconstruction =
             frame.gpu_scene.viewport.reconstruction.effective_request();
         let config = &effective;
-        let assets = frame.assets;
         let slot = frame.slot();
         let mut capture = config.capture_graph.then(|| self.describe()).transpose()?;
         let mut rays = crate::config::RayDemand::default();
@@ -39,32 +41,16 @@ impl RenderSystemGraph {
             .load(std::sync::atomic::Ordering::Relaxed)
             + 1;
         let lifetime_plan = self.cached_lifetime_plan(&plan.order, config.rdg.extend_lifetimes);
-        let device = &frame.gpu_scene.shared.device;
         frame.transfer.reclaim(completed);
         let mut copies = Vec::new();
         let mut image_copies = Vec::new();
-        let mut gpu = std::mem::take(
-            frame
-                .gpu_scene
-                .slots
-                .rdg_scratch
-                .get_mut()
-                .expect("rdg_scratch mutex poisoned"),
+        let mut gpu = self.prepare_rdg_graph(
+            frame.gpu_scene,
+            &plan.order,
+            snapshot.time.frame_id,
+            config.rdg,
         );
-        gpu.reset();
-        gpu.set_group_order(plan.order.iter().map(|&idx| self.graph.specs()[idx].name));
-        gpu.validate_resources(
-            device
-                .validation
-                .frame(snapshot.time.frame_id, frame.gpu_scene.shared.bindless.set)
-                .map(|f| f as Box<dyn engine_rhi::ResourceAuditFrame>),
-        );
-        let mut rdg_debug = config.rdg;
-        rdg_debug.enable_async_compute &= device.queues.has_dedicated_compute;
-        rdg_debug.enable_compute_ray_query &= device.supports_ray_queries();
-        rdg_debug.enable_transfer_queue &= device.queues.has_dedicated_transfer;
-        gpu.set_debug_config(rdg_debug);
-        let trace = frame.workers.trace.frame(snapshot.time.frame_id);
+        let trace = workers.trace.frame(snapshot.time.frame_id);
         let mut viewport_start_idx = plan.order.len();
         for (pos, &i) in plan.order.iter().enumerate() {
             if matches!(self.graph.tasks()[i], Step::BindTargets) {
@@ -76,24 +62,29 @@ impl RenderSystemGraph {
             let start = capture.as_ref().map(|_| Instant::now());
             gpu.set_group(name);
             let mut enabled = true;
-            let scene = &mut *frame.gpu_scene;
-            let staging = &mut frame.transfer.staging;
             use Step::*;
             match &self.graph.tasks()[i] {
                 FeedbackReceive => {
-                    scene.receive_feedback(slot)?;
+                    frame.gpu_scene.receive_feedback(slot)?;
                     frame.transfer.stats.feedback_frame_id =
-                        scene.slots.frame_bufs[slot].feedback_frame_id;
+                        frame.gpu_scene.slots.frame_bufs[slot].feedback_frame_id;
                 }
-                AssetChanges => scene.poll_asset_changes(assets),
-                GeometryPool => {
-                    scene.refresh_geometry_pool(config.page_budgets.geometry_idle_frames)
-                }
-                SurfacePool => scene.refresh_material_pool(assets)?,
-                SkinUpload => scene.stage_skins(slot, snapshot, staging, current, &mut copies)?,
-                LightUpload => scene.write_lights(slot, snapshot)?,
+                AssetChanges => frame.gpu_scene.poll_asset_changes(assets),
+                GeometryPool => frame
+                    .gpu_scene
+                    .refresh_geometry_pool(config.page_budgets.geometry_idle_frames),
+                SurfacePool => frame.gpu_scene.refresh_material_pool(assets)?,
+                SkinUpload => frame.gpu_scene.stage_skins(
+                    slot,
+                    snapshot,
+                    &mut frame.transfer.staging,
+                    current,
+                    &mut copies,
+                )?,
+                LightUpload => frame.gpu_scene.write_lights(slot, snapshot)?,
                 InstanceSync => {
-                    scene.sync_instances(slot, snapshot, assets, frame.workers)?;
+                    let scene = &mut *frame.gpu_scene;
+                    scene.sync_instances(slot, snapshot, assets, workers)?;
                     scene.ensure_brick_output_buffers(current)?;
                     let mut requested = crate::RenderRequests {
                         config,
@@ -112,16 +103,24 @@ impl RenderSystemGraph {
                     )?;
                     demands = requested.demands;
                 }
-                GeometryPrefetch => scene.world.geom_streaming.request_view_pages(
-                    &scene.slots.last_geom_feedback_requests,
-                    &scene.slots.last_geom_page_used_bits,
+                GeometryPrefetch => frame.gpu_scene.world.geom_streaming.request_view_pages(
+                    &frame.gpu_scene.slots.last_geom_feedback_requests,
+                    &frame.gpu_scene.slots.last_geom_page_used_bits,
                     current,
                     config.page_budgets,
                     snapshot.time.frame_id,
                 )?,
-                ViewUniforms => scene.write_view(slot, snapshot, config, rays, &demands)?,
-                SceneTransfer => scene.stage_scene_tables(staging, current, &mut copies)?,
+                ViewUniforms => frame
+                    .gpu_scene
+                    .write_view(slot, snapshot, config, rays, &demands)?,
+                SceneTransfer => frame.gpu_scene.stage_scene_tables(
+                    &mut frame.transfer.staging,
+                    current,
+                    &mut copies,
+                )?,
                 TextureStreaming => {
+                    let scene = &mut *frame.gpu_scene;
+                    let staging = &mut frame.transfer.staging;
                     let (buffers, images) = scene.world.vt.tick_svt_feedback_and_uploads(
                         crate::virtual_texture::TileFeedback {
                             keys: &scene.slots.last_svt_requests,
@@ -141,26 +140,27 @@ impl RenderSystemGraph {
                         .extensions
                         .get::<crate::RvtFramePacket>()
                         .unwrap_or(&empty_rvt);
-                    scene.world.rvt.tick_and_upload(
-                        &scene.shared.device,
-                        &scene.shared.bindless,
-                        &scene.shared.deletions,
-                        rvt_packet,
-                        &scene.slots.last_svt_requests,
-                        scene.world.surfaces.edits,
-                        scene.world.vt.stats.tiles_uploaded_this_frame,
-                        snapshot.time.frame_id,
+                    scene.world.rvt.tick_and_upload(RvtTickInput {
+                        device: &scene.shared.device,
+                        bindless: &scene.shared.bindless,
+                        deletions: &scene.shared.deletions,
+                        packet: rvt_packet,
+                        feedback_requests: &scene.slots.last_svt_requests,
+                        surface_edits: scene.world.surfaces.edits,
+                        svt_tiles_uploaded: scene.world.vt.stats.tiles_uploaded_this_frame,
+                        frame_id: snapshot.time.frame_id,
                         staging,
-                        current,
-                        completed,
-                        &mut fb.rvt_stamps_buf,
-                        &mut fb.rvt_table_buf,
-                        &mut copies,
-                    )?;
+                        cur_tl: current,
+                        completed_tl: completed,
+                        rvt_stamps_buf: &mut fb.rvt_stamps_buf,
+                        rvt_table_buf: &mut fb.rvt_table_buf,
+                        copies: &mut copies,
+                    })?;
                 }
                 GeometryStreaming => {
+                    let scene = &mut *frame.gpu_scene;
                     copies.extend(scene.world.geom_streaming.install_ready_pages(
-                        staging,
+                        &mut frame.transfer.staging,
                         &scene.shared.deletions,
                         current,
                         completed,
@@ -168,19 +168,10 @@ impl RenderSystemGraph {
                     )?);
                     scene.publish_geometry_revisions(slot)?;
                 }
-                StreamingStats => stats::collect(scene, &mut frame.transfer.stats),
+                StreamingStats => stats::collect(frame.gpu_scene, &mut frame.transfer.stats),
                 RayScene => {
-                    enabled = prepare_ray_scene(
-                        scene,
-                        frame.workers,
-                        &mut gpu,
-                        snapshot,
-                        assets,
-                        config,
-                        slot,
-                        rays,
-                        current,
-                    )?;
+                    enabled = prepare_ray_scene(frame, config, &mut gpu, rays, current)?;
+                    let scene = &mut *frame.gpu_scene;
                     scene.release_cold_mesh_cpu_geometry(assets, enabled);
                     frame.transfer.stats.ray_wind = scene.world.rays.wind_stats;
                     frame.transfer.stats.ray_dyn_instances = scene.world.rays.dyn_stats;
@@ -209,18 +200,18 @@ impl RenderSystemGraph {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare_ray_scene(
-    scene: &mut crate::GpuSceneCache,
-    workers: &engine_jobs::WorkerPool,
-    gpu: &mut crate::GpuSystemGraph,
-    snapshot: &crate::RenderSnapshot,
-    assets: &engine_assets::AssetRegistry,
+    frame: &mut RenderFrame<'_>,
     config: &crate::RenderConfig,
-    slot: usize,
+    gpu: &mut crate::GpuSystemGraph,
     rays: crate::config::RayDemand,
     current: u64,
 ) -> Result<bool> {
+    let slot = frame.slot();
+    let workers = frame.workers;
+    let snapshot = frame.snapshot;
+    let assets = frame.assets;
+    let scene = &mut *frame.gpu_scene;
     scene.world.rays.reset(rays);
     if !rays.any() {
         return Ok(false);

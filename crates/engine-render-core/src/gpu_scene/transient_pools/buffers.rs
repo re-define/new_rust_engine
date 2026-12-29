@@ -1,4 +1,4 @@
-use super::{BUFFER_HEAP_ID_BASE, CachedMemReq};
+use super::{BUFFER_HEAP_ID_BASE, CachedMemReq, HeapReconcile, make_gantt_bar, reconcile_heaps};
 use crate::rdg::transient::{
     IntervalPackSpec, PlacedResourceCache, RdgGanttBar, TransientBufferDesc, TransientInterval,
     pack_transient_intervals,
@@ -259,61 +259,24 @@ impl TransientBufferPool {
         }
 
         let packed = pack_transient_intervals(&pack_specs);
-        let heap_count = packed.heap_sizes.len();
-        let mut bucket_align = vec![1u64; heap_count];
-        let mut bucket_bits = vec![u32::MAX; heap_count];
-        for (idx, p) in packed.placements.iter().enumerate() {
-            let hi = p.heap_id as usize;
-            bucket_align[hi] = bucket_align[hi].max(pack_specs[idx].alignment.max(1));
-            bucket_bits[hi] &= pack_specs[idx].memory_type_bits;
-        }
-
-        let mut selected_heaps: Vec<Arc<TransientMemoryHeap>> = Vec::with_capacity(heap_count);
-        for hi in 0..heap_count {
-            let needed = packed.heap_sizes[hi].max(4096);
-            let req_bits = bucket_bits[hi];
-            let existing = self
-                .heaps
-                .get(hi)
-                .filter(|h| {
-                    h.linear && h.size_bytes >= needed && (h.memory_type_bits & req_bits) != 0
-                })
-                .cloned();
-            let heap = if let Some(h) = existing {
-                h
-            } else {
-                let name = format!("RdgTransientBufferHeap_{hi}");
-                let fresh = TransientMemoryHeap::allocate_raw(
-                    device,
-                    &name,
-                    needed,
-                    bucket_align[hi],
-                    req_bits,
-                    true,
-                )?;
-                if hi < self.heaps.len() {
-                    let old_heap = std::mem::replace(&mut self.heaps[hi], Arc::clone(&fresh));
-                    let old_id = old_heap.allocation_id();
-                    for stale in self.cache.evict_where(|k| k.heap_alloc_id == old_id) {
-                        deletions.push(retire_tl, stale);
-                    }
-                    deletions.push(retire_tl, old_heap);
-                } else {
-                    self.heaps.push(Arc::clone(&fresh));
-                }
-                fresh
-            };
-            selected_heaps.push(heap);
-        }
-        if self.heaps.len() > heap_count {
-            for old_heap in self.heaps.drain(heap_count..) {
-                let old_id = old_heap.allocation_id();
-                for stale in self.cache.evict_where(|k| k.heap_alloc_id == old_id) {
+        let cache = &mut self.cache;
+        let selected_heaps = reconcile_heaps(
+            &mut self.heaps,
+            &pack_specs,
+            &packed,
+            HeapReconcile {
+                device,
+                deletions,
+                retire_tl,
+                linear: true,
+                name_prefix: "RdgTransientBufferHeap",
+            },
+            |old_id| {
+                for stale in cache.evict_where(|k| k.heap_alloc_id == old_id) {
                     deletions.push(retire_tl, stale);
                 }
-                deletions.push(retire_tl, old_heap);
-            }
-        }
+            },
+        )?;
 
         self.packed_intervals.clear();
         let mut gantt = Vec::with_capacity(active_specs.len());
@@ -344,19 +307,14 @@ impl TransientBufferPool {
             };
             self.packed.insert(desc.name, (buf, region, key));
             self.packed_intervals.insert(desc.name, intervals[idx]);
-            let iv = intervals[idx];
-            gantt.push(RdgGanttBar {
-                name: desc.name.to_string(),
-                is_buffer: true,
-                heap_id: region.heap_id,
-                byte_start: region.byte_start,
-                byte_end: region.byte_end,
-                first_use: iv.first_use.min(u32::MAX as usize) as u32,
-                last_use: iv.last_use.min(u32::MAX as usize) as u32,
-                async_start: iv.async_range.map(|(a, _)| a.min(u32::MAX as usize) as u32),
-                async_end: iv.async_range.map(|(_, b)| b.min(u32::MAX as usize) as u32),
-                external_output: iv.external_output,
-            });
+            gantt.push(make_gantt_bar(
+                desc.name,
+                true,
+                region.heap_id,
+                region.byte_start,
+                region.byte_end,
+                intervals[idx],
+            ));
         }
 
         for evicted in self.cache.collect_garbage(epoch) {

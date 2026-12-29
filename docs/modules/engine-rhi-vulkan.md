@@ -36,12 +36,15 @@ crates/engine-rhi-vulkan/src/
 ├── rhi_thread.rs & rhi_thread/ # 独立提交线程与帧生命周期
 │   ├── frame_slot.rs           # FrameSlot、FrameTimelines 与多队列联合等待
 │   ├── replies.rs              # 同步提交、刷新与交换链交接的回执和线程退出通知
-│   ├── submit.rs               # 四条时间线提交与 GPU 排空
+│   ├── submit.rs & batch.rs    # 四条时间线提交、多队列批次录制与 GPU 排空
 │   ├── record.rs & uploads.rs  # 批次命令录制与纹理上传
 │   ├── present.rs              # 交换链重建、获取、拷贝与呈现
 │   └── tests.rs                # 回执与关停、分配回绕、跨队列提交与在途帧回归
-├── validation/                 # ResourceValidation 代际资源存活账本、BDA 区间树、audit_pass 预折叠校验、别名与 BC 块边界逐帧审计
-├── ray_tracing.rs              # VK_KHR_acceleration_structure 设备探测、KhrBlasIndices、KhrBlas 与构建和更新命令
+├── validation.rs & validation/ # ResourceValidation 代际资源存活账本、BDA 区间树与逐帧审计
+│   ├── frame.rs & audit.rs     # 帧内资源导入、别名区间校验与 CompiledPassSubmit 预折叠审计
+│   ├── images.rs               # 图像拷贝字节足迹与 BC 块边界校验
+│   └── tests.rs                # 代际、BDA、别名与压缩拷贝回归测试
+├── ray_tracing.rs & ray_tracing/tests.rs   # VK_KHR_acceleration_structure 设备探测、KhrBlasIndices、KhrBlas 与构建和更新命令
 ├── mega/                       # VK_NV_cluster_acceleration_structure rev 4 全原语 (abi/build) + VK_NV_partitioned_acceleration_structure rev 1 (ptlas.rs) 与 RayTopLevel
 └── vulkan_interop.rs           # 供 render-ngx 原生 SDK 使用的窄原始句柄桥接层
 ```
@@ -53,7 +56,7 @@ crates/engine-rhi-vulkan/src/
 ### 3.1 3 队列与 4 Timeline Semaphores 生命周期安全不变量
 
 - **三硬件队列优选与锁自动合并**：`VulkanDevice` 优先发现独立的 `Graphics`、不含图形位的专用 `AsyncCompute` 以及纯 DMA `Transfer` 队列族；当硬件队列族回退共享时，`transfer_lock()` 自动借用对应共享队列互斥锁，严格满足外部同步规范且零死锁。
-- **第 4 条局部 `fork_timeline` 不变量（`rhi_thread/submit.rs`）**：
+- **第 4 条局部 `fork_timeline` 不变量（`rhi_thread/submit.rs` / `rhi_thread/batch.rs`）**：
   1. `graphics_timeline` **严格每帧仅递增 1**，且**唯独在该帧最后一个 Graphics 批次（`last_gfx_idx`）提交时才在 GPU 上 Signal**——全引擎所有 `DeferredDeletionQueue`、Bindless 槽位回收与 `StagingRingBuffer` 尾指针推进全部锚定该帧号；
   2. `compute_timeline` 与 `transfer_timeline` 承担异步队列向其他队列的通知；
   3. 当一帧包含多个 Graphics 批次并在帧中段向 `AsyncCompute` 或 `Transfer` 分叉（Fork）时，**中间 Graphics 批次绝不提前 Signal `graphics_timeline`**，而是递增并 Signal `RhiThread` 专有的第 4 个时间线信号量 **`fork_timeline`**，严防 CPU 侧误判整帧提前完结而销毁后半帧仍在使用的资源。

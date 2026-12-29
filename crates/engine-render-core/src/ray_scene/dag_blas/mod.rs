@@ -6,6 +6,8 @@
 mod record;
 mod slab;
 
+pub(in crate::ray_scene) use record::DagBlasSyncInput;
+
 use bytemuck::{Pod, Zeroable};
 use engine_rhi::{BufferHandle, PipelineHandle, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT};
