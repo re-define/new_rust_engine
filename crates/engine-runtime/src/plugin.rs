@@ -9,7 +9,7 @@
 
 use crate::EngineRuntime;
 use crate::studio::StudioState;
-use crate::telemetry::{UiCommand, commands as ui_cmd};
+use crate::telemetry::{EnvironmentControls, UiCommand, commands as ui_cmd};
 use anyhow::Result;
 use engine_render_core::RenderSystemGraph;
 use engine_sim::{WorldExtractor, WorldSystemGraph};
@@ -202,42 +202,7 @@ impl UiCommandRegistry {
             }
         });
 
-        self.register::<ui_cmd::SetEnvironment>(|rt, c| {
-            let env = c.0;
-            let prev = rt.studio.environment_controls;
-            if (env.hour_of_day - prev.hour_of_day).abs() > 1e-3 {
-                rt.studio.day_cycle_enabled = false;
-                rt.studio.hour_override = Some(env.hour_of_day.rem_euclid(24.0));
-            }
-            if (env.exposure_ev - prev.exposure_ev).abs() > 1e-3 {
-                rt.render_config.options.exposure = if env.exposure_ev.abs() < 1e-3 {
-                    engine_render_core::CameraExposure::Auto
-                } else {
-                    engine_render_core::CameraExposure::Fixed {
-                        gain_ev: env.exposure_ev.clamp(-8.0, 8.0),
-                    }
-                };
-            }
-            if (env.cloud_coverage - prev.cloud_coverage).abs() > 1e-3 {
-                let cov = env.cloud_coverage.clamp(0.0, 1.0);
-                rt.studio.cloud_override = Some(cov);
-                rt.render_config.atmosphere.cloud_layer[2] = cov;
-                rt.render_config.options.clouds = if cov > 0.01 {
-                    engine_render_core::CloudMode::Scene
-                } else {
-                    engine_render_core::CloudMode::Clear
-                };
-            }
-            if (env.wind_strength - prev.wind_strength).abs() > 1e-3 {
-                rt.studio.wind_override = Some(env.wind_strength.clamp(0.0, 3.0));
-            }
-            if env.debug_view != prev.debug_view {
-                rt.render_config.debug_view = env.debug_view;
-            }
-            let reload_count = prev.shader_reload_count;
-            rt.studio.environment_controls = env;
-            rt.studio.environment_controls.shader_reload_count = reload_count;
-        });
+        self.register::<ui_cmd::SetEnvironment>(|rt, c| apply_environment_controls(rt, c.0));
 
         self.register::<ui_cmd::SetDebugView>(|rt, c| {
             rt.studio.environment_controls.debug_view = c.0;
@@ -262,6 +227,37 @@ impl UiCommandRegistry {
             }
         });
     }
+}
+
+fn apply_environment_controls(rt: &mut EngineRuntime, env: EnvironmentControls) {
+    let prev = rt.studio.environment_controls;
+    if (env.hour_of_day - prev.hour_of_day).abs() > 1e-3 {
+        rt.studio.day_cycle_enabled = false;
+        rt.studio.hour_override = Some(env.hour_of_day.rem_euclid(24.0));
+    }
+    if (env.exposure_ev - prev.exposure_ev).abs() > 1e-3 {
+        rt.render_config.options.exposure = if env.exposure_ev.abs() < 1e-3 {
+            engine_render_core::CameraExposure::Auto
+        } else {
+            engine_render_core::CameraExposure::Fixed {
+                gain_ev: env.exposure_ev.clamp(-8.0, 8.0),
+            }
+        };
+    }
+    if (env.cloud_coverage - prev.cloud_coverage).abs() > 1e-3 {
+        let cov = env.cloud_coverage.clamp(0.0, 1.0);
+        rt.studio.cloud_override = Some(cov);
+        crate::runtime::apply_cloud_coverage(&mut rt.render_config, cov);
+    }
+    if (env.wind_strength - prev.wind_strength).abs() > 1e-3 {
+        rt.studio.wind_override = Some(env.wind_strength.clamp(0.0, 3.0));
+    }
+    if env.debug_view != prev.debug_view {
+        rt.render_config.debug_view = env.debug_view;
+    }
+    let reload_count = prev.shader_reload_count;
+    rt.studio.environment_controls = env;
+    rt.studio.environment_controls.shader_reload_count = reload_count;
 }
 
 /// Built-in plugin installing all standard Studio and engine control `UiCommand` handlers.

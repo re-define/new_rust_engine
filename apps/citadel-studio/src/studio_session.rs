@@ -17,6 +17,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+fn canonical_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 enum Destination {
     Open(PathBuf),
     Create(ui_cmd::CreateSceneProject),
@@ -65,11 +69,12 @@ impl StudioSession {
     ) -> Result<Self> {
         let registry = packages::catalog()?;
         let preview = PreviewWorker::spawn(assets, assets_root.join("baked_dag"))?;
-        let mut session = Self {
+        let initial_manifest = canonical_path(active_scene.manifest_path());
+        Ok(Self {
             registry,
             scenes_root,
             assets_root,
-            extra_manifests: Vec::new(),
+            extra_manifests: vec![initial_manifest],
             active_scene,
             session: ProjectSessionId(1),
             pending_switch: None,
@@ -78,13 +83,11 @@ impl StudioSession {
             last_error: None,
             revision: 0,
             preview,
-        };
-        session.remember_manifest(session.active_scene.manifest_path().to_path_buf());
-        Ok(session)
+        })
     }
 
-    fn remember_manifest(&mut self, path: PathBuf) {
-        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+    fn remember_manifest(&mut self, path: &Path) {
+        let canon = canonical_path(path);
         if !self.extra_manifests.contains(&canon) {
             self.extra_manifests.push(canon);
         }
@@ -96,7 +99,7 @@ impl StudioSession {
         engine: &mut EngineRuntime,
         status: String,
     ) {
-        self.remember_manifest(scene.manifest_path().to_path_buf());
+        self.remember_manifest(scene.manifest_path());
         self.active_scene = scene;
         self.manifest_dirty = false;
         self.status_message = Some(status);
@@ -112,15 +115,13 @@ impl StudioSession {
 
     pub(super) fn refresh_snapshot(&mut self, engine: &mut EngineRuntime) {
         self.revision = self.revision.wrapping_add(1);
-        let active_canon = std::fs::canonicalize(self.active_scene.manifest_path())
-            .unwrap_or_else(|_| self.active_scene.manifest_path().to_path_buf());
+        let active_canon = canonical_path(self.active_scene.manifest_path());
 
         let mut seen = HashSet::new();
         let mut discovered_scenes = Vec::new();
 
         let mut push_pkg = |pkg: &StudioScene| {
-            let canon = std::fs::canonicalize(pkg.manifest_path())
-                .unwrap_or_else(|_| pkg.manifest_path().to_path_buf());
+            let canon = canonical_path(pkg.manifest_path());
             if !seen.insert(canon.clone()) {
                 return;
             }

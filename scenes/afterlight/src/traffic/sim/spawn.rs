@@ -52,30 +52,21 @@ pub(in crate::traffic) fn register_vehicle_assemblies(
         shared_meshes.push(mesh_handle);
     }
 
-    let base_paint_mat = model
-        .parts
-        .iter()
-        .find(|p| p.paintable)
-        .and_then(|p| assets.get(AssetHandle::<MaterialAsset>::new(p.material)));
-    let livery_mats: Vec<Option<AssetHandle<MaterialAsset>>> = FLEET_LIVERIES
-        .iter()
-        .enumerate()
-        .map(|(livery_idx, &albedo)| {
-            base_paint_mat.as_ref().map(|src| {
-                if livery_idx == 0 {
-                    AssetHandle::<MaterialAsset>::new(
-                        model.parts.iter().find(|p| p.paintable).unwrap().material,
-                    )
-                } else {
-                    let mut mat = (**src).clone();
-                    mat.base_color = albedo;
-                    mat.name = format!("afterlight/surface/FireflyLivery/{livery_idx}");
-                    let key = mat.name.clone();
-                    assets.insert_named(&key, mat)
-                }
-            })
-        })
-        .collect();
+    let base_paint_id = model.parts.iter().find(|p| p.paintable).map(|p| p.material);
+    let base_paint_mat =
+        base_paint_id.and_then(|id| assets.get(AssetHandle::<MaterialAsset>::new(id)));
+    let livery_mats: [Option<AssetHandle<MaterialAsset>>; FLEET_LIVERIES.len()] =
+        std::array::from_fn(|livery_idx| {
+            let src = base_paint_mat.as_ref()?;
+            if livery_idx == 0 {
+                return base_paint_id.map(AssetHandle::new);
+            }
+            let mut mat = (**src).clone();
+            mat.base_color = FLEET_LIVERIES[livery_idx];
+            mat.name = format!("afterlight/surface/FireflyLivery/{livery_idx}");
+            let key = mat.name.clone();
+            Some(assets.insert_named(&key, mat))
+        });
 
     let mut assembly_ids = [AssetId::INVALID; FLEET_LIVERIES.len()];
     for (livery_idx, livery_mat) in livery_mats.into_iter().enumerate() {

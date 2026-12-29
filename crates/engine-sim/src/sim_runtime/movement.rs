@@ -148,6 +148,58 @@ fn targets(dst: &mut Vec<WarpTarget>, controller: &AgentController) -> std::ops:
     first..dst.len()
 }
 
+fn build_physics_anim_feedback(
+    mover: &MoverComponent,
+    active: bool,
+    alpha: f32,
+    display: (DVec3, Quat),
+    ground_offset: f32,
+    impacts: (f32, Option<f32>),
+) -> PhysicsAnimFeedback {
+    let (display_pos, display_rot) = display;
+    PhysicsAnimFeedback {
+        grounded: mover.state.grounded,
+        velocity: if active {
+            mover.state.velocity
+        } else {
+            Vec3::ZERO
+        },
+        landed: active && mover.events.landed,
+        landing_speed: mover.events.landing_speed,
+        jumps: mover.state.jumps,
+        jump_speed: mover.jump_speed,
+        slide_phase: mover.slide_phase(),
+        dashing: mover.state.dashing,
+        traversal: mover.state.traversal.as_ref().map(|path| {
+            let interp_time = if mover.state.mode_time >= engine_core::time::FIXED_DT {
+                (mover.state.mode_time - engine_core::time::FIXED_DT * (1.0 - alpha.clamp(0., 1.)))
+                    .clamp(0.0, path.duration_s)
+            } else {
+                mover.state.mode_time
+            };
+            engine_uaf::TraversalPose::new(path, interp_time, display_pos, display_rot)
+        }),
+        ground_height_offset: ground_offset,
+        motion: if active {
+            mover.display_motion(alpha)
+        } else {
+            None
+        },
+        motion_root: if active {
+            mover.events.motion_root
+        } else {
+            None
+        },
+        traversal_root: if active {
+            mover.events.traversal_root
+        } else {
+            Default::default()
+        },
+        impact_impulse: impacts.0,
+        impact_end: impacts.1,
+    }
+}
+
 impl SimRuntime {
     pub(super) fn refresh_agents(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         // Authoritative activation bands live directly in `World` resources (single source of
@@ -166,97 +218,107 @@ impl SimRuntime {
         );
         Ok(())
     }
+
     pub(super) fn move_agents(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let camera = frame.camera;
-        let phys_in = &mut frame.physics;
-        let anim = &mut self.animation;
         // Movement, AI and pose evaluation share the input frame but use separate activation bands.
-        anim.rigs.invalidate_changed(&self.assets);
-        anim.events.clear();
-        anim.inputs.clear();
-        anim.warps.clear();
-        let projected_scale = camera.height as f32 / (0.5 * camera.fov_y_rad).tan();
+        self.animation.rigs.invalidate_changed(&self.assets);
+        self.animation.events.clear();
+        self.animation.inputs.clear();
+        self.animation.warps.clear();
         let queries = self
             .world
             .resource::<SceneQueries>()
             .ok_or_else(|| anyhow::anyhow!("missing SceneQueries"))?;
         let phys_query = Arc::clone(&queries.spatial);
+        let fixed_count = self.gather_movement_work();
+        self.dispatch_mover_jobs(phys_query.view(), frame.ctx.time, fixed_count)?;
+        frame.active = self.commit_movement_results(frame);
+        Ok(())
+    }
+
+    fn gather_movement_work(&mut self) -> usize {
+        let anim = &mut self.animation;
         let feedback = self.world.resource::<PhysicsFeedback>().unwrap();
         let feedback_steps = feedback.stamp().map_or(0, |s| s.steps.count);
-        let mut active_npc_count = 0_u32;
         let mut fixed_count = 0;
         anim.movement.clear();
         anim.selection.clear();
-        {
-            let roster = self
-                .world
-                .resource::<simulation::AgentRoster>()
-                .map_or(&[][..], |r| r.ids());
-            let mut activity = self.world.column_reader::<AgentActivity>();
-            let mut movers = self.world.column_reader::<MoverComponent>();
-            let mut skeletons = self
-                .world
-                .column_reader::<engine_world::SkeletonComponent>();
-            let mut poses = self.world.column_reader::<UafInstance>();
-            for &npc_idx in &self.agents.work {
-                let id = roster[npc_idx];
-                let Some(activity) = activity(id) else {
-                    continue;
-                };
-                let Some(mover) = movers(id) else {
-                    continue;
-                };
-                let ready = activity.systems.mover
-                    && self
-                        .bodies
-                        .query_ready(&self.world, mover.state.position, activity.support);
-                let pose = poses(id);
-                if !ready
-                    && !activity.systems.animation
-                    && pose.is_none_or(|a| !a.palette.is_empty())
-                {
-                    continue;
-                }
-                let skeleton = skeletons(id)
-                    .map(|s| s.0)
-                    .filter(|id| id.is_valid())
-                    .unwrap_or(AssetId::INVALID);
-                let fixed_targets = if pose.is_some_and(|p| p.simulation().is_some()) {
-                    fixed_count += 1;
-                    let bank = self.locomotion_sets.get(&skeleton).map(|s| &s.0);
-                    anim.rigs.ensure(&self.assets, skeleton, bank);
-                    self.world
-                        .component::<AgentController>(id)
-                        .map(|c| targets(&mut anim.warps, c))
-                } else {
-                    None
-                };
-                let impacts = feedback.samples(id);
-                anim.selection.push(id);
-                anim.movement.push(MovementResult {
-                    npc_idx,
-                    skeleton,
-                    active: ready,
-                    systems: activity.systems,
-                    pose_reset: activity.pose_resumed,
-                    reset: activity.resumed,
-                    prediction: TrajectoryPrediction::default(),
-                    impact_now: impacts.peak(),
-                    impact_end: impacts.last(feedback_steps),
-                    motion: AgentMotion::default(),
-                    ground_offset: 0.,
-                    fixed_targets,
-                    reactions: Vec::new(),
-                });
+        let roster = self
+            .world
+            .resource::<simulation::AgentRoster>()
+            .map_or(&[][..], |r| r.ids());
+        let mut activity = self.world.column_reader::<AgentActivity>();
+        let mut movers = self.world.column_reader::<MoverComponent>();
+        let mut skeletons = self
+            .world
+            .column_reader::<engine_world::SkeletonComponent>();
+        let mut poses = self.world.column_reader::<UafInstance>();
+        for &npc_idx in &self.agents.work {
+            let id = roster[npc_idx];
+            let Some(activity) = activity(id) else {
+                continue;
+            };
+            let Some(mover) = movers(id) else {
+                continue;
+            };
+            let ready = activity.systems.mover
+                && self
+                    .bodies
+                    .query_ready(&self.world, mover.state.position, activity.support);
+            let pose = poses(id);
+            if !ready && !activity.systems.animation && pose.is_none_or(|a| !a.palette.is_empty()) {
+                continue;
             }
+            let skeleton = skeletons(id)
+                .map(|s| s.0)
+                .filter(|id| id.is_valid())
+                .unwrap_or(AssetId::INVALID);
+            let fixed_targets = if pose.is_some_and(|p| p.simulation().is_some()) {
+                fixed_count += 1;
+                let bank = self.locomotion_sets.get(&skeleton).map(|s| &s.0);
+                anim.rigs.ensure(&self.assets, skeleton, bank);
+                self.world
+                    .component::<AgentController>(id)
+                    .map(|c| targets(&mut anim.warps, c))
+            } else {
+                None
+            };
+            let impacts = feedback.samples(id);
+            anim.selection.push(id);
+            anim.movement.push(MovementResult {
+                npc_idx,
+                skeleton,
+                active: ready,
+                systems: activity.systems,
+                pose_reset: activity.pose_resumed,
+                reset: activity.resumed,
+                prediction: TrajectoryPrediction::default(),
+                impact_now: impacts.peak(),
+                impact_end: impacts.last(feedback_steps),
+                motion: AgentMotion::default(),
+                ground_offset: 0.,
+                fixed_targets,
+                reactions: Vec::new(),
+            });
         }
+        fixed_count
+    }
+
+    fn dispatch_mover_jobs(
+        &mut self,
+        query: QueryView<'_>,
+        time: FrameTime,
+        fixed_count: usize,
+    ) -> Result<()> {
         let player = self
             .world
             .resource::<crate::SceneControls>()
             .map(|c| (c.actor, c.sample()));
+        let anim = &mut self.animation;
+        let locomotion = &self.locomotion_sets;
         // Only opted-in rows need a mutable third column and pose scratch.
         // Collect these separately so every ordinary controller stays compact.
-        let bank_for = |skeleton| self.locomotion_sets.get(&skeleton).map(|s| s.0.as_ref());
+        let bank_for = |skeleton| locomotion.get(&skeleton).map(|s| s.0.as_ref());
         let mut fixed_jobs = Vec::with_capacity(fixed_count);
         let mut jobs = Vec::with_capacity(anim.selection.len());
         if fixed_count == 0 {
@@ -295,8 +357,7 @@ impl SimRuntime {
                                     binding: &rig.binding,
                                 }
                             }),
-                            stack: self
-                                .locomotion_sets
+                            stack: locomotion
                                 .get(&output.skeleton)
                                 .map_or(&self.uaf_stack, |s| &s.1),
                             mount: controller.mesh_root_rot,
@@ -315,21 +376,23 @@ impl SimRuntime {
                 jobs[*index].fixed = Some(job);
             }
         }
-        NpcMoverSystem::run(
-            &self.workers,
-            &mut jobs,
-            phys_query.view(),
-            frame.ctx.time,
-            player,
-        );
+        NpcMoverSystem::run(&self.workers, &mut jobs, query, time, player);
         anim.fixed_evaluations = if fixed_count == 0 {
             0
         } else {
             collect_simulation(&jobs, &mut anim.events)
         };
-        // Release mutable column borrows before applying transforms in scene order.
-        drop(jobs);
+        Ok(())
+    }
+
+    fn commit_movement_results(&mut self, frame: &mut Frame<'_>) -> u32 {
+        let camera = frame.camera;
+        let phys_in = &mut frame.physics;
+        let projected_scale = camera.height as f32 / (0.5 * camera.fov_y_rad).tan();
         let roster = simulation::AgentRoster::snapshot(&self.world);
+        let anim = &mut self.animation;
+        let mut active_npc_count = 0_u32;
+
         for MovementResult {
             npc_idx,
             skeleton,
@@ -435,49 +498,14 @@ impl SimRuntime {
                 let simulated = fixed_targets.is_some();
                 let warp_range =
                     fixed_targets.unwrap_or_else(|| targets(&mut anim.warps, controller));
-                let alpha = frame.ctx.time.steps.alpha;
-                let physics = PhysicsAnimFeedback {
-                    grounded: mover.state.grounded,
-                    velocity: if active {
-                        mover.state.velocity
-                    } else {
-                        Vec3::ZERO
-                    },
-                    landed: active && mover.events.landed,
-                    landing_speed: mover.events.landing_speed,
-                    jumps: mover.state.jumps,
-                    jump_speed: mover.jump_speed,
-                    slide_phase: mover.slide_phase(),
-                    dashing: mover.state.dashing,
-                    traversal: mover.state.traversal.as_ref().map(|path| {
-                        let interp_time = if mover.state.mode_time >= engine_core::time::FIXED_DT {
-                            (mover.state.mode_time
-                                - engine_core::time::FIXED_DT * (1.0 - alpha.clamp(0., 1.)))
-                            .clamp(0.0, path.duration_s)
-                        } else {
-                            mover.state.mode_time
-                        };
-                        engine_uaf::TraversalPose::new(path, interp_time, display_pos, display_rot)
-                    }),
-                    ground_height_offset: ground_offset,
-                    motion: if active {
-                        mover.display_motion(alpha)
-                    } else {
-                        None
-                    },
-                    motion_root: if active {
-                        mover.events.motion_root
-                    } else {
-                        None
-                    },
-                    traversal_root: if active {
-                        mover.events.traversal_root
-                    } else {
-                        Default::default()
-                    },
-                    impact_impulse: impact_now,
-                    impact_end,
-                };
+                let physics = build_physics_anim_feedback(
+                    mover,
+                    active,
+                    frame.ctx.time.steps.alpha,
+                    (display_pos, display_rot),
+                    ground_offset,
+                    (impact_now, impact_end),
+                );
                 // The animation worker handles transitions and hit/landing deadlines.
                 let critical = simulated
                     || frame.selected_entity == Some(id)
@@ -525,7 +553,6 @@ impl SimRuntime {
             }
         }
 
-        frame.active = active_npc_count;
-        Ok(())
+        active_npc_count
     }
 }

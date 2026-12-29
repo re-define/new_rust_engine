@@ -7,6 +7,40 @@ use engine_sim::authoring::MeshAsset;
 use glam::{Quat, Vec3};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+#[derive(Clone, Copy)]
+struct LeafScatterSpec {
+    u_scale: f32,
+    u_bias: f32,
+    rad_min: f32,
+    rad_span: f32,
+    y_squash: f32,
+    card_min: f32,
+    card_span: f32,
+    tilt_span: f32,
+}
+
+fn sample_dome_leaf_cluster(
+    seed: &mut u32,
+    dome_center: Vec3,
+    dome_radius: f32,
+    spec: LeafScatterSpec,
+) -> (Vec3, f32, Quat) {
+    let u = det_rand(seed) * spec.u_scale + spec.u_bias;
+    let th = det_rand(seed) * TAU;
+    let sr = (1.0 - u * u).max(0.0).sqrt();
+    let dir = Vec3::new(sr * th.cos(), u, sr * th.sin());
+    let rad = dome_radius * (spec.rad_min + spec.rad_span * det_rand(seed).cbrt());
+    let pos = dome_center + dir * Vec3::new(rad, rad * spec.y_squash, rad);
+    let card_sz = spec.card_min + det_rand(seed) * spec.card_span;
+    let rot = Quat::from_euler(
+        glam::EulerRot::YXZ,
+        det_rand(seed) * TAU,
+        (det_rand(seed) - 0.5) * spec.tilt_span,
+        (det_rand(seed) - 0.5) * spec.tilt_span,
+    );
+    (pos, card_sz, rot)
+}
+
 /// Twisted wooden branches erupting up and left out of the Diving Bell's upper breach.
 /// Stays visible across all seasons — reads as dramatic snow-dusted bare branches in Winter!
 pub fn build_canopy_branches_mesh() -> MeshAsset {
@@ -111,18 +145,20 @@ fn push_unified_normal_leaf_cluster(
             center + rx + ry,
             center - rx + ry,
         ];
-        let mut norms = [Vec3::Y; 4];
-        for i in 0..4 {
-            let rel = pts[i] - dome_center;
-            let dist = rel.length();
-            norms[i] = (rel / dist.max(0.05) + Vec3::new(0.0, 0.22, 0.0)).normalize();
-        }
+        let norms = pts.map(|p| {
+            let rel = p - dome_center;
+            (rel / rel.length().max(0.05) + Vec3::new(0.0, 0.22, 0.0)).normalize()
+        });
         let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
         acc.push_tri(
-            pts[0], pts[1], pts[2], norms[0], norms[1], norms[2], uvs[0], uvs[1], uvs[2],
+            [pts[0], pts[1], pts[2]],
+            [norms[0], norms[1], norms[2]],
+            [uvs[0], uvs[1], uvs[2]],
         );
         acc.push_tri(
-            pts[0], pts[2], pts[3], norms[0], norms[2], norms[3], uvs[0], uvs[2], uvs[3],
+            [pts[0], pts[2], pts[3]],
+            [norms[0], norms[2], norms[3]],
+            [uvs[0], uvs[2], uvs[3]],
         );
     }
 }
@@ -130,10 +166,21 @@ fn push_unified_normal_leaf_cluster(
 /// Build the 3 progressive seasonal leaf-shedding stages (`[Stage0_Core, Stage1_Mid, Stage2_Outer]`)
 /// for the Diving Bell's overgrown crown canopy.
 pub fn build_canopy_leaf_stages() -> [MeshAsset; 3] {
+    const CANOPY_SPEC: LeafScatterSpec = LeafScatterSpec {
+        u_scale: 2.0,
+        u_bias: -1.0,
+        rad_min: 0.35,
+        rad_span: 0.65,
+        y_squash: 0.88,
+        card_min: 0.52,
+        card_span: 0.32,
+        tilt_span: 1.4,
+    };
+
     let mut stages = [MeshAcc::default(), MeshAcc::default(), MeshAcc::default()];
     let mut seed = 0xA1B2_C3D4_u32;
 
-    let domes = [
+    let domes: [(Vec3, f32, usize); 7] = [
         (Vec3::new(-2.1, 5.2, 0.1), 1.65, 95),
         (Vec3::new(-3.2, 6.2, -0.3), 1.55, 90),
         (Vec3::new(-3.9, 5.1, 0.5), 1.35, 75),
@@ -145,19 +192,8 @@ pub fn build_canopy_leaf_stages() -> [MeshAsset; 3] {
 
     for (dome_c, dome_r, count) in domes {
         for i in 0..count {
-            let u = det_rand(&mut seed) * 2.0 - 1.0;
-            let th = det_rand(&mut seed) * TAU;
-            let sr = (1.0 - u * u).max(0.0).sqrt();
-            let dir = Vec3::new(sr * th.cos(), u, sr * th.sin());
-            let rad = dome_r * (0.35 + 0.65 * det_rand(&mut seed).cbrt());
-            let pos = dome_c + dir * Vec3::new(rad, rad * 0.88, rad);
-            let card_sz = 0.52 + det_rand(&mut seed) * 0.32;
-            let rot = Quat::from_euler(
-                glam::EulerRot::YXZ,
-                det_rand(&mut seed) * TAU,
-                (det_rand(&mut seed) - 0.5) * 1.4,
-                (det_rand(&mut seed) - 0.5) * 1.4,
-            );
+            let (pos, card_sz, rot) =
+                sample_dome_leaf_cluster(&mut seed, dome_c, dome_r, CANOPY_SPEC);
             let stage_idx = match i % 10 {
                 0..=2 => 0,
                 3..=5 => 1,
@@ -177,6 +213,17 @@ pub fn build_canopy_leaf_stages() -> [MeshAsset; 3] {
 
 /// Fluffy unified-normal stylized meadow bush (2 seasonal leaf stages + bare winter twigs).
 pub fn build_stylized_bush_meshes() -> (MeshAsset, MeshAsset, MeshAsset) {
+    const BUSH_SPEC: LeafScatterSpec = LeafScatterSpec {
+        u_scale: 1.4,
+        u_bias: -0.4,
+        rad_min: 0.38,
+        rad_span: 0.62,
+        y_squash: 0.80,
+        card_min: 0.38,
+        card_span: 0.22,
+        tilt_span: 1.3,
+    };
+
     let mut twigs = MeshAcc::default();
     let mut stage0 = MeshAcc::default();
     let mut stage1 = MeshAcc::default();
@@ -193,27 +240,19 @@ pub fn build_stylized_bush_meshes() -> (MeshAsset, MeshAsset, MeshAsset) {
         twigs.push_cylinder(p0, p1, 0.035, 0.012, 4);
     }
 
-    let lobes = [
+    let lobes: [(Vec3, f32, usize); 3] = [
         (Vec3::new(0.0, 0.65, 0.0), 0.92, 48),
         (Vec3::new(0.55, 0.50, 0.25), 0.68, 32),
         (Vec3::new(-0.52, 0.52, -0.22), 0.72, 32),
     ];
     for (c, r, cnt) in lobes {
         for i in 0..cnt {
-            let u = (det_rand(&mut seed) * 1.4 - 0.4).clamp(-0.6, 1.0);
-            let th = det_rand(&mut seed) * TAU;
-            let sr = (1.0 - u * u).max(0.0).sqrt();
-            let dir = Vec3::new(sr * th.cos(), u, sr * th.sin());
-            let rad = r * (0.38 + 0.62 * det_rand(&mut seed).cbrt());
-            let pos = c + dir * Vec3::new(rad, rad * 0.80, rad);
-            let card_sz = 0.38 + det_rand(&mut seed) * 0.22;
-            let rot = Quat::from_euler(
-                glam::EulerRot::YXZ,
-                det_rand(&mut seed) * TAU,
-                (det_rand(&mut seed) - 0.5) * 1.3,
-                (det_rand(&mut seed) - 0.5) * 1.3,
-            );
-            let dst = if i % 2 == 0 { &mut stage0 } else { &mut stage1 };
+            let (pos, card_sz, rot) = sample_dome_leaf_cluster(&mut seed, c, r, BUSH_SPEC);
+            let dst = if i.is_multiple_of(2) {
+                &mut stage0
+            } else {
+                &mut stage1
+            };
             push_unified_normal_leaf_cluster(dst, pos, c, card_sz, rot);
         }
     }
@@ -251,37 +290,19 @@ pub fn build_grass_tuft_mesh() -> MeshAsset {
         let n_tip = (Vec3::Y + radial * 0.25).normalize();
 
         acc.push_tri(
-            p0l,
-            p0r,
-            p1r,
-            n_base,
-            n_base,
-            n_mid,
-            [0.58, 0.0],
-            [0.58, 0.0],
-            [0.84, 0.55],
+            [p0l, p0r, p1r],
+            [n_base, n_base, n_mid],
+            [[0.58, 0.0], [0.58, 0.0], [0.84, 0.55]],
         );
         acc.push_tri(
-            p0l,
-            p1r,
-            p1l,
-            n_base,
-            n_mid,
-            n_mid,
-            [0.58, 0.0],
-            [0.84, 0.55],
-            [0.84, 0.55],
+            [p0l, p1r, p1l],
+            [n_base, n_mid, n_mid],
+            [[0.58, 0.0], [0.84, 0.55], [0.84, 0.55]],
         );
         acc.push_tri(
-            p1l,
-            p1r,
-            tip,
-            n_mid,
-            n_mid,
-            n_tip,
-            [0.84, 0.55],
-            [0.84, 0.55],
-            [1.0, 1.0],
+            [p1l, p1r, tip],
+            [n_mid, n_mid, n_tip],
+            [[0.84, 0.55], [0.84, 0.55], [1.0, 1.0]],
         );
     }
     acc.finish("Meadow_GrassTuft")
@@ -302,15 +323,9 @@ pub fn build_wildflower_cluster_mesh() -> MeshAsset {
             let s = Vec3::new(-a.sin(), 0.0, a.cos()) * (r * 0.55);
             let tip = c + d * r;
             acc.push_tri(
-                c - s,
-                c + s,
-                tip,
-                Vec3::Y,
-                Vec3::Y,
-                Vec3::Y,
-                [1.0, 0.9],
-                [1.0, 0.9],
-                [1.0, 1.0],
+                [c - s, c + s, tip],
+                [Vec3::Y; 3],
+                [[1.0, 0.9], [1.0, 0.9], [1.0, 1.0]],
             );
         }
     }

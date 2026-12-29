@@ -149,10 +149,6 @@ pub fn reconcile(
     let since = *tick;
     *tick = world.change_tick();
     let missed = world.messages_missed(physics_cursor);
-    let phys_events: Vec<EntityId> = world
-        .read_messages(physics_cursor)
-        .map(|ev| ev.entity)
-        .collect();
     // A membership change can affect joint ownership. Otherwise visit only
     // bodies whose owner changed activity or received a physics activity event.
     let rebuild = missed
@@ -160,6 +156,7 @@ pub fn reconcile(
         || world.delta::<AgentActivity>(since).has_removed();
     if !rebuild {
         if poses.is_empty() {
+            let _ = world.read_messages(physics_cursor).count();
             return;
         }
         let mut owners = std::collections::BTreeSet::new();
@@ -168,8 +165,8 @@ pub fn reconcile(
                 owners.insert(owner.to_u64());
             }
         }
-        for id in phys_events {
-            if let Some(b) = world.component::<BoneCollider>(id) {
+        for ev in world.read_messages(physics_cursor) {
+            if let Some(b) = world.component::<BoneCollider>(ev.entity) {
                 owners.insert(b.owner.to_u64());
             }
         }
@@ -190,6 +187,7 @@ pub fn reconcile(
         }
         return;
     }
+    let _ = world.read_messages(physics_cursor).count();
     for state in poses.values_mut() {
         state.bindings.clear();
     }
@@ -236,6 +234,12 @@ pub struct PoseConstraints<'a> {
 }
 
 impl PhysicalPose {
+    fn fill_source_poses(&mut self, palette: &[Mat4], bind_model: &[Mat4]) {
+        self.source.clear();
+        self.source
+            .extend(palette.iter().zip(bind_model).map(|(skin, bm)| *skin * *bm));
+    }
+
     /// PrePhysics phase: extracts model-space source bone poses from the evaluated UAF palette
     /// using precomputed `bind_model` (avoiding per-frame matrix inversions) and submits
     /// kinematic bone targets, teleports, and canonicalized dynamic `JointDrive` motors.
@@ -277,9 +281,7 @@ impl PhysicalPose {
         };
         self.submitted_root = Some(current_root);
 
-        self.source.clear();
-        self.source
-            .extend(palette.iter().zip(bind_model).map(|(skin, bm)| *skin * *bm));
+        self.fill_source_poses(palette, bind_model);
         for (i, &pose) in self.source.iter().enumerate() {
             if let Some(&(id, binding)) = self.bindings.iter().find(|(_, b)| b.joint == i)
                 && let Some(body) = world.get_row(id)
@@ -357,9 +359,7 @@ impl PhysicalPose {
         let phys_root_inv = phys_root.inverse();
 
         if self.source.len() != palette.len() {
-            self.source.clear();
-            self.source
-                .extend(palette.iter().zip(bind_model).map(|(skin, bm)| *skin * *bm));
+            self.fill_source_poses(palette, bind_model);
         }
         if self.order.len() != skeleton.parents.len() {
             fill_topological_order(&skeleton.parents, &mut self.order);

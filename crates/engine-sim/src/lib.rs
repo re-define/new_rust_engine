@@ -51,9 +51,8 @@ pub use physical::{BoneCollider, BoneColliders, PhysicalPose};
 pub use scene::{
     AuditShot, CelestialFrame, CpuSceneContext, LoadedProjectAsset, ProjectAssetBindings,
     SceneAssetEntry, SceneAssetKind, SceneBuilder, SceneClock, SceneHost, ScenePackage,
-    ScenePlacement, SceneRegistry, classify_asset_origin, copy_asset_into_project,
-    create_new_project, infer_asset_id, load_declared_asset, normalize_manifest_path,
-    register_project_builder, resolve_asset_path,
+    ScenePlacement, SceneRegistry, copy_asset_into_project, create_new_project, infer_asset_id,
+    load_declared_asset, normalize_manifest_path, register_project_builder, resolve_asset_path,
 };
 pub use sim_runtime::{
     NpcMoverSystem, PosePublicationStats, SimConfig, SimFrameOutcome, SimRuntime, SimStepOptions,

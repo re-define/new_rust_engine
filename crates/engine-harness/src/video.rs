@@ -202,7 +202,7 @@ pub fn validate_format(width: u32, height: u32, fps: u32) -> Result<()> {
         "MP4 requires positive even 16-bit dimensions ({width}x{height})"
     );
     ensure!(
-        fps > 0 && fps.checked_mul(1000).is_some(),
+        fps > 0 && fps.checked_mul(SAMPLE_DURATION).is_some(),
         "invalid MP4 frame rate {fps}"
     );
     Ok(())

@@ -9,7 +9,7 @@ sdk = ["dep:cc", "dep:ash", "dep:engine-rhi-vulkan"]
 [dependencies]
 anyhow.workspace = true
 ash = { workspace = true, optional = true }
-engine-render-core.workspace = true
+engine-render-api.workspace = true
 engine-rhi-vulkan = { workspace = true, optional = true }
 
 [build-dependencies]

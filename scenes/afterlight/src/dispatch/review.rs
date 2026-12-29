@@ -1,10 +1,12 @@
 //! Opt-in choreography for a staged copy of the district. All decisions are
 //! addressed by simulation tick. Seeking with an actor checkpoint needs no
 //! extra scene cursor. No entity transforms or joint rotations are written here.
-use super::*;
-use engine_sim::authoring::{EvaluationGraph, GraphDrive, MoverInputCmd};
-use engine_sim::{AgentBehavior, AgentGraphStep, AgentMotion, AgentUpdate};
+use anyhow::{Context, Result, ensure};
+use engine_sim::authoring::{EvaluationGraph, GraphDrive, MotionBank, MoverInputCmd, UafInstance};
+use engine_sim::{AgentBehavior, AgentGraphStep, AgentMotion, AgentUpdate, NpcAgent};
+use glam::Vec3;
 use serde::Deserialize;
+use std::path::Path;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

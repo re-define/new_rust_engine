@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk::{self, Handle};
-use engine_render_core::{
+use engine_render_api::{
     RenderImageResource,
     reconstruction::{
         NativeDeviceHandle, ReconstructionFrame, ReconstructionMode, ReconstructionProvider,

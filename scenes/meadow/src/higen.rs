@@ -2,10 +2,10 @@
 //! UE 5.10 PCG `HiGenRuntime` micro-scatter installation.
 
 use crate::{
-    assets, det_rand,
+    PropPose, PropVisual, assets, det_rand,
     materials::MeadowMaterials,
     season::{MEADOW_GRASS_LAYER, SeasonalProp},
-    spawn_prop,
+    spawn_seasonal_prop,
     terrain::{terrain_height, terrain_normal},
 };
 use anyhow::Result;
@@ -46,25 +46,35 @@ pub(crate) fn install_meadow_grass_and_higen(
     hatch_xz: [f32; 2],
     boulder_mesh0: AssetId,
 ) -> Result<Vec<SeasonalProp>> {
-    let assets = builder.assets();
+    let mut seed = 0x1357_9BDF_u32;
+    install_grass_layer(builder, mats, bell_xz, hatch_xz, &mut seed)?;
+    let wildflowers = spawn_wildflowers(builder, mats, bell_xz, &mut seed)?;
+    install_hill_scatter(builder, bell_xz, boulder_mesh0, mats.rock_mat);
+    Ok(wildflowers)
+}
+
+fn install_grass_layer(
+    builder: &mut SceneBuilder,
+    mats: &MeadowMaterials,
+    bell_xz: [f32; 2],
+    hatch_xz: [f32; 2],
+    seed: &mut u32,
+) -> Result<()> {
     let [bell_x, bell_z] = bell_xz;
     let [hx, hz] = hatch_xz;
 
     let mut grass_raw = assets::build_grass_tuft_mesh();
     skin_foliage_mesh(&mut grass_raw);
-    let grass_mesh = assets.insert_named("meadow/mesh/grass_tuft", grass_raw);
-    let flower_mesh = assets.insert_named(
-        "meadow/mesh/wildflower",
-        assets::build_wildflower_cluster_mesh(),
-    );
-    let mut seed = 0x1357_9BDF_u32;
+    let grass_mesh = builder
+        .assets()
+        .insert_named("meadow/mesh/grass_tuft", grass_raw);
+
     let mut grass_page = FastGeoPage::new(IVec3::ZERO, 0);
     grass_page.instances.reserve(760);
-    let mut wildflowers = Vec::with_capacity(115);
 
     for _ in 0..760 {
-        let gx = (det_rand(&mut seed) * 2.0 - 1.0) * 10.5;
-        let gz = -8.5 + det_rand(&mut seed) * 17.2;
+        let gx = (det_rand(seed) * 2.0 - 1.0) * 10.5;
+        let gz = -8.5 + det_rand(seed) * 17.2;
         let d_bell = ((gx - bell_x).powi(2) + (gz - bell_z).powi(2)).sqrt();
         if d_bell < 3.15 {
             continue;
@@ -74,21 +84,18 @@ pub(crate) fn install_meadow_grass_and_higen(
             continue;
         }
         let path_z = 2.45 + 0.38 * gx + 0.045 * gx * gx;
-        if (-3.4..=4.6).contains(&gx) && (gz - path_z).abs() < 0.78 && det_rand(&mut seed) < 0.82 {
+        if (-3.4..=4.6).contains(&gx) && (gz - path_z).abs() < 0.78 && det_rand(seed) < 0.82 {
             continue;
         }
         let gy = terrain_height(gx, gz) - 0.03;
         let gn = terrain_normal(gx, gz);
         let align = Quat::from_rotation_arc(Vec3::Y, gn);
-        let yaw = Quat::from_rotation_y(det_rand(&mut seed) * TAU);
-        let base_rot = align * yaw;
-        let sc = 0.85 + det_rand(&mut seed) * 0.55;
-        let base_scale = Vec3::new(sc * 1.18, sc, sc * 1.18);
-        let base_pos = DVec3::new(gx as f64, gy as f64, gz as f64);
+        let yaw = Quat::from_rotation_y(det_rand(seed) * TAU);
+        let sc = 0.85 + det_rand(seed) * 0.55;
         grass_page.instances.push(FastGeoInstance {
-            world_position: base_pos,
-            rotation: base_rot,
-            scale: base_scale,
+            world_position: DVec3::new(gx as f64, gy as f64, gz as f64),
+            rotation: align * yaw,
+            scale: Vec3::new(sc * 1.18, sc, sc * 1.18),
             mesh: grass_mesh.id,
             material: mats.grass_id,
             assembly: AssetId::INVALID,
@@ -119,44 +126,53 @@ pub(crate) fn install_meadow_grass_and_higen(
     builder
         .world()
         .set_data_layer_state(MEADOW_GRASS_LAYER, DataLayerState::Activated)?;
+    Ok(())
+}
 
-    for i in 0..115 {
-        let fx = (det_rand(&mut seed) * 2.0 - 1.0) * 7.8;
-        let fz = -2.0 + det_rand(&mut seed) * 10.0;
+fn spawn_wildflowers(
+    builder: &mut SceneBuilder,
+    mats: &MeadowMaterials,
+    bell_xz: [f32; 2],
+    seed: &mut u32,
+) -> Result<Vec<SeasonalProp>> {
+    let [bell_x, bell_z] = bell_xz;
+    let flower_mesh = builder.assets().insert_named(
+        "meadow/mesh/wildflower",
+        assets::build_wildflower_cluster_mesh(),
+    );
+    let mut wildflowers = Vec::with_capacity(115);
+
+    for i in 0..115_usize {
+        let fx = (det_rand(seed) * 2.0 - 1.0) * 7.8;
+        let fz = -2.0 + det_rand(seed) * 10.0;
         let d_bell = ((fx - bell_x).powi(2) + (fz - bell_z).powi(2)).sqrt();
         if d_bell < 3.3 {
             continue;
         }
         let fy = terrain_height(fx, fz);
-        let fpos = DVec3::new(fx as f64, fy as f64, fz as f64);
-        let frot = Quat::from_rotation_y(det_rand(&mut seed) * TAU);
-        let fscale = Vec3::splat(0.85 + det_rand(&mut seed) * 0.65);
-        let mat_id = if i % 3 == 0 {
+        let pose = PropPose::new(
+            DVec3::new(fx as f64, fy as f64, fz as f64),
+            Quat::from_rotation_y(det_rand(seed) * TAU),
+            Vec3::splat(0.85 + det_rand(seed) * 0.65),
+        );
+        let material = if i.is_multiple_of(3) {
             mats.flower_yellow_mat
         } else {
             mats.flower_blue_mat
         };
-        let ent = spawn_prop(
+        wildflowers.push(spawn_seasonal_prop(
             builder,
             &format!("Wildflower_{i}"),
-            fpos,
-            frot,
-            fscale,
-            flower_mesh.id,
-            mat_id,
-            false,
-            0.6,
-            true,
-        )?;
-        wildflowers.push(SeasonalProp {
-            entity: ent,
-            base_pos: fpos,
-            base_rot: frot,
-            base_scale: fscale,
-        });
+            pose,
+            PropVisual {
+                mesh: flower_mesh.id,
+                material,
+                cast_shadow: false,
+                bounds_radius: 0.6,
+            },
+        )?);
     }
 
-    install_hill_scatter(builder, bell_xz, boulder_mesh0, mats.rock_mat);
     Ok(wildflowers)
 }
 

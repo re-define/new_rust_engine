@@ -1,19 +1,17 @@
+mod worker;
+
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use engine_assets::AssetRegistry;
 use engine_jobs::WorkerPool;
 use engine_render_core::snapshot::SnapshotBuffers;
 use engine_render_core::{
-    GpuSceneCache, GpuStreamStats, GpuTransferStaging, RdgCompileReport, RenderConfig, RenderFrame,
-    RenderSnapshot, RenderSystemGraph,
+    GpuStreamStats, RdgCompileReport, RenderConfig, RenderSnapshot, RenderSystemGraph,
 };
-use engine_rhi_vulkan::{
-    BindlessHeap, DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT, RhiStats, RhiThread, VulkanDevice,
-    VulkanSwapchain, WorkerCommandPools,
-};
+use engine_rhi_vulkan::{GpuProfiler, RhiStats, VulkanDevice, VulkanSwapchain};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
 pub struct RenderThreadMetrics {
@@ -59,11 +57,19 @@ enum RtMsg {
     Shutdown,
 }
 
+fn pack_extent(extent: [u32; 2]) -> u64 {
+    (u64::from(extent[0]) << 32) | u64::from(extent[1])
+}
+
+fn unpack_extent(packed: u64) -> [u32; 2] {
+    [(packed >> 32) as u32, packed as u32]
+}
+
 /// Dedicated Render Thread owning `GpuSceneCache`, `RenderSystemGraph`, `GpuTransferStaging`,
 /// `WorkerCommandPools`, and dispatching compiled `RhiFramePacket`s asynchronously to `RhiThread`
 /// so CPU (Game Thread + Render Thread) prepares Frame N+1 / N while the GPU executes Frame N-1!
 pub struct RenderThread {
-    pub gpu_profiler: engine_rhi_vulkan::GpuProfiler,
+    pub gpu_profiler: GpuProfiler,
     tx: Sender<RtMsg>,
     /// 1-frame overlapped GT -> RT pipeline reply channel (bounded backpressure without GPU stall).
     replies: Receiver<FrameReply>,
@@ -71,9 +77,9 @@ pub struct RenderThread {
     in_flight: Option<u64>,
     last_metrics: RenderThreadMetrics,
     /// Wait-free coalesced swapchain extent `(width << 32) | height` so drag-resizing never blocks!
-    desired_extent: Arc<std::sync::atomic::AtomicU64>,
+    desired_extent: Arc<AtomicU64>,
     /// Monotonic shader/pipeline hot-reload epoch polled by `RenderWorker`.
-    reload_epoch: Arc<std::sync::atomic::AtomicU64>,
+    reload_epoch: Arc<AtomicU64>,
     pub device_name: String,
     device: Arc<VulkanDevice>,
     join: Option<JoinHandle<()>>,
@@ -91,152 +97,33 @@ impl RenderThread {
         io: engine_jobs::io::IoPool,
         reconstruction: engine_render_core::reconstruction::Reconstruction,
     ) -> Result<Self> {
-        let (width, height) = (cfg.width, cfg.height);
-        let dag_cache_dir = cfg.dag_cache_dir.clone();
-        let ray_backend = cfg.render.ray_backend;
+        let initial_extent = [cfg.width, cfg.height];
         let device_name = device.device_name.clone();
         let render_device = Arc::clone(&device);
-        let has_swapchain = swapchain.is_some();
-        let desired_extent = Arc::new(std::sync::atomic::AtomicU64::new(
-            ((width as u64) << 32) | (height as u64),
-        ));
-        let ext_clone = Arc::clone(&desired_extent);
-        let reload_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let reload_clone = Arc::clone(&reload_epoch);
+        let desired_extent = Arc::new(AtomicU64::new(pack_extent(initial_extent)));
+        let reload_epoch = Arc::new(AtomicU64::new(0));
         let (tx, rx) = bounded::<RtMsg>(1);
         let (reply, replies) = bounded::<FrameReply>(1);
-        let (init_tx, init_rx) = bounded::<Result<engine_rhi_vulkan::GpuProfiler>>(1);
+        let (init_tx, init_rx) = bounded::<Result<GpuProfiler>>(1);
+
+        let worker_init = worker::WorkerInit {
+            device,
+            assets,
+            workers,
+            pipeline,
+            swapchain,
+            io,
+            reconstruction,
+            dag_cache_dir: cfg.dag_cache_dir.clone(),
+            ray_backend: cfg.render.ray_backend,
+            initial_extent,
+            desired_extent: Arc::clone(&desired_extent),
+            reload_epoch: Arc::clone(&reload_epoch),
+        };
 
         let join = thread::Builder::new()
             .name("engine-render-thread".into())
-            .spawn(move || {
-                let init = (|| -> Result<_> {
-                    let trace = device.trace.clone();
-                    let _scope = trace.startup().span("Startup", "RenderThread");
-                    pipeline.validate()?;
-                    let transient_plan = pipeline.transient_lifetimes()?;
-                    let bindless = BindlessHeap::new(Arc::clone(&device))?;
-                    let deletions = Arc::new(DeferredDeletionQueue::default());
-                    let cmd_pools = WorkerCommandPools::new(
-                        Arc::clone(&device),
-                        workers.total_slots(),
-                        device.queues.graphics,
-                    )?;
-                    let gpu_scene = GpuSceneCache::new(
-                        Arc::clone(&device),
-                        Arc::clone(&bindless),
-                        Arc::clone(&deletions),
-                        reconstruction,
-                        dag_cache_dir,
-                        &io,
-                        Some(&transient_plan),
-                        ray_backend,
-                    )?;
-                    let transfer = GpuTransferStaging::new(Arc::clone(&device))?;
-                    let rhi = RhiThread::spawn(
-                        Arc::clone(&device),
-                        Arc::clone(&bindless),
-                        Arc::clone(&deletions),
-                        swapchain,
-                    )?;
-                    Ok((
-                        cmd_pools, gpu_scene, transfer, rhi, pipeline, bindless, deletions,
-                    ))
-                })();
-
-                let (cmd_pools, gpu_scene, transfer, rhi, pipeline, bindless, deletions) =
-                    match init {
-                        Ok(v) => {
-                            init_tx
-                                .send(Ok(v.3.gpu_profiler.clone()))
-                                .expect("render thread startup waits for the profiler");
-                            v
-                        }
-                        Err(e) => {
-                            init_tx
-                                .send(Err(e))
-                                .expect("render thread startup waits for the failure");
-                            return;
-                        }
-                    };
-
-                let mut worker = RenderWorker {
-                    assets,
-                    workers,
-                    cmd_pools,
-                    gpu_scene,
-                    transfer,
-                    rhi,
-                    pipeline,
-                    slot_in_flight_tl: [0u64; MAX_FRAMES_IN_FLIGHT],
-                    submission_seq: 0,
-                    has_swapchain,
-                    applied_extent: [width, height],
-                    applied_reload_epoch: 0,
-                };
-
-                let mut take_swapchain_reply = None;
-                while let Ok(msg) = rx.recv() {
-                    match msg {
-                        RtMsg::Shutdown => break,
-                        RtMsg::ShutdownTakeSwapchain { done } => {
-                            take_swapchain_reply = Some(done);
-                            break;
-                        }
-                        RtMsg::Flush { done } => {
-                            let res = worker.rhi.flush();
-                            if res.is_ok() {
-                                worker.slot_in_flight_tl.fill(0);
-                            }
-                            if done.send(res).is_err() {
-                                break;
-                            }
-                        }
-                        RtMsg::RenderFrame {
-                            snapshot,
-                            config,
-                            readback_rgba,
-                        } => {
-                            let res = worker
-                                .apply_pending_changes(&device, &config, &reload_clone, &ext_clone)
-                                .and_then(|()| {
-                                    worker.execute_frame(&snapshot, &config, readback_rgba)
-                                });
-                            // All CPU reads have ended. The RHI packet owns its upload data.
-                            if reply
-                                .send(res.map(|out| (out, snapshot.into_buffers())))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let RenderWorker {
-                    rhi,
-                    gpu_scene,
-                    transfer,
-                    cmd_pools,
-                    pipeline,
-                    ..
-                } = worker;
-                let sc_res = if take_swapchain_reply.is_some() {
-                    rhi.into_swapchain()
-                } else {
-                    drop(rhi);
-                    Ok(None)
-                };
-                // `rhi_thread_loop` already executed `device.wait_idle()` before joining.
-                drop(gpu_scene);
-                drop(transfer);
-                drop(cmd_pools);
-                drop(pipeline);
-                deletions.collect(u64::MAX);
-                bindless.reclaim_completed(u64::MAX);
-                if let Some(done) = take_swapchain_reply {
-                    let _ = done.send(sc_res);
-                }
-            })?;
+            .spawn(move || worker::run(worker_init, init_tx, rx, reply))?;
 
         let gpu_profiler = init_rx.recv()??;
         Ok(Self {
@@ -255,15 +142,13 @@ impl RenderThread {
     }
 
     pub fn resize_swapchain(&self, extent: [u32; 2]) {
-        let packed = ((extent[0] as u64) << 32) | (extent[1] as u64);
         self.desired_extent
-            .store(packed, std::sync::atomic::Ordering::Release);
+            .store(pack_extent(extent), Ordering::Release);
     }
 
     /// Schedule an asynchronous, GPU-timeline-safe pipeline & feature-storage hot-reload on RT.
     pub fn request_shader_reload(&self) {
-        self.reload_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.reload_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// True 3-stage pipelined dispatch (`GT(N+1) || RT(N) || RHI(N) || GPU(N-1)`):
@@ -370,183 +255,5 @@ impl Drop for RenderThread {
                 let _ = j.join();
             }
         }
-    }
-}
-
-struct RenderWorker {
-    assets: Arc<AssetRegistry>,
-    workers: Arc<WorkerPool>,
-    cmd_pools: WorkerCommandPools,
-    gpu_scene: GpuSceneCache,
-    transfer: GpuTransferStaging,
-    rhi: RhiThread,
-    pipeline: RenderSystemGraph,
-    slot_in_flight_tl: [u64; MAX_FRAMES_IN_FLIGHT],
-    /// Monotonic RHI submission counter driving `frame_slot = submission_seq % MAX_FRAMES_IN_FLIGHT`.
-    /// Decoupled from `snapshot.time.frame_id` so multi-viewport recording on the same frame never
-    /// clashes on `WorkerCommandPools` or host-mapped `frame_bufs`.
-    submission_seq: u64,
-    has_swapchain: bool,
-    applied_extent: [u32; 2],
-    applied_reload_epoch: u64,
-}
-
-impl RenderWorker {
-    fn apply_pending_changes(
-        &mut self,
-        device: &VulkanDevice,
-        config: &RenderConfig,
-        reload_epoch: &std::sync::atomic::AtomicU64,
-        desired_extent: &std::sync::atomic::AtomicU64,
-    ) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        let retire_at = || device.graphics_timeline_value.load(Ordering::Relaxed) + 1;
-        let reload = reload_epoch.load(Ordering::Acquire);
-        if reload > self.applied_reload_epoch {
-            self.gpu_scene.reload_pipelines(retire_at());
-            self.applied_reload_epoch = reload;
-        }
-        if self.has_swapchain {
-            let packed = desired_extent.load(Ordering::Acquire);
-            let extent = [(packed >> 32) as u32, packed as u32];
-            if !extent.contains(&0) && extent != self.applied_extent {
-                let plan = self
-                    .pipeline
-                    .transient_lifetimes_for(config.rdg.extend_lifetimes)?;
-                self.gpu_scene
-                    .resize_active_viewport(extent, Some(&plan), retire_at())?;
-                self.rhi.resize_swapchain(extent);
-                self.applied_extent = extent;
-            }
-        }
-        Ok(())
-    }
-
-    fn execute_frame(
-        &mut self,
-        snapshot: &RenderSnapshot,
-        config: &RenderConfig,
-        readback_rgba: bool,
-    ) -> Result<FrameOutput> {
-        let tr = self.workers.trace.frame(snapshot.time.frame_id);
-        let _frame = tr.span("Frame", "Render");
-        self.workers.set_frame_index(snapshot.time.frame_id);
-
-        // 0. Acquire the next monotonic submission slot and wait ONLY for its previous GPU timeline
-        //    (never waiting on the other in-flight slot and never clashing across same-frame viewports).
-        let frame_slot = (self.submission_seq as usize) % MAX_FRAMES_IN_FLIGHT;
-        self.submission_seq = self.submission_seq.wrapping_add(1);
-        let t_wait = Instant::now();
-        if self.slot_in_flight_tl[frame_slot] > 0 {
-            let _wait = tr.span("Render", "WaitGPUSlot");
-            self.rhi.wait_frame(self.slot_in_flight_tl[frame_slot])?;
-        }
-        let gpu_wait_ms = t_wait.elapsed().as_secs_f32() * 1000.0;
-
-        let t0 = Instant::now();
-
-        let (packet, rdg_report) = self.pipeline.record(RenderFrame {
-            snapshot,
-            config,
-            workers: &self.workers,
-            cmd_pools: &self.cmd_pools,
-            gpu_scene: &mut self.gpu_scene,
-            assets: &self.assets,
-            transfer: &mut self.transfer,
-            frame_slot,
-            readback_rgba,
-            has_swapchain: self.has_swapchain,
-            gpu_profiler_active: self.rhi.gpu_profiler.is_enabled(),
-        })?;
-        let rt_ms = t0.elapsed().as_secs_f32() * 1000.0;
-
-        // Dispatch compiled RhiFramePacket to dedicated RHI Thread:
-        //    - Pipelined interactive/benchmark mode (`!readback_rgba`): async submit (zero GPU stall!)
-        //    - Deterministic readback mode (`readback_rgba`): synchronous GPU completion for exact RGBA8
-        let (rhi_stats, rgba) = if readback_rgba {
-            let stats = self.rhi.submit_and_wait(packet)?;
-            self.slot_in_flight_tl[frame_slot] = 0;
-            let bytes = self
-                .gpu_scene
-                .viewport
-                .targets
-                .readback_rgba8
-                .read_mapped()?
-                .to_vec();
-            (stats, Some(bytes))
-        } else {
-            let target_tl = self.rhi.submit_async(packet)?;
-            self.slot_in_flight_tl[frame_slot] = target_tl;
-            (self.rhi.latest_stats(), None)
-        };
-        let gpu_scene = &self.gpu_scene;
-        let transfer = &self.transfer;
-
-        if tr.enabled() {
-            let b = transfer.stats.static_blocks;
-            tr.mark(
-                "Render",
-                "StaticBlocks",
-                &[
-                    ("pages", b.pages.into()),
-                    ("fallback", b.fallback_pages.into()),
-                    ("rows", b.rows.into()),
-                    ("indexed", b.indexed_rows.into()),
-                    ("aggregate", b.aggregated_pages.into()),
-                    ("saved", b.merged_rows_saved.into()),
-                    ("warm", b.warmed_pages.into()),
-                    ("switches", b.switches.into()),
-                    ("reused", b.reused_rows.into()),
-                    ("patched", b.patched_rows.into()),
-                ],
-            );
-            tr.mark(
-                "Render",
-                "SampleOrigins",
-                &[
-                    ("rhi_frame", rhi_stats.frame_index),
-                    (
-                        "feedback_frame",
-                        transfer.stats.feedback_frame_id.unwrap_or(0),
-                    ),
-                    ("heap_frame", gpu_scene.memory_stats().heaps_frame_id),
-                ],
-            );
-        }
-        let visibility = if readback_rgba
-            && let Some(buffer) = &gpu_scene.viewport.targets.readback_visibility
-        {
-            Some(
-                buffer
-                    .read_mapped()?
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u64::from_ne_bytes)
-                    .collect(),
-            )
-        } else {
-            None
-        };
-        Ok((
-            RenderThreadMetrics {
-                frame_id: snapshot.time.frame_id,
-                fresh_delivery: false,
-                visibility,
-                rt_ms,
-                gpu_wait_ms,
-                rhi: rhi_stats,
-                rdg: Arc::new(rdg_report),
-                gpu_stream: self.transfer.stats,
-                gpu_memory: *gpu_scene.memory_stats(),
-                width: gpu_scene.viewport.targets.display_extent().width,
-                height: gpu_scene.viewport.targets.display_extent().height,
-                skeletal_foliage_entities: gpu_scene.world.active_skeletal_foliage_count,
-                resident_static_entered: gpu_scene.world.resident_static_entered.clone(),
-                resident_static_exited: gpu_scene.world.resident_static_exited.clone(),
-            },
-            rgba,
-        ))
     }
 }

@@ -5,7 +5,7 @@ use engine_render_api::{GpuRvtStamp, RvtVolumeId};
 use engine_sim::authoring::MoverInputCmd;
 use engine_sim::{AgentBehavior, AgentMotion, AgentUpdate};
 use glam::{Vec2, Vec3};
-use std::sync::Arc;
+use std::{f32::consts::PI, sync::Arc};
 
 /// Per-frame stride events: optional grass-trample stamp `(pos, dir)` and optional snow step `(pos, dir, is_left)`.
 pub(super) struct TrailEvents {
@@ -74,14 +74,14 @@ impl AgentBehavior for MeadowRunnerBehavior {
         } else if t < 5.4 {
             let u = ((t - 1.6) / 3.8).clamp(0.0, 1.0);
             let x = lerp(5.4, -4.6, u);
-            let z = 3.2 + (u * std::f32::consts::PI).sin() * 1.55 - u * 1.4;
+            let z = 3.2 + (u * PI).sin() * 1.55 - u * 1.4;
             (Vec2::new(x, z), 3.6)
         } else if t < 12.6 {
             (Vec2::new(-8.5, -2.5), 3.2)
         } else {
             let u = ((t - 12.6) / 4.8).clamp(0.0, 1.0);
             let x = lerp(-4.5, 4.4, u);
-            let z = 1.6 + (u * std::f32::consts::PI).sin() * 2.2;
+            let z = 1.6 + (u * PI).sin() * 2.2;
             (Vec2::new(x, z), 3.4)
         };
 

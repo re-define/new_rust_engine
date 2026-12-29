@@ -1,28 +1,44 @@
 //! Social-force pedestrian steering, signalized crosswalks, and anti-stuck behavior.
 
-use super::route::{INNER_LANE_M, OUTER_LANE_M, PedMode, UrbanPedestrian};
+use super::route::{
+    CrosswalkPlan, INNER_LANE_M, OUTER_LANE_M, PedMode, SidewalkState, UrbanPedestrian,
+};
 use crate::traffic::{
-    CROSSWALK_OFFSET_M, Dir, PedSignal, junction_xz, pedestrian_can_start_crossing,
-    pedestrian_signal,
+    CROSSWALK_OFFSET_M, PedSignal, junction_xz, pedestrian_can_start_crossing, pedestrian_signal,
 };
 use engine_sim::authoring::{EntityId, MoverInputCmd};
 use engine_sim::{AgentBehavior, AgentMotion, AgentUpdate};
 use glam::{DVec3, Vec2, Vec3};
 
 impl UrbanPedestrian {
-    #[allow(clippy::too_many_arguments)]
+    fn idle_motion(&self, look_dir: Vec3) -> AgentMotion {
+        AgentMotion {
+            input: MoverInputCmd {
+                move_intent: Vec3::ZERO,
+                look_dir,
+                ..Default::default()
+            },
+            speeds: Some((self.walk_speed, self.hurry_speed)),
+            clip: Some(("idle", 1.0)),
+            ..Default::default()
+        }
+    }
+
     fn step_sidewalk(
         &mut self,
         self_id: EntityId,
         pos: DVec3,
         now: f64,
-        from: (i32, i32),
-        to: (i32, i32),
-        dir: Dir,
-        side: i8,
-        lane: f64,
-        browse_at: Option<f64>,
+        leg: SidewalkState,
     ) -> AgentMotion {
+        let SidewalkState {
+            from,
+            to,
+            dir,
+            side,
+            lane,
+            browse_at,
+        } = leg;
         if self.stuck_s > 2.4 {
             self.stuck_s = 0.0;
             self.last_progress_pos = pos;
@@ -31,14 +47,11 @@ impl UrbanPedestrian {
             } else {
                 OUTER_LANE_M
             };
-            self.mode = PedMode::Sidewalk {
-                from,
-                to,
-                dir,
-                side,
+            self.mode = PedMode::Sidewalk(SidewalkState {
                 lane: alt_lane,
                 browse_at: None,
-            };
+                ..leg
+            });
         }
         let goal = Self::sidewalk_point(to, dir, -CROSSWALK_OFFSET_M, side, lane);
         let start = Self::sidewalk_point(from, dir, CROSSWALK_OFFSET_M, side, lane);
@@ -59,39 +72,20 @@ impl UrbanPedestrian {
             .normalize_or_zero();
             let dwell = 2.0 + self.rand_unit() * 2.8;
             self.mode = PedMode::Browsing {
-                resume_from: from,
-                resume_to: to,
-                dir,
-                side,
-                lane,
+                resume: SidewalkState {
+                    browse_at: None,
+                    ..leg
+                },
                 look_dir,
                 until_s: now + dwell,
             };
-            return AgentMotion {
-                input: MoverInputCmd {
-                    move_intent: Vec3::ZERO,
-                    look_dir,
-                    ..Default::default()
-                },
-                speeds: Some((self.walk_speed, self.hurry_speed)),
-                clip: Some(("idle", 1.0)),
-                ..Default::default()
-            };
+            return self.idle_motion(look_dir);
         }
 
         let remain_xz = Vec2::new((goal.x - pos.x) as f32, (goal.z - pos.z) as f32);
         if remain_xz.length() < 1.15 || progress >= 0.995 {
             self.advance_at_junction(to, dir, side, lane);
-            return AgentMotion {
-                input: MoverInputCmd {
-                    move_intent: Vec3::ZERO,
-                    look_dir: Vec3::new(fx as f32, 0.0, fz as f32),
-                    ..Default::default()
-                },
-                speeds: Some((self.walk_speed, self.hurry_speed)),
-                clip: Some(("idle", 1.0)),
-                ..Default::default()
-            };
+            return self.idle_motion(Vec3::new(fx as f32, 0.0, fz as f32));
         }
 
         let base_dir = remain_xz.normalize_or_zero();
@@ -140,21 +134,23 @@ impl UrbanPedestrian {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn step_crossing(
         &mut self,
         self_id: EntityId,
         pos: DVec3,
         now: f64,
         frame_id: u64,
-        at: (i32, i32),
-        crosswalk_side: Dir,
-        cross_dir: Dir,
-        target_pos: DVec3,
-        next_dir: Dir,
-        next_side: i8,
-        lane: f64,
+        plan: CrosswalkPlan,
     ) -> AgentMotion {
+        let CrosswalkPlan {
+            at,
+            crosswalk_side,
+            cross_dir,
+            target_pos,
+            next_dir,
+            next_side,
+            lane,
+        } = plan;
         let (jx, jz) = junction_xz(at.0, at.1);
         let (cdx, cdz) = cross_dir.vec_xz();
         let dist_from_road_center = ((pos.x - jx) * cdx + (pos.z - jz) * cdz).abs();
@@ -211,6 +207,59 @@ impl UrbanPedestrian {
             ..Default::default()
         }
     }
+
+    fn step_promenade(
+        &mut self,
+        agent: &AgentUpdate<'_>,
+        mut from: DVec3,
+        mut to: DVec3,
+        mut wait_until_s: f64,
+    ) -> AgentMotion {
+        let pos = agent.mover.state.position;
+        let now = agent.time.game_end_s;
+        let delta_leg = (to - from).normalize_or_zero();
+        if (to - pos).dot(delta_leg) < 0.35 {
+            std::mem::swap(&mut from, &mut to);
+            wait_until_s = now + 1.4 + self.rand_unit() * 2.2;
+            self.mode = PedMode::Promenade {
+                from,
+                to,
+                wait_until_s,
+            };
+        }
+        let remain = Vec2::new((to.x - pos.x) as f32, (to.z - pos.z) as f32);
+        let base_dir = remain.normalize_or_zero();
+        let walking = now >= wait_until_s;
+        let (steered, hurry) = if walking {
+            let (avoid, urgency) =
+                self.board
+                    .crowd_and_vehicle_avoidance(agent.mover.entity, pos, base_dir);
+            (
+                (base_dir + avoid * 0.40).normalize_or_zero(),
+                urgency > 0.25,
+            )
+        } else {
+            (base_dir, false)
+        };
+        let look = Vec3::new(steered.x, 0.0, steered.y);
+        let stride = agent.mover.state.velocity.length_squared() > 0.01 || walking;
+        let speed = if self.is_jogger || hurry {
+            self.hurry_speed
+        } else {
+            self.walk_speed
+        };
+        AgentMotion {
+            input: MoverInputCmd {
+                move_intent: if walking { look } else { Vec3::ZERO },
+                look_dir: look,
+                sprint_down: self.is_jogger || hurry,
+                ..Default::default()
+            },
+            speeds: Some((self.walk_speed, speed.max(self.walk_speed))),
+            clip: Some((if stride { "walk" } else { "idle" }, 1.0)),
+            ..Default::default()
+        }
+    }
 }
 
 impl AgentBehavior for UrbanPedestrian {
@@ -225,10 +274,8 @@ impl AgentBehavior for UrbanPedestrian {
         let frame_id = agent.time.frame_id;
         let self_id = agent.mover.entity;
 
-        let intending_move = matches!(
-            self.mode,
-            PedMode::Sidewalk { .. } | PedMode::Crossing { .. }
-        ) || matches!(self.mode, PedMode::Promenade { wait_until_s, .. } if now >= wait_until_s);
+        let intending_move = matches!(self.mode, PedMode::Sidewalk(_) | PedMode::Crossing(_))
+            || matches!(self.mode, PedMode::Promenade { wait_until_s, .. } if now >= wait_until_s);
         if intending_move {
             let moved_xz =
                 (pos.x - self.last_progress_pos.x).hypot(pos.z - self.last_progress_pos.z);
@@ -244,68 +291,25 @@ impl AgentBehavior for UrbanPedestrian {
         }
 
         match self.mode {
-            PedMode::Sidewalk {
-                from,
-                to,
-                dir,
-                side,
-                lane,
-                browse_at,
-            } => self.step_sidewalk(self_id, pos, now, from, to, dir, side, lane, browse_at),
+            PedMode::Sidewalk(leg) => self.step_sidewalk(self_id, pos, now, leg),
 
             PedMode::Browsing {
-                resume_from,
-                resume_to,
-                dir,
-                side,
-                lane,
+                resume,
                 look_dir,
                 until_s,
             } => {
                 if now >= until_s {
-                    self.mode = PedMode::Sidewalk {
-                        from: resume_from,
-                        to: resume_to,
-                        dir,
-                        side,
-                        lane,
-                        browse_at: None,
-                    };
+                    self.mode = PedMode::Sidewalk(resume);
                 }
-                AgentMotion {
-                    input: MoverInputCmd {
-                        move_intent: Vec3::ZERO,
-                        look_dir,
-                        ..Default::default()
-                    },
-                    speeds: Some((self.walk_speed, self.hurry_speed)),
-                    clip: Some(("idle", 1.0)),
-                    ..Default::default()
-                }
+                self.idle_motion(look_dir)
             }
 
-            PedMode::WaitingCrosswalk {
-                at,
-                crosswalk_side,
-                cross_dir,
-                target_pos,
-                next_dir,
-                next_side,
-                lane,
-            } => {
-                let cross_ns_road = !cross_dir.is_ns();
-                let (cx, cz) = cross_dir.vec_xz();
+            PedMode::WaitingCrosswalk(plan) => {
+                let cross_ns_road = !plan.cross_dir.is_ns();
+                let (cx, cz) = plan.cross_dir.vec_xz();
                 let look = Vec3::new(cx as f32, 0.0, cz as f32);
-                if pedestrian_can_start_crossing(at.0, at.1, cross_ns_road, now) {
-                    self.mode = PedMode::Crossing {
-                        at,
-                        crosswalk_side,
-                        cross_dir,
-                        target_pos,
-                        next_dir,
-                        next_side,
-                        lane,
-                    };
+                if pedestrian_can_start_crossing(plan.at.0, plan.at.1, cross_ns_road, now) {
+                    self.mode = PedMode::Crossing(plan);
                     return AgentMotion {
                         input: MoverInputCmd {
                             move_intent: look,
@@ -317,88 +321,16 @@ impl AgentBehavior for UrbanPedestrian {
                         ..Default::default()
                     };
                 }
-                AgentMotion {
-                    input: MoverInputCmd {
-                        move_intent: Vec3::ZERO,
-                        look_dir: look,
-                        ..Default::default()
-                    },
-                    speeds: Some((self.walk_speed, self.hurry_speed)),
-                    clip: Some(("idle", 1.0)),
-                    ..Default::default()
-                }
+                self.idle_motion(look)
             }
 
-            PedMode::Crossing {
-                at,
-                crosswalk_side,
-                cross_dir,
-                target_pos,
-                next_dir,
-                next_side,
-                lane,
-            } => self.step_crossing(
-                self_id,
-                pos,
-                now,
-                frame_id,
-                at,
-                crosswalk_side,
-                cross_dir,
-                target_pos,
-                next_dir,
-                next_side,
-                lane,
-            ),
+            PedMode::Crossing(plan) => self.step_crossing(self_id, pos, now, frame_id, plan),
 
             PedMode::Promenade {
-                mut from,
-                mut to,
-                mut wait_until_s,
-            } => {
-                let delta_leg = (to - from).normalize_or_zero();
-                if (to - pos).dot(delta_leg) < 0.35 {
-                    std::mem::swap(&mut from, &mut to);
-                    wait_until_s = now + 1.4 + self.rand_unit() * 2.2;
-                    self.mode = PedMode::Promenade {
-                        from,
-                        to,
-                        wait_until_s,
-                    };
-                }
-                let remain = Vec2::new((to.x - pos.x) as f32, (to.z - pos.z) as f32);
-                let base_dir = remain.normalize_or_zero();
-                let walking = now >= wait_until_s;
-                let (steered, hurry) = if walking {
-                    let (avoid, urgency) = self
-                        .board
-                        .crowd_and_vehicle_avoidance(self_id, pos, base_dir);
-                    (
-                        (base_dir + avoid * 0.40).normalize_or_zero(),
-                        urgency > 0.25,
-                    )
-                } else {
-                    (base_dir, false)
-                };
-                let look = Vec3::new(steered.x, 0.0, steered.y);
-                let stride = agent.mover.state.velocity.length_squared() > 0.01 || walking;
-                let speed = if self.is_jogger || hurry {
-                    self.hurry_speed
-                } else {
-                    self.walk_speed
-                };
-                AgentMotion {
-                    input: MoverInputCmd {
-                        move_intent: if walking { look } else { Vec3::ZERO },
-                        look_dir: look,
-                        sprint_down: self.is_jogger || hurry,
-                        ..Default::default()
-                    },
-                    speeds: Some((self.walk_speed, speed.max(self.walk_speed))),
-                    clip: Some((if stride { "walk" } else { "idle" }, 1.0)),
-                    ..Default::default()
-                }
-            }
+                from,
+                to,
+                wait_until_s,
+            } => self.step_promenade(&agent, from, to, wait_until_s),
         }
     }
 }

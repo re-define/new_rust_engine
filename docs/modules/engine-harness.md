@@ -27,14 +27,14 @@
 | :--- | :--- | :--- |
 | [`src/lib.rs`](../../crates/engine-harness/src/lib.rs) | `ensure_parent_dir`、`mib`、`p95_index` | 顶层导出、字节转 MiB 与分位数下标计算 |
 | [`src/camera.rs`](../../crates/engine-harness/src/camera.rs) | `scene_view`、`prime_view`、`jitter`、`make_camera` | 共享相机视口投影、TAA 抖动与初始流送预热辅助 |
-| [`src/benchmark.rs`](../../crates/engine-harness/src/benchmark.rs) + [`benchmark/{stats,report}.rs`](../../crates/engine-harness/src/benchmark/) | `WARMUP_FRAMES`、`BenchmarkOptions`、`run_benchmark` | 预热 10 帧，分别汇总 GPU、仿真和区块队列，再按工作量、世界、帧耗时、几何、光照和驻留打印结果 |
+| [`src/benchmark.rs`](../../crates/engine-harness/src/benchmark.rs) + [`benchmark/stats.rs`](../../crates/engine-harness/src/benchmark/stats.rs) + [`benchmark/report.rs`](../../crates/engine-harness/src/benchmark/report.rs)（[`geometry.rs`](../../crates/engine-harness/src/benchmark/report/geometry.rs)、[`lighting.rs`](../../crates/engine-harness/src/benchmark/report/lighting.rs)） | `WARMUP_FRAMES`、`BenchmarkOptions`、`run_benchmark` | 预热 10 帧，分别汇总 GPU、仿真和区块队列，再按工作量、世界、帧耗时、几何、光照和驻留打印结果 |
 | [`benchmark/queues.rs`](../../crates/engine-harness/src/benchmark/queues.rs) | `QueueCheck` | 对完整测量窗口的退休帧汇总检查丢弃、溢出与 VSM 实际工作量 |
 | [`src/capture.rs`](../../crates/engine-harness/src/capture.rs) | `VideoTiming`、`settle_view`、`run_shots`、`run_video_capture` | 收敛静帧与离线 H.264 MP4 视频录制 |
 | [`capture/flicker.rs`](../../crates/engine-harness/src/capture/flicker.rs)、[`audit.rs`](../../crates/engine-harness/src/capture/audit.rs)、[`quality.rs`](../../crates/engine-harness/src/capture/quality.rs) | `run_flicker_audit`、`oscillation`、`run_quality_gate` | 共享时域采集、每像素保留最强反转的三帧数据，按场景检查画面与时域稳定性 |
 | [`src/gpu_report.rs`](../../crates/engine-harness/src/gpu_report.rs) | `gpu_report::Report`、`csv_writer` | 连续帧号校验、按 `(queue, family, kind, name, occurrence)` 建桶统计与 Top-15 GPU 耗时汇总 |
 | [`src/memory_report.rs`](../../crates/engine-harness/src/memory_report.rs) | `memory_report::Report`、`summary`、`graph` | 88 列显存追踪器与帧末物理分配器内存块 JSON 导出 |
 | [`src/graphs.rs`](../../crates/engine-harness/src/graphs.rs) + [`src/graphs.html`](../../crates/engine-harness/src/graphs.html) | `render_html`、`capture_system_graphs` | 冻结单帧并校验 RDG/RHI 队列一致性，生成防 `<` 注入的自包含 SVG DAG 与显存块前端 |
-| [`src/stream_report.rs`](../../crates/engine-harness/src/stream_report.rs) | `stream_report::Report`、`VideoSample` | 解析视锥球体表面距离裁剪、三源统一量化目录 `Catalog` 与跨帧对称差分 |
+| [`src/stream_report.rs`](../../crates/engine-harness/src/stream_report.rs) + [`stream_report/catalog.rs`](../../crates/engine-harness/src/stream_report/catalog.rs) | `stream_report::Report`、`VideoSample` | 解析视锥球体表面距离裁剪、三源统一量化目录 `Catalog` 与跨帧对称差分 |
 | [`src/video.rs`](../../crates/engine-harness/src/video.rs) | `Mp4VideoRecorder` | 偶数 16 位分辨率校验、OpenH264 软编码、解析 Annex-B，直接读取编码器 NAL 单元并逐帧写入 ISO-BMFF |
 
 ---

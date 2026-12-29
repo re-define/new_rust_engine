@@ -116,7 +116,7 @@ impl WorldSystemGraph {
 
     /// Apply compiled UE6 `UafModule` event `TickGroup` anchoring and explicit
     /// `ModuleEventDependency` (`Before` / `After` World systems) onto an existing graph node.
-    pub(super) fn apply_uaf_event_constraints(
+    fn apply_uaf_event_constraints(
         &mut self,
         node_name: &'static str,
         module: &engine_uaf::UafModule,

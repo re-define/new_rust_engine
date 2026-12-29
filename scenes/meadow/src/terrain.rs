@@ -1,7 +1,7 @@
 //! Broad, smooth rolling Ghibli meadow terrain with analytic height & normal evaluation.
 //! Minimal micro-bump noise keeps directional shadows clean and painterly like a 2D background.
 
-use engine_sim::authoring::{MeshAsset, MeshFlags};
+use engine_sim::authoring::{MeshAsset, MeshFlags, smoothstep};
 use glam::Vec3;
 
 /// Smooth painterly rolling hillside heightfield (`y` in meters) matching the reference artwork:
@@ -27,12 +27,10 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
     // Keep the central Diving Bell & interactive runner clearing smoothly level at y = 0.0
     // so Mover physics, UAF Foot IK, grass trails, and GPU snow displacement align to the millimeter!
     let r_arena = (x * x + (z - 1.2) * (z - 1.2)).sqrt();
-    let clear_t = ((r_arena - 6.2) / 6.5).clamp(0.0, 1.0);
-    let clear_damp = clear_t * clear_t * (3.0 - 2.0 * clear_t);
+    let clear_damp = smoothstep((r_arena - 6.2) / 6.5);
 
     // Distant sweeping painterly horizon hills (kept sleek & rolling so towering cumulus sky shines!)
-    let far_t = ((-z - 22.0) / 85.0).clamp(0.0, 1.0);
-    let far_smooth = far_t * far_t * (3.0 - 2.0 * far_t);
+    let far_smooth = smoothstep((-z - 22.0) / 85.0);
     let far_ridge =
         far_smooth * (3.2 + 2.3 * (x * 0.022 + 0.55).sin() + 1.3 * (x * 0.048 - z * 0.015).cos());
 

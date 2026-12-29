@@ -1,12 +1,24 @@
 //! Inspector commands and the read-only telemetry published to the UI.
 //! No chunk collection or formatting is needed in a headless frame.
-use super::*;
+use super::{EngineRuntime, FrameOutcome};
+use crate::render_thread::RenderThreadMetrics;
 use crate::telemetry::{
-    ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, SelectedEntityAssets,
-    StudioControlState, TelemetrySections, TelemetrySnapshot, UiCommand,
+    ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, EngineBridgeEnd,
+    SelectedEntityAssets, StudioControlState, TelemetrySections, TelemetrySnapshot, UiCommand,
 };
 use engine_core::{EntityId, EntityTags};
 use engine_world::StreamingStats;
+use std::sync::Arc;
+
+pub(super) struct TelemetryFrameContext<'a> {
+    pub stream_stats: &'a StreamingStats,
+    pub hour_of_day: f32,
+    pub wind_strength: f32,
+    pub active_npcs: u32,
+    pub outcome: &'a FrameOutcome,
+    pub active_lights: u32,
+    pub celestial_phase: &'a str,
+}
 
 impl EngineRuntime {
     pub fn drain_ui_commands(&mut self, bridge: &mut EngineBridgeEnd) -> bool {
@@ -39,18 +51,20 @@ impl EngineRuntime {
         keep_running
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn publish_telemetry(
         &mut self,
         br: &mut EngineBridgeEnd,
-        stream_stats: &StreamingStats,
-        hour_of_day: f32,
-        wind_strength: f32,
-        active_npcs: u32,
-        outcome: &FrameOutcome,
-        active_lights: u32,
-        celestial_phase: &str,
+        ctx: TelemetryFrameContext<'_>,
     ) {
+        let TelemetryFrameContext {
+            stream_stats,
+            hour_of_day,
+            wind_strength,
+            active_npcs,
+            outcome,
+            active_lights,
+            celestial_phase,
+        } = ctx;
         let metrics = &outcome.metrics;
         let panel = self.studio.panel;
         let gpu_profile = if panel == Some("gpu") {
@@ -121,13 +135,11 @@ impl EngineRuntime {
             rdg_executed_passes: metrics.rdg.executed_passes as u32,
             rdg_culled_passes: metrics.rdg.culled_dead_passes as u32,
             secondary_cmdbufs: metrics.rhi.secondary_cmdbufs_executed,
-            hour_of_day,
             celestial_phase: celestial_phase.to_owned(),
             gpu_name: self.render_thread.device_name.clone(),
             tour_enabled: self.studio.tour_enabled,
             scene_hints: controls.map(|c| c.hints),
             scene_status: controls.map(|c| c.status),
-            camera_fly_speed: self.studio.camera_fly_speed,
             chunks: Arc::clone(&self.studio.cached_chunk_summary),
             inspected_chunk,
             selected_entity: self.studio.selected_entity,

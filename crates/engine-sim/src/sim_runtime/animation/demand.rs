@@ -11,7 +11,7 @@ use engine_world::{
 use std::collections::HashSet;
 
 #[derive(Default)]
-pub(crate) struct RigConsumers {
+pub(super) struct RigConsumers {
     source: u64,
     tick: u64,
     meshes: HashMap<AssetId, Option<Box<[usize]>>>,

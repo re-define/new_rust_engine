@@ -139,12 +139,13 @@ impl HiGenRuntime {
                             f64::from(p.position.y - spec.sink_y * p.scale),
                             f64::from(p.position.z),
                         );
-                        let scale = Vec3::splat(p.scale.max(0.05));
+                        let scale_s = p.scale.max(0.05);
+                        let scale = Vec3::splat(scale_s);
                         page.instances.push(FastGeoInstance {
                             world_position: pos,
                             rotation: rot,
                             scale,
-                            bounds_radius: spec.bounds_radius * p.scale.max(0.05),
+                            bounds_radius: spec.bounds_radius * scale_s,
                             mesh: spec.mesh,
                             material: spec.material,
                             assembly: spec.assembly,

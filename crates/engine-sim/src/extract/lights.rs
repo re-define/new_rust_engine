@@ -1,5 +1,6 @@
 //! A lamp change never invalidates static mesh columns in the same spatial block.
 use super::*;
+use engine_render_api::layout::draw_flags::{WORLD_LIGHT_CELL, WORLD_LIGHT_XZ, WORLD_LIGHT_Y};
 use engine_render_api::layout::{GLOBAL_LIGHT_WORDS, LIGHT_GRID_FAR_METRES, MAX_LIGHTS};
 
 fn luminance(light: &GpuLight) -> f32 {
@@ -15,6 +16,155 @@ fn contribution(light: &GpuLight, relative: Vec3, reach: f32) -> f32 {
     luminance(light) * footprint / (1. + d2)
 }
 
+#[inline]
+fn light_nearby(rel_pos: Vec3, half: Vec3, reach: f32) -> bool {
+    (rel_pos.abs() - half).max(Vec3::ZERO).length_squared()
+        <= (reach + WORLD_LIGHT_CELL as f32).powi(2)
+}
+
+fn encode_world_light(
+    id: EntityId,
+    light: &engine_world::LightComponent,
+    rel_pos: Vec3,
+    rotation: glam::Quat,
+    tags: EntityTags,
+) -> GpuLight {
+    let aim_dir = (rotation * Vec3::NEG_Z).normalize_or_zero();
+    let (mut shape_params, range) = match light.kind {
+        LightKind::Directional {
+            angular_radius_deg,
+            sky_fraction,
+        } => ([angular_radius_deg, 0.0, sky_fraction, 0.0], 0.0),
+        LightKind::Point { range, radius } => ([radius, 0.0, 0.0, 0.0], range),
+        LightKind::Spot {
+            range,
+            inner_cone_deg,
+            outer_cone_deg,
+            radius,
+        } => (
+            [
+                radius,
+                inner_cone_deg.to_radians().cos(),
+                outer_cone_deg.to_radians().cos(),
+                0.0,
+            ],
+            range,
+        ),
+        LightKind::RectArea {
+            width,
+            height,
+            range,
+            two_sided,
+        } => (
+            [width, height, 0.0, if two_sided { 1.0 } else { 0.0 }],
+            range,
+        ),
+        LightKind::DiskArea {
+            radius,
+            range,
+            two_sided,
+        } => ([radius, 0.0, 0.0, if two_sided { 1.0 } else { 0.0 }], range),
+        LightKind::TubeArea {
+            length,
+            radius,
+            range,
+        } => ([radius, length, 0.0, 0.0], range),
+        LightKind::Hemisphere { ground_color } => (
+            [ground_color[0], ground_color[1], ground_color[2], 0.0],
+            0.0,
+        ),
+    };
+    // Integer flags in a float lane preserve the 64-byte light ABI:
+    // bit 0 = shape/two-sided, bit 1 = casts_shadows, bit 2 = movable.
+    if light.casts_shadows {
+        shape_params[3] += 2.0;
+    }
+    if tags.contains(EntityTags::MOVABLE) {
+        shape_params[3] += 4.0;
+    }
+    // Upper 21 exact integer bits (bits 3..23) are a stable proposal key.
+    // A collision can affect only proposal quality, never visibility or total energy.
+    let key =
+        (id.index.wrapping_mul(0x9e3779b9) ^ id.generation.wrapping_mul(0x85ebca6b)) & 0x1fffff;
+    shape_params[3] += (key << 3) as f32;
+    GpuLight {
+        pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, range],
+        dir_and_type: [
+            aim_dir.x,
+            aim_dir.y,
+            aim_dir.z,
+            light.kind.type_code() as f32,
+        ],
+        color_and_power: [
+            light.color[0],
+            light.color[1],
+            light.color[2],
+            light.intensity,
+        ],
+        shape_params,
+    }
+}
+
+type LocalLightEntry = (EntityId, GpuLight, f32, Option<(u32, f32)>);
+
+/// Inject transient dynamic point lights published via `SnapshotExtensions` (e.g., Niagara VFX bursts).
+fn collect_dynamic_lights(
+    extensions: &engine_render_api::SnapshotExtensions,
+    camera: &CameraSnapshot,
+    view: &ViewFrustum,
+    half: Vec3,
+    secondary: &mut Vec<GpuLight>,
+    local_lights: &mut Vec<LocalLightEntry>,
+) -> u32 {
+    let Some(dyn_lights) = extensions.get::<engine_render_api::DynamicLightPacket>() else {
+        return 0;
+    };
+    let mut added = 0u32;
+    for (vi, dl) in dyn_lights.0.iter().enumerate() {
+        if dl.intensity <= 0.0 || dl.range <= 0.0 {
+            continue;
+        }
+        let rel_pos = (DVec3::from_array(dl.position) - camera.world_pos).as_vec3();
+        let reach = dl.range;
+        let in_view = view.intersects(rel_pos, reach.max(0.1), LIGHT_GRID_FAR_METRES as f32);
+        let nearby = light_nearby(rel_pos, half, reach);
+        if !in_view && !nearby {
+            continue;
+        }
+        added += 1;
+        // Bit 2 (`4.0`) = `LIGHT_FLAG_MOVABLE` so VFX flashes never wipe static GI/Cache history.
+        let key = ((0x7F00_0000u32 ^ (vi as u32).wrapping_mul(0x9e37_79b9)) & 0x1fffff) << 3;
+        let gpu_l = GpuLight {
+            pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, reach],
+            dir_and_type: [
+                0.0,
+                -1.0,
+                0.0,
+                LightKind::Point {
+                    range: reach,
+                    radius: dl.radius,
+                }
+                .type_code() as f32,
+            ],
+            color_and_power: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
+            shape_params: [dl.radius.max(0.05), 0.0, 0.0, 4.0 + key as f32],
+        };
+        if nearby {
+            secondary.push(gpu_l);
+        }
+        if in_view {
+            let synth_id = EntityId::new(u32::MAX - 1024 - vi as u32, 1);
+            local_lights.push((
+                synth_id,
+                gpu_l,
+                2.0 * contribution(&gpu_l, rel_pos, reach),
+                None,
+            ));
+        }
+    }
+    added
+}
+
 impl ExtractionCache {
     pub(super) fn project_lights(
         &mut self,
@@ -25,9 +175,6 @@ impl ExtractionCache {
         secondary: &mut Vec<GpuLight>,
         history: &mut Vec<GpuLightHistory>,
     ) -> (Vec<GpuLight>, Vec<EntityId>, u32, [u32; 2]) {
-        use engine_render_api::layout::draw_flags::{
-            WORLD_LIGHT_CELL, WORLD_LIGHT_XZ, WORLD_LIGHT_Y,
-        };
         let half = Vec3::new(
             WORLD_LIGHT_XZ as f32,
             WORLD_LIGHT_Y as f32,
@@ -59,86 +206,11 @@ impl ExtractionCache {
             // Euclidean distance, before it can displace an on-screen lamp.
             let in_view =
                 infinite || view.intersects(rel_pos, reach.max(0.1), LIGHT_GRID_FAR_METRES as f32);
-            let nearby = !infinite
-                && (rel_pos.abs() - half).max(Vec3::ZERO).length_squared()
-                    <= (reach + WORLD_LIGHT_CELL as f32).powi(2);
+            let nearby = !infinite && light_nearby(rel_pos, half, reach);
             if !in_view && !nearby {
                 continue;
             }
-            let aim_dir = (rotation * Vec3::NEG_Z).normalize_or_zero();
-            let (mut shape_params, range) = match light.kind {
-                LightKind::Directional {
-                    angular_radius_deg,
-                    sky_fraction,
-                } => ([angular_radius_deg, 0.0, sky_fraction, 0.0], 0.0),
-                LightKind::Point { range, radius } => ([radius, 0.0, 0.0, 0.0], range),
-                LightKind::Spot {
-                    range,
-                    inner_cone_deg,
-                    outer_cone_deg,
-                    radius,
-                } => (
-                    [
-                        radius,
-                        inner_cone_deg.to_radians().cos(),
-                        outer_cone_deg.to_radians().cos(),
-                        0.0,
-                    ],
-                    range,
-                ),
-                LightKind::RectArea {
-                    width,
-                    height,
-                    range,
-                    two_sided,
-                } => (
-                    [width, height, 0.0, if two_sided { 1.0 } else { 0.0 }],
-                    range,
-                ),
-                LightKind::DiskArea {
-                    radius,
-                    range,
-                    two_sided,
-                } => ([radius, 0.0, 0.0, if two_sided { 1.0 } else { 0.0 }], range),
-                LightKind::TubeArea {
-                    length,
-                    radius,
-                    range,
-                } => ([radius, length, 0.0, 0.0], range),
-                LightKind::Hemisphere { ground_color } => (
-                    [ground_color[0], ground_color[1], ground_color[2], 0.0],
-                    0.0,
-                ),
-            };
-            // Integer flags in a float lane preserve the 64-byte light ABI:
-            // bit 0 = shape/two-sided, bit 1 = casts_shadows, bit 2 = movable.
-            if light.casts_shadows {
-                shape_params[3] += 2.0;
-            }
-            if tags.contains(engine_core::EntityTags::MOVABLE) {
-                shape_params[3] += 4.0;
-            }
-            // Upper 21 exact integer bits (bits 3..23) are a stable proposal key.
-            // A collision can affect only proposal quality, never visibility or total energy.
-            let key = (id.index.wrapping_mul(0x9e3779b9) ^ id.generation.wrapping_mul(0x85ebca6b))
-                & 0x1fffff;
-            shape_params[3] += (key << 3) as f32;
-            let gpu_l = GpuLight {
-                pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, range],
-                dir_and_type: [
-                    aim_dir.x,
-                    aim_dir.y,
-                    aim_dir.z,
-                    light.kind.type_code() as f32,
-                ],
-                color_and_power: [
-                    light.color[0],
-                    light.color[1],
-                    light.color[2],
-                    light.intensity,
-                ],
-                shape_params,
-            };
+            let gpu_l = encode_world_light(id, light, rel_pos, rotation, tags);
             if nearby {
                 secondary.push(gpu_l);
             }
@@ -162,54 +234,8 @@ impl ExtractionCache {
                 ));
             }
         }
-        // Inject transient dynamic point lights published via `SnapshotExtensions` (e.g., Niagara VFX bursts).
-        if let Some(dyn_lights) = extensions.get::<engine_render_api::DynamicLightPacket>() {
-            for (vi, dl) in dyn_lights.0.iter().enumerate() {
-                if dl.intensity <= 0.0 || dl.range <= 0.0 {
-                    continue;
-                }
-                let rel_pos = (DVec3::from_array(dl.position) - camera.world_pos).as_vec3();
-                let reach = dl.range;
-                let in_view =
-                    view.intersects(rel_pos, reach.max(0.1), LIGHT_GRID_FAR_METRES as f32);
-                let nearby = (rel_pos.abs() - half).max(Vec3::ZERO).length_squared()
-                    <= (reach + WORLD_LIGHT_CELL as f32).powi(2);
-                if !in_view && !nearby {
-                    continue;
-                }
-                candidates += 1;
-                // Bit 2 (`4.0`) = `LIGHT_FLAG_MOVABLE` so VFX flashes never wipe static GI/Cache history.
-                let key =
-                    ((0x7F00_0000u32 ^ (vi as u32).wrapping_mul(0x9e37_79b9)) & 0x1fffff) << 3;
-                let gpu_l = GpuLight {
-                    pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, reach],
-                    dir_and_type: [
-                        0.0,
-                        -1.0,
-                        0.0,
-                        LightKind::Point {
-                            range: reach,
-                            radius: dl.radius,
-                        }
-                        .type_code() as f32,
-                    ],
-                    color_and_power: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
-                    shape_params: [dl.radius.max(0.05), 0.0, 0.0, 4.0 + key as f32],
-                };
-                if nearby {
-                    secondary.push(gpu_l);
-                }
-                if in_view {
-                    let synth_id = EntityId::new(u32::MAX - 1024 - vi as u32, 1);
-                    local_lights.push((
-                        synth_id,
-                        gpu_l,
-                        2.0 * contribution(&gpu_l, rel_pos, reach),
-                        None,
-                    ));
-                }
-            }
-        }
+        candidates +=
+            collect_dynamic_lights(extensions, camera, view, half, secondary, &mut local_lights);
         if secondary.len() > MAX_LIGHTS as usize {
             let score = |l: &GpuLight| {
                 contribution(l, Vec3::from_slice(&l.pos_and_range), l.pos_and_range[3])

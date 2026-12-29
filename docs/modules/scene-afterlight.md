@@ -30,7 +30,12 @@ scenes/afterlight/
     ├── sky.rs               # 20.65h 蓝调入夜至深夜霓虹的动态昼夜大气与街灯曲线控制器 (带步长脏检查免稳态冗余写)
     ├── traffic/             # 绿波信号灯、无死锁路口冲突矩阵、Treiber IDM 跟驰、悬挂姿态与斑马线双缓冲位图 (mod.rs / board.rs / sim/{mod,spawn,step}.rs / tests.rs)
     ├── dispatch/            # 行人路径规划、社会力避障与 UAF 步态/翻越行为驱动 (mod.rs, route.rs, steering.rs, review.rs, tests.rs)
-    └── combat/              # 12 秒四幕双人武术动作状态机、武器插槽挂载、程序化战斗片段与 5 套战斗 Niagara 技能预设 (mod.rs / clips.rs / vfx_presets.rs)
+    └── combat/              # 12 秒四幕双人武术舞台与 5 套战斗 Niagara 技能预设
+        ├── mod.rs           # 竞技场碰撞、双战士与武器插槽装配及 VfxWorld/ECS 导演注册
+        ├── choreography.rs & director.rs # 共享时钟、双人动作状态机与 LateTransform 四幕粒子/闪电/刀光导演
+        ├── weapons.rs & clips.rs         # 等离子大剑网格生成与 30 fps 15 骨骼程序化战斗片段烘焙
+        └── vfx_presets.rs                # 5 套战斗 Niagara 技能预设入口与通用发射器辅助
+            └── strikes.rs & nova.rs & vortex.rs
 ```
 
 ---

@@ -17,10 +17,10 @@
 use super::{Inventory, library};
 use anyhow::{Context, Result};
 use engine_sim::authoring::{
-    AssetId, DrawDistance, EntitySpawnDesc, EntityTags as T, LightComponent, LightKind,
+    AssetId, DrawDistance, EntityId, EntitySpawnDesc, EntityTags as T, LightComponent, LightKind,
 };
 use engine_sim::scene::SceneBuilder;
-use glam::Vec3;
+use glam::{DVec3, Quat, Vec3};
 use std::sync::Arc;
 
 /// Distance between adjacent street junctions in Port Meridian (`streets.py`).
@@ -32,7 +32,7 @@ pub(super) const GRID_HALF: i32 = 4;
 const GRID_DIM: usize = (GRID_HALF * 2 + 1) as usize;
 
 /// Right-hand lane centerline offset from road center (matches `streets.py` painted arrows).
-pub(super) const LANE_OFFSET_M: f64 = 2.16;
+const LANE_OFFSET_M: f64 = 2.16;
 /// Vehicle stop-line distance before junction center (front bumper ~2.53 m ahead of origin).
 const STOP_LINE_DIST_M: f64 = 12.2;
 /// Crosswalk centerline distance from junction center (`streets.py` zebra stripes at ±7.22 m).
@@ -139,7 +139,7 @@ impl Dir {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SignalPhase {
+enum SignalPhase {
     Green,
     Yellow,
     Red,
@@ -175,7 +175,7 @@ fn signal_local_time(ix: i32, iz: i32, dir: Dir, time_s: f64) -> f64 {
 
 /// Evaluate coordinated green-wave traffic signal for vehicles travelling in `dir` at `(ix, iz)`.
 #[inline]
-pub(super) fn vehicle_signal(ix: i32, iz: i32, dir: Dir, time_s: f64) -> SignalPhase {
+fn vehicle_signal(ix: i32, iz: i32, dir: Dir, time_s: f64) -> SignalPhase {
     let local = signal_local_time(ix, iz, dir, time_s);
     if local < GREEN_DURATION_S {
         SignalPhase::Green
@@ -217,7 +217,7 @@ pub(super) fn pedestrian_can_start_crossing(
 /// Crucially, parallel opposing straight streams, right-hand curb turns on disjoint quadrants,
 /// and opposing right-shoulder left turns NEVER falsely block each other!
 #[inline]
-pub(super) fn paths_conflict(in_a: Dir, out_a: Dir, in_b: Dir, out_b: Dir) -> bool {
+fn paths_conflict(in_a: Dir, out_a: Dir, in_b: Dir, out_b: Dir) -> bool {
     // 1. Same entry lane or merging into the same exit lane always share physical road space.
     if in_a == in_b || out_a == out_b {
         return true;
@@ -257,6 +257,44 @@ use sim::{
     TrafficSimScratch, VehicleAgent, build_initial_segments, register_vehicle_assemblies,
     step_fleet, vehicle_quat,
 };
+
+fn spawn_vehicle_headlights(
+    builder: &mut SceneBuilder,
+    vehicle_idx: usize,
+    world_pos: DVec3,
+    rot: Quat,
+    info: &mut Inventory,
+) -> Result<Vec<(EntityId, Vec3, Quat)>> {
+    let mut lights = Vec::with_capacity(2);
+    for side in [-1.0f32, 1.0f32] {
+        let local_pos = Vec3::new(0.587 * side, 0.814, -2.565);
+        let local_dir = Vec3::new(0.0, -0.163, -0.987).normalize();
+        let local_rot = LightComponent::aiming_rotation(local_dir);
+        let l_desc = EntitySpawnDesc {
+            name: format!("TrafficHeadlight {vehicle_idx:03}"),
+            world_position: world_pos + (rot * local_pos).as_dvec3(),
+            rotation: rot * local_rot,
+            tags: T::LIGHT | T::SPATIALLY_LOADED | T::MOVABLE,
+            bounds_radius: 12.0,
+            light: Some(LightComponent {
+                kind: LightKind::Spot {
+                    range: 12.0,
+                    radius: 0.14,
+                    inner_cone_deg: 16.0,
+                    outer_cone_deg: 28.0,
+                },
+                color: [0.42, 0.82, 1.0],
+                intensity: 24.0,
+                casts_shadows: false,
+            }),
+            ..Default::default()
+        };
+        info.record(&l_desc, 0);
+        let lid = builder.world().spawn(l_desc)?;
+        lights.push((lid, local_pos, local_rot));
+    }
+    Ok(lights)
+}
 
 pub(super) fn install(
     builder: &mut SceneBuilder,
@@ -304,37 +342,12 @@ pub(super) fn install(
         let root = world.spawn(desc)?;
         world.insert_component(root, draw);
 
-        let mut lights = Vec::new();
-        if use_hero && hero_lights_spawned < HERO_LIGHT_VEHICLE_COUNT {
+        let lights = if use_hero && hero_lights_spawned < HERO_LIGHT_VEHICLE_COUNT {
             hero_lights_spawned += 1;
-            for side in [-1.0f32, 1.0f32] {
-                let local_pos = Vec3::new(0.587 * side, 0.814, -2.565);
-                let local_dir = Vec3::new(0.0, -0.163, -0.987).normalize();
-                let local_rot = LightComponent::aiming_rotation(local_dir);
-                let l_desc = EntitySpawnDesc {
-                    name: format!("TrafficHeadlight {i:03}"),
-                    world_position: world_pos + (rot * local_pos).as_dvec3(),
-                    rotation: rot * local_rot,
-                    tags: T::LIGHT | T::SPATIALLY_LOADED | T::MOVABLE,
-                    bounds_radius: 12.0,
-                    light: Some(LightComponent {
-                        kind: LightKind::Spot {
-                            range: 12.0,
-                            radius: 0.14,
-                            inner_cone_deg: 16.0,
-                            outer_cone_deg: 28.0,
-                        },
-                        color: [0.42, 0.82, 1.0],
-                        intensity: 24.0,
-                        casts_shadows: false,
-                    }),
-                    ..Default::default()
-                };
-                info.record(&l_desc, 0);
-                let lid = builder.world().spawn(l_desc)?;
-                lights.push((lid, local_pos, local_rot));
-            }
-        }
+            spawn_vehicle_headlights(builder, i, world_pos, rot, info)?
+        } else {
+            Vec::new()
+        };
 
         let last_chunk = (
             (world_pos.x / chunk_size).floor() as i32,

@@ -89,12 +89,7 @@ fn secondary_light_selection_preserves_flux_over_a_sampled_tail() -> Result<()> 
             };
             let lamp = LightComponent::point(color, 200. / count as f32, 4., 0.1)
                 .with_casts_shadows(shadowed);
-            previous.push(e.world.spawn(EntitySpawnDesc {
-                tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
-                world_position: cam.world_pos - DVec3::Z * 4.2,
-                light: Some(lamp),
-                ..Default::default()
-            })?);
+            previous.push(spawn_light(&mut e, cam.world_pos - DVec3::Z * 4.2, lamp)?);
         }
         let mut rgb = [0.; 3];
         let mut work = [0u64; 5];

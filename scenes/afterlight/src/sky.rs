@@ -23,7 +23,7 @@ fn sample(hour: f32) -> CelestialFrame {
     }
 }
 
-pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
+pub(crate) fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
     // Coastal horizon haze, physical aerial perspective, and advected cloud deck.
     let atmo = &mut builder.render_config().atmosphere;
     atmo.aerial_and_airglow = [0.26, 0.42, 0.83, 0.49];
@@ -59,25 +59,15 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
                 return;
             };
             let h = cel.true_sun_dir.y;
-            let key = if h >= 0. {
-                cel.true_sun_dir
+            let (key, color, peak) = if h >= 0. {
+                (cel.true_sun_dir, [1., 0.74, 0.55], 2.7)
             } else {
-                cel.true_moon_dir
+                (cel.true_moon_dir, [0.41, 0.62, 1.], 0.46)
             };
-            let color = if h >= 0. {
-                [1., 0.74, 0.55]
-            } else {
-                [0.41, 0.62, 1.]
-            };
-            let power = if h >= 0. {
-                let horizon = (h / 0.08).clamp(0., 1.);
-                let fade = horizon * horizon * (3. - 2. * horizon);
-                2.7 * h.max(0.08).sqrt() * fade
-            } else {
-                let horizon = (-h / 0.08).clamp(0., 1.);
-                let fade = horizon * horizon * (3. - 2. * horizon);
-                0.46 * (-h).max(0.08).sqrt() * fade
-            };
+            let elev = h.abs();
+            let horizon = (elev / 0.08).clamp(0., 1.);
+            let fade = horizon * horizon * (3. - 2. * horizon);
+            let power = peak * elev.max(0.08).sqrt() * fade;
             let state_bits = (
                 [key.x.to_bits(), key.y.to_bits(), key.z.to_bits()],
                 power.to_bits(),

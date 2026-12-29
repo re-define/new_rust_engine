@@ -35,56 +35,6 @@ fn collect_impacts(
     }
 }
 
-#[test]
-fn only_incoming_hits_reach_the_actor_through_bone_contacts() -> Result<()> {
-    let mut world = World::new(Default::default(), 2)?;
-    let actor = world.spawn(Default::default())?;
-    let arm = world.spawn(Default::default())?;
-    let floor = world.spawn(Default::default())?;
-    let other = world.spawn(Default::default())?;
-    world.insert_component(
-        arm,
-        crate::BoneCollider {
-            owner: actor,
-            joint: 1,
-            weight: 1.,
-            stiffness: 0.,
-            damping: 0.,
-        },
-    );
-    let mut mover = MoverComponent::new(actor, DVec3::ZERO, Quat::IDENTITY);
-    mover.state.support = Some(floor);
-    world.insert_component(actor, mover);
-    let contact = |a, b, speeds| engine_physics::ContactEvent {
-        substep: 1,
-        entity_a: a,
-        entity_b: b,
-        point: DVec3::ZERO,
-        normal: Vec3::Y,
-        normal_speeds: speeds,
-        impulse: 8.,
-    };
-    let mut impacts = HashMap::new();
-    collect_impacts(
-        &world,
-        &[
-            contact(arm, actor, [3., 3.]),   // same owner
-            contact(arm, other, [6., 0.]),   // arm hits a static rail
-            contact(floor, actor, [4., 2.]), // landing on a rising platform
-            contact(other, arm, [0., 0.]),   // sustained load
-            contact(arm, other, [-3., 3.]),  // co-moving
-        ],
-        &mut impacts,
-    );
-    assert!(!impacts.contains_key(&actor));
-    for hit in [contact(other, arm, [4., 0.]), contact(arm, other, [0., 4.])] {
-        collect_impacts(&world, &[hit], &mut impacts);
-        assert_eq!(impacts[&actor].peak(), 8.);
-        assert_eq!(impacts.len(), 1);
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 pub(super) struct QueryCursor {
     targets: usize,
@@ -217,6 +167,61 @@ impl SimRuntime {
                     .insert(sample.entity, (sample.position, sample.rotation));
             }
             self.single_step_consumed = true;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_incoming_hits_reach_the_actor_through_bone_contacts() -> Result<()> {
+        let mut world = World::new(Default::default(), 2)?;
+        let actor = world.spawn(Default::default())?;
+        let arm = world.spawn(Default::default())?;
+        let floor = world.spawn(Default::default())?;
+        let other = world.spawn(Default::default())?;
+        world.insert_component(
+            arm,
+            crate::BoneCollider {
+                owner: actor,
+                joint: 1,
+                weight: 1.,
+                stiffness: 0.,
+                damping: 0.,
+            },
+        );
+        let mut mover = MoverComponent::new(actor, DVec3::ZERO, Quat::IDENTITY);
+        mover.state.support = Some(floor);
+        world.insert_component(actor, mover);
+        let contact = |a, b, speeds| engine_physics::ContactEvent {
+            substep: 1,
+            entity_a: a,
+            entity_b: b,
+            point: DVec3::ZERO,
+            normal: Vec3::Y,
+            normal_speeds: speeds,
+            impulse: 8.,
+        };
+        let mut impacts = HashMap::new();
+        collect_impacts(
+            &world,
+            &[
+                contact(arm, actor, [3., 3.]),   // same owner
+                contact(arm, other, [6., 0.]),   // arm hits a static rail
+                contact(floor, actor, [4., 2.]), // landing on a rising platform
+                contact(other, arm, [0., 0.]),   // sustained load
+                contact(arm, other, [-3., 3.]),  // co-moving
+            ],
+            &mut impacts,
+        );
+        assert!(!impacts.contains_key(&actor));
+        for hit in [contact(other, arm, [4., 0.]), contact(arm, other, [0., 4.])] {
+            collect_impacts(&world, &[hit], &mut impacts);
+            assert_eq!(impacts[&actor].peak(), 8.);
+            assert_eq!(impacts.len(), 1);
         }
         Ok(())
     }

@@ -20,8 +20,8 @@ use engine_world::{ChunkBlueprint, World};
 use manifest::ExternalChunk;
 pub use project::{
     LoadedProjectAsset, ProjectAssetBindings, SceneAssetEntry, SceneAssetKind, ScenePlacement,
-    classify_asset_origin, copy_asset_into_project, create_new_project, infer_asset_id,
-    load_declared_asset, normalize_manifest_path, register_project_builder, resolve_asset_path,
+    copy_asset_into_project, create_new_project, infer_asset_id, load_declared_asset,
+    normalize_manifest_path, register_project_builder, resolve_asset_path,
 };
 pub(crate) use project::{canonicalize_base, classify_asset_origin_with_base};
 pub use registry::{ScenePackage, SceneRegistry};

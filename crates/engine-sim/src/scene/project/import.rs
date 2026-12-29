@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -109,7 +109,6 @@ fn copy_gltf(src: &Path, dst: &Path) -> Result<()> {
             &mut fs::File::create_new(output)?,
         )?;
     }
-    use io::Write;
     fs::File::create_new(dst.join(src.file_name().unwrap()))?.write_all(&bytes)?;
     Ok(())
 }

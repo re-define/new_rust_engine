@@ -62,16 +62,23 @@ crates/engine-ui/src/
 ├── viewport.rs                     原生表面与布局
 ├── studio.rs                       主窗口、面板注册、遥测轮询与生命周期
 └── studio/
+    ├── widgets.rs                  共享卡片、徽章、滚动容器与色板
     ├── console/
     │   ├── mod.rs                  焦点、快捷键、输出与界面
     │   ├── command.rs              命令解析、类型化分派与统计格式
     │   └── editor.rs               单行编辑、历史和草稿
     ├── scenes_assets/
     │   ├── mod.rs                  文件对话框和工程操作
-    │   └── sections.rs             目录、筛选与资产行
+    │   ├── project.rs              工程信息、切换确认与发现场景列表
+    │   └── catalog.rs              资产筛选、统计与目录行
     ├── preview.rs                  异步开窗、项目代次与回执
-    ├── preview_window.rs           独立资产预览
-    ├── partition.rs                分区地图和实体检视
+    ├── preview_window/
+    │   ├── mod.rs                  预览相机、交互输入与帧同步
+    │   └── render.rs               标题栏、工具条、画布与元数据页脚
+    ├── partition/
+    │   ├── mod.rs                  筛选栏、模式切换与面板组装
+    │   ├── map.rs                  二维分区地图与列表视图
+    │   └── inspector.rs            区块实体检视与选中资产入口
     ├── controls.rs                 状态与控制
     ├── environment.rs              环境和调试视图
     ├── gpu.rs                      GPU 采样与显存

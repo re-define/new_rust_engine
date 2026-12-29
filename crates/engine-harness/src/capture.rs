@@ -182,22 +182,7 @@ pub fn run_video_capture(
     let mut streaming = stream_report_path
         .map(|path| stream_report::Report::start(path, &engine.world))
         .transpose()?;
-    let mut total_gt = 0.0f32;
-    let mut total_rt = 0.0f32;
-    let mut total_rhi = 0.0f32;
-    let mut total_tris = 0u64;
-    let mut total_migrations = 0u64;
-    let mut total_chunks_loaded = 0u64;
-    let mut total_chunks_unloaded = 0u64;
-    let mut total_contacts = 0u64;
-    let mut prev_luma: Option<f64> = None;
-    let mut prev_dark_pct: Option<f64> = None;
-    let mut max_luma_jump = 0.0f64;
-    let mut max_luma_jump_frame = 0u32;
-    let mut max_dark_jump = 0.0f64;
-    let mut max_dark_jump_frame = 0u32;
-    let mut luma_spikes = 0u32;
-    let mut sum_luma_delta = 0.0f64;
+    let mut stats = CaptureStats::default();
     let t_rec = Instant::now();
 
     for f in 0..total_frames {
@@ -220,54 +205,11 @@ pub fn run_video_capture(
             offset,
         );
         let lens = streaming.as_ref().map(|_| cam.clone());
-        let outcome = engine.step_frame(cam, input, true, None, cel.phase)?;
+        let mut outcome = engine.step_frame(cam, input, true, None, cel.phase)?;
+        let rgba = outcome.rgba8.take().expect("readback RGBA8 frame");
+        let st = engine.world.last_streaming_stats;
+        let (mean_luma, dark_frac) = stats.record_frame(f, &outcome, st, &rgba);
 
-        total_gt += outcome.gt_ms;
-        total_rt += outcome.metrics.rt_ms;
-        total_rhi += outcome.metrics.rhi.last_submit_ms;
-        total_tris += outcome.metrics.gpu_stream.candidate_triangles.total();
-        total_contacts += outcome.contacts_this_frame as u64;
-        total_migrations += engine.world.last_streaming_stats.migrations_this_frame as u64;
-        total_chunks_loaded += engine.world.last_streaming_stats.chunks_loaded_this_frame as u64;
-        total_chunks_unloaded +=
-            engine.world.last_streaming_stats.chunks_unloaded_this_frame as u64;
-
-        let rgba = outcome.rgba8.expect("readback RGBA8 frame");
-
-        // Screen brightness and dark pixel share include changes in framing.
-        let mut luma_sum = 0.0f64;
-        let mut dark_count = 0u64;
-        let mut samples = 0u64;
-        for px in rgba.as_chunks::<4>().0.iter().step_by(17) {
-            let y = luma(px);
-            luma_sum += y;
-            if y < 64.0 {
-                dark_count += 1;
-            }
-            samples += 1;
-        }
-        let mean_luma = luma_sum / samples.max(1) as f64;
-        let dark_frac = (dark_count as f64 * 100.0) / samples.max(1) as f64;
-        if let (Some(pl), Some(pd)) = (prev_luma, prev_dark_pct) {
-            let dl = (mean_luma - pl).abs();
-            let dd = (dark_frac - pd).abs();
-            sum_luma_delta += dl;
-            if dl > max_luma_jump {
-                max_luma_jump = dl;
-                max_luma_jump_frame = f;
-            }
-            if dd > max_dark_jump {
-                max_dark_jump = dd;
-                max_dark_jump_frame = f;
-            }
-            if dl > 2.5 || dd > 1.8 {
-                luma_spikes += 1;
-                println!(
-                    "  [TEMPORAL WARN] Frame {:4}: dLuma={:.2} ({:.1}->{:.1}), dDarkFrac={:.2}% ({:.1}%->{:.1}%)",
-                    f, dl, pl, mean_luma, dd, pd, dark_frac
-                );
-            }
-        }
         if let (Some(report), Some(cam)) = (&mut streaming, lens) {
             let view = stream_report::View::rendered(&cam, outcome.rendered_view);
             anyhow::ensure!(
@@ -289,43 +231,21 @@ pub fn run_video_capture(
                 }),
             )?;
         }
-        prev_luma = Some(mean_luma);
-        prev_dark_pct = Some(dark_frac);
 
         recorder.push_rgba8_frame(&rgba)?;
 
         // Save 7 representative keyframe PNGs across the tour for visual QA
         if let Some(dir) = keyframes_dir {
             let shot_step = (total_frames / 6).max(1);
-            if f % shot_step == 0 || f + 1 == total_frames {
+            if f.is_multiple_of(shot_step) || f + 1 == total_frames {
                 let img =
                     image::RgbaImage::from_raw(width, height, rgba).expect("valid RGBA image");
                 img.save(dir.join(format!("shot_{:04}.png", f)))?;
             }
         }
 
-        if f % 45 == 0 || f + 1 == total_frames {
-            let st = engine.world.last_streaming_stats;
-            println!(
-                "Frame {:4}/{:4} ({:5.1}%) | {:05.2}h ({:<12}) | GT {:4.1} RT {:4.1} RHI {:4.1}ms | {:.2}M candidate tris | Cells A:{} L:{} U:{} | FastGeo {}p/{}c/{}i | Ent {} (Wind:{})",
-                f + 1,
-                total_frames,
-                progress * 100.0,
-                cel.hour,
-                cel.phase,
-                outcome.gt_ms,
-                outcome.metrics.rt_ms,
-                outcome.metrics.rhi.last_submit_ms,
-                outcome.metrics.gpu_stream.candidate_triangles.total() as f64 / 1e6,
-                st.activated_chunks,
-                st.loaded_chunks,
-                st.unloaded_blueprints,
-                st.fast_geo_pages,
-                st.fast_geo_clusters,
-                st.fast_geo_instances,
-                st.total_entities,
-                outcome.metrics.skeletal_foliage_entities,
-            );
+        if f.is_multiple_of(45) || f + 1 == total_frames {
+            print_video_progress(f, total_frames, progress, &cel, &outcome, st);
         }
     }
 
@@ -334,7 +254,6 @@ pub fn run_video_capture(
     }
     let (encoded_frames, mp4_bytes) = recorder.finish()?;
     let wall_s = t_rec.elapsed().as_secs_f32();
-    let n = total_frames as f32;
     println!("=== Capture Complete ===");
     let time = engine.frame_time();
     println!(
@@ -349,25 +268,144 @@ pub fn run_video_capture(
         fps,
         wall_s
     );
-    println!(
-        "Avg Timings: GT {:.2} ms | RT {:.2} ms | RHI {:.2} ms | Avg {:.2}M candidate tris/frame",
-        total_gt / n,
-        total_rt / n,
-        total_rhi / n,
-        (total_tris as f64 / n as f64) / 1e6
-    );
-    println!(
-        "Live World Activity: {} Cross-Chunk Migrations | {} Chunk Upgrades / {} Downgrades | {} Physics Contacts",
-        total_migrations, total_chunks_loaded, total_chunks_unloaded, total_contacts
-    );
-    println!(
-        "Temporal Stability : Avg dLuma {:.3}/255 | Max dLuma {:.2}/255 (f={}) | Max dDarkFrac {:.2}% (f={}) | Spikes: {}",
-        sum_luma_delta / (total_frames.saturating_sub(1).max(1) as f64),
-        max_luma_jump,
-        max_luma_jump_frame,
-        max_dark_jump,
-        max_dark_jump_frame,
-        luma_spikes
-    );
+    stats.print_summary(total_frames);
     Ok(())
+}
+
+/// Screen brightness and dark pixel share (includes changes in framing).
+fn sample_frame_luma(rgba: &[u8]) -> (f64, f64) {
+    let mut luma_sum = 0.0f64;
+    let mut dark_count = 0u64;
+    let mut samples = 0u64;
+    for px in rgba.as_chunks::<4>().0.iter().step_by(17) {
+        let y = luma(px);
+        luma_sum += y;
+        if y < 64.0 {
+            dark_count += 1;
+        }
+        samples += 1;
+    }
+    let denom = samples.max(1) as f64;
+    (luma_sum / denom, (dark_count as f64 * 100.0) / denom)
+}
+
+#[derive(Default)]
+struct CaptureStats {
+    total_gt: f32,
+    total_rt: f32,
+    total_rhi: f32,
+    total_tris: u64,
+    total_migrations: u64,
+    total_chunks_loaded: u64,
+    total_chunks_unloaded: u64,
+    total_contacts: u64,
+    prev_luma: Option<f64>,
+    prev_dark_pct: Option<f64>,
+    max_luma_jump: f64,
+    max_luma_jump_frame: u32,
+    max_dark_jump: f64,
+    max_dark_jump_frame: u32,
+    luma_spikes: u32,
+    sum_luma_delta: f64,
+}
+
+impl CaptureStats {
+    fn record_frame(
+        &mut self,
+        frame: u32,
+        outcome: &FrameOutcome,
+        st: engine_world::StreamingStats,
+        rgba: &[u8],
+    ) -> (f64, f64) {
+        self.total_gt += outcome.gt_ms;
+        self.total_rt += outcome.metrics.rt_ms;
+        self.total_rhi += outcome.metrics.rhi.last_submit_ms;
+        self.total_tris += outcome.metrics.gpu_stream.candidate_triangles.total();
+        self.total_contacts += outcome.contacts_this_frame as u64;
+        self.total_migrations += st.migrations_this_frame as u64;
+        self.total_chunks_loaded += st.chunks_loaded_this_frame as u64;
+        self.total_chunks_unloaded += st.chunks_unloaded_this_frame as u64;
+
+        let (mean_luma, dark_frac) = sample_frame_luma(rgba);
+        if let (Some(pl), Some(pd)) = (self.prev_luma, self.prev_dark_pct) {
+            let dl = (mean_luma - pl).abs();
+            let dd = (dark_frac - pd).abs();
+            self.sum_luma_delta += dl;
+            if dl > self.max_luma_jump {
+                self.max_luma_jump = dl;
+                self.max_luma_jump_frame = frame;
+            }
+            if dd > self.max_dark_jump {
+                self.max_dark_jump = dd;
+                self.max_dark_jump_frame = frame;
+            }
+            if dl > 2.5 || dd > 1.8 {
+                self.luma_spikes += 1;
+                println!(
+                    "  [TEMPORAL WARN] Frame {:4}: dLuma={:.2} ({:.1}->{:.1}), dDarkFrac={:.2}% ({:.1}%->{:.1}%)",
+                    frame, dl, pl, mean_luma, dd, pd, dark_frac
+                );
+            }
+        }
+        self.prev_luma = Some(mean_luma);
+        self.prev_dark_pct = Some(dark_frac);
+        (mean_luma, dark_frac)
+    }
+
+    fn print_summary(&self, total_frames: u32) {
+        let n = total_frames as f32;
+        println!(
+            "Avg Timings: GT {:.2} ms | RT {:.2} ms | RHI {:.2} ms | Avg {:.2}M candidate tris/frame",
+            self.total_gt / n,
+            self.total_rt / n,
+            self.total_rhi / n,
+            (self.total_tris as f64 / n as f64) / 1e6
+        );
+        println!(
+            "Live World Activity: {} Cross-Chunk Migrations | {} Chunk Upgrades / {} Downgrades | {} Physics Contacts",
+            self.total_migrations,
+            self.total_chunks_loaded,
+            self.total_chunks_unloaded,
+            self.total_contacts
+        );
+        println!(
+            "Temporal Stability : Avg dLuma {:.3}/255 | Max dLuma {:.2}/255 (f={}) | Max dDarkFrac {:.2}% (f={}) | Spikes: {}",
+            self.sum_luma_delta / (total_frames.saturating_sub(1).max(1) as f64),
+            self.max_luma_jump,
+            self.max_luma_jump_frame,
+            self.max_dark_jump,
+            self.max_dark_jump_frame,
+            self.luma_spikes
+        );
+    }
+}
+
+fn print_video_progress(
+    frame: u32,
+    total_frames: u32,
+    progress: f32,
+    cel: &engine_runtime::scene::CelestialFrame,
+    outcome: &FrameOutcome,
+    st: engine_world::StreamingStats,
+) {
+    println!(
+        "Frame {:4}/{:4} ({:5.1}%) | {:05.2}h ({:<12}) | GT {:4.1} RT {:4.1} RHI {:4.1}ms | {:.2}M candidate tris | Cells A:{} L:{} U:{} | FastGeo {}p/{}c/{}i | Ent {} (Wind:{})",
+        frame + 1,
+        total_frames,
+        progress * 100.0,
+        cel.hour,
+        cel.phase,
+        outcome.gt_ms,
+        outcome.metrics.rt_ms,
+        outcome.metrics.rhi.last_submit_ms,
+        outcome.metrics.gpu_stream.candidate_triangles.total() as f64 / 1e6,
+        st.activated_chunks,
+        st.loaded_chunks,
+        st.unloaded_blueprints,
+        st.fast_geo_pages,
+        st.fast_geo_clusters,
+        st.fast_geo_instances,
+        st.total_entities,
+        outcome.metrics.skeletal_foliage_entities,
+    );
 }

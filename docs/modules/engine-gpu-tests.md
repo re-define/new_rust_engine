@@ -31,9 +31,9 @@
 | [动画与移动](../../crates/engine-gpu-tests/tests/gpu_suite/dispatch.rs) | 对正在行走且完整着地锁定的脚比较显示姿态和世界锚点，水平漂移须小于 4 mm。混合图时钟按本帧实际求值次数及各角色使用的时钟独立核对。 |
 | [光学夹具](../../crates/engine-gpu-tests/tests/gpu_suite/optics.rs) | Afterlight 安装后恢复测试显式指定的天气、粒子和散布选项。固定曝光下比较晴天、阴天、恢复晴天的接收面和太阳盘。恢复值每色通道与初值相差至多 1 级。 |
 | [白天市场的 VSM 投影](../../crates/engine-gpu-tests/tests/gpu_suite/optics/daylight.rs) | Afterlight 首机位，1280×720、13.5 点、晴天、默认 NPC 数量。固定模拟并关闭局部光阴影，依次启用 VSM、关闭主阴影、恢复 VSM。每次等待流送收敛和完整抖动周期后，比较最终 RGBA8 画面。两次启用 VSM 都使亮度下降超过 16 级的像素，在右侧树冠和路缘的占比分别须高于 60% 和 30%。前景路面的亮度变化和各测区的恢复误差均须低于 3 级。 |
-| [屏外反射与 TAA](../../crates/engine-gpu-tests/tests/gpu_suite/optics.rs) | 先验证屏外黑墙遮住镜中天空，再固定镜面，逐帧推进 Halton 抖动。中心 40×40 像素的红通道均值在红色发光墙出现时须比未命中时高出 90 级以上。移走墙和移回墙后的第一帧，与未命中和稳定反射各自的参考值相差均须小于 6 级。再换成黑色非金属接收面，默认混合反射的红通道均值须比纯屏幕路径高出 60 级以上，覆盖 BRDF 分类绑定及屏外补查。 |
-| [光追夹具](../../crates/engine-gpu-tests/tests/gpu_suite/optics/ray_fixture.rs)与[反射测试](../../crates/engine-gpu-tests/tests/gpu_suite/optics.rs) | 用隔离几何验证屏外非投影物体的材质路径。风场反射分别运行 `Auto`、`KhrTlas` 与 `StandardKhr`。自动和 KHR 顶层后端在支持 NV 簇的硬件上验证近场变形，标准 KHR 验证静态三角形。三个后端均验证超出 22 m 以及显式传统几何时实例仍可见。`Auto` 场景还验证热切换到 `StandardKhr` 时上传前拒绝，恢复 `Auto` 后原场景继续出帧。 |
-| [光照依赖](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights.rs) | 按启用的缓存组合检查节点与读写边。方向缓存和辐照度场在 `DecodeHits` 读取 `DiffuseExitance`，几何追踪阶段不读取该信号。各消费者都不能以 `RawDirect` 代替它。 |
+| [屏外反射与 TAA](../../crates/engine-gpu-tests/tests/gpu_suite/optics/reflections.rs) | 先验证屏外黑墙遮住镜中天空，再固定镜面，逐帧推进 Halton 抖动。中心 40×40 像素的红通道均值在红色发光墙出现时须比未命中时高出 90 级以上。移走墙和移回墙后的第一帧，与未命中和稳定反射各自的参考值相差均须小于 6 级。再换成黑色非金属接收面，默认混合反射的红通道均值须比纯屏幕路径高出 60 级以上，覆盖 BRDF 分类绑定及屏外补查。 |
+| [光追夹具](../../crates/engine-gpu-tests/tests/gpu_suite/optics/ray_fixture.rs)与[反射测试](../../crates/engine-gpu-tests/tests/gpu_suite/optics/reflections.rs) | 用隔离几何验证屏外非投影物体的材质路径。风场反射分别运行 `Auto`、`KhrTlas` 与 `StandardKhr`。自动和 KHR 顶层后端在支持 NV 簇的硬件上验证近场变形，标准 KHR 验证静态三角形。三个后端均验证超出 22 m 以及显式传统几何时实例仍可见。`Auto` 场景还验证热切换到 `StandardKhr` 时上传前拒绝，恢复 `Auto` 后原场景继续出帧。 |
+| [光照依赖](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/graph.rs) | 按启用的缓存组合检查节点与读写边。方向缓存和辐照度场在 `DecodeHits` 读取 `DiffuseExitance`，几何追踪阶段不读取该信号。各消费者都不能以 `RawDirect` 代替它。 |
 | 几何、阴影与特效帧常量 | 两个光照用例共用 `assert_frame_reads`，在真机捕获图中核对非裁剪节点对 `camera_buf`、`atmosphere_buf` 与 `vsm_frame_buf` 的正反向断言。捕获到 `DagBlasSelectClusters` 或 `DeformSelectClusters` 时，核对其读取包含地址表的 `camera_buf`。覆盖索引与簇剔除、软硬光栅和细分，逐次核实两遍 Hi-Z 仅在最后一次派发读取相机。检查页分配读到已命名的 `vsm_wanted_buf`，以及 PCG 散布、粒子累加、合成和混合反射命中着色是否按条件执行。 |
 | [市场湿地](../../crates/engine-gpu-tests/tests/gpu_suite/optics/market.rs) | 流送稳定后，在固定时钟、交互时钟和反射重采样场景各采 224 帧。近处反射和邻砖的蓝通道均值差须大于 15，各区域逐像素标准差均值须低于 1.45，并检查反向突变次数及历史复用。 |
 | [HUD](../../crates/engine-gpu-tests/tests/gpu_suite/optics/hud.rs) | 先确认空列表不录制，再逐帧切换诊断层并保留提取器的共享图元列表。用 321×185 输出验证 `DebugViewPass` 先于 `HudComposite`、字形第 34 位和右下角透明混合。 |
@@ -54,19 +54,24 @@ crates/engine-gpu-tests/
     ├── gpu_suite.rs                   # 顶层集成测试入口
     └── gpu_suite/
         ├── packages.rs                # 离屏与 Win32 共用的 StudioRun、场景路径和时钟控制
-        ├── memory_and_shadows.rs      # 显存预算压测、资源验证零故障与双后端阴影一致性契约
+        ├── memory_and_shadows.rs & memory_and_shadows/ # 显存预算压测与资源验证零故障
+        │   └── shadows.rs & surfaces.rs                # VSM 队列重试/静态缓存、无 TAA GI 历史与热切表面
         ├── afterlight_world.rs        # Afterlight 都市流式、车流/行人模拟与大世界回读契约
         ├── blocks.rs                  # 静态块切分、HLOD 交叉淡入与可见性打包契约
         ├── continuity.rs              # 视角旋转/推进、流式切页与画面连续性测试
         ├── dispatch.rs                # Afterlight 主角运动、足锁漂移与混合动画时钟
         ├── ndag.rs                    # .ndag v13 按需页流式、FixupChunk 水密割集与像素误差审计测试
-        └── optics.rs & optics/        # 受控光学夹具、反射、透射、曝光与云遮蔽
-            ├── daylight.rs             # 白天市场的方向光阴影覆盖、对照与恢复
-            ├── filtering.rs            # 降噪与屏外材质路径
-            ├── hud.rs                  # 共享图元、调试视图顺序与像素回读
-            ├── ray_fixture.rs          # 隔离 TLAS 与变形姿态计数的最小场景
-            ├── lights.rs & lights/     # 直接光、GI 消费者与可见性 (indirect.rs、visibility.rs)
-            ├── market.rs               # 移动人群下的静止湿地反射
+        └── optics.rs & optics/        # 受控光学夹具、材质程序、曝光、透射与云遮蔽
+            ├── daylight.rs            # 白天市场的方向光阴影覆盖、对照与恢复
+            ├── filtering.rs           # 降噪与屏外材质路径
+            ├── gi.rs                  # 屏外发光反弹、运动历史、辐照度场与近场遮挡
+            ├── hud.rs                 # 共享图元、调试视图顺序与像素回读
+            ├── ray_fixture.rs         # 隔离 TLAS 与变形姿态计数的最小场景
+            ├── reflections.rs         # 屏外反射、TAA 响应、风场 TLAS 姿态与细条抖动
+            ├── rvt.rs                 # RVT 调色矩阵、动态积雪与脚印烘焙读取声明
+            ├── lights.rs & lights/    # 直接光、MegaLights 与采样器对比
+            │   └── graph.rs & indirect.rs & visibility.rs # RDG 帧读取/缓存依赖、间接光与区域阴影可见性
+            ├── market.rs              # 移动人群下的静止湿地反射
             └── reconstruction.rs & reconstruction/present.rs # 重构、降级和 Win32 呈现
 ```
 

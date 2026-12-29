@@ -41,6 +41,32 @@ mod gpu_suite {
         Ok(entity)
     }
 
+    /// Build a standalone camera for synthetic scenes without a scene package.
+    pub(crate) fn standalone_camera(
+        [width, height]: [u32; 2],
+        world_pos: glam::DVec3,
+        target: glam::DVec3,
+        hour_of_day: f32,
+        sun: glam::Vec3,
+    ) -> engine_render_core::CameraSnapshot {
+        let sun = sun.normalize();
+        engine_render_core::CameraSnapshot {
+            world_pos,
+            target,
+            fov_y_rad: 1.,
+            near: 0.1,
+            aspect: width as f32 / height as f32,
+            width,
+            height,
+            hour_of_day,
+            sun_toward_sky: sun,
+            moon_toward_sky: -sun,
+            wind_strength: 0.,
+            exposure_ev: 0.,
+            jitter_ndc: [0.; 2],
+        }
+    }
+
     mod afterlight_world;
     mod blocks;
     mod continuity;

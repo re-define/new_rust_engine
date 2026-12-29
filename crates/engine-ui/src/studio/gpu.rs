@@ -2,7 +2,7 @@ use super::{PanelId, StudioView, UiCommand, mib};
 use engine_telemetry::{
     GpuFrame, GpuProfileMode, GpuQueue, MemoryClass, MemoryPressure, RenderMemoryStats,
 };
-use gpui::{Context, IntoElement, div, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, Div, IntoElement, Stateful, div, prelude::*, px, rgb, uniform_list};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -27,6 +27,108 @@ fn ms(v: Option<f64>) -> String {
         .unwrap_or_else(|| "N/A".into())
 }
 
+fn gpu_button(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .rounded(px(4.))
+        .bg(rgb(0x243247))
+        .px(px(7.))
+        .py(px(4.))
+        .hover(|s| s.bg(rgb(0x344863)))
+}
+
+fn collect_pass_rows(
+    frame: &GpuFrame,
+    queue: Option<GpuQueue>,
+    submission_order: bool,
+) -> (Vec<(usize, usize)>, f64) {
+    let mut rows = Vec::new();
+    let mut max_ms = 1e-6f64;
+    for (b, batch) in frame.batches.iter().enumerate() {
+        if queue.is_some_and(|q| q != batch.queue) {
+            continue;
+        }
+        for (i, pass) in batch.passes.iter().enumerate() {
+            rows.push((b, i));
+            max_ms = max_ms.max(pass.gpu_ms.unwrap_or_default());
+        }
+    }
+    if !submission_order {
+        let cost = |&(b, i): &(usize, usize)| frame.batches[b].passes[i].gpu_ms.unwrap_or(-1.);
+        rows.sort_by(|a, b| cost(b).total_cmp(&cost(a)));
+    }
+    (rows, max_ms)
+}
+
+fn gpu_pass_list(frame: Arc<GpuFrame>, rows: Vec<(usize, usize)>, max_ms: f64) -> impl IntoElement {
+    uniform_list("gpu-pass-list", rows.len(), move |range, _, _| {
+        range
+            .map(|n| {
+                let (b, i) = rows[n];
+                let batch = &frame.batches[b];
+                let pass = &batch.passes[i];
+                let (label, color) = style(batch.queue);
+                let id = batch
+                    .index
+                    .map_or_else(|| "DMA".to_string(), |v| format!("B{v}"));
+                let waits = if batch.waits.is_empty() {
+                    String::new()
+                } else {
+                    format!("  waits {:?}", batch.waits)
+                };
+                let width = (pass.gpu_ms.unwrap_or(0.) / max_ms) as f32 * 328.;
+                div()
+                    .h(px(48.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .px(px(6.))
+                    .bg(rgb(if n.is_multiple_of(2) {
+                        0x101720
+                    } else {
+                        0x151e2a
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0xe2e8f0))
+                                    .child(pass.name.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(color))
+                                    .child(ms(pass.gpu_ms)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(10.))
+                            .text_color(rgb(0x9bafc6))
+                            .child(format!("{label}   {id}.{i}   {}{waits}", pass.kind))
+                            .child(format!("+{}", ms(pass.start_ms))),
+                    )
+                    .child(div().h(px(2.)).mt(px(3.)).w(px(width)).bg(rgb(color)))
+            })
+            .collect::<Vec<_>>()
+    })
+    .min_h_0()
+    .flex_1()
+    .w_full()
+}
+
 impl StudioView {
     pub(super) fn update_gpu_sampling(&self) {
         let live = self.active_tab == Some(PanelId::GPU) && self.gpu_panel.frozen.is_none();
@@ -43,123 +145,91 @@ impl StudioView {
         }
     }
 
-    pub(super) fn render_gpu_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = &self.gpu_panel;
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap(px(6.))
-            .text_size(px(11.));
-        let telemetry = self.bridge.telemetry_rx.current();
-        let memory = state
-            .frozen
-            .as_ref()
-            .map_or(&telemetry.gpu_memory, |(_, memory)| memory);
+    fn gpu_memory_summary(&self, memory: &RenderMemoryStats, cx: &Context<Self>) -> Stateful<Div> {
         let accent = match memory.pressure {
             MemoryPressure::Normal => 0x5ee3b9,
             MemoryPressure::High => 0xf5be69,
             MemoryPressure::Critical => 0xff8c82,
         };
-        panel = panel.child(
-            div()
-                .id("gpu-memory")
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .bg(rgb(0x0d131b))
-                .rounded(px(4.))
-                .p(px(6.))
-                .hover(|s| s.bg(rgb(0x243247)))
-                .child(format!(
-                    "Memory #{}   ·   {:.0} MiB local",
-                    memory.frame_id,
-                    mib(memory.allocations.live.device_local_bytes)
-                ))
-                .child(
-                    div()
-                        .text_color(rgb(accent))
-                        .child(format!("{:?}", memory.pressure)),
-                )
-                .child(if state.memory_details {
-                    "Hide −"
-                } else {
-                    "Details +"
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.gpu_panel.memory_details = !this.gpu_panel.memory_details;
-                    cx.notify();
-                })),
-        );
-        if state.memory_details {
-            panel = panel.child(memory_table(memory));
-        }
-        let Some(frame) = state
-            .frozen
-            .as_ref()
-            .map(|(frame, _)| frame.clone())
-            .or_else(|| telemetry.gpu_profile.clone())
-        else {
-            return panel.child("Waiting for a completed GPU frame…");
-        };
-        let button = |id: &'static str| {
-            div()
-                .id(id)
-                .cursor_pointer()
-                .rounded(px(4.))
-                .bg(rgb(0x243247))
-                .px(px(7.))
-                .py(px(4.))
-                .hover(|s| s.bg(rgb(0x344863)))
-        };
-        panel = panel.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(format!("GPU frame  #{}", frame.frame_index))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(4.))
-                        .child(
-                            button("gpu-sort")
-                                .child(if state.submission_order {
-                                    "Sort by cost"
+        div()
+            .id("gpu-memory")
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(rgb(0x0d131b))
+            .rounded(px(4.))
+            .p(px(6.))
+            .hover(|s| s.bg(rgb(0x243247)))
+            .child(format!(
+                "Memory #{}   ·   {:.0} MiB local",
+                memory.frame_id,
+                mib(memory.allocations.live.device_local_bytes)
+            ))
+            .child(
+                div()
+                    .text_color(rgb(accent))
+                    .child(format!("{:?}", memory.pressure)),
+            )
+            .child(if self.gpu_panel.memory_details {
+                "Hide −"
+            } else {
+                "Details +"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.gpu_panel.memory_details = !this.gpu_panel.memory_details;
+                cx.notify();
+            }))
+    }
+
+    fn gpu_frame_header(&self, frame: &GpuFrame, cx: &Context<Self>) -> Div {
+        let state = &self.gpu_panel;
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(format!("GPU frame  #{}", frame.frame_index))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(
+                        gpu_button("gpu-sort")
+                            .child(if state.submission_order {
+                                "Sort by cost"
+                            } else {
+                                "Show order"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.gpu_panel.submission_order = !this.gpu_panel.submission_order;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        gpu_button("gpu-freeze")
+                            .child(if state.frozen.is_some() {
+                                "Resume"
+                            } else {
+                                "Freeze"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.gpu_panel.frozen = if this.gpu_panel.frozen.is_some() {
+                                    None
                                 } else {
-                                    "Show order"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.gpu_panel.submission_order =
-                                        !this.gpu_panel.submission_order;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            button("gpu-freeze")
-                                .child(if state.frozen.is_some() {
-                                    "Resume"
-                                } else {
-                                    "Freeze"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.gpu_panel.frozen = if this.gpu_panel.frozen.is_some() {
-                                        None
-                                    } else {
-                                        let sample = this.bridge.telemetry_rx.current();
-                                        sample
-                                            .gpu_profile
-                                            .clone()
-                                            .map(|frame| (frame, sample.gpu_memory))
-                                    };
-                                    this.update_gpu_sampling();
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        );
+                                    let sample = this.bridge.telemetry_rx.current();
+                                    sample
+                                        .gpu_profile
+                                        .clone()
+                                        .map(|frame| (frame, sample.gpu_memory))
+                                };
+                                this.update_gpu_sampling();
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn gpu_queue_cards(&self, frame: &GpuFrame, cx: &Context<Self>) -> Div {
         let mut cards = div().flex().gap(px(4.));
         for queue in [
             GpuQueue::Graphics,
@@ -184,7 +254,7 @@ impl StudioView {
                     .cursor_pointer()
                     .p(px(6.))
                     .rounded(px(4.))
-                    .bg(rgb(if state.queue == Some(queue) {
+                    .bg(rgb(if self.gpu_panel.queue == Some(queue) {
                         0x2d4359
                     } else {
                         0x0d131b
@@ -198,28 +268,45 @@ impl StudioView {
                     })),
             );
         }
-        let mut rows = Vec::new();
-        let mut max_ms = 1e-6f64;
-        for (b, batch) in frame.batches.iter().enumerate() {
-            if state.queue.is_some_and(|q| q != batch.queue) {
-                continue;
-            }
-            for (i, pass) in batch.passes.iter().enumerate() {
-                rows.push((b, i));
-                max_ms = max_ms.max(pass.gpu_ms.unwrap_or_default());
-            }
+        cards
+    }
+
+    pub(super) fn render_gpu_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = &self.gpu_panel;
+        let telemetry = self.bridge.telemetry_rx.current();
+        let memory = state
+            .frozen
+            .as_ref()
+            .map_or(&telemetry.gpu_memory, |(_, memory)| memory);
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(6.))
+            .text_size(px(11.))
+            .child(self.gpu_memory_summary(memory, cx));
+        if state.memory_details {
+            panel = panel.child(memory_table(memory));
         }
-        if !state.submission_order {
-            let cost = |&(b, i): &(usize, usize)| frame.batches[b].passes[i].gpu_ms.unwrap_or(-1.);
-            rows.sort_by(|a, b| cost(b).total_cmp(&cost(a)));
-        }
+        let Some(frame) = state
+            .frozen
+            .as_ref()
+            .map(|(frame, _)| frame.clone())
+            .or_else(|| telemetry.gpu_profile.clone())
+        else {
+            return panel.child("Waiting for a completed GPU frame…");
+        };
+
+        let (rows, max_ms) = collect_pass_rows(&frame, state.queue, state.submission_order);
         let status = if state.frozen.is_some() {
             "Frozen"
         } else {
             "Every 12 frames"
         };
         panel = panel
-            .child(cards)
+            .child(self.gpu_frame_header(&frame, cx))
+            .child(self.gpu_queue_cards(&frame, cx))
             .child(
                 div()
                     .flex()
@@ -227,7 +314,7 @@ impl StudioView {
                     .justify_between()
                     .text_color(rgb(0x9bafc6))
                     .child(
-                        button("gpu-mode")
+                        gpu_button("gpu-mode")
                             .child(format!("{:?}  ⇄", frame.mode))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.gpu_panel.mode = match this.gpu_panel.mode {
@@ -256,69 +343,7 @@ impl StudioView {
         if rows.is_empty() {
             return panel.child("No submissions on this queue in this frame.");
         }
-        panel.child(
-            uniform_list("gpu-pass-list", rows.len(), move |range, _, _| {
-                range
-                    .map(|n| {
-                        let (b, i) = rows[n];
-                        let batch = &frame.batches[b];
-                        let pass = &batch.passes[i];
-                        let (label, color) = style(batch.queue);
-                        let id = batch
-                            .index
-                            .map_or_else(|| "DMA".to_string(), |v| format!("B{v}"));
-                        let waits = if batch.waits.is_empty() {
-                            String::new()
-                        } else {
-                            format!("  waits {:?}", batch.waits)
-                        };
-                        let width = (pass.gpu_ms.unwrap_or(0.) / max_ms) as f32 * 328.;
-                        div()
-                            .h(px(48.))
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .px(px(6.))
-                            .bg(rgb(if n % 2 == 0 { 0x101720 } else { 0x151e2a }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(0xe2e8f0))
-                                            .child(pass.name.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_color(rgb(color))
-                                            .child(ms(pass.gpu_ms)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(0x9bafc6))
-                                    .child(format!("{label}   {id}.{i}   {}{waits}", pass.kind))
-                                    .child(format!("+{}", ms(pass.start_ms))),
-                            )
-                            .child(div().h(px(2.)).mt(px(3.)).w(px(width)).bg(rgb(color)))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .min_h_0()
-            .flex_1()
-            .w_full(),
-        )
+        panel.child(gpu_pass_list(frame, rows, max_ms))
     }
 }
 

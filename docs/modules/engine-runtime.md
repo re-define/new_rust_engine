@@ -36,6 +36,7 @@ crates/engine-runtime/
 │   ├── studio.rs                   # StudioState (从核心仿真解耦的编辑器/UI 选中、区块检视、scene_project 清单、环境控制与帧时间线状态)
 │   ├── render_systems.rs           # default_render_systems() 组装 7 个核心 render-* 特性包 (含 tests.rs)
 │   ├── render_thread.rs            # RenderThread 启动结果回传与 bounded(1) 异步帧循环（含 into_swapchain 显存排空与交换链回收）、单调 frame_slot 轮转与热重载
+│   │   └── worker.rs               # 渲染线程侧 RenderWorker 初始化、热重载/缩放应用、帧录制提交与显存回收
 │   └── runtime.rs                  # 瘦身组合根 EngineRuntime (sim: SimRuntime + render_thread + reconstruction + studio)、into_prepared_surface 场景热切换、事务化 load_scene_with_surface / SceneSwitchError 回滚、SceneHost 与 load_scene()
 │       ├── types.rs                # EngineConfig (含 plugins 列表与 with_plugin), FrameOutcome, PreparedSurface
 │       └── inspection.rs           # Studio UI 命令分派与区块/实体实时检查遥测发布

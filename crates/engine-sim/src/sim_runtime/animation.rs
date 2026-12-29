@@ -123,10 +123,100 @@ fn same_skeleton(a: &ActorInput, b: &ActorInput) -> bool {
     a.skeleton == b.skeleton
 }
 
+fn fill_foliage_palettes(
+    foliage: Option<Vec<Mat4>>,
+    resets_history: bool,
+    last_foliage_pose: &mut Vec<Mat4>,
+    skin_matrices: &mut [Mat4],
+) -> (Option<u32>, Option<u32>) {
+    if let Some(curr) = foliage {
+        let curr_len = curr.len() as u32;
+        skin_matrices[..curr.len()].copy_from_slice(&curr);
+        let previous = if !resets_history && last_foliage_pose.len() == curr.len() {
+            last_foliage_pose.as_slice()
+        } else {
+            curr.as_slice()
+        };
+        skin_matrices[curr.len()..curr.len() * 2].copy_from_slice(previous);
+        *last_foliage_pose = curr;
+        (Some(0), Some(curr_len))
+    } else {
+        last_foliage_pose.clear();
+        (None, None)
+    }
+}
+
+/// `UAFMass` distant crowd phase-bucket deduplication helper:
+/// Distant `> 56 m` reduced-cadence (`<= 30 Hz`) silhouette actors without sockets,
+/// physical bones, warp targets, simulation graphs, modules, or upper-body overlays
+/// alias a single leader's evaluated `SkinMatrices` slice per 16-bucket phase.
+struct CrowdAliaser<'a> {
+    camera_pos: DVec3,
+    dt: f32,
+    leaders: &'a mut HashMap<CrowdBucketKey, (usize, EntityId)>,
+    aliases: &'a mut Vec<(usize, EntityId, usize)>,
+    publication: &'a mut PosePublication,
+}
+
+impl CrowdAliaser<'_> {
+    fn try_alias(
+        &mut self,
+        input: &ActorInput,
+        entity: EntityId,
+        rig: &RigBinding,
+        uaf: &mut UafInstance,
+    ) -> bool {
+        let can_alias = input.interval >= 1.0 / 31.0
+            && self.camera_pos.distance_squared(input.position) > CROWD_ALIAS_MIN_DIST_SQ
+            && input.targets.is_empty()
+            && uaf.simulation().is_none()
+            && !uaf.upper_body_overlay
+            && !uaf.palette.is_empty()
+            && uaf.palette.len() == rig.skeleton.joint_names.len();
+        if !can_alias {
+            return false;
+        }
+        let Some(range) = uaf.desired_clip_range.as_ref().filter(|r| !r.is_empty()) else {
+            return false;
+        };
+        let clip_len = range.len().max(1);
+        let rel = uaf.current_sample.saturating_sub(range.start) % clip_len;
+        let frac = ((rel as f32 + uaf.sample_fraction) / clip_len as f32).fract();
+        let phase_bucket = ((frac.clamp(0.0, 0.9999) * f32::from(CROWD_PHASE_BUCKETS)) as u8)
+            % CROWD_PHASE_BUCKETS;
+        let bucket_key = CrowdBucketKey {
+            skeleton: input.skeleton,
+            clip_start: range.start as u32,
+            clip_end: range.end as u32,
+            phase_bucket,
+            mirrored: uaf.mirrored,
+        };
+        if let Some(&(leader_idx, leader_entity)) = self.leaders.get(&bucket_key) {
+            // Advance scalar playback clock lightly so phase walks smoothly across buckets.
+            let adv = uaf.sample_fraction
+                + self.dt.max(0.0) * rig.bank.fps * uaf.playback_speed.clamp(0.45, 1.85);
+            let next_rel = (rel + adv.floor() as usize) % clip_len;
+            uaf.current_sample = range.start + next_rel;
+            uaf.sample_fraction = adv.fract();
+            uaf.clip_time_s += self.dt.max(0.0);
+            if let Some(&leader_prev) = self.publication.previous.get(&leader_entity) {
+                self.publication.previous.insert(entity, leader_prev);
+            } else if let Some(&slice) = self.publication.current.get(&entity) {
+                self.publication.previous.insert(entity, slice);
+            }
+            self.aliases.push((input.index, entity, leader_idx));
+            return true;
+        }
+        self.leaders.insert(bucket_key, (input.index, entity));
+        false
+    }
+}
+
 impl SimRuntime {
     pub(super) fn evaluate_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let camera = frame.camera;
         let dt = frame.ctx.dt();
+        let resets_history = frame.ctx.time.resets_history();
         let roster = simulation::AgentRoster::snapshot(&self.world);
         let anim = &mut self.animation;
         anim.rigs.invalidate_changed(&self.assets);
@@ -177,28 +267,24 @@ impl SimRuntime {
             resize,
             recycled,
         )?;
-        let (foliage_skin_base, prev_foliage_skin_base) = if let Some(curr) = foliage {
-            let curr_len = curr.len() as u32;
-            skin_matrices[..curr.len()].copy_from_slice(&curr);
-            let previous =
-                if !frame.ctx.time.resets_history() && self.last_foliage_pose.len() == curr.len() {
-                    &self.last_foliage_pose
-                } else {
-                    &curr
-                };
-            skin_matrices[curr.len()..foliage_size].copy_from_slice(previous);
-            self.last_foliage_pose = curr;
-            (Some(0), Some(curr_len))
-        } else {
-            self.last_foliage_pose.clear();
-            (None, None)
-        };
+        frame.foliage = fill_foliage_palettes(
+            foliage,
+            resets_history,
+            &mut self.last_foliage_pose,
+            &mut skin_matrices,
+        );
 
         // Copy the last displayed palettes directly into the immutable frame before
         // workers overwrite the actors' persistent palettes. Sleepers alias the resident slice.
         anim.crowd_leaders.clear();
         anim.crowd_aliases.clear();
-        let entity_prev_skin_slices = &mut anim.publication.previous;
+        let mut crowd = CrowdAliaser {
+            camera_pos: camera.world_pos,
+            dt,
+            leaders: &mut anim.crowd_leaders,
+            aliases: &mut anim.crowd_aliases,
+            publication: &mut anim.publication,
+        };
         let mut jobs = Vec::with_capacity(anim.inputs.len());
         let mut selected = self
             .world
@@ -215,14 +301,14 @@ impl SimRuntime {
                 let Some(uaf) = instance else { continue };
                 let entity = roster.ids()[input.index];
                 let Some(rig) = binding else {
-                    if let Some(&slice) = anim.publication.current.get(&entity) {
-                        entity_prev_skin_slices.insert(entity, slice);
+                    if let Some(&slice) = crowd.publication.current.get(&entity) {
+                        crowd.publication.previous.insert(entity, slice);
                     }
                     continue;
                 };
                 let mut reset = input.reset;
                 if uaf.simulation().is_none() {
-                    if input.reset || frame.ctx.time.resets_history() {
+                    if input.reset || resets_history {
                         uaf.history.clear();
                     }
                     if input.cold {
@@ -234,62 +320,18 @@ impl SimRuntime {
                     }
                 }
                 let force_full = anim.rigs.consumers.needs_full_skeleton(entity);
-
-                // `UAFMass` distant crowd phase-bucket deduplication:
-                // Distant `> 56 m` reduced-cadence (`<= 30 Hz`) silhouette actors without sockets,
-                // physical bones, warp targets, simulation graphs, modules, or upper-body
-                // overlays alias a single leader's evaluated `SkinMatrices` slice per 16-bucket phase.
-                let can_crowd_alias = !reset
-                    && !frame.ctx.time.resets_history()
+                if !reset
+                    && !resets_history
                     && !force_full
-                    && input.interval >= 1.0 / 31.0
-                    && camera.world_pos.distance_squared(input.position) > CROWD_ALIAS_MIN_DIST_SQ
                     && !anim.physical.contains_key(&entity)
-                    && input.targets.is_empty()
-                    && uaf.simulation().is_none()
-                    && !uaf.upper_body_overlay
-                    && !uaf.palette.is_empty()
-                    && uaf.palette.len() == rig.skeleton.joint_names.len();
-                if can_crowd_alias
-                    && let Some(range) = uaf.desired_clip_range.as_ref()
-                    && !range.is_empty()
+                    && crowd.try_alias(input, entity, rig, uaf)
                 {
-                    let clip_len = range.len().max(1);
-                    let rel = uaf.current_sample.saturating_sub(range.start) % clip_len;
-                    let frac = ((rel as f32 + uaf.sample_fraction) / clip_len as f32).fract();
-                    let phase_bucket = ((frac.clamp(0.0, 0.9999) * f32::from(CROWD_PHASE_BUCKETS))
-                        as u8)
-                        % CROWD_PHASE_BUCKETS;
-                    let bucket_key = CrowdBucketKey {
-                        skeleton,
-                        clip_start: range.start as u32,
-                        clip_end: range.end as u32,
-                        phase_bucket,
-                        mirrored: uaf.mirrored,
-                    };
-                    if let Some(&(leader_idx, leader_entity)) = anim.crowd_leaders.get(&bucket_key)
-                    {
-                        // Advance scalar playback clock lightly so phase walks smoothly across buckets.
-                        let adv = uaf.sample_fraction
-                            + dt.max(0.0) * rig.bank.fps * uaf.playback_speed.clamp(0.45, 1.85);
-                        let next_rel = (rel + adv.floor() as usize) % clip_len;
-                        uaf.current_sample = range.start + next_rel;
-                        uaf.sample_fraction = adv.fract();
-                        uaf.clip_time_s += dt.max(0.0);
-                        if let Some(&leader_prev) = entity_prev_skin_slices.get(&leader_entity) {
-                            entity_prev_skin_slices.insert(entity, leader_prev);
-                        } else if let Some(&slice) = anim.publication.current.get(&entity) {
-                            entity_prev_skin_slices.insert(entity, slice);
-                        }
-                        anim.crowd_aliases.push((input.index, entity, leader_idx));
-                        continue;
-                    }
-                    anim.crowd_leaders.insert(bucket_key, (input.index, entity));
+                    continue;
                 }
 
                 // Pose cadence resets on state/clip changes. The last displayed
                 // palette is still the source of vertex motion on those frames.
-                if !frame.ctx.time.resets_history()
+                if !resets_history
                     && !uaf.palette.is_empty()
                     && uaf.palette.len() == rig.skeleton.joint_names.len()
                 {
@@ -301,13 +343,13 @@ impl SimRuntime {
                         .filter(|p| p.len() == uaf.palette.len())
                         .unwrap_or(&uaf.palette);
                     skin_matrices.extend_from_slice(previous);
-                    entity_prev_skin_slices.insert(entity, slice);
-                } else if frame.ctx.time.resets_history() {
-                    if let Some(&slice) = anim.publication.current.get(&entity) {
-                        entity_prev_skin_slices.insert(entity, slice);
+                    crowd.publication.previous.insert(entity, slice);
+                } else if resets_history {
+                    if let Some(&slice) = crowd.publication.current.get(&entity) {
+                        crowd.publication.previous.insert(entity, slice);
                     }
                 } else {
-                    entity_prev_skin_slices.remove(&entity);
+                    crowd.publication.previous.remove(&entity);
                 }
                 jobs.push(PoseJob {
                     instance: uaf,
@@ -358,7 +400,6 @@ impl SimRuntime {
             .expect("animation events resource");
         events.frame_id = frame.ctx.time.frame_id;
         std::mem::swap(&mut events.entries, &mut anim.events);
-        frame.foliage = (foliage_skin_base, prev_foliage_skin_base);
         frame.skins = skin_matrices;
         Ok(())
     }
@@ -508,8 +549,9 @@ impl SimRuntime {
                     .and_then(|rig| rig.binding.bind_model().get(b as usize).copied())
                     .unwrap_or(Mat4::IDENTITY);
                 skin_mat * bind_mat
-            } else if parent_row.tags.contains(EntityTags::WIND_ANIMATED)
-                || parent_row.tags.contains(EntityTags::VOXEL_FOLIAGE)
+            } else if parent_row
+                .tags
+                .intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE)
             {
                 let variant = foliage_wind_variant(parent_pos);
                 let b = (att.bone_index as usize).min(FOLIAGE_BONE_COUNT - 1);

@@ -29,8 +29,11 @@ apps/citadel-studio/
 ├── windows.manifest         # 无界面版的 Common Controls v6 声明
 └── src/
     ├── main.rs              # CLI 分发、加载内置画质路线和资源校验
-    ├── cli.rs               # 手写参数解析、重构组合校验与输出路径防冲突检查
-    ├── cli/tests.rs         # 模式、参数组合和无效输入验证
+    ├── cli/                 # 手写命令行参数定义、解析与组合校验
+    │   ├── mod.rs           # HELP、Mode、Options 与内部解析状态
+    │   ├── parse.rs         # 参数值读取与模式/渲染/基准开关分派
+    │   ├── validate.rs      # 跨模式约束、输出路径防冲突与重构组合校验
+    │   └── tests.rs         # 模式、参数组合和无效输入验证
     ├── packages.rs          # 内置场景包注册 (project 数据驱动工程构建器, afterlight, afterlight-combat, meadow)、UiLaunchConfig、StudioRun 与离屏运行时引导
     ├── interactive.rs       # #[cfg(feature = "ui")] GPUI 主线程 <-> engine-game-thread 双线程交互启动器与活体交换链热切换循环
     ├── interactive/controls.rs # 原生设备与控制台动作的帧边界、相机与手柄输出

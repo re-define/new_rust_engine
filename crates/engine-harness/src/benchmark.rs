@@ -72,29 +72,8 @@ pub fn run_benchmark(
     }
     report::print_header(engine, size, boot_s);
 
-    let t_warm = Instant::now();
     let input = FrameInput::BENCHMARK;
-    // Warmup 10 frames so pipelines, meshes, mipmaps & streaming settle, then flush cleanly before timing
-    for _ in 0..WARMUP_FRAMES {
-        let cel = clock.publish_daylight(
-            &mut engine.sim.world,
-            engine.studio.hour_override,
-            engine.studio.day_cycle_enabled,
-            input,
-        );
-        let (eye, target) = scene.sample_camera(0.0);
-        let cam = make_camera(
-            scene.camera(),
-            (eye, target),
-            [width, height],
-            [width, height],
-            &cel,
-            [0.0, 0.0],
-        );
-        engine.step_frame(cam, input, false, None, cel.phase)?;
-    }
-    engine.flush_gpu()?;
-    let warmup_s = t_warm.elapsed().as_secs_f32();
+    let warmup_s = run_warmup(engine, clock, scene, size, input)?;
     // Keep the warm-up frames out of the GPU sample set.
     let first_frame = engine.frame_time().frame_id + 1;
     let resolved_before = engine.reconstruction.evaluations();
@@ -165,23 +144,7 @@ pub fn run_benchmark(
     engine.flush_gpu()?;
 
     let wall_s = t0.elapsed().as_secs_f64();
-    let resolve = &engine.reconstruction;
-    if let Some(name) = resolve.name() {
-        let evaluations = resolve.evaluations() - resolved_before;
-        println!(
-            "Reconstruction  {name} {:?} {}x{} -> {}x{} | evaluations={evaluations}/{frames} | failed={}",
-            resolve.request.quality,
-            resolve.input[0],
-            resolve.input[1],
-            resolve.output[0],
-            resolve.output[1],
-            resolve.failed()
-        );
-        anyhow::ensure!(
-            !resolve.failed() && evaluations == u64::from(frames),
-            "incomplete reconstruction during benchmark"
-        );
-    }
+    verify_reconstruction(engine, resolved_before, frames)?;
     let last = engine.render_thread.latest_metrics();
     render.record(
         last,
@@ -190,35 +153,12 @@ pub fn run_benchmark(
         geometry.raster_audit,
         &mut memory,
     )?;
-    let vt = last.gpu_stream.svt_io;
-    println!(
-        "VTEX IO         startup={} source={} full={} requested={} pending={} ready={} peak_pending={} peak_ready_bytes={} failed={} expired={}",
-        vt.startup_bytes,
-        vt.source_bytes,
-        vt.full_tile_bytes,
-        vt.submitted_tiles,
-        vt.pending,
-        vt.ready,
-        render.peak_tiles,
-        render.peak_ready,
-        vt.failed_tiles,
-        vt.expired_tiles
-    );
+    print_vtex_io(last, &render);
     if let Some(report) = streaming {
         report.finish()?;
     }
     if let Some(report) = memory {
-        report.finish(first_frame + u64::from(frames))?;
-        // The full walk happens once, after timing and GPU retirement.
-        let inventory = engine.render_thread.allocation_report()?;
-        println!(
-            "GPU after flush requirements={} B padding={} B occupied={} B unused={} B blocks={} B",
-            inventory.stats.live.bytes,
-            inventory.padding_bytes,
-            inventory.occupied_bytes,
-            inventory.unused_block_bytes,
-            inventory.stats.block_capacity_bytes
-        );
+        finish_memory_report(engine, report, first_frame + u64::from(frames))?;
     }
     report::print_summary(
         engine,
@@ -239,5 +179,87 @@ pub fn run_benchmark(
     if let Some(check) = options.check_queues {
         check.verify(&render)?;
     }
+    Ok(())
+}
+
+/// Warm up `WARMUP_FRAMES` frames so pipelines, meshes, mipmaps, and streaming settle,
+/// then flush cleanly before timing begins.
+fn run_warmup(
+    engine: &mut EngineRuntime,
+    clock: &mut SceneClock,
+    scene: &ScenePackage<SceneClock>,
+    size: [u32; 2],
+    input: FrameInput,
+) -> Result<f32> {
+    let t_warm = Instant::now();
+    for _ in 0..WARMUP_FRAMES {
+        let cel = clock.publish_daylight(
+            &mut engine.sim.world,
+            engine.studio.hour_override,
+            engine.studio.day_cycle_enabled,
+            input,
+        );
+        let (eye, target) = scene.sample_camera(0.0);
+        let cam = make_camera(scene.camera(), (eye, target), size, size, &cel, [0.0, 0.0]);
+        engine.step_frame(cam, input, false, None, cel.phase)?;
+    }
+    engine.flush_gpu()?;
+    Ok(t_warm.elapsed().as_secs_f32())
+}
+
+fn verify_reconstruction(engine: &EngineRuntime, resolved_before: u64, frames: u32) -> Result<()> {
+    let resolve = &engine.reconstruction;
+    if let Some(name) = resolve.name() {
+        let evaluations = resolve.evaluations() - resolved_before;
+        println!(
+            "Reconstruction  {name} {:?} {}x{} -> {}x{} | evaluations={evaluations}/{frames} | failed={}",
+            resolve.request.quality,
+            resolve.input[0],
+            resolve.input[1],
+            resolve.output[0],
+            resolve.output[1],
+            resolve.failed()
+        );
+        anyhow::ensure!(
+            !resolve.failed() && evaluations == u64::from(frames),
+            "incomplete reconstruction during benchmark"
+        );
+    }
+    Ok(())
+}
+
+fn print_vtex_io(last: &engine_runtime::RenderThreadMetrics, render: &RenderAccum) {
+    let vt = last.gpu_stream.svt_io;
+    println!(
+        "VTEX IO         startup={} source={} full={} requested={} pending={} ready={} peak_pending={} peak_ready_bytes={} failed={} expired={}",
+        vt.startup_bytes,
+        vt.source_bytes,
+        vt.full_tile_bytes,
+        vt.submitted_tiles,
+        vt.pending,
+        vt.ready,
+        render.peak_tiles,
+        render.peak_ready,
+        vt.failed_tiles,
+        vt.expired_tiles
+    );
+}
+
+fn finish_memory_report(
+    engine: &EngineRuntime,
+    report: memory_report::Report<std::io::BufWriter<std::fs::File>>,
+    end_frame: u64,
+) -> Result<()> {
+    report.finish(end_frame)?;
+    // The full walk happens once, after timing and GPU retirement.
+    let inventory = engine.render_thread.allocation_report()?;
+    println!(
+        "GPU after flush requirements={} B padding={} B occupied={} B unused={} B blocks={} B",
+        inventory.stats.live.bytes,
+        inventory.padding_bytes,
+        inventory.occupied_bytes,
+        inventory.unused_block_bytes,
+        inventory.stats.block_capacity_bytes
+    );
     Ok(())
 }

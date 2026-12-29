@@ -1,0 +1,415 @@
+use super::*;
+use engine_assets::{AssetRegistry, ColliderShape, PhysicsProxyAsset};
+use engine_core::{AssetId, EntityTags};
+use engine_physics::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer};
+use engine_world::{EntitySpawnDesc, PhysicsProxyComponent};
+use glam::Quat;
+use std::collections::HashSet;
+
+#[test]
+fn independent_rigid_body_resumes_with_both_velocities() -> anyhow::Result<()> {
+    let mut w = World::new(Default::default(), 2)?;
+    let phys_cfg = split_activation().physics;
+    let mut bindings = BodyBindings::default();
+    let assets = AssetRegistry::new();
+    let id = w.spawn(EntitySpawnDesc {
+        tags: EntityTags::DYNAMIC_BODY | EntityTags::MOVABLE,
+        ..Default::default()
+    })?;
+    bindings.register(
+        &mut w,
+        PhysicsBodySpawn {
+            entity: id,
+            kind: BodyKind::Dynamic,
+            position: DVec3::ZERO,
+            rotation: Quat::IDENTITY,
+            shape: ColliderShape::Sphere { radius: 0.5 }.into(),
+            mass: 2.,
+            friction: 0.5,
+            restitution: 0.,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        },
+    );
+    let mut step = |x, prev: &PhysicsOutputBuffer| {
+        let mut packet = PhysicsInputBuffer::default();
+        bindings.refresh_activity(&mut w, DVec3::X * x, &phys_cfg);
+        bindings.sync(&mut w, &assets, prev, &mut packet);
+        packet
+    };
+    let mut prev = PhysicsOutputBuffer::default();
+    assert_eq!(step(0., &prev).spawn_bodies.len(), 1);
+    prev.bodies.push(engine_physics::DynamicBodySample {
+        entity: id,
+        position: DVec3::ZERO,
+        rotation: Quat::IDENTITY,
+        linear_velocity: Vec3::Z * 2.,
+        angular_velocity: Vec3::X,
+        prev_position: DVec3::ZERO,
+        prev_rotation: Quat::IDENTITY,
+    });
+    assert_eq!(step(15., &prev).remove_bodies, [id]);
+    let resumed = step(0., &Default::default());
+    assert_eq!(resumed.spawn_bodies[0].linear_velocity, Vec3::Z * 2.);
+    assert_eq!(resumed.spawn_bodies[0].angular_velocity, Vec3::X);
+    Ok(())
+}
+
+#[test]
+fn loaded_staged_cell_never_activates_physics_until_promoted_to_activated() -> anyhow::Result<()> {
+    let mut w = World::new(Default::default(), 2)?;
+    let phys_cfg = engine_physics::PhysicsActivationConfig {
+        body: engine_core::ActivationBand::new(500.0, 520.0),
+        query: engine_core::ActivationBand::new(500.0, 520.0),
+    };
+    let assets = AssetRegistry::new();
+    let proxy = assets
+        .insert_named(
+            "rock_col",
+            PhysicsProxyAsset {
+                name: "rock_col".into(),
+                shape: ColliderShape::Sphere { radius: 1.0 },
+                mass: 0.0,
+                friction: 0.5,
+                restitution: 0.0,
+            },
+        )
+        .id;
+    w.register_chunk_blueprint(engine_world::ChunkBlueprint {
+        coord: glam::IVec3::ZERO,
+        detail_entities: vec![EntitySpawnDesc {
+            world_position: DVec3::new(64.0, 0.0, 64.0),
+            tags: EntityTags::STATIC_COLLIDER | EntityTags::PHYSICS_CAPABLE,
+            physics_proxy: proxy,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut bindings = BodyBindings::default();
+    let mut observer_cursor = engine_world::MessageCursor::<engine_world::ResidencyEvent>::new();
+    let prev = PhysicsOutputBuffer::default();
+
+    // Camera at x = 440m -> cell (0,0) is Loaded (staged hidden), NOT Activated!
+    let s_loaded = w.update_streaming(DVec3::new(440.0, 0.0, 64.0))?;
+    assert_eq!(s_loaded.loaded_chunks, 1);
+    assert_eq!(s_loaded.activated_chunks, 0);
+    assert!(w.read_messages(&mut observer_cursor).next().is_none());
+    let mut packet = PhysicsInputBuffer::default();
+    bindings.refresh_activity(&mut w, DVec3::new(440.0, 0.0, 64.0), &phys_cfg);
+    bindings.sync(&mut w, &assets, &prev, &mut packet);
+    assert!(packet.spawn_bodies.is_empty());
+
+    // Move closer (x = 120m) -> cell promotes Loaded -> Activated; BOTH BodyBindings and our
+    // independent observer cursor receive the ResidencyEvent without destructive drain!
+    let s_act = w.update_streaming(DVec3::new(120.0, 0.0, 64.0))?;
+    assert_eq!(s_act.activated_chunks, 1);
+    let entered: Vec<_> = w
+        .read_messages(&mut observer_cursor)
+        .filter(|e| e.activated)
+        .collect();
+    assert_eq!(entered.len(), 1);
+    packet.clear();
+    bindings.refresh_activity(&mut w, DVec3::new(120.0, 0.0, 64.0), &phys_cfg);
+    bindings.sync(&mut w, &assets, &prev, &mut packet);
+    assert_eq!(packet.spawn_bodies.len(), 1);
+
+    // Move back to preload ring (x = 440m) -> cell toggles Activated -> Loaded; physics removes body immediately!
+    w.update_streaming(DVec3::new(440.0, 0.0, 64.0))?;
+    let exited: Vec<_> = w
+        .read_messages(&mut observer_cursor)
+        .filter(|e| !e.activated)
+        .collect();
+    assert_eq!(exited.len(), 1);
+    packet.clear();
+    bindings.refresh_activity(&mut w, DVec3::new(440.0, 0.0, 64.0), &phys_cfg);
+    bindings.sync(&mut w, &assets, &prev, &mut packet);
+    assert_eq!(packet.remove_bodies.len(), 1);
+    assert!(bindings.tracked.is_empty());
+
+    // A delayed consumer may observe several residency changes in one tick.
+    // Keep a single final registration and recover it even across a cursor gap.
+    let near = DVec3::new(120., 0., 64.);
+    let far = DVec3::new(440., 0., 64.);
+    for missed in [false, true] {
+        for origin in [near, far, near] {
+            w.update_streaming(origin)?;
+        }
+        if missed {
+            for _ in 0..4 {
+                w.advance_message_epoch();
+            }
+        }
+        packet.clear();
+        bindings.refresh_activity(&mut w, near, &phys_cfg);
+        bindings.sync(&mut w, &assets, &prev, &mut packet);
+        assert_eq!(bindings.tracked.len(), 1);
+        assert_eq!(packet.spawn_bodies.len(), 1);
+
+        w.update_streaming(far)?;
+        packet.clear();
+        bindings.refresh_activity(&mut w, far, &phys_cfg);
+        bindings.sync(&mut w, &assets, &prev, &mut packet);
+        assert!(bindings.tracked.is_empty());
+        assert_eq!(packet.remove_bodies.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn swapping_a_live_proxy_rebinds_its_joint_and_preserves_motion() -> anyhow::Result<()> {
+    let mut w = World::new(Default::default(), 2)?;
+    let mut bindings = BodyBindings::default();
+    let assets = AssetRegistry::new();
+    let proxy = |mass| PhysicsProxyAsset {
+        name: "ball".into(),
+        shape: ColliderShape::Sphere { radius: 1. },
+        mass,
+        friction: 0.5,
+        restitution: 0.,
+    };
+    let fixed = assets.insert_named("anchor", proxy(1.)).id;
+    let ball = assets.insert_named("ball", proxy(2.)).id;
+    let delayed = AssetId::from_path("delayed");
+    let parent = w.spawn(EntitySpawnDesc {
+        physics_proxy: fixed,
+        ..Default::default()
+    })?;
+    let child = w.spawn(EntitySpawnDesc {
+        tags: EntityTags::DYNAMIC_BODY,
+        ..Default::default()
+    })?;
+    let link = engine_physics::JointLink {
+        parent,
+        parent_anchor: Vec3::ZERO,
+        child_anchor: Vec3::Y,
+        angular_limit: None,
+    };
+    w.insert_bundle(child, (PhysicsProxyComponent(ball), link));
+    let mut step = |world: &mut World, prev: &PhysicsOutputBuffer| {
+        let mut input = PhysicsInputBuffer::default();
+        bindings.sync(world, &assets, prev, &mut input);
+        input
+    };
+    let mut previous = PhysicsOutputBuffer::default();
+    let initial = step(&mut w, &previous);
+    assert_eq!(initial.spawn_bodies.len(), 2);
+    assert_eq!(initial.joints, [(child, link)]);
+    previous.bodies.push(engine_physics::DynamicBodySample {
+        entity: child,
+        position: DVec3::Y,
+        rotation: Quat::IDENTITY,
+        linear_velocity: Vec3::X,
+        angular_velocity: Vec3::Z,
+        prev_position: DVec3::Y,
+        prev_rotation: Quat::IDENTITY,
+    });
+    w.insert_component(child, PhysicsProxyComponent(ball));
+    let unchanged = step(&mut w, &previous);
+    assert!(unchanged.spawn_bodies.is_empty() && unchanged.remove_bodies.is_empty());
+    assets.insert_with_id(ball, proxy(3.));
+    let reloaded = step(&mut w, &previous);
+    assert_eq!(reloaded.remove_joints, [child]);
+    assert_eq!(reloaded.remove_bodies, [child]);
+    assert_eq!(reloaded.spawn_bodies.len(), 1);
+    assert_eq!(reloaded.spawn_bodies[0].mass, 3.);
+    assert_eq!(reloaded.spawn_bodies[0].linear_velocity, Vec3::X);
+    assert_eq!(reloaded.joints, [(child, link)]);
+    w.insert_component(child, PhysicsProxyComponent(delayed));
+    let waiting = step(&mut w, &previous);
+    assert_eq!(waiting.remove_bodies, [child]);
+    assert_eq!(waiting.remove_joints, [child]);
+    assert!(waiting.spawn_bodies.is_empty());
+    assets.insert_with_id(delayed, proxy(4.));
+    let empty = PhysicsOutputBuffer::default();
+    let resumed = step(&mut w, &empty);
+    assert_eq!(resumed.spawn_bodies[0].mass, 4.);
+    assert_eq!(resumed.spawn_bodies[0].linear_velocity, Vec3::X);
+    assert_eq!(resumed.spawn_bodies[0].angular_velocity, Vec3::Z);
+    assert_eq!(resumed.joints, [(child, link)]);
+    w.remove_component::<PhysicsProxyComponent>(child);
+    let removed = step(&mut w, &empty);
+    assert_eq!(removed.remove_bodies, [child]);
+    assert_eq!(removed.remove_joints, [child]);
+    assert!(removed.spawn_bodies.is_empty());
+    Ok(())
+}
+
+#[test]
+fn delayed_proxy_and_cancelled_spawns_respect_generation() -> anyhow::Result<()> {
+    let mut w = World::new(Default::default(), 2)?;
+    let mut bindings = BodyBindings::default();
+    let assets = AssetRegistry::new();
+    let asset = AssetId::from_path("crate.proxy");
+    let row = || EntitySpawnDesc {
+        tags: EntityTags::PHYSICS_ACTIVE | EntityTags::PHYSICS_CAPABLE,
+        physics_proxy: asset,
+        ..Default::default()
+    };
+    let old = w.spawn(row())?;
+    bindings.trigger(&mut w, old, Vec3::Y);
+    let mut input = PhysicsInputBuffer::default();
+    bindings.sync(&mut w, &assets, &PhysicsOutputBuffer::default(), &mut input);
+    assert!(input.trigger_zones.is_empty() && input.spawn_bodies.is_empty());
+    assert!(bindings.waiting.contains(&old));
+    assert!(!bindings.query_ready(&w, DVec3::ZERO, None));
+    assert!(bindings.query_ready(&w, DVec3::X * 500., None));
+    w.despawn(old);
+    let cancelled = w.spawn(row())?;
+    w.set_entity_sim_active(cancelled, false);
+    let live = w.spawn(row())?;
+    bindings.sync(&mut w, &assets, &PhysicsOutputBuffer::default(), &mut input);
+    assert_eq!(bindings.waiting, HashSet::from([live]));
+    assets.insert_with_id(
+        asset,
+        PhysicsProxyAsset {
+            name: "crate".into(),
+            shape: ColliderShape::Sphere { radius: 1. },
+            mass: 1.,
+            friction: 0.5,
+            restitution: 0.,
+        },
+    );
+    bindings.sync(&mut w, &assets, &PhysicsOutputBuffer::default(), &mut input);
+    assert_eq!(input.spawn_bodies.len(), 1);
+    assert_eq!(input.spawn_bodies[0].entity, live);
+    assert!(input.remove_bodies.is_empty() && bindings.waiting.is_empty());
+    use engine_physics::{PhysicsSceneQuery, QueryWorld};
+    let mut queries = QueryWorld::default();
+    queries.sync_inputs(&input, 0);
+    assert!(bindings.query_ready(&w, DVec3::ZERO, None));
+    assert_eq!(
+        queries
+            .view()
+            .raycast_down(DVec3::Y * 2., 3., None)
+            .unwrap()
+            .hit_entity,
+        Some(live)
+    );
+    Ok(())
+}
+
+#[test]
+fn streamed_actors_wait_for_their_source_and_pause_on_eviction() -> anyhow::Result<()> {
+    let mut w = World::new(Default::default(), 2)?;
+    let p = DVec3::new(2., 0., 1.);
+    let bindings = BodyBindings::default();
+    assert!(bindings.query_ready(&w, p, None));
+    w.register_chunk_blueprint(engine_world::ChunkBlueprint {
+        coord: w.chunk_coord_for_pos(p),
+        ..Default::default()
+    });
+    assert!(!bindings.query_ready(&w, p, None));
+    w.update_streaming(p)?;
+    assert!(bindings.query_ready(&w, p, None));
+    let owner = w.chunk_coord_for_pos(p);
+    let across = p + DVec3::X * f64::from(w.config().chunk_size_m);
+    assert!(bindings.query_ready(&w, across, Some(owner)));
+    w.update_streaming(p + DVec3::X * 4000.)?;
+    assert!(bindings.query_ready(&w, across, None));
+    assert!(!bindings.query_ready(&w, across, Some(owner)));
+    assert!(!bindings.query_ready(&w, p, None));
+    Ok(())
+}
+
+#[test]
+fn fast_geo_colliders_sync_directly_to_query_world_without_ecs_entities() -> anyhow::Result<()> {
+    use engine_physics::{PhysicsSceneQuery, QueryWorld};
+
+    let assets = AssetRegistry::new();
+    let mut w = World::new(Default::default(), 1)?;
+    let mut page = engine_world::FastGeoPage::new(glam::IVec3::ZERO, 0);
+    page.colliders.push(engine_world::FastGeoCollider::new(
+        glam::IVec3::ZERO,
+        0,
+        0,
+        DVec3::new(0.0, 0.0, 0.0),
+        glam::Quat::IDENTITY,
+        glam::Vec3::ONE,
+        engine_world::FastGeoShape::Box {
+            half_extents: [10.0, 1.0, 10.0],
+        },
+    ));
+    w.mount_fast_geo_page(std::sync::Arc::new(page));
+    assert_eq!(w.arena().used_blocks_count(), 0);
+
+    let mut bindings = BodyBindings::default();
+    let prev = PhysicsOutputBuffer::default();
+    let mut input = PhysicsInputBuffer::default();
+    bindings.sync(&mut w, &assets, &prev, &mut input);
+    assert_eq!(input.spawn_bodies.len(), 1);
+
+    let mut qw = QueryWorld::default();
+    qw.sync_inputs(&input, 1);
+    let hit = qw
+        .view()
+        .raycast(DVec3::new(0.0, 5.0, 0.0), glam::Vec3::NEG_Y, 10.0, None);
+    assert!(hit.is_some(), "FastGeo static box must be raycast-hittable");
+    assert!((hit.unwrap().point.y - 1.0).abs() < 1e-3);
+
+    // Unmount page and verify static collider is cleanly removed from QueryWorld.
+    w.unmount_fast_geo_page(glam::IVec3::ZERO, 0);
+    input.clear();
+    bindings.sync(&mut w, &assets, &prev, &mut input);
+    assert_eq!(input.remove_bodies.len(), 1);
+    qw.sync_inputs(&input, 1);
+    assert!(
+        qw.view()
+            .raycast(DVec3::new(0.0, 5.0, 0.0), glam::Vec3::NEG_Y, 10.0, None)
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn large_static_ground_slab_remains_query_active_when_viewer_moves_across_city()
+-> anyhow::Result<()> {
+    let mut w = World::new(Default::default(), 2)?;
+    crate::simulation::register_runtime_ecs_metadata(&mut w);
+    let mut bindings = BodyBindings::default();
+    let assets = AssetRegistry::new();
+    let road = w.spawn(EntitySpawnDesc {
+        world_position: DVec3::new(0.0, -0.25, 0.0),
+        tags: EntityTags::PERSISTENT | EntityTags::PHYSICS_CAPABLE | EntityTags::STATIC_COLLIDER,
+        ..Default::default()
+    })?;
+    bindings.register(
+        &mut w,
+        PhysicsBodySpawn {
+            entity: road,
+            position: DVec3::new(0.0, -0.25, 0.0),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Static,
+            shape: ColliderShape::Box {
+                half_extents: [640.0, 0.25, 640.0],
+            }
+            .into(),
+            mass: 0.0,
+            friction: 0.8,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        },
+    );
+
+    let cfg = PhysicsActivationConfig {
+        body: engine_core::ActivationBand::new(96.0, 112.0),
+        query: engine_core::ActivationBand::new(160.0, 184.0),
+    };
+    let prev = PhysicsOutputBuffer::default();
+
+    // Activate at city origin (0, 0, 0).
+    bindings.refresh_activity(&mut w, DVec3::ZERO, &cfg);
+    let mut input = PhysicsInputBuffer::default();
+    bindings.sync(&mut w, &assets, &prev, &mut input);
+    assert_eq!(input.spawn_bodies.len(), 1);
+
+    // Move viewer to (-360, 244, 10) — well outside 184 m from (0, 0), yet still inside the 640 m road slab.
+    bindings.refresh_activity(&mut w, DVec3::new(-360.0, 244.0, 10.0), &cfg);
+    let mut input2 = PhysicsInputBuffer::default();
+    bindings.sync(&mut w, &assets, &prev, &mut input2);
+    assert!(
+        input2.remove_bodies.is_empty(),
+        "citywide ground slab must stay resident while viewer is within its horizontal footprint"
+    );
+    Ok(())
+}

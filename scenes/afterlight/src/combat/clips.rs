@@ -1,137 +1,9 @@
-//! Procedural glowing plasma greatsword meshes and 30-fps 15-bone keyframe combat clips.
+//! Procedural 30-fps 15-bone multi-keyframe combat animation synthesizer.
 
-use engine_sim::authoring::{
-    MeshAsset, MeshCpuRetention, MeshFlags, MotionBank, MotionPose, smoothstep,
-};
+use engine_sim::authoring::{MotionBank, MotionPose, smoothstep};
 use glam::{Quat, Vec2, Vec3};
-// =============================================================================
 
-#[derive(Default)]
-struct MeshBuilder {
-    pos: Vec<[f32; 3]>,
-    nrm: Vec<[f32; 3]>,
-    uvs: Vec<[f32; 2]>,
-    idx: Vec<u32>,
-}
-
-impl MeshBuilder {
-    fn push_quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3) {
-        let n = (b - a).cross(c - a).normalize_or(Vec3::Y);
-        let base = self.pos.len() as u32;
-        for (i, p) in [a, b, c, d].into_iter().enumerate() {
-            self.pos.push(p.to_array());
-            self.nrm.push(n.to_array());
-            self.uvs.push(match i {
-                0 => [0.0, 0.0],
-                1 => [1.0, 0.0],
-                2 => [1.0, 1.0],
-                _ => [0.0, 1.0],
-            });
-        }
-        self.idx
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-
-    fn push_box(&mut self, min: Vec3, max: Vec3) {
-        let (x0, y0, z0) = (min.x, min.y, min.z);
-        let (x1, y1, z1) = (max.x, max.y, max.z);
-        let v = Vec3::new;
-        self.push_quad(v(x0, y0, z1), v(x1, y0, z1), v(x1, y1, z1), v(x0, y1, z1));
-        self.push_quad(v(x1, y0, z0), v(x0, y0, z0), v(x0, y1, z0), v(x1, y1, z0));
-        self.push_quad(v(x1, y0, z1), v(x1, y0, z0), v(x1, y1, z0), v(x1, y1, z1));
-        self.push_quad(v(x0, y0, z0), v(x0, y0, z1), v(x0, y1, z1), v(x0, y1, z0));
-        self.push_quad(v(x0, y1, z1), v(x1, y1, z1), v(x1, y1, z0), v(x0, y1, z0));
-        self.push_quad(v(x0, y0, z0), v(x1, y0, z0), v(x1, y0, z1), v(x0, y0, z1));
-    }
-
-    fn finish(self, name: &str, bounds_radius: f32) -> MeshAsset {
-        let mut mesh = MeshAsset {
-            name: name.into(),
-            positions: self.pos,
-            normals: self.nrm,
-            uvs: self.uvs,
-            joints: Vec::new(),
-            weights: Vec::new(),
-            indices: self.idx,
-            bounds_center: [0.0; 3],
-            bounds_radius,
-            flags: MeshFlags::DAG_ELIGIBLE,
-            bake_surface: None,
-        };
-        mesh.compute_bounds();
-        mesh.set_cpu_retention(MeshCpuRetention::ReleaseAfterGpuUpload);
-        mesh
-    }
-}
-
-pub(super) fn build_sword_hilt_mesh() -> MeshAsset {
-    let mut mb = MeshBuilder::default();
-    // Grip handle along Z (-0.24 .. +0.06)
-    mb.push_box(
-        Vec3::new(-0.022, -0.022, -0.24),
-        Vec3::new(0.022, 0.022, 0.06),
-    );
-    // Pommel cap
-    mb.push_box(
-        Vec3::new(-0.032, -0.032, -0.28),
-        Vec3::new(0.032, 0.032, -0.23),
-    );
-    // Angular cyber crossguard
-    mb.push_box(Vec3::new(-0.032, -0.13, 0.05), Vec3::new(0.032, 0.13, 0.12));
-    // Dark metallic spine running partway up the blade
-    mb.push_box(
-        Vec3::new(-0.015, -0.028, 0.11),
-        Vec3::new(0.015, 0.028, 0.95),
-    );
-    mb.finish("CyberBlade_Hilt", 1.0)
-}
-
-pub(super) fn build_sword_blade_mesh(length: f32) -> MeshAsset {
-    // Sleek diamond-section glowing plasma blade extending along +Z (0.11 .. length)
-    let mut mb = MeshBuilder::default();
-    let z0 = 0.11;
-    let z_mid = length * 0.82;
-    let z_tip = length;
-    let hw = 0.020; // half thickness X
-    let hh = 0.056; // half blade width Y
-    let hh_mid = 0.044;
-
-    let r0 = [
-        Vec3::new(0.0, hh, z0),
-        Vec3::new(hw, 0.0, z0),
-        Vec3::new(0.0, -hh, z0),
-        Vec3::new(-hw, 0.0, z0),
-    ];
-    let r1 = [
-        Vec3::new(0.0, hh_mid, z_mid),
-        Vec3::new(hw * 0.85, 0.0, z_mid),
-        Vec3::new(0.0, -hh_mid, z_mid),
-        Vec3::new(-hw * 0.85, 0.0, z_mid),
-    ];
-    let tip = Vec3::new(0.0, 0.012, z_tip);
-    for i in 0..4 {
-        let j = (i + 1) % 4;
-        mb.push_quad(r0[i], r0[j], r1[j], r1[i]);
-        // Tapered diamond tip triangle
-        let a = r1[i];
-        let b = r1[j];
-        let n = (b - a).cross(tip - a).normalize_or(Vec3::Y);
-        let base = mb.pos.len() as u32;
-        for p in [a, b, tip] {
-            mb.pos.push(p.to_array());
-            mb.nrm.push(n.to_array());
-            mb.uvs.push([0.5, 1.0]);
-        }
-        mb.idx.extend_from_slice(&[base, base + 1, base + 2]);
-    }
-    mb.finish("CyberBlade_Plasma", length)
-}
-
-// =============================================================================
-// 2. Procedural 30-FPS 15-Bone Multi-Keyframe Combat Animation Synthesizer
-// =============================================================================
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct BoneFrame {
     /// Time in `[0.0, 1.0]` normalized over the clip.
     t: f32,
@@ -153,30 +25,6 @@ struct BoneFrame {
     thigh_l: [f32; 3],
     calf_l: [f32; 3],
     foot_l: [f32; 3],
-}
-
-impl Default for BoneFrame {
-    fn default() -> Self {
-        Self {
-            t: 0.0,
-            hip_offset: Vec3::ZERO,
-            pelvis: [0.0; 3],
-            spine: [0.0; 3],
-            head: [0.0; 3],
-            upperarm_r: [0.0; 3],
-            lowerarm_r: [0.0; 3],
-            hand_r: [0.0; 3],
-            upperarm_l: [0.0; 3],
-            lowerarm_l: [0.0; 3],
-            hand_l: [0.0; 3],
-            thigh_r: [0.0; 3],
-            calf_r: [0.0; 3],
-            foot_r: [0.0; 3],
-            thigh_l: [0.0; 3],
-            calf_l: [0.0; 3],
-            foot_l: [0.0; 3],
-        }
-    }
 }
 
 fn deg_quat([x, y, z]: [f32; 3]) -> Quat {
@@ -273,6 +121,18 @@ fn bake_combat_clip(
     (out, out_rots)
 }
 
+fn append_clip(
+    bank: &mut MotionBank,
+    name: &str,
+    looping: bool,
+    duration_s: f32,
+    keys: &[BoneFrame],
+    ground_vel: Vec2,
+) {
+    let (poses, rots) = bake_combat_clip(bank, duration_s, keys, ground_vel);
+    bank.append_procedural_clip(name, looping, poses, &rots);
+}
+
 fn stance_pose(t: f32) -> BoneFrame {
     BoneFrame {
         t,
@@ -295,20 +155,18 @@ fn stance_pose(t: f32) -> BoneFrame {
     }
 }
 
-pub(super) fn append_combat_clips(bank: &mut MotionBank) {
-    // 1. Athletic Combat Stance (subtle breathing bob, looped)
+fn stance_keys() -> [BoneFrame; 3] {
     let st0 = stance_pose(0.0);
     let mut st1 = stance_pose(0.5);
     st1.hip_offset.y = -0.085;
     st1.spine[0] = 13.0;
     st1.upperarm_r[0] = -40.0;
     st1.upperarm_l[0] = -46.0;
-    let st2 = stance_pose(1.0);
-    let (poses, rots) = bake_combat_clip(bank, 1.4, &[st0, st1, st2], Vec2::ZERO);
-    bank.append_procedural_clip("combat_stance", true, poses, &rots);
+    [st0, st1, stance_pose(1.0)]
+}
 
-    // 2. Skill 1: Blazing Horizon Slash (wind-up right -> explosive 240° sweep left -> follow-through)
-    let slash_keys = [
+fn slash_keys() -> [BoneFrame; 5] {
+    [
         stance_pose(0.0),
         BoneFrame {
             t: 0.24, // Deep wind-up coiled right
@@ -362,12 +220,11 @@ pub(super) fn append_combat_clips(bank: &mut MotionBank) {
             ..Default::default()
         },
         stance_pose(1.0),
-    ];
-    let (poses, rots) = bake_combat_clip(bank, 1.75, &slash_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_slash", false, poses, &rots);
+    ]
+}
 
-    // 3. Skill 2: Volt Dash-Blink & Rising Uppercut Slash
-    let dash_keys = [
+fn dash_keys() -> [BoneFrame; 5] {
+    [
         stance_pose(0.0),
         BoneFrame {
             t: 0.22, // Athletic lightning-sprint coil
@@ -421,12 +278,11 @@ pub(super) fn append_combat_clips(bank: &mut MotionBank) {
             ..Default::default()
         },
         stance_pose(1.0),
-    ];
-    let (poses, rots) = bake_combat_clip(bank, 1.9, &dash_keys, Vec2::new(0.0, 1.4));
-    bank.append_procedural_clip("combat_dash", false, poses, &rots);
+    ]
+}
 
-    // 4. Skill 3A: Arcane Nova Charge (feet planted wide, raising glowing blade & left palm skyward)
-    let charge_keys = [
+fn charge_keys() -> [BoneFrame; 4] {
+    [
         stance_pose(0.0),
         BoneFrame {
             t: 0.35,
@@ -479,12 +335,11 @@ pub(super) fn append_combat_clips(bank: &mut MotionBank) {
             calf_l: [42.0, 0.0, 0.0],
             ..Default::default()
         },
-    ];
-    let (poses, rots) = bake_combat_clip(bank, 1.4, &charge_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_charge", false, poses, &rots);
+    ]
+}
 
-    // 5. Skill 3B: Airborne Leap & Overhead Orbital Ground Slam!
-    let slam_keys = [
+fn slam_keys() -> [BoneFrame; 5] {
+    [
         BoneFrame {
             t: 0.0,
             hip_offset: Vec3::new(0.0, -0.16, 0.0),
@@ -553,41 +408,40 @@ pub(super) fn append_combat_clips(bank: &mut MotionBank) {
             ..Default::default()
         },
         stance_pose(1.0),
-    ];
-    let (poses, rots) = bake_combat_clip(bank, 1.55, &slam_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_slam", false, poses, &rots);
+    ]
+}
 
-    // 6. Skill 4: Twin-Spiral 360° Tornado Slash (2 full continuous pelvis revolutions!)
-    let mut spiral_keys = Vec::new();
+fn spiral_keys() -> Vec<BoneFrame> {
     let steps = 12;
-    for s in 0..=steps {
-        let u = s as f32 / steps as f32;
-        let spin_deg = u * 720.0; // Two full explosive 360° revolutions!
-        let lift = (u * std::f32::consts::PI).sin() * 0.28;
-        let arm_wave = (u * std::f32::consts::TAU * 2.0).sin() * 18.0;
-        spiral_keys.push(BoneFrame {
-            t: u,
-            hip_offset: Vec3::new(0.0, -0.06 + lift, 0.0),
-            pelvis: [10.0, spin_deg, 0.0],
-            spine: [14.0, 26.0, 8.0],
-            head: [-10.0, -18.0, 0.0],
-            upperarm_r: [-86.0 + arm_wave, 15.0, -42.0],
-            lowerarm_r: [-14.0, 0.0, 0.0],
-            hand_r: [-8.0, 0.0, 14.0],
-            upperarm_l: [-76.0 - arm_wave, -15.0, 56.0],
-            lowerarm_l: [-24.0, 0.0, 0.0],
-            thigh_r: [-22.0, 0.0, -18.0],
-            calf_r: [46.0, 0.0, 0.0],
-            thigh_l: [18.0, 0.0, 18.0],
-            calf_l: [38.0, 0.0, 0.0],
-            ..Default::default()
-        });
-    }
-    let (poses, rots) = bake_combat_clip(bank, 2.0, &spiral_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_spiral", false, poses, &rots);
+    (0..=steps)
+        .map(|s| {
+            let u = s as f32 / steps as f32;
+            let spin_deg = u * 720.0; // Two full explosive 360° revolutions!
+            let lift = (u * std::f32::consts::PI).sin() * 0.28;
+            let arm_wave = (u * std::f32::consts::TAU * 2.0).sin() * 18.0;
+            BoneFrame {
+                t: u,
+                hip_offset: Vec3::new(0.0, -0.06 + lift, 0.0),
+                pelvis: [10.0, spin_deg, 0.0],
+                spine: [14.0, 26.0, 8.0],
+                head: [-10.0, -18.0, 0.0],
+                upperarm_r: [-86.0 + arm_wave, 15.0, -42.0],
+                lowerarm_r: [-14.0, 0.0, 0.0],
+                hand_r: [-8.0, 0.0, 14.0],
+                upperarm_l: [-76.0 - arm_wave, -15.0, 56.0],
+                lowerarm_l: [-24.0, 0.0, 0.0],
+                thigh_r: [-22.0, 0.0, -18.0],
+                calf_r: [46.0, 0.0, 0.0],
+                thigh_l: [18.0, 0.0, 18.0],
+                calf_l: [38.0, 0.0, 0.0],
+                ..Default::default()
+            }
+        })
+        .collect()
+}
 
-    // 7. Rival Guard / Parry Stance
-    let guard_keys = [
+fn guard_keys() -> [BoneFrame; 3] {
+    [
         stance_pose(0.0),
         BoneFrame {
             t: 0.35,
@@ -607,12 +461,11 @@ pub(super) fn append_combat_clips(bank: &mut MotionBank) {
             ..Default::default()
         },
         stance_pose(1.0),
-    ];
-    let (poses, rots) = bake_combat_clip(bank, 1.5, &guard_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_guard", true, poses, &rots);
+    ]
+}
 
-    // 8. Rival Impact Stagger / Knockback Recovery
-    let stagger_keys = [
+fn stagger_keys() -> [BoneFrame; 3] {
+    [
         stance_pose(0.0),
         BoneFrame {
             t: 0.25,
@@ -631,7 +484,52 @@ pub(super) fn append_combat_clips(bank: &mut MotionBank) {
             ..Default::default()
         },
         stance_pose(1.0),
-    ];
-    let (poses, rots) = bake_combat_clip(bank, 1.15, &stagger_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_stagger", false, poses, &rots);
+    ]
+}
+
+pub(super) fn append_combat_clips(bank: &mut MotionBank) {
+    // 1. Athletic Combat Stance (subtle breathing bob, looped)
+    append_clip(bank, "combat_stance", true, 1.4, &stance_keys(), Vec2::ZERO);
+    // 2. Skill 1: Blazing Horizon Slash (wind-up right -> 240° sweep left -> follow-through)
+    append_clip(bank, "combat_slash", false, 1.75, &slash_keys(), Vec2::ZERO);
+    // 3. Skill 2: Volt Dash-Blink & Rising Uppercut Slash
+    append_clip(
+        bank,
+        "combat_dash",
+        false,
+        1.9,
+        &dash_keys(),
+        Vec2::new(0.0, 1.4),
+    );
+    // 4. Skill 3A: Arcane Nova Charge (feet planted wide, raising glowing blade & left palm skyward)
+    append_clip(
+        bank,
+        "combat_charge",
+        false,
+        1.4,
+        &charge_keys(),
+        Vec2::ZERO,
+    );
+    // 5. Skill 3B: Airborne Leap & Overhead Orbital Ground Slam
+    append_clip(bank, "combat_slam", false, 1.55, &slam_keys(), Vec2::ZERO);
+    // 6. Skill 4: Twin-Spiral 360° Tornado Slash (2 full continuous pelvis revolutions)
+    append_clip(
+        bank,
+        "combat_spiral",
+        false,
+        2.0,
+        &spiral_keys(),
+        Vec2::ZERO,
+    );
+    // 7. Rival Guard / Parry Stance
+    append_clip(bank, "combat_guard", true, 1.5, &guard_keys(), Vec2::ZERO);
+    // 8. Rival Impact Stagger / Knockback Recovery
+    append_clip(
+        bank,
+        "combat_stagger",
+        false,
+        1.15,
+        &stagger_keys(),
+        Vec2::ZERO,
+    );
 }

@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 3 — 去中心化渲染特性层（Optional Native Hardware Upscaling & Ray Reconstruction Plugin Crate）
 - **Crate 路径**：`crates/render-ngx`
-- **工作区依赖**：`engine-render-core`（可选特性 `sdk = ["dep:cc", "dep:ash", "dep:engine-rhi-vulkan"]`，默认无 SDK 构建零 `engine-rhi-vulkan` / `ash` 依赖）；**全工作区唯一因原生 C++ Vulkan SDK 互操作而在 `sdk` 特性下引入 `engine-rhi-vulkan` 的 `render-*` 包**。
+- **工作区依赖**：`engine-render-api`（可选特性 `sdk = ["dep:cc", "dep:ash", "dep:engine-rhi-vulkan"]`，默认无 SDK 构建零 `engine-rhi-vulkan` / `ash` / `engine-render-core` 依赖）；**全工作区唯一因原生 C++ Vulkan SDK 互操作而在 `sdk` 特性下引入 `engine-rhi-vulkan` 的 `render-*` 包**。
 
 ---
 

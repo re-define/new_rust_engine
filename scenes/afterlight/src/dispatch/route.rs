@@ -21,51 +21,47 @@ pub(super) const INNER_LANE_M: f64 = 8.12;
 /// Curbs sit at `±5.32 m`; pedestrians stop at `±6.25 m` while waiting for WALK signal.
 pub(super) const CURB_WAIT_M: f64 = 6.25;
 
+/// Sidewalk leg parameters carried while walking or resuming after storefront browsing.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SidewalkState {
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    pub dir: Dir,
+    /// `+1` = right-hand sidewalk relative to `dir`, `-1` = left-hand sidewalk.
+    pub side: i8,
+    /// Lateral offset from street centerline (`OUTER_LANE_M` or `INNER_LANE_M`).
+    pub lane: f64,
+    /// Optional mid-block storefront browse pause position (`0..1` along leg, or `None`).
+    pub browse_at: Option<f64>,
+}
+
+/// Crosswalk parameters shared between curb waiting and active roadway crossing.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CrosswalkPlan {
+    pub at: (i32, i32),
+    pub crosswalk_side: Dir,
+    pub cross_dir: Dir,
+    pub target_pos: DVec3,
+    pub next_dir: Dir,
+    pub next_side: i8,
+    pub lane: f64,
+}
+
 /// Current multi-block navigation & social state for an `UrbanPedestrian`.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum PedMode {
     /// Walking along a block sidewalk from junction `from` toward junction `to`.
-    Sidewalk {
-        from: (i32, i32),
-        to: (i32, i32),
-        dir: Dir,
-        /// `+1` = right-hand sidewalk relative to `dir`, `-1` = left-hand sidewalk.
-        side: i8,
-        /// Lateral offset from street centerline (`OUTER_LANE_M` or `INNER_LANE_M`).
-        lane: f64,
-        /// Optional mid-block storefront browse pause position (`0..1` along leg, or `None`).
-        browse_at: Option<f64>,
-    },
+    Sidewalk(SidewalkState),
     /// Paused in front of a neon storefront / market stall / plaza window (`Idle` pose).
     Browsing {
-        resume_from: (i32, i32),
-        resume_to: (i32, i32),
-        dir: Dir,
-        side: i8,
-        lane: f64,
+        resume: SidewalkState,
         look_dir: Vec3,
         until_s: f64,
     },
     /// Waiting on the curb at junction `at` for the crosswalk signal to allow crossing.
-    WaitingCrosswalk {
-        at: (i32, i32),
-        crosswalk_side: Dir,
-        cross_dir: Dir,
-        target_pos: DVec3,
-        next_dir: Dir,
-        next_side: i8,
-        lane: f64,
-    },
+    WaitingCrosswalk(CrosswalkPlan),
     /// Actively crossing the zebra stripes (marks `TrafficBoard` so vehicles yield!).
-    Crossing {
-        at: (i32, i32),
-        crosswalk_side: Dir,
-        cross_dir: Dir,
-        target_pos: DVec3,
-        next_dir: Dir,
-        next_side: i8,
-        lane: f64,
-    },
+    Crossing(CrosswalkPlan),
     /// Patrols an authored storefront/plaza corridor with social-force crowd avoidance & pauses.
     Promenade {
         from: DVec3,
@@ -87,7 +83,7 @@ pub(super) struct UrbanPedestrian {
 
 impl UrbanPedestrian {
     #[inline]
-    pub(super) fn next_rand(&mut self) -> u64 {
+    fn next_rand(&mut self) -> u64 {
         crate::splitmix64(&mut self.rng_state)
     }
 
@@ -140,7 +136,7 @@ impl UrbanPedestrian {
                 dir.turn_left()
             };
             let target_pos = Self::sidewalk_point(at, dir, CROSSWALK_OFFSET_M + 0.6, side, lane);
-            self.mode = PedMode::WaitingCrosswalk {
+            self.mode = PedMode::WaitingCrosswalk(CrosswalkPlan {
                 at,
                 crosswalk_side,
                 cross_dir: dir,
@@ -148,7 +144,7 @@ impl UrbanPedestrian {
                 next_dir: dir,
                 next_side: side,
                 lane,
-            };
+            });
             return;
         }
         if roll < 0.72 {
@@ -172,7 +168,7 @@ impl UrbanPedestrian {
             };
             let target_pos =
                 Self::sidewalk_point(at, dir, -CROSSWALK_OFFSET_M, new_side, CURB_WAIT_M + 0.35);
-            self.mode = PedMode::WaitingCrosswalk {
+            self.mode = PedMode::WaitingCrosswalk(CrosswalkPlan {
                 at,
                 crosswalk_side,
                 cross_dir,
@@ -180,31 +176,31 @@ impl UrbanPedestrian {
                 next_dir,
                 next_side,
                 lane,
-            };
+            });
             return;
         }
         if can_turn_corner {
             let browse_at = (self.rand_unit() < 0.30).then(|| 0.28 + self.rand_unit() * 0.44);
-            self.mode = PedMode::Sidewalk {
+            self.mode = PedMode::Sidewalk(SidewalkState {
                 from: at,
                 to: turn_target,
                 dir: corner_turn_dir,
                 side,
                 lane,
                 browse_at,
-            };
+            });
             return;
         }
         let (bx, bz) = dir.opposite().step_grid();
         let back = (at.0 + bx, at.1 + bz);
-        self.mode = PedMode::Sidewalk {
+        self.mode = PedMode::Sidewalk(SidewalkState {
             from: at,
             to: back,
             dir: dir.opposite(),
             side: -side,
             lane,
             browse_at: None,
-        };
+        });
     }
 
     pub(super) fn begin_next_sidewalk(
@@ -225,13 +221,13 @@ impl UrbanPedestrian {
             to = (at.0 + rx, at.1 + rz);
         }
         let browse_at = (self.rand_unit() < 0.32).then(|| 0.25 + self.rand_unit() * 0.50);
-        self.mode = PedMode::Sidewalk {
+        self.mode = PedMode::Sidewalk(SidewalkState {
             from: at,
             to,
             dir,
             side,
             lane,
             browse_at,
-        };
+        });
     }
 }

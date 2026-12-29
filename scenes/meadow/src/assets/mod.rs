@@ -32,21 +32,9 @@ pub(super) struct MeshAcc {
 }
 
 impl MeshAcc {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn push_tri(
-        &mut self,
-        a: Vec3,
-        b: Vec3,
-        c: Vec3,
-        na: Vec3,
-        nb: Vec3,
-        nc: Vec3,
-        uva: [f32; 2],
-        uvb: [f32; 2],
-        uvc: [f32; 2],
-    ) {
+    pub(super) fn push_tri(&mut self, pts: [Vec3; 3], nrms: [Vec3; 3], uvs: [[f32; 2]; 3]) {
         let base = self.pos.len() as u32;
-        for ((p, n), uv) in [(a, na), (b, nb), (c, nc)].into_iter().zip([uva, uvb, uvc]) {
+        for ((p, n), uv) in pts.into_iter().zip(nrms).zip(uvs) {
             self.pos.push(p.to_array());
             self.nrm.push(n.normalize_or(Vec3::Y).to_array());
             self.uvs.push(uv);
@@ -167,6 +155,41 @@ impl MeshAcc {
             let d = a + 3;
             self.idx.extend_from_slice(&[a, c, b, b, c, d]);
         }
+    }
+
+    pub(super) fn push_ring(
+        &mut self,
+        center: Vec3,
+        axes: [Vec3; 2],
+        ring_radius: f32,
+        tube_radius: f32,
+        segs: [u32; 2],
+    ) {
+        let [ring_segs, tube_segs] = segs;
+        let [ax, ay] = axes;
+        for s in 0..ring_segs {
+            let a0 = (s as f32 / ring_segs as f32) * TAU;
+            let a1 = ((s + 1) as f32 / ring_segs as f32) * TAU;
+            let p0 = center + (ax * a0.cos() + ay * a0.sin()) * ring_radius;
+            let p1 = center + (ax * a1.cos() + ay * a1.sin()) * ring_radius;
+            self.push_cylinder(p0, p1, tube_radius, tube_radius, tube_segs);
+        }
+    }
+
+    pub(super) fn push_xz_ring(
+        &mut self,
+        y: f32,
+        ring_radius: f32,
+        tube_radius: f32,
+        segs: [u32; 2],
+    ) {
+        self.push_ring(
+            Vec3::new(0.0, y, 0.0),
+            [Vec3::X, Vec3::Z],
+            ring_radius,
+            tube_radius,
+            segs,
+        );
     }
 
     pub(super) fn push_sphere(&mut self, center: Vec3, radius: Vec3, rings: u32, segs: u32) {

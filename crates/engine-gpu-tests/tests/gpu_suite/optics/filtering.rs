@@ -22,24 +22,18 @@ fn unresolved_cutout_retains_area_for_direct_and_paged_images() -> Result<()> {
     }
     let mesh = assets.insert_named("filter/plane", plane);
     let mat = assets.insert_named("filter/cutout", MaterialAsset::default());
-    let id = e.world.spawn(EntitySpawnDesc {
-        mesh: mesh.id,
-        material: mat.id,
-        world_position: cam.world_pos + 3. * DVec3::Z,
-        scale: Vec3::new(7., 7., 0.2),
-        bounds_radius: 6.,
-        ..Default::default()
-    })?;
-    assert!(e.world.insert_bundle(
-        id,
-        (
-            ShadowComponent { cast: false },
-            ClusterGeometryComponent {
-                mode: GeometryMode::Traditional,
-                ..Default::default()
-            },
-        ),
-    ));
+    spawn_traditional(
+        &mut e,
+        EntitySpawnDesc {
+            mesh: mesh.id,
+            material: mat.id,
+            world_position: cam.world_pos + 3. * DVec3::Z,
+            scale: Vec3::new(7., 7., 0.2),
+            bounds_radius: 6.,
+            ..Default::default()
+        },
+        false,
+    )?;
     for size in [64u32, 512] {
         let mut rgba8 = vec![255; (size * size * 4) as usize];
         for (i, p) in rgba8.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -103,24 +97,18 @@ fn hot_material_edits_match_interpreted_pixels_and_release_the_program() -> Resu
     e.render_config.geometry.raster_audit = true;
     let cube = assets.insert_named("filter/swatch", primitives::unit_cube());
     let mat = assets.insert_named("filter/material", MaterialAsset::default());
-    let id = e.world.spawn(EntitySpawnDesc {
-        mesh: cube.id,
-        material: mat.id,
-        world_position: cam.world_pos + 3. * DVec3::Z,
-        scale: Vec3::new(10., 10., 0.2),
-        bounds_radius: 10.,
-        ..Default::default()
-    })?;
-    assert!(e.world.insert_bundle(
-        id,
-        (
-            ShadowComponent { cast: false },
-            ClusterGeometryComponent {
-                mode: GeometryMode::Traditional,
-                ..Default::default()
-            },
-        )
-    ));
+    spawn_traditional(
+        &mut e,
+        EntitySpawnDesc {
+            mesh: cube.id,
+            material: mat.id,
+            world_position: cam.world_pos + 3. * DVec3::Z,
+            scale: Vec3::new(10., 10., 0.2),
+            bounds_radius: 10.,
+            ..Default::default()
+        },
+        false,
+    )?;
     let graph = MaterialGraph {
         nodes: vec![
             Node::Input(Input::Parameter),

@@ -33,7 +33,7 @@ use engine_sim::authoring::{
 };
 use engine_sim::{AgentPart, NpcAgent, scene::SceneBuilder};
 use glam::{DVec3, Quat, Vec3};
-use route::{INNER_LANE_M, OUTER_LANE_M, PedMode, SIDEWALK_Y, UrbanPedestrian};
+use route::{INNER_LANE_M, OUTER_LANE_M, PedMode, SIDEWALK_Y, SidewalkState, UrbanPedestrian};
 use std::{path::Path, sync::Arc};
 
 /// Eight distinct linear jacket/shell albedos applied cleanly to `Pico`'s `paintable` `"Postal"` surface.
@@ -223,14 +223,14 @@ fn sidewalk_start(
     (
         home,
         yaw,
-        PedMode::Sidewalk {
+        PedMode::Sidewalk(SidewalkState {
             from,
             to,
             dir,
             side,
             lane,
             browse_at,
-        },
+        }),
     )
 }
 

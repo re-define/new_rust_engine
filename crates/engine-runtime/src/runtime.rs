@@ -17,10 +17,10 @@ use crate::telemetry::EngineBridgeEnd;
 use anyhow::{Context, Result};
 use engine_assets::{AssetRegistry, SkeletonAsset};
 use engine_core::AssetHandle;
-use engine_core::time::{FrameInput, FrameTime};
+use engine_core::time::FrameInput;
 use engine_physics::PhysicsBodySpawn;
 use engine_render_core::reconstruction::{Reconstruction, ReconstructionMode};
-use engine_render_core::{CameraSnapshot, RenderConfig};
+use engine_render_core::{CameraSnapshot, CloudMode, RenderConfig};
 use engine_rhi_vulkan::{SwapchainConfig, VulkanDevice, VulkanSwapchain};
 pub use engine_sim::graph::{BuiltinStep, WorldSystemGraph, wprod, wsys};
 pub use engine_sim::{
@@ -28,8 +28,7 @@ pub use engine_sim::{
     SimFrameOutcome, SimRuntime, SimStepOptions, SkinSlices, SnapshotInput,
 };
 use engine_uaf::{MotionBank, TraitStack};
-use engine_world::{Schedule, StreamingConfig, World};
-use glam::DVec3;
+use engine_world::{Schedule, World};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -166,14 +165,18 @@ impl EngineRuntime {
         window_handle: RawWindowHandle,
         display_handle: RawDisplayHandle,
     ) -> Result<Self> {
-        let (device, resolve) = Self::create_device(&cfg, true)?;
-        let swapchain = VulkanSwapchain::new(
-            Arc::clone(&device),
+        let surface = Self::prepare_surface(
+            &cfg,
             window_handle,
             display_handle,
-            [cfg.width, cfg.height],
+            SwapchainConfig::default(),
         )?;
-        Self::new_with_device(cfg, device, Some(swapchain), resolve)
+        Self::new_with_device(
+            cfg,
+            surface.device,
+            Some(surface.swapchain),
+            surface.reconstruction,
+        )
     }
 
     fn new_with_device(
@@ -364,12 +367,7 @@ impl EngineRuntime {
         let mut render_config = self.sim.render_config;
         render_config.capture_timeline |= self.studio.panel == Some("timeline");
         if let Some(cov) = self.studio.cloud_override {
-            render_config.atmosphere.cloud_layer[2] = cov;
-            render_config.options.clouds = if cov > 0.01 {
-                engine_render_core::CloudMode::Scene
-            } else {
-                engine_render_core::CloudMode::Clear
-            };
+            apply_cloud_coverage(&mut render_config, cov);
             if render_config.stylized.shadow_tint_sky[3] > 0.5 {
                 render_config.stylized.sky_zenith_cloud[3] = cov;
             }
@@ -400,13 +398,15 @@ impl EngineRuntime {
         if let Some(bridge) = bridge {
             self.publish_telemetry(
                 bridge,
-                &sim_out.stream,
-                hour_of_day,
-                wind_strength,
-                sim_out.active_npcs,
-                &outcome,
-                active_lights,
-                celestial_phase,
+                inspection::TelemetryFrameContext {
+                    stream_stats: &sim_out.stream,
+                    hour_of_day,
+                    wind_strength,
+                    active_npcs: sim_out.active_npcs,
+                    outcome: &outcome,
+                    active_lights,
+                    celestial_phase,
+                },
             );
         }
         // Advance message retention epoch once per frame (2-frame double-buffered retention).
@@ -440,6 +440,15 @@ impl EngineRuntime {
             packets.insert_arc(hud);
         }
     }
+}
+
+pub(crate) fn apply_cloud_coverage(render_config: &mut RenderConfig, cov: f32) {
+    render_config.atmosphere.cloud_layer[2] = cov;
+    render_config.options.clouds = if cov > 0.01 {
+        CloudMode::Scene
+    } else {
+        CloudMode::Clear
+    };
 }
 
 fn apply_static_feedback(world: &mut World, metrics: &RenderThreadMetrics) {

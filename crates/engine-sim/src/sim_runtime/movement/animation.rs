@@ -6,9 +6,9 @@ mod tests;
 use engine_mover::{GraphMove, GraphStep, ModeId, MoverSyncState, ResolvedStep, StepGraph};
 use engine_uaf::{GraphDrive, StepRig};
 
-pub use crate::AgentGraphStep;
+use crate::AgentGraphStep;
 
-pub(crate) struct FixedJob<'a> {
+pub(in crate::sim_runtime) struct FixedJob<'a> {
     pub actor: &'a mut UafInstance,
     pub rig: Option<StepRig<'a>>,
     pub stack: &'a TraitStack,
@@ -16,7 +16,7 @@ pub(crate) struct FixedJob<'a> {
     pub targets: &'a [WarpTarget],
 }
 
-pub(crate) struct Driver<'a, 'rig> {
+pub(in crate::sim_runtime) struct Driver<'a, 'rig> {
     pub job: &'a mut FixedJob<'rig>,
     pub behavior: &'a mut dyn AgentBehavior,
     pub bank: &'a MotionBank,

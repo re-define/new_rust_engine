@@ -299,17 +299,7 @@ pub fn build_winter_snowman_and_backpack_meshes() -> (MeshAsset, MeshAsset, Mesh
     );
 
     let mut scarf = MeshAcc::default();
-    for s in 0..14 {
-        let a0 = (s as f32 / 14.0) * TAU;
-        let a1 = ((s + 1) as f32 / 14.0) * TAU;
-        scarf.push_cylinder(
-            Vec3::new(a0.cos() * 0.23, 0.63, a0.sin() * 0.23),
-            Vec3::new(a1.cos() * 0.23, 0.63, a1.sin() * 0.23),
-            0.055,
-            0.055,
-            6,
-        );
-    }
+    scarf.push_xz_ring(0.63, 0.23, 0.055, [14, 6]);
     scarf.push_box(Vec3::new(0.14, 0.36, 0.16), Vec3::new(0.24, 0.64, 0.24));
     scarf.push_cylinder(
         Vec3::new(0.0, 0.86, 0.22),

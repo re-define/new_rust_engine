@@ -23,24 +23,18 @@ fn install_slabs(e: &mut EngineRuntime) -> Result<()> {
                 ..Default::default()
             },
         );
-        let id = e.world.spawn(EntitySpawnDesc {
-            world_position: DVec3::new(x, 339.9, 0.),
-            mesh: mesh.id,
-            material: mat.id,
-            scale: Vec3::new(8., 0.2, 16.),
-            bounds_radius: 9.,
-            ..Default::default()
-        })?;
-        e.world.insert_bundle(
-            id,
-            (
-                ShadowComponent { cast: false },
-                ClusterGeometryComponent {
-                    mode: GeometryMode::Traditional,
-                    ..Default::default()
-                },
-            ),
-        );
+        spawn_traditional(
+            e,
+            EntitySpawnDesc {
+                world_position: DVec3::new(x, 339.9, 0.),
+                mesh: mesh.id,
+                material: mat.id,
+                scale: Vec3::new(8., 0.2, 16.),
+                bounds_radius: 9.,
+                ..Default::default()
+            },
+            false,
+        )?;
     }
     Ok(())
 }

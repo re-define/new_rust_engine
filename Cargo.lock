@@ -1374,7 +1374,6 @@ dependencies = [
  "engine-jobs",
  "engine-physics",
  "engine-render-core",
- "engine-rhi",
  "engine-rhi-vulkan",
  "engine-sim",
  "engine-telemetry",
@@ -4612,7 +4611,7 @@ dependencies = [
  "anyhow",
  "ash",
  "cc",
- "engine-render-core",
+ "engine-render-api",
  "engine-rhi-vulkan",
 ]
 

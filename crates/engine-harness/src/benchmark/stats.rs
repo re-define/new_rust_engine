@@ -7,6 +7,19 @@ fn add_u32<const N: usize>(dst: &mut [u64; N], src: [u32; N]) {
     }
 }
 
+fn add_usize<const N: usize>(dst: &mut [usize; N], src: [usize; N]) {
+    for (sum, count) in dst.iter_mut().zip(src) {
+        *sum += count;
+    }
+}
+
+fn max_u32(dst: &mut [u32], src: &[u32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    for (peak, &count) in dst.iter_mut().zip(src) {
+        *peak = (*peak).max(count);
+    }
+}
+
 fn traversal_counters(dag: engine_runtime::DagTraversalStats) -> [(&'static str, u32); 14] {
     [
         ("cell_frustum", dag.cell_frustum),
@@ -158,13 +171,7 @@ impl RenderAccum {
         self.sum_hiz_recovered += gs.hiz_recovered_pass2 as u64;
         add_u32(&mut self.light_work, gs.light_work);
         add_u32(&mut self.world_cache, gs.world_cache);
-        for (peak, count) in self
-            .peak_radiance_pages
-            .iter_mut()
-            .zip(&gs.radiance_pages[2..])
-        {
-            *peak = (*peak).max(*count);
-        }
+        max_u32(&mut self.peak_radiance_pages, &gs.radiance_pages[2..]);
         add_u32(&mut self.irradiance, gs.irradiance_field);
         add_u32(&mut self.radiance_pages, gs.radiance_pages);
         add_u32(&mut self.hit_lighting, gs.hit_lighting);
@@ -199,9 +206,7 @@ impl RenderAccum {
         self.sum_bvh_hiz_culled += gs.bvh_nodes_hiz_culled as u64;
         self.sum_instances += u64::from(gs.gpu_scene_instances);
         add_u32(&mut self.light_sum, gs.lights);
-        for (peak, v) in self.peak_lights.iter_mut().zip(gs.lights) {
-            *peak = (*peak).max(v);
-        }
+        max_u32(&mut self.peak_lights, &gs.lights);
         add_u32(&mut self.wind, gs.ray_wind);
         let [dyn_emitted, dyn_cap, dyn_drop] = gs.ray_dyn_instances;
         self.ray_dyn_sum += u64::from(dyn_emitted);
@@ -244,16 +249,12 @@ impl RenderAccum {
     }
 
     fn record_streaming(&mut self, gs: &engine_runtime::GpuStreamStats, raster_audit: bool) {
-        for (peak, load) in self.dag_peaks.iter_mut().zip(gs.traversal.queue_demand) {
-            for (high, current) in peak.iter_mut().zip(load) {
-                *high = (*high).max(current);
-            }
+        for (peak, load) in self.dag_peaks.iter_mut().zip(&gs.traversal.queue_demand) {
+            max_u32(peak, load);
         }
         self.dag_overflow_frames += u32::from(gs.traversal.overflow != 0);
         self.dag_worst_overflow = self.dag_worst_overflow.max(gs.traversal.overflow);
-        for (peak, count) in self.shadow_peaks.iter_mut().zip(gs.shadow_jobs) {
-            *peak = (*peak).max(count);
-        }
+        max_u32(&mut self.shadow_peaks, &gs.shadow_jobs);
         add_u32(&mut self.shadow_drops, gs.shadow_jobs_dropped);
         self.shadow_requests += u64::from(gs.geom_shadow_requests);
         self.prefetched += u64::from(gs.geom_prefetched_pages);
@@ -274,9 +275,7 @@ impl RenderAccum {
             gs.svt_tiles_evicted,
         ];
         add_u32(&mut self.page_sums, demand);
-        for (peak, count) in self.page_peaks.iter_mut().zip(demand) {
-            *peak = (*peak).max(count);
-        }
+        max_u32(&mut self.page_peaks, &demand);
         self.overflow_frames += u32::from(gs.shadow_retried);
         self.sum_mat_pixels += gs.material_pixels_binned as u64;
         if raster_audit {
@@ -432,29 +431,27 @@ impl CpuSimAccum {
         }
         self.reused += engine.extraction_cache.reused_items as u64;
         let a = engine.agent_counts();
-        for (sum, v) in self.agents.iter_mut().zip([
-            a.active,
-            a.reduced,
-            a.background,
-            a.dormant,
-            a.checked,
-            a.cold,
-            a.background_ticks,
-            a.physics,
-            a.animation,
-            a.mover,
-            a.ai,
-        ]) {
-            *sum += v;
-        }
+        add_usize(
+            &mut self.agents,
+            [
+                a.active,
+                a.reduced,
+                a.background,
+                a.dormant,
+                a.checked,
+                a.cold,
+                a.background_ticks,
+                a.physics,
+                a.animation,
+                a.mover,
+                a.ai,
+            ],
+        );
         let stats = engine.extraction_cache.render_world.stats();
-        for (sum, value) in
-            self.pages
-                .iter_mut()
-                .zip([stats.created, stats.updated, stats.retired, stats.shared])
-        {
-            *sum += value;
-        }
+        add_usize(
+            &mut self.pages,
+            [stats.created, stats.updated, stats.retired, stats.shared],
+        );
     }
 }
 

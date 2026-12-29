@@ -24,25 +24,18 @@ fn shutter(
     let mesh = e
         .assets
         .insert_named("visibility/shutter", primitives::unit_cube());
-    let id = e.world.spawn(EntitySpawnDesc {
-        world_position: cam.world_pos + center,
-        mesh: mesh.id,
-        material,
-        scale: size,
-        bounds_radius: size.length() * 0.5,
-        ..Default::default()
-    })?;
-    e.world.insert_bundle(
-        id,
-        (
-            ShadowComponent { cast: true },
-            ClusterGeometryComponent {
-                mode: GeometryMode::Traditional,
-                ..Default::default()
-            },
-        ),
-    );
-    Ok(id)
+    spawn_traditional(
+        e,
+        EntitySpawnDesc {
+            world_position: cam.world_pos + center,
+            mesh: mesh.id,
+            material,
+            scale: size,
+            bounds_radius: size.length() * 0.5,
+            ..Default::default()
+        },
+        true,
+    )
 }
 
 #[test]
@@ -53,12 +46,11 @@ fn soft_shadow_preserves_coverage_and_tracks_disocclusion() -> Result<()> {
     let light =
         |color, power| LightComponent::point(color, power, 10., 0.82).with_casts_shadows(true);
     let warm = [1., 0.36, 0.04];
-    let id = e.world.spawn(EntitySpawnDesc {
-        tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
-        world_position: cam.world_pos + DVec3::new(3., 0., 1.),
-        light: Some(light(warm, 24.)),
-        ..Default::default()
-    })?;
+    let id = spawn_light(
+        &mut e,
+        cam.world_pos + DVec3::new(3., 0., 1.),
+        light(warm, 24.),
+    )?;
     let roi = 8;
     let half = image(&mut e, &cam, phase, 12)?;
     let target = center_mean(&half, roi);
@@ -132,12 +124,7 @@ fn distant_occlusion_updates_visibility_without_receiver_edits() -> Result<()> {
     e.render_config.options.direct = DirectMode::Mega;
     let wall = receiver(&mut e, &cam, 16.)?;
     let light = LightComponent::point([1., 0.36, 0.04], 600., 25., 0.42).with_casts_shadows(true);
-    e.world.spawn(EntitySpawnDesc {
-        tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
-        world_position: cam.world_pos + DVec3::new(8., 0., 1.),
-        light: Some(light),
-        ..Default::default()
-    })?;
+    spawn_light(&mut e, cam.world_pos + DVec3::new(8., 0., 1.), light)?;
     let red = |e: &mut EngineRuntime, n| -> Result<_> {
         Ok(center_mean(&image(e, &cam, phase, n)?, 6)[0])
     };

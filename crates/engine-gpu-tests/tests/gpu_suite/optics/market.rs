@@ -93,6 +93,116 @@ enum Scenario {
     Reflection,
 }
 
+struct MarketRunner {
+    engine: EngineRuntime,
+    clock: engine_runtime::scene::SceneClock,
+    scene: StudioScene,
+    view: (DVec3, DVec3),
+    interactive: bool,
+    fixed: FrameInput,
+    previous: Option<std::time::Instant>,
+}
+
+impl MarketRunner {
+    fn draw(&mut self, i: u32, cut: bool, readback: bool) -> Result<engine_runtime::FrameOutcome> {
+        let (step, phase) = if self.interactive {
+            let now = std::time::Instant::now();
+            let elapsed = self
+                .previous
+                .replace(now)
+                .map_or(FrameInput::BENCHMARK.game_s(), |t| {
+                    now.duration_since(t).as_secs_f64()
+                });
+            (
+                FrameInput::interactive(elapsed, 1.),
+                self.engine.frame_time().frame_id as u32,
+            )
+        } else {
+            (self.fixed, i)
+        };
+        let input = if cut { step.with_camera_cut() } else { step };
+        let cel = self.clock.publish_daylight(
+            &mut self.engine.sim.world,
+            self.engine.studio.hour_override,
+            self.engine.studio.day_cycle_enabled,
+            input,
+        );
+        let cam = make_camera(
+            self.scene.camera(),
+            self.view,
+            EXTENT,
+            EXTENT,
+            &cel,
+            jitter(phase, EXTENT[0], EXTENT[1]),
+        );
+        self.engine
+            .step_frame(cam, input, readback, None, cel.phase)
+    }
+
+    fn check_resampling_transitions(&mut self, base_frame: u32) -> Result<()> {
+        // Change specular paths on a live renderer. The old reflection
+        // reservoir must expire without discarding the other two signals.
+        for (stage, enabled) in [false, true, false, true].into_iter().enumerate() {
+            self.engine.render_config.options.reflection_resampling = enabled;
+            if stage >= 2 {
+                self.engine.render_config.options.denoise = DenoiseMode::Off;
+                self.engine.render_config.options.reflections = SurfaceMode::Screen;
+            }
+            let mut restart = false;
+            for frame in 0..18 {
+                let input_index = base_frame + stage as u32 * 18 + frame;
+                let stats = self.draw(input_index, false, true)?.metrics.gpu_stream;
+                assert!(
+                    stats.direct_history[1] > 0 && stats.gather_history[1] > 0,
+                    "stage {stage} frame {frame} direct {:?} GI {:?}",
+                    stats.direct_history,
+                    stats.gather_history
+                );
+                let [new, temporal, spatial, selected] = stats.reflection_resampling;
+                restart |= new > 0 && temporal + spatial + selected == 0;
+                if frame >= 10 {
+                    if enabled {
+                        assert!(restart && new > 0 && temporal > 0 && spatial > 0 && selected > 0);
+                    } else {
+                        assert_eq!([new, temporal, spatial, selected], [0; 4]);
+                    }
+                }
+            }
+        }
+        self.engine.flush_gpu()
+    }
+
+    fn check_ray_mode_switches(&mut self, mut phase: u32) -> Result<()> {
+        use engine_render_core::SecondaryRays;
+        // The wet paving contains both a short blocked segment and rays
+        // that must leave the screen. Switch back without recreating the view.
+        for rays in [
+            SecondaryRays::Hardware,
+            SecondaryRays::Mega,
+            SecondaryRays::Auto,
+        ] {
+            self.engine.render_config.options.rays = rays;
+            // Counters are read at frame-slot retirement, not at image readback.
+            for _ in 0..engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT {
+                self.draw(phase, false, false)?;
+                phase += 1;
+            }
+            let stats = self.draw(phase, false, true)?.metrics.gpu_stream;
+            phase += 1;
+            let [blocked, clear, hardware, contact] = stats.mega_traversal;
+            assert_eq!(contact, 0);
+            assert!(hardware > 0);
+            assert_eq!(blocked + clear + hardware, stats.mega_work[1]);
+            assert_eq!(blocked > 0, rays == SecondaryRays::Mega, "{rays:?}");
+            assert_eq!(stats.gi_traversal[0] > 0, rays == SecondaryRays::Mega);
+            if rays != SecondaryRays::Mega {
+                assert_eq!(clear, 0);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn check_neon_floor(scenario: Scenario) -> Result<()> {
     let resample = scenario == Scenario::Reflection;
     let interactive = scenario == Scenario::Interactive;
@@ -117,6 +227,7 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
     let (_, settled, _) = settle_view(&mut engine, &mut clock, &scene, view, EXTENT, false)?;
     assert!(settled, "streaming must settle before measuring lighting");
     engine.synchronous_streaming = !interactive;
+    engine.render_config.options.reflection_resampling = resample;
     let mut regions = [
         region(|x, y| (x - 784).abs() <= 38 && (y - 416).abs() <= 31),
         strip(731, 334, 709, 517, 14),
@@ -128,49 +239,23 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
         strip(714, 340, 709, 367, 7),
         strip(760, 340, 755, 367, 7),
     ];
-    engine.render_config.options.reflection_resampling = resample;
+    let mut runner = MarketRunner {
+        engine,
+        clock,
+        scene,
+        view,
+        interactive,
+        fixed: FrameInput::offline(60)?,
+        previous: None,
+    };
     let mut totals = [[0u64; 4]; 3];
     const PRE: u32 = 48;
-    let fixed = FrameInput::offline(60)?;
-    let mut previous = None;
-    let mut draw = |engine: &mut EngineRuntime, i, cut: bool, readback| {
-        let (step, phase) = if interactive {
-            let now = std::time::Instant::now();
-            let elapsed = previous
-                .replace(now)
-                .map_or(FrameInput::BENCHMARK.game_s(), |t| {
-                    now.duration_since(t).as_secs_f64()
-                });
-            (
-                FrameInput::interactive(elapsed, 1.),
-                engine.frame_time().frame_id as u32,
-            )
-        } else {
-            (fixed, i)
-        };
-        let input = if cut { step.with_camera_cut() } else { step };
-        let cel = clock.publish_daylight(
-            &mut engine.sim.world,
-            engine.studio.hour_override,
-            engine.studio.day_cycle_enabled,
-            input,
-        );
-        let cam = make_camera(
-            scene.camera(),
-            view,
-            EXTENT,
-            EXTENT,
-            &cel,
-            jitter(phase, EXTENT[0], EXTENT[1]),
-        );
-        engine.step_frame(cam, input, readback, None, cel.phase)
-    };
     let mut measured = std::time::Instant::now();
     for i in 0..PRE + FRAMES {
         if i == PRE {
             measured = std::time::Instant::now();
         }
-        let frame = draw(&mut engine, i, i == 0, i >= PRE)?;
+        let frame = runner.draw(i, i == 0, i >= PRE)?;
         if i >= PRE {
             let stats = frame.metrics.gpu_stream;
             for (total, counters) in totals.iter_mut().zip([
@@ -188,7 +273,7 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
             }
         }
     }
-    engine.flush_gpu()?;
+    runner.engine.flush_gpu()?;
     if interactive {
         eprintln!(
             "neon-floor interactive {FRAMES} readbacks in {:.3}s",
@@ -218,69 +303,12 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
         let [fresh, temporal, spatial, selected] = specular;
         assert!(fresh > 0 && temporal > 0 && spatial > 0 && selected > 0);
         assert!(temporal + spatial <= fresh && selected <= temporal + spatial);
-        // Change specular paths on a live renderer. The old reflection
-        // reservoir must expire without discarding the other two signals.
-        for (stage, enabled) in [false, true, false, true].into_iter().enumerate() {
-            engine.render_config.options.reflection_resampling = enabled;
-            if stage >= 2 {
-                engine.render_config.options.denoise = DenoiseMode::Off;
-                engine.render_config.options.reflections = SurfaceMode::Screen;
-            }
-            let mut restart = false;
-            for frame in 0..18 {
-                let input_index = PRE + FRAMES + stage as u32 * 18 + frame;
-                let stats = draw(&mut engine, input_index, false, true)?
-                    .metrics
-                    .gpu_stream;
-                assert!(
-                    stats.direct_history[1] > 0 && stats.gather_history[1] > 0,
-                    "stage {stage} frame {frame} direct {:?} GI {:?}",
-                    stats.direct_history,
-                    stats.gather_history
-                );
-                let [new, temporal, spatial, selected] = stats.reflection_resampling;
-                restart |= new > 0 && temporal + spatial + selected == 0;
-                if frame >= 10 {
-                    if enabled {
-                        assert!(restart && new > 0 && temporal > 0 && spatial > 0 && selected > 0);
-                    } else {
-                        assert_eq!([new, temporal, spatial, selected], [0; 4]);
-                    }
-                }
-            }
-        }
-        engine.flush_gpu()?;
+        runner.check_resampling_transitions(PRE + FRAMES)?;
     } else {
         assert_eq!(specular, [0; 4]);
     }
     if !resample && !interactive {
-        use engine_render_core::SecondaryRays;
-        // The wet paving contains both a short blocked segment and rays
-        // that must leave the screen. Switch back without recreating the view.
-        let mut phase = PRE + FRAMES;
-        for rays in [
-            SecondaryRays::Hardware,
-            SecondaryRays::Mega,
-            SecondaryRays::Auto,
-        ] {
-            engine.render_config.options.rays = rays;
-            // Counters are read at frame-slot retirement, not at image readback.
-            for _ in 0..engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT {
-                draw(&mut engine, phase, false, false)?;
-                phase += 1;
-            }
-            let stats = draw(&mut engine, phase, false, true)?.metrics.gpu_stream;
-            phase += 1;
-            let [blocked, clear, hardware, contact] = stats.mega_traversal;
-            assert_eq!(contact, 0);
-            assert!(hardware > 0);
-            assert_eq!(blocked + clear + hardware, stats.mega_work[1]);
-            assert_eq!(blocked > 0, rays == SecondaryRays::Mega, "{rays:?}");
-            assert_eq!(stats.gi_traversal[0] > 0, rays == SecondaryRays::Mega);
-            if rays != SecondaryRays::Mega {
-                assert_eq!(clear, 0);
-            }
-        }
+        runner.check_ray_mode_switches(PRE + FRAMES)?;
     }
     Ok(())
 }

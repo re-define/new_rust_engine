@@ -1,5 +1,6 @@
 use crate::packages::StudioScene;
 use anyhow::Result;
+use engine_harness::mib;
 use std::path::Path;
 use std::time::Instant;
 
@@ -74,9 +75,9 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
     println!(
         "Disk Footprint  : {} .ndag files (all cached versions) ({:.2} MiB) + {} .vtex files ({:.2} MiB)",
         ndag_files,
-        crate::mib(ndag_bytes),
+        mib(ndag_bytes),
         vtex_files,
-        crate::mib(vtex_bytes),
+        mib(vtex_bytes),
     );
     Ok(())
 }

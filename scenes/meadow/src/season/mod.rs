@@ -29,6 +29,85 @@ pub(super) fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
 }
 
+#[inline]
+fn season_lerp(summer: f32, autumn: f32, winter: f32, autumn_w: f32, winter_w: f32) -> f32 {
+    lerp(lerp(summer, autumn, autumn_w), winter, winter_w)
+}
+
+#[inline]
+fn season_lerp3(
+    summer: [f32; 3],
+    autumn: [f32; 3],
+    winter: [f32; 3],
+    autumn_w: f32,
+    winter_w: f32,
+) -> [f32; 3] {
+    lerp3(lerp3(summer, autumn, autumn_w), winter, winter_w)
+}
+
+pub(crate) fn stylized_params(t: f32, autumn_w: f32, winter_w: f32) -> GpuStylizedParams {
+    let zenith = season_lerp3(
+        [0.14, 0.58, 2.15],
+        [0.10, 0.38, 1.65],
+        [0.05, 0.16, 1.48],
+        autumn_w,
+        winter_w,
+    );
+    let horizon = season_lerp3(
+        [1.45, 2.25, 2.75],
+        [1.65, 1.78, 1.72],
+        [1.55, 1.85, 2.38],
+        autumn_w,
+        winter_w,
+    );
+    let cloud_cov = season_lerp(0.72, 0.42, 0.34, autumn_w, winter_w);
+    let cloud_puff = season_lerp(1.24, 0.74, 0.62, autumn_w, winter_w);
+    let cloud_lit = season_lerp3(
+        [4.20, 4.10, 3.85],
+        [3.85, 3.05, 2.25],
+        [2.95, 3.15, 3.65],
+        autumn_w,
+        winter_w,
+    );
+    let cloud_shd = season_lerp3(
+        [0.72, 1.18, 2.15],
+        [0.68, 0.85, 1.48],
+        [0.36, 0.58, 1.48],
+        autumn_w,
+        winter_w,
+    );
+    let pen_color = season_lerp3(
+        [0.78, 1.24, 0.64],
+        [1.38, 0.78, 0.38],
+        [0.58, 0.74, 1.48],
+        autumn_w,
+        winter_w,
+    );
+    let shd_tint = season_lerp3(
+        [0.52, 0.76, 1.32],
+        [0.56, 0.68, 1.24],
+        [0.38, 0.58, 1.52],
+        autumn_w,
+        winter_w,
+    );
+    let pen_strength = season_lerp(1.55, 1.75, 1.80, autumn_w, winter_w);
+
+    GpuStylizedParams {
+        penumbra_params: [pen_strength, 0.34, 0.25, 0.60],
+        penumbra_color_range: [pen_color[0], pen_color[1], pen_color[2], 1.15],
+        shadow_tint_sky: [shd_tint[0], shd_tint[1], shd_tint[2], 1.0],
+        sky_zenith_cloud: [zenith[0], zenith[1], zenith[2], cloud_cov],
+        sky_horizon_haze: [
+            horizon[0],
+            horizon[1],
+            horizon[2],
+            lerp(0.76, 0.88, winter_w),
+        ],
+        cloud_lit_params: [cloud_lit[0], cloud_lit[1], cloud_lit[2], cloud_puff],
+        cloud_shadow_drift: [cloud_shd[0], cloud_shd[1], cloud_shd[2], t * 0.012],
+    }
+}
+
 /// Shared simulation clock aligning UAF runner choreography with `SeasonController` & camera track.
 pub struct MeadowClock {
     start_s: OnceLock<f64>,
@@ -86,13 +165,18 @@ pub(crate) struct SeasonControllerDesc {
     pub vfx_step_puff: VfxSystemId,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveStampMode {
+    GrassTrample,
+    SnowFootprint,
+}
+
 pub(crate) struct SeasonController {
     scene: SeasonControllerDesc,
     /// Authored initial scales for canopy stages, wildflowers and winter props.
     group_scales: [f32; 5],
     trail: GroundTrailField,
-    /// `0` = none, `1` = Summer/Autumn RVT grass trampling, `2` = Winter RVT snow footprints.
-    active_stamp_mode: u8,
+    active_stamp_mode: Option<ActiveStampMode>,
     last_time: f32,
     vfx_accum: f32,
 }
@@ -104,7 +188,7 @@ impl SeasonController {
             scene: desc,
             group_scales: [1.0, 1.0, 1.0, 1.0, 0.0],
             trail: GroundTrailField::default(),
-            active_stamp_mode: 0,
+            active_stamp_mode: None,
             last_time: -1.0,
             vfx_accum: 0.0,
         }
@@ -114,11 +198,8 @@ impl SeasonController {
         let t = self.scene.clock.cycle_time(game_s) as f32;
         if self.last_time > t + 1.0 {
             self.trail.clear();
-            if self.active_stamp_mode != 0 {
-                if let Some(rvt) = world.resource_mut::<RvtWorld>() {
-                    rvt.clear_dynamic_stamps(self.scene.rvt_vol);
-                }
-                self.active_stamp_mode = 0;
+            if self.active_stamp_mode.is_some() {
+                self.clear_dynamic_stamps(world);
             }
         }
         self.last_time = t;
@@ -132,6 +213,13 @@ impl SeasonController {
         self.emit_weather_vfx(world, dt, autumn_w, winter_w, snow_step_pos);
     }
 
+    fn clear_dynamic_stamps(&mut self, world: &mut World) {
+        if let Some(rvt) = world.resource_mut::<RvtWorld>() {
+            rvt.clear_dynamic_stamps(self.scene.rvt_vol);
+        }
+        self.active_stamp_mode = None;
+    }
+
     fn update_environment_resources(
         &mut self,
         world: &mut World,
@@ -139,54 +227,7 @@ impl SeasonController {
         autumn_w: f32,
         winter_w: f32,
     ) {
-        let zenith = lerp3(
-            lerp3([0.14, 0.58, 2.15], [0.10, 0.38, 1.65], autumn_w),
-            [0.05, 0.16, 1.48],
-            winter_w,
-        );
-        let horizon = lerp3(
-            lerp3([1.45, 2.25, 2.75], [1.65, 1.78, 1.72], autumn_w),
-            [1.55, 1.85, 2.38],
-            winter_w,
-        );
-        let cloud_cov = lerp(lerp(0.72, 0.42, autumn_w), 0.34, winter_w);
-        let cloud_puff = lerp(lerp(1.24, 0.74, autumn_w), 0.62, winter_w);
-        let cloud_lit = lerp3(
-            lerp3([4.20, 4.10, 3.85], [3.85, 3.05, 2.25], autumn_w),
-            [2.95, 3.15, 3.65],
-            winter_w,
-        );
-        let cloud_shd = lerp3(
-            lerp3([0.72, 1.18, 2.15], [0.68, 0.85, 1.48], autumn_w),
-            [0.36, 0.58, 1.48],
-            winter_w,
-        );
-        let pen_color = lerp3(
-            lerp3([0.78, 1.24, 0.64], [1.38, 0.78, 0.38], autumn_w),
-            [0.58, 0.74, 1.48],
-            winter_w,
-        );
-        let shd_tint = lerp3(
-            lerp3([0.52, 0.76, 1.32], [0.56, 0.68, 1.24], autumn_w),
-            [0.38, 0.58, 1.52],
-            winter_w,
-        );
-        let pen_strength = lerp(lerp(1.55, 1.75, autumn_w), 1.80, winter_w);
-
-        let stylized = GpuStylizedParams {
-            penumbra_params: [pen_strength, 0.34, 0.25, 0.60],
-            penumbra_color_range: [pen_color[0], pen_color[1], pen_color[2], 1.15],
-            shadow_tint_sky: [shd_tint[0], shd_tint[1], shd_tint[2], 1.0],
-            sky_zenith_cloud: [zenith[0], zenith[1], zenith[2], cloud_cov],
-            sky_horizon_haze: [
-                horizon[0],
-                horizon[1],
-                horizon[2],
-                lerp(0.76, 0.88, winter_w),
-            ],
-            cloud_lit_params: [cloud_lit[0], cloud_lit[1], cloud_lit[2], cloud_puff],
-            cloud_shadow_drift: [cloud_shd[0], cloud_shd[1], cloud_shd[2], t * 0.012],
-        };
+        let stylized = stylized_params(t, autumn_w, winter_w);
         if let Some(res) = world.resource_mut::<GpuStylizedParams>() {
             *res = stylized;
         } else {
@@ -269,12 +310,16 @@ impl SeasonController {
     }
 
     fn update_runner_and_trails(&mut self, world: &mut World, winter_w: f32) -> Option<DVec3> {
-        let desired_stamp_mode = if winter_w > 0.55 { 2u8 } else { 1u8 };
-        if self.active_stamp_mode != 0 && self.active_stamp_mode != desired_stamp_mode {
-            if let Some(rvt) = world.resource_mut::<RvtWorld>() {
-                rvt.clear_dynamic_stamps(self.scene.rvt_vol);
-            }
-            self.active_stamp_mode = 0;
+        let desired_mode = if winter_w > 0.55 {
+            ActiveStampMode::SnowFootprint
+        } else {
+            ActiveStampMode::GrassTrample
+        };
+        if self
+            .active_stamp_mode
+            .is_some_and(|mode| mode != desired_mode)
+        {
+            self.clear_dynamic_stamps(world);
         }
 
         let runner = world.spatial_sample(self.scene.runner_entity)?;
@@ -296,48 +341,50 @@ impl SeasonController {
             trample: trample_opt,
             step: step_opt,
         } = self.trail.update(Vec2::new(rx, rz), fwd2);
-        if desired_stamp_mode == 1 {
-            if let Some((pos_xz, dir_xz)) = trample_opt
-                && let Some(rvt) = world.resource_mut::<RvtWorld>()
-            {
-                rvt.add_dynamic_stamp(
-                    self.scene.rvt_vol,
-                    GpuRvtStamp::grass_trample(
+        match desired_mode {
+            ActiveStampMode::GrassTrample => {
+                if let Some((pos_xz, dir_xz)) = trample_opt
+                    && let Some(rvt) = world.resource_mut::<RvtWorld>()
+                {
+                    rvt.add_dynamic_stamp(
                         self.scene.rvt_vol,
-                        [pos_xz.x, pos_xz.y],
-                        [dir_xz.x, dir_xz.y],
-                        0.95,
-                        0.62,
-                    ),
-                );
-                self.active_stamp_mode = 1;
+                        GpuRvtStamp::grass_trample(
+                            self.scene.rvt_vol,
+                            [pos_xz.x, pos_xz.y],
+                            [dir_xz.x, dir_xz.y],
+                            0.95,
+                            0.62,
+                        ),
+                    );
+                    self.active_stamp_mode = Some(ActiveStampMode::GrassTrample);
+                }
+                None
             }
-            None
-        } else if let Some((step_xz, step_dir, is_left)) = step_opt {
-            let side = Vec2::new(-step_dir.y, step_dir.x) * if is_left { 0.22 } else { -0.22 };
-            let fx = step_xz.x + side.x;
-            let fz = step_xz.y + side.y;
-            let fy = terrain_height(fx, fz);
-            if let Some(rvt) = world.resource_mut::<RvtWorld>() {
-                rvt.add_dynamic_stamp(
-                    self.scene.rvt_vol,
-                    GpuRvtStamp::snow_footprint(
+            ActiveStampMode::SnowFootprint => {
+                let (step_xz, step_dir, is_left) = step_opt?;
+                let side = Vec2::new(-step_dir.y, step_dir.x) * if is_left { 0.22 } else { -0.22 };
+                let fx = step_xz.x + side.x;
+                let fz = step_xz.y + side.y;
+                let fy = terrain_height(fx, fz);
+                if let Some(rvt) = world.resource_mut::<RvtWorld>() {
+                    rvt.add_dynamic_stamp(
                         self.scene.rvt_vol,
-                        [fx, fz],
-                        [step_dir.x, step_dir.y],
-                        0.38,
-                        0.25,
-                        0.30,
-                        0.12,
-                        0.62,
-                    ),
-                );
-                rvt.request_preload(self.scene.rvt_vol, [f64::from(fx), f64::from(fz)], 4.5, 0);
+                        GpuRvtStamp::snow_footprint(
+                            self.scene.rvt_vol,
+                            [fx, fz],
+                            [step_dir.x, step_dir.y],
+                            0.38,
+                            0.25,
+                            0.30,
+                            0.12,
+                            0.62,
+                        ),
+                    );
+                    rvt.request_preload(self.scene.rvt_vol, [f64::from(fx), f64::from(fz)], 4.5, 0);
+                }
+                self.active_stamp_mode = Some(ActiveStampMode::SnowFootprint);
+                Some(DVec3::new(fx as f64, fy as f64, fz as f64))
             }
-            self.active_stamp_mode = 2;
-            Some(DVec3::new(fx as f64, fy as f64, fz as f64))
-        } else {
-            None
         }
     }
 

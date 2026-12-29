@@ -62,16 +62,13 @@ impl WorldExtractor for VfxExtractor {
 
     fn extract(&mut self, world: &mut World, ctx: &mut ExtractContext<'_>) -> Result<()> {
         if let Some(mut vfx) = world.remove_resource::<engine_vfx::VfxWorld>() {
-            vfx.sync_attached_instances(|entity| {
+            let entity_pose = |entity| {
                 let pos = world.world_position(entity)?;
                 let rot = world.get_row(entity)?.transform.rot();
                 Some((pos, rot))
-            });
-            vfx.sample_attached_ribbons(|entity| {
-                let pos = world.world_position(entity)?;
-                let rot = world.get_row(entity)?.transform.rot();
-                Some((pos, rot))
-            });
+            };
+            vfx.sync_attached_instances(entity_pose);
+            vfx.sample_attached_ribbons(entity_pose);
             let packet = vfx.tick_and_compile(ctx.dt, ctx.camera.world_pos);
             world.insert_resource(vfx);
             if !packet.dynamic_lights.is_empty() {

@@ -3,7 +3,7 @@
 #[cfg(has_ngx)]
 mod native;
 
-use engine_render_core::reconstruction::{ReconstructionProvider, ReconstructionRequest};
+use engine_render_api::reconstruction::{ReconstructionProvider, ReconstructionRequest};
 
 /// Install this factory in the host application. Non-SDK builds still
 /// accept the settings, reporting a precise reason for native fallback.

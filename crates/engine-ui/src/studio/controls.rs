@@ -1,6 +1,6 @@
 //! Controls tab: GPU/simulation summary, camera mode toggle & hints, and modular render toggles.
 
-use super::{StudioView, UiCommand};
+use super::{StudioView, UiCommand, widgets};
 use engine_telemetry::TelemetrySnapshot;
 use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
 
@@ -52,7 +52,7 @@ impl StudioView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(div().text_color(rgb(0x7cc4fa)).child("GPU & SIMULATION"))
+            .child(widgets::section_heading("GPU & SIMULATION"))
             .child(format!("{}   ·   {:.1} FPS", t.gpu_name, t.fps))
             .child(format!(
                 "GT {:.1}   RT {:.1}   RHI {:.1}   Phys {:.1} ms",
@@ -74,12 +74,7 @@ impl StudioView {
                 "RDG: {} Exec / {} Culled · SecCmdBufs: {}",
                 t.rdg_executed_passes, t.rdg_culled_passes, t.secondary_cmdbufs
             ))
-            .child(
-                div()
-                    .mt(px(6.0))
-                    .text_color(rgb(0x7cc4fa))
-                    .child("CAMERA & CONTROLS"),
-            )
+            .child(widgets::section_heading("CAMERA & CONTROLS").mt(px(6.0)))
             .child(
                 div()
                     .id("btn-tour")
@@ -115,12 +110,7 @@ impl StudioView {
                             .child(line)
                     }),
             )
-            .child(
-                div()
-                    .mt(px(6.0))
-                    .text_color(rgb(0x7cc4fa))
-                    .child("MODULAR RENDERING"),
-            )
+            .child(widgets::section_heading("MODULAR RENDERING").mt(px(6.0)))
             .child(toggle_btn(
                 "btn-shadows",
                 "Shadows",

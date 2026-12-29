@@ -233,18 +233,7 @@ fn eval_intersection_gap(
     }
 }
 
-/// Advance all vehicles by one fixed/clamped simulation tick using IDM car-following,
-/// exact directional intersection conflict filtering, acyclic right-of-way priority,
-/// anti-spillback protection, and anti-stall clearance.
-pub(in crate::traffic) fn step_fleet(
-    fleet: &mut [VehicleAgent],
-    parked: &[ParkedObstacle],
-    board: &TrafficBoard,
-    frame_id: u64,
-    now: f64,
-    dt: f64,
-    scratch: &mut TrafficSimScratch,
-) {
+fn rebuild_scratch_indices(fleet: &[VehicleAgent], scratch: &mut TrafficSimScratch) {
     scratch.lane_index.clear();
     scratch.junction_busy.clear();
     for (idx, v) in fleet.iter().enumerate() {
@@ -281,7 +270,15 @@ pub(in crate::traffic) fn step_fleet(
         scratch.speeds.push(v.speed);
         scratch.positions.push(v.pos);
     }
+}
 
+fn compute_fleet_accels(
+    fleet: &[VehicleAgent],
+    board: &TrafficBoard,
+    frame_id: u64,
+    now: f64,
+    scratch: &mut TrafficSimScratch,
+) {
     scratch.accels.clear();
     scratch.accels.resize(fleet.len(), 0.0);
     scratch.legit_red_wait.clear();
@@ -329,7 +326,14 @@ pub(in crate::traffic) fn step_fleet(
         }
         scratch.accels[idx] = accel;
     }
+}
 
+fn integrate_fleet(
+    fleet: &mut [VehicleAgent],
+    parked: &[ParkedObstacle],
+    dt: f64,
+    scratch: &TrafficSimScratch,
+) {
     for (idx, v) in fleet.iter_mut().enumerate() {
         let a = scratch.accels[idx];
         v.speed = (v.speed + a * dt).clamp(0.0, v.desired_speed);
@@ -426,4 +430,21 @@ pub(in crate::traffic) fn step_fleet(
         v.pitch_rad += (target_pitch - v.pitch_rad) * susp_alpha;
         v.roll_rad += (target_roll - v.roll_rad) * susp_alpha;
     }
+}
+
+/// Advance all vehicles by one fixed/clamped simulation tick using IDM car-following,
+/// exact directional intersection conflict filtering, acyclic right-of-way priority,
+/// anti-spillback protection, and anti-stall clearance.
+pub(in crate::traffic) fn step_fleet(
+    fleet: &mut [VehicleAgent],
+    parked: &[ParkedObstacle],
+    board: &TrafficBoard,
+    frame_id: u64,
+    now: f64,
+    dt: f64,
+    scratch: &mut TrafficSimScratch,
+) {
+    rebuild_scratch_indices(fleet, scratch);
+    compute_fleet_accels(fleet, board, frame_id, now, scratch);
+    integrate_fleet(fleet, parked, dt, scratch);
 }

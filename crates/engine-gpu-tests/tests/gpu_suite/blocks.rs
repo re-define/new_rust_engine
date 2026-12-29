@@ -51,22 +51,13 @@ fn fixture(
     )?;
     engine.render_config.capture_visibility = true;
     engine.render_config.enable_taa = false;
-    let sun = Vec3::new(0.3, 0.8, 0.5).normalize();
-    let cam = CameraSnapshot {
-        world_pos: DVec3::Z * 5.,
-        target: DVec3::ZERO,
-        fov_y_rad: 1.,
-        near: 0.1,
-        aspect: width as f32 / height as f32,
-        width,
-        height,
-        hour_of_day: 12.,
-        sun_toward_sky: sun,
-        moon_toward_sky: -sun,
-        wind_strength: 0.,
-        exposure_ev: 0.,
-        jitter_ndc: [0.; 2],
-    };
+    let cam = standalone_camera(
+        [width, height],
+        DVec3::Z * 5.,
+        DVec3::ZERO,
+        12.,
+        Vec3::new(0.3, 0.8, 0.5),
+    );
     Ok((engine, cam, validation))
 }
 

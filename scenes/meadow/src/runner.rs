@@ -2,8 +2,8 @@
 
 use crate::assets::build_character_guncase_mesh;
 use crate::season::{MeadowClock, MeadowRunnerBehavior};
-use crate::spawn_prop;
 use crate::terrain::terrain_height;
+use crate::{PropPose, PropVisual, spawn_prop};
 use anyhow::{Context, Result};
 use engine_sim::authoring::{
     AssetRegistry, BoneSocketAttachment, DrawDistance, EntityId, EntitySpawnDesc, EntityTags as T,
@@ -13,6 +13,58 @@ use engine_sim::authoring::{
 use engine_sim::{AgentPart, NpcAgent, scene::SceneBuilder};
 use glam::{DVec3, Mat4, Quat, Vec3};
 use std::{path::Path, sync::Arc};
+
+fn attach_runner_guncase(
+    builder: &mut SceneBuilder,
+    runner_ent: EntityId,
+    spine_idx: u16,
+    start_pos: DVec3,
+) -> Result<()> {
+    let assets = builder.assets();
+    let guncase_mesh = assets.insert_named("meadow/guncase_mesh", build_character_guncase_mesh());
+    let guncase_mat = assets.insert_named(
+        "meadow/guncase_mat",
+        MaterialAsset {
+            name: "meadow/guncase_mat".into(),
+            shading: ShadingModel::TOON,
+            base_color: [0.10, 0.11, 0.14, 1.0],
+            roughness: 0.45,
+            metallic: 0.25,
+            flags: MaterialFlags::TOP_COAT,
+            coat_strength: 0.5,
+            ..Default::default()
+        },
+    );
+    let guncase_ent = spawn_prop(
+        builder,
+        "MeadowExplorer_GunCase",
+        PropPose::new(
+            start_pos + DVec3::Y * 1.1,
+            Quat::IDENTITY,
+            Vec3::splat(1.16),
+        ),
+        PropVisual {
+            mesh: guncase_mesh.id,
+            material: guncase_mat.id,
+            cast_shadow: true,
+            bounds_radius: 1.2,
+        },
+        true,
+    )?;
+    builder.world().insert_component(
+        guncase_ent,
+        BoneSocketAttachment {
+            parent: runner_ent,
+            bone_index: spine_idx,
+            local_transform: Mat4::from_rotation_translation(
+                Quat::from_rotation_z(0.32),
+                Vec3::new(0.04, 0.22, -0.22),
+            ),
+        },
+    );
+    Ok(())
+}
+
 pub(crate) fn spawn_stylized_runner(
     builder: &mut SceneBuilder,
     assets_root: &Path,
@@ -113,43 +165,7 @@ pub(crate) fn spawn_stylized_runner(
     let runner_ent = owner.context("empty runner glb")?;
 
     // Attach stylized dark tactical rifle/gun-case diagonally on back (`spine` socket)!
-    let guncase_mesh = assets.insert_named("meadow/guncase_mesh", build_character_guncase_mesh());
-    let guncase_mat = assets.insert_named(
-        "meadow/guncase_mat",
-        MaterialAsset {
-            name: "meadow/guncase_mat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.10, 0.11, 0.14, 1.0],
-            roughness: 0.45,
-            metallic: 0.25,
-            flags: MaterialFlags::TOP_COAT,
-            coat_strength: 0.5,
-            ..Default::default()
-        },
-    );
-    let guncase_ent = spawn_prop(
-        builder,
-        "MeadowExplorer_GunCase",
-        start_pos + DVec3::Y * 1.1,
-        Quat::IDENTITY,
-        Vec3::splat(1.16),
-        guncase_mesh.id,
-        guncase_mat.id,
-        true,
-        1.2,
-        true,
-    )?;
-    builder.world().insert_component(
-        guncase_ent,
-        BoneSocketAttachment {
-            parent: runner_ent,
-            bone_index: spine_idx,
-            local_transform: Mat4::from_rotation_translation(
-                Quat::from_rotation_z(0.32),
-                Vec3::new(0.04, 0.22, -0.22),
-            ),
-        },
-    );
+    attach_runner_guncase(builder, runner_ent, spine_idx, start_pos)?;
 
     let mut mover = MoverComponent::new(runner_ent, start_pos, Quat::from_rotation_y(-1.2));
     mover.capsule_radius = 0.34;

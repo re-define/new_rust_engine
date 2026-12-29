@@ -33,10 +33,12 @@ crates/engine-sim/
     ├── authoring.rs           # 场景构建所需的显式类型与函数门面
     ├── agent.rs               # NpcAgent, AgentBehavior, AgentController, MoverUafCheckpoint, FrameTimings 等代理核心类型
     ├── camera.rs              # 自由飞行 / 预设漫游轨迹相机控制器 (CameraController)
+    │   └── tests.rs           # 相机路径样条、视口输入路由与帧率无关阻尼单元测试
     ├── controls.rs            # 设备无关输入采样与场景控制状态 (PlayerInput, SceneControls)
     ├── extract.rs             # ExtractionCache, RenderWorld, SnapshotInput 纯 CPU World -> RenderSnapshot 列式投影器
     │   ├── bindings.rs        # 代际 ECS 组件增量绑定表 (RenderWorld::prepare)
-    │   ├── fast_geo.rs        # MessageCursor<FastGeoDelta> 增量零实体 FastGeoPage 编译与代理槽/页 ID 分配器
+    │   ├── fast_geo.rs        # MessageCursor<FastGeoDelta> 增量零实体 FastGeoPage 编译与缓存管理
+    │   │   └── alloc.rs       # 零实体 FastGeo 代理槽与静态页 ID 复用分配器
     │   ├── geometry.rs        # 资产局部包围球引用计数池 (BoundsPool)
     │   ├── lights.rs          # 光源视锥/重要度预算裁剪、历史提案与 DynamicLightPacket 注入
     │   └── tests/             # 按主题拆分的提取快照/FastGeo/光源与可见性单元测试 (mod.rs, dynamic.rs, lights.rs, static_and_fast_geo.rs)
@@ -48,16 +50,17 @@ crates/engine-sim/
     ├── graph.rs               # WorldSystemGraph、BuiltinStep（16 个内置步骤）与 WaveCost 自适应并行调度器
     │   ├── builtin.rs         # wsys::* / wprod::* 强类型令牌与默认 27 节点 DAG 拓扑装配
     │   └── tests.rs           # 依赖拓扑、并行波次与产品覆盖单元测试
-    ├── scene/                 # SceneHost/SceneBuilder/CpuSceneContext (mod.rs)、scene.json 校验 (manifest.rs)、SceneRegistry/ScenePackage (registry.rs)、昼夜时钟 (clock.rs)、数据驱动工程与本地/外部资产管理 (project.rs、project/import.rs) 及 tests.rs
+    ├── scene/                 # SceneHost/SceneBuilder/CpuSceneContext (mod.rs)、scene.json 校验 (manifest.rs)、SceneRegistry/ScenePackage (registry.rs)、昼夜时钟 (clock.rs)、数据驱动工程与本地/外部资产管理 (project.rs、project/builder.rs、project/import.rs) 及 tests.rs
     ├── sim_runtime.rs         # SimRuntime, SimConfig, SimStepOptions, SimFrameOutcome 与共享 create_default_pools (由 SimRuntime 与 EngineRuntime 复用)
-    │   ├── types.rs & frame.rs # NpcMoverSystem, AnimationScratch, WorldStreaming / Migration / ExtractSnapshot
+    │   ├── types.rs & frame.rs # NpcMoverSystem, AnimationScratch, step_frame / run_world / WorldStreaming / Migration / ExtractSnapshot
     │   ├── physics.rs         # PhysicsReceive / Feedback / Writeback / Simulation 跨线程同步
     │   ├── movement.rs & movement/ # WorkerPool 并行 Mover 扫掠、反作用冲量与 StepGraph 固定步根运动双向握手
     │   └── animation.rs & animation/ # EvaluateAnimation，demand.rs 汇总骨骼消费者，publication.rs 发布姿态与 UAFMass 相位桶别名
-    └── simulation.rs          # AgentRoster, AgentActivity, AgentSets 4 域迟滞激活集与 ECS 元数据注册
-        ├── agents.rs          # NpcAgent 绑定 (bind_agent) 与代理部件关系 (AgentPart / AgentParts)
+    └── simulation.rs          # AgentRoster, AgentActivity, AgentPart/JointChildren 关系与 ECS 元数据注册
+        ├── agents.rs          # AgentCounts, AgentSets 4 域迟滞激活队列与 MassLOD 250 桶后台调度
         ├── bodies.rs          # BodyBindings 静态/动态刚体生命周期及 PhysicsShape::xz_bounding_radius 大地基保护
-        └── tests.rs           # 4 域迟滞激活、刚体绑定与元数据钩子单元测试
+        │   └── fast_geo.rs & links.rs # 零实体 FastGeo 代理静态碰撞体与增量 JointLink 关节同步
+        └── tests/             # 按主题拆分的 4 域激活、刚体绑定与元数据钩子单元测试 (mod.rs, agents.rs, bodies.rs)
 ```
 
 ---

@@ -1,4 +1,6 @@
-use super::route::{CURB_WAIT_M, OUTER_LANE_M, PedMode, SIDEWALK_Y, UrbanPedestrian};
+use super::route::{
+    CURB_WAIT_M, CrosswalkPlan, OUTER_LANE_M, PedMode, SIDEWALK_Y, UrbanPedestrian,
+};
 use crate::traffic::{BLOCK_PITCH_M, CROSSWALK_OFFSET_M, Dir, TrafficBoard, Z_ORIGIN_M};
 use engine_sim::authoring::{
     BodyKind, ColliderShape, EngineClock, EntityId, FrameInput, FrameTime, MoverComponent,
@@ -63,7 +65,7 @@ fn urban_pedestrians_cross_road_and_climb_opposite_sidewalk_curb_without_stickin
 
     let mut ped = UrbanPedestrian {
         board: Arc::clone(&board),
-        mode: PedMode::Crossing {
+        mode: PedMode::Crossing(CrosswalkPlan {
             at,
             crosswalk_side: Dir::South,
             cross_dir: Dir::East,
@@ -71,7 +73,7 @@ fn urban_pedestrians_cross_road_and_climb_opposite_sidewalk_curb_without_stickin
             next_dir: Dir::South,
             next_side: -1,
             lane: OUTER_LANE_M,
-        },
+        }),
         walk_speed: 0.96,
         hurry_speed: 2.35,
         is_jogger: false,
@@ -104,7 +106,7 @@ fn urban_pedestrians_cross_road_and_climb_opposite_sidewalk_curb_without_stickin
             mover.state.position,
             ped.mode
         );
-        if matches!(ped.mode, PedMode::Sidewalk { .. }) && mover.state.position.x > 5.4 {
+        if matches!(ped.mode, PedMode::Sidewalk(_)) && mover.state.position.x > 5.4 {
             reached_sidewalk = true;
             break;
         }

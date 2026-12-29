@@ -16,8 +16,7 @@ mod textures;
 
 use anyhow::Result;
 use engine_render_api::{
-    GpuAtmosphereParams, GpuStylizedParams, RvtConfig, RvtMaterialType, RvtVolumeDesc, RvtVolumeId,
-    RvtWorld,
+    GpuAtmosphereParams, RvtConfig, RvtMaterialType, RvtVolumeDesc, RvtVolumeId, RvtWorld,
 };
 use engine_sim::authoring::{
     AssetId, BodyKind, ColliderShape, DrawDistance, EntityId, EntitySpawnDesc, EntityTags as T,
@@ -28,7 +27,7 @@ use glam::{DVec3, Quat, Vec3};
 use higen::install_meadow_grass_and_higen;
 use materials::register_meadow_materials;
 use runner::spawn_stylized_runner;
-use season::{MeadowClock, SeasonController, SeasonControllerDesc};
+use season::{MeadowClock, SeasonController, SeasonControllerDesc, SeasonalProp};
 use std::{path::Path, sync::Arc};
 use terrain::build_meadow_terrain_mesh;
 
@@ -67,41 +66,81 @@ fn sample_meadow_sky(hour: f32) -> CelestialFrame {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(crate) struct PropPose {
+    pub pos: DVec3,
+    pub rot: Quat,
+    pub scale: Vec3,
+}
+
+impl PropPose {
+    #[inline]
+    pub(crate) fn new(pos: DVec3, rot: Quat, scale: Vec3) -> Self {
+        Self { pos, rot, scale }
+    }
+
+    #[inline]
+    pub(crate) fn unit(pos: DVec3, rot: Quat) -> Self {
+        Self {
+            pos,
+            rot,
+            scale: Vec3::ONE,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PropVisual {
+    pub mesh: AssetId,
+    pub material: AssetId,
+    pub cast_shadow: bool,
+    pub bounds_radius: f32,
+}
+
 pub(crate) fn spawn_prop(
     builder: &mut SceneBuilder,
     name: &str,
-    pos: DVec3,
-    rot: Quat,
-    scale: Vec3,
-    mesh: AssetId,
-    material: AssetId,
-    cast_shadow: bool,
-    bounds_radius: f32,
+    pose: PropPose,
+    visual: PropVisual,
     movable: bool,
 ) -> Result<EntityId> {
     let mut tags = T::VISIBLE | T::CLUSTER_LOD | T::PERSISTENT;
     if movable {
         tags |= T::MOVABLE;
     }
-    if cast_shadow {
+    if visual.cast_shadow {
         tags |= T::CAST_SHADOW;
     }
     let id = builder.world().spawn(EntitySpawnDesc {
         name: name.to_owned(),
-        world_position: pos,
-        rotation: rot,
-        scale,
-        mesh,
-        material,
+        world_position: pose.pos,
+        rotation: pose.rot,
+        scale: pose.scale,
+        mesh: visual.mesh,
+        material: visual.material,
         tags,
-        bounds_radius,
+        bounds_radius: visual.bounds_radius,
         ..Default::default()
     })?;
     builder
         .world()
         .insert_component(id, DrawDistance::new(260.0, 380.0).unwrap());
     Ok(id)
+}
+
+pub(crate) fn spawn_seasonal_prop(
+    builder: &mut SceneBuilder,
+    name: &str,
+    pose: PropPose,
+    visual: PropVisual,
+) -> Result<SeasonalProp> {
+    let entity = spawn_prop(builder, name, pose, visual, true)?;
+    Ok(SeasonalProp {
+        entity,
+        base_pos: pose.pos,
+        base_rot: pose.rot,
+        base_scale: pose.scale,
+    })
 }
 
 fn install_environment(builder: &mut SceneBuilder) -> Result<()> {
@@ -118,15 +157,7 @@ fn install_environment(builder: &mut SceneBuilder) -> Result<()> {
         cloud_wind: [4.0, 1.0, 6200.0, 0.95],
         atmosphere_globals: [0.18, 0.0, 0.0, 0.0],
     };
-    builder.render_config().stylized = GpuStylizedParams {
-        penumbra_params: [1.55, 0.34, 0.25, 0.60],
-        penumbra_color_range: [0.78, 1.24, 0.64, 1.15],
-        shadow_tint_sky: [0.52, 0.76, 1.32, 1.0],
-        sky_zenith_cloud: [0.14, 0.58, 2.15, 0.72],
-        sky_horizon_haze: [1.45, 2.25, 2.75, 0.76],
-        cloud_lit_params: [4.20, 4.10, 3.85, 1.24],
-        cloud_shadow_drift: [0.72, 1.18, 2.15, 0.0],
-    };
+    builder.render_config().stylized = season::stylized_params(0.0, 0.0, 0.0);
     builder.render_config().options.particles = engine_sim::ParticleMode::Off;
     builder.render_config().options.pcg = engine_sim::PcgMode::Off;
     builder.render_config().options.clouds = engine_sim::CloudMode::Clear;
@@ -204,18 +235,17 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     spawn_prop(
         builder,
         "MeadowTerrain",
-        DVec3::ZERO,
-        Quat::IDENTITY,
-        Vec3::ONE,
-        terrain_mesh.id,
-        mats.terrain_id,
-        false,
-        190.0,
+        PropPose::unit(DVec3::ZERO, Quat::IDENTITY),
+        PropVisual {
+            mesh: terrain_mesh.id,
+            material: mats.terrain_id,
+            cast_shadow: false,
+            bounds_radius: 190.0,
+        },
         false,
     )?;
 
     let bell = landmarks::spawn_bell(builder, &mats)?;
-    let canopy_stages = bell.canopy;
     let garments = landmarks::spawn_clothesline(builder, &mats, bell.position, bell.rotation)?;
     landmarks::spawn_signs_and_fences(builder, &mats)?;
     let scatter_mesh = landmarks::spawn_boulders(builder, &mats)?;
@@ -246,7 +276,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
             clock,
             rvt_vol,
             runner_entity: runner_ent,
-            canopy_stages,
+            canopy_stages: bell.canopy,
             bush_stage0,
             bush_stage1,
             wildflowers,

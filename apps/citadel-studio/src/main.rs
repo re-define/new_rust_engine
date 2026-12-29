@@ -11,11 +11,73 @@ mod studio_session;
 
 use anyhow::{Context, Result};
 use cli::{Mode, Options};
-#[cfg(feature = "ui")]
-pub(crate) use engine_harness::camera;
-pub(crate) use engine_harness::{ensure_parent_dir, mib, video};
-use packages::{catalog, resolve_root};
+use engine_harness::ensure_parent_dir;
+use engine_runtime::scene::{SceneClock, SceneRegistry};
+use packages::{StudioScene, catalog, resolve_root};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+fn open_scene(
+    registry: &SceneRegistry<SceneClock>,
+    root: &Path,
+    scene_name: Option<&str>,
+    quality_gate: bool,
+    camera_path: Option<&Path>,
+) -> Result<StudioScene> {
+    let name = scene_name.unwrap_or("afterlight");
+    let mut scene = registry.open(if quality_gate {
+        root.join(name)
+    } else {
+        packages::resolve_scene(root, name)
+    })?;
+    if quality_gate {
+        anyhow::ensure!(
+            scene.builder_name() == name,
+            "quality tour {name} uses the wrong scene builder"
+        );
+    }
+    if let Some(path) = camera_path {
+        let data =
+            std::fs::read(path).with_context(|| format!("reading camera {}", path.display()))?;
+        let camera = serde_json::from_slice(&data)
+            .with_context(|| format!("parsing camera {}", path.display()))?;
+        scene
+            .set_camera(camera)
+            .with_context(|| format!("invalid camera {}", path.display()))?;
+    }
+    Ok(scene)
+}
+
+fn finish_diagnostics(
+    trace_path: Option<PathBuf>,
+    trace: &engine_runtime::Trace,
+    resource_report: Option<PathBuf>,
+    validation: &engine_runtime::ResourceValidation,
+    result: Result<()>,
+) -> Result<()> {
+    if let Some(path) = trace_path {
+        ensure_parent_dir(&path)?;
+        let stats = trace.export(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
+        println!(
+            "Trace {} | {} events, {} GPU passes, {} dropped",
+            path.display(),
+            stats.events,
+            stats.gpu_passes,
+            stats.dropped
+        );
+    }
+    if validation.enabled() {
+        if let Some(path) = resource_report {
+            ensure_parent_dir(&path)?;
+            validation.report(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
+        }
+        println!("Resource validation {:?}", validation.stats());
+        if result.is_ok() {
+            validation.finish()?;
+        }
+    }
+    result
+}
 
 fn main() -> Result<()> {
     let args = Options::parse(std::env::args().skip(1))?;
@@ -47,27 +109,13 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let name = args.scene.as_deref().unwrap_or("afterlight");
-    let mut scene = registry.open(if matches!(args.mode, Mode::QualityGate(_)) {
-        root.join(name)
-    } else {
-        packages::resolve_scene(&root, name)
-    })?;
-    if matches!(args.mode, Mode::QualityGate(_)) {
-        anyhow::ensure!(
-            scene.builder_name() == name,
-            "quality tour {name} uses the wrong scene builder"
-        );
-    }
-    if let Some(path) = &args.camera {
-        let data =
-            std::fs::read(path).with_context(|| format!("reading camera {}", path.display()))?;
-        let camera = serde_json::from_slice(&data)
-            .with_context(|| format!("parsing camera {}", path.display()))?;
-        scene
-            .set_camera(camera)
-            .with_context(|| format!("invalid camera {}", path.display()))?;
-    }
+    let scene = open_scene(
+        &registry,
+        &root,
+        args.scene.as_deref(),
+        matches!(args.mode, Mode::QualityGate(_)),
+        args.camera.as_deref(),
+    )?;
     let npcs = args.npcs.unwrap_or_else(|| scene.default_npcs());
     let first = if matches!(args.mode, Mode::Benchmark(_)) {
         engine_harness::benchmark::WARMUP_FRAMES + 1
@@ -184,7 +232,6 @@ fn main() -> Result<()> {
             }
             #[cfg(not(feature = "ui"))]
             {
-                let _ = (scene, root, assets, run);
                 anyhow::bail!(
                     "citadel-studio was built without the `ui` feature; rebuild with `--features ui` or pass a headless mode (--benchmark, --shots, --bake-dags, --cook-cells, ...)"
                 )
@@ -192,26 +239,11 @@ fn main() -> Result<()> {
         }
         Mode::Help | Mode::List => unreachable!(),
     };
-    if let Some(path) = args.trace {
-        ensure_parent_dir(&path)?;
-        let stats = trace.export(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
-        println!(
-            "Trace {} | {} events, {} GPU passes, {} dropped",
-            path.display(),
-            stats.events,
-            stats.gpu_passes,
-            stats.dropped
-        );
-    }
-    if validation.enabled() {
-        if let Some(path) = args.resource_report {
-            ensure_parent_dir(&path)?;
-            validation.report(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
-        }
-        println!("Resource validation {:?}", validation.stats());
-        if result.is_ok() {
-            validation.finish()?;
-        }
-    }
-    result
+    finish_diagnostics(
+        args.trace,
+        &trace,
+        args.resource_report,
+        &validation,
+        result,
+    )
 }

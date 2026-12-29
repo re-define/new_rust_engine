@@ -7,6 +7,7 @@ mod preview;
 mod preview_window;
 mod scenes_assets;
 mod timeline;
+mod widgets;
 
 use crate::viewport::{ViewportSurface, create_viewport_surface};
 use engine_telemetry::{

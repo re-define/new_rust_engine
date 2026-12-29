@@ -13,6 +13,14 @@ use engine_world::{
 use glam::{DVec3, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 
+mod fast_geo;
+mod links;
+
+fn is_agent_or_bone(world: &World, id: EntityId) -> bool {
+    world.component::<super::AgentActivity>(id).is_some()
+        || world.component::<crate::BoneCollider>(id).is_some()
+}
+
 pub(super) struct BodyRecipe {
     body: PhysicsBodySpawn,
     offset: DVec3,
@@ -62,6 +70,19 @@ impl Motion<'_> {
     }
 }
 
+struct SyncCtx<'a> {
+    assets: &'a AssetRegistry,
+    motion: Motion<'a>,
+    changed_assets: Option<HashSet<AssetId>>,
+}
+impl SyncCtx<'_> {
+    fn reload(&self, key: AssetId) -> bool {
+        self.changed_assets
+            .as_ref()
+            .is_none_or(|set| set.contains(&key))
+    }
+}
+
 #[derive(Default)]
 pub struct BodyBindings {
     /// Non-agent, non-bone physics entities tracked independently by the physics module
@@ -97,10 +118,7 @@ pub struct BodyBindings {
 }
 impl BodyBindings {
     fn track_candidate(&mut self, world: &World, id: EntityId) {
-        if self.tracked_set.contains(&id)
-            || world.component::<super::AgentActivity>(id).is_some()
-            || world.component::<crate::BoneCollider>(id).is_some()
-        {
+        if self.tracked_set.contains(&id) || is_agent_or_bone(world, id) {
             return;
         }
         let has_physics = world
@@ -127,9 +145,7 @@ impl BodyBindings {
         if fixed {
             tags.insert(EntityTags::STATIC_COLLIDER);
         }
-        let is_agent_or_bone = world.component::<super::AgentActivity>(id).is_some()
-            || world.component::<crate::BoneCollider>(id).is_some();
-        if !is_agent_or_bone {
+        if !is_agent_or_bone(world, id) {
             if self.tracked_set.insert(id) {
                 self.tracked.push(id);
             }
@@ -189,10 +205,7 @@ impl BodyBindings {
         self.proxy_scan_tick = world.change_tick();
         let extras = world.simulation_origins();
         self.tracked.retain(|&id| {
-            if !world.is_entity_activated(id)
-                || world.component::<super::AgentActivity>(id).is_some()
-                || world.component::<crate::BoneCollider>(id).is_some()
-            {
+            if !world.is_entity_activated(id) || is_agent_or_bone(world, id) {
                 self.tracked_set.remove(&id);
                 return false;
             }
@@ -311,158 +324,186 @@ impl BodyBindings {
         input: &mut PhysicsInputBuffer,
     ) {
         self.pending_cells.clear();
-        let changed = self.collect_changes(world, assets);
-        let reload = |key: AssetId| changed.as_ref().is_none_or(|set| set.contains(&key));
+        let changed_assets = self.collect_changes(world, assets);
         self.replaced.clear();
         self.body_events.clear();
-        let motion = Motion {
-            previous,
-            indices: Default::default(),
+        let ctx = SyncCtx {
+            assets,
+            motion: Motion {
+                previous,
+                indices: Default::default(),
+            },
+            changed_assets,
         };
         // A cell can enter and leave before the solver gets another step.
         // Resolve only the final state and preserve the full handle generation.
         // Preserve scene registration order. Reordering collider insertion
         // changes solver contact ordering even when the entity set is identical.
         self.seen.clear();
-        for id in self.dirty.drain(..) {
+        let mut dirty = std::mem::take(&mut self.dirty);
+        for id in dirty.drain(..) {
             if !self.seen.insert(id) {
                 continue;
             }
-            let first = world
-                .component_mut::<BodyRecipe>(id)
-                .is_some_and(|recipe| std::mem::take(&mut recipe.first_submission));
-            let proxy = world
-                .component::<PhysicsProxyComponent>(id)
-                .map(|p| p.0)
-                .filter(|id| id.is_valid());
-            if proxy.is_some()
-                && let Some(row) = world.get_row(id)
-                && !row.tags.contains(EntityTags::PHYSICS_CAPABLE)
-            {
-                let mut tags = row.tags | EntityTags::PHYSICS_CAPABLE;
-                if world.location(id).is_some_and(|loc| {
-                    let a = loc.activity();
-                    a.physics || (a.mover && tags.contains(EntityTags::STATIC_COLLIDER))
-                }) {
-                    tags.insert(EntityTags::PHYSICS_ACTIVE);
-                }
-                world.set_tags(id, tags);
+            self.sync_dirty_entity(world, &ctx, input, id);
+        }
+        debug_assert!(self.dirty.is_empty());
+        self.dirty = dirty;
+        self.sync_kinematic_poses(world, input);
+        self.sync_fast_geo(world, assets, input);
+        self.sync_links(world, input);
+        for id in &self.waiting {
+            if let Some(pos) = world.world_position(*id) {
+                self.pending_cells.insert(world.chunk_coord_for_pos(pos));
             }
-            let row = world
-                .get_row(id)
-                .filter(|row| row.tags.contains(EntityTags::PHYSICS_ACTIVE));
-            let recipe = world.component::<BodyRecipe>(id);
-            let source = if recipe.is_some() { None } else { proxy };
-            if row.is_none() || (recipe.is_none() && source.is_none()) {
-                self.waiting.remove(&id);
-                if self.live.remove(&id).is_some() {
-                    if row.is_none()
-                        && world.is_alive(id)
-                        && let Some(v) = motion.get(id)
-                    {
-                        world.insert_component(id, v);
-                    }
-                    self.body_events.push(id);
-                    input.remove_bodies.push(id);
-                }
-                continue;
+        }
+    }
+
+    fn sync_dirty_entity(
+        &mut self,
+        world: &mut World,
+        ctx: &SyncCtx<'_>,
+        input: &mut PhysicsInputBuffer,
+        id: EntityId,
+    ) {
+        let first = world
+            .component_mut::<BodyRecipe>(id)
+            .is_some_and(|recipe| std::mem::take(&mut recipe.first_submission));
+        let proxy = world
+            .component::<PhysicsProxyComponent>(id)
+            .map(|p| p.0)
+            .filter(|id| id.is_valid());
+        if proxy.is_some()
+            && let Some(row) = world.get_row(id)
+            && !row.tags.contains(EntityTags::PHYSICS_CAPABLE)
+        {
+            let mut tags = row.tags | EntityTags::PHYSICS_CAPABLE;
+            if world.location(id).is_some_and(|loc| {
+                let a = loc.activity();
+                a.physics || (a.mover && tags.contains(EntityTags::STATIC_COLLIDER))
+            }) {
+                tags.insert(EntityTags::PHYSICS_ACTIVE);
             }
-            let row = row.unwrap();
-            #[cfg(test)]
-            let trigger = world.component::<Trigger>(id);
-            if let Some(&current) = self.live.get(&id) {
-                if !first && current == source && !source.is_some_and(reload) {
-                    #[cfg(test)]
-                    if let Some(t) = trigger {
-                        input.trigger_zones.push((id, t.0));
-                    }
-                    continue;
+            world.set_tags(id, tags);
+        }
+        let row = world
+            .get_row(id)
+            .filter(|row| row.tags.contains(EntityTags::PHYSICS_ACTIVE));
+        let recipe = world.component::<BodyRecipe>(id);
+        let source = if recipe.is_some() { None } else { proxy };
+        if row.is_none() || (recipe.is_none() && source.is_none()) {
+            self.waiting.remove(&id);
+            if self.live.remove(&id).is_some() {
+                if row.is_none()
+                    && world.is_alive(id)
+                    && let Some(v) = ctx.motion.get(id)
+                {
+                    world.insert_component(id, v);
                 }
-                self.live.remove(&id);
                 self.body_events.push(id);
                 input.remove_bodies.push(id);
-                self.replaced.insert(id);
             }
-            let position = world.world_position(id).unwrap();
-            let mut body = if let Some(recipe) = recipe {
-                let mut body = recipe.body.clone();
-                // Use the exact initial pose on first submission.
-                if !first {
-                    body.position = position + recipe.offset;
-                    body.rotation = row.transform.rot() * recipe.relative_rotation;
-                }
-                body
-            } else {
-                let Some(proxy) =
-                    assets.get(AssetHandle::<PhysicsProxyAsset>::new(source.unwrap()))
-                else {
-                    if self.replaced.contains(&id)
-                        && let Some(v) = motion.get(id)
-                    {
-                        world.insert_component(id, v);
-                    }
-                    self.waiting.insert(id);
-                    continue;
-                };
-                let kind = if row.tags.contains(EntityTags::DYNAMIC_BODY) {
-                    BodyKind::Dynamic
-                } else if row.tags.contains(EntityTags::KINEMATIC) {
-                    BodyKind::Kinematic
-                } else {
-                    BodyKind::Static
-                };
-                PhysicsBodySpawn {
-                    entity: id,
-                    kind,
-                    position,
-                    rotation: row.transform.rot(),
-                    shape: (&proxy.shape).into(),
-                    mass: proxy.mass,
-                    friction: proxy.friction,
-                    restitution: proxy.restitution,
-                    linear_velocity: Vec3::ZERO,
-                    angular_velocity: Vec3::ZERO,
-                }
-            };
-            // Always rebind a Mover's physics capsule with its authoritative upright orientation
-            // rather than the visual transform (which includes `mesh_root_rot`). If it went
-            // dormant mid-slide, also restore its crouched offset and capsule half-height.
-            if let Some(mover) = world.component::<engine_mover::MoverComponent>(id) {
-                body.rotation = mover.state.orientation;
-                if mover.sliding() {
-                    body.position = mover.state.position + mover.body_offset();
-                    body.shape = engine_physics::PhysicsShape::capsule_y(
-                        mover.current_half_height(),
-                        mover.capsule_radius,
-                    );
-                }
-            }
-            #[cfg(test)]
-            if let Some(t) = trigger {
-                input.trigger_zones.push((id, t.0));
-            }
-            let suspended = world.remove_component::<SuspendedVelocity>(id);
-            if !first
-                && let Some(v) = suspended.or_else(|| {
-                    self.replaced
-                        .contains(&id)
-                        .then(|| motion.get(id))
-                        .flatten()
-                })
-            {
-                body.linear_velocity = v.0;
-                body.angular_velocity = v.1;
-            }
-            self.waiting.remove(&id);
-            if let Some(bone) = world.component::<crate::BoneCollider>(id) {
-                input.bone_owners.push((id, bone.owner));
-            }
-            self.live.insert(id, source);
-            self.body_events.push(id);
-            input.spawn_bodies.push(body);
+            return;
         }
-        // Controller capsules and animated bones have dedicated target producers.
-        // All other authored colliders follow world transform edits before any character sweeps.
+        let row = row.unwrap();
+        #[cfg(test)]
+        let trigger = world.component::<Trigger>(id);
+        if let Some(&current) = self.live.get(&id) {
+            if !first && current == source && !source.is_some_and(|k| ctx.reload(k)) {
+                #[cfg(test)]
+                if let Some(t) = trigger {
+                    input.trigger_zones.push((id, t.0));
+                }
+                return;
+            }
+            self.live.remove(&id);
+            self.body_events.push(id);
+            input.remove_bodies.push(id);
+            self.replaced.insert(id);
+        }
+        let position = world.world_position(id).unwrap();
+        let mut body = if let Some(recipe) = recipe {
+            let mut body = recipe.body.clone();
+            // Use the exact initial pose on first submission.
+            if !first {
+                body.position = position + recipe.offset;
+                body.rotation = row.transform.rot() * recipe.relative_rotation;
+            }
+            body
+        } else {
+            let Some(proxy) = ctx
+                .assets
+                .get(AssetHandle::<PhysicsProxyAsset>::new(source.unwrap()))
+            else {
+                if self.replaced.contains(&id)
+                    && let Some(v) = ctx.motion.get(id)
+                {
+                    world.insert_component(id, v);
+                }
+                self.waiting.insert(id);
+                return;
+            };
+            let kind = if row.tags.contains(EntityTags::DYNAMIC_BODY) {
+                BodyKind::Dynamic
+            } else if row.tags.contains(EntityTags::KINEMATIC) {
+                BodyKind::Kinematic
+            } else {
+                BodyKind::Static
+            };
+            PhysicsBodySpawn {
+                entity: id,
+                kind,
+                position,
+                rotation: row.transform.rot(),
+                shape: (&proxy.shape).into(),
+                mass: proxy.mass,
+                friction: proxy.friction,
+                restitution: proxy.restitution,
+                linear_velocity: Vec3::ZERO,
+                angular_velocity: Vec3::ZERO,
+            }
+        };
+        // Always rebind a Mover's physics capsule with its authoritative upright orientation
+        // rather than the visual transform (which includes `mesh_root_rot`). If it went
+        // dormant mid-slide, also restore its crouched offset and capsule half-height.
+        if let Some(mover) = world.component::<engine_mover::MoverComponent>(id) {
+            body.rotation = mover.state.orientation;
+            if mover.sliding() {
+                body.position = mover.state.position + mover.body_offset();
+                body.shape = engine_physics::PhysicsShape::capsule_y(
+                    mover.current_half_height(),
+                    mover.capsule_radius,
+                );
+            }
+        }
+        #[cfg(test)]
+        if let Some(t) = trigger {
+            input.trigger_zones.push((id, t.0));
+        }
+        let suspended = world.remove_component::<SuspendedVelocity>(id);
+        if !first
+            && let Some(v) = suspended.or_else(|| {
+                self.replaced
+                    .contains(&id)
+                    .then(|| ctx.motion.get(id))
+                    .flatten()
+            })
+        {
+            body.linear_velocity = v.0;
+            body.angular_velocity = v.1;
+        }
+        self.waiting.remove(&id);
+        if let Some(bone) = world.component::<crate::BoneCollider>(id) {
+            input.bone_owners.push((id, bone.owner));
+        }
+        self.live.insert(id, source);
+        self.body_events.push(id);
+        input.spawn_bodies.push(body);
+    }
+
+    /// Controller capsules and animated bones have dedicated target producers.
+    /// All other authored colliders follow world transform edits before any character sweeps.
+    fn sync_kinematic_poses(&mut self, world: &World, input: &mut PhysicsInputBuffer) {
         self.pose_changes.clear();
         self.pose_changes.extend(
             world
@@ -495,222 +536,6 @@ impl BodyBindings {
                 rot *= recipe.relative_rotation;
             }
             input.pose_targets.push((id, pos, rot));
-        }
-        self.sync_fast_geo(world, assets, input);
-        self.sync_links(world, input);
-        for id in &self.waiting {
-            if let Some(pos) = world.world_position(*id) {
-                self.pending_cells.insert(world.chunk_coord_for_pos(pos));
-            }
-        }
-    }
-
-    fn sync_fast_geo(
-        &mut self,
-        world: &World,
-        assets: &AssetRegistry,
-        input: &mut PhysicsInputBuffer,
-    ) {
-        let deltas: Vec<FastGeoDelta> = if world.messages_missed(&self.fast_geo_cursor) {
-            let _ = world.read_messages(&mut self.fast_geo_cursor).count();
-            for (_, ids) in self.fast_geo_bodies.drain() {
-                input.remove_bodies.extend(ids);
-            }
-            world
-                .fast_geo_pages()
-                .map(|page| FastGeoDelta::Mounted {
-                    key: page.key(),
-                    page: std::sync::Arc::clone(page),
-                })
-                .collect()
-        } else {
-            world
-                .read_messages(&mut self.fast_geo_cursor)
-                .cloned()
-                .collect()
-        };
-        if deltas.is_empty() {
-            return;
-        }
-        for delta in deltas {
-            match delta {
-                FastGeoDelta::Unmounted { key, .. } => {
-                    if let Some(ids) = self.fast_geo_bodies.remove(&key) {
-                        input.remove_bodies.extend(ids);
-                    }
-                }
-                FastGeoDelta::Mounted { key, page } => {
-                    if let Some(old) = self.fast_geo_bodies.remove(&key) {
-                        input.remove_bodies.extend(old);
-                    }
-                    if page.colliders.is_empty() {
-                        continue;
-                    }
-                    let mut spawned = Vec::with_capacity(page.colliders.len());
-                    for col in &page.colliders {
-                        let surrogate = EntityId::new(
-                            col.surrogate_key as u32,
-                            ((col.surrogate_key >> 32) as u32) | 0x8000_0000,
-                        );
-                        let (shape, friction, restitution) = match col.shape {
-                            engine_world::FastGeoShape::Box { half_extents } => (
-                                engine_physics::PhysicsShape::from(
-                                    engine_assets::ColliderShape::Box {
-                                        half_extents: [
-                                            half_extents[0] * col.scale.x.abs().max(0.01),
-                                            half_extents[1] * col.scale.y.abs().max(0.01),
-                                            half_extents[2] * col.scale.z.abs().max(0.01),
-                                        ],
-                                    },
-                                ),
-                                0.6,
-                                0.05,
-                            ),
-                            engine_world::FastGeoShape::Sphere { radius } => {
-                                let s = col
-                                    .scale
-                                    .x
-                                    .abs()
-                                    .max(col.scale.y.abs())
-                                    .max(col.scale.z.abs())
-                                    .max(0.01);
-                                (
-                                    engine_physics::PhysicsShape::from(
-                                        engine_assets::ColliderShape::Sphere { radius: radius * s },
-                                    ),
-                                    0.6,
-                                    0.05,
-                                )
-                            }
-                            engine_world::FastGeoShape::CapsuleY {
-                                half_height,
-                                radius,
-                            } => (
-                                engine_physics::PhysicsShape::capsule_y(
-                                    half_height * col.scale.y.abs().max(0.01),
-                                    radius * col.scale.x.abs().max(col.scale.z.abs()).max(0.01),
-                                ),
-                                0.6,
-                                0.05,
-                            ),
-                            engine_world::FastGeoShape::ProxyAsset(asset_id) => {
-                                let Some(proxy) =
-                                    assets.get(AssetHandle::<PhysicsProxyAsset>::new(asset_id))
-                                else {
-                                    continue;
-                                };
-                                ((&proxy.shape).into(), proxy.friction, proxy.restitution)
-                            }
-                        };
-                        input.spawn_bodies.push(PhysicsBodySpawn {
-                            entity: surrogate,
-                            kind: BodyKind::Static,
-                            position: col.world_position,
-                            rotation: col.rotation,
-                            shape,
-                            mass: 0.0,
-                            friction,
-                            restitution,
-                            linear_velocity: Vec3::ZERO,
-                            angular_velocity: Vec3::ZERO,
-                        });
-                        spawned.push(surrogate);
-                    }
-                    if !spawned.is_empty() {
-                        self.fast_geo_bodies.insert(key, spawned);
-                    }
-                }
-            }
-        }
-    }
-
-    fn remove_live_link(&mut self, child: EntityId, parent: EntityId) {
-        if let Some(kids) = self.live_links_by_parent.get_mut(&parent) {
-            if let Some(pos) = kids.iter().position(|&id| id == child) {
-                kids.swap_remove(pos);
-            }
-            if kids.is_empty() {
-                self.live_links_by_parent.remove(&parent);
-            }
-        }
-    }
-
-    fn record_pending_parent(&mut self, parent: EntityId, child: EntityId) {
-        let list = self.pending_links_by_parent.entry(parent).or_default();
-        if !list.contains(&child) {
-            list.push(child);
-        }
-    }
-
-    /// Incremental O(changed) joint synchronization driven by `world.delta::<JointLink>`,
-    /// `JointChildren` inverse relationships, and body lifecycle transitions (`self.body_events`).
-    fn sync_links(&mut self, world: &World, input: &mut PhysicsInputBuffer) {
-        let link_delta = world.delta::<engine_physics::JointLink>(self.link_tick);
-        let rebuild = self.link_world_id != world.world_id() || link_delta.is_overflowed();
-        if !rebuild && self.body_events.is_empty() && !link_delta.has_any() {
-            self.link_tick = world.change_tick();
-            return;
-        }
-
-        let mut candidates = Vec::new();
-        if rebuild {
-            self.link_world_id = world.world_id();
-            self.pending_links_by_parent.clear();
-            candidates.extend(self.links.keys().copied());
-            candidates.extend(world.query::<engine_physics::JointLink>().map(|(id, _)| id));
-        } else {
-            link_delta.apply(|id, _| candidates.push(id));
-            for i in 0..self.body_events.len() {
-                let entity = self.body_events[i];
-                candidates.push(entity);
-                if let Some(kids) = self.live_links_by_parent.get(&entity) {
-                    candidates.extend_from_slice(kids);
-                }
-                if let Some(kids) = self.pending_links_by_parent.remove(&entity) {
-                    candidates.extend(kids);
-                }
-                if let Some(kids) = world.component::<super::JointChildren>(entity) {
-                    candidates.extend_from_slice(&kids.0);
-                }
-            }
-        }
-        self.link_tick = world.change_tick();
-        if candidates.is_empty() {
-            return;
-        }
-        candidates.sort_unstable_by_key(|id| id.to_u64());
-        candidates.dedup();
-
-        for child in candidates {
-            let desired = world
-                .component::<engine_physics::JointLink>(child)
-                .copied()
-                .filter(|link| link.parent != child);
-            if let Some(&existing) = self.links.get(&child) {
-                let keep = !self.replaced.contains(&child)
-                    && !self.replaced.contains(&existing.parent)
-                    && self.live.contains_key(&child)
-                    && self.live.contains_key(&existing.parent)
-                    && desired == Some(existing);
-                if keep {
-                    continue;
-                }
-                self.links.remove(&child);
-                self.remove_live_link(child, existing.parent);
-                input.remove_joints.push(child);
-            }
-            if let Some(link) = desired {
-                if self.live.contains_key(&child) && self.live.contains_key(&link.parent) {
-                    self.links.insert(child, link);
-                    self.live_links_by_parent
-                        .entry(link.parent)
-                        .or_default()
-                        .push(child);
-                    input.joints.push((child, link));
-                } else if !self.live.contains_key(&link.parent) {
-                    self.record_pending_parent(link.parent, child);
-                }
-            }
         }
     }
 }

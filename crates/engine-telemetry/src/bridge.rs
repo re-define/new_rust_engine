@@ -1,4 +1,7 @@
-use crate::{AssetPreviewFrame, AssetPreviewRequest, DebugViewId, ProjectSessionId};
+use crate::{
+    AssetPreviewFrame, AssetPreviewRequest, DebugViewId, FrameTime, GpuFrame, GpuProfileMode,
+    ProjectSessionId, RenderMemoryStats,
+};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use engine_core::EntityId;
 use engine_jobs::{TripleBuffer, TripleReader, TripleWriter};
@@ -6,7 +9,7 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Open typed command envelope sent asynchronously from UI/Editor panels to the Game Thread.
 /// Downstream games and Studio panels can dispatch arbitrary custom command structs via
@@ -67,7 +70,7 @@ impl UiCommand {
         Self::new(commands::SetViewportExtent(extent))
     }
 
-    pub fn set_gpu_profile(window: u32, mode: crate::GpuProfileMode) -> Self {
+    pub fn set_gpu_profile(window: u32, mode: GpuProfileMode) -> Self {
         Self::new(commands::SetGpuProfile(window, mode))
     }
 
@@ -180,7 +183,7 @@ impl Default for EnvironmentControls {
 
 /// Built-in Studio & engine control commands carried inside [`UiCommand`].
 pub mod commands {
-    use super::{AssetPreviewRequest, DebugViewId, EnvironmentControls};
+    use super::{AssetPreviewRequest, DebugViewId, EnvironmentControls, GpuProfileMode};
     use engine_core::EntityId;
     use std::path::PathBuf;
 
@@ -193,7 +196,7 @@ pub mod commands {
     #[derive(Clone, Copy, Debug)]
     pub struct SetViewportExtent(pub [u32; 2]);
     #[derive(Clone, Copy, Debug)]
-    pub struct SetGpuProfile(pub u32, pub crate::GpuProfileMode);
+    pub struct SetGpuProfile(pub u32, pub GpuProfileMode);
     #[derive(Clone, Copy, Debug)]
     pub struct SetShadowsEnabled(pub bool);
     #[derive(Clone, Copy, Debug)]
@@ -355,14 +358,14 @@ pub struct ChunkInspectorSnapshot {
 /// Wait-free Triple-Buffered read-only telemetry snapshot consumed by `gpui` HUD & Inspector.
 #[derive(Clone, Debug, Default)]
 pub struct TelemetrySnapshot {
-    pub time: crate::FrameTime,
+    pub time: FrameTime,
     pub fps: f32,
     pub gt_ms: f32,
     pub rt_ms: f32,
     pub rhi_ms: f32,
-    pub gpu_profile: Option<Arc<crate::GpuFrame>>,
+    pub gpu_profile: Option<Arc<GpuFrame>>,
     /// The last render-thread sample, which can be newer than the GPU queries.
-    pub gpu_memory: crate::RenderMemoryStats,
+    pub gpu_memory: RenderMemoryStats,
     pub phys_ms: f32,
     pub cpu_blocks_used: u32,
     pub cpu_blocks_total: u32,
@@ -393,13 +396,11 @@ pub struct TelemetrySnapshot {
     pub rdg_executed_passes: u32,
     pub rdg_culled_passes: u32,
     pub secondary_cmdbufs: u32,
-    pub hour_of_day: f32,
     pub celestial_phase: String,
     pub gpu_name: String,
     pub tour_enabled: bool,
     pub scene_hints: Option<[&'static str; 3]>,
     pub scene_status: Option<&'static str>,
-    pub camera_fly_speed: f32,
     /// Immutable grid sorted by (z, x). Frames and the UI share it until refresh.
     pub chunks: Arc<[ChunkSummaryItem]>,
     pub inspected_chunk: Option<ChunkInspectorSnapshot>,
@@ -414,7 +415,7 @@ pub type CommandSender = Sender<UiCommand>;
 
 /// Split endpoints connecting the `gpui` Main/UI Thread and the Engine Game Thread with zero locks.
 pub struct UiBridge {
-    engine: std::sync::Weak<()>,
+    engine: Weak<()>,
     pub cmd_tx: CommandSender,
     pub telemetry_rx: TripleReader<TelemetrySnapshot>,
     pub preview_rx: TripleReader<Option<Arc<AssetPreviewFrame>>>,

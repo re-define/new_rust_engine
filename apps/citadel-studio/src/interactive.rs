@@ -1,9 +1,9 @@
 use crate::{
-    camera::{jitter, make_camera},
     packages::{self, StudioScene},
     studio_session::StudioSession,
 };
 use anyhow::{Context, Result};
+use engine_harness::camera::{jitter, make_camera, prime_view, scene_view};
 use engine_runtime::{
     EngineRuntime, FrameInput, PreparedSurface, SceneSwitchError, SwapchainConfig,
     camera::CameraController,
@@ -44,7 +44,7 @@ impl LiveScene {
         run.set_clock(&mut engine);
         engine.studio.viewport_extent = size;
         let (init_eye, init_target) = scene.sample_camera(0.0);
-        if let Err(error) = crate::camera::prime_view(
+        if let Err(error) = prime_view(
             &mut engine.world,
             scene.camera(),
             (init_eye, init_target),
@@ -166,11 +166,10 @@ impl LiveScene {
             });
         let input = controls.frame(elapsed, paused, controller, engine)?;
         let view = controller.step(input.view_dt(), scene_ref.camera().tour_seconds, |t| {
-            engine_harness::camera::scene_view(scene_ref, engine, t)
+            scene_view(scene_ref, engine, t)
         });
         engine.studio.tour_enabled = controller.touring();
         engine.studio.use_scene_camera = controller.following_scene();
-        engine.studio.camera_fly_speed = controller.speed();
 
         let mut cel = clock.publish_daylight(
             &mut engine.sim.world,

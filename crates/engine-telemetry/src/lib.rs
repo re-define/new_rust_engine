@@ -1,19 +1,34 @@
 //! Backend-independent GPU observations and the optional studio handoff.
 //! The default build is just data and arithmetic, with no runtime or UI.
+#[cfg(feature = "catalog")]
+mod assets;
+#[cfg(feature = "bridge")]
+mod bridge;
 mod gpu;
 mod memory;
 mod preview;
+#[cfg(feature = "bridge")]
+mod timeline;
+
+#[cfg(feature = "catalog")]
+pub use assets::*;
+#[cfg(feature = "bridge")]
+pub use bridge::*;
+#[cfg(feature = "bridge")]
+pub use engine_core::time::FrameTime;
 pub use gpu::*;
 pub use memory::*;
 pub use preview::*;
+#[cfg(feature = "bridge")]
+pub use timeline::*;
+
+use std::sync::{OnceLock, RwLock};
 
 /// Convert a byte count to mebibytes (MiB).
 #[inline]
 pub fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
-
-use std::sync::{OnceLock, RwLock};
 
 /// Open, extensible Look-Dev & renderer debug visualization identifier (`0..=7` built-in,
 /// `>= 8` dynamically registered by render feature crates via `debug_view_registry()`).
@@ -83,63 +98,71 @@ pub struct DebugViewRegistry {
 
 impl DebugViewRegistry {
     fn with_builtins() -> Self {
+        let builtin =
+            |id, cli_name: &str, aliases: &[&str], label: &str, legend: &str| DebugViewDesc {
+                id,
+                cli_name: cli_name.into(),
+                aliases: aliases.iter().copied().map(str::to_owned).collect(),
+                label: label.into(),
+                legend: legend.into(),
+            };
         let builtins = vec![
-            DebugViewDesc {
-                id: DebugViewId::LIT,
-                cli_name: "lit".into(),
-                aliases: vec!["off".into(), "none".into()],
-                label: "Lit".into(),
-                legend: "Keys 1-8 / V: switch or cycle debug visualization".into(),
-            },
-            DebugViewDesc {
-                id: DebugViewId::CLUSTERS,
-                cli_name: "clusters".into(),
-                aliases: vec!["cluster".into(), "meshlet".into(), "meshlets".into()],
-                label: "Clusters".into(),
-                legend: "Hue = NDAG cluster/meshlet ID | Checker = 4x4x4 voxel | Gray = traditional".into(),
-            },
-            DebugViewDesc {
-                id: DebugViewId::CLOD,
-                cli_name: "clod".into(),
-                aliases: vec!["lod".into(), "dag".into()],
-                label: "CLOD".into(),
-                legend: "Blue=LOD0 | Cyan=LOD1 | Green=LOD2 | Yellow=LOD3 | Red=LOD4+ | Magenta=Voxel | WhiteCyan=StreamLeaf".into(),
-            },
-            DebugViewDesc {
-                id: DebugViewId::VOXELS,
-                cli_name: "voxels".into(),
-                aliases: vec!["voxel".into(), "brick".into(), "bricks".into(), "raster".into()],
-                label: "Voxels".into(),
-                legend: "Magenta=HW 4x4x4 Brick | Orange=SW Brick | Green=SW MicroTri | Blue=HW Tri | Gray=Trad".into(),
-            },
-            DebugViewDesc {
-                id: DebugViewId::VIS_BUFFER,
-                cli_name: "visbuf".into(),
-                aliases: vec!["vis".into(), "visbuffer".into(), "tris".into(), "triangles".into()],
-                label: "VisBuf".into(),
-                legend: "Hash = per-triangle or per-4x4x4-voxel-cell Vis64 ID".into(),
-            },
-            DebugViewDesc {
-                id: DebugViewId::NORMALS,
-                cli_name: "normals".into(),
-                aliases: vec!["normal".into()],
-                label: "Normal".into(),
-                legend: "RGB = world-space octahedral normal (N * 0.5 + 0.5)".into(),
-            },
-            DebugViewDesc {
-                id: DebugViewId::ROUGHNESS,
-                cli_name: "roughness".into(),
-                aliases: vec!["rough".into()],
-                label: "Rough".into(),
-                legend: "Gray = linear roughness | Cyan tint = SGGX voxel alpha".into(),
-            },
-            DebugViewDesc {
-                id: DebugViewId::MOTION_VECTORS,
-                cli_name: "motion".into(),
-                aliases: vec!["mv".into(), "velocity".into()],
-                label: "Motion".into(),
-                legend: "RG = amplified screen-space velocity | Blue = moving tag".into(),
-            },
+            builtin(
+                DebugViewId::LIT,
+                "lit",
+                &["off", "none"],
+                "Lit",
+                "Keys 1-8 / V: switch or cycle debug visualization",
+            ),
+            builtin(
+                DebugViewId::CLUSTERS,
+                "clusters",
+                &["cluster", "meshlet", "meshlets"],
+                "Clusters",
+                "Hue = NDAG cluster/meshlet ID | Checker = 4x4x4 voxel | Gray = traditional",
+            ),
+            builtin(
+                DebugViewId::CLOD,
+                "clod",
+                &["lod", "dag"],
+                "CLOD",
+                "Blue=LOD0 | Cyan=LOD1 | Green=LOD2 | Yellow=LOD3 | Red=LOD4+ | Magenta=Voxel | WhiteCyan=StreamLeaf",
+            ),
+            builtin(
+                DebugViewId::VOXELS,
+                "voxels",
+                &["voxel", "brick", "bricks", "raster"],
+                "Voxels",
+                "Magenta=HW 4x4x4 Brick | Orange=SW Brick | Green=SW MicroTri | Blue=HW Tri | Gray=Trad",
+            ),
+            builtin(
+                DebugViewId::VIS_BUFFER,
+                "visbuf",
+                &["vis", "visbuffer", "tris", "triangles"],
+                "VisBuf",
+                "Hash = per-triangle or per-4x4x4-voxel-cell Vis64 ID",
+            ),
+            builtin(
+                DebugViewId::NORMALS,
+                "normals",
+                &["normal"],
+                "Normal",
+                "RGB = world-space octahedral normal (N * 0.5 + 0.5)",
+            ),
+            builtin(
+                DebugViewId::ROUGHNESS,
+                "roughness",
+                &["rough"],
+                "Rough",
+                "Gray = linear roughness | Cyan tint = SGGX voxel alpha",
+            ),
+            builtin(
+                DebugViewId::MOTION_VECTORS,
+                "motion",
+                &["mv", "velocity"],
+                "Motion",
+                "RG = amplified screen-space velocity | Blue = moving tag",
+            ),
         ];
         Self {
             entries: RwLock::new(builtins),
@@ -154,9 +177,8 @@ impl DebugViewRegistry {
         legend: impl Into<String>,
         aliases: &[&str],
     ) -> DebugViewId {
-        let cli_lower = cli_name.into().to_ascii_lowercase();
-        let label = label.into();
-        let legend = legend.into();
+        let mut cli_lower = cli_name.into();
+        cli_lower.make_ascii_lowercase();
         let mut entries = self.entries.write().unwrap();
         if let Some(id) = Self::lookup(&entries, &cli_lower) {
             return id;
@@ -171,8 +193,8 @@ impl DebugViewRegistry {
             id,
             cli_name: cli_lower,
             aliases,
-            label,
-            legend,
+            label: label.into(),
+            legend: legend.into(),
         });
         id
     }
@@ -253,18 +275,3 @@ mod debug_view_tests {
         assert_eq!(reg.next(custom), DebugViewId::LIT);
     }
 }
-
-#[cfg(feature = "catalog")]
-mod assets;
-#[cfg(feature = "bridge")]
-mod bridge;
-#[cfg(feature = "bridge")]
-mod timeline;
-#[cfg(feature = "catalog")]
-pub use assets::*;
-#[cfg(feature = "bridge")]
-pub use bridge::*;
-#[cfg(feature = "bridge")]
-pub use engine_core::time::{FrameTime, TimeMode};
-#[cfg(feature = "bridge")]
-pub use timeline::*;
