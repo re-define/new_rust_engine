@@ -3,7 +3,10 @@
 //! check the submitted frame, jitter and receiver on the GPU.
 use crate::config::RayDemand;
 use crate::layout::draw_flags::*;
-use crate::{CameraSnapshot, DemandSet, RayWind, RenderConfig, RenderOptions, demand};
+use crate::{
+    CameraSnapshot, DemandSet, RayWind, RenderConfig, RenderOptions, SecondaryRays, SurfaceMode,
+    demand,
+};
 use engine_core::time::FrameTime;
 use glam::{DVec3, Vec3};
 
@@ -76,6 +79,12 @@ impl Inputs {
         if hardware {
             flags |= CAMERA_FLAG_HARDWARE_TRACE;
         }
+        if rays.surface
+            && options.reflections == SurfaceMode::Hybrid
+            && options.rays != SecondaryRays::Hardware
+        {
+            flags |= CAMERA_FLAG_REFLECTION_SSR;
+        }
         if rays.surface && options.ray_wind == RayWind::Static {
             flags |= CAMERA_FLAG_STATIC_RAYS;
         }
@@ -117,9 +126,13 @@ impl Inputs {
                 || (wind && a.rays.screen_first(true) == b.rays.screen_first(true)));
         // Screen probes and specular paths share hit shading, not their
         // directional and pixel histories. Use active cache layers, not requests.
-        let incident = geometry && sky && changed == 0 && self.rays.surface == old.rays.surface;
+        let incident = geometry
+            && sky
+            && changed & !CAMERA_FLAG_REFLECTION_SSR == 0
+            && self.rays.surface == old.rays.surface;
         let indirect = incident && a.indirect == b.indirect && self.caches == old.caches;
         let reflection = incident
+            && changed & CAMERA_FLAG_REFLECTION_SSR == 0
             && a.reflections == b.reflections
             && self.reflection_caches() == old.reflection_caches();
         let display = shadow
@@ -228,10 +241,13 @@ impl ViewHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DirectMode, LightSamples, ReflectionCache, SurfaceMode};
+    use crate::{DirectMode, LightSamples, ReflectionCache};
 
     fn active() -> Inputs {
-        let config = RenderConfig::default();
+        active_with(RenderConfig::default())
+    }
+
+    fn active_with(config: RenderConfig) -> Inputs {
         let mut demands = DemandSet::new();
         demands.insert::<demand::WorldRadianceCacheDemand>();
         demands.insert::<demand::DirectionalRadianceCacheDemand>();
@@ -246,6 +262,20 @@ mod tests {
             15,
             7,
         )
+    }
+
+    #[test]
+    fn strict_hardware_disables_only_the_automatic_reflection_pretrace() {
+        let auto = active();
+        let mut config = RenderConfig::default();
+        config.options.rays = SecondaryRays::Hardware;
+        let strict = active_with(config);
+        assert_ne!(auto.flags & CAMERA_FLAG_HARDWARE_TRACE, 0);
+        assert_ne!(auto.flags & CAMERA_FLAG_REFLECTION_SSR, 0);
+        assert_eq!(auto.flags ^ strict.flags, CAMERA_FLAG_REFLECTION_SSR);
+        let (reuse, reset) = strict.compare(auto);
+        assert!(reuse.shadow && reuse.direct && reuse.indirect && !reuse.reflection);
+        assert_eq!(reset, CAMERA_FLAG_RESET_DISPLAY);
     }
 
     #[test]

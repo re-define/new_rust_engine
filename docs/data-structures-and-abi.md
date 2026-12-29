@@ -138,6 +138,8 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 | 24 | `GpuRvtVolume` | `engine_render_core::GpuRvtVolume` | **96 B** | RVT 世界投影边界、虚拟页维度、3 张图集 Bindless 槽、`page_table_bda` 与 `stamps_bda` |
 | 25 | `GpuRvtVolumeTable` | `engine_render_core::GpuRvtVolumeTable` | **400 B** | 16 B 头部 (`volume_count`, 主地表/高度体积索引) + `4 × 96 B` `GpuRvtVolume` |
 
+在 `GpuCamera.camera_flags` 中，bit 4 指示 GI 和透射直接走硬件求交，bit 9 指示混合反射先查屏幕。默认启用硬件表面查询和混合反射时两位同时为 1。标志由 [engine-gpu-abi](../crates/engine-gpu-abi/src/lib.rs) 生成到 Slang，沿用原有 32 位字段。相机与反射推送常量的大小及偏移均未变化，更新程序时重编着色器即可，磁盘资产无需迁移。
+
 ### 4.1 VFX 和 HUD
 
 | 结构 | 大小 | 关键布局 |

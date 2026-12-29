@@ -39,7 +39,8 @@ pub enum RayAccelBackend {
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum SecondaryRays {
-    /// Prefer hardware intersections, fall back to the screen path on unsupported devices.
+    /// Reflections try the screen first, then hardware when available.
+    /// Other secondary rays prefer hardware on supported devices.
     #[default]
     Auto,
     /// Require hardware for off-screen surfaces. Allow screen-first traces.
@@ -50,8 +51,8 @@ pub enum SecondaryRays {
     Screen,
 }
 impl SecondaryRays {
-    /// Pretrace against visible depth. The scene intersection backend is
-    /// independent: a strict hardware run always bypasses screen traversal.
+    /// Screen pretrace for GI, transmission and local visibility. Hybrid reflections
+    /// use the visible surface buffer directly and have their own pretrace policy.
     pub fn screen_first(self, hardware: bool) -> bool {
         match self {
             Self::Auto => !hardware,

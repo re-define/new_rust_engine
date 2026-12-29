@@ -47,7 +47,7 @@
 | [render-shadow](modules/render-shadow.md) | VSM 状态按视口延迟创建，校验阶段也检查体素任务。主光追阴影路径可省去 VSM 分配。 | 同一机位比较光追与 VSM 的遮挡方向、级联接缝及动态投影跟随。 |
 | [render-lighting](modules/render-lighting.md) | 云场缓存键改用实际上传覆盖率，补全天空球谐和光源网格读取。区分探针追踪与命中解码对漫反射出射量的依赖。保留 GTAO 投影修正，恢复半分辨率直接采样滤波。 | 晴天、阴天再恢复时比较同一接收面。光照模式切换时检查缓存层按需创建和释放。 |
 | [render-denoise](modules/render-denoise.md) | 时域与空间滤波统一登记相机和可见性缓冲。重建器接管降噪时保留 HDR 合成。 | 分离测试静态噪声、移动遮挡后的残影以及重建器切换后的首帧。 |
-| [render-effects](modules/render-effects.md) | 按 GGX 宽度 `r²` 混合反射，保持原粗糙度截止点。修正 Niagara 首次重置后下一帧误清池。 | 湿路面同时测反射对比、时间方差与亮度反转次数，并关注反射入队像素变化。 |
+| [render-effects](modules/render-effects.md) | 分类与追踪共用 BRDF 查找表，默认先查屏幕再用硬件补查，按 GGX 宽度 `r²` 混合反射，保持原粗糙度截止点。修正 Niagara 首次重置后下一帧误清池。 | 湿路面同时测反射对比、时间方差与亮度反转次数，并关注反射入队像素变化。 |
 | [render-post](modules/render-post.md) | 在最终调试视图之后将 HUD 合成至输出图像，避免进入时域历史。无图元时跳过合成。TAA 区分天空上的运动粒子和几何边缘的反射抖动。 | 对比 HUD 开关下的截图、奇数尺寸边缘像素、透明叠加和 GPU 耗时。 |
 | [render-ngx](modules/render-ngx.md) | 构建阶段核对 SDK 头文件和目标库，保留 Windows 路径语义，跨语言检查关键字段偏移。 | SDK 升级后分别验证不同输入输出分辨率、切镜清历史及初始化或求值失败的回退。 |
 

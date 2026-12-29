@@ -129,7 +129,7 @@ sequenceDiagram
    - **可见性与 RVT**：`RvtBakeStage` 增量重绘脏地形页 $\to$ `render-geometry` 双遍 Reverse-Z Hi-Z + 8 叉双层融合 BVH + 硬件三分箱 Mesh Shader + 24.8 定点软光栅 + 双路径 Nanite 曲面细分 + 64 桶 SGGX 体素 3D DDA $\to$ 输出单一 64-bit `VisBuffer64`。静态图集保存干燥底色和覆雪遮罩，材质采样时再应用当帧调色、覆雪及局部脚印。
    - **延迟材质解析**：`render-material` 8×8 Morton Z 序 7 分箱 $\to$ 解析重心微分 / 2 次迭代位移重心逆解 $\to$ 16 寄存器 SSA 材质 VM $\to$ 16 B/px Slim GBuffer + 运动矢量。
    - **阴影与全局光照**：`render-shadow`（硬件 `RayShadow` 或 15 阶段 5 级联双切片 VSM + SMRT）+ `render-lighting`（`AsyncCompute` 物理天空 LUT / HZB GTAO / 两级 Froxel 光源网格 $\to$ MegaLights 随机多光源直接光 $\to$ 24 级联空间哈希 `WorldCache` + 三段式波前方向 `RadianceCache` + `Gi12` 屏幕探针与二次弹射）+ `render-denoise`（阴影时间滤波、漫反射 À-Trous、镜面虚像点视差时间滤波）。
-   - **光学、天空、特效与后处理**。`render-effects` 处理混合光追反射、电介质透射、积云天穹、环境粒子、Niagara 特效与刀光。`render-post` 负责 GCS 5 点 Catmull-Rom TAA，或交给 `render-ngx` 执行 DLAA、DLSS-SR 和 DLSS-RR。开启原生 TAA 时，半影调色先与同一位置的材质采样对齐，再进入时域重构、64 桶测光与六层 Bloom。其他重构模式在色调映射阶段执行半影调色。最后输出 ACES 色调映射结果。
+   - **光学、天空、特效与后处理**。`render-effects` 默认先查屏幕空间反射，置信度不足时用硬件光追补查。该模块还处理电介质透射、积云天穹、环境粒子、Niagara 特效与刀光。`render-post` 负责 GCS 5 点 Catmull-Rom TAA，或交给 `render-ngx` 执行 DLAA、DLSS-SR 和 DLSS-RR。开启原生 TAA 时，半影调色先与同一位置的材质采样对齐，再进入时域重构、64 桶测光与六层 Bloom。其他重构模式在色调映射阶段执行半影调色。最后输出 ACES 色调映射结果。
    - `render-post` 的 `HudComposite` 在重构、色调映射和调试视图之后读写 LDR 输出，随后交给 `FrameOutput` 呈现或读回。覆盖区域按 16×16 像素分块。没有图元时不分发合成任务。HUD 不进入曝光、降噪或 TAA 历史。
 3. **四阶段 RDG 编译**：
    - 阶段 1：二维子资源/字节子区间覆盖感知反向死 Pass 剔除（被剔除特性的 `Deferred` 闭包零执行）；

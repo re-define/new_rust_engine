@@ -86,6 +86,8 @@ crates/engine-render-core/
 - **诊断开销**。仅 `capture_graph` 或 `capture_timeline` 开启时，[record.rs](../../crates/engine-render-core/src/systems/record.rs) 才复制图像及缓冲的瞬态甘特条。物理字节、节省字节和缓存命中统计始终保留。启用同步回读和 `capture_visibility` 时才分配可见性回读缓冲。
 - **页池容量与驻留**。`GpuStreamStats::geom_pool_bytes()` 使用已分配根页容量 × 64 KiB 加流送页容量 × 128 KiB，分别以每组 512 和 256 页增长。`geom_resident_vram_bytes` 只统计驻留数据。`DagBlasPool` 在首次光追请求前保持空表，流送卸载只处理已分配的代次与槽。
 - **Layer 2 → Layer 3 严格零 Vulkan 泄漏边界**：`engine-render-core/src/lib.rs` 零重导出 `engine_rhi_vulkan` 类型，`resources.rs`（`RenderBuffer`/`RenderImage` 基于 `Box<dyn RhiBuffer>`/`Box<dyn RhiImage>`）、`signals.rs`（`SkyState`/`ExposureState`）、`blackboard.rs` 与 `reconstruction.rs` 均实现 **100% 零 `engine_rhi_vulkan` 导入**；`PipelineRegistry::compile_graphics_batch` 通过 `&mut dyn engine_rhi::RhiPipelineBuilder` 编译，`SecondaryRenderEncoder<'a>` 对外隐藏 `SecondaryRecorder`，并由 `module_boundaries.rs` 源码扫描永久锁定。
+- [视口历史](../../crates/engine-render-core/src/history.rs)按实际可用的表面查询和反射模式设置 `CAMERA_FLAG_REFLECTION_SSR`。在有硬件查询的混合模式下，`Auto` 与 `Hardware` 互切会使反射和显示历史失效，阴影、直接光与 GI 可继续复用。纯屏幕反射走独立入口，不使用此位。
+
 - `SkyState::bind_frame` 在当前图登记天空贴图和球谐缓冲，先注册缓冲再命名为 `sky_sh_buf`。`SkyResources` 向光照、反射和透射共享 `sky_sh_id: RdgBufferId` 与 `sky_sh_bda: u64`，二者对应同一分配。帧内复用黑板项，跨帧重新登记。
 - **冷静态网格的回收与回访**。传统和 DAG 两条上传路径通过 `publish_mesh` 统一更新 GPU 槽位及索引信息。已登记、启用 `MeshCpuRetention::ReleaseAfterGpuUpload` 且有磁盘 `.ndag` 的非体素静态 DAG 网格通过弱引用排队。`Step::RayScene` 结束时仅检查待释放项，启用光追时等待静态 BLAS 可用。保留 CPU 数据的情形包括传统绘制、只驻留内存的 DAG、体素、蒙皮和 RVT 基础网格。GPU 槽回收后再次请求几何时，`MeshSource::resolve` 用压缩前登记的 `dag_hash`、`cached_triangles` 重载元数据及根页。归档损坏或缺失会显式报错。
 

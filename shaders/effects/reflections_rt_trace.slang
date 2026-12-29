@@ -48,7 +48,7 @@ void traceCompacted<let reuse:bool>(uint3 id) {
     }
     uint h = reflHeight();
     float extent = reflExtent(s.width);
-    if ((cam.camera_flags & CAMERA_FLAG_HARDWARE_TRACE) == 0) {
+    if ((cam.camera_flags & CAMERA_FLAG_REFLECTION_SSR) != 0) {
         hit = evalSsrHit(cam, pixel, start, origin, traceDir, s.width);
     }
 

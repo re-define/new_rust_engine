@@ -69,7 +69,7 @@
 | [`modules/render-shadow.md`](modules/render-shadow.md) | 互斥双后端主阴影：硬件 `RayQuery` 圆盘抖动阴影（可省去 80 MiB VSM 主资源及额外页账本）与 15 阶段 5 级联双切片滚动 VSM + 溢出自愈 + SMRT 接触硬化软阴影 |
 | [`modules/render-lighting.md`](modules/render-lighting.md) | Hillaire 物理大气 LUT、半分辨率 HZB GTAO、两级 Froxel 光源网格、MegaLights 随机多光源、24 级联空间哈希 `WorldCache`、波前方向缓存与 `Gi12` 屏幕探针二次弹射 |
 | [`modules/render-denoise.md`](modules/render-denoise.md) | 半影方差扩张太阳阴影时间滤波、植被透射特化漫反射 3×3 À-Trous 滤波、以及镜面虚像点（Virtual-Point）视差重投影反射时间滤波 |
-| [`modules/render-effects.md`](modules/render-effects.md) | 截断 GGX 相位空间 ReSTIR 混合光追反射、原地 Snell + Beer-Lambert 电介质折射透射、吉卜力 7 塔花椰菜积云天穹、无状态发光粒子与 65K Niagara GPU 粒子/刀光 |
+| [`modules/render-effects.md`](modules/render-effects.md) | 屏幕空间优先、硬件补查的混合反射与可选 ReSTIR、原地 Snell + Beer-Lambert 电介质折射透射、吉卜力 7 塔花椰菜积云天穹、无状态发光粒子与 65K Niagara GPU 粒子/刀光 |
 | [`modules/render-post.md`](modules/render-post.md) | 重构引导、自动曝光、Bloom、TAA、色调映射、调试视图与最终 `HudComposite` 合成 |
 | [`modules/render-ngx.md`](modules/render-ngx.md) | NVIDIA NGX C++17 原生 FFI 桥接器（DLAA / DLSS-SR / DLSS-RR Preset E），支持启动前 Vulkan 扩展注入与无 SDK 环境无缝回退原生 TAA |
 

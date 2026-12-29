@@ -70,6 +70,8 @@ crates/engine-render-api/src/
 
 `RenderOptions::ray_backend` 在 GPU 场景创建时绑定。`Auto` 按设备能力选取加速结构，`KhrTlas` 禁用分区顶层，`StandardKhr` 同时禁用 NV 簇加速与分区顶层。更换后端需重新加载场景。运行中的 `shadow`、`rays`、`ray_wind` 仍可按帧调整，分别决定主阴影、二次射线需求和植被风动策略。
 
+默认 `SecondaryRays::Auto` 搭配 `SurfaceMode::Hybrid` 时，反射先在屏幕空间查找，缺失或置信度不足才交给硬件补查。无可用硬件查询时仅走屏幕路径。`Mega` 也先查屏幕，但要求支持硬件。`Hardware` 跳过预查，硬件命中经校验后仍可复用屏幕光照。`--reflections screen` 只限制反射，`--rays screen` 限制所有二次表面查询。GI、透射与局部可见性仍由 `SecondaryRays::screen_first` 决定是否预查。
+
 ---
 
 ## 4. 相关文档
