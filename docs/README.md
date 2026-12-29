@@ -86,6 +86,6 @@
 ### Layer 5 — 场景包与宿主应用层（3 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
-| [`modules/scene-afterlight.md`](modules/scene-afterlight.md) | 赛博朋克海滨都市（320 辆 Zero-Flatten `NaniteAssembly` IDM 无死锁车流 + 260 名社会力避障 UAF 行人）与 12 秒四幕 Niagara 武术对决舞台 |
+| [`modules/scene-afterlight.md`](modules/scene-afterlight.md) | 赛博朋克海滨都市（店招灯带投影、320 辆 Zero-Flatten `NaniteAssembly` IDM 无死锁车流 + 260 名社会力避障 UAF 行人）与 12 秒四幕 Niagara 武术对决舞台 |
 | [`modules/scene-meadow.md`](modules/scene-meadow.md) | 吉卜力风格 18 秒夏秋冬三季流转、外包球面法线传递三级落叶、草丛风浪踩踏恢复与 `3.125 cm/texel` RVT + Nanite 曲面细分 3D 雪地足迹 |
 | [`modules/citadel-studio.md`](modules/citadel-studio.md) | 唯一下游可执行程序与 10 模式 CLI 入口（交互 Studio、离线烘焙、`.wcell` 打包、零回读基准、系统图导出、收敛静帧、闪烁审计与离线录屏） |

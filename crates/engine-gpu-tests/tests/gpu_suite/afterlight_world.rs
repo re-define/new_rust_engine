@@ -361,7 +361,7 @@ fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Resul
         for (id, light) in engine.world.query::<LightComponent>() {
             let p = engine.world.world_position(id).unwrap();
             if p.length() < 32. && matches!(light.kind, LightKind::TubeArea { .. }) {
-                locations.push(p.to_array().map(f64::to_bits));
+                locations.push((p.to_array().map(f64::to_bits), light.casts_shadows));
                 if segment == 0 {
                     retired.push(id);
                 }
@@ -370,7 +370,10 @@ fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Resul
         locations.sort_unstable();
         match segment {
             0 => {
-                assert!(!locations.is_empty());
+                // Both shadowed storefront strips and unshadowed fill lights
+                // must survive the cooked-cell round trip, including their flags.
+                assert!(locations.iter().any(|&(_, casts)| casts));
+                assert!(locations.iter().any(|&(_, casts)| !casts));
                 original = locations;
             }
             1 => assert!(locations.is_empty()),

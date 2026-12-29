@@ -49,8 +49,8 @@ def lintel(lib, name, word, sub, rail, ink, hue):
     m.box(ink, (3.05, -0.217, -0.336), (2.98, 0.032, 0.036))
     lib.model("signs", m)
     g = lib.group(name + "Marquee").add(name + "Fascia", (0, -2.084, 4.38))
-    g.lamp((0, -2.38, 4.41), hue, 10.5, 6, 0.26, target=(1, -2.38, 4.41), length=9.1)
-    g.lamp((0, -1.39, 3.26), hue, 7.3, 5, 0.18, target=(1, -1.39, 3.26), length=8.8)
+    g.lamp((0, -2.38, 4.41), hue, 10.5, 6, 0.26, target=(1, -2.38, 4.41), length=9.1, shadows=True)
+    g.lamp((0, -1.39, 3.26), hue, 7.3, 5, 0.18, target=(1, -1.39, 3.26), length=8.8, shadows=True)
 
 
 def lantern(lib):

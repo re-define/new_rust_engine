@@ -15,6 +15,7 @@
    - 半分辨率 HZB 视界积分环境光遮蔽（GTAO + Bent Normal + 精确 Vulkan Y-flip 与纹素中心对齐 + HZB mip 0/1 宽步深度读取 + `3×3` 深度与法线双边滤波）；
    - 两级对数深度 Froxel 局部光源网格（`LightGrid`，含聚光锥/单面区域光剔除与 Wave8 归约）与世界空间发光/遮挡网格（`WorldLightGrid` `any(lo > hi)` 早退 / `WorldOccluders` `waveTotals[8]`）。
 2. **MegaLights 随机多光源直接照明（`add_direct_systems`）**：
+   - [逐灯参考路径](../../shaders/lighting/direct/mega_lights.slang)在 `Clustered` 开启直接光滤波时，对长度超过 8 倍直径的投影管灯取 4 对对称样点。8 个点在投影域的两个轴上各覆盖 8 个等宽区间，逐点按本帧几何查询可见性。该确定性贡献直接合成，避免与随机光照共用时域历史引起亮度跳变。其他面光源仍使用 4 次采样，关闭直接光滤波时仍使用 1 次采样。默认 MegaLights 的预算不变。
    - 在 `AsyncCompute` 上结合历史可见性引导与预曝光 BRDF 重要性构建 4 层分层 CDF（`StratifiedCdf4`，修复 LTC CCW 绕序、`DiskArea` 面积常数、去除 Karis 双重能量归一化与镜面感知 `lightInRange`），合并重复光源抽样后发射屏幕 Hi-Z + 硬件 `RayQuery` 阴影光线，经 `AsyncCompute` `FilterLightVisibility` 解调 YCoCg 时间滤波与带法线一致性门控（`< 0.75`）的视空间圆盘空间滤波支持数百盏动态投影面光源。
 3. **三层协同全局光照架构（`add_indirect_systems`）**：
    - **世界层 `WorldCache`**：24 级联（$0.128\text{ m} \sim 1073\text{ km}$）毫米级整数锚点 XXHash32 空间哈希辐射缓存（含平面扇区 `worldTag` 防穿墙漏光、过渡带一致 `s -> worldParent` 查询、屏外 `WC_TERMINAL` 终态着色与尾部逆序碎片整理，去除无效 `WorldSum.outgoing.w` 全局原子，`!ray` 路径的 `LightingCache::Direct` 运行于 `AsyncCompute`）；

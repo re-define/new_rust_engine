@@ -2597,8 +2597,8 @@
   "ShioMarquee":{"parts":[
     ["ShioFascia",[0.0,-2.084,4.38],0,[1.0,1.0,1.0]]
   ],"lights":[
-    {"pos":[0.0,-2.38,4.41],"color":[1.0,0.05613,0.016],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":false},
-    {"pos":[0.0,-1.39,3.26],"color":[1.0,0.05613,0.016],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":false}
+    {"pos":[0.0,-2.38,4.41],"color":[1.0,0.05613,0.016],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":true},
+    {"pos":[0.0,-1.39,3.26],"color":[1.0,0.05613,0.016],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":true}
   ]},
   "TransitNeon":{"parts":[
     ["TransitBlade",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
@@ -2608,8 +2608,8 @@
   "TransitMarquee":{"parts":[
     ["TransitFascia",[0.0,-2.084,4.38],0,[1.0,1.0,1.0]]
   ],"lights":[
-    {"pos":[0.0,-2.38,4.41],"color":[0.01229,0.55834,1.0],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":false},
-    {"pos":[0.0,-1.39,3.26],"color":[0.01229,0.55834,1.0],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":false}
+    {"pos":[0.0,-2.38,4.41],"color":[0.01229,0.55834,1.0],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":true},
+    {"pos":[0.0,-1.39,3.26],"color":[0.01229,0.55834,1.0],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":true}
   ]},
   "HaloNeon":{"parts":[
     ["HaloBlade",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
@@ -2619,8 +2619,8 @@
   "HaloMarquee":{"parts":[
     ["HaloFascia",[0.0,-2.084,4.38],0,[1.0,1.0,1.0]]
   ],"lights":[
-    {"pos":[0.0,-2.38,4.41],"color":[1.0,0.02956,0.45079],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":false},
-    {"pos":[0.0,-1.39,3.26],"color":[1.0,0.02956,0.45079],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":false}
+    {"pos":[0.0,-2.38,4.41],"color":[1.0,0.02956,0.45079],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":true},
+    {"pos":[0.0,-1.39,3.26],"color":[1.0,0.02956,0.45079],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":true}
   ]},
   "TeaHouseNeon":{"parts":[
     ["TeaHouseBlade",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
@@ -2630,8 +2630,8 @@
   "TeaHouseMarquee":{"parts":[
     ["TeaHouseFascia",[0.0,-2.084,4.38],0,[1.0,1.0,1.0]]
   ],"lights":[
-    {"pos":[0.0,-2.38,4.41],"color":[0.016,1.0,0.49693],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":false},
-    {"pos":[0.0,-1.39,3.26],"color":[0.016,1.0,0.49693],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":false}
+    {"pos":[0.0,-2.38,4.41],"color":[0.016,1.0,0.49693],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":true},
+    {"pos":[0.0,-1.39,3.26],"color":[0.016,1.0,0.49693],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":true}
   ]},
   "ClinicNeon":{"parts":[
     ["ClinicBlade",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
@@ -2641,8 +2641,8 @@
   "ClinicMarquee":{"parts":[
     ["ClinicFascia",[0.0,-2.084,4.38],0,[1.0,1.0,1.0]]
   ],"lights":[
-    {"pos":[0.0,-2.38,4.41],"color":[0.00605,0.80695,1.0],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":false},
-    {"pos":[0.0,-1.39,3.26],"color":[0.00605,0.80695,1.0],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":false}
+    {"pos":[0.0,-2.38,4.41],"color":[0.00605,0.80695,1.0],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":true},
+    {"pos":[0.0,-1.39,3.26],"color":[0.00605,0.80695,1.0],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":true}
   ]},
   "HotelNeon":{"parts":[
     ["HotelBlade",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
@@ -2652,8 +2652,8 @@
   "HotelMarquee":{"parts":[
     ["HotelFascia",[0.0,-2.084,4.38],0,[1.0,1.0,1.0]]
   ],"lights":[
-    {"pos":[0.0,-2.38,4.41],"color":[1.0,0.02122,0.18447],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":false},
-    {"pos":[0.0,-1.39,3.26],"color":[1.0,0.02122,0.18447],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":false}
+    {"pos":[0.0,-2.38,4.41],"color":[1.0,0.02122,0.18447],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":true},
+    {"pos":[0.0,-1.39,3.26],"color":[1.0,0.02122,0.18447],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":true}
   ]},
   "SpliceNeon":{"parts":[
     ["SpliceBlade",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
@@ -2663,8 +2663,8 @@
   "SpliceMarquee":{"parts":[
     ["SpliceFascia",[0.0,-2.084,4.38],0,[1.0,1.0,1.0]]
   ],"lights":[
-    {"pos":[0.0,-2.38,4.41],"color":[0.26636,0.04667,1.0],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":false},
-    {"pos":[0.0,-1.39,3.26],"color":[0.26636,0.04667,1.0],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":false}
+    {"pos":[0.0,-2.38,4.41],"color":[0.26636,0.04667,1.0],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":true},
+    {"pos":[0.0,-1.39,3.26],"color":[0.26636,0.04667,1.0],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":true}
   ]},
   "DocksNeon":{"parts":[
     ["DocksBlade",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
@@ -2674,8 +2674,8 @@
   "DocksMarquee":{"parts":[
     ["DocksFascia",[0.0,-2.084,4.38],0,[1.0,1.0,1.0]]
   ],"lights":[
-    {"pos":[0.0,-2.38,4.41],"color":[1.0,0.2462,0.00561],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":false},
-    {"pos":[0.0,-1.39,3.26],"color":[1.0,0.2462,0.00561],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":false}
+    {"pos":[0.0,-2.38,4.41],"color":[1.0,0.2462,0.00561],"power":10.5,"reach":6,"radius":0.26,"direction":[1.0,0.0,0.0],"length":9.1,"shadows":true},
+    {"pos":[0.0,-1.39,3.26],"color":[1.0,0.2462,0.00561],"power":7.3,"reach":5,"radius":0.18,"direction":[1.0,0.0,0.0],"length":8.8,"shadows":true}
   ]},
   "FestivalRow":{"parts":[
     ["RibbedLamp",[-4.47,-0.94,2.88],0,[0.74,0.74,0.74]],

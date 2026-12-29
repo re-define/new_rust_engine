@@ -217,13 +217,19 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
             GpuLight l=((GpuLight*)cam.primaryLights)[id];
             if(!reaches(l,s))continue;
             bool shadow=castsLocalShadow(l);
-            bool noisy=shadow && anyArea(l);
-            // Pair opposite emitter samples in the filtered reference. Raw
-            // capture intentionally exposes one unfiltered observation.
-            uint count=noisy && pc.directSamples!=0?4u:1u;
+            // Beyond eight diameters, integrate a tube with four symmetric
+            // pairs. Its deterministic contribution stays out of the noisy
+            // light history. Raw captures still take one stochastic sample.
+            bool filtered=pc.directSamples!=0;
+            bool longTube=filtered && shadow && uint(l.dir_and_type.w+0.5)==5u
+                && l.shape_params.y>16.0*l.shape_params.x;
+            bool noisy=shadow && anyArea(l) && !longTube;
+            uint count=longTube?8u:(filtered && noisy?4u:1u);
             float w=0;
             [loop]for(uint j=0;j<count;j++) {
-                float2 uv=emitterUV(px,(lightKey(l)+j)&3u,cam.screen_and_counts.w);
+                float t=(float(j)+0.5)/8.0;
+                float2 uv=longTube?float2(frac(3.0*t),t)
+                    :emitterUV(px,(lightKey(l)+j)&3u,cam.screen_and_counts.w);
                 w+=localVisibility(cam,pc.tlas,pc.cutouts,vis,shadow,l,s.p,s.n,uv);
             }
             w/=count;
