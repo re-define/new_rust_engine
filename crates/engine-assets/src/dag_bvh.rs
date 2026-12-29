@@ -286,13 +286,14 @@ fn group_spatial_clusters(clusters: &[TempCluster], ids: &[usize]) -> Vec<Vec<us
 /// Build nested cuts, cluster geometry and a BVH8 over the resulting groups.
 /// Voxel candidates use the original surface for alpha, coverage and shading.
 pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedClusterDag> {
-    let tri_total = mesh.indices.len() / 3;
+    let (triangles, _) = mesh.indices.as_chunks::<3>();
+    let tri_total = triangles.len();
     if tri_total == 0 || mesh.positions.is_empty() {
         return None;
     }
 
     let mut lod0_tris = Vec::with_capacity(tri_total);
-    for tri in mesh.indices.chunks_exact(3) {
+    for &tri in triangles {
         if tri[0] != tri[1]
             && tri[1] != tri[2]
             && tri[2] != tri[0]
@@ -300,7 +301,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
             && (tri[1] as usize) < mesh.positions.len()
             && (tri[2] as usize) < mesh.positions.len()
         {
-            lod0_tris.push([tri[0], tri[1], tri[2]]);
+            lod0_tris.push(tri);
         }
     }
     if lod0_tris.is_empty() {

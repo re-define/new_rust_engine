@@ -377,7 +377,7 @@ impl PoseHistory {
             out[6 + 3 * i..9 + 3 * i].copy_from_slice(&v.to_array());
         }
         if mirrored {
-            for segment in out.chunks_exact_mut(6) {
+            for segment in out.as_chunks_mut::<6>().0 {
                 segment.rotate_left(3);
                 segment[0] = -segment[0];
                 segment[3] = -segment[3];

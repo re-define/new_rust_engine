@@ -13,7 +13,7 @@
 2. **`catalog` 特性**仅引入 `engine-core`，向 `engine-sim` 提供资产来源、分类、工程清单和预览数据。无需引入界面命令、帧时间线或通道。
 3. **`bridge` 特性**：供 `engine-runtime` 与 `engine-ui` 启用（仅依赖 `engine-core`、`engine-jobs`、`crossbeam-channel`），提供主线程 Studio UI 与后台游戏线程之间的无锁双向通道 `UiBridge` / `EngineBridgeEnd`、类型擦除开放命令信封 `UiCommand`、开放遥测扩展表 `TelemetrySections` 以及 120 帧滚动卡顿与 RDG 甘特图历史 `FrameTimelineHistory`。
 
-> **CI 边界红线**（[`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)）：`engine-telemetry` 严禁依赖任何 `render-*`、`engine-render-core`、`engine-world` 或 `gpui`，确保 `engine-ui` 仅需依赖 `engine-telemetry` 即可独立编译全部检视面板。
+> **本地边界检查**（[`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)）：`engine-telemetry` 严禁依赖任何 `render-*`、`engine-render-core`、`engine-world` 或 `gpui`，确保 `engine-ui` 仅需依赖 `engine-telemetry` 即可独立编译全部检视面板。
 
 ---
 
@@ -49,7 +49,7 @@
 
 ### 4.1 命令与快照的生命周期
 
-- `UiBridge::is_connected` 通过 `Weak<()>` 观察游戏线程持有的 `EngineBridgeEnd` 生命周期，初始化阶段尚未发布首帧也能识别断开。两条三缓冲通道各自只保留最新已发布状态。必须有序执行的操作走 `cmd_tx` 和 `cmd_rx`。
+- `UiBridge::is_connected` 通过 `Weak<()>` 观察游戏线程持有的 `EngineBridgeEnd` 生命周期，初始化阶段尚未发布首帧也能识别断开。两条三缓冲通道各自只保留最新已发布状态。必须有序执行的操作走 `cmd_tx` 和 `cmd_rx`。 在 Studio 里，游戏循环借用引擎端，释放运行时与 Vulkan 交换链后才断开。收到主窗关闭请求先发 `Shutdown`，窗口在桥断开后销毁。
 - `SceneProjectSnapshot.session: ProjectSessionId` 标识一次场景与资产注册表的生命周期。项目命令由该快照的 `session.load_scene_folder(path)`、`session.add_asset_reference(path, copy_into_project)` 等方法创建，宿主使用 `UiCommand::project_session()` 拒绝过期命令。`revision` 随目录或状态更新而变化。若 `pending_switch` 带有目标路径，`commands::ResolveSceneSwitch { revision, choice }` 仅对同一代次、同一版本的请求生效，`choice` 取 `SwitchChoice` 的 `Save`、`Discard` 或 `Cancel`。
 - `commands::SetPanel(Option<&'static str>)` 订阅一个检视器。默认 `None` 只留下视口和控制台。`chunks`、`controls`、`environment`、`gpu`、`timeline` 分别按需填充区块与选中详情、控制状态、环境参数、GPU 剖析和帧耗时与甘特图。`SceneProjectSnapshot` 持续由 `Arc` 共享，保证浮动预览在工程切换后能识别旧版本。区块摘要使用 `Arc<[ChunkSummaryItem]>`，未刷新时多个快照共用数组。
 - `commands::SetHud` 包含 `visible`、`stats`、`crosshair`、`ecs` 和 `streaming` 五个 `Option<bool>`。每个 `None` 保留原值。`ToggleTour`、`TogglePause`、`Step` 和 `TestRumble` 由交互宿主接收。试振结果由 `controller_reply: Option<(u64, &'static str)>` 携带序号，避免同一条回复每帧重复输出。

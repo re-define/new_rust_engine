@@ -131,12 +131,8 @@ mod tests {
             &AssetRegistry::new(),
         );
         let surface = mesh.bake_surface.as_deref();
-        let faces = mesh
-            .indices
-            .chunks_exact(3)
-            .map(|t| [t[0], t[1], t[2]])
-            .collect::<Vec<_>>();
-        let origin = Moments::triangles(&mesh, surface, &faces);
+        let (faces, _) = mesh.indices.as_chunks::<3>();
+        let origin = Moments::triangles(&mesh, surface, faces);
         let (cut, bound) = super::super::simplify_static_mesh(
             &mesh,
             false,
@@ -150,7 +146,7 @@ mod tests {
         let bounds = (mesh.bounds_center, [mesh.bounds_radius; 3]);
         let project = || Projection::new(bounds, 0.);
         let footprint = project()
-            .triangles(&mesh, surface, &faces)
+            .triangles(&mesh, surface, faces)
             .difference(&project().triangles(&mesh, surface, &cut))
             .loss(1.);
         let diff = origin.compare(reduced, 1.);

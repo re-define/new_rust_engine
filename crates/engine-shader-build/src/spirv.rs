@@ -31,13 +31,11 @@ const STORAGE_INPUT: u32 = 1;
 const STORAGE_PUSH_CONSTANT: u32 = 9;
 
 fn parse_words(bytes: &[u8]) -> Result<Vec<u32>, String> {
-    if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
+    let (chunks, tail) = bytes.as_chunks::<4>();
+    if chunks.len() < 5 || !tail.is_empty() {
         return Err("invalid SPIR-V byte length".into());
     }
-    let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let words: Vec<u32> = chunks.iter().copied().map(u32::from_le_bytes).collect();
     if words[0] != SPIRV_MAGIC {
         return Err("invalid SPIR-V magic".into());
     }

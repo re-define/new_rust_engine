@@ -13,7 +13,7 @@ impl Histogram {
         if !bc {
             for y in border..height + border {
                 let i = ((y * pitch + border) * 4) as usize;
-                for p in bytes[i..i + width as usize * 4].chunks_exact(4) {
+                for p in bytes[i..i + width as usize * 4].as_chunks::<4>().0 {
                     self.0[p[3] as usize] += 1;
                 }
             }
@@ -77,11 +77,8 @@ impl Histogram {
 
 pub(super) fn calibrate(tex: &mut CompressedTexture, src: &[u8], threshold: u8) {
     let n = tex.width as usize * tex.height as usize;
-    let covered = src
-        .chunks_exact(4)
-        .take(n)
-        .filter(|p| p[3] >= threshold)
-        .count();
+    let (pixels, _) = src.as_chunks::<4>();
+    let covered = pixels.iter().take(n).filter(|p| p[3] >= threshold).count();
     let fraction = covered as f64 / n as f64;
     if fraction == 0. || fraction == 1. {
         return;
@@ -126,7 +123,7 @@ fn uniform_mip_preserves_coverage_after_quantization() {
     use super::{TextureAsset, TextureUsage, load_or_compress_texture};
     for size in [64u32, 512] {
         let mut pixels = vec![255; 4 * (size * size) as usize];
-        for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             p[3] = if i.is_multiple_of(2) && (i / size as usize).is_multiple_of(2) {
                 255
             } else {

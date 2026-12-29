@@ -267,17 +267,7 @@ pub(super) fn emit_page(
     let mut buf = PageBuffers::default();
     let mut min_lod = u8::MAX;
 
-    let mut page_tri_cids: Vec<usize> = Vec::new();
-    for &g_idx in glist {
-        let g = dag.groups[g_idx];
-        let s = g.first_cluster as usize;
-        let e = (s + g.cluster_count as usize).min(dag.meshlets.len());
-        for cid in s..e {
-            if (dag.meshlets[cid].flags & MESHLET_FLAG_VOXEL_BRICKS) == 0 {
-                page_tri_cids.push(cid);
-            }
-        }
-    }
+    let page_tri_cids = super::triangle_cluster_ids(dag, glist.iter().copied());
     let mut tri_cursor = 0usize;
     let mut fixup = FixupChunk::default();
     let mut page_dep_set: BTreeSet<u32> = BTreeSet::new();

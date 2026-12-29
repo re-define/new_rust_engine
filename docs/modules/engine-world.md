@@ -2,7 +2,9 @@
 
 - **所属层级**：Layer 1 — 资产与模拟领域层（World Partition, Paged/Sparse ECS & State Synchronization Layer）
 - **Crate 路径**：`crates/engine-world`
-- **工作区依赖**：仅 `engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`（及 `glam`、`bytemuck`、`postcard`、`serde`、`serde_json`、`tempfile`，复用 `engine_assets::crc32` 零重复 `crc32fast` 依赖）；由 CI `module_boundaries.rs` 强制保证**零 `engine-physics`、`engine-mover`、`engine-uaf`、`engine-render-core`、`engine-rhi-vulkan` 依赖**。
+- **工作区依赖**：仅 `engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`（及 `glam`、`bytemuck`、`postcard`、`serde`、`serde_json`、`tempfile`，复用 `engine_assets::crc32` 零重复 `crc32fast` 依赖）；由本地测试 `module_boundaries.rs` 强制保证**零 `engine-physics`、`engine-mover`、`engine-uaf`、`engine-render-core`、`engine-rhi-vulkan` 依赖**。
+
+[静态聚合网格](../../crates/engine-world/src/static_scene/aggregate.rs)按完整三角形读取索引，统一加目标顶点基址。镜像变换仍按行列式符号反转绕序。每个源网格单独处理，尾部索引不会与其他网格拼接成面。
 
 ---
 

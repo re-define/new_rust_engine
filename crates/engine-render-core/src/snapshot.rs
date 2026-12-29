@@ -60,7 +60,7 @@ fn coverage_payload(
     values[30] = filter.roughness;
     values[31] = filter.metal;
     let mut packed = [0.; 8];
-    for (word, group) in packed.iter_mut().zip(values.chunks_exact(4)) {
+    for (word, group) in packed.iter_mut().zip(values.as_chunks::<4>().0) {
         let mut bits = 0u32;
         for (i, &x) in group.iter().enumerate() {
             bits |= ((x.clamp(0., 1.) * 63.).round() as u32) << (6 * i);

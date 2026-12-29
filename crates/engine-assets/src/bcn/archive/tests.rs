@@ -11,11 +11,11 @@ fn pattern(width: u32, height: u32) -> TextureAsset {
         vec![0; (width * height * 4) as usize],
     );
     let mut state = 0x6412_395fu32;
-    for p in tex.rgba8.chunks_exact_mut(4) {
+    for p in tex.rgba8.as_chunks_mut::<4>().0 {
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;
-        p.copy_from_slice(&state.to_le_bytes());
+        *p = state.to_le_bytes();
     }
     tex
 }

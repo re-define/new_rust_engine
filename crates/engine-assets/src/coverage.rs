@@ -64,8 +64,8 @@ fn project(mesh: &MeshAsset, center: Vec3, direction: Vec3, scale: f32, depths: 
         })
         .collect();
     depths.fill(f32::NEG_INFINITY);
-    for tri in mesh.indices.chunks_exact(3) {
-        let p = [tri[0], tri[1], tri[2]].map(|i| points[i as usize]);
+    for &tri in mesh.indices.as_chunks::<3>().0 {
+        let p = tri.map(|i| points[i as usize]);
         let z = Vec3::from(p.map(|p| p.z));
         raster::<N>(p, |x, y, w| {
             let d = &mut depths[x + y * N];
@@ -161,8 +161,8 @@ pub fn bake_coverage_pair(
     );
     let mut mean = Sample::default();
     let mut area = 0.;
-    for tri in detail.indices.chunks_exact(3) {
-        let ids = [tri[0], tri[1], tri[2]].map(|i| i as usize);
+    for &tri in detail.indices.as_chunks::<3>().0 {
+        let ids = tri.map(|i| i as usize);
         let [a, b, c] = ids.map(|i| Vec3::from(detail.positions[i]));
         let w = (b - a).cross(c - a).length();
         let uv = ids

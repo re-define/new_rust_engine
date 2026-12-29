@@ -197,13 +197,13 @@ pub fn load_gltf_scene(
     for (idx, img) in images.iter().enumerate() {
         let (rgba8, has_alpha) = match img.format {
             gltf::image::Format::R8G8B8A8 => {
-                let any_trans = img.pixels.chunks_exact(4).any(|p| p[3] < 250);
+                let any_trans = img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] < 250);
                 (img.pixels.clone(), any_trans)
             }
             gltf::image::Format::R8G8B8 => {
                 let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
-                for rgb in img.pixels.chunks_exact(3) {
-                    out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                for &[r, g, b] in img.pixels.as_chunks::<3>().0 {
+                    out.extend_from_slice(&[r, g, b, 255]);
                 }
                 (out, false)
             }
@@ -216,8 +216,8 @@ pub fn load_gltf_scene(
             }
             gltf::image::Format::R8G8 => {
                 let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
-                for rg in img.pixels.chunks_exact(2) {
-                    out.extend_from_slice(&[rg[0], rg[1], 0, 255]);
+                for &[r, g] in img.pixels.as_chunks::<2>().0 {
+                    out.extend_from_slice(&[r, g, 0, 255]);
                 }
                 (out, false)
             }

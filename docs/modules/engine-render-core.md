@@ -4,6 +4,8 @@
 - **Crate 路径**：`crates/engine-render-core`
 - **工作区依赖**：`engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`、`engine-telemetry`、`engine-rhi`、`engine-rhi-vulkan`、`engine-rdg`、`engine-render-api`（**零 `engine-world`、零 `engine-vfx` 直接或传递依赖**，由 `module_boundaries.rs` 永久强制守护整个 `engine-render-core` 与全部 8 个 `render-*` 渲染子树；游戏线程 ECS 提取已完整归位至 `engine-sim::extract`，渲染线程仅消费不可变 `engine-render-api::RenderSnapshot` 与 `SnapshotExtensions`；构建依赖 `engine-gpu-abi`、`engine-shader-build`）。
 
+[共享根页解码](../../crates/engine-render-core/src/geometry_streaming/shared_root.rs)先核对载荷范围，再按各 GPU 类型的 `size_of` 读取定宽块。数据来自字节切片，继续用 `pod_read_unaligned`，无需假设起始地址符合结构体对齐要求。固定分组的快照编码保持原位序。
+
 ---
 
 ## 1. 模块职责与系统定位

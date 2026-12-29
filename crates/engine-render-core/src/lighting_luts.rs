@@ -279,15 +279,20 @@ mod tests {
         let brdf = bake_brdf_lut_128();
         assert_eq!(brdf.len(), 128 * 128 * 4);
         // No NaN half floats (exponent bits 0x7C00 with nonzero mantissa)
-        for chunk in brdf.chunks_exact(2) {
-            let h = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for chunk in brdf.as_chunks::<2>().0 {
+            let h = u16::from_le_bytes(*chunk);
             assert_ne!(h & 0x7C00, 0x7C00, "BRDF LUT produced Inf/NaN f16");
         }
         let (ltc_mat, ltc_amp) = bake_ltc_luts_64();
         assert_eq!(ltc_mat.len(), 64 * 64 * 8);
         assert_eq!(ltc_amp.len(), 64 * 64 * 4);
-        for chunk in ltc_mat.chunks_exact(2).chain(ltc_amp.chunks_exact(2)) {
-            let h = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for chunk in ltc_mat
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .chain(ltc_amp.as_chunks::<2>().0)
+        {
+            let h = u16::from_le_bytes(*chunk);
             assert_ne!(h & 0x7C00, 0x7C00, "LTC LUT produced Inf/NaN f16");
         }
     }

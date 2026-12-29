@@ -7,8 +7,32 @@ use super::{
     FixupChunk, GpuPagedClusterGroup, PHYS_PAGE_INVALID, PageStreamingState, PagedClusterDag,
     pack_group_count_and_page,
 };
-use crate::dag_bvh::BakedClusterDag;
+use crate::dag_bvh::{BakedClusterDag, MESHLET_FLAG_VOXEL_BRICKS};
 use crate::types::{GpuSkinVertex, GpuVertex, MeshAsset, pack_skin_vertex};
+
+// Page sizing and emission must look ahead to the same next triangle meshlet,
+// including when a group of voxel clusters sits between two triangle groups.
+fn triangle_cluster_ids(
+    dag: &BakedClusterDag,
+    groups: impl IntoIterator<Item = usize>,
+) -> Vec<usize> {
+    let mut ids = Vec::new();
+    for index in groups {
+        let group = dag.groups[index];
+        for (cid, cluster) in dag
+            .meshlets
+            .iter()
+            .enumerate()
+            .skip(group.first_cluster as usize)
+            .take(group.cluster_count as usize)
+        {
+            if cluster.flags & MESHLET_FLAG_VOXEL_BRICKS == 0 {
+                ids.push(cid);
+            }
+        }
+    }
+    ids
+}
 
 /// Pack a baked Unified Tri+Voxel `BakedClusterDag` + `MeshAsset` vertices into self-contained
 /// 64 KiB Root Pages + 128 KiB Streaming Pages with exact acyclic `FFixupChunk` dependency tables.

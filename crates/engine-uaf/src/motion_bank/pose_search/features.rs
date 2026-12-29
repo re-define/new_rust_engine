@@ -165,7 +165,7 @@ impl<'a> Frame<'a> {
         let mut path = [Waypoint::START; 4];
         for ((p, f), t) in path[1..]
             .iter_mut()
-            .zip(pose.features.chunks_exact(4))
+            .zip(pose.features.as_chunks::<4>().0)
             .zip(TIMES)
         {
             *p = Waypoint {

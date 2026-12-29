@@ -2,7 +2,9 @@
 
 - **所属层级**：Layer 1 — 资产与模拟领域层（Unreal Animation Framework: Module DAG, AbstractSkeleton, Pose Search, Evaluation VM & Full-Body IK）
 - **Crate 路径**：`crates/engine-uaf`
-- **工作区依赖**：仅 `engine-core`、`engine-assets`、`engine-jobs`（及 `glam`、`serde`、`serde_json`）；由 CI `module_boundaries.rs` 强制保证**零 `engine-mover`、`engine-physics`、`engine-render-core` 生产依赖**。
+- **工作区依赖**：仅 `engine-core`、`engine-assets`、`engine-jobs`（及 `glam`、`serde`、`serde_json`）；由本地测试 `module_boundaries.rs` 强制保证**零 `engine-mover`、`engine-physics`、`engine-render-core` 生产依赖**。
+
+动作库按完整的小端 4 字节块解码浮点数，旋转通道按 XYZW 四元组构建并归一化。全身 IK 分支按骨架原始索引顺序收集子孙节点，跳过当前关节及其之前的节点。
 
 ---
 
@@ -40,7 +42,7 @@ crates/engine-uaf/src/
 ├── motion_bank.rs                # MotionBank 共享只读动作库（Copy MotionPose + 扁平单分配 pose_rotations: Box<[Quat]>）、镜像表与累积水平根位移积分表
 │   ├── library.rs                # 多库命名空间链接与跨骨架旋转通道自动重映射
 │   ├── lod.rs                    # 祖先闭包关节裁剪计划 JointPlan (lod & 深度<=2 distant_lod)
-│   ├── search.rs & validation.rs # 离线 24D->6D PcaKdTree 搜索与正交基/包围盒完整性校验
+│   ├── search.rs & search/validation.rs # 离线 24D->6D PcaKdTree 搜索与正交基/包围盒完整性校验
 │   └── pose_search.rs & pose_search/ # database.rs 数据库、features.rs 特征与共享方差归一化、index.rs 两类搜索索引
 ├── program.rs                    # 声明式求值图与虚拟机门面
 │   ├── compiler.rs & compiler/   # spec.rs 图声明、link.rs 子图链接、node.rs 节点编译

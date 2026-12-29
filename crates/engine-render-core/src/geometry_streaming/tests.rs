@@ -496,7 +496,9 @@ fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
     );
     assert!(
         groups
-            .chunks_exact(size_of::<GpuPagedClusterGroup>())
+            .as_chunks::<{ size_of::<GpuPagedClusterGroup>() }>()
+            .0
+            .iter()
             .any(|g| {
                 let group = bytemuck::pod_read_unaligned::<GpuPagedClusterGroup>(g);
                 group.resident_page_cluster != engine_assets::PHYS_PAGE_INVALID

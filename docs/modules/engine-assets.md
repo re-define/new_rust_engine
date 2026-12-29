@@ -4,6 +4,8 @@
 - **Crate 路径**：`crates/engine-assets`
 - **工作区依赖**：仅 `engine-core`、`engine-gpu-abi`、`engine-telemetry`（默认零依赖模式，复用预览模式单源枚举）及纯 CPU 算法库，**零 Vulkan / RHI / ECS 依赖**。
 
+[分页打包器](../../crates/engine-assets/src/dag_paging/pack/mod.rs)的 `triangle_cluster_ids` 为页容量估计和最终发射提供同一条有序簇序列。它保留全局簇号与组顺序，跳过体素簇，使两处前瞻去重选中相同的下一组三角形。固定宽度解码以完整块为单位，归档格式和缓存版本不变。
+
 ---
 
 ## 1. 模块职责与系统定位

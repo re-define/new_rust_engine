@@ -519,8 +519,11 @@ impl RenderWorker {
             Some(
                 buffer
                     .read_mapped()?
-                    .chunks_exact(8)
-                    .map(|b| u64::from_ne_bytes(b.try_into().unwrap()))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u64::from_ne_bytes)
                     .collect(),
             )
         } else {

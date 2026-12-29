@@ -154,8 +154,8 @@ impl Linked {
         self.pose_rotations.reserve(len * dst_bones);
         let mut f = vec![0.; width];
         for chunk in bytes.chunks_exact(width * 4) {
-            for (v, w) in f.iter_mut().zip(chunk.chunks_exact(4)) {
-                *v = f32::from_le_bytes(w.try_into().unwrap());
+            for (v, &word) in f.iter_mut().zip(chunk.as_chunks::<4>().0) {
+                *v = f32::from_le_bytes(word);
             }
             ensure!(
                 f.iter().all(|v| v.is_finite()),
@@ -179,8 +179,8 @@ impl Linked {
                     }
                 }
             } else {
-                for q in f[28..].chunks_exact(4) {
-                    let rot = Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
+                for &q in f[28..].as_chunks::<4>().0 {
+                    let rot = Quat::from_array(q).normalize();
                     ensure!(rot.is_finite(), "invalid rotation in {}", path.display());
                     self.pose_rotations.push(rot);
                 }

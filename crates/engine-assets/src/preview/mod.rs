@@ -226,9 +226,7 @@ pub fn render_texture_preview(
     let w = width.clamp(64, 1024);
     let h = height.clamp(64, 1024);
     let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-    for p in bgra.chunks_exact_mut(4) {
-        p.copy_from_slice(&[24, 19, 15, 255]);
-    }
+    bgra.as_chunks_mut::<4>().0.fill([24, 19, 15, 255]);
     if tex.width > 0 && tex.height > 0 && tex.rgba8.len() >= (tex.width * tex.height * 4) as usize {
         let pad = 16.0f32;
         let avail_w = (w as f32 - pad * 2.0).max(16.0);

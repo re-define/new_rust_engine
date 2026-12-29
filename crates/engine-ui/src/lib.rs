@@ -1,4 +1,4 @@
-//! Non-blocking `gpui 0.2.2` Studio UI and native Vulkan viewport surface host.
+//! Non-blocking GPUI Studio UI and native Vulkan viewport surface host.
 //! Sends typed commands over `UiBridge` and reads triple-buffered telemetry and previews.
 //! The host attaches gameplay input directly to the native surface.
 

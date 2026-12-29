@@ -20,7 +20,7 @@ fn unit_cube(flip: bool) -> MeshAsset {
         0, 1, 5, 0, 5, 4, // -Y
     ];
     if flip {
-        for tri in indices.chunks_exact_mut(3) {
+        for tri in indices.as_chunks_mut::<3>().0 {
             tri.swap(1, 2);
         }
     }

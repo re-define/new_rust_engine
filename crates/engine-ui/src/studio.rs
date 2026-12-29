@@ -3,22 +3,24 @@ mod controls;
 mod environment;
 mod gpu;
 mod partition;
+mod preview;
 mod preview_window;
 mod scenes_assets;
 mod timeline;
 
 use crate::viewport::{ViewportSurface, create_viewport_surface};
 use engine_telemetry::{
-    CommandSender, EnvironmentControls, ProjectSessionId, SceneAssetSummary, SceneProjectSnapshot,
-    StudioControlState, TelemetrySnapshot, UiBridge, UiCommand, commands as cmd,
+    CommandSender, EnvironmentControls, ProjectSessionId, SceneProjectSnapshot, StudioControlState,
+    TelemetrySnapshot, UiBridge, UiCommand, commands as cmd,
 };
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, FocusHandle, IntoElement, Render, WeakEntity,
-    Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, Context, FocusHandle, IntoElement, Render, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, rgb, size,
 };
 use std::{
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 
 /// Stable name used by `ui <name>` and `--ui-tab`.
@@ -86,8 +88,7 @@ pub struct StudioView {
     custom_panels: Vec<Box<dyn StudioPanel>>,
     env_controls: EnvironmentControls,
     assets_panel: scenes_assets::Panel,
-    preview_window: Option<WindowHandle<preview_window::AssetPreviewView>>,
-    last_preview_seq: u64,
+    preview: preview::Preview,
     last_scene_revision: u64,
     project_session: Option<ProjectSessionId>,
     gpu_panel: gpu::Panel,
@@ -96,25 +97,28 @@ pub struct StudioView {
     last_notified_frame: u64,
     auto_close_after_frames: Option<u64>,
     ui_frames_rendered: u64,
+    closing: bool,
 }
 
 impl StudioView {
     pub fn new_with_options(
         bridge: UiBridge,
         options: StudioLaunchOptions,
+        viewport: Rc<dyn ViewportSurface>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let viewport = create_viewport_surface(window).expect("create Vulkan ViewportSurface");
         let focus_handle = cx.focus_handle();
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
             .detach();
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            if let Some(view) = weak.upgrade() {
-                view.update(cx, |this, cx| this.close_preview(cx));
-            }
-            true
+            let Some(view) = weak.upgrade() else {
+                return true;
+            };
+            view.update(cx, |this, cx| this.request_shutdown(cx));
+            // Keep pumping Win32 messages until the game thread has dropped the swapchain.
+            false
         });
         let view = Self {
             bridge,
@@ -130,8 +134,7 @@ impl StudioView {
             custom_panels: Vec::new(),
             env_controls: EnvironmentControls::default(),
             assets_panel: scenes_assets::Panel::new(),
-            preview_window: None,
-            last_preview_seq: 0,
+            preview: preview::Preview::Closed,
             last_scene_revision: 0,
             project_session: None,
             gpu_panel: gpu::Panel::default(),
@@ -140,7 +143,9 @@ impl StudioView {
             last_notified_frame: 0,
             auto_close_after_frames: options.auto_close_after_frames,
             ui_frames_rendered: 0,
+            closing: false,
         };
+        Self::observe_engine(window, cx);
         view.publish_panel(cx);
         if view.active_tab == Some(PanelId::GPU) {
             view.update_gpu_sampling();
@@ -194,64 +199,50 @@ impl StudioView {
         }
     }
 
-    fn close_preview(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.preview_window.take() {
-            // A floating window can already have been closed by its own title bar.
-            let _ = handle.update(cx, |_, w, _| w.remove_window());
-        }
-    }
-
-    /// Open or focus the floating Asset Preview sub-window to inspect `summary`.
-    pub(super) fn open_asset_preview(
-        &mut self,
-        session: ProjectSessionId,
-        summary: SceneAssetSummary,
-        cx: &mut Context<Self>,
-    ) {
-        if self.project_session != Some(session) {
-            return;
-        }
-        if let Some(handle) = self.preview_window {
-            let updated = handle.update(cx, |view, window, cx| {
-                view.set_asset(summary.clone(), window, cx);
-                window.activate_window();
-            });
-            if updated.is_ok() {
-                return;
-            }
-            self.preview_window = None;
-        }
-        let cmd_tx = self.bridge.cmd_tx.clone();
-        match preview_window::AssetPreviewView::open_window(session, summary, cmd_tx, cx) {
-            Ok(handle) => {
-                self.preview_window = Some(handle);
-                self.last_preview_seq = 0;
-            }
-            Err(e) => eprintln!("[Studio UI] Failed to open Asset Preview sub-window: {e:#}"),
-        }
-    }
-
     fn toggle_tour(&mut self, cx: &mut Context<Self>) {
         self.command(UiCommand::new(cmd::ToggleTour), cx);
     }
 
-    fn schedule_frame(entity: WeakEntity<Self>, window: &mut Window) {
-        window.on_next_frame(move |window, cx| {
-            let Some(view) = entity.upgrade() else { return };
-            let should_quit = view.update(cx, |this, cx| {
-                if !this.bridge.is_connected() || this.poll_engine(window, cx) {
-                    this.close_preview(cx);
-                    return true;
-                }
-                false
-            });
-            if should_quit {
-                window.remove_window();
-                cx.quit();
-            } else {
-                Self::schedule_frame(entity, window);
+    fn request_shutdown(&mut self, cx: &mut Context<Self>) {
+        if !self.closing {
+            self.closing = true;
+            self.close_preview(cx);
+            if self.bridge.is_connected() {
+                self.command(UiCommand::shutdown(), cx);
             }
-        });
+        }
+    }
+
+    // A minimized GPUI window stops getting display callbacks. The native
+    // swapchain is independent, so consume telemetry and shutdown on a timer
+    // without requesting a repaint for each poll.
+    fn observe_engine(window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |owner, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let Some(view) = owner.upgrade() else { break };
+                let result = cx.update(|window, app| {
+                    view.update(app, |this, cx| {
+                        if !this.bridge.is_connected() {
+                            this.close_preview(cx);
+                            window.remove_window();
+                            cx.quit();
+                            return false;
+                        }
+                        if !this.closing && this.poll_engine(window, cx) {
+                            this.request_shutdown(cx);
+                        }
+                        true
+                    })
+                });
+                if !matches!(result, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn poll_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -290,19 +281,7 @@ impl StudioView {
                 self.update_gpu_sampling();
             }
         }
-        if let Some(handle) = self.preview_window {
-            let frame = self.bridge.preview_rx.latest().as_deref();
-            let seq = frame.map_or(0, |f| f.seq);
-            if seq != self.last_preview_seq {
-                self.last_preview_seq = seq;
-                if handle
-                    .update(cx, |view, _, cx| view.apply_frame(frame, cx))
-                    .is_err()
-                {
-                    self.preview_window = None;
-                }
-            }
-        }
+        self.poll_preview(cx);
         if let Some(ext) = self.viewport.extent()
             && ext != self.last_extent
         {
@@ -347,12 +326,6 @@ impl StudioView {
             history.map_or(0.0, |h| mib(h.rdg.transient_saved_bytes)),
             history.map_or(0.0, |h| mib(h.rdg.buffer_transient_saved_bytes)),
         );
-    }
-}
-
-impl Drop for StudioView {
-    fn drop(&mut self) {
-        let _ = self.bridge.cmd_tx.send(UiCommand::shutdown());
     }
 }
 
@@ -425,7 +398,7 @@ impl StudioView {
                         div()
                             .flex()
                             .flex_col()
-                            .flex_grow()
+                            .flex_grow(1.0)
                             .flex_shrink_0()
                             // Give nested asset/entity lists and GPU timelines a useful
                             // viewport even when the inspector itself has to scroll.
@@ -471,9 +444,9 @@ impl Render for StudioView {
 pub fn launch_gpui_studio_with_options(
     bridge: UiBridge,
     options: StudioLaunchOptions,
-    on_viewport_ready: impl FnOnce(Rc<dyn ViewportSurface>) + 'static,
+    on_viewport_ready: impl FnOnce(anyhow::Result<Rc<dyn ViewportSurface>>) + 'static,
 ) {
-    Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         let mut initial = size(px(1440.), px(900.));
         if let Some(display) = cx.primary_display() {
             let screen = display.bounds().size;
@@ -481,24 +454,40 @@ pub fn launch_gpui_studio_with_options(
             initial.height = initial.height.min(screen.height * 0.86);
         }
         let bounds = Bounds::centered(None, initial, cx);
-        cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(600.), px(400.))),
+                // Keep the shell hidden until both native and GPUI windows exist.
+                show: false,
                 ..Default::default()
             },
-            move |window, cx| {
-                window.set_window_title("Citadel Studio");
-                let entity = cx.new(|cx| StudioView::new_with_options(bridge, options, window, cx));
-                let (vp, fh) =
-                    entity.read_with(cx, |v, _| (v.viewport_surface(), v.focus_handle()));
-                window.focus(&fh);
-                on_viewport_ready(vp);
-                StudioView::schedule_frame(entity.downgrade(), window);
-                entity
-            },
-        )
-        .expect("open gpui studio window");
-        cx.activate(true);
+            |_, cx| cx.new(|_| gpui::Empty),
+        );
+        cx.spawn(async move |cx| {
+            let viewport = opening.await.and_then(|handle| {
+                handle.update(cx, |_, window, app| {
+                    let surface = create_viewport_surface(window)?;
+                    window.set_window_title("Citadel Studio");
+                    let entity = window.replace_root(app, |window, cx| {
+                        StudioView::new_with_options(bridge, options, surface, window, cx)
+                    });
+                    let focus = entity.read(app).focus_handle();
+                    window.focus(&focus, app);
+                    window.activate_window();
+                    Ok(entity.read(app).viewport_surface())
+                })?
+            });
+            let opened = viewport.is_ok();
+            on_viewport_ready(viewport);
+            cx.update(|app| {
+                if opened {
+                    app.activate(true);
+                } else {
+                    app.quit();
+                }
+            });
+        })
+        .detach();
     });
 }

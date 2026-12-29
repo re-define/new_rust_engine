@@ -153,7 +153,10 @@ impl ParsedSmallRoot {
         let mut max_vert_end = 0usize;
         let mut max_tri_end = 0usize;
         let mut max_bone_end = 0usize;
-        for chunk in payload[m_start..m_end].chunks_exact(size_of::<GpuMeshlet>()) {
+        for chunk in payload[m_start..m_end]
+            .as_chunks::<{ size_of::<GpuMeshlet>() }>()
+            .0
+        {
             let m = bytemuck::pod_read_unaligned::<GpuMeshlet>(chunk);
             if (m.flags & engine_assets::MESHLET_FLAG_VOXEL_BRICKS) != 0 {
                 return None;
@@ -189,8 +192,10 @@ impl ParsedSmallRoot {
             return None;
         }
         let verts: Vec<GpuVertex> = payload[v_start..v_end]
-            .chunks_exact(size_of::<GpuVertex>())
-            .map(bytemuck::pod_read_unaligned)
+            .as_chunks::<{ size_of::<GpuVertex>() }>()
+            .0
+            .iter()
+            .map(|bytes| bytemuck::pod_read_unaligned(bytes))
             .collect();
 
         let skin_verts = if has_skin {
@@ -200,8 +205,10 @@ impl ParsedSmallRoot {
                 return None;
             }
             payload[s_start..s_end]
-                .chunks_exact(size_of::<GpuSkinVertex>())
-                .map(bytemuck::pod_read_unaligned)
+                .as_chunks::<{ size_of::<GpuSkinVertex>() }>()
+                .0
+                .iter()
+                .map(|bytes| bytemuck::pod_read_unaligned(bytes))
                 .collect()
         } else {
             Vec::new()
@@ -213,8 +220,10 @@ impl ParsedSmallRoot {
             return None;
         }
         let tris: Vec<u32> = payload[t_start..t_end]
-            .chunks_exact(size_of::<u32>())
-            .map(bytemuck::pod_read_unaligned)
+            .as_chunks::<{ size_of::<u32>() }>()
+            .0
+            .iter()
+            .map(|bytes| bytemuck::pod_read_unaligned(bytes))
             .collect();
 
         let bone_infs = if max_bone_end > 0 {
@@ -224,8 +233,10 @@ impl ParsedSmallRoot {
                 return None;
             }
             payload[b_start..b_end]
-                .chunks_exact(size_of::<u32>())
-                .map(bytemuck::pod_read_unaligned)
+                .as_chunks::<{ size_of::<u32>() }>()
+                .0
+                .iter()
+                .map(|bytes| bytemuck::pod_read_unaligned(bytes))
                 .collect()
         } else {
             Vec::new()

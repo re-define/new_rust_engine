@@ -141,9 +141,9 @@ impl BoneVotes {
             return;
         }
         let n = self.len as usize;
-        for i in 0..n {
-            if self.entries[i].0 == bone {
-                self.entries[i].1 += weight;
+        for (id, vote) in &mut self.entries[..n] {
+            if *id == bone {
+                *vote += weight;
                 return;
             }
         }
@@ -155,9 +155,9 @@ impl BoneVotes {
         // Replace the weakest slot only when the incoming vote is stronger.
         let mut min_i = 0usize;
         let mut min_w = self.entries[0].1;
-        for i in 1..MAX_CLUSTER_BONE_INFLUENCES {
-            if self.entries[i].1 < min_w {
-                min_w = self.entries[i].1;
+        for (i, &(_, vote)) in self.entries.iter().enumerate().skip(1) {
+            if vote < min_w {
+                min_w = vote;
                 min_i = i;
             }
         }

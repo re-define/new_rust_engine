@@ -26,8 +26,8 @@ fn position(m: &Mat4) -> Vec3 {
 impl Branch {
     fn build(skeleton: &SkeletonAsset, joint: usize) -> Self {
         let mut descendants = vec![joint];
-        for i in joint + 1..skeleton.parents.len() {
-            if skeleton.parents[i].is_some_and(|p| descendants.contains(&(p as usize))) {
+        for (i, &parent) in skeleton.parents.iter().enumerate().skip(joint + 1) {
+            if parent.is_some_and(|p| descendants.contains(&(p as usize))) {
                 descendants.push(i);
             }
         }

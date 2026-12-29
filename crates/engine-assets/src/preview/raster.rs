@@ -338,8 +338,8 @@ pub(super) fn rasterize_mesh(
         uv: Vec2::ZERO,
     }; 3]; 2];
 
-    for tri in indices.chunks_exact(3) {
-        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+    for &tri in indices.as_chunks::<3>().0 {
+        let [i0, i1, i2] = tri.map(|i| i as usize);
         if i0 >= vcount || i1 >= vcount || i2 >= vcount {
             continue;
         }

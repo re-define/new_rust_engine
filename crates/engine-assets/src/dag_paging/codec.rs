@@ -64,7 +64,7 @@ impl Encoder {
         } else {
             self.compact.clear();
             self.compact.extend_from_slice(&payload[..tri.start]);
-            for t in payload[tri.clone()].chunks_exact(4) {
+            for t in payload[tri.clone()].as_chunks::<4>().0 {
                 // A future packed attribute must never be silently discarded.
                 if t[3] != 0 {
                     out.extend_from_slice(payload);

@@ -281,7 +281,7 @@ impl StudioView {
             .line_height(px(18.))
             .cursor(CursorStyle::IBeam)
             .on_click(cx.listener(|this, _, window, cx| {
-                window.focus(&this.focus_handle);
+                window.focus(&this.focus_handle, cx);
                 this.console.focus.store(true, Ordering::Release);
                 cx.notify();
             }))

@@ -67,12 +67,11 @@ fn renders_mesh_material_texture_and_skeleton_previews_with_non_uniform_pixels()
     )
     .unwrap();
     assert_eq!(mp.bgra8.len(), 160 * 120 * 4);
-    assert!(mp.bgra8.chunks_exact(4).any(|p| p != &mp.bgra8[..4]));
-    let center_idx = (60 * 160 + 80) * 4;
-    let bg_px = &mp.bgra8[0..4];
+    let (pixels, _) = mp.bgra8.as_chunks::<4>();
+    assert!(pixels.iter().any(|p| *p != pixels[0]));
     assert_ne!(
-        &mp.bgra8[center_idx..center_idx + 4],
-        bg_px,
+        pixels[60 * 160 + 80],
+        pixels[0],
         "front-facing cube center pixel was unexpectedly culled"
     );
 

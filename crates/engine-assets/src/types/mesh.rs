@@ -249,8 +249,8 @@ impl MeshAsset {
         let mut all_upward = !self.has_skin_stream();
         let mut non_degen = 0usize;
 
-        for tri in self.indices.chunks_exact(3) {
-            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        for &tri in self.indices.as_chunks::<3>().0 {
+            let [i0, i1, i2] = tri.map(|i| i as usize);
             if i0 >= vcount || i1 >= vcount || i2 >= vcount {
                 return false;
             }

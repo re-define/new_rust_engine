@@ -13,8 +13,10 @@ const _: () = assert!(FEEDBACK_SLOTS.is_power_of_two());
 pub fn read_feedback(bytes: &[u8], requests: &mut Vec<(u32, u32)>) -> u32 {
     requests.clear();
     let mut table = bytes[..FEEDBACK_BYTES]
-        .chunks_exact(8)
-        .map(bytemuck::pod_read_unaligned::<[u32; 2]>);
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|pair| bytemuck::pod_read_unaligned::<[u32; 2]>(pair));
     let [failed, _] = table.next().unwrap();
     requests.extend(table.filter_map(|[key, priority]| (key != 0).then_some((key, priority))));
     requests.sort_unstable_by_key(|&(key, priority)| (std::cmp::Reverse(priority), key));

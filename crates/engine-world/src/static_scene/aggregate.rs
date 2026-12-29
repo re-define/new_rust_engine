@@ -289,8 +289,8 @@ fn append(out: &mut MeshAsset, mesh: &MeshAsset, m: Mat4) -> Option<()> {
         );
         out.uvs.push(mesh.uvs.get(i).copied().unwrap_or_default());
     }
-    for tri in mesh.indices.chunks_exact(3) {
-        let mut t = [tri[0] + base, tri[1] + base, tri[2] + base];
+    for &tri in mesh.indices.as_chunks::<3>().0 {
+        let mut t = tri.map(|index| index + base);
         if det < 0. {
             t.swap(1, 2);
         }

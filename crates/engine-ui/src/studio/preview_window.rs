@@ -9,7 +9,7 @@ use engine_telemetry::{
 };
 use gpui::{
     App, Bounds, Context, Div, ElementId, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollWheelEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
     Stateful, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, div,
     img, prelude::*, px, rgb, size,
 };
@@ -59,7 +59,7 @@ impl AssetPreviewView {
         asset: SceneAssetSummary,
         cmd_tx: CommandSender,
         cx: &mut App,
-    ) -> anyhow::Result<WindowHandle<Self>> {
+    ) -> gpui::Task<anyhow::Result<WindowHandle<Self>>> {
         let title = format!(
             "Asset Preview · {} [{}]",
             asset.display_name,
@@ -77,30 +77,26 @@ impl AssetPreviewView {
                 ..Default::default()
             },
             move |_window, cx| {
-                cx.new(|cx| {
-                    let mut view = Self {
-                        cmd_tx,
-                        session,
-                        asset,
-                        first_request: NEXT_PREVIEW_SEQ.load(Ordering::Relaxed),
-                        use_scene_material: true,
-                        yaw: 0.65,
-                        pitch: 0.35,
-                        zoom: 1.0,
-                        pan: [0.0, 0.0],
-                        mode: AssetPreviewMode::Shaded,
-                        light: PreviewLightPreset::Studio,
-                        tex_channel: TextureChannelMode::Rgba,
-                        mat_shape: MaterialShapeMode::Sphere,
-                        show_grid: true,
-                        auto_spin: false,
-                        drag: None,
-                        rendered_image: None,
-                        stats_lines: Vec::new(),
-                        loading: true,
-                    };
-                    view.dispatch_request(cx);
-                    view
+                cx.new(|_| Self {
+                    cmd_tx,
+                    session,
+                    asset,
+                    first_request: NEXT_PREVIEW_SEQ.load(Ordering::Relaxed),
+                    use_scene_material: true,
+                    yaw: 0.65,
+                    pitch: 0.35,
+                    zoom: 1.0,
+                    pan: [0.0, 0.0],
+                    mode: AssetPreviewMode::Shaded,
+                    light: PreviewLightPreset::Studio,
+                    tex_channel: TextureChannelMode::Rgba,
+                    mat_shape: MaterialShapeMode::Sphere,
+                    show_grid: true,
+                    auto_spin: false,
+                    drag: None,
+                    rendered_image: None,
+                    stats_lines: Vec::new(),
+                    loading: true,
                 })
             },
         )
@@ -169,7 +165,7 @@ impl AssetPreviewView {
         self.pan = [0.0, 0.0];
     }
 
-    fn dispatch_request(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn dispatch_request(&mut self, cx: &mut Context<Self>) {
         let seq = NEXT_PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
         let material_override =
             if self.asset.category == AssetCategory::Mesh && self.use_scene_material {
@@ -274,7 +270,7 @@ impl AssetPreviewView {
         self.drag = None;
     }
 
-    fn on_scroll(&mut self, ev: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let steps = match ev.delta {
             ScrollDelta::Lines(d) => d.y,
             ScrollDelta::Pixels(d) => f32::from(d.y) / 40.0,
@@ -498,7 +494,7 @@ impl AssetPreviewView {
                 .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
                 .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
-                .on_scroll_wheel(cx.listener(Self::on_scroll));
+                .on_scroll(cx.listener(Self::on_scroll));
         }
 
         if let Some(ref render_img) = self.rendered_image {

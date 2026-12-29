@@ -13,6 +13,7 @@
 
 - **纯 CPU 零 Vulkan 离线模式（`--bake-dags` / `--cook-cells`）**：直接经 `ScenePackage::build_cpu` 构建纯 CPU `CpuSceneContext`，无需 Vulkan 设备、驱动或渲染线程即可在无 GPU 环境中秒级完成 `.ndag`/`.vtex` 烘焙与 `.wcell`/`static.rpack` 打包。
 - **交互启动与帧循环**。主线程创建 GPUI 窗口和 Win32 原生视口，在窗口线程安装 `InputHost`，将 `PreparedSurface` 经单槽通道交给 `engine-game-thread`。`game_loop` 处理会话命令和预览回执，`LiveScene::frame` 负责计时、相机、昼夜和帧提交。正常退出及帧执行失败都会调用 `flush_gpu`，排空错误和帧错误一并传回宿主。
+- **窗口生命周期**。GPUI 异步开窗失败时，宿主把原始错误发到表面通道，游戏线程优先接收它。`game_loop` 只借用通道，返回前释放引擎与交换链。主窗口收到桥断开通知后才销毁原生视口。
 - **切换前的清单处理**。`StudioSession::route` 校验命令的 `ProjectSessionId`。当前清单有未保存的修改时，打开和新建请求先记入 `pending_switch`，等待用户在 `ui assets` 选择保存、放弃或取消。保存失败会保留请求供重试。放弃只在目标场景成功接管时生效，打开失败或回滚时仍保留原有修改。取消不会创建目标目录。
 - **热切换与回滚**。目标清单解析成功后立即推进会话代次，丢弃同一批次后续的旧项目操作以及迟到的文件选择结果。`LiveScene::switch` 移交原交换链，`LiveScene::open` 使用当前视口尺寸初始化目标场景。构建、系统验证或视图预热失败时，`EngineRuntime::recover_scene_switch` 尝试收回交换链。回滚会从原内存清单重新构建世界，保留原 NPC 数量与暂停状态，重置帧计时。切换前后分别调用 `ViewportControls::reset_for_switch`，停止振动并清除加载期间积压的按键。切换成功或回滚后保留当前面板、HUD 配置和最后一条手柄回执。交换链回收或回滚失败时，宿主报告完整错误链。
 - **资产引用与只读预览**。`StudioSession` 负责工程发现、导入、引用解除和清单写回。预览窗口的旋转、平移和缩放仅影响预览相机。导入不会生成场景实例，仍被清单使用的引用不可解除。`studio-asset-preview` 合并尚未开始的请求。关闭预览、切换场景或回滚时推进代次，旧代次的回执不会覆盖当前画面。
@@ -24,8 +25,8 @@
 
 ```text
 apps/citadel-studio/
-├── build.rs                 # Windows MSVC 目标自动嵌入 DPI 感知 windows.manifest
-├── windows.manifest         # PerMonitorV2 高分屏 DPI 声明
+├── build.rs                 # 只为无 UI 的 MSVC 宿主注入本地清单，图形版使用 GPUI 平台清单
+├── windows.manifest         # 无界面版的 Common Controls v6 声明
 └── src/
     ├── main.rs              # CLI 分发、加载内置画质路线和资源校验
     ├── cli.rs               # 手写参数解析、重构组合校验与输出路径防冲突检查

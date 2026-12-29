@@ -140,17 +140,7 @@ fn count_dedup_page_verts(
     groups: &[usize],
     extra_group: Option<usize>,
 ) -> usize {
-    let mut tri_cids: Vec<usize> = Vec::new();
-    for &g_idx in groups.iter().chain(extra_group.iter()) {
-        let g = dag.groups[g_idx];
-        let s = g.first_cluster as usize;
-        let e = (s + g.cluster_count as usize).min(dag.meshlets.len());
-        for cid in s..e {
-            if (dag.meshlets[cid].flags & MESHLET_FLAG_VOXEL_BRICKS) == 0 {
-                tri_cids.push(cid);
-            }
-        }
-    }
+    let tri_cids = super::triangle_cluster_ids(dag, groups.iter().copied().chain(extra_group));
     let mut page_gvis: Vec<u32> = Vec::new();
     for (ti, &cid) in tri_cids.iter().enumerate() {
         let src = dag.meshlets[cid];

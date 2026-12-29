@@ -132,11 +132,8 @@ fn a_free_plane_reconstructs_uv_and_preserves_all_edges_and_skin() {
 #[test]
 fn volume_constrained_sphere_keeps_area_and_has_finite_new_vertices() {
     let mut mesh = crate::primitives::uv_sphere(24, 18);
-    let tris: Vec<_> = mesh
-        .indices
-        .chunks_exact(3)
-        .map(|t| [t[0], t[1], t[2]])
-        .collect();
+    let (tris, _) = mesh.indices.as_chunks::<3>();
+    let original_count = tris.len();
     let measure = |vertices: &[[f32; 3]], faces: &[[u32; 3]]| {
         let mut area = 0.;
         let mut volume = 0.;
@@ -147,13 +144,13 @@ fn volume_constrained_sphere_keeps_area_and_has_finite_new_vertices() {
         }
         (area, volume)
     };
-    let (a, v) = measure(&mesh.positions, &tris);
-    let reduced = reduce_patch(&mesh, &tris, &HashSet::new(), tris.len() / 2);
+    let (a, v) = measure(&mesh.positions, tris);
+    let reduced = reduce_patch(&mesh, tris, &HashSet::new(), original_count / 2);
     assert!(reduced.error.is_finite() && reduced.error > 0.);
     assert!(!reduced.generated.is_empty());
     let faces = reduced.commit(&mut mesh);
     let (area, volume) = measure(&mesh.positions, &faces);
-    assert!(faces.len() * 10 <= tris.len() * 6);
+    assert!(faces.len() * 10 <= original_count * 6);
     assert!(
         (volume / v - 1.).abs() < 0.01,
         "volume ratio {}",

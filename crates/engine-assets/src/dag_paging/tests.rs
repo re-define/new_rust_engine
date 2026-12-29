@@ -54,8 +54,8 @@ fn generated_vertices_keep_their_skin_and_attributes_in_every_page() {
                         (local.triangle_offset() + t) as usize,
                     );
                     for shift in [0u32, 8, 16] {
-                        let s_local = ((src_tri >> shift) & 0xFF) as u32;
-                        let d_local = ((dst_tri >> shift) & 0xFF) as u32;
+                        let s_local = (src_tri >> shift) & 0xFF;
+                        let d_local = (dst_tri >> shift) & 0xFF;
                         let gi = dag.meshlet_vertices[(source.vertex_offset + s_local) as usize]
                             as usize;
                         let dst = (local.vertex_offset() + d_local) as usize;
@@ -148,8 +148,13 @@ fn paged_ndag_v13_fixup_chunk_and_watertight_residency_invariants() {
     // Read every streaming page independently via byte-range seek
     let mut f = File::open(&tmp_path).unwrap();
     let mut all_pages: Vec<(FixupChunk, Vec<u8>)> = meta.root_pages.clone();
-    for p_idx in (meta.num_root_pages as usize)..total_pages {
-        let st = meta.page_states[p_idx];
+    assert_eq!(meta.page_states.len(), total_pages);
+    for (p_idx, st) in meta
+        .page_states
+        .iter()
+        .enumerate()
+        .skip(meta.num_root_pages as usize)
+    {
         f.seek(std::io::SeekFrom::Start(st.bulk_offset)).unwrap();
         let mut raw = vec![0u8; st.bulk_size as usize];
         f.read_exact(&mut raw).unwrap();

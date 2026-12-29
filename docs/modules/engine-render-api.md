@@ -4,6 +4,8 @@
 - **Crate 路径**：`crates/engine-render-api`
 - **工作区依赖**：`engine-core`、`engine-gpu-abi`、`engine-assets`、`engine-telemetry`、`engine-rhi`、`engine-rdg`（**零 `engine-rhi-vulkan`、零 `ash`、零 `engine-world`、零 `engine-render-core`、零 `render-*`**，由 `module_boundaries.rs` 永久强制守护）。
 
+[页反馈解码](../../crates/engine-render-api/src/paging.rs)按 8 字节记录作未对齐读取。首对保留给失败计数，后续排除零键并按优先级降序、键升序输出。CPU 和 GPU 的记录格式不变。
+
 ---
 
 ## 1. 模块职责与架构定位

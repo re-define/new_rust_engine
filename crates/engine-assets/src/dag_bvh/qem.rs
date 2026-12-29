@@ -145,13 +145,13 @@ pub fn simplify_static_mesh(
     max_triangles: usize,
     max_displacement: f32,
 ) -> Option<(Vec<[u32; 3]>, f32)> {
-    if !mesh.joints.is_empty() || !mesh.weights.is_empty() || !mesh.indices.len().is_multiple_of(3)
-    {
+    let (faces, remainder) = mesh.indices.as_chunks::<3>();
+    if !mesh.joints.is_empty() || !mesh.weights.is_empty() || !remainder.is_empty() {
         return None;
     }
     let map = simplification_vertices(mesh, world_uv);
-    let mut triangles = Vec::with_capacity(mesh.indices.len() / 3);
-    for ids in mesh.indices.chunks_exact(3) {
+    let mut triangles = Vec::with_capacity(faces.len());
+    for ids in faces {
         triangles.push([
             *map.get(ids[0] as usize)?,
             *map.get(ids[1] as usize)?,

@@ -205,11 +205,11 @@ fn game_loop(
     assets_root: PathBuf,
     run: packages::StudioRun,
     surface: PreparedSurface,
-    channels: StudioChannels,
+    channels: &mut StudioChannels,
 ) -> Result<()> {
     let StudioChannels {
-        mut bridge,
-        mut controls,
+        bridge,
+        controls,
         stopping,
     } = channels;
     let mut live = LiveScene::open(
@@ -235,15 +235,13 @@ fn game_loop(
             break Ok(());
         }
         let mut pending = None;
-        let keep_running = live
-            .engine
-            .drain_ui_commands_with(&mut bridge, |engine, cmd| {
-                if let Err(cmd) = controls.enqueue(cmd)
-                    && let Some(scene) = session.handle_command(cmd, engine)
-                {
-                    pending = Some(scene);
-                }
-            });
+        let keep_running = live.engine.drain_ui_commands_with(bridge, |engine, cmd| {
+            if let Err(cmd) = controls.enqueue(cmd)
+                && let Some(scene) = session.handle_command(cmd, engine)
+            {
+                pending = Some(scene);
+            }
+        });
         if !keep_running {
             break Ok(());
         }
@@ -254,10 +252,10 @@ fn game_loop(
             // The UI thread still receives native events while loading or restoring the scene.
             controls.reset_for_switch()?;
         }
-        if let Err(error) = session.preview.publish(&mut bridge) {
+        if let Err(error) = session.preview.publish(bridge) {
             break Err(error);
         }
-        if let Err(error) = live.frame(&session.active_scene, &run, &mut bridge, &mut controls) {
+        if let Err(error) = live.frame(&session.active_scene, &run, bridge, controls) {
             break Err(error.context("render interactive frame"));
         }
     };
@@ -293,11 +291,13 @@ pub(super) fn run_interactive_studio(
     let game = std::thread::Builder::new()
         .name("engine-game-thread".into())
         .spawn(move || -> Result<()> {
-            let surface = crossbeam_channel::select! {
+            // If startup failed, report the surface error even when GPUI has already quit.
+            let surface = crossbeam_channel::select_biased! {
                 recv(surf_rx) -> h => h.context("viewport closed before creating a surface")?.context("initialize Vulkan surface")?,
                 recv(stopping) -> _ => return Ok(()),
             };
-            game_loop(initial_scene, scenes_root, assets_root, run, surface, StudioChannels {
+            // The bridge disconnects only after game_loop releases its runtime and Vulkan surface.
+            game_loop(initial_scene, scenes_root, assets_root, run, surface, &mut StudioChannels {
                 bridge: engine_bridge,
                 controls: ViewportControls::new(receiver),
                 stopping,
@@ -305,22 +305,24 @@ pub(super) fn run_interactive_studio(
         })?;
 
     engine_ui::launch_gpui_studio_with_options(ui_bridge, ui_options, move |vp| {
-        let prepared = match (vp.raw_window_handle(), vp.raw_display_handle()) {
-            (Some(window), Some(display)) => host
-                .attach(window)
-                .context("attach native viewport input")
-                .and_then(|()| {
-                    EngineRuntime::prepare_surface(
-                        &surface_cfg,
-                        window,
-                        display,
-                        SwapchainConfig::default(),
-                    )
-                }),
-            _ => Err(anyhow::anyhow!(
-                "platform window/display handle unavailable for Vulkan swapchain"
-            )),
-        };
+        let prepared = vp.context("open GPUI Studio window").and_then(|vp| {
+            match (vp.raw_window_handle(), vp.raw_display_handle()) {
+                (Some(window), Some(display)) => host
+                    .attach(window)
+                    .context("attach native viewport input")
+                    .and_then(|()| {
+                        EngineRuntime::prepare_surface(
+                            &surface_cfg,
+                            window,
+                            display,
+                            SwapchainConfig::default(),
+                        )
+                    }),
+                _ => Err(anyhow::anyhow!(
+                    "platform window/display handle unavailable for Vulkan swapchain"
+                )),
+            }
+        });
         if surf_tx.send(prepared).is_err() {
             eprintln!("[Studio] Game thread exited before receiving the Vulkan surface");
         }

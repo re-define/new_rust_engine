@@ -434,8 +434,8 @@ pub fn append_page_triangles(payload: &[u8], out: &mut UnpackedPageTriangles) ->
             out.uvs.push(gv.uv);
         }
         out.indices.reserve(tc * 3);
-        for tchunk in payload[ts..te].chunks_exact(4) {
-            let packed = u32::from_le_bytes(tchunk.try_into().unwrap());
+        for &tchunk in payload[ts..te].as_chunks::<4>().0 {
+            let packed = u32::from_le_bytes(tchunk);
             let i0 = packed & 0xFF;
             let i1 = (packed >> 8) & 0xFF;
             let i2 = (packed >> 16) & 0xFF;
