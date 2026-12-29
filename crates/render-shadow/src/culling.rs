@@ -312,7 +312,7 @@ pub(super) fn resolve(
         mapping_bda: vsm.mapping_buf.device_address,
         work_count,
         max_shadow_clusters: limit.min(GpuSceneCache::MAX_SHADOW_CLUSTERS as u32),
-        max_shadow_brick_jobs: if has_voxels {
+        max_shadow_brick_jobs: if scene.has_voxel_bricks() {
             limit.min(GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u32)
         } else {
             0

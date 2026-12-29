@@ -41,6 +41,7 @@ crates/render-shadow/
 
 ### 3.2 VSM 静态/动态双切片缓存与溢出自愈（`shaders/shadow/vsm_*.slang`, `shaders/shadow/cluster_shadow_cull.slang`）
 - **无序 64-bit 静态签名与波前聚合作业**：`vsm_invalidate` 与 `vsm_mark` 采用波前聚合原子并增加 Clipmap 中心与远景视锥守卫，对落入虚拟页的静态实例计算可交换 `(Add, Xor)` 几何与 Alpha Cutout 版本哈希；相机平移滚动时 >95% 静态页直接复用上切片（`y + 0`），移动角色仅标记下切片（`y + 2048`）重绘并在 `VsmMerge` 中取 `max(static_depth, dynamic_depth)` 合成；体素砖块阴影 `brick_shadow_mesh` 以解析正交 `svp` + `invert3x3(model)` 和 `lane == 0` LDS 广播执行每砖初始化（ALU 减半）。
+- **体素检查容量**。检查阶段只读取任务计数，无需分配体素任务列表。普通检查和根簇重试检查都要使用与生产阶段相同的队列容量，只有场景不含体素砖时才将体素容量设为 0。
 - **零残缺阴影自愈（`ShadowCheck -> ShadowRetry`）**：若某帧极端特写导致近/远簇或体素砖块候选队列溢出，`cs_check` 立即作废被截断的间接参数并触发 `CARGS_SHADOW_RETRY` 退回常驻根簇割集重剔除，绝不让缺面阴影污染跨帧静态瓦片缓存。
 
 ### 3.3 SMRT（Shadow Map Ray Tracing）接触硬化锥判据（`shaders/shadow/shadow_mask.slang`）
