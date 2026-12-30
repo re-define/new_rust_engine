@@ -34,6 +34,10 @@ function Invoke-ContractChecks {
     Invoke-CargoCheck 'documentation' @('test', '--locked', '-p', 'engine-runtime', '--test', 'documentation') @(
         'manuals_and_layers_match_workspace', 'local_links_and_source_references_resolve'
     )
+    Invoke-CargoCheck 'hygiene' @('test', '--locked', '-p', 'engine-runtime', '--test', 'repo_hygiene') @(
+        'no_forbidden_allow_attributes', 'env_vars_restricted_to_toolchain_allowlist',
+        'shader_directory_layout_and_no_orphans'
+    )
 }
 
 function Invoke-WorkspaceChecks {

@@ -29,8 +29,8 @@ git rev-parse --git-path hooks/pre-push
 
 | 范围 | 实际执行内容 |
 | --- | --- |
-| `Contracts` | 两组自动测试分别检查架构和文档。构建渲染依赖需要 Slang，运行这两组测试无需创建设备。 |
-| `Workspace`（手动默认） | 格式、工作区 Clippy 零警告、两组契约、无界面宿主检查和测试、原生输入、完整工作区测试。部分常规单元测试也会创建 Vulkan 设备。 |
+| `Contracts` | 三组自动测试分别检查架构边界（`module_boundaries`）、文档一致性（`documentation`）与仓库卫生（`repo_hygiene`：禁用 `#[allow(dead_code/too_many_arguments/warnings)]`、环境变量白名单、着色器目录与零孤立、源码行数上限、测试 `#[ignore]`/`VulkanDevice` 隔离及门禁过滤名）。无需创建 GPU 设备。 |
+| `Workspace`（手动默认） | 格式、工作区 Clippy 零警告、三组契约、无界面宿主检查和测试、原生输入、完整工作区测试。部分常规单元测试也会创建 Vulkan 设备。 |
 | `Gpu` | 串行执行光学着色器、独立 GPU 套件、Release 宿主构建、双场景基准和画质对照、日间 VSM、两个 GPUI 窗口的开关验证。 |
 | `All`（推送时） | 先执行 `Workspace`，再执行 `Gpu`。设置了 `NGX_SDK_ROOT` 或已有 `target/ngx-sdk` 时，钩子同时加入 `-Dlss`，额外执行带 NGX 的 Clippy 和全套 GPU 测试。 |
 
@@ -40,6 +40,8 @@ git rev-parse --git-path hooks/pre-push
 
 - [架构测试](../crates/engine-runtime/tests/module_boundaries.rs)根据离线锁定的 Cargo 清单核对分层、生产依赖、可选依赖、特性转发和后端访问。先看报错的依赖路径与特性来源，再查[接口约定](contracts-and-interfaces.md)。新增模块须声明所在层和允许的依赖方向。
 - [文档测试](../crates/engine-runtime/tests/documentation.rs)比对模块手册、分层清单、架构图以及目录和文件引用。路径区分大小写，诊断给出文档位置。外部网页、链接锚点和自然语言算法描述仍需人工复核。动画图示例继续由 `engine-uaf` 的测试读取。
+- [卫生测试](../crates/engine-runtime/tests/repo_hygiene.rs)扫描 `crates/`、`apps/`、`scenes/` 与 `shaders/`：拒绝代码中的 `#[allow(dead_code)]` / `#[allow(clippy::too_many_arguments)]` / `#[allow(warnings)]`，限制 `env::var*`/`env!` 为工具链与 SDK 白名单字面量，校验 `.slang` 均位于规范功能子目录且零孤立引用，强制生产文件 `<= 700` 行 / 测试文件 `<= 800` 行，强制 `engine-gpu-tests` 全量 `#[ignore]` 且禁止非 GPU 常规单测滥用 `#[ignore]` 或新增 `VulkanDevice::new`，并静态校验 `check.ps1`/`check-gpu.ps1` 必跑测试名存在。
+- [缓存清理脚本](../scripts/clean-cache.ps1)在推送核实后替代手工清理：默认 dry-run 预览，加 `-Apply` 执行清理。脚本拒绝存在活跃 `cargo`/`rustc`/`citadel-studio` 进程或越界/重解析点路径，仅清理 `target/debug`、`target/release/{deps,build,incremental,.fingerprint,examples}` 与 `target/tmp/checks/*`，并核验 `target/ngx-sdk`、`target/release/citadel-studio.exe` 与 `assets/baked_dag` 完好。
 - [GPU 脚本](../scripts/check-gpu.ps1)核对关键测试确实执行。基准开启资源校验和 `--check-queues standard`，拒绝空画面计数、DAG 溢出、阴影重试或丢弃、动态光追实例丢弃。Afterlight 的晴天 13.5 时 VSM 路线还需实际请求、命中、更新阴影页并投射体素。独立的[画面对照](../crates/engine-gpu-tests/tests/gpu_suite/optics/daylight.rs)在同一机位关闭再恢复阴影，比较树冠、路缘和受光路面的变化。
 - 两套 `--quality-gate` 固定原生 1280×720 TAA，校验亮度、对比度、几何覆盖、深度变化、抖动相位、运动及闪烁。报告同时记录原始深度变化和排除 1 ULP 舍入后的变化。轮换投影不能复用上帧颜色，运动组须逐帧超过静止抖动的影响。先看每个场景的 `quality.json` 中的 `failures`、`limits`、`cases`，再看对应 PNG、热力图和可见性 CSV。脚本还检查证据文件、资源释放和进程退出码。单项 `passed` 仅表示画质判定。详细分组、阈值与单位见[采集手册](modules/engine-harness.md)。
 - GPUI 测试要求主窗口完成渲染、默认无面板、显式资产面板可见，且关闭时释放所有受跟踪资源。每个 Studio 进程五分钟未退出时，脚本只终止该次启动的进程并判失败。结合该项的标准输出与错误日志定位。

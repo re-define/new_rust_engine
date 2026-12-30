@@ -45,7 +45,9 @@ crates/engine-runtime/
     ├── module_boundaries.rs        # 加载工作区清单，执行依赖和源码检查
     ├── module_boundaries/          # 共享元数据和分层表，依赖规则、特性检查及反例
     ├── documentation.rs            # 核对工作区手册、分层与文档引用
-    └── documentation/              # 目录、架构图和引用检查
+    ├── documentation/              # 目录、架构图和引用检查
+    ├── repo_hygiene.rs             # 机械守护禁用 #[allow]、环境变量白名单、着色器目录与孤立检测、文件行数上限、GPU #[ignore] 隔离与门禁过滤名
+    └── repo_hygiene/               # Rust 注释/字符串剥离词法器 (lexer.rs)
 ```
 
 ---
