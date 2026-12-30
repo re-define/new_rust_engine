@@ -182,6 +182,7 @@ impl NpcAgent {
             behavior: self.behavior,
             mesh_root_rot: self.mesh_root_rot,
             warp_targets: self.warp_targets,
+            smoothed_ground_offset: 0.0,
         };
         let activity = AgentActivity {
             slot,

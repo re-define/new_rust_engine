@@ -244,3 +244,66 @@ fn cadence_carried_error_survives_variable_rate_pauses_and_hitches() {
     assert_eq!(zero_alpha, 1.);
     assert!((zero_step.unwrap() - 1. / 60.).abs() < 1e-6);
 }
+
+#[test]
+fn cadence_advances_continuously_across_variable_dt_and_tier_shrinks() {
+    let var_dts = [0.013f32, 0.018, 0.015, 0.011, 0.021, 0.016, 0.014, 0.019];
+    let mut rate = PoseCadence::default();
+    let mut sim_t = 0.0f32;
+    let mut t_prev = 0.0f32;
+    let mut t_curr = 0.0f32;
+    let mut prev_disp: Option<f32> = None;
+
+    for f in 0..320 {
+        let dt = var_dts[f % var_dts.len()];
+        let iv = match f {
+            0..80 => 1.0 / 15.0,
+            80..160 => 1.0 / 30.0,
+            160..240 => 0.0,
+            _ => 1.0 / 30.0,
+        };
+        let (step, alpha) = rate.tick(dt, iv, 42, false);
+        assert!((0.0..=1.0).contains(&alpha));
+        if let Some(delta) = step {
+            sim_t += delta;
+            t_prev = t_curr;
+            t_curr = sim_t;
+        }
+        let disp = t_prev + alpha * (t_curr - t_prev);
+        if f > 8
+            && let Some(prev) = prev_disp
+        {
+            let adv = disp - prev;
+            assert!(
+                adv >= -1e-5 && adv <= dt * 1.60 + 1e-4,
+                "frame {f} (iv={iv:.3}, dt={dt:.4}) display jump out of bounds: adv={adv:.4} ({:.2}x dt)",
+                adv / dt
+            );
+        }
+        // Verify smooth wake-up from 30 Hz -> Full does not snap immediately on frame 160.
+        if f == 160 {
+            assert!(
+                alpha < 0.99,
+                "warm 30 Hz -> Full transition must catch up smoothly instead of snapping alpha to 1.0"
+            );
+        }
+        prev_disp = Some(disp);
+    }
+    // After settling at Full rate and finishing catch-up, zero-lag display holds.
+    let mut wake = PoseCadence::default();
+    for _ in 0..10 {
+        let _ = wake.tick(1.0 / 120.0, 1.0 / 30.0, 7, false);
+    }
+    let mut caught_up = false;
+    for _ in 0..12 {
+        let (step, alpha) = wake.tick(1.0 / 120.0, 0.0, 7, false);
+        if step.is_some() && alpha == 1.0 {
+            caught_up = true;
+            break;
+        }
+    }
+    assert!(
+        caught_up,
+        "warm 30 Hz -> Full catch-up must converge to alpha=1.0 within 100 ms"
+    );
+}

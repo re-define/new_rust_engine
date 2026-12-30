@@ -66,6 +66,7 @@ pub(super) fn pose_interval(projected_height: f32, critical: bool, prev_interval
 pub(super) struct ControllerJob<'a> {
     pub(super) mover: &'a mut MoverComponent,
     pub(super) behavior: &'a mut dyn AgentBehavior,
+    pub(super) smoothed_ground_offset: &'a mut f32,
     pub(super) output: &'a mut MovementResult,
     pub(super) motion_bank: Option<&'a engine_uaf::MotionBank>,
     pub(super) fixed: Option<&'a mut movement::FixedJob<'a>>,

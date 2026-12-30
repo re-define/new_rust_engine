@@ -34,12 +34,24 @@ pub(crate) struct PoseCadence {
 
 impl PoseCadence {
     #[inline]
+    pub(super) fn invalidate(&mut self) {
+        self.interval = 0.0;
+        self.elapsed = 0.0;
+        self.sample_span = 0.0;
+        self.until_next = 0.0;
+        self.warm = false;
+        self.alpha = 1.0;
+        self.steady_valid = false;
+    }
+
+    #[inline]
     fn will_skip_steady(&self, ctx: &UafEvalContext, interval: f32) -> bool {
         self.warm
             && self.steady_valid
             && interval > 0.0
             && ctx.dt < interval
             && (self.interval - interval).abs() <= 1e-6
+            && (self.sample_span - interval).abs() <= 1e-5
             && self.until_next - ctx.dt > 0.0
             && self.last_grounded == ctx.physics.grounded
             && self.last_dashing == ctx.physics.dashing
@@ -67,48 +79,87 @@ impl PoseCadence {
         id: u32,
         force: bool,
     ) -> (Option<f32>, f32) {
+        if !force && dt <= 0.0 {
+            return (None, self.alpha);
+        }
         self.elapsed += dt;
-        self.until_next -= dt;
         let prev_interval = self.interval;
+        self.interval = interval;
+
+        // Smoothly catch up display lag when waking from a warm throttled tier into a
+        // faster tier (e.g. 15 Hz -> 30 Hz or 30 Hz -> Full) without snapping alpha to 1.0.
+        let shrinking = !force
+            && self.warm
+            && (interval <= 0.0 || dt < interval)
+            && self.sample_span > interval + 1e-5;
+        if shrinking {
+            self.until_next -= dt * 1.5;
+            if self.until_next > 0.0 {
+                let alpha = (1.0 - self.until_next / self.sample_span.max(1e-6)).clamp(0., 1.);
+                return (None, alpha);
+            }
+            let overshoot = -self.until_next;
+            let delta = std::mem::take(&mut self.elapsed);
+            if interval <= 0.0 {
+                if delta <= 1e-6 || overshoot >= delta {
+                    self.warm = false;
+                    self.sample_span = 0.0;
+                    self.until_next = 0.0;
+                    return ((delta > 0.0).then_some(delta), 1.0);
+                }
+                self.sample_span = delta;
+                self.until_next = (delta - overshoot).max(1e-6);
+                return (Some(delta), (overshoot / delta).clamp(0., 1.));
+            }
+            let span = delta.max(interval);
+            self.sample_span = span;
+            self.until_next = (span - overshoot).clamp(1e-6, span);
+            let alpha = (overshoot / span).clamp(0., 1.);
+            return (Some(delta), alpha);
+        }
+
+        self.until_next -= dt;
         let hard_reset = force || interval <= 0. || dt >= interval;
         let tier_changed = (interval - prev_interval).abs() > 1e-6;
-        // Switching smoothly between two throttled tiers (e.g. 30 Hz <-> 15 Hz) while
-        // already warm preserves interpolation continuity instead of snapping alpha to 1.0.
         let smooth_tier_shift = !hard_reset && tier_changed && self.warm && prev_interval > 0.;
         let reset = hard_reset || (tier_changed && !smooth_tier_shift);
-        self.interval = interval;
-        if smooth_tier_shift {
-            self.until_next = self.until_next.min(interval);
-        }
-        if reset || self.until_next <= 0. {
+        if reset {
             let delta = std::mem::take(&mut self.elapsed);
-            self.sample_span = delta.max(interval);
-            self.until_next = if reset {
-                // Use the entire period, not its last half. A multiplicative
-                // permutation also disperses IDs spaced by a mesh-part count.
-                // Center the bins so zero never issues a second immediate tick.
-                let bin = id.wrapping_mul(0x9e37_79b1) >> 16;
-                interval * ((bin as f32 + 0.5) / 65536.)
+            self.sample_span = interval;
+            // Use the entire period, not its last half. A multiplicative
+            // permutation also disperses IDs spaced by a mesh-part count.
+            // Center the bins so zero never issues a second immediate tick.
+            let bin = id.wrapping_mul(0x9e37_79b1) >> 16;
+            self.until_next = interval * ((bin as f32 + 0.5) / 65536.);
+            self.warm = false;
+            return (Some(delta), 1.);
+        }
+        if self.until_next <= 0. {
+            let delta = std::mem::take(&mut self.elapsed);
+            self.sample_span = interval;
+            // Carry fractional overshoot at non-integral display rates, and derive alpha
+            // directly from remaining time so tick frames advance continuously instead of
+            // stalling at alpha = 0 and leaping 2x on the following tick.
+            self.until_next += interval;
+            self.warm = true;
+            let alpha = if interval > 1e-6 {
+                (1.0 - self.until_next / interval).clamp(0., 1.)
             } else {
-                // Carry fractional overshoot at non-integral display rates.
-                self.until_next + interval
+                1.
             };
-            self.warm = !reset;
-            (Some(delta), if self.warm { 0. } else { 1. })
+            (Some(delta), alpha)
         } else {
             let span = if self.sample_span > 1e-6 {
-                self.sample_span.min(interval)
+                self.sample_span
             } else {
                 interval
             };
-            (
-                None,
-                if self.warm && span > 1e-6 {
-                    (self.elapsed / span).clamp(0., 1.)
-                } else {
-                    1.
-                },
-            )
+            let alpha = if self.warm && span > 1e-6 {
+                (1.0 - self.until_next / span).clamp(0., 1.)
+            } else {
+                1.
+            };
+            (None, alpha)
         }
     }
 }
@@ -171,6 +222,32 @@ impl UafInstance {
     pub fn display_age_s(&self) -> f32 {
         let rate = &self.cadence;
         rate.elapsed + rate.sample_span * (1. - rate.alpha)
+    }
+
+    /// Predicted signed time offset (seconds) from `current_pose` (`current_sample +
+    /// sample_fraction`) to the pose that will be displayed at the end of a `dt` step
+    /// under cadence `interval`. Used by `CrowdAliaser` to match leaders and followers
+    /// to their true displayed phase.
+    #[inline]
+    pub fn projected_display_offset_s(&self, dt: f32, interval: f32) -> f32 {
+        let rate = &self.cadence;
+        if rate.warm {
+            dt - rate.sample_span * (1.0 - rate.alpha).clamp(0.0, 1.0)
+        } else if rate.until_next <= dt
+            || (interval - rate.interval).abs() > 1e-6
+            || interval <= 0.0
+        {
+            rate.elapsed + dt
+        } else {
+            0.0
+        }
+    }
+
+    /// Reset cadence interpolation state (used when an actor aliases a crowd leader's
+    /// palette so leaving aliasing never interpolates against a stale `prev_pose`).
+    #[inline]
+    pub fn invalidate_cadence(&mut self) {
+        self.cadence.invalidate();
     }
 
     /// A newly bound mesh or socket may need a branch previously omitted on

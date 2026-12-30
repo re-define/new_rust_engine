@@ -83,12 +83,15 @@ fn controller_batch_preserves_actor_order_and_honors_serial_behaviors() {
                 reactions: Vec::new(),
             })
             .collect();
+        let mut smoothed = vec![0.0f32; actors.len()];
         let mut jobs: Vec<_> = actors
             .iter_mut()
             .zip(&mut outputs)
-            .map(|(a, output)| ControllerJob {
+            .zip(&mut smoothed)
+            .map(|((a, output), smoothed_ground_offset)| ControllerJob {
                 mover: &mut a.mover,
                 behavior: a.behavior.as_mut(),
+                smoothed_ground_offset,
                 motion_bank: None,
                 fixed: None,
                 output,
@@ -505,6 +508,107 @@ fn mixed_graph_clocks_count_actual_work() -> Result<()> {
     assert_eq!(
         sim.agent(lead).unwrap().uaf.last_evaluation.revision,
         revision + 1
+    );
+    Ok(())
+}
+
+#[test]
+fn curb_overhang_ground_offset_is_smoothed_instead_of_snapping() -> Result<()> {
+    struct WalkX;
+    impl AgentBehavior for WalkX {
+        fn update(&mut self, _: AgentUpdate<'_>) -> AgentMotion {
+            AgentMotion {
+                input: engine_mover::MoverInputCmd {
+                    move_intent: Vec3::X,
+                    look_dir: Vec3::X,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+    }
+
+    let mut qworld = engine_physics::QueryWorld::default();
+    let mut input = engine_physics::PhysicsInputBuffer::default();
+    let road = EntityId::new(10, 1);
+    let curb = EntityId::new(11, 1);
+    input.spawn_bodies.push(PhysicsBodySpawn {
+        entity: road,
+        kind: engine_physics::BodyKind::Static,
+        position: DVec3::new(0.0, -0.25, 0.0),
+        rotation: Quat::IDENTITY,
+        shape: engine_physics::PhysicsShape::cuboid([20.0, 0.25, 20.0]),
+        mass: 0.0,
+        friction: 0.8,
+        restitution: 0.0,
+        linear_velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+    });
+    // Sidewalk slab edge at x = 0.0, top at y = 0.161.
+    input.spawn_bodies.push(PhysicsBodySpawn {
+        entity: curb,
+        kind: engine_physics::BodyKind::Static,
+        position: DVec3::new(-5.0, 0.0805, 0.0),
+        rotation: Quat::IDENTITY,
+        shape: engine_physics::PhysicsShape::cuboid([5.0, 0.0805, 10.0]),
+        mass: 0.0,
+        friction: 0.8,
+        restitution: 0.0,
+        linear_velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+    });
+    qworld.sync_inputs(&input, 1);
+
+    let actor = EntityId::new(20, 1);
+    let mut mover = MoverComponent::new(actor, DVec3::new(-0.02, 0.161, 0.0), Quat::IDENTITY);
+    mover.capsule_radius = 0.34;
+    mover.capsule_half_height = 0.45;
+    mover.state.grounded = true;
+    let mut behavior = WalkX;
+    let mut smoothed = 0.0f32;
+    let mut clock = EngineClock::default();
+    let mut prev_offset = 0.0f32;
+    let mut max_step = 0.0f32;
+    let mut saw_nonzero = false;
+
+    for _ in 0..20 {
+        let time = clock.advance(FrameInput::BENCHMARK);
+        let mut output = MovementResult {
+            npc_idx: 0,
+            skeleton: AssetId::INVALID,
+            prediction: Default::default(),
+            impact_now: 0.0,
+            impact_end: None,
+            active: true,
+            systems: engine_world::SystemActivity::ALL,
+            pose_reset: false,
+            reset: false,
+            motion: Default::default(),
+            ground_offset: 0.0,
+            fixed_targets: None,
+            reactions: Vec::new(),
+        };
+        let mut job = ControllerJob {
+            mover: &mut mover,
+            behavior: &mut behavior,
+            smoothed_ground_offset: &mut smoothed,
+            output: &mut output,
+            motion_bank: None,
+            fixed: None,
+        };
+        job.run(qworld.view(), time, None);
+        let delta = (output.ground_offset - prev_offset).abs();
+        max_step = max_step.max(delta);
+        saw_nonzero |= output.ground_offset.abs() > 0.002;
+        prev_offset = output.ground_offset;
+    }
+    assert!(
+        saw_nonzero,
+        "expected curb overhang to produce nonzero smoothed offset"
+    );
+    assert!(
+        max_step < 0.015,
+        "curb edge ground_offset must damp smoothly without >15 mm single-frame snaps, got {max_step:.4} m"
     );
     Ok(())
 }

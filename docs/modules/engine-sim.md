@@ -20,7 +20,7 @@
    - `ExtractionCache`、`RenderWorld`、`SnapshotInput` 将 `World` 空间块、ECS 增量绑定（`bindings`）、资产包围球池（`geometry`）、视锥/重要度光源裁剪与 VFX 动态点光源（`lights`）、`FastGeoDelta` 增量编译（含每簇 `max_draw_distance_m` 距离剔除与风场激活）以及 `StaticScene` HLOD 过渡（`Handoffs`）投影为不可变 `engine-render-api::RenderSnapshot`；
    - `WorldExtractor` / `ExtractContext` / `default_world_extractors()` 按序向 `SnapshotExtensions` 写入环境、VFX、RVT 及自定义子系统帧包。
 4. **独立多帧仿真运行时（`SimRuntime`）**：
-   - 在无 GPU 环境下驱动完整游戏线程闭环（`SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`step_frame` / `step_cpu` / `load_scene`），整合异步 `PhysicsThread`、并行 `NpcMoverSystem`、`StepGraph` 根运动握手、屏幕高度自适应 UAF 动画 + `UAFMass` 16 桶相位别名、`BoneSockets`、`HiGenRuntime` 零实体生态散布、`AgentRoster` / `AgentSets` / `BodyBindings`、`PhysicalPose` / `BoneColliders`、`CameraController` 与 `SceneControls`。
+   - 在无 GPU 环境下驱动完整游戏线程闭环（`SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`step_frame` / `step_cpu` / `load_scene`），整合异步 `PhysicsThread`、并行 `NpcMoverSystem`、`StepGraph` 根运动握手、屏幕高度自适应 UAF 动画 + `UAFMass` 半帧显示相位别名、`BoneSockets`、`HiGenRuntime` 零实体生态散布、`AgentRoster` / `AgentSets` / `BodyBindings`、`PhysicalPose` / `BoneColliders`、`CameraController` 与 `SceneControls`。
 
 ---
 

@@ -13,6 +13,7 @@ impl<'a> ControllerJob<'a> {
         Self {
             mover,
             behavior: controller.behavior.as_mut(),
+            smoothed_ground_offset: &mut controller.smoothed_ground_offset,
             motion_bank: bank,
             output,
             fixed: None,
@@ -38,6 +39,7 @@ impl<'a> ControllerJob<'a> {
         }
         if job.reset {
             self.mover.reset_frame();
+            *self.smoothed_ground_offset = 0.0;
         }
         if !job.active {
             return;
@@ -62,6 +64,7 @@ impl<'a> ControllerJob<'a> {
         }
         if let Some(feet) = job.motion.teleport {
             mover.teleport(feet);
+            *self.smoothed_ground_offset = 0.0;
             if let Some(fixed) = &mut self.fixed {
                 fixed.actor.begin_simulation_frame(1., true);
             }
@@ -109,7 +112,7 @@ impl<'a> ControllerJob<'a> {
         let pos = mover.state.position;
         let floor_filter =
             engine_physics::QueryFilter::ignoring(Some(mover.entity)).walkable_only();
-        job.ground_offset = mover
+        let target_offset = mover
             .state
             .grounded
             .then(|| query.support_filtered(pos, 0.28, 0.35, floor_filter))
@@ -124,6 +127,20 @@ impl<'a> ControllerJob<'a> {
                     raw
                 }
             });
+        if !mover.state.grounded {
+            *self.smoothed_ground_offset = 0.0;
+        } else {
+            let dt = (time.input.game_s() as f32).clamp(0.0, 0.1);
+            let blend = 1.0 - (-dt * 12.0).exp();
+            let next = *self.smoothed_ground_offset
+                + (target_offset - *self.smoothed_ground_offset) * blend;
+            *self.smoothed_ground_offset = if (next - target_offset).abs() < 1e-4 {
+                target_offset
+            } else {
+                next
+            };
+        }
+        job.ground_offset = *self.smoothed_ground_offset;
     }
 }
 

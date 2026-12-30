@@ -27,6 +27,9 @@ pub struct AgentController {
     pub behavior: Box<dyn AgentBehavior>,
     pub mesh_root_rot: Quat,
     pub warp_targets: Vec<WarpTarget>,
+    /// Exponentially smoothed vertical floor offset for `FootIkTrait` so crossing a sharp
+    /// curb or stair edge never snaps the character hip in a single frame.
+    pub(crate) smoothed_ground_offset: f32,
 }
 
 pub struct AgentView<'a> {

@@ -142,9 +142,11 @@ impl<'a> Run<'a> {
             mount: Quat::IDENTITY,
             targets: &[],
         };
+        let mut smoothed_ground_offset = 0.0;
         let job = ControllerJob {
             mover: &mut self.mover,
             behavior: &mut self.script,
+            smoothed_ground_offset: &mut smoothed_ground_offset,
             output: &mut output,
             motion_bank: Some(self.bank),
             fixed: Some(&mut fixed),
@@ -324,9 +326,11 @@ fn mesh_root_rot_transforms_step_graph_root_motion_dual_pose_and_atomic_checkpoi
             mount,
             targets: &[],
         };
+        let mut smoothed_ground_offset = 0.0;
         let job = ControllerJob {
             mover: &mut mover,
             behavior: &mut script,
+            smoothed_ground_offset: &mut smoothed_ground_offset,
             output: &mut output,
             motion_bank: Some(&bank),
             fixed: Some(&mut fixed),
