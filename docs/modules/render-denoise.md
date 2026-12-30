@@ -43,12 +43,12 @@ crates/render-denoise/
 ## 3. 核心算法与数学公式
 
 ### 3.1 半影方差扩张阴影时间钳制（`shaders/denoise/temporal.slang`）
-工作组先以 `10×10` LDS 分块预载当前深度与阴影，中心像素独立读取法线与运动向量，对通过天空/深度一致性门控且切平面相容度 `compatible > 0.6` 的重投影历史样本，利用 5-tap 十字邻域统计极值 $[s_{\min}, s_{\max}]$ 与一/二阶矩 $(\mu, m_2)$，构造自适应半影容差半径：
+工作组先以 `10×10` LDS 分块预载当前深度与阴影，中心像素直接复用 LDS 深度并读取法线与运动向量，对通过天空/深度一致性门控且切平面相容度 `compatible > 0.6` 的重投影历史样本，利用 5-tap 十字邻域统计极值 $[s_{\min}, s_{\max}]$ 与一/二阶矩 $(\mu, m_2)$，构造自适应半影容差半径：
 $$r = 0.025 + 0.11\sqrt{\max(0,\ m_2 - \mu^2)}$$
 将历史阴影钳制在 $[s_{\min} - r,\ s_{\max} + r]$ 内并同步钳制二阶矩 `m2` 防止历史方差漂移，裁剪触发时封顶有效帧龄；在高速屏幕运动（$> 2\text{ px}$）时将上限收紧为 `4` 帧、静止时放宽至 `10` 帧。
 
-### 3.2 深度归一化平面核与 `12×12` LDS 漫反射 À-Trous 滤波（`shaders/denoise/denoise_atrous.slang`）
-工作组通过 `12×12` LDS 瓦片共享步长-2 邻域采样，对 `SHADING_EMITTER` 与纯金属直接早退，中心抽头赋精确 `0.25` 权并拒绝跨表面类型邻域；标准不透明表面的联合边缘停止权重结合**深度归一化切平面距离**与**相对深度差**：
+### 3.2 深度归一化平面核与 `12×12` SoA LDS 漫反射 À-Trous 滤波（`shaders/denoise/denoise_atrous.slang`）
+工作组采用无填充 `12×12` SoA LDS 瓦片（5,760 B）共享步长-2 邻域采样，各线程自持中心像素寄存器以消除屏障后对 `vis64`、`GBuf_Normal`、`GBuf_Albedo` 与 `in_indirect` 的二次读取，对 `SHADING_EMITTER` 与纯金属直接早退，中心抽头赋精确 `0.25` 权并拒绝跨表面类型邻域；标准不透明表面的联合边缘停止权重结合**深度归一化切平面距离**与**相对深度差**：
 $$w = k_{\Delta x}k_{\Delta y}\,\operatorname{saturate}(\mathbf N_0\cdot\mathbf N_q)^{16}\,2^{-10000(\mathbf N_{0,v}\cdot\Delta\mathbf P/d_0)^2-120(|\Delta z|/d_0)^2}$$
 其中 $\mathbf N_{0,v}$ 与 $\Delta\mathbf P$ 采用视图空间。`SHADING_FOLIAGE` 分支改用 $0.25+0.75|\mathbf N_0\cdot\mathbf N_q|$ 与 $\exp[-2.5(\|\Delta\mathbf P\|/\max(0.12d_0,0.25))^2]$。
 

@@ -1,18 +1,18 @@
 //! Vulkan implementations of `RenderEncoder` (`SecondaryRecorder`) and `ImmediateEncoder`.
 
 use crate::convert::{
-    build_vk_barriers, from_vk_cmd, vk_buffer, vk_cmd, vk_extent2d, vk_extent3d, vk_format,
-    vk_image, vk_image_aspect, vk_image_layout, vk_index_type, vk_pipeline, vk_pipeline_layout,
+    build_vk_barriers_into, from_vk_cmd, vk_buffer, vk_cmd, vk_extent3d, vk_format, vk_image,
+    vk_image_aspect, vk_image_layout, vk_index_type, vk_pipeline, vk_pipeline_layout, vk_rect2d,
     vk_shader_stage,
 };
 use crate::device::VulkanDevice;
 use crate::resources::BindlessHeap;
-use anyhow::Result;
-use ash::vk;
+use anyhow::{Result, ensure};
+use ash::vk::{self, TaggedStructure as _};
 use engine_rhi::{
     BarrierPlan, BufferCopy, BufferHandle, BufferImageCopy, CommandBufferHandle, DeviceSize,
-    Extent2D, Format, ImageHandle, ImageLayout, ImmediateEncoder, IndexType, PipelineHandle,
-    PipelineLayoutHandle, RenderEncoder, ShaderStage,
+    Extent2D, Format, ImageHandle, ImageLayout, ImmediateEncoder, IndexType, Offset2D,
+    PipelineHandle, PipelineLayoutHandle, Rect2D, RenderEncoder, ShaderStage,
 };
 
 /// Safe ergonomic wrapper given to Task Workers for direct Vulkan 1.3 Secondary Command Buffer
@@ -33,14 +33,21 @@ impl<'a> SecondaryRecorder<'a> {
         extent: Extent2D,
     ) -> Result<Self> {
         let cmd = vk_cmd(cmd_handle);
-        let vk_colors: Vec<vk::Format> = color_formats.iter().copied().map(vk_format).collect();
-        let vk_ext = vk_extent2d(extent);
+        ensure!(
+            color_formats.len() <= 8,
+            "dynamic rendering supports at most 8 color attachments, got {}",
+            color_formats.len()
+        );
+        let mut vk_colors = [vk::Format::UNDEFINED; 8];
+        for (dst, &src) in vk_colors.iter_mut().zip(color_formats.iter()) {
+            *dst = vk_format(src);
+        }
         let mut rendering_inherit = vk::CommandBufferInheritanceRenderingInfo::default()
-            .color_attachment_formats(&vk_colors)
+            .color_attachment_formats(&vk_colors[..color_formats.len()])
             .depth_attachment_format(vk_format(depth_format))
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
 
-        let inherit = vk::CommandBufferInheritanceInfo::default().push_next(&mut rendering_inherit);
+        let inherit = vk::CommandBufferInheritanceInfo::default().push(&mut rendering_inherit);
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(
                 vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
@@ -48,22 +55,17 @@ impl<'a> SecondaryRecorder<'a> {
             )
             .inheritance_info(&inherit);
 
+        unsafe { device.device.begin_command_buffer(cmd, &begin)? };
+        let recorder = Self {
+            device,
+            cmd,
+            bindless,
+        };
+        recorder.set_viewport_scissor(Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent,
+        });
         unsafe {
-            device.device.begin_command_buffer(cmd, &begin)?;
-            let viewport = vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: vk_ext.width as f32,
-                height: vk_ext.height as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            };
-            let scissor = vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk_ext,
-            };
-            device.device.cmd_set_viewport(cmd, 0, &[viewport]);
-            device.device.cmd_set_scissor(cmd, 0, &[scissor]);
             device.device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -74,11 +76,7 @@ impl<'a> SecondaryRecorder<'a> {
             );
         }
 
-        Ok(Self {
-            device,
-            cmd,
-            bindless,
-        })
+        Ok(recorder)
     }
 
     pub fn bind_graphics_pipeline(&self, pipeline: PipelineHandle) {
@@ -124,6 +122,24 @@ impl<'a> SecondaryRecorder<'a> {
 }
 
 impl RenderEncoder for SecondaryRecorder<'_> {
+    fn set_viewport_scissor(&self, rect: Rect2D) {
+        let viewport = vk::Viewport {
+            x: rect.offset.x as f32,
+            y: rect.offset.y as f32,
+            width: rect.extent.width as f32,
+            height: rect.extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let scissor = vk_rect2d(rect);
+        unsafe {
+            self.device
+                .device
+                .cmd_set_viewport(self.cmd, 0, &[viewport]);
+            self.device.device.cmd_set_scissor(self.cmd, 0, &[scissor]);
+        }
+    }
+
     fn bind_graphics_pipeline(&self, pipeline: PipelineHandle) {
         unsafe {
             self.device.device.cmd_bind_pipeline(
@@ -307,9 +323,10 @@ impl ImmediateEncoder for VulkanImmediateEncoder<'_> {
         if plan.is_empty() {
             return;
         }
-        let (memory, images) = build_vk_barriers(plan);
+        let mut images = Vec::new();
+        let (memory, _) = build_vk_barriers_into(plan, &mut images);
         let dep = vk::DependencyInfo::default()
-            .memory_barriers(&memory)
+            .memory_barriers(memory.as_slice())
             .image_memory_barriers(&images);
         unsafe { self.device.cmd_pipeline_barrier2(self.cmd, &dep) };
     }

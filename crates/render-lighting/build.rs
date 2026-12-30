@@ -160,6 +160,16 @@ fn main() {
             "lighting/world_cache/world_occluders",
             "cs_scan",
         ),
+        ShaderTarget::cs_entry(
+            "occlusion_scan_y",
+            "lighting/world_cache/world_occluders",
+            "cs_scan_y",
+        ),
+        ShaderTarget::cs_entry(
+            "occlusion_scan_z",
+            "lighting/world_cache/world_occluders",
+            "cs_scan_z",
+        ),
         ShaderTarget::cs_entry("gi_trace", "lighting/gi/gi", "cs_trace"),
         ShaderTarget::cs_entry("gi_filter", "lighting/gi/gi", "cs_filter"),
         ShaderTarget::cs_entry("gi_resolve", "lighting/gi/gi", "cs_resolve"),
@@ -193,6 +203,20 @@ fn main() {
         )
         .define("USE_RAY_QUERY", "1"),
         ShaderTarget::cs_entry(
+            "wc_fixed_place_rt",
+            "lighting/world_cache/world_cache_trace",
+            "cs_place",
+        )
+        .define("FIXED_OPAQUE_SURFACES", "1")
+        .define("USE_RAY_QUERY", "1"),
+        ShaderTarget::cs_entry(
+            "wc_no_vm_place_rt",
+            "lighting/world_cache/world_cache_trace",
+            "cs_place",
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1")
+        .define("USE_RAY_QUERY", "1"),
+        ShaderTarget::cs_entry(
             "wc_direct_rt",
             "lighting/world_cache/world_cache_trace",
             "cs_direct",
@@ -204,10 +228,28 @@ fn main() {
             "cs_trace_rays",
         ),
         ShaderTarget::cs_entry(
+            "rc_fixed_trace_rays",
+            "lighting/radiance/radiance_trace_rays",
+            "cs_trace_rays",
+        )
+        .define("FIXED_OPAQUE_SURFACES", "1"),
+        ShaderTarget::cs_entry(
+            "rc_no_vm_trace_rays",
+            "lighting/radiance/radiance_trace_rays",
+            "cs_trace_rays",
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1"),
+        ShaderTarget::cs_entry(
             "rc_decode_hits",
             "lighting/radiance/radiance_decode_hits",
             "cs_decode_hits",
         ),
+        ShaderTarget::cs_entry(
+            "rc_no_vm_decode_hits",
+            "lighting/radiance/radiance_decode_hits",
+            "cs_decode_hits",
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1"),
         ShaderTarget::cs_entry(
             "rc_shade_hits",
             "lighting/radiance/radiance_shade_hits",
@@ -220,11 +262,32 @@ fn main() {
         )
         .define("IRRADIANCE_FIELD", "1"),
         ShaderTarget::cs_entry(
+            "field_fixed_trace_rays",
+            "lighting/radiance/radiance_trace_rays",
+            "cs_trace_rays",
+        )
+        .define("IRRADIANCE_FIELD", "1")
+        .define("FIXED_OPAQUE_SURFACES", "1"),
+        ShaderTarget::cs_entry(
+            "field_no_vm_trace_rays",
+            "lighting/radiance/radiance_trace_rays",
+            "cs_trace_rays",
+        )
+        .define("IRRADIANCE_FIELD", "1")
+        .define("NO_INTERPRETED_MATERIALS", "1"),
+        ShaderTarget::cs_entry(
             "field_decode_hits",
             "lighting/radiance/radiance_decode_hits",
             "cs_decode_hits",
         )
         .define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry(
+            "field_no_vm_decode_hits",
+            "lighting/radiance/radiance_decode_hits",
+            "cs_decode_hits",
+        )
+        .define("IRRADIANCE_FIELD", "1")
+        .define("NO_INTERPRETED_MATERIALS", "1"),
         ShaderTarget::cs_entry(
             "field_shade_hits",
             "lighting/radiance/radiance_shade_hits",
@@ -237,8 +300,99 @@ fn main() {
             "cs_visibility",
         )
         .define("USE_RAY_QUERY", "1"),
+        ShaderTarget::cs_entry(
+            "mega_visibility_fixed_rt",
+            "lighting/direct/lighting_direct",
+            "cs_visibility",
+        )
+        .define("FIXED_OPAQUE_SURFACES", "1")
+        .define("USE_RAY_QUERY", "1"),
+        ShaderTarget::cs_entry(
+            "mega_visibility_no_vm_rt",
+            "lighting/direct/lighting_direct",
+            "cs_visibility",
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1")
+        .define("USE_RAY_QUERY", "1"),
+        ShaderTarget::cs_entry(
+            "mega_visibility_screen_rt",
+            "lighting/direct/lighting_direct",
+            "cs_visibility",
+        )
+        .define("MEGA_SCREEN_FIRST", "1")
+        .define("USE_RAY_QUERY", "1"),
         ShaderTarget::cs_entry("lighting_rt", "lighting/direct/lighting_direct", "cs_main")
             .define("USE_RAY_QUERY", "1"),
+        ShaderTarget::cs_entry("gi_bin_count", "lighting/gi/gi_bin_rays", "cs_bin_count"),
+        ShaderTarget::cs_entry("gi_bin_prefix", "lighting/gi/gi_bin_rays", "cs_bin_prefix"),
+        ShaderTarget::cs_entry(
+            "gi_bin_scatter",
+            "lighting/gi/gi_bin_rays",
+            "cs_bin_scatter",
+        ),
+        ShaderTarget::cs_entry("gi_eval_far", "lighting/gi/gi_eval_far", "cs_eval_far"),
+        ShaderTarget::cs_entry(
+            "gi_trace_primary",
+            "lighting/gi/gi_trace_rays",
+            "cs_trace_primary",
+        ),
+        ShaderTarget::cs_entry(
+            "gi_trace_primary_fixed",
+            "lighting/gi/gi_trace_rays",
+            "cs_trace_primary",
+        )
+        .define("FIXED_OPAQUE_SURFACES", "1"),
+        ShaderTarget::cs_entry(
+            "gi_trace_primary_no_vm",
+            "lighting/gi/gi_trace_rays",
+            "cs_trace_primary",
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1"),
+        ShaderTarget::cs_entry(
+            "gi_trace_resume",
+            "lighting/gi/gi_trace_rays",
+            "cs_trace_resume",
+        ),
+        ShaderTarget::cs_entry(
+            "gi_trace_resume_fixed",
+            "lighting/gi/gi_trace_rays",
+            "cs_trace_resume",
+        )
+        .define("FIXED_OPAQUE_SURFACES", "1"),
+        ShaderTarget::cs_entry(
+            "gi_trace_resume_no_vm",
+            "lighting/gi/gi_trace_rays",
+            "cs_trace_resume",
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1"),
+        ShaderTarget::cs_entry(
+            "gi_trace_bounce",
+            "lighting/gi/gi_trace_rays",
+            "cs_trace_bounce",
+        ),
+        ShaderTarget::cs_entry(
+            "gi_trace_bounce_fixed",
+            "lighting/gi/gi_trace_rays",
+            "cs_trace_bounce",
+        )
+        .define("FIXED_OPAQUE_SURFACES", "1"),
+        ShaderTarget::cs_entry(
+            "gi_trace_bounce_no_vm",
+            "lighting/gi/gi_trace_rays",
+            "cs_trace_bounce",
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1"),
+        ShaderTarget::cs_entry(
+            "gi_decode_hits",
+            "lighting/gi/gi_decode_hits",
+            "cs_decode_hits",
+        ),
+        ShaderTarget::cs_entry(
+            "gi_decode_hits_no_vm",
+            "lighting/gi/gi_decode_hits",
+            "cs_decode_hits",
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1"),
         ShaderTarget::cs_entry("gi_rt", "lighting/gi/gi", "cs_trace")
             .define("USE_RAY_QUERY", "1")
             .define("RAY_NO_SHADOW_RAY", "1")

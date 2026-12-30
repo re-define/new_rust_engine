@@ -123,7 +123,7 @@ float3 capsuleVector(float3 center,float3 axis,float radius,float halfLength,flo
     return closest+radial*(radius*rsqrt(max(off2,1e-12)));
 }
 
-float3 sampleEmitter(GpuLight light,float3 p,float2 u,out float radius) {
+float3 sampleNonTubeEmitter(GpuLight light,float3 p,float2 u,out float radius) {
     uint kind=uint(light.dir_and_type.w+0.5);
     float3 center=light.pos_and_range.xyz-p;
     float3 axis=light.dir_and_type.xyz;
@@ -140,9 +140,17 @@ float3 sampleEmitter(GpuLight light,float3 p,float2 u,out float radius) {
         float2 xy=sampleRectangle(angularBounds(local.xy,halfSize,local.z),u);
         return mul(float3(xy,local.z),basis);
     }
+    return sampleSphereVector(center,radius,u);
+}
+
+float3 sampleEmitter(GpuLight light,float3 p,float2 u,out float radius) {
+    uint kind=uint(light.dir_and_type.w+0.5);
     if(kind==5u && light.shape_params.y>0) {
+        float3 center=light.pos_and_range.xyz-p;
+        float3 axis=light.dir_and_type.xyz;
+        radius=max(light.shape_params.x,0);
         return capsuleVector(center,axis,radius,0.5*light.shape_params.y,u);
     }
-    return sampleSphereVector(center,radius,u);
+    return sampleNonTubeEmitter(light,p,u,radius);
 }
 #endif

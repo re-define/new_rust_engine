@@ -334,7 +334,7 @@ impl RenderSystem for VisibilityStage {
             Prefix(p) => ctx.prefix(p)?,
             ScatterSoft(p) => ctx.scatter(p, false)?,
             ScatterHardware(p) => ctx.scatter(p, true)?,
-            Hardware(p) => raster::hardware(env, ctx.gpu, &ctx.pipes, bb.depth_reverse_z, p)?,
+            Hardware(p) => ctx.hardware(bb.depth_reverse_z, p)?,
             SoftTriangles(p) => ctx.software(p, false)?,
             SoftBricks(p) => ctx.software(p, true)?,
             TessClusters(p) => ctx.tess_clusters(p)?,

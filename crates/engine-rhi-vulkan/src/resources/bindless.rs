@@ -3,7 +3,7 @@ use crate::convert::{
 };
 use crate::device::VulkanDevice;
 use anyhow::Result;
-use ash::vk;
+use ash::vk::{self, TaggedStructure as _};
 use engine_rhi::{DescriptorSetHandle, ImageLayout, ImageViewHandle, PipelineLayoutHandle};
 use std::sync::{
     Arc, Mutex,
@@ -197,7 +197,7 @@ impl BindlessHeap {
         let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
             .bindings(&bindings)
             .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
-            .push_next(&mut ext_flags);
+            .push(&mut ext_flags);
         let set_layout = unsafe {
             device
                 .device

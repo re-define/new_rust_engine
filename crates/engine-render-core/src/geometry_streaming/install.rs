@@ -19,6 +19,22 @@ fn upload_cost(payload: &[u8], fixup: &FixupChunk) -> u64 {
     payload.len() as u64 + 16 + patch_cost(fixup)
 }
 
+struct StreamUploadBudget {
+    available: u64,
+    timeline: u64,
+    completed: u64,
+    budgets: PageBudgets,
+    installed: usize,
+    pinned_installed: usize,
+    max_pinned_per_frame: usize,
+}
+
+enum StreamInstallOutcome {
+    Installed,
+    Defer,
+    Discard,
+}
+
 impl GeometryStreamingSystem {
     fn protect_pending_parents(&mut self) {
         self.pending_parents.clear();
@@ -53,13 +69,7 @@ impl GeometryStreamingSystem {
                 .is_some_and(|p| {
                     let pinned = self.assets[p.runtime_asset_id as usize]
                         .as_ref()
-                        .is_some_and(|a| {
-                            p.resource_page_idx
-                                .checked_sub(a.num_root_pages)
-                                .and_then(|i| a.pinned_ray_pages.get(i as usize))
-                                .copied()
-                                .unwrap_or(false)
-                        });
+                        .is_some_and(|a| a.is_pinned_ray_page(p.resource_page_idx));
                     !pinned
                         && p.child_resident_count == 0
                         && !self.pending_parents.contains(&slot)
@@ -134,10 +144,134 @@ impl GeometryStreamingSystem {
         }
     }
 
+    fn try_install_stream_page(
+        &mut self,
+        ready: &mut ReadyStreamingPage,
+        state: &mut StreamUploadBudget,
+        writes: &mut PageWrites,
+    ) -> Result<StreamInstallOutcome> {
+        let aid = ready.runtime_asset_id as usize;
+        let page = ready.resource_page_idx;
+        let can_grow = self.can_grow_stream_pool();
+        let free_empty = self.free_stream_slots.is_empty();
+        let asset = self.assets[aid].as_mut().unwrap();
+        let i = (page - asset.num_root_pages) as usize;
+        let pinned_ray = asset.is_pinned_ray_page(page);
+        let priority = if pinned_ray {
+            u16::MAX
+        } else {
+            asset.stream_priority[i]
+        };
+        let expired = !pinned_ray
+            && self
+                .frame_counter
+                .saturating_sub(asset.stream_last_request_frame[i])
+                > Self::PENDING_PAGE_MAX_AGE_FRAMES;
+        // If a previously visible parent is now useful only to a
+        // prefetch, downgrade it together with the rest of that chain.
+        let speculative = !pinned_ray && (priority == Self::PREFETCH_PRIORITY || expired);
+        // A visible request can take the last slot while speculative IO
+        // is running. Check again before reaching the eviction path.
+        if asset.stream_to_phys[i].is_some()
+            || (speculative && free_empty && !can_grow)
+            || (expired && !asset.hints.still_needed(i))
+            // A failed or cancelled read must not pin already decoded
+            // descendants forever. Real feedback can reissue the chain.
+            || (!pinned_ray && asset.orphaned(page))
+        {
+            if let Some(receipt) = &ready.receipt {
+                receipt.finish("PageDiscard", self.frame_id)
+            }
+            asset.stream_pending_io[i] = false;
+            return Ok(StreamInstallOutcome::Discard);
+        }
+        let shadow_only = !pinned_ray && !speculative && priority < Self::MAIN_PRIORITY;
+        let cost = upload_cost(&ready.payload, &ready.fixup);
+        if !self.pending_root_uploads.is_empty()
+            || (!pinned_ray && state.installed >= state.budgets.geometry_installs)
+            || (pinned_ray && state.pinned_installed >= state.max_pinned_per_frame)
+            || (shadow_only
+                && self.stats.shadow_installs as usize >= state.budgets.shadow_geometry_installs)
+            || cost > state.available
+            || asset.parent_slots(page).any(|slot| slot.is_none())
+        {
+            return Ok(StreamInstallOutcome::Defer);
+        }
+        let Some((slot, eviction)) =
+            self.acquire_slot(state.completed, state.available - cost, writes)?
+        else {
+            return Ok(StreamInstallOutcome::Defer);
+        };
+        state.available -= cost + eviction;
+        if let Some(receipt) = &ready.receipt {
+            receipt.trace().mark(
+                "IO",
+                "PageInstalled",
+                &[
+                    ("consumer_frame", self.frame_id),
+                    ("timeline", state.timeline),
+                ],
+            );
+        }
+        let mut payload = std::mem::take(&mut ready.payload);
+        let flags = PageFlags::prepare(&mut payload, ready.runtime_asset_id);
+        writes.upload(Slot::Stream(slot), payload);
+
+        // All previously resident parents are protected by pending_parents.
+        // A parent installed this tick cannot retire in the same submission.
+        let asset = self.assets[aid].as_mut().unwrap();
+        for parent in asset.parent_slots(page).flatten() {
+            self.resident_stream[parent as usize]
+                .as_mut()
+                .unwrap()
+                .child_resident_count += 1;
+        }
+        asset.stream_to_phys[i] = Some(slot);
+        asset.stream_pending_io[i] = false;
+        let mut fixup = std::mem::take(&mut ready.fixup);
+        writes.update_cut(
+            asset,
+            &mut self.resident_stream,
+            &mut fixup,
+            Some(Slot::Stream(slot)),
+        );
+        let lod_level = asset.page_states[page as usize].lod_level;
+        let cluster_count = asset.page_states[page as usize].cluster_count;
+        asset.resident_clusters = asset.resident_clusters.saturating_add(cluster_count);
+        self.resident_stream[slot as usize] = Some(ResidentStreamingPage {
+            runtime_asset_id: ready.runtime_asset_id,
+            resource_page_idx: page,
+            lod_level,
+            last_used_timeline: state.timeline,
+            child_resident_count: 0,
+            fixup,
+            flags,
+        });
+        self.lru.touch(slot, lod_level.into(), None, state.timeline);
+        self.revisions[aid] = self.revisions[aid].wrapping_add(1);
+        let has_skin = asset.has_skin_stream;
+        self.push_clas_event(PageClasEvent::Installed {
+            is_root: false,
+            phys_slot: slot,
+            cluster_base: 0,
+            cluster_count,
+            has_skin,
+        });
+        if pinned_ray {
+            state.pinned_installed += 1;
+        } else {
+            state.installed += 1;
+        }
+        self.stats.shadow_installs += u32::from(shadow_only);
+        self.stats.pages_uploaded_this_frame += 1;
+        self.stats.total_pages_streamed_in += 1;
+        Ok(StreamInstallOutcome::Installed)
+    }
+
     fn upload_streams(
         &mut self,
         writes: &mut PageWrites,
-        mut available: u64,
+        available: u64,
         timeline: u64,
         completed: u64,
         budgets: PageBudgets,
@@ -152,139 +286,31 @@ impl GeometryStreamingSystem {
                 r.resource_page_idx,
             )
         });
-        let mut installed = 0;
-        let mut pinned_installed = 0;
-        let max_pinned_per_frame = budgets.geometry_installs.max(32);
-        let mut install_err = None;
-        // Retain only still-requested pages awaiting a parent, a slot or budget.
-        incoming.retain_mut(|ready| {
-            if install_err.is_some() {
-                return true;
-            }
-            let aid = ready.runtime_asset_id as usize;
-            let page = ready.resource_page_idx;
-            let can_grow = self.stats.stream_pages_capacity < self.max_stream_pages
-                && self.stream_banks.len() < GEOM_STREAM_BANKS;
-            let asset = self.assets[aid].as_mut().unwrap();
-            let i = (page - asset.num_root_pages) as usize;
-            let pinned_ray = asset.pinned_ray_pages.get(i).copied().unwrap_or(false);
-            let priority = if pinned_ray {
-                u16::MAX
-            } else {
-                asset.stream_priority[i]
-            };
-            let expired = !pinned_ray
-                && self
-                    .frame_counter
-                    .saturating_sub(asset.stream_last_request_frame[i])
-                    > Self::PENDING_PAGE_MAX_AGE_FRAMES;
-            // If a previously visible parent is now useful only to a
-            // prefetch, downgrade it together with the rest of that chain.
-            let speculative = !pinned_ray && (priority == Self::PREFETCH_PRIORITY || expired);
-            // A visible request can take the last slot while speculative IO
-            // is running. Check again before reaching the eviction path.
-            if asset.stream_to_phys[i].is_some()
-                || (speculative && self.free_stream_slots.is_empty() && !can_grow)
-                || (expired && !asset.hints.still_needed(i))
-                // A failed or cancelled read must not pin already decoded
-                // descendants forever. Real feedback can reissue the chain.
-                || (!pinned_ray && asset.orphaned(page))
-            {
-                if let Some(receipt) = &ready.receipt {
-                    receipt.finish("PageDiscard", self.frame_id)
+        let mut state = StreamUploadBudget {
+            available,
+            timeline,
+            completed,
+            budgets,
+            installed: 0,
+            pinned_installed: 0,
+            max_pinned_per_frame: budgets.geometry_installs.max(32),
+        };
+        // Retain only still-requested pages awaiting a parent, a slot, or budget.
+        let mut remaining = Vec::with_capacity(incoming.len());
+        let mut iter = incoming.into_iter();
+        while let Some(mut ready) = iter.next() {
+            match self.try_install_stream_page(&mut ready, &mut state, writes) {
+                Ok(StreamInstallOutcome::Installed | StreamInstallOutcome::Discard) => {}
+                Ok(StreamInstallOutcome::Defer) => remaining.push(ready),
+                Err(err) => {
+                    remaining.push(ready);
+                    remaining.extend(iter);
+                    self.ready_stream_pages = remaining;
+                    return Err(err);
                 }
-                asset.stream_pending_io[i] = false;
-                return false;
             }
-            let shadow_only = !pinned_ray && !speculative && priority < Self::MAIN_PRIORITY;
-            let cost = upload_cost(&ready.payload, &ready.fixup);
-            if !self.pending_root_uploads.is_empty()
-                || (!pinned_ray && installed >= budgets.geometry_installs)
-                || (pinned_ray && pinned_installed >= max_pinned_per_frame)
-                || (shadow_only
-                    && self.stats.shadow_installs as usize >= budgets.shadow_geometry_installs)
-                || cost > available
-                || asset.parent_slots(page).any(|slot| slot.is_none())
-            {
-                return true;
-            }
-            let Some((slot, eviction)) =
-                (match self.acquire_slot(completed, available - cost, writes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        install_err = Some(e);
-                        return true;
-                    }
-                })
-            else {
-                return true;
-            };
-            available -= cost + eviction;
-            if let Some(receipt) = &ready.receipt {
-                receipt.trace().mark(
-                    "IO",
-                    "PageInstalled",
-                    &[("consumer_frame", self.frame_id), ("timeline", timeline)],
-                );
-            }
-            let mut payload = std::mem::take(&mut ready.payload);
-            let flags = PageFlags::prepare(&mut payload, ready.runtime_asset_id);
-            writes.upload(Slot::Stream(slot), payload);
-
-            // All previously resident parents are protected by pending_parents.
-            // A parent installed this tick cannot retire in the same submission.
-            let asset = self.assets[aid].as_mut().unwrap();
-            for parent in asset.parent_slots(page).flatten() {
-                self.resident_stream[parent as usize]
-                    .as_mut()
-                    .unwrap()
-                    .child_resident_count += 1;
-            }
-            asset.stream_to_phys[i] = Some(slot);
-            asset.stream_pending_io[i] = false;
-            let mut fixup = std::mem::take(&mut ready.fixup);
-            writes.update_cut(
-                asset,
-                &mut self.resident_stream,
-                &mut fixup,
-                Some(Slot::Stream(slot)),
-            );
-            let lod_level = asset.page_states[page as usize].lod_level;
-            let cluster_count = asset.page_states[page as usize].cluster_count;
-            asset.resident_clusters = asset.resident_clusters.saturating_add(cluster_count);
-            self.resident_stream[slot as usize] = Some(ResidentStreamingPage {
-                runtime_asset_id: ready.runtime_asset_id,
-                resource_page_idx: page,
-                lod_level,
-                last_used_timeline: timeline,
-                child_resident_count: 0,
-                fixup,
-                flags,
-            });
-            self.lru.touch(slot, lod_level.into(), None, timeline);
-            self.revisions[aid] = self.revisions[aid].wrapping_add(1);
-            let has_skin = asset.has_skin_stream;
-            self.push_clas_event(PageClasEvent::Installed {
-                is_root: false,
-                phys_slot: slot,
-                cluster_base: 0,
-                cluster_count,
-                has_skin,
-            });
-            if pinned_ray {
-                pinned_installed += 1;
-            } else {
-                installed += 1;
-            }
-            self.stats.shadow_installs += u32::from(shadow_only);
-            self.stats.pages_uploaded_this_frame += 1;
-            self.stats.total_pages_streamed_in += 1;
-            false
-        });
-        self.ready_stream_pages = incoming;
-        if let Some(err) = install_err {
-            return Err(err);
         }
+        self.ready_stream_pages = remaining;
         Ok(())
     }
 
@@ -298,12 +324,7 @@ impl GeometryStreamingSystem {
     ) -> Result<Vec<StagingCopyCmd>> {
         self.poll_reads();
         self.protect_pending_parents();
-        let banks = std::array::from_fn(|i| {
-            self.root_banks
-                .get(i)
-                .map_or(engine_rhi::BufferHandle::null(), |b| b.handle)
-        });
-        let mut writes = PageWrites::new(banks, self.stream_bank_handles());
+        let mut writes = PageWrites::new(self.root_bank_handle_array(), self.stream_bank_handles());
         // Always reserve 8 MiB headroom in production staging rings (>= 16 MiB) for the
         // concurrent in-flight frame's mandatory skin matrices, dirty patches, and scene tables.
         let staging_reserve = if staging.capacity >= (16 * 1024 * 1024) {
@@ -319,8 +340,7 @@ impl GeometryStreamingSystem {
         let copies = self.stage_page_batch(writes, staging, cur_tl, deletions)?;
         let stream_res = self.lru.len() as u32;
         self.stats.stream_pages_resident = stream_res;
-        self.stats.io_pending =
-            self.streamer.in_flight_count() as u32 + (self.ready_stream_pages.len() as u32);
+        self.stats.io_pending = self.pending_stream_count() as u32;
         self.stats.resident_vram_bytes = (self.stats.root_pages_resident as u64)
             * (ROOT_PAGE_BYTES as u64)
             + (stream_res as u64) * (STREAMING_PAGE_BYTES as u64);

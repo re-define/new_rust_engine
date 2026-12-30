@@ -159,29 +159,36 @@ void cs_place(uint3 id:SV_DispatchThreadID) {
     float3 random=pcg16(worldDimension(id.xy,frame,0,WORLD_SEED_LOBE));
     float3 dir=0,n=0;
     if(valid)dir=unpackDirection16(packDirection16(seedDirection(cam,from,px,random,n)));
-    bool terminal=false;
-    [loop] for(uint i=0;i<WC_BOUNCES;i++) {
-        WorldVertex v=(WorldVertex)0;
-        if(valid) {
-            float3 origin=worldRayOrigin(from.p,n,dir,i==0);
-            float3 direct;
-            bool screen;
-            Surface hit;
-            valid=queryWorldSurface(cam,origin,dir,hit,screen,direct);
-            if(valid) {
-                v=observeVertex(cam,hit,screen,direct,terminal);
-                valid=!terminal;
-                // Roulette chooses material evaluation versus a final
-                // cached ray. Both branches trace the continuation.
-                terminal=i+2u>=WC_BOUNCES || pcg16(worldDimension(id.xy,frame,i,WORLD_CONTINUE)).x>=0.5;
-                n=hit.ng;
-                float2 u=pcg16(worldDimension(id.xy,frame,i,WORLD_DIRECTION)).xy;
-                dir=cosineConcentric(n,u);
-                from=hit;
-            } else v.outgoingDirect=packRadiance(direct);
+    // Unrolled 2-bounce path: Bounce 0 is always non-terminal (WC_BOUNCES == 2), Bounce 1 is
+    // always terminal (eliminating dead WORLD_CONTINUE RNG, dead cosineConcentric, and dead
+    // reserveWorldSlot on Bounce 1).
+    static_assert(WC_BOUNCES == 2u, "unrolled WorldCache bounce trace assumes WC_BOUNCES == 2");
+    WorldVertex v0 = (WorldVertex)0;
+    WorldVertex v1 = (WorldVertex)0;
+    if (valid) {
+        float3 origin0 = worldRayOrigin(from.p, n, dir, true);
+        float3 direct0;
+        bool screen0;
+        Surface hit0;
+        if (queryWorldSurface(cam, origin0, dir, hit0, screen0, direct0)) {
+            v0 = observeVertex(cam, hit0, screen0, direct0, false);
+            float2 u0 = pcg16(worldDimension(id.xy, frame, 0u, WORLD_DIRECTION)).xy;
+            float3 dir1 = cosineConcentric(hit0.ng, u0);
+            float3 origin1 = worldRayOrigin(hit0.p, hit0.ng, dir1, false);
+            float3 direct1;
+            bool screen1;
+            Surface hit1;
+            if (queryWorldSurface(cam, origin1, dir1, hit1, screen1, direct1)) {
+                v1 = observeVertex(cam, hit1, screen1, direct1, true);
+            } else {
+                v1.outgoingDirect = packRadiance(direct1);
+            }
+        } else {
+            v0.outgoingDirect = packRadiance(direct0);
         }
-        vertices[i]=v;
     }
+    vertices[0] = v0;
+    vertices[1] = v1;
 }
 
 [shader("compute")]

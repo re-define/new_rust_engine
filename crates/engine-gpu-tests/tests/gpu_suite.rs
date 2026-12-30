@@ -67,6 +67,40 @@ mod gpu_suite {
         }
     }
 
+    /// Advance `frames` warmup ticks on a fixed camera, reading back only the final frame.
+    pub(crate) fn step_warmup(
+        engine: &mut engine_runtime::EngineRuntime,
+        cam: &engine_render_core::CameraSnapshot,
+        phase: &str,
+        frames: usize,
+    ) -> Result<engine_runtime::FrameOutcome> {
+        assert!(frames > 0, "step_warmup requires at least one frame");
+        for _ in 1..frames {
+            engine.step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?;
+        }
+        engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)
+    }
+
+    /// Despawn and drain a list of temporary test entities.
+    pub(crate) fn despawn_all(
+        world: &mut engine_world::World,
+        ids: &mut Vec<engine_core::EntityId>,
+    ) {
+        for id in ids.drain(..) {
+            world.despawn(id);
+        }
+    }
+
+    /// Return whether a named RDG pass executed (was not skipped) in a captured GPU graph.
+    pub(crate) fn pass_ran(nodes: &[engine_core::system_graph::GraphNode], name: &str) -> bool {
+        nodes.iter().any(|p| p.name == name && !p.skipped)
+    }
+
+    /// Return whether an RDG node declared a read whose resource label starts with `prefix`.
+    pub(crate) fn node_reads(node: &engine_core::system_graph::GraphNode, prefix: &str) -> bool {
+        node.reads.iter().any(|s| s.starts_with(prefix))
+    }
+
     mod afterlight_world;
     mod blocks;
     mod continuity;

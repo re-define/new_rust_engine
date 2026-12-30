@@ -107,11 +107,11 @@ BrickDepthOut fs_main(BrickFragIn inp) {
     float hit_depth = dot(inp.depth_row, hit_grid) / hit_w;
     if (!(hit_depth > 0.0 && hit_depth <= 1.0)) discard;
 
-    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    if (pixel.x < cam.screen_and_counts.x && pixel.y < cam.screen_and_counts.y) {
+    uint2 scr = ((GpuCamera*)pc.camera_bda)->screen_and_counts.xy;
+    if (pixel.x < scr.x && pixel.y < scr.y) {
         uint vis_id = inp.rev_occ_bounds_vis.w | (hit_bit & 63u);
         uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
-        writeBrickHit(cam, vis64, pixel.y * cam.screen_and_counts.x + pixel.x,
+        writeBrickHit(pc.camera_bda, vis64, pixel.y * scr.x + pixel.x,
                       (uint4*)pc.visible_bricks_bda, hit_depth, vis_id);
     }
 

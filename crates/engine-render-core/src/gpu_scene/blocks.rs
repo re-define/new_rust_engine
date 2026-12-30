@@ -179,18 +179,30 @@ impl Blocks {
     }
 
     #[inline]
+    fn table_index(page_id: u32) -> (bool, usize) {
+        let fast_geo = (page_id & FAST_GEO_PAGE_BIT) != 0;
+        let id = if fast_geo {
+            page_id & !FAST_GEO_PAGE_BIT
+        } else {
+            page_id
+        };
+        (fast_geo, id as usize)
+    }
+
+    #[inline]
     pub(super) fn lookup_cached(
         &self,
         page: &Arc<StaticPage>,
         mesh_edits: u64,
         surface_edits: u32,
     ) -> Option<(MeshDrawInfo, u32, bool, bool)> {
-        let slot = if (page.id & FAST_GEO_PAGE_BIT) != 0 {
-            let id = (page.id & !FAST_GEO_PAGE_BIT) as usize;
-            self.fast_geo_lookup.get(id).copied().unwrap_or(ABSENT)
+        let (fast_geo, id) = Self::table_index(page.id);
+        let table = if fast_geo {
+            &self.fast_geo_lookup
         } else {
-            self.lookup.get(page.id as usize).copied().unwrap_or(ABSENT)
+            &self.lookup
         };
+        let slot = table.get(id).copied().unwrap_or(ABSENT);
         if slot == ABSENT {
             return None;
         }
@@ -208,29 +220,27 @@ impl Blocks {
 
     #[inline]
     fn slot_mut(&mut self, page_id: u32) -> &mut u32 {
-        if (page_id & FAST_GEO_PAGE_BIT) != 0 {
-            let id = (page_id & !FAST_GEO_PAGE_BIT) as usize;
-            if id >= self.fast_geo_lookup.len() {
-                self.fast_geo_lookup.resize(id + 1, ABSENT);
-            }
-            &mut self.fast_geo_lookup[id]
+        let (fast_geo, id) = Self::table_index(page_id);
+        let table = if fast_geo {
+            &mut self.fast_geo_lookup
         } else {
-            let id = page_id as usize;
-            if id >= self.lookup.len() {
-                self.lookup.resize(id + 1, ABSENT);
-            }
-            &mut self.lookup[id]
+            &mut self.lookup
+        };
+        if id >= table.len() {
+            table.resize(id + 1, ABSENT);
         }
+        &mut table[id]
     }
 
     #[inline]
     fn set_slot(&mut self, page_id: u32, value: u32) {
-        if (page_id & FAST_GEO_PAGE_BIT) != 0 {
-            let id = (page_id & !FAST_GEO_PAGE_BIT) as usize;
-            self.fast_geo_lookup[id] = value;
+        let (fast_geo, id) = Self::table_index(page_id);
+        let table = if fast_geo {
+            &mut self.fast_geo_lookup
         } else {
-            self.lookup[page_id as usize] = value;
-        }
+            &mut self.lookup
+        };
+        table[id] = value;
     }
 
     fn coalesce_and_trim_free(&mut self) {
@@ -446,13 +456,30 @@ pub(super) fn sync(
         let invalid = resident.previous.map_or(!binding.paired, |old| {
             old.revision != binding.revision || old.material != binding.material
         });
-        if !moved && !force && !resident.clear_motion_flag && resident.previous == Some(binding) {
+        if !moved && !force && resident.previous == Some(binding) {
             if binding.dag {
                 for run in &resident.ranges {
                     cache.dag.reuse(run.clone());
                 }
             }
-            stats.reused_rows += page.rows.len() as u32;
+            if resident.clear_motion_flag {
+                // Only `INST_FLAG_MOTION_INVALID` clears on the frame after arrival; all other
+                // fields (transforms, bounds, material, DAG key) are unchanged.
+                for dst in resident.ranges.iter().cloned().flatten() {
+                    let prev = &mut cache.previous[dst];
+                    let cleared = prev.flags_and_skin & !INST_FLAG_MOTION_INVALID;
+                    if prev.flags_and_skin != cleared {
+                        prev.flags_and_skin = cleared;
+                        cache
+                            .patch_tracker
+                            .push(&mut cache.patches, dst as u32, *prev);
+                        stats.patched_rows += 1;
+                    }
+                }
+                resident.clear_motion_flag = false;
+            } else {
+                stats.reused_rows += page.rows.len() as u32;
+            }
             continue;
         }
         let delta = page.origin - origin;

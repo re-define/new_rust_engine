@@ -212,7 +212,6 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
 }
 
 void shadeTransmissionPixel(GpuCamera cam, uint2 px) {
-    float4 base=loadLighting(px);
     float rough,alpha;
     bool brick;
     Boundary entry=(Boundary)0;
@@ -224,11 +223,16 @@ void shadeTransmissionPixel(GpuCamera cam, uint2 px) {
             uint shading;
             unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(px,0)),color,shading,entry.metal);
             float3 light=transmitted(cam,entry,normalize(entry.p),rough);
+            float4 base=loadLighting(px);
             if(all(isfinite(light))) base.rgb=clamp(base.rgb+light,0.0,65504.0);
             base.a=max(base.a,1.0+m.medium.x*(1-entry.metal));
+            gStorageImages[pc.output][px]=base;
+            return;
         }
     }
-    gStorageImages[pc.output][px]=base;
+    if(pc.lighting != 0xFFFFFFFFu) {
+        gStorageImages[pc.output][px]=loadLighting(px);
+    }
 }
 
 [shader("compute")]

@@ -224,9 +224,11 @@ fn p2_multilayer_subresource_byte_range_and_clobber_poisoning() {
 }
 
 #[test]
-fn disjoint_intervals_reuse_byte_zero() {
+fn transient_interval_packing_respects_overlap_external_memory_types_and_dual_pipe() {
     use crate::transient::*;
-    let specs = [
+
+    // Disjoint intervals reuse byte zero.
+    let res = pack_transient_intervals(&[
         IntervalPackSpec {
             size: 8 * 1024 * 1024,
             alignment: 65536,
@@ -245,20 +247,16 @@ fn disjoint_intervals_reuse_byte_zero() {
             memory_type_bits: 0b1111,
             interval: TransientInterval::new(11, 12, true),
         },
-    ];
-    let res = pack_transient_intervals(&specs);
+    ]);
     assert_eq!(res.heap_sizes.len(), 1);
     assert_eq!(res.physical_bytes, 8 * 1024 * 1024);
     assert_eq!(res.saved_bytes(), 12 * 1024 * 1024);
     assert_eq!(res.placements[0].byte_start, 0);
     assert_eq!(res.placements[1].byte_start, 0);
     assert_eq!(res.placements[2].byte_start, 0);
-}
 
-#[test]
-fn overlapping_intervals_receive_disjoint_aligned_offsets() {
-    use crate::transient::*;
-    let specs = [
+    // Overlapping intervals receive disjoint aligned offsets; non-overlapping reuse.
+    let res = pack_transient_intervals(&[
         IntervalPackSpec {
             size: 100_000,
             alignment: 65536,
@@ -277,8 +275,7 @@ fn overlapping_intervals_receive_disjoint_aligned_offsets() {
             memory_type_bits: 0b0010,
             interval: TransientInterval::new(11, 14, false),
         },
-    ];
-    let res = pack_transient_intervals(&specs);
+    ]);
     assert_eq!(res.heap_sizes.len(), 1);
     assert_eq!(res.placements[1].byte_start, 0);
     assert_eq!(res.placements[0].byte_start, 262_144);
@@ -293,12 +290,9 @@ fn overlapping_intervals_receive_disjoint_aligned_offsets() {
             .as_rdg_region()
             .overlaps(res.placements[1].as_rdg_region())
     );
-}
 
-#[test]
-fn external_output_cannot_be_overwritten_by_later_target() {
-    use crate::transient::*;
-    let specs = [
+    // External output cannot be overwritten by a later target.
+    let res = pack_transient_intervals(&[
         IntervalPackSpec {
             size: 1024,
             alignment: 256,
@@ -311,20 +305,16 @@ fn external_output_cannot_be_overwritten_by_later_target() {
             memory_type_bits: 1,
             interval: TransientInterval::new(7, 8, false),
         },
-    ];
-    let res = pack_transient_intervals(&specs);
+    ]);
     assert!(
         !res.placements[0]
             .as_rdg_region()
             .overlaps(res.placements[1].as_rdg_region()),
         "later target must not alias external output"
     );
-}
 
-#[test]
-fn incompatible_memory_types_split_into_separate_heaps() {
-    use crate::transient::*;
-    let specs = [
+    // Incompatible memory types split into separate heaps.
+    let res = pack_transient_intervals(&[
         IntervalPackSpec {
             size: 4096,
             alignment: 256,
@@ -337,16 +327,12 @@ fn incompatible_memory_types_split_into_separate_heaps() {
             memory_type_bits: 0b0010,
             interval: TransientInterval::new(2, 3, false),
         },
-    ];
-    let res = pack_transient_intervals(&specs);
+    ]);
     assert_eq!(res.heap_sizes.len(), 2);
     assert_ne!(res.placements[0].heap_id, res.placements[1].heap_id);
-}
 
-#[test]
-fn dual_pipe_async_range_blocks_unsafe_overlap_and_allows_post_join_reuse() {
-    use crate::transient::*;
-    let specs = [
+    // Dual-pipe async range blocks unsafe concurrent overlap and allows post-join reuse.
+    let res = pack_transient_intervals(&[
         IntervalPackSpec {
             size: 65536,
             alignment: 4096,
@@ -365,8 +351,7 @@ fn dual_pipe_async_range_blocks_unsafe_overlap_and_allows_post_join_reuse() {
             memory_type_bits: 1,
             interval: TransientInterval::new(9, 12, false),
         },
-    ];
-    let res = pack_transient_intervals(&specs);
+    ]);
     assert!(
         !res.placements[0]
             .as_rdg_region()

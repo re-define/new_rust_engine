@@ -550,7 +550,7 @@ impl Default for RdgDebugConfig {
             enable_transfer_queue: true,
             enable_render_pass_merge: true,
             enable_split_barriers: true,
-            enable_parallel_record: true,
+            enable_parallel_record: false,
         }
     }
 }

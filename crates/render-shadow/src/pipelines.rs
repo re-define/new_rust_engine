@@ -1,12 +1,13 @@
 //! Crate-local shaders and lazily compiled pipelines for `render-shadow`.
-//! Split into standalone `RayShadowPipeline` (1 compute shader) and lazy `VsmPipelines`
-//! (19 VSM shader targets) so hardware ray-traced shadow mode compiles zero unused VSM pipelines.
+//! Split into standalone `RayShadowPipeline` (3 compute variants) and lazy `VsmPipelines`
+//! (21 VSM shader targets) so hardware ray-traced shadow mode compiles zero unused VSM pipelines.
 
 use anyhow::{Context, Result};
 use engine_render_core::RenderContext;
 use engine_rhi::{
     Format, PipelineHandle,
     RasterSource::{Mesh, Vertex},
+    RhiPipelineBuilder,
 };
 use std::sync::Arc;
 
@@ -18,7 +19,74 @@ engine_render_core::define_compute_pipelines! {
     pub(crate) struct RayShadowPipeline {
         compute {
             ray_shadow => shaders::RAY_SHADOW_COMP,
+            ray_shadow_fixed => shaders::RAY_SHADOW_FIXED_COMP,
+            ray_shadow_no_vm => shaders::RAY_SHADOW_NO_VM_COMP,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CutoutPair {
+    full: PipelineHandle,
+    no_vm: PipelineHandle,
+}
+
+impl CutoutPair {
+    const NULL: Self = Self {
+        full: PipelineHandle::null(),
+        no_vm: PipelineHandle::null(),
+    };
+
+    #[inline]
+    pub(crate) fn select(self, has_interpreted_cutout: bool) -> PipelineHandle {
+        if has_interpreted_cutout {
+            self.full
+        } else {
+            self.no_vm
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ShadowPassPipelines {
+    pub indexed: CutoutPair,
+    pub tri: CutoutPair,
+    pub brick: PipelineHandle,
+}
+
+struct PassShaders {
+    depth_format: Format,
+    frag_full: &'static [u8],
+    frag_no_vm: &'static [u8],
+    brick_frag: &'static [u8],
+    names: [&'static str; 5],
+}
+
+impl ShadowPassPipelines {
+    fn compile(pool: &mut dyn RhiPipelineBuilder, mesh: bool, s: PassShaders) -> Result<Self> {
+        let mut build = |src, frag, name: &'static str| {
+            pool.raster(src, Some(frag), s.depth_format).context(name)
+        };
+        let indexed = CutoutPair {
+            full: build(Vertex(shaders::SHADOW_DEPTH_VERT), s.frag_full, s.names[0])?,
+            no_vm: build(Vertex(shaders::SHADOW_DEPTH_VERT), s.frag_no_vm, s.names[1])?,
+        };
+        let (tri, brick) = if mesh {
+            (
+                CutoutPair {
+                    full: build(Mesh(shaders::CLUSTER_SHADOW_MESH), s.frag_full, s.names[2])?,
+                    no_vm: build(Mesh(shaders::CLUSTER_SHADOW_MESH), s.frag_no_vm, s.names[3])?,
+                },
+                build(Mesh(shaders::BRICK_SHADOW_MESH), s.brick_frag, s.names[4])?,
+            )
+        } else {
+            (CutoutPair::NULL, PipelineHandle::null())
+        };
+        Ok(Self {
+            indexed,
+            tri,
+            brick,
+        })
     }
 }
 
@@ -35,12 +103,8 @@ pub(crate) struct VsmPipelines {
     pub vsm_allocate: PipelineHandle,
     pub vsm_populate: PipelineHandle,
     pub shadow_mask: PipelineHandle,
-    pub shadow_depth: PipelineHandle,
-    pub vsm_raster: PipelineHandle,
-    pub cluster_shadow_mesh: PipelineHandle,
-    pub brick_shadow_mesh: PipelineHandle,
-    pub vsm_tri: PipelineHandle,
-    pub vsm_brick: PipelineHandle,
+    pub far: ShadowPassPipelines,
+    pub near: ShadowPassPipelines,
 }
 
 impl VsmPipelines {
@@ -62,63 +126,43 @@ impl VsmPipelines {
                 ("shadow_mask", shaders::SHADOW_MASK_COMP),
             ];
             let h = reg.compile_compute_batch(env.workers, &programs)?;
-
             let mesh = env.gpu_scene.supports_mesh_shader();
-            let depth = Format::D32Sfloat;
-            let atlas = Format::Undefined;
-            let (
-                shadow_depth,
-                vsm_raster,
-                cluster_shadow_mesh,
-                brick_shadow_mesh,
-                vsm_tri,
-                vsm_brick,
-            ) = reg.compile_graphics_batch("render_shadow_raster", |pool| {
-                let shadow_depth = pool
-                    .raster(
-                        Vertex(shaders::SHADOW_DEPTH_VERT),
-                        Some(shaders::FAR_COVERAGE_FRAG),
-                        depth,
-                    )
-                    .context("shadow_depth")?;
-                let vsm_raster = pool
-                    .raster(
-                        Vertex(shaders::SHADOW_DEPTH_VERT),
-                        Some(shaders::VSM_RASTER_FRAG),
-                        atlas,
-                    )
-                    .context("vsm_raster")?;
-                let [csm, bsm, vt, vb] = if mesh {
-                    [
-                        pool.raster(
-                            Mesh(shaders::CLUSTER_SHADOW_MESH),
-                            Some(shaders::FAR_COVERAGE_FRAG),
-                            depth,
-                        )
-                        .context("cluster_shadow_mesh")?,
-                        pool.raster(
-                            Mesh(shaders::BRICK_SHADOW_MESH),
-                            Some(shaders::BRICK_SHADOW_FRAG),
-                            depth,
-                        )
-                        .context("brick_shadow_mesh")?,
-                        pool.raster(
-                            Mesh(shaders::CLUSTER_SHADOW_MESH),
-                            Some(shaders::VSM_RASTER_FRAG),
-                            atlas,
-                        )
-                        .context("vsm_tri")?,
-                        pool.raster(
-                            Mesh(shaders::BRICK_SHADOW_MESH),
-                            Some(shaders::VSM_BRICK_FRAG),
-                            atlas,
-                        )
-                        .context("vsm_brick")?,
-                    ]
-                } else {
-                    [PipelineHandle::null(); 4]
-                };
-                Ok((shadow_depth, vsm_raster, csm, bsm, vt, vb))
+            let (far, near) = reg.compile_graphics_batch("render_shadow_raster", |pool| {
+                let far = ShadowPassPipelines::compile(
+                    pool,
+                    mesh,
+                    PassShaders {
+                        depth_format: Format::D32Sfloat,
+                        frag_full: shaders::FAR_COVERAGE_FRAG,
+                        frag_no_vm: shaders::FAR_COVERAGE_NO_VM_FRAG,
+                        brick_frag: shaders::BRICK_SHADOW_FRAG,
+                        names: [
+                            "shadow_depth",
+                            "shadow_depth_no_vm",
+                            "cluster_shadow_mesh",
+                            "cluster_shadow_mesh_no_vm",
+                            "brick_shadow_mesh",
+                        ],
+                    },
+                )?;
+                let near = ShadowPassPipelines::compile(
+                    pool,
+                    mesh,
+                    PassShaders {
+                        depth_format: Format::Undefined,
+                        frag_full: shaders::VSM_RASTER_FRAG,
+                        frag_no_vm: shaders::VSM_RASTER_NO_VM_FRAG,
+                        brick_frag: shaders::VSM_BRICK_FRAG,
+                        names: [
+                            "vsm_raster",
+                            "vsm_raster_no_vm",
+                            "vsm_tri",
+                            "vsm_tri_no_vm",
+                            "vsm_brick",
+                        ],
+                    },
+                )?;
+                Ok((far, near))
             })?;
 
             Ok(Self {
@@ -134,12 +178,8 @@ impl VsmPipelines {
                 vsm_allocate: h[9],
                 vsm_populate: h[10],
                 shadow_mask: h[11],
-                shadow_depth,
-                vsm_raster,
-                cluster_shadow_mesh,
-                brick_shadow_mesh,
-                vsm_tri,
-                vsm_brick,
+                far,
+                near,
             })
         })
     }

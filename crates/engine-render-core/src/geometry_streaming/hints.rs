@@ -112,3 +112,83 @@ impl ViewHints {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hints_are_page_scoped_and_do_not_pin_resident_pages() {
+        let group = |page: u32, error| GpuPagedClusterGroup {
+            count_and_page: (page << 16) | 1,
+            parent_error: error,
+            ..Default::default()
+        };
+        let mut hints = ViewHints::new(
+            &[
+                group(0, f32::INFINITY),
+                group(1, 0.5),
+                group(1, 1.0),
+                group(2, 0.25),
+            ],
+            1,
+            2,
+        );
+        let mut requests = Vec::new();
+        // The two pages cross at one and four times the prefetch threshold.
+        let first = ViewHints::THRESHOLD;
+        let second = 4. * first;
+        hints.pixels_per_unit = first.next_down();
+        hints.collect(7, &[None, None], &[false; 2], &mut requests);
+        assert!(requests.is_empty());
+        for scale in [first, first.next_up(), 2. * first, second.next_down()] {
+            hints.pixels_per_unit = scale;
+            hints.collect(7, &[None, None], &[false; 2], &mut requests);
+        }
+        assert_eq!(requests, [(0, 7)]);
+        hints.pixels_per_unit = second;
+        hints.collect(7, &[None, None], &[false; 2], &mut requests);
+        assert_eq!(requests, [(0, 7), (1, 7)]);
+        hints.collect(7, &[None, None], &[false; 2], &mut requests);
+        hints.pixels_per_unit = second;
+        hints.collect(7, &[Some(0), None], &[false, true], &mut requests);
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn prefetch_error_reaches_all_ancestors_and_rejects_invalid_chains() -> Result<()> {
+        // Index zero is the pinned root. Page 4 depends on two branches sharing 1.
+        let mut hints = ViewHints::new(&[], 1, 5);
+        hints.errors = vec![0.1, 0.2, 0.3, 2.5, 0.4];
+        let mut pages = [PageStreamingState::default(); 6];
+        let deps = [0, 1, 1, 2, 3];
+        for (page, base, count) in [(1, 0, 1), (2, 1, 1), (3, 2, 1), (4, 3, 2)] {
+            pages[page].deps_start = base;
+            pages[page].deps_count = count;
+        }
+        hints.propagate(1, &pages, &deps)?;
+        assert_eq!(hints.errors, [2.5, 2.5, 2.5, 2.5, 0.4]);
+        assert!(hints.propagate(1, &pages, &deps[..4]).is_err());
+        assert!(hints.propagate(1, &pages, &[0, 1, 1, 4, 3]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_deferred_hint_cools_on_retreat_and_a_paused_hint_resumes() {
+        let mut hints = ViewHints {
+            errors: vec![1., 0.5],
+            deferred: vec![0, 1],
+            pixels_per_unit: 1.5 * ViewHints::THRESHOLD,
+            previous: 4. * ViewHints::THRESHOLD,
+        };
+        let mut requests = Vec::new();
+        hints.collect(7, &[None; 2], &[false; 2], &mut requests);
+        assert_eq!(requests, [(0, 7)]);
+        assert!(hints.deferred.is_empty());
+        hints.pixels_per_unit = 4. * ViewHints::THRESHOLD;
+        hints.pause();
+        hints.pixels_per_unit = 4. * ViewHints::THRESHOLD;
+        hints.collect(7, &[None; 2], &[true, false], &mut requests);
+        assert_eq!(requests, [(0, 7), (1, 7)]);
+    }
+}

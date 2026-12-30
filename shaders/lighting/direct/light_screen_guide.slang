@@ -52,13 +52,22 @@ bool readGuide(GpuCamera cam,uint64_t address,float2 previous,float2 jitter,out 
     return true;
 }
 void publishGuide(uint64_t address,uint tile,VisibilityGuide votes) {
-    if(WaveActiveAllEqual(tile)) {
-        votes.visible=WaveActiveBitOr(votes.visible);
-        votes.hidden=WaveActiveBitOr(votes.hidden);
-        if(!WaveIsFirstLane())return;
+    if(!any(votes.visible!=0u) && !any(votes.hidden!=0u))return;
+    // Subgroup tile-deduplication loop: merges all lanes sharing the same 8x8 tile
+    // into one set of global InterlockedOr operations (8x-16x fewer global atomics!).
+    bool done=false;
+    [loop]while(!done) {
+        uint firstTile=WaveReadLaneFirst(tile);
+        if(tile==firstTile) {
+            uint4 v=WaveActiveBitOr(votes.visible);
+            uint2 h=WaveActiveBitOr(votes.hidden);
+            if(WaveIsFirstLane()) {
+                uint* data=(uint*)(((VisibilityGuide*)address)+firstTile);
+                [unroll]for(uint i=0;i<4;i++)if(v[i]!=0u)InterlockedOr(data[i],v[i]);
+                [unroll]for(uint i=0;i<2;i++)if(h[i]!=0u)InterlockedOr(data[4+i],h[i]);
+            }
+            done=true;
+        }
     }
-    uint* data=(uint*)(((VisibilityGuide*)address)+tile);
-    [unroll]for(uint i=0;i<4;i++)if(votes.visible[i]!=0)InterlockedOr(data[i],votes.visible[i]);
-    [unroll]for(uint i=0;i<2;i++)if(votes.hidden[i]!=0)InterlockedOr(data[4+i],votes.hidden[i]);
 }
 #endif

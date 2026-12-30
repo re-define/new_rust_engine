@@ -8,7 +8,7 @@ use crate::device::has_extension;
 use crate::mega::AccelerationBuild;
 use crate::{BufferUsage, GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice};
 use anyhow::{Result, ensure};
-use ash::vk;
+use ash::vk::{self, TaggedStructure as _};
 use std::sync::Arc;
 
 /// Probe standard vendor-agnostic KHR ray tracing extensions and append them to `device_exts`.
@@ -29,8 +29,8 @@ pub(crate) fn probe_khr_ray_tracing(
     let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
     let mut query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
     let mut f = vk::PhysicalDeviceFeatures2::default()
-        .push_next(&mut accel)
-        .push_next(&mut query);
+        .push(&mut accel)
+        .push(&mut query);
     unsafe { instance.get_physical_device_features2(physical, &mut f) };
     if accel.acceleration_structure == 0 || query.ray_query == 0 {
         return false;
@@ -48,8 +48,6 @@ pub(crate) fn probe_khr_ray_tracing(
 pub struct KhrRayTracingDevice {
     pub(crate) accel: ash::khr::acceleration_structure::Device,
     pub(crate) scratch_alignment: u64,
-    pub ray_tracing_pipeline: bool,
-    pub invocation_reorder: bool,
 }
 
 impl KhrRayTracingDevice {
@@ -59,16 +57,14 @@ impl KhrRayTracingDevice {
         device: &ash::Device,
     ) -> Self {
         let mut khr = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
-        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut khr);
+        let mut props = vk::PhysicalDeviceProperties2::default().push(&mut khr);
         unsafe { instance.get_physical_device_properties2(physical, &mut props) };
         Self {
-            accel: ash::khr::acceleration_structure::Device::new(instance, device),
+            accel: ash::khr::acceleration_structure::Device::load(instance, device),
             scratch_alignment: u64::from(
                 khr.min_acceleration_structure_scratch_offset_alignment
                     .max(1),
             ),
-            ray_tracing_pipeline: false,
-            invocation_reorder: false,
         }
     }
 }
@@ -186,7 +182,7 @@ impl KhrBlasBuild {
         // AccelerationBuild::record emits the AS_BUILD read/write barrier after each call.
         unsafe {
             khr.accel
-                .cmd_build_acceleration_structures(cmd, &[info], &[&[range]]);
+                .cmd_build_acceleration_structures(cmd, &[info], &[Some(&[range])]);
         }
     }
 }
@@ -293,7 +289,7 @@ impl KhrBlasLayout {
             khr.accel.get_acceleration_structure_build_sizes(
                 vk::AccelerationStructureBuildTypeKHR::DEVICE,
                 &build_info,
-                &[indices.triangle_count],
+                Some(&[indices.triangle_count]),
                 &mut sizes,
             );
         }

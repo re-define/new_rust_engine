@@ -16,23 +16,23 @@ struct MaterialBinScatterPush {
 
 [[vk::push_constant]] ConstantBuffer<MaterialBinScatterPush> pc;
 
-groupshared uint sTileBins[8];
-
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     GpuVisFrameDesc vf = *(GpuVisFrameDesc*)pc.vis_frame_bda;
 
-    if (gtid.x < 8u) {
+    // Zero-LDS, zero-barrier 8-lane wave broadcast (1 coalesced load per 8 pixels!).
+    uint word = 0u;
+    if ((gtid.x & 7u) == 0u) {
         uint tile_idx = groupID.y * pc.tiles_x + groupID.x;
-        sTileBins[gtid.x] = ((uint*)vf.shading_mask_bda)[tile_idx * 8u + gtid.x];
+        word = ((uint*)vf.shading_mask_bda)[tile_idx * 8u + (gtid.x >> 3u)];
     }
-    GroupMemoryBarrierWithGroupSync();
+    word = WaveReadLaneAt(word, WaveGetLaneIndex() & ~7u);
 
     uint2 local_px = decodeMorton2D(gtid.x);
     uint2 px = groupID.xy * 8u + local_px;
 
-    uint bin = shadingBin((sTileBins[gtid.x >> 3u] >> ((gtid.x & 7u) * 4u)));
+    uint bin = shadingBin(word >> ((gtid.x & 7u) * 4u));
     bool has_pixel = (bin < MATERIAL_BIN_COUNT) && (px.x < pc.width) && (px.y < pc.height);
 
     GpuShadingBinMeta* meta = (GpuShadingBinMeta*)vf.mat_bin_meta_bda;

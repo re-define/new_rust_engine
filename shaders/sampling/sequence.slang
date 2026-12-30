@@ -111,4 +111,10 @@ float blueScalar(uint table,uint2 cell,uint frame) {
 float2 blueSample(uint table,uint2 cell,uint frame) {
     return (float2(blueRanks(table,cell,frame))+0.5)/256.0;
 }
+// Fetch both `.xy` (2D sample) and `.zw` (16-bit scalar) from one RGBA8 blue-noise texel load.
+void blueSampleAndScalar(uint table,uint2 cell,uint frame,out float2 sample2,out float scalar) {
+    float4 bytes=round(gTextures[table].Load(int3(noiseTile(cell,frame),0))*255.0);
+    sample2=(bytes.xy+0.5)/256.0;
+    scalar=(dot(bytes.zw,float2(256,1))+0.5)/65536.;
+}
 #endif

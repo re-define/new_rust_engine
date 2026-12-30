@@ -72,8 +72,7 @@ impl crate::RenderBlackboard {
     pub fn gbuffer_slots(&self, graph: &GpuSystemGraph) -> u32 {
         let albedo = graph.image_info(self.gbuf_albedo).sampled_slot;
         let normal = graph.image_info(self.gbuf_normal).sampled_slot;
-        debug_assert!(albedo <= 0xffff && normal <= 0xffff);
-        albedo | (normal << 16)
+        crate::pack_u16_pair(albedo, normal)
     }
 }
 
@@ -384,41 +383,37 @@ impl SkyState {
         }
         let state = Self::get(scene)?;
         let ro = ImageLayout::ShaderReadOnlyOptimal;
-        let transmittance = rdg.register_image(
-            state
-                .transmittance
-                .as_rdg_resource(state.transmittance_s, state.transmittance_u),
-            ro,
+        let mut bind = |img: &RenderImage, s: u32, u: u32, name: &'static str| {
+            let id = rdg.register_image(img.as_rdg_resource(s, u), ro);
+            rdg.name_image(id, name);
+            id
+        };
+        let transmittance = bind(
+            &state.transmittance,
+            state.transmittance_s,
+            state.transmittance_u,
+            "sky_transmittance",
         );
-        let multiscatter = rdg.register_image(
-            state
-                .multiscatter
-                .as_rdg_resource(state.multiscatter_s, state.multiscatter_u),
-            ro,
+        let multiscatter = bind(
+            &state.multiscatter,
+            state.multiscatter_s,
+            state.multiscatter_u,
+            "sky_multiscatter",
         );
-        let cloud_field = rdg.register_image(
-            state
-                .cloud_field
-                .as_rdg_resource(state.cloud_field_s, state.cloud_field_u),
-            ro,
+        let cloud_field = bind(
+            &state.cloud_field,
+            state.cloud_field_s,
+            state.cloud_field_u,
+            "cloud_field",
         );
-        let view = rdg.register_image(state.view.as_rdg_resource(state.view_s, state.view_u), ro);
-        let aerial = rdg.register_image(
-            state.aerial.as_rdg_resource(state.aerial_s, state.aerial_u),
-            ro,
+        let view = bind(&state.view, state.view_s, state.view_u, "sky_view");
+        let aerial = bind(&state.aerial, state.aerial_s, state.aerial_u, "sky_aerial");
+        let prefilter = bind(
+            &state.prefilter,
+            state.prefilter_s,
+            state.prefilter_u,
+            "sky_prefilter",
         );
-        let prefilter = rdg.register_image(
-            state
-                .prefilter
-                .as_rdg_resource(state.prefilter_s, state.prefilter_u),
-            ro,
-        );
-        rdg.name_image(transmittance, "sky_transmittance");
-        rdg.name_image(multiscatter, "sky_multiscatter");
-        rdg.name_image(cloud_field, "cloud_field");
-        rdg.name_image(view, "sky_view");
-        rdg.name_image(aerial, "sky_aerial");
-        rdg.name_image(prefilter, "sky_prefilter");
         let sky_sh_id = rdg.track_buffer(state.sky_sh_buf.handle);
         rdg.name_buffer(state.sky_sh_buf.handle, "sky_sh_buf");
         let res = SkyResources {

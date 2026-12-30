@@ -1,7 +1,8 @@
 //! One derived bound per live geometry asset. Instance rows refer to a slot
 //! on the game thread. Published snapshots contain only the computed values.
 use super::*;
-use engine_assets::NaniteAssemblyAsset;
+use engine_assets::{MeshAsset, NaniteAssemblyAsset};
+use engine_core::{AssetHandle, AssetId};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(super) enum Source {

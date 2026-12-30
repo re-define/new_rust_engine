@@ -79,78 +79,18 @@ fn finish_diagnostics(
     result
 }
 
-fn main() -> Result<()> {
-    let args = Options::parse(std::env::args().skip(1))?;
-    if matches!(args.mode, Mode::Help) {
-        println!("{}", cli::HELP);
-        return Ok(());
-    }
-    let registry = catalog()?;
-    let root = resolve_root("scenes");
-    let assets = args.assets.unwrap_or_else(|| resolve_root("assets"));
-    if matches!(args.mode, Mode::List) || (matches!(args.mode, Mode::Bake) && args.scene.is_none())
-    {
-        let scenes = registry.discover(&root)?;
-        anyhow::ensure!(
-            !scenes.is_empty(),
-            "no scene packages in {}",
-            root.display()
-        );
-        if matches!(args.mode, Mode::Bake) {
-            return bake::run_bake_dags(&assets, scenes);
-        }
-        for scene in scenes {
-            println!(
-                "{}  {}  ({} NPCs)",
-                scene.directory().display(),
-                scene.label(),
-                scene.default_npcs()
-            );
-        }
-        return Ok(());
-    }
-    let scene = open_scene(
-        &registry,
-        &root,
-        args.scene.as_deref(),
-        matches!(args.mode, Mode::QualityGate(_)),
-        args.camera.as_deref(),
-    )?;
-    let npcs = args.npcs.unwrap_or_else(|| scene.default_npcs());
-    let first = if matches!(args.mode, Mode::Benchmark(_)) {
-        engine_harness::benchmark::WARMUP_FRAMES + 1
-    } else {
-        1
-    };
-    let trace = args
-        .trace
-        .as_ref()
-        .map(|_| engine_runtime::Trace::capture(first, args.trace_stride.unwrap_or(1), 262_144))
-        .unwrap_or_default();
-    let validation = if args.validation {
-        engine_runtime::ResourceValidation::capture()
-    } else {
-        Default::default()
-    };
-    let run = packages::StudioRun {
-        validation: validation.clone(),
-        trace: trace.clone(),
-        size: args.size,
-        npcs,
-        hour: args.hour,
-        render: args.render,
-        debug_view: args.debug_view,
-        hud: args.hud,
-        overrides: args.overrides,
-        rdg: args.rdg,
-        #[cfg(feature = "ui")]
-        ui: args.ui,
-    };
-    let result = match args.mode {
+fn dispatch_mode(
+    args: Options,
+    scene: StudioScene,
+    #[cfg(feature = "ui")] root: PathBuf,
+    assets: PathBuf,
+    run: packages::StudioRun,
+) -> Result<()> {
+    match args.mode {
         Mode::Bake => bake::run_bake_dags(&assets, vec![scene]),
         Mode::CookCells(path) => {
-            let (ctx, _) = scene.build_cpu(&assets, npcs, Some(assets.join("baked_dag")))?;
-            let count = scene.cook_cells(&ctx.world, &ctx.assets, &path, npcs)?;
+            let (ctx, _) = scene.build_cpu(&assets, run.npcs, Some(assets.join("baked_dag")))?;
+            let count = scene.cook_cells(&ctx.world, &ctx.assets, &path, run.npcs)?;
             let rows = ctx
                 .world
                 .resource::<engine_world::static_scene::StaticScene>()
@@ -238,12 +178,84 @@ fn main() -> Result<()> {
             }
         }
         Mode::Help | Mode::List => unreachable!(),
+    }
+}
+
+fn main() -> Result<()> {
+    let mut args = Options::parse(std::env::args().skip(1))?;
+    if matches!(args.mode, Mode::Help) {
+        println!("{}", cli::HELP);
+        return Ok(());
+    }
+    let registry = catalog()?;
+    let root = resolve_root("scenes");
+    let assets = args.assets.take().unwrap_or_else(|| resolve_root("assets"));
+    if matches!(args.mode, Mode::List) || (matches!(args.mode, Mode::Bake) && args.scene.is_none())
+    {
+        let scenes = registry.discover(&root)?;
+        anyhow::ensure!(
+            !scenes.is_empty(),
+            "no scene packages in {}",
+            root.display()
+        );
+        if matches!(args.mode, Mode::Bake) {
+            return bake::run_bake_dags(&assets, scenes);
+        }
+        for scene in scenes {
+            println!(
+                "{}  {}  ({} NPCs)",
+                scene.directory().display(),
+                scene.label(),
+                scene.default_npcs()
+            );
+        }
+        return Ok(());
+    }
+    let scene = open_scene(
+        &registry,
+        &root,
+        args.scene.as_deref(),
+        matches!(args.mode, Mode::QualityGate(_)),
+        args.camera.as_deref(),
+    )?;
+    let npcs = args.npcs.unwrap_or_else(|| scene.default_npcs());
+    let first = if matches!(args.mode, Mode::Benchmark(_)) {
+        engine_harness::benchmark::WARMUP_FRAMES + 1
+    } else {
+        1
     };
-    finish_diagnostics(
-        args.trace,
-        &trace,
-        args.resource_report,
-        &validation,
-        result,
-    )
+    let trace_path = args.trace.take();
+    let resource_report = args.resource_report.take();
+    let trace = trace_path
+        .as_ref()
+        .map(|_| engine_runtime::Trace::capture(first, args.trace_stride.unwrap_or(1), 262_144))
+        .unwrap_or_default();
+    let validation = if args.validation {
+        engine_runtime::ResourceValidation::capture()
+    } else {
+        Default::default()
+    };
+    let run = packages::StudioRun {
+        validation: validation.clone(),
+        trace: trace.clone(),
+        size: args.size,
+        npcs,
+        hour: args.hour,
+        render: args.render,
+        debug_view: args.debug_view,
+        hud: args.hud,
+        overrides: args.overrides,
+        rdg: args.rdg,
+        #[cfg(feature = "ui")]
+        ui: args.ui,
+    };
+    let result = dispatch_mode(
+        args,
+        scene,
+        #[cfg(feature = "ui")]
+        root,
+        assets,
+        run,
+    );
+    finish_diagnostics(trace_path, &trace, resource_report, &validation, result)
 }

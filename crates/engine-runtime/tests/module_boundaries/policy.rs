@@ -34,7 +34,7 @@ fn direct(from: &str, dep: &Dependency, internal: bool) -> Option<&'static str> 
     if backend(to)
         && !matches!(
             from,
-            "engine-rhi-vulkan" | "engine-render-core" | "engine-runtime" | "render-ngx" | STUDIO
+            "engine-rhi-vulkan" | "engine-render-core" | "engine-runtime" | "render-ngx"
         )
     {
         return Some("use the abstract RHI instead of a GPU backend");

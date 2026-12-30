@@ -3,19 +3,18 @@
 use super::buffers::DeformedSlotBuffers;
 use super::{
     DEFORM_BLAS_TAG_BIT, DeformPipelines, DeformPublishPush, DeformSelectPush, DeformSkinPush,
-    DeformedFramePlan, DeformedPoseJob, MAX_DEFORMED_CLUSTERS, MAX_DEFORMED_POSES,
-    MAX_DEFORMED_VERTS, POSE_HEADER_BYTES,
+    DeformedFramePlan, MAX_DEFORMED_CLUSTERS, MAX_DEFORMED_POSES, MAX_DEFORMED_VERTS,
+    POSE_HEADER_BYTES, deform_blas_limits, inst_cluster_limits,
 };
 use crate::geometry_streaming::{ClasPagePool, GeometryStreamingSystem};
 use crate::ray_scene::RayPageTables;
 use crate::{DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgQueue};
 use anyhow::Result;
-use engine_gpu_abi::{DAG_MAX_TRIANGLES, DAG_MAX_VERTICES};
 use engine_rhi::{BufferHandle, PipelineHandle, ResourceSiteDesc};
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT, VulkanDevice,
     mega::{
-        AccelerationBuild, Bottom, ClusterBuildLimits, ClusterOp, ClusterOpMode, Instantiate,
+        AccelerationBuild, CLUSTERS_BOTTOM_LEVEL_INFO_BYTES, INSTANTIATE_CLUSTER_INFO_BYTES,
         NvIndirectBuild,
     },
 };
@@ -63,6 +62,30 @@ struct DeformIds {
     blas_imp_id: RdgBufferId,
     scratch_id: RdgBufferId,
     skins_id: RdgBufferId,
+}
+
+impl DeformIds {
+    fn track(rdg: &mut GpuSystemGraph, bufs: &DeformedSlotBuffers, skins: BufferHandle) -> Self {
+        Self {
+            desc_id: rdg.track_buffer(bufs.slot_desc.handle),
+            jobs_id: rdg.track_buffer(bufs.jobs_upload.handle),
+            counters_id: rdg.track_buffer(bufs.counters.handle),
+            headers_id: rdg.track_buffer(bufs.pose_headers.handle),
+            blas_tbl_id: rdg.track_buffer(bufs.deform_blas_table.handle),
+            tasks_id: rdg.track_buffer(bufs.tasks.handle),
+            meta_id: rdg.track_buffer(bufs.cluster_meta.handle),
+            inst_infos_id: rdg.track_buffer(bufs.inst_infos.handle),
+            blas_infos_id: rdg.track_buffer(bufs.blas_infos.handle),
+            blas_slots_id: rdg.track_buffer(bufs.blas_slots.handle),
+            tmp_clas_id: rdg.track_buffer(bufs.tmp_clas_addrs.handle),
+            tmp_blas_id: rdg.track_buffer(bufs.tmp_blas_addrs.handle),
+            verts_id: rdg.track_buffer(bufs.deformed_verts.handle),
+            clas_imp_id: rdg.track_buffer(bufs.clas_implicit.handle),
+            blas_imp_id: rdg.track_buffer(bufs.blas_implicit.handle),
+            scratch_id: rdg.track_buffer(bufs.scratch.handle),
+            skins_id: rdg.track_buffer(skins),
+        }
+    }
 }
 
 struct DeformBuildDims {
@@ -149,41 +172,15 @@ impl DeformedMegaPool {
             return Ok(None);
         };
 
-        let raw_jobs: Vec<DeformedPoseJob> = input.plan.jobs.iter().map(|(j, _)| *j).collect();
         bufs.jobs_upload
-            .write_mapped(0, bytemuck::cast_slice(&raw_jobs))?;
+            .write_mapped(0, bytemuck::cast_slice(&input.plan.jobs))?;
 
-        let job_count = raw_jobs.len() as u32;
-        let max_per_blas = input
-            .plan
-            .jobs
-            .iter()
-            .map(|(_, c)| *c)
-            .max()
-            .unwrap_or(1)
-            .clamp(1, 4_096);
+        let job_count = input.plan.jobs.len() as u32;
+        let max_per_blas = input.plan.max_clusters_per_pose.clamp(1, 4_096);
         let est_clusters = (input.plan.est_clusters as u32).clamp(1, bufs.cap_clusters as u32);
         let est_verts = (input.plan.est_verts as u32).clamp(est_clusters, bufs.cap_verts as u32);
 
-        let ids = DeformIds {
-            desc_id: rdg.track_buffer(bufs.slot_desc.handle),
-            jobs_id: rdg.track_buffer(bufs.jobs_upload.handle),
-            counters_id: rdg.track_buffer(bufs.counters.handle),
-            headers_id: rdg.track_buffer(bufs.pose_headers.handle),
-            blas_tbl_id: rdg.track_buffer(bufs.deform_blas_table.handle),
-            tasks_id: rdg.track_buffer(bufs.tasks.handle),
-            meta_id: rdg.track_buffer(bufs.cluster_meta.handle),
-            inst_infos_id: rdg.track_buffer(bufs.inst_infos.handle),
-            blas_infos_id: rdg.track_buffer(bufs.blas_infos.handle),
-            blas_slots_id: rdg.track_buffer(bufs.blas_slots.handle),
-            tmp_clas_id: rdg.track_buffer(bufs.tmp_clas_addrs.handle),
-            tmp_blas_id: rdg.track_buffer(bufs.tmp_blas_addrs.handle),
-            verts_id: rdg.track_buffer(bufs.deformed_verts.handle),
-            clas_imp_id: rdg.track_buffer(bufs.clas_implicit.handle),
-            blas_imp_id: rdg.track_buffer(bufs.blas_implicit.handle),
-            scratch_id: rdg.track_buffer(bufs.scratch.handle),
-            skins_id: rdg.track_buffer(input.skins_buf.0),
-        };
+        let ids = DeformIds::track(rdg, bufs, input.skins_buf.0);
 
         let bank_ids: Vec<_> = input
             .geom
@@ -342,17 +339,7 @@ fn record_instantiate_and_build(
         .next_multiple_of(dims.scratch_align);
 
     // 4. Batched `INSTANTIATE_TRIANGLE_CLUSTER (IMPLICIT_DESTINATIONS, count_address)`.
-    let inst_limits = ClusterBuildLimits::triangle_clusters(
-        ClusterOp::InstantiateTriangleCluster,
-        ClusterOpMode::ImplicitDestinations,
-        dims.est_clusters,
-        [DAG_MAX_TRIANGLES, DAG_MAX_VERTICES],
-        [
-            dims.est_clusters.saturating_mul(DAG_MAX_TRIANGLES),
-            dims.est_verts,
-        ],
-        true,
-    );
+    let inst_limits = inst_cluster_limits(dims.est_clusters, dims.est_verts);
     let mut inst_deps = Vec::with_capacity(tpl_slab_ids.len() + 6);
     for &sid in tpl_slab_ids {
         inst_deps.push((sid, RdgBufferUsage::AccelerationInput));
@@ -380,8 +367,8 @@ fn record_instantiate_and_build(
         dst_sizes_stride: 0,
         dst_sizes_bytes: 0,
         src_infos: bufs.inst_infos.device_address,
-        src_infos_stride: size_of::<Instantiate>() as u64,
-        src_infos_bytes: u64::from(dims.est_clusters) * (size_of::<Instantiate>() as u64),
+        src_infos_stride: INSTANTIATE_CLUSTER_INFO_BYTES as u64,
+        src_infos_bytes: u64::from(dims.est_clusters) * (INSTANTIATE_CLUSTER_INFO_BYTES as u64),
         count_address: bufs.counters.device_address + 16,
         resolution_flags: 0,
     });
@@ -395,13 +382,7 @@ fn record_instantiate_and_build(
     );
 
     // 5. Batched `BUILD_CLUSTERS_BOTTOM_LEVEL (IMPLICIT_DESTINATIONS, count_address)`.
-    let blas_limits = ClusterBuildLimits::bottom_level(
-        ClusterOpMode::ImplicitDestinations,
-        dims.job_count,
-        dims.max_per_blas,
-        dims.est_clusters,
-        true,
-    );
+    let blas_limits = deform_blas_limits(dims.job_count, dims.max_per_blas, dims.est_clusters);
     let blas_cmd = AccelerationBuild::clusters_indirect(NvIndirectBuild {
         limits: blas_limits,
         implicit: bufs
@@ -418,8 +399,8 @@ fn record_instantiate_and_build(
         dst_sizes_stride: 0,
         dst_sizes_bytes: 0,
         src_infos: bufs.blas_infos.device_address,
-        src_infos_stride: size_of::<Bottom>() as u64,
-        src_infos_bytes: u64::from(dims.job_count) * (size_of::<Bottom>() as u64),
+        src_infos_stride: CLUSTERS_BOTTOM_LEVEL_INFO_BYTES as u64,
+        src_infos_bytes: u64::from(dims.job_count) * (CLUSTERS_BOTTOM_LEVEL_INFO_BYTES as u64),
         count_address: bufs.counters.device_address + 8,
         resolution_flags: 0,
     });

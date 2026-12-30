@@ -54,13 +54,10 @@ pub(super) fn indexed(
     let byte_len =
         (s.world.draw_batches.len() * std::mem::size_of::<DrawIndexedIndirectCmd>()) as u64;
     let tmpl = rdg.track_buffer(fb.indirect_template_buf.handle);
-    for (name, dst) in [
-        ("ResetIndirectNear", &fb.indirect_near_buf),
-        ("ResetIndirectFar", &fb.indirect_far_buf),
-    ] {
-        let dst_id = rdg.track_buffer(dst.handle);
-        rdg.copy_buffer(name, tmpl, dst_id, byte_len);
-    }
+    let near_args_id = rdg.track_buffer(fb.indirect_near_buf.handle);
+    let far_args_id = rdg.track_buffer(fb.indirect_far_buf.handle);
+    rdg.copy_buffer("ResetIndirectNear", tmpl, near_args_id, byte_len);
+    rdg.copy_buffer("ResetIndirectFar", tmpl, far_args_id, byte_len);
     let visible_near =
         env.transient_buffer_typed(rdg, buf::VSM_VISIBLE_NEAR, NEAR_VISIBLE_SLOTS)?;
     let visible_far = env.transient_buffer_typed(rdg, buf::VSM_VISIBLE_FAR, FAR_VISIBLE_SLOTS)?;
@@ -85,8 +82,8 @@ pub(super) fn indexed(
         (rdg.track_buffer(s.world.instances_gpu_buf.handle), Read),
         (ctx.mapping, Read),
         (ctx.wanted, Read),
-        (rdg.track_buffer(fb.indirect_near_buf.handle), Update),
-        (rdg.track_buffer(fb.indirect_far_buf.handle), Update),
+        (near_args_id, Update),
+        (far_args_id, Update),
         (rdg.track_buffer(fb.draw_groups_buf.handle), Read),
         (visible_near.id, Write),
         (visible_far.id, Write),

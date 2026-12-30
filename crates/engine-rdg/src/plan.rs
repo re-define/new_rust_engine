@@ -82,9 +82,9 @@ impl GpuSystemGraph {
         for system in self.passes.drain(..).rev() {
             let img_acc = system.image_slice(&self.pass_images);
             let buf_acc = system.buffer_slice(&self.pass_buffers);
-            let writes_live_image = img_acc
-                .iter()
-                .any(|&a| a.usage.is_write() && slots.any_image_slot(&self.images, a, |s| live[s]));
+            let writes_live_image = img_acc.iter().any(|&a| {
+                a.usage.is_write() && slots.image_slots(&self.images, a).any(|s| live[s])
+            });
             let writes_live_buffer = buf_acc
                 .iter()
                 .any(|br| br.usage.is_write() && live[slots.buffer(br.id)]);
@@ -92,7 +92,9 @@ impl GpuSystemGraph {
                 // First clear subresources completely overwritten by this pass (before marking reads!).
                 for &a in img_acc {
                     if a.is_pure_overwrite() {
-                        slots.for_each_image_slot(&self.images, a, |s| live[s] = false);
+                        for s in slots.image_slots(&self.images, a) {
+                            live[s] = false;
+                        }
                     }
                 }
                 for br in buf_acc {
@@ -103,7 +105,9 @@ impl GpuSystemGraph {
                 // Then mark all reads and non-overwrite writes live for earlier producers.
                 for &a in img_acc {
                     if !a.is_pure_overwrite() {
-                        slots.for_each_image_slot(&self.images, a, |s| live[s] = true);
+                        for s in slots.image_slots(&self.images, a) {
+                            live[s] = true;
+                        }
                     }
                 }
                 for br in buf_acc {
@@ -148,14 +152,11 @@ impl GpuSystemGraph {
                 _ => {}
             }
             for &a in system.image_slice(&self.pass_images) {
-                slots.for_each_image_slot(&self.images, a, |slot| {
+                for slot in slots.image_slots(&self.images, a) {
                     image_history[slot].access(&mut dependencies, i, a.usage);
-                });
+                }
                 let image = a.id.0 as usize;
-                image_spans[image] = Some(match image_spans[image] {
-                    Some((f, l)) => (f.min(i), l.max(i)),
-                    None => (i, i),
-                });
+                record_span(&mut image_spans[image], i);
                 if self.images[image].alias.is_some() && image_users[image].last() != Some(&i) {
                     image_users[image].push(i);
                 }
@@ -163,10 +164,7 @@ impl GpuSystemGraph {
             for &br in system.buffer_slice(&self.pass_buffers) {
                 let buf = br.id.0 as usize;
                 buffer_history[buf].access(&mut dependencies, i, br);
-                buffer_spans[buf] = Some(match buffer_spans[buf] {
-                    Some((f, l)) => (f.min(i), l.max(i)),
-                    None => (i, i),
-                });
+                record_span(&mut buffer_spans[buf], i);
                 if self.buffers[buf].alias.is_some() && buffer_users[buf].last() != Some(&i) {
                     buffer_users[buf].push(i);
                 }
@@ -220,28 +218,7 @@ impl GpuSystemGraph {
                 pass_queue[p] = b.queue;
             }
         }
-        // Map each compiled pass index `p` to an invariant logical ordinal anchored by its
-        // `RenderSystemGraph` group order (`group_ordinal * 256 + local_in_group`), preventing
-        // variable prefix pass counts (e.g., RayScene wind BLAS builds) from shifting downstream
-        // transient buffer intervals across frames.
-        let mut logical_ord = Vec::with_capacity(systems.len());
-        if self.group_ordinals.is_empty() {
-            logical_ord.extend(0..systems.len());
-        } else {
-            let mut per_group_counts: HashMap<&'static str, usize> = HashMap::new();
-            let fallback_base = self.group_ordinals.len();
-            for (p, sys) in systems.iter().enumerate() {
-                let g_ord = self
-                    .group_ordinals
-                    .get(sys.group)
-                    .copied()
-                    .unwrap_or(fallback_base + p);
-                let sub = per_group_counts.entry(sys.group).or_insert(0);
-                let ord = g_ord * 256 + (*sub).min(255);
-                *sub += 1;
-                logical_ord.push(ord);
-            }
-        }
+        let logical_ord = self.compute_logical_ordinals(systems);
         let to_ord = |p: usize| logical_ord.get(p).copied().unwrap_or(p);
 
         let mut observed = ObservedPassLifetimes::default();
@@ -283,6 +260,38 @@ impl GpuSystemGraph {
         }
         observed
     }
+
+    /// Map each compiled pass index `p` to an invariant logical ordinal anchored by its
+    /// `RenderSystemGraph` group order (`group_ordinal * 256 + local_in_group`), preventing
+    /// variable prefix pass counts (e.g., RayScene wind BLAS builds) from shifting downstream
+    /// transient buffer intervals across frames.
+    fn compute_logical_ordinals(&self, systems: &[GpuSystem]) -> Vec<usize> {
+        if self.group_ordinals.is_empty() {
+            return (0..systems.len()).collect();
+        }
+        let mut logical_ord = Vec::with_capacity(systems.len());
+        let mut per_group_counts: HashMap<&'static str, usize> = HashMap::new();
+        let fallback_base = self.group_ordinals.len();
+        for (p, sys) in systems.iter().enumerate() {
+            let g_ord = self
+                .group_ordinals
+                .get(sys.group)
+                .copied()
+                .unwrap_or(fallback_base + p);
+            let sub = per_group_counts.entry(sys.group).or_insert(0);
+            logical_ord.push(g_ord * 256 + (*sub).min(255));
+            *sub += 1;
+        }
+        logical_ord
+    }
+}
+
+#[inline]
+fn record_span(span: &mut Option<(usize, usize)>, pass: usize) {
+    *span = Some(match *span {
+        Some((first, last)) => (first.min(pass), last.max(pass)),
+        None => (pass, pass),
+    });
 }
 
 fn observed_interval(

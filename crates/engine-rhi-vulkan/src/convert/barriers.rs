@@ -11,19 +11,17 @@ pub(crate) struct BarrierFoldStats {
     pub output_barriers: usize,
 }
 
-/// Lower a logical `BarrierPlan` to minimal Vulkan 1.3 Synchronization2 structures using
-/// global memory barrier folding:
+/// Lower a logical `BarrierPlan` into minimal Vulkan 1.3 Synchronization2 structures with zero
+/// per-pass heap allocations when reusing `img_barriers`:
 /// - All `MemoryBarrierDesc`, all `BufferBarrierDesc` (no queue-family ownership transfer),
 ///   and all layout-preserving `ImageBarrierDesc` (`old_layout == new_layout`) merge their
-///   `(src_stage, src_access, dst_stage, dst_access)` masks into a single `VkMemoryBarrier2`.
-/// - Only actual image layout transitions (`old_layout != new_layout`) emit `VkImageMemoryBarrier2`.
-pub(crate) fn build_vk_barriers_with_stats(
+///   `(src_stage, src_access, dst_stage, dst_access)` masks into an inline `Option<VkMemoryBarrier2>`.
+/// - Only actual image layout transitions (`old_layout != new_layout`) append to `img_barriers`.
+pub(crate) fn build_vk_barriers_into(
     plan: &BarrierPlan,
-) -> (
-    Vec<vk::MemoryBarrier2<'static>>,
-    Vec<vk::ImageMemoryBarrier2<'static>>,
-    BarrierFoldStats,
-) {
+    img_barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+) -> (Option<vk::MemoryBarrier2<'static>>, BarrierFoldStats) {
+    img_barriers.clear();
     let input_barriers =
         plan.memory_barriers.len() + plan.image_barriers.len() + plan.buffer_barriers.len();
     let mut has_global = false;
@@ -47,7 +45,6 @@ pub(crate) fn build_vk_barriers_with_stats(
         merge_global(b.src_stage, b.src_access, b.dst_stage, b.dst_access);
     }
 
-    let mut img_barriers = Vec::with_capacity(plan.image_barriers.len());
     for b in &plan.image_barriers {
         if b.old_layout == b.new_layout {
             merge_global(b.src_stage, b.src_access, b.dst_stage, b.dst_access);
@@ -72,34 +69,20 @@ pub(crate) fn build_vk_barriers_with_stats(
         }
     }
 
-    let mem_barriers = if has_global {
-        vec![
-            vk::MemoryBarrier2::default()
-                .src_stage_mask(g_src_stage)
-                .src_access_mask(g_src_access)
-                .dst_stage_mask(g_dst_stage)
-                .dst_access_mask(g_dst_access),
-        ]
-    } else {
-        Vec::new()
-    };
+    let mem_barrier = has_global.then(|| {
+        vk::MemoryBarrier2::default()
+            .src_stage_mask(g_src_stage)
+            .src_access_mask(g_src_access)
+            .dst_stage_mask(g_dst_stage)
+            .dst_access_mask(g_dst_access)
+    });
 
-    let output_barriers = mem_barriers.len() + img_barriers.len();
+    let output_barriers = usize::from(mem_barrier.is_some()) + img_barriers.len();
     let stats = BarrierFoldStats {
         input_barriers,
         output_barriers,
     };
-    (mem_barriers, img_barriers, stats)
-}
-
-pub(crate) fn build_vk_barriers(
-    plan: &BarrierPlan,
-) -> (
-    Vec<vk::MemoryBarrier2<'static>>,
-    Vec<vk::ImageMemoryBarrier2<'static>>,
-) {
-    let (mem, img, _) = build_vk_barriers_with_stats(plan);
-    (mem, img)
+    (mem_barrier, stats)
 }
 
 #[cfg(test)]
@@ -165,19 +148,20 @@ mod tests {
             ],
         };
 
-        let (mem, img, stats) = build_vk_barriers_with_stats(&plan);
+        let mut img = Vec::new();
+        let (mem, stats) = build_vk_barriers_into(&plan, &mut img);
         assert_eq!(stats.input_barriers, 5);
         assert_eq!(stats.output_barriers, 2);
-        assert_eq!(mem.len(), 1);
+        let mem = mem.expect("folded global memory barrier");
         assert_eq!(img.len(), 1);
         assert_eq!(img[0].old_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
         assert_eq!(img[0].new_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         assert!(
-            mem[0].src_stage_mask.contains(
+            mem.src_stage_mask.contains(
                 vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER
             )
         );
-        assert!(mem[0].dst_stage_mask.contains(
+        assert!(mem.dst_stage_mask.contains(
             vk::PipelineStageFlags2::DRAW_INDIRECT
                 | vk::PipelineStageFlags2::VERTEX_SHADER
                 | vk::PipelineStageFlags2::COMPUTE_SHADER

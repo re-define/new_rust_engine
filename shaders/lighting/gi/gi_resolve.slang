@@ -1,18 +1,20 @@
 // Final gather uses the same receiver-plane metric and four columns as the
 // placement passes. Jitter is allowed to move the lookup, never the surface.
+
 float2 jitteredLookup(GpuCamera cam,uint2 px,Surface s,float depth) {
     uint2 size=cam.screen_and_counts.xy;
     float amplitude=PROBE_SPACING*lerp(1.,0.5,saturate((depth-5.)/5.));
     float2 jitter=blueSample(pc.noise,px,cam.screen_and_counts.w)*2.-1.;
     float2 xy=clamp(float2(px)+jitter*amplitude,0.,float2(size-1));
     float3 point;
+    // Exact equivalence to `exp2(-1000000 * err2) > 0.01`: `err2 < log2(100) / 1000000`.
     if(reconstructWorldPosFromVis64(cam,pc.vis,uint2(xy),size,point) &&
-        exp2(-1000000.*planeErrorSquared(point-s.p,s.n,depth))>0.01)return xy;
+        planeErrorSquared(point-s.p,s.n,depth)<6.64385619e-6)return xy;
     return float2(px);
 }
 
 bool gatherProbeFootprint(GpuCamera cam,uint2 px,Surface s,float depth,
-                          out uint4 slots,out float4 weights) {
+                          out uint4 slots,out float4 weights,out float2 guides[4]) {
     uint2 size=cam.screen_and_counts.xy;
     uint2 grid=probeGrid(size);
     uint frame=cam.screen_and_counts.w;
@@ -24,21 +26,29 @@ bool gatherProbeFootprint(GpuCamera cam,uint2 px,Surface s,float depth,
     slots=uint4(0);
     float4 primary,fallback;
     [unroll]for(uint k=0;k<4;k++) {
-        uint tile=q.tile(k,grid);
+        uint2 tc=min(q.base+quadrant(k),grid-1u);
+        uint tile=tc.y*grid.x+tc.x;
+        Probe baseProbe=probes[tile];
         uint slot=tile;
-        float2 w=q.weight(k)*probeSupportWeights(s.p,s.n,depth,foliage,probes[tile]);
+        float2 guide=baseProbe.guide;
+        float2 w=q.weight(k)*probeSupportWeights(s.p,s.n,depth,foliage,baseProbe);
         if(w.x<MIN_PROBE_WEIGHT) {
             uint2 span=adaptiveMap(pc.probes,grid)[tile];
             [loop]for(uint j=0;j<span.y;j++) {
                 Probe p=probes[span.x+j];
-                float2 candidate=adaptiveTent(xy,p,size.x)*probeSupportWeights(s.p,s.n,depth,foliage,p);
+                float tent=adaptiveTent(xy,p,size.x);
+                // `probeSupportWeights <= 1.0`, so any candidate with `tent <= w.x` cannot win.
+                if(tent<=w.x)continue;
+                float2 candidate=tent*probeSupportWeights(s.p,s.n,depth,foliage,p);
                 if(candidate.x>w.x) {
                     slot=span.x+j;
                     w=candidate;
+                    guide=p.guide;
                 }
             }
         }
         slots[k]=slot;
+        guides[k]=guide;
         primary[k]=w.x;
         fallback[k]=w.y;
     }
@@ -64,15 +74,12 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
     float depth=abs(mul(cam.view,float4(s.p,1)).z);
     uint4 slots;
     float4 weights;
-    bool covered=gatherProbeFootprint(cam,id.xy,s,depth,slots,weights);
+    float2 guides[4];
+    bool covered=gatherProbeFootprint(cam,id.xy,s,depth,slots,weights,guides);
     float3 value=0;
     float2 guide=0;
     if(covered) {
-        // The atlas already stores E/pi. The back hemisphere uses the
-        // same thin-leaf transmission tint as direct lighting.
         if(s.shading==SHADING_FOLIAGE) {
-            // Smooth 4-probe weighted blend eliminates stochastic single-probe
-            // jumping across porous multi-layer canopies.
             IrradianceLookup front=irradianceLookup(s.n);
             IrradianceLookup back=irradianceLookup(-s.n);
             float3 tint=leafTransmissionTint(s.base);
@@ -83,31 +90,29 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
                 uint slot=slots[k];
                 value+=(readIrradiance(pc.scratch,slot,front)+
                         tint*readIrradiance(pc.scratch,slot,back))*wk;
-                guide+=((Probe*)pc.probes)[slot].guide*wk;
+                guide+=guides[k]*wk;
                 totalW+=wk;
             }
             float invW=rcp(max(totalW,1.e-4));
             value*=invW;
             guide*=invW;
         } else {
-            uint index=slots[chooseProbe(weights,blueScalar(pc.noise,id.xy,cam.screen_and_counts.w))];
-            value=readIrradiance(pc.scratch,index,irradianceLookup(s.n));
-            guide=((Probe*)pc.probes)[index].guide;
+            uint pick=chooseProbe(weights,blueScalar(pc.noise,id.xy,cam.screen_and_counts.w));
+            value=readIrradiance(pc.scratch,slots[pick],irradianceLookup(s.n));
+            guide=guides[pick];
         }
     }
-    accumulateCounter(viewFeedback(cam),FB_GI_GAPS,uint(!covered));
-    // A large projected footprint can miss all probes on a narrow patch.
-    // Only restore a validated receiver observation from the surface cache.
-    if(!covered && pc.cache!=0 && !movingReceiver(cam,s.p,id.xy,motion)) {
-        RadianceRecord sample;
-        if(readCache(cam,pc.cache,describe(cam,s),sample) && sample.samples>=2u &&
-            cam.screen_and_counts.w-sample.frame<=5u) {
-            // Only a hardware miss contributes sky in queryWorldSurface.
-            // Screen-only history contains bounce light even when the ambient sky is bright.
-            value=unpackRadiance(sample.incoming);
-            if(pc.tlas!=0)value=max(0.0,value-evalSkyLightSH(cam.skySh,s.n));
-            covered=true;
-            incrementCounter(viewFeedback(cam),FB_GI_SURFACE_RESCUE);
+    if(!covered) {
+        incrementCounter(viewFeedback(cam),FB_GI_GAPS);
+        if(pc.cache!=0 && !movingReceiver(cam,s.p,id.xy,motion)) {
+            RadianceRecord sample;
+            if(readCache(cam,pc.cache,describe(cam,s),sample) && sample.samples>=2u &&
+                cam.screen_and_counts.w-sample.frame<=5u) {
+                value=unpackRadiance(sample.incoming);
+                if(pc.tlas!=0)value=max(0.0,value-evalSkyLightSH(cam.skySh,s.n));
+                covered=true;
+                incrementCounter(viewFeedback(cam),FB_GI_SURFACE_RESCUE);
+            }
         }
     }
     incrementCounter(viewFeedback(cam),FB_GI_PIXELS);

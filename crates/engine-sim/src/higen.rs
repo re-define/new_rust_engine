@@ -87,10 +87,10 @@ impl HiGenRuntime {
     }
 
     pub fn tick(&mut self, world: &mut World, camera_pos: DVec3, camera_forward: Vec3) {
-        let surf = Arc::clone(&self.surface);
+        let surf = self.surface.as_ref();
         let deltas = self
             .scheduler
-            .tick_surface(camera_pos, camera_forward, &*surf);
+            .tick_surface(camera_pos, camera_forward, surf);
         let frame_stats = self.scheduler.last_stats();
         self.stats.resident_cells = frame_stats.resident_cells;
         self.stats.total_generated_cells += u64::from(frame_stats.generated_this_frame);

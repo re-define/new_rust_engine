@@ -35,7 +35,7 @@ pub(super) fn check_world_gi_switches(
                     .iter()
                     .find(|p| p.name == name && !p.skipped)
                     .unwrap_or_else(|| panic!("missing {name} in {rays:?}"));
-                pass.reads.iter().any(|label| label.starts_with(prefix))
+                node_reads(pass, prefix)
             };
             for pass in ["TraceWorldCache", "GiTraceBounces"] {
                 assert_eq!(reads(pass, "sky_prefilter [I"), hardware, "{pass} {rays:?}");
@@ -48,17 +48,12 @@ pub(super) fn check_world_gi_switches(
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn secondary_light_selection_preserves_flux_over_a_sampled_tail() -> Result<()> {
-    let (mut e, cam, phase) = fixture(RenderOptions {
-        exposure: CameraExposure::Fixed { gain_ev: 0. },
-        rays: SecondaryRays::Hardware,
-        reflections: SurfaceMode::Off,
-        local_shadows: LocalShadows::Mega,
-        shadow: ShadowMode::Mega,
-        ..Default::default()
-    })?;
+pub(in super::super) fn check_secondary_light_selection(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+) -> Result<Vec<engine_core::EntityId>> {
+    let mut ids = Vec::new();
     let matte = e.assets.insert_named(
         "offscreen/matte",
         MaterialAsset {
@@ -68,15 +63,13 @@ fn secondary_light_selection_preserves_flux_over_a_sampled_tail() -> Result<()> 
         },
     );
     for z in [2., -6.] {
-        panel(&mut e, &cam, matte.id, z, 30.)?;
+        ids.push(panel(e, cam, matte.id, z, 30.)?);
     }
-    let dark = capture(&mut e, &cam, phase, 18)?;
+    let dark = capture(e, cam, phase, 18)?;
     let mut reference = None;
     let mut previous = Vec::new();
     for (count, shadowed) in [(1, false), (96, true), (96, false)] {
-        for id in previous.drain(..) {
-            e.world.despawn(id);
-        }
+        despawn_all(&mut e.world, &mut previous);
         for i in 0..count {
             // Four times as much blue as red in half the fixtures. Equal
             // total RGB, different proposal masses and visibility flags.
@@ -89,7 +82,7 @@ fn secondary_light_selection_preserves_flux_over_a_sampled_tail() -> Result<()> 
             };
             let lamp = LightComponent::point(color, 200. / count as f32, 4., 0.1)
                 .with_casts_shadows(shadowed);
-            previous.push(spawn_light(&mut e, cam.world_pos - DVec3::Z * 4.2, lamp)?);
+            previous.push(spawn_light(e, cam.world_pos - DVec3::Z * 4.2, lamp)?);
         }
         let mut rgb = [0.; 3];
         let mut work = [0u64; 5];
@@ -130,5 +123,6 @@ fn secondary_light_selection_preserves_flux_over_a_sampled_tail() -> Result<()> 
             );
         }
     }
-    Ok(())
+    ids.extend(previous);
+    Ok(ids)
 }

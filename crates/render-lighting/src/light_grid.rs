@@ -46,46 +46,65 @@ impl RenderSystem for LightGrid {
             ]
         };
         let pipeline = crate::pipelines::DirectPipelines::get(env)?.light_grid_cull;
-        let two_level = env.gpu_scene.world.active_light_count > 128;
-        let pc = LightGridPush {
-            camera_bda: fb.camera_buf.device_address,
-            light_grid_bda: fb.light_grid_buf.device_address,
-            parent_width: if two_level { LIGHT_PARENT_WIDTH } else { 1 },
-            build_parent: 0,
-        };
-        if two_level {
+        let light_grid_bda = fb.light_grid_buf.device_address;
+        if !crate::direct::has_local_lights(env) {
+            // Fast path for sun/sky-only scenes: write only the 16-word global header (`build_parent = 2`).
+            let pc = LightGridPush {
+                camera_bda: fb.camera_buf.device_address,
+                light_grid_bda,
+                parent_width: 1,
+                build_parent: 2,
+            };
             rdg.add_system(
-                "ClusteredLightGridParents",
+                "ClusteredLightGridCullPass",
                 RdgQueue::AsyncCompute,
                 vec![],
                 accesses(ComputeStorageWrite),
-                GpuCommand::compute(
-                    pipeline,
-                    &LightGridPush {
-                        build_parent: 1,
-                        ..pc
-                    },
-                    LIGHT_PARENTS,
-                ),
+                GpuCommand::compute(pipeline, &pc, [1, 1, 1]),
+                false,
+            );
+        } else {
+            let two_level = env.gpu_scene.world.active_light_count > 128;
+            let pc = LightGridPush {
+                camera_bda: fb.camera_buf.device_address,
+                light_grid_bda,
+                parent_width: if two_level { LIGHT_PARENT_WIDTH } else { 1 },
+                build_parent: 0,
+            };
+            if two_level {
+                rdg.add_system(
+                    "ClusteredLightGridParents",
+                    RdgQueue::AsyncCompute,
+                    vec![],
+                    accesses(ComputeStorageWrite),
+                    GpuCommand::compute(
+                        pipeline,
+                        &LightGridPush {
+                            build_parent: 1,
+                            ..pc
+                        },
+                        LIGHT_PARENTS,
+                    ),
+                    false,
+                );
+            }
+            let usage = if two_level {
+                ComputeStorageReadWrite
+            } else {
+                ComputeStorageWrite
+            };
+            rdg.add_system(
+                "ClusteredLightGridCullPass",
+                RdgQueue::AsyncCompute,
+                vec![],
+                accesses(usage),
+                GpuCommand::compute(pipeline, &pc, LIGHT_GRID),
                 false,
             );
         }
-        let usage = if two_level {
-            ComputeStorageReadWrite
-        } else {
-            ComputeStorageWrite
-        };
-        rdg.add_system(
-            "ClusteredLightGridCullPass",
-            RdgQueue::AsyncCompute,
-            vec![],
-            accesses(usage),
-            GpuCommand::compute(pipeline, &pc, LIGHT_GRID),
-            false,
-        );
         bb.insert_slot::<CameraLightGrid>(CameraLightGrid {
             id: grid,
-            address: pc.light_grid_bda,
+            address: light_grid_bda,
         });
         Ok(())
     }

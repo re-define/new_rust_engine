@@ -6,7 +6,7 @@ use engine_assets::{AssetRegistry, SvtMipDesc, TextureAsset};
 use engine_rhi_vulkan::StagingRingBuffer;
 
 #[test]
-fn refinement_follows_mips_and_finishes_without_retaining_a_physical_slot() {
+fn svt_refinement_and_mip_bias_encoding() {
     let coarse = pack_svt_page_entry(15, 23, 4);
     let fine = pack_svt_page_entry(22, 1, 0);
     assert_eq!(advance_refinement(0, fine), fine);
@@ -27,30 +27,41 @@ fn refinement_follows_mips_and_finishes_without_retaining_a_physical_slot() {
         advance_refinement(coarse, fine)
     );
     assert_eq!(advance_refinement(halfway, coarse), coarse);
-}
 
-#[test]
-fn cold_cache_recovers_detail_and_pinned_pages_do_not_add_bias() {
     assert!(next_bias(0.0, 100, 4, 100) > 0.0);
     assert!(next_bias(1.0, 30, 4, 100) < 1.0);
     assert_eq!(next_bias(1.0, 100, 70, 100), 0.0);
 }
 
 #[test]
-fn disk_tiles_keep_root_fallback_and_discard_an_uninstalled_generation() -> Result<()> {
-    use std::time::{Duration, Instant};
-    let dir = tempfile::tempdir()?;
-    let io = engine_jobs::io::IoPool::new(2, Default::default())?;
+fn disk_and_runtime_tiles_keep_root_fallback_and_discard_stale_generations() -> Result<()> {
     let device = VulkanDevice::new(false)?;
     let heap = BindlessHeap::new(device.clone())?;
     let mut staging = StagingRingBuffer::new(device.clone(), 4 << 20)?;
+
+    verify_disk_svt_and_stale_generation(&device, &heap, &mut staging)?;
+    staging.reclaim(u64::MAX);
+    verify_runtime_svt_and_in_place_refresh(device, heap, &mut staging)
+}
+
+fn verify_disk_svt_and_stale_generation(
+    device: &Arc<VulkanDevice>,
+    heap: &Arc<BindlessHeap>,
+    staging: &mut StagingRingBuffer,
+) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir()?;
+    let io = engine_jobs::io::IoPool::new(2, Default::default())?;
     let mut vt = VirtualTextureSystem::new(
-        device,
-        heap,
+        device.clone(),
+        heap.clone(),
         Default::default(),
         Some(dir.path().to_owned()),
         &io,
     )?;
+    assert!(vt.is_empty());
+    assert_eq!(vt.len(), 0);
     let assets = AssetRegistry::new();
     let usage = TextureUsage::LinearData;
     let source = |name: &str, v: u8| {
@@ -63,6 +74,8 @@ fn disk_tiles_keep_root_fallback_and_discard_an_uninstalled_generation() -> Resu
     };
     let old = source("vt/old", 11);
     let slot = vt.resolve_or_upload(old, &assets, usage)?;
+    assert!(!vt.is_empty());
+    assert_eq!(vt.len(), 1);
     let serial = vt.registration_serial;
     let key = pack_svt_tile_key(slot, 0, 2, 0);
     let wanted = [(key, 19)];
@@ -74,7 +87,7 @@ fn disk_tiles_keep_root_fallback_and_discard_an_uninstalled_generation() -> Resu
                     serial,
                     frame,
                 },
-                &mut staging,
+                staging,
                 frame,
                 frame - 1,
                 PageBudgets {
@@ -96,6 +109,7 @@ fn disk_tiles_keep_root_fallback_and_discard_an_uninstalled_generation() -> Resu
     }
     assert_eq!(vt.stats.tiles_resident, 1);
     vt.unload_texture(old, usage, 2);
+    assert!(vt.is_empty());
     assert_eq!(vt.io_stats().source_bytes, 0);
     let new = source("vt/new", 212);
     assert_eq!(slot, vt.resolve_or_upload(new, &assets, usage)?);
@@ -119,11 +133,11 @@ fn disk_tiles_keep_root_fallback_and_discard_an_uninstalled_generation() -> Resu
     Ok(())
 }
 
-#[test]
-fn runtime_tiles_share_root_fallback_and_refresh_without_reallocating() -> Result<()> {
-    let device = VulkanDevice::new(false)?;
-    let heap = BindlessHeap::new(device.clone())?;
-    let mut staging = StagingRingBuffer::new(device.clone(), 4 << 20)?;
+fn verify_runtime_svt_and_in_place_refresh(
+    device: Arc<VulkanDevice>,
+    heap: Arc<BindlessHeap>,
+    staging: &mut StagingRingBuffer,
+) -> Result<()> {
     let io = engine_jobs::io::IoPool::new(1, Default::default())?;
     let mut vt = VirtualTextureSystem::new(device, heap, Default::default(), None, &io)?;
     let id = AssetId::from_path("test/runtime");
@@ -153,18 +167,18 @@ fn runtime_tiles_share_root_fallback_and_refresh_without_reallocating() -> Resul
             budgets,
         )
     };
-    let (_, images) = tick(&mut vt, &mut staging, 1, budgets)?;
+    let (_, images) = tick(&mut vt, staging, 1, budgets)?;
     assert_eq!(images[0].regions.len(), 1);
     let root = vt.svt_page_table_cpu[4];
     assert_ne!(root, 0);
     assert_eq!(&vt.svt_page_table_cpu[..4], &[root; 4]);
     budgets.runtime_texture_uploads = 4;
-    tick(&mut vt, &mut staging, 2, budgets)?;
+    tick(&mut vt, staging, 2, budgets)?;
     let pages = vt.svt_page_table_cpu[..5].to_vec();
     assert!(pages[..4].iter().all(|&p| p != root));
     vt.invalidate_runtime_texture(id, usage);
     budgets.runtime_texture_uploads = 5;
-    let (_, images) = tick(&mut vt, &mut staging, 3, budgets)?;
+    let (_, images) = tick(&mut vt, staging, 3, budgets)?;
     assert_eq!(images[0].regions.len(), 5);
     assert_eq!(&vt.svt_page_table_cpu[..5], &pages);
     vt.unload_texture(id, usage, 3);
@@ -188,7 +202,7 @@ fn runtime_tiles_share_root_fallback_and_refresh_without_reallocating() -> Resul
             serial: retired,
             frame: 4,
         },
-        &mut staging,
+        staging,
         4,
         3,
         budgets,
@@ -203,7 +217,7 @@ fn runtime_tiles_share_root_fallback_and_refresh_without_reallocating() -> Resul
             serial: vt.registration_serial,
             frame: 5,
         },
-        &mut staging,
+        staging,
         5,
         4,
         budgets,
@@ -211,7 +225,6 @@ fn runtime_tiles_share_root_fallback_and_refresh_without_reallocating() -> Resul
     assert!(vt.pools[pool].resident.contains_key(&wanted[0].0));
     assert_ne!(vt.svt_page_table_cpu[63], resident);
     assert_ne!(vt.svt_page_table_cpu[63], vt.svt_page_table_cpu[31]);
-
     Ok(())
 }
 

@@ -16,15 +16,26 @@ float hash21i(int2 p) {
     return float(n & 0x00FFFFFFu) * (1.0 / 16777216.0);
 }
 
+float hash21iMixed(uint qx, uint qy) {
+    uint n = (qx ^ qy) * 1597334677u;
+    n = (n ^ (n >> 16u)) * 0x45d9f3bu;
+    n ^= (n >> 16u);
+    return float(n & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
 float vnoise2(float2 p) {
     float2 fl = floor(p);
     int2 i = int2(fl);
     float2 f = saturate(p - fl);
     f = f * f * (3.0 - 2.0 * f);
-    float a = hash21i(i);
-    float b = hash21i(i + int2(1, 0));
-    float c = hash21i(i + int2(0, 1));
-    float d = hash21i(i + int2(1, 1));
+    uint qx0 = uint(i.x) * 1597334677u;
+    uint qx1 = qx0 + 1597334677u;
+    uint qy0 = uint(i.y) * 3812015801u;
+    uint qy1 = qy0 + 3812015801u;
+    float a = hash21iMixed(qx0, qy0);
+    float b = hash21iMixed(qx1, qy0);
+    float c = hash21iMixed(qx0, qy1);
+    float d = hash21iMixed(qx1, qy1);
     return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
 }
 

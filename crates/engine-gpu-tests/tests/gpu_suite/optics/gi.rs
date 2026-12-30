@@ -1,23 +1,108 @@
 //! Global illumination bounce, motion gather history, irradiance clipmaps, and near occlusion.
 use super::*;
-use engine_render_core::{GpuStreamStats, RadianceMode, SecondaryRays};
+use engine_render_core::{
+    CameraExposure, GpuStreamStats, LocalShadows, RadianceMode, SecondaryRays,
+};
 
 #[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn offscreen_emitter_tints_receiver_without_casting_a_shadow() -> Result<()> {
-    check_emissive_bounce(IndirectMode::Gi12)
-}
-
-#[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn offscreen_motion_shortens_only_moving_gather_history() -> Result<()> {
-    use engine_core::EntityTags;
-    let (mut e, mut cam, phase) = fixture(RenderOptions {
-        rays: SecondaryRays::Hardware,
-        radiance_cache: RadianceMode::Off,
+#[ignore = "requires Vulkan NV clusters"]
+fn gi_bounce_motion_irradiance_and_secondary_light_selection() -> Result<()> {
+    let (mut e, cam, phase) = fixture(RenderOptions {
+        indirect: IndirectMode::Gi12,
+        shadow: ShadowMode::Mega,
         reflections: SurfaceMode::Off,
         ..Default::default()
     })?;
+    let mut ids = Vec::new();
+
+    // Phase 1: Gi12 offscreen emissive bounce without casting a shadow.
+    ids.extend(check_emissive_bounce(
+        &mut e,
+        &cam,
+        phase,
+        IndirectMode::Gi12,
+    )?);
+
+    // Phase 2: Irradiance field tracks offscreen emissive edit & non-casting blocker.
+    clear_phase(
+        &mut e,
+        &mut ids,
+        &cam,
+        phase,
+        RenderOptions {
+            indirect: IndirectMode::Irradiance,
+            shadow: ShadowMode::Mega,
+            reflections: SurfaceMode::Off,
+            ..Default::default()
+        },
+    )?;
+    ids.extend(check_emissive_bounce(
+        &mut e,
+        &cam,
+        phase,
+        IndirectMode::Irradiance,
+    )?);
+
+    // Phase 3: Offscreen motion shortens only moving gather history.
+    clear_phase(
+        &mut e,
+        &mut ids,
+        &cam,
+        phase,
+        RenderOptions {
+            rays: SecondaryRays::Hardware,
+            radiance_cache: RadianceMode::Off,
+            reflections: SurfaceMode::Off,
+            ..Default::default()
+        },
+    )?;
+    ids.extend(check_offscreen_motion(&mut e, &cam, phase)?);
+
+    // Phase 4: Hidden lamp bounce, radiance cache modes, counters, and near occlusion.
+    clear_phase(
+        &mut e,
+        &mut ids,
+        &cam,
+        phase,
+        RenderOptions {
+            reflections: SurfaceMode::Off,
+            shadow: ShadowMode::Mega,
+            ..Default::default()
+        },
+    )?;
+    ids.extend(check_hidden_lamp_and_near_occlusion(&mut e, &cam, phase)?);
+
+    // Phase 5: Secondary light selection preserves flux over a sampled tail.
+    clear_phase(
+        &mut e,
+        &mut ids,
+        &cam,
+        phase,
+        RenderOptions {
+            exposure: CameraExposure::Fixed { gain_ev: 0. },
+            rays: SecondaryRays::Hardware,
+            reflections: SurfaceMode::Off,
+            local_shadows: LocalShadows::Mega,
+            shadow: ShadowMode::Mega,
+            ..Default::default()
+        },
+    )?;
+    ids.extend(lights::indirect::check_secondary_light_selection(
+        &mut e, &cam, phase,
+    )?);
+    for id in ids {
+        e.world.despawn(id);
+    }
+    Ok(())
+}
+
+fn check_offscreen_motion(
+    e: &mut EngineRuntime,
+    base_cam: &CameraSnapshot,
+    phase: &str,
+) -> Result<Vec<engine_core::EntityId>> {
+    use engine_core::EntityTags;
+    let mut cam = base_cam.clone();
     let matte = e
         .assets
         .insert_named("motion/receiver", MaterialAsset::default());
@@ -28,8 +113,8 @@ fn offscreen_motion_shortens_only_moving_gather_history() -> Result<()> {
             ..Default::default()
         },
     );
-    panel(&mut e, &cam, matte.id, 3., 12.)?;
-    let wall = panel(&mut e, &cam, glow.id, -2., 40.)?;
+    let r = panel(e, &cam, matte.id, 3., 12.)?;
+    let wall = panel(e, &cam, glow.id, -2., 40.)?;
     e.world.set_tags(wall, EntityTags::MOVABLE);
     let origin = e.world.world_position(wall).unwrap();
     let mut counts = [[0u64; 4]; 4];
@@ -76,26 +161,19 @@ fn offscreen_motion_shortens_only_moving_gather_history() -> Result<()> {
             assert!(moving * 100 < bins && fast * 20 < reused);
         }
     }
-    Ok(())
+    Ok(vec![r, wall])
 }
 
-#[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn irradiance_field_reuses_overlap_after_travel_and_clears_on_explicit_cut() -> Result<()> {
-    let (mut e, mut cam, phase) = fixture_sized(
-        RenderOptions {
-            indirect: IndirectMode::Irradiance,
-            radiance_cache: RadianceMode::Off,
-            reflections: SurfaceMode::Off,
-            ..Default::default()
-        },
-        20.65,
-        [323, 185],
-    )?;
+pub(super) fn check_irradiance_overlap_and_cut(
+    e: &mut EngineRuntime,
+    base_cam: &CameraSnapshot,
+    phase: &str,
+) -> Result<Vec<engine_core::EntityId>> {
+    let mut cam = base_cam.clone();
     let surface = e
         .assets
         .insert_named("field/receiver", MaterialAsset::default());
-    panel(&mut e, &cam, surface.id, 35., 110.)?;
+    let receiver = panel(e, &cam, surface.id, 35., 110.)?;
     let mut travel = None;
     let mut cut = None;
     let mut checked = [false; 2];
@@ -135,22 +213,15 @@ fn irradiance_field_reuses_overlap_after_travel_and_clears_on_explicit_cut() -> 
         }
     }
     assert_eq!(checked, [true; 2]);
-    Ok(())
+    Ok(vec![receiver])
 }
 
-#[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn irradiance_field_tracks_an_offscreen_emissive_edit() -> Result<()> {
-    check_emissive_bounce(IndirectMode::Irradiance)
-}
-
-fn check_emissive_bounce(indirect: IndirectMode) -> Result<()> {
-    let (mut engine, cam, phase) = fixture(RenderOptions {
-        indirect,
-        shadow: ShadowMode::Mega,
-        reflections: SurfaceMode::Off,
-        ..Default::default()
-    })?;
+fn check_emissive_bounce(
+    engine: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+    indirect: IndirectMode,
+) -> Result<Vec<engine_core::EntityId>> {
     let assets = engine.assets.clone();
     let mesh = assets.insert_named("optics/wall", primitives::unit_cube());
     let glow = |emissive| MaterialAsset {
@@ -168,9 +239,10 @@ fn check_emissive_bounce(indirect: IndirectMode) -> Result<()> {
             ..Default::default()
         },
     );
+    let mut ids = Vec::new();
     for (z, material, width) in [(3., matte.id, 10.), (-2., emitter.id, 45.)] {
-        spawn_traditional(
-            &mut engine,
+        ids.push(spawn_traditional(
+            engine,
             EntitySpawnDesc {
                 world_position: cam.world_pos + DVec3::Z * z,
                 scale: Vec3::new(width, width, 0.25),
@@ -180,11 +252,11 @@ fn check_emissive_bounce(indirect: IndirectMode) -> Result<()> {
                 ..Default::default()
             },
             false,
-        )?;
+        )?);
     }
-    let red = capture(&mut engine, &cam, phase, 26)?;
+    let red = capture(engine, cam, phase, 26)?;
     assets.insert_with_id(emitter.id, glow([0., 0., 6.]));
-    let blue = capture(&mut engine, &cam, phase, 44)?;
+    let blue = capture(engine, cam, phase, 44)?;
     if indirect == IndirectMode::Irradiance {
         // No shadow-casting flags. Geometry still blocks indirect rays.
         let black = assets.insert_named(
@@ -196,11 +268,11 @@ fn check_emissive_bounce(indirect: IndirectMode) -> Result<()> {
                 ..Default::default()
             },
         );
-        let wall = panel(&mut engine, &cam, black.id, -0.75, 48.)?;
-        let inserted = capture(&mut engine, &cam, phase, 1)?;
-        let blocked = capture(&mut engine, &cam, phase, 18)?;
+        let wall = panel(engine, cam, black.id, -0.75, 48.)?;
+        let inserted = capture(engine, cam, phase, 1)?;
+        let blocked = capture(engine, cam, phase, 18)?;
         engine.world.despawn(wall);
-        let reopened = capture(&mut engine, &cam, phase, 10)?;
+        let reopened = capture(engine, cam, phase, 10)?;
         println!(
             "Field blue {blue:?} inserted {inserted:?} blocked {blocked:?} reopened {reopened:?}"
         );
@@ -208,13 +280,13 @@ fn check_emissive_bounce(indirect: IndirectMode) -> Result<()> {
         assert!((reopened[2] - blue[2]).abs() < 20.);
     }
     engine.render_config.options.indirect = IndirectMode::Ibl;
-    let reference = capture(&mut engine, &cam, phase, 6)?;
+    let reference = capture(engine, cam, phase, 6)?;
     assets.insert_with_id(emitter.id, glow([6., 0., 0.]));
-    let control = capture(&mut engine, &cam, phase, 6)?;
+    let control = capture(engine, cam, phase, 6)?;
     println!("Hidden wall, GI red {red:?}, blue {blue:?}, IBL {reference:?} / {control:?}");
     assert!(red[0] > blue[0] + 15. && blue[2] > red[2] + 15.);
     assert!((0..3).all(|i| (reference[i] - control[i]).abs() < 2.));
-    Ok(())
+    Ok(ids)
 }
 
 fn assert_warm_gi_counters(stats: &GpuStreamStats) {
@@ -319,15 +391,13 @@ fn assert_warm_gi_counters(stats: &GpuStreamStats) {
     );
 }
 
-#[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
+fn check_hidden_lamp_and_near_occlusion(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+) -> Result<Vec<engine_core::EntityId>> {
     use engine_world::LightComponent;
-    let (mut e, cam, phase) = fixture(RenderOptions {
-        reflections: SurfaceMode::Off,
-        shadow: ShadowMode::Mega,
-        ..Default::default()
-    })?;
+    let mut ids = Vec::new();
     let mesh = e
         .assets
         .insert_named("bounce/wall", primitives::unit_cube());
@@ -340,8 +410,8 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
         },
     );
     for z in [2., -6.] {
-        spawn_traditional(
-            &mut e,
+        ids.push(spawn_traditional(
+            e,
             EntitySpawnDesc {
                 world_position: cam.world_pos + DVec3::Z * z,
                 scale: Vec3::new(30., 30., 0.25),
@@ -351,17 +421,17 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
                 ..Default::default()
             },
             false,
-        )?;
+        )?);
     }
-    let dark = capture(&mut e, &cam, phase, 18)?;
+    let dark = capture(e, cam, phase, 18)?;
     // The entire influence sphere is behind the eye, too far to reach
     // the receiver. A frustum-only light list cannot reproduce this bounce.
     let lamp = spawn_light(
-        &mut e,
+        e,
         cam.world_pos - DVec3::Z * 4.2,
         LightComponent::point([1., 0., 0.], 200., 4., 0.1),
     )?;
-    let bounce = capture(&mut e, &cam, phase, 54)?;
+    let bounce = capture(e, cam, phase, 54)?;
     let stats = e
         .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
         .metrics
@@ -369,7 +439,7 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     assert_warm_gi_counters(&stats);
     let counts = stats.radiance;
     e.render_config.options.radiance_cache = RadianceMode::World;
-    let world = capture(&mut e, &cam, phase, 32)?;
+    let world = capture(e, cam, phase, 32)?;
     let world_stats = e
         .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
         .metrics
@@ -377,7 +447,7 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     assert!(world_stats.world_cache[1] > 0);
     assert_eq!(world_stats.directional, [0; 9]);
     e.render_config.options.radiance_cache = RadianceMode::Off;
-    let uncached = capture(&mut e, &cam, phase, 32)?;
+    let uncached = capture(e, cam, phase, 32)?;
     let disabled = e
         .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
         .metrics
@@ -387,22 +457,22 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     assert_eq!(disabled.directional, [0; 9]);
     e.render_config.options.radiance_cache = RadianceMode::Auto;
     e.render_config.options.indirect = IndirectMode::Ibl;
-    let control = capture(&mut e, &cam, phase, 10)?;
+    let control = capture(e, cam, phase, 10)?;
     e.render_config.options.indirect = IndirectMode::Gi12;
-    let _ = capture(&mut e, &cam, phase, 32)?;
+    let _ = capture(e, cam, phase, 32)?;
     e.world.despawn(lamp);
-    let unlit = capture(&mut e, &cam, phase, 12)?;
+    let unlit = capture(e, cam, phase, 12)?;
     // Splitting an unshadowed lamp into many coincident emitters with the
     // same total flux cannot make the secondary surface go dark.
     for _ in 0..96 {
-        spawn_light(
-            &mut e,
+        ids.push(spawn_light(
+            e,
             cam.world_pos - DVec3::Z * 4.2,
             LightComponent::point([1., 0., 0.], 200. / 96., 4., 0.1),
-        )?;
+        )?);
     }
-    let split = capture(&mut e, &cam, phase, 54)?;
-    check_near_occlusion(&mut e, &cam, phase, dark[0])?;
+    let split = capture(e, cam, phase, 54)?;
+    check_near_occlusion(e, cam, phase, dark[0])?;
     println!("96 hidden lamps {split:?} compared to one {bounce:?}");
     println!(
         "Hidden lamp off {dark:?}, on {bounce:?}, IBL {control:?}, world {world:?}, uncached {uncached:?}, removed {unlit:?}, counters {counts:?}"
@@ -413,7 +483,7 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     assert!((world[0] - bounce[0]).abs() < 20.);
     assert!(bounce[0] > dark[0] + 10. && bounce[0] > control[0] + 10.);
     assert!(bounce[0] > bounce[1] + 10.);
-    Ok(())
+    Ok(ids)
 }
 
 fn check_near_occlusion(

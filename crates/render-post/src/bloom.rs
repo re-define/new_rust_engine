@@ -87,8 +87,6 @@ impl BloomPyramid {
             dst_slot: self.targets.mip_slots_u[lvl],
             dst_w,
             dst_h,
-            blend_weight: 1.0,
-            firefly_cap: 16.0,
             ..BloomPush::zeroed()
         };
         let (src, pipeline) = if lvl == 0 {
@@ -99,6 +97,7 @@ impl BloomPyramid {
             pc.src_slot = rdg.image_info(taa_next).sampled_slot;
             pc.threshold = 1.15;
             pc.knee = 0.65;
+            pc.firefly_cap = 16.0;
             (
                 RdgImageAccess::all(taa_next, RdgUsage::ShaderSampledRead),
                 pipes.bloom_prefilter,
@@ -152,7 +151,6 @@ impl BloomPyramid {
             dst_w,
             dst_h,
             blend_weight: WEIGHTS[dst_lvl],
-            firefly_cap: 16.0,
             ..BloomPush::zeroed()
         };
         rdg.add_system(

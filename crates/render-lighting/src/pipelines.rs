@@ -7,6 +7,23 @@ pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
 }
 
+/// Select a pure RayQuery traversal or shadow pipeline from scene cutout capabilities.
+#[inline]
+pub(crate) fn select_ray_traversal_pipeline(
+    rays: &engine_render_core::ray_scene::RayScene,
+    fixed_opaque: engine_rhi::PipelineHandle,
+    no_cutout_vm: engine_rhi::PipelineHandle,
+    full: engine_rhi::PipelineHandle,
+) -> engine_rhi::PipelineHandle {
+    if rays.opaque_geometry() {
+        fixed_opaque
+    } else if !rays.has_interpreted_cutout() {
+        no_cutout_vm
+    } else {
+        full
+    }
+}
+
 engine_render_core::define_compute_pipelines! {
     pub(crate) struct SkyGtaoPipelines {
         compute {
@@ -30,6 +47,8 @@ engine_render_core::define_compute_pipelines! {
             world_light_grid => shaders::WORLD_LIGHT_GRID_COMP,
             world_occluders => shaders::WORLD_OCCLUDERS_COMP,
             occlusion_scan => shaders::OCCLUSION_SCAN_COMP,
+            occlusion_scan_y => shaders::OCCLUSION_SCAN_Y_COMP,
+            occlusion_scan_z => shaders::OCCLUSION_SCAN_Z_COMP,
             filter_light_visibility => shaders::FILTER_LIGHT_VISIBILITY_COMP,
             temporal_direct => shaders::TEMPORAL_DIRECT_COMP,
             spatial_direct => shaders::SPATIAL_DIRECT_COMP,
@@ -39,6 +58,9 @@ engine_render_core::define_compute_pipelines! {
         }
         rays {
             mega_visibility_rt => shaders::MEGA_VISIBILITY_RT_COMP,
+            mega_visibility_fixed_rt => shaders::MEGA_VISIBILITY_FIXED_RT_COMP,
+            mega_visibility_no_vm_rt => shaders::MEGA_VISIBILITY_NO_VM_RT_COMP,
+            mega_visibility_screen_rt => shaders::MEGA_VISIBILITY_SCREEN_RT_COMP,
             lighting_rt => shaders::LIGHTING_RT_COMP,
         }
     }
@@ -57,6 +79,8 @@ engine_render_core::define_compute_pipelines! {
         }
         rays {
             wc_place_rt => shaders::WC_PLACE_RT_COMP,
+            wc_fixed_place_rt => shaders::WC_FIXED_PLACE_RT_COMP,
+            wc_no_vm_place_rt => shaders::WC_NO_VM_PLACE_RT_COMP,
             wc_direct_rt => shaders::WC_DIRECT_RT_COMP,
         }
     }
@@ -70,6 +94,10 @@ engine_render_core::define_compute_pipelines! {
             gi_spawn => shaders::GI_SPAWN_COMP,
             gi_brdf => shaders::GI_BRDF_COMP,
             gi_schedule => shaders::GI_SCHEDULE_COMP,
+            gi_bin_count => shaders::GI_BIN_COUNT_COMP,
+            gi_bin_prefix => shaders::GI_BIN_PREFIX_COMP,
+            gi_bin_scatter => shaders::GI_BIN_SCATTER_COMP,
+            gi_eval_far => shaders::GI_EVAL_FAR_COMP,
             gi_scatter => shaders::GI_SCATTER_COMP,
             gi_filter_integrate => shaders::GI_FILTER_INTEGRATE_COMP,
             gi_trace => shaders::GI_TRACE_COMP,
@@ -77,6 +105,17 @@ engine_render_core::define_compute_pipelines! {
             gi_resolve => shaders::GI_RESOLVE_COMP,
         }
         rays {
+            gi_trace_primary => shaders::GI_TRACE_PRIMARY_COMP,
+            gi_trace_primary_fixed => shaders::GI_TRACE_PRIMARY_FIXED_COMP,
+            gi_trace_primary_no_vm => shaders::GI_TRACE_PRIMARY_NO_VM_COMP,
+            gi_trace_resume => shaders::GI_TRACE_RESUME_COMP,
+            gi_trace_resume_fixed => shaders::GI_TRACE_RESUME_FIXED_COMP,
+            gi_trace_resume_no_vm => shaders::GI_TRACE_RESUME_NO_VM_COMP,
+            gi_trace_bounce => shaders::GI_TRACE_BOUNCE_COMP,
+            gi_trace_bounce_fixed => shaders::GI_TRACE_BOUNCE_FIXED_COMP,
+            gi_trace_bounce_no_vm => shaders::GI_TRACE_BOUNCE_NO_VM_COMP,
+            gi_decode_hits => shaders::GI_DECODE_HITS_COMP,
+            gi_decode_hits_no_vm => shaders::GI_DECODE_HITS_NO_VM_COMP,
             gi_rt => shaders::GI_RT_COMP,
             gi_fixed_rt => shaders::GI_FIXED_RT_COMP,
             gi_shade_rt => shaders::GI_SHADE_RT_COMP,
@@ -99,7 +138,10 @@ engine_render_core::define_compute_pipelines! {
         }
         rays {
             rc_trace_rays => shaders::RC_TRACE_RAYS_COMP,
+            rc_fixed_trace_rays => shaders::RC_FIXED_TRACE_RAYS_COMP,
+            rc_no_vm_trace_rays => shaders::RC_NO_VM_TRACE_RAYS_COMP,
             rc_decode_hits => shaders::RC_DECODE_HITS_COMP,
+            rc_no_vm_decode_hits => shaders::RC_NO_VM_DECODE_HITS_COMP,
             rc_shade_hits => shaders::RC_SHADE_HITS_COMP,
         }
     }
@@ -123,7 +165,10 @@ engine_render_core::define_compute_pipelines! {
         }
         rays {
             field_trace_rays => shaders::FIELD_TRACE_RAYS_COMP,
+            field_fixed_trace_rays => shaders::FIELD_FIXED_TRACE_RAYS_COMP,
+            field_no_vm_trace_rays => shaders::FIELD_NO_VM_TRACE_RAYS_COMP,
             field_decode_hits => shaders::FIELD_DECODE_HITS_COMP,
+            field_no_vm_decode_hits => shaders::FIELD_NO_VM_DECODE_HITS_COMP,
             field_shade_hits => shaders::FIELD_SHADE_HITS_COMP,
         }
     }

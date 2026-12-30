@@ -54,7 +54,7 @@ float neighborWeight(float3 d,float3 toHit) {
     // Chord length is a stable small-angle approximation in the 0.2 rad cone.
     return saturate(1.0-sqrt(max(0.0,2-2*cosine))/0.19966683);
 }
-void spatialFilterDirection(GpuCamera cam,RcCell cell,uint level,RcRay current,float3 d,
+void spatialFilterDirection(GpuCamera cam,float3 center,RcRay current,float3 d,
                             out float3 outBounce,out float3 outSky) {
     float3 sum=unpackRadiance(current.bounce);
     float3 sky=unpackRadiance(current.sky);
@@ -64,7 +64,6 @@ void spatialFilterDirection(GpuCamera cam,RcCell cell,uint level,RcRay current,f
         return;
     }
     float3 hit=d*rcDepth(current);
-    float3 center=rcLocation(cam,cell.cell,level)+rcOffset(pc.data,cell.page);
     float total=1;
     [loop]for(uint i=0;i<6;i++) {
         FilterNeighbor n=neighbors[i];
@@ -78,9 +77,9 @@ void spatialFilterDirection(GpuCamera cam,RcCell cell,uint level,RcRay current,f
         float3 predicted=n.delta+nd*rcDepth(other);
         float w=neighborWeight(d,predicted);
         if(w<=0)continue;
-        // Test visibility strictly in front of the actual hit endpoints (not a fixed 3m offset
-        // that self-occludes all indoor hits < 3m and misses walls > 3.6m!).
-        if(rcBlockedLocal(predicted*0.92) || rcBlocked(rays,toHit*0.92))continue;
+        // Test visibility strictly in front of the actual hit endpoints; `toHit*0.92` shares
+        // exact direction with `toHit`, so `other.depthKey` is already fetched for `otherRay`!
+        if(rcBlockedLocal(predicted*0.92) || rcBlockedKey(other.depthKey,toHit*0.92))continue;
         if(rcLightTag(cam,center+predicted)!=(other.depthKey>>16))continue;
         sum+=unpackRadiance(other.bounce)*w;
         sky+=unpackRadiance(other.sky)*w;
@@ -130,14 +129,22 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
 
     // Unrefined coarse parent tiles share one direction and one raw measurement
     // across all 4 children -> run the 6-neighbor spatial filter ONCE (4x speedup)!
+    // Iterate in 8x8 parent-tile-major order so `(mask & tileBit)` is 100% warp-uniform!
+    float3 center = rcLocation(cam, cell.cell, level) + rcOffset(pc.data, cell.page);
     uint prevRefined = tile->refined;
-    [loop]for(uint baseRay=lane;baseRay<RC_BASE;baseRay+=RC_FILTER_THREADS) {
+    uint baseSide = rcLayout.baseSide;
+    [loop]for(uint iter=lane;iter<RC_BASE;iter+=RC_FILTER_THREADS) {
+        uint tileIdx = iter >> 6u;
+        uint inTile = iter & 63u;
+        uint2 tileXY = uint2(tileIdx % RC_TILE_SIDE, tileIdx / RC_TILE_SIDE) * RC_TILE
+                     + uint2(inTile & 7u, inTile >> 3u);
+        uint baseRay = tileXY.x + tileXY.y * baseSide;
         uint c0=rcLayout.child(baseRay,0);
-        uint tileBit=1u<<rcParentTile(c0);
+        uint tileBit=1u<<tileIdx;
         if((mask&tileBit)==0) {
             RcRay current=raw[c0];
             float3 sum,sky;
-            spatialFilterDirection(cam,cell,level,current,rcLayout.baseDirection(baseRay),sum,sky);
+            spatialFilterDirection(cam,center,current,rcLayout.baseDirection(baseRay),sum,sky);
             bool prevCoarse=(cell.updates==0 || (prevRefined&tileBit)==0);
             if(prevCoarse) {
                 RcRay filtered=blendTemporal(cell,level,tile,c0,current,sum,sky);
@@ -156,7 +163,7 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
                 uint c=rcLayout.child(baseRay,k);
                 RcRay current=raw[c];
                 float3 sum,sky;
-                spatialFilterDirection(cam,cell,level,current,rcLayout.direction(c),sum,sky);
+                spatialFilterDirection(cam,center,current,rcLayout.direction(c),sum,sky);
                 tile->rays[c]=blendTemporal(cell,level,tile,c,current,sum,sky);
             }
         }

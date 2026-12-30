@@ -13,12 +13,13 @@ struct LightGridPush {
 [[vk::push_constant]] ConstantBuffer<LightGridPush> pc;
 
 static const uint WORDS_PER_LANE = LG_MAX_LIGHTS / (32u * 32u);
-// Slim 400 B LDS (down from 8,580 B `sIndices[2048]`) -> 100% SM occupancy on Blackwell!
+// Slim 456 B LDS (down from 8,580 B `sIndices[2048]`) -> 100% SM occupancy on Blackwell!
 groupshared uint sHits[LG_MAX_LIGHTS / 32u];
 groupshared uint sTail[32];
 groupshared uint sWaveSums[4];
 groupshared uint sNonEmptyMask;
 groupshared uint sCount;
+groupshared Froxel sFroxel;
 
 // A cluster is a truncated pyramid. Off-axis, its enclosing AABB can
 // accept many lights behind a side plane. Also account for the actual
@@ -101,14 +102,33 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
     GpuLight* lights=(GpuLight*)cam.primaryLights;
     uint total=min(cam.screen_and_counts.z,LG_MAX_LIGHTS);
     uint* grid=(uint*)pc.light_grid_bda;
+    // Fast path for global-only scenes (`build_parent == 2`): write only the 16-word global header.
+    if (pc.build_parent == 2u) {
+        if (lane == 0u) {
+            uint count = 0u;
+            [loop] while (count < min(total, LG_GLOBAL_WORDS - 1u)) {
+                if (!globalLight(uint(lights[count].dir_and_type.w + 0.5))) break;
+                grid[LG_GLOBAL_OFFSET + 1u + count] = count;
+                ++count;
+            }
+            grid[LG_GLOBAL_OFFSET] = count;
+        }
+        return;
+    }
     // Lane i owns light i, i+32, ... throughout the coarse and fine passes.
     // This keeps loads contiguous and never truncates a crowded parent.
     if(pc.build_parent!=0) {
-        Froxel region=makeFroxel(cam,groupID*pc.parent_width,pc.parent_width);
+        if (lane == 0u) sFroxel = makeFroxel(cam, groupID * pc.parent_width, pc.parent_width);
+        GroupMemoryBarrierWithGroupSync();
+        Froxel region = sFroxel;
         uint target=parentOffset(groupID);
         [unroll]for(uint k=0;k<WORDS_PER_LANE;k++) {
-            uint mask=0;
             uint first=lane+1024u*k;
+            if (first >= total) {
+                grid[target+k*32u+lane]=0u;
+                continue;
+            }
+            uint mask=0;
             [loop]for(uint i=first;i<min(total,first+1024u);i+=32u)
                 if(overlaps(cam,lights[i],region,true))mask|=1u<<((i-first)>>5u);
             grid[target+k*32u+lane]=mask;
@@ -127,15 +147,30 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
         }
         grid[LG_GLOBAL_OFFSET]=count;
     }
-    if (lane == 0u) sNonEmptyMask = 0u;
+    uint waveSize = WaveGetLaneCount();
+    uint source=parentOffset(groupID/pc.parent_width);
+    uint p0 = (pc.parent_width > 1u)
+        ? grid[source + lane]
+        : (lane < total ? 0xffffffffu : 0u);
+    uint p1 = (pc.parent_width > 1u && total > 1024u)
+        ? grid[source + 32u + lane]
+        : ((lane + 1024u < total) ? 0xffffffffu : 0u);
+    // Empty-parent early exit: skips `makeFroxel`, LDS zeroing, and all barriers!
+    if (waveSize == 32u && WaveActiveAllTrue((p0 | p1) == 0u)) {
+        if (lane == 0u) grid[base_off] = 0u;
+        return;
+    }
+    if (lane == 0u) {
+        sNonEmptyMask = 0u;
+        sFroxel = makeFroxel(cam, groupID, 1);
+    }
     [unroll]for(uint k=0;k<WORDS_PER_LANE;k++)sHits[lane+k*32u]=0;
     GroupMemoryBarrierWithGroupSync();
-    Froxel f=makeFroxel(cam,groupID,1);
-    uint source=parentOffset(groupID/pc.parent_width);
+    Froxel f = sFroxel;
+    uint pMasks[2] = { p0, p1 };
     [unroll]for(uint k=0;k<WORDS_PER_LANE;k++) {
         uint first=lane+1024u*k;
-        uint mask=0xffffffffu;
-        if(pc.parent_width>1)mask=grid[source+k*32u+lane];
+        uint mask=pMasks[k];
         [loop]while(mask!=0) {
             uint i=first+uint(firstbitlow(mask))*32u;
             if(i>=total)break;
@@ -148,58 +183,65 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
 
     // Direct 2-index-per-word packing without 8 KiB `sIndices[2048]` LDS:
     // Each lane owns contiguous ascending light words `[base .. base + WORDS_PER_LANE)`.
-    // Only odd lane boundaries share a 32-bit word via `sTail[prevLane]` (128 B LDS).
+    // Only odd lane boundaries share a 32-bit word via `WaveReadLaneAt` (Wave32) or `sTail` (fallback).
     static_assert(LG_PER_WORD == 2u && WORDS_PER_LANE == 2u, "compact light grid packing assumes 2 indices per word");
     uint base = lane * WORDS_PER_LANE;
     uint m0 = sHits[base];
     uint m1 = sHits[base + 1u];
     uint hits = countbits(m0) + countbits(m1);
 
-    uint waveSize = WaveGetLaneCount();
     uint first = WavePrefixSum(hits);
-    if (waveSize < 32u) {
-        uint waveIdx = lane / waveSize;
-        if (WaveGetLaneIndex() == waveSize - 1u) sWaveSums[waveIdx] = first + hits;
-        if (hits > 0u) InterlockedOr(sNonEmptyMask, 1u << lane);
-    } else {
-        // Must execute across ALL active lanes in the wave (never inside `if (lane == 0u)`!).
-        uint nonEmptyBallot = WaveActiveBallot(hits > 0u).x;
-        if (lane == 0u) sNonEmptyMask = nonEmptyBallot;
-    }
     uint lastIdx = 0u;
     if (hits > 0u) {
         lastIdx = (m1 != 0u)
             ? (((base + 1u) << 5u) | uint(firstbithigh(m1)))
             : ((base << 5u) | uint(firstbithigh(m0)));
-        sTail[lane] = lastIdx;
     }
-    GroupMemoryBarrierWithGroupSync();
-    if (waveSize < 32u) {
+    uint end = first + hits;
+    uint nonEmptyMask;
+    uint totalCount;
+    uint prevTail = 0u;
+    if (waveSize == 32u) {
+        // Pure Wave32 register shuffle path: eliminates BOTH remaining workgroup barriers!
+        nonEmptyMask = WaveActiveBallot(hits > 0u).x;
+        totalCount = WaveReadLaneAt(end, 31u);
+        uint prevMask = nonEmptyMask & ((1u << lane) - 1u);
+        uint prevLane = (prevMask != 0u) ? uint(firstbithigh(prevMask)) : 0u;
+        prevTail = WaveReadLaneAt(lastIdx, prevLane);
+        if (lane == 31u) grid[base_off] = totalCount;
+    } else {
         uint waveIdx = lane / waveSize;
+        if (WaveGetLaneIndex() == waveSize - 1u) sWaveSums[waveIdx] = end;
+        if (hits > 0u) {
+            InterlockedOr(sNonEmptyMask, 1u << lane);
+            sTail[lane] = lastIdx;
+        }
+        GroupMemoryBarrierWithGroupSync();
         for (uint w = 0u; w < waveIdx; ++w) {
             first += sWaveSums[w];
         }
+        end = first + hits;
+        if (lane == 31u) {
+            sCount = end;
+            grid[base_off] = end;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        nonEmptyMask = sNonEmptyMask;
+        totalCount = sCount;
+        uint prevMask = nonEmptyMask & ((1u << lane) - 1u);
+        if (prevMask != 0u) prevTail = sTail[uint(firstbithigh(prevMask))];
     }
-    uint end = first + hits;
-    if (lane == 31u) {
-        sCount = end;
-        grid[base_off] = end;
-    }
-    GroupMemoryBarrierWithGroupSync();
 
     if (hits == 0u) return;
-    uint totalCount = sCount;
     uint rank = first;
     uint w0 = m0;
     uint w1 = m1;
-    // Helper macro-style inline bit pop in strictly ascending order:
-    // pop next from w0 first, then w1.
+    // Pop indices in strictly ascending order: w0 first, then w1.
     if ((rank & 1u) != 0u) {
         uint idx0;
         if (w0 != 0u) { idx0 = (base << 5u) | uint(firstbitlow(w0)); w0 &= w0 - 1u; }
         else          { idx0 = ((base + 1u) << 5u) | uint(firstbitlow(w1)); w1 &= w1 - 1u; }
-        uint prevLane = uint(firstbithigh(sNonEmptyMask & ((1u << lane) - 1u)));
-        grid[base_off + 1u + (rank >> 1u)] = sTail[prevLane] | (idx0 << LG_INDEX_BITS);
+        grid[base_off + 1u + (rank >> 1u)] = prevTail | (idx0 << LG_INDEX_BITS);
         rank += 1u;
     }
     while (rank + 1u < end) {

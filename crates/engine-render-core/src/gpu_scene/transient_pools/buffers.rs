@@ -28,6 +28,12 @@ struct BufferReqKey {
     usage: BufferUsage,
 }
 
+struct ResolvedBufferSpecs {
+    unbound: Vec<Option<TransientBuffer<'static>>>,
+    pack_specs: Vec<IntervalPackSpec>,
+    intervals: Vec<TransientInterval>,
+}
+
 /// Pass-granularity dynamically aliased transient GPU buffer pool backed by persistent
 /// linear `TransientMemoryHeap`s and a 16-frame GC `PlacedResourceCache`.
 ///
@@ -185,48 +191,30 @@ impl TransientBufferPool {
         }
     }
 
-    fn repack(
+    fn clear_empty_pool(&mut self, deletions: &DeferredDeletionQueue, retire_tl: u64) {
+        for old_heap in self.heaps.drain(..) {
+            let old_id = old_heap.allocation_id();
+            for stale in self.cache.evict_where(|k| k.heap_alloc_id == old_id) {
+                deletions.push(retire_tl, stale);
+            }
+            deletions.push(retire_tl, old_heap);
+        }
+        self.needs_repack = false;
+        self.physical_bytes = 0;
+        self.saved_bytes = 0;
+        self.gantt.clear();
+    }
+
+    fn resolve_specs(
         &mut self,
         device: &Arc<VulkanDevice>,
-        deletions: &DeferredDeletionQueue,
-        retire_tl: u64,
+        active_specs: &[TransientBufferDesc],
         extend_lifetimes: bool,
-    ) -> Result<()> {
-        self.epoch += 1;
-        let epoch = self.epoch;
-
-        for (_, (buf, _, key)) in self.packed.drain() {
-            self.cache.release(key, buf, epoch);
-        }
-        for (_, old_buf) in self.standalone.drain() {
-            deletions.push(retire_tl, old_buf);
-        }
-
-        let active_specs: Vec<TransientBufferDesc> = self
-            .specs
-            .iter()
-            .copied()
-            .filter(|s| self.observed_intervals.contains_key(s.name))
-            .collect();
-        if active_specs.is_empty() {
-            for old_heap in self.heaps.drain(..) {
-                let old_id = old_heap.allocation_id();
-                for stale in self.cache.evict_where(|k| k.heap_alloc_id == old_id) {
-                    deletions.push(retire_tl, stale);
-                }
-                deletions.push(retire_tl, old_heap);
-            }
-            self.needs_repack = false;
-            self.physical_bytes = 0;
-            self.saved_bytes = 0;
-            self.gantt.clear();
-            return Ok(());
-        }
-
-        let mut unbound: Vec<Option<TransientBuffer<'_>>> = Vec::with_capacity(active_specs.len());
-        let mut pack_specs: Vec<IntervalPackSpec> = Vec::with_capacity(active_specs.len());
-        let mut intervals: Vec<TransientInterval> = Vec::with_capacity(active_specs.len());
-        for desc in &active_specs {
+    ) -> Result<ResolvedBufferSpecs> {
+        let mut unbound = Vec::with_capacity(active_specs.len());
+        let mut pack_specs = Vec::with_capacity(active_specs.len());
+        let mut intervals = Vec::with_capacity(active_specs.len());
+        for desc in active_specs {
             let req_key = BufferReqKey {
                 size: desc.size,
                 usage: desc.usage,
@@ -257,12 +245,47 @@ impl TransientBufferPool {
             intervals.push(iv);
             unbound.push(pending_buf);
         }
+        Ok(ResolvedBufferSpecs {
+            unbound,
+            pack_specs,
+            intervals,
+        })
+    }
 
-        let packed = pack_transient_intervals(&pack_specs);
+    fn repack(
+        &mut self,
+        device: &Arc<VulkanDevice>,
+        deletions: &DeferredDeletionQueue,
+        retire_tl: u64,
+        extend_lifetimes: bool,
+    ) -> Result<()> {
+        self.epoch += 1;
+        let epoch = self.epoch;
+
+        for (_, (buf, _, key)) in self.packed.drain() {
+            self.cache.release(key, buf, epoch);
+        }
+        for (_, old_buf) in self.standalone.drain() {
+            deletions.push(retire_tl, old_buf);
+        }
+
+        let active_specs: Vec<TransientBufferDesc> = self
+            .specs
+            .iter()
+            .copied()
+            .filter(|s| self.observed_intervals.contains_key(s.name))
+            .collect();
+        if active_specs.is_empty() {
+            self.clear_empty_pool(deletions, retire_tl);
+            return Ok(());
+        }
+
+        let mut resolved = self.resolve_specs(device, &active_specs, extend_lifetimes)?;
+        let packed = pack_transient_intervals(&resolved.pack_specs);
         let cache = &mut self.cache;
         let selected_heaps = reconcile_heaps(
             &mut self.heaps,
-            &pack_specs,
+            &resolved.pack_specs,
             &packed,
             HeapReconcile {
                 device,
@@ -297,7 +320,7 @@ impl TransientBufferPool {
             let buf = if let Some(cached) = self.cache.acquire(&key) {
                 cached
             } else {
-                let pending = match unbound[idx].take() {
+                let pending = match resolved.unbound[idx].take() {
                     Some(tb) => tb,
                     None => TransientBuffer::new(device, desc.name, desc.size, desc.usage)?,
                 };
@@ -306,14 +329,15 @@ impl TransientBufferPool {
                     .bind_into_heap(Arc::clone(heap))?
             };
             self.packed.insert(desc.name, (buf, region, key));
-            self.packed_intervals.insert(desc.name, intervals[idx]);
+            self.packed_intervals
+                .insert(desc.name, resolved.intervals[idx]);
             gantt.push(make_gantt_bar(
                 desc.name,
                 true,
                 region.heap_id,
                 region.byte_start,
                 region.byte_end,
-                intervals[idx],
+                resolved.intervals[idx],
             ));
         }
 

@@ -1,9 +1,8 @@
 //! Fresh images upload on the transfer queue. Resident image updates and
 //! every transition to shader-read layout execute on the graphics queue.
-use crate::commands::StagingImageCopyCmd;
 use crate::convert::{vk_buffer, vk_extent3d, vk_image, vk_image_layout};
 use ash::vk::{self, AccessFlags2 as Access, ImageLayout as Layout, PipelineStageFlags2 as Stage};
-use engine_rhi::ImageLayout;
+use engine_rhi::{ImageLayout, StagingImageCopyCmd};
 
 fn shader_stages() -> Stage {
     Stage::COMPUTE_SHADER | Stage::FRAGMENT_SHADER
@@ -23,7 +22,7 @@ fn barrier(copy: &StagingImageCopyCmd) -> vk::ImageMemoryBarrier2<'static> {
 
 fn prepare(copy: &StagingImageCopyCmd) -> vk::ImageMemoryBarrier2<'static> {
     let src = if copy.old_layout == ImageLayout::Undefined {
-        Stage::TOP_OF_PIPE
+        Stage::NONE
     } else {
         shader_stages()
     };
@@ -39,7 +38,7 @@ fn prepare(copy: &StagingImageCopyCmd) -> vk::ImageMemoryBarrier2<'static> {
 fn finish(copy: &StagingImageCopyCmd) -> vk::ImageMemoryBarrier2<'static> {
     // The transfer timeline provides availability for cross-queue uploads.
     let (src, access) = if copy.old_layout == ImageLayout::Undefined {
-        (Stage::TOP_OF_PIPE, Access::NONE)
+        (Stage::NONE, Access::NONE)
     } else {
         (Stage::COPY, Access::TRANSFER_WRITE)
     };
@@ -116,10 +115,11 @@ mod tests {
             regions: vec![],
         };
         let fresh = prepare(&image);
-        assert_eq!(fresh.src_stage_mask, Stage::TOP_OF_PIPE);
+        assert_eq!(fresh.src_stage_mask, Stage::NONE);
         assert_eq!(fresh.dst_access_mask, Access::TRANSFER_WRITE);
         assert_eq!(fresh.subresource_range.level_count, 1);
         let acquire = finish(&image);
+        assert_eq!(acquire.src_stage_mask, Stage::NONE);
         assert_eq!(fresh.new_layout, acquire.old_layout);
         assert_eq!(acquire.src_access_mask, Access::NONE);
         assert_eq!(acquire.dst_access_mask, Access::SHADER_SAMPLED_READ);

@@ -1,179 +1,86 @@
-//! NDAG asset metadata types, root page placement, and asset registration / retirement.
+//! NDAG asset registration, root page placement, metadata staging, and asset retirement.
 
+mod types;
 mod voxel_fallback;
+
+use types::DagAssetRayInfo;
+pub(super) use types::{
+    PendingDagMetadata, PendingRootUpload, ReadyStreamingPage, RegisteredDagAsset,
+    ResidentStreamingPage, RootPage, RootUploadPayload,
+};
 
 use super::clas_pool::PageClasEvent;
 use super::fixups::{PageFlags, PageWrites};
 use super::hints::ViewHints;
 use super::{GeometryStreamingSystem, shared_root};
 use anyhow::Result;
-use engine_assets::{
-    FixupChunk, GpuBvhNode, GpuClusterAsset, GpuPagedClusterGroup, PageStreamingState,
-    PagedDagMetadata, decode_streaming_page_blob,
-};
-use engine_jobs::io::IoReceipt;
+use engine_assets::{FixupChunk, GpuClusterAsset, PageStreamingState, PagedDagMetadata};
 use engine_rhi::{BufferUsage, StagingCopyCmd};
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation,
-    StagingRingBuffer,
+    StagingRingBuffer, VulkanDevice,
 };
-use std::path::PathBuf;
 use std::sync::Arc;
 use voxel_fallback::collect_voxel_ray_fallback_pages;
 
-/// Hold the decoded tables until the initial residency cut is known.
-pub(super) struct PendingDagMetadata {
+struct AssetGpuBuffers {
+    bvh_buf: GpuBuffer,
+    groups_buf: GpuBuffer,
+    asset_desc_buf: GpuBuffer,
     desc: GpuClusterAsset,
-    nodes: Vec<GpuBvhNode>,
-    groups: Vec<GpuPagedClusterGroup>,
 }
 
-/// Read-only `.ndag` asset metadata exposed to `DagBlasPool` and KHR fallback.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DagAssetRayInfo {
-    pub(crate) asset_desc_bda: u64,
-    pub(crate) revision: u32,
-    pub(crate) min_voxel_error: f32,
-    pub(crate) bounds_radius: f32,
-    pub(crate) root_uploaded: bool,
-    pub(crate) root_clusters: u32,
-    pub(crate) resident_clusters: u32,
-    pub(crate) multi_tier: bool,
-    pub(crate) has_skin_stream: bool,
+fn allocate_asset_buffers(
+    device: &Arc<VulkanDevice>,
+    mesh_name: &str,
+    runtime_asset_id: u32,
+    meta: &PagedDagMetadata,
+) -> Result<AssetGpuBuffers> {
+    let allocate = |name: &str, data: &[u8]| {
+        GpuBuffer::new(
+            Arc::clone(device),
+            MemoryClass::Geometry,
+            &format!("{name}_{mesh_name}"),
+            data.len().max(16) as u64,
+            BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )
+    };
+    let bvh_buf = allocate("DagBvh", bytemuck::cast_slice(&meta.bvh_nodes))?;
+    let groups_buf = allocate("DagGrp", bytemuck::cast_slice(&meta.groups))?;
+    let desc = GpuClusterAsset {
+        bvh_bda: bvh_buf.device_address,
+        groups_bda: groups_buf.device_address,
+        bvh_node_count: meta.bvh_nodes.len() as u32,
+        group_count: meta.groups.len() as u32,
+        meshlet_count: meta.total_meshlets,
+        bvh_depth: meta.bvh_depth,
+        voxel_cluster_count: meta.voxel_cluster_count,
+        root_group_start: meta.root_group_start,
+        root_group_count: meta.root_group_count,
+        root_max_error: meta.root_max_error,
+        runtime_asset_id,
+        num_root_pages: meta.num_root_pages,
+        num_streaming_pages: meta.num_streaming_pages,
+        flags: u32::from(meta.has_voxel_bricks) | (u32::from(meta.has_skin_stream) << 1),
+    };
+    let asset_desc_buf = allocate("DagDesc", bytemuck::bytes_of(&desc))?;
+    Ok(AssetGpuBuffers {
+        bvh_buf,
+        groups_buf,
+        asset_desc_buf,
+        desc,
+    })
 }
 
-pub(super) struct RegisteredDagAsset {
-    pub(super) hints: ViewHints,
-    pub(super) generation: u64,
-    pub(super) accept_requests_at: u64,
-    pub(super) bvh_buf: GpuBuffer,
-    pub(super) groups_buf: GpuBuffer,
-    pub(super) asset_desc_buf: GpuBuffer,
-    pub(super) group_count: usize,
-    pub(super) page_states: Vec<PageStreamingState>,
-    pub(super) page_dependencies: Vec<u32>,
-    pub(super) num_root_pages: u32,
-    pub(super) root_pages_uploaded: u32,
-    pub(super) root_clusters: u32,
-    pub(super) resident_clusters: u32,
-    pub(super) num_streaming_pages: u32,
-    pub(super) has_voxel_bricks: bool,
-    pub(super) has_skin_stream: bool,
-    pub(super) min_voxel_error: f32,
-    pub(super) bounds_radius: f32,
-    pub(super) multi_tier: bool,
-    /// Streaming page indices (`0..num_streaming_pages`) pinned in VRAM to guarantee a 100%
-    /// watertight triangle cut beneath every voxel branch for 360-degree MegaGeometry ray tracing.
-    pub(super) pinned_ray_pages: Vec<bool>,
-    /// Unpacked triangle fallback from `RootPage`s retained ONLY on non-CLAS (KHR) GPUs
-    /// so static meshes can release cold CPU geometry on all GPU vendors.
-    pub(super) khr_root_triangles: Option<engine_assets::UnpackedPageTriangles>,
-    pub(super) file_path: Option<PathBuf>,
-    pub(super) in_memory_streaming_blobs: Option<Vec<Vec<u8>>>,
-    pub(super) roots: Vec<RootPage>,
-    /// Maps streaming page `(page_idx - num_root_pages)` -> physical slot in `stream_pool_buf`.
-    pub(super) stream_to_phys: Vec<Option<u32>>,
-    /// Prevents duplicate page IO requests for the same streaming page while in flight.
-    pub(super) stream_pending_io: Vec<bool>,
-    /// Last streaming tick (`frame_counter`) at which GPU feedback (or a dependent child) requested each
-    /// streaming page; ready-but-uninstalled pages that stop being requested are dropped.
-    pub(super) stream_last_request_frame: Vec<u64>,
-    pub(super) stream_priority: Vec<u16>,
-}
-
-impl RegisteredDagAsset {
-    pub(super) fn streaming_parents(&self, page: u32) -> impl Iterator<Item = u32> + '_ {
-        let state = self.page_states[page as usize];
-        let start = state.deps_start as usize;
-        self.page_dependencies[start..start + state.deps_count as usize]
-            .iter()
-            .copied()
-            .filter(|&parent| parent >= self.num_root_pages)
+fn unpack_khr_root_triangles(
+    meta: &PagedDagMetadata,
+) -> Option<engine_assets::UnpackedPageTriangles> {
+    let mut unpacked = engine_assets::UnpackedPageTriangles::default();
+    for (_, payload) in &meta.root_pages {
+        engine_assets::append_page_triangles(payload, &mut unpacked);
     }
-
-    pub(super) fn stream_slot(&self, page: u32) -> Option<u32> {
-        let index = page.checked_sub(self.num_root_pages)? as usize;
-        self.stream_to_phys.get(index).copied().flatten()
-    }
-
-    pub(super) fn orphaned(&self, page: u32) -> bool {
-        self.streaming_parents(page).any(|parent| {
-            let i = (parent - self.num_root_pages) as usize;
-            self.stream_to_phys[i].is_none() && !self.stream_pending_io[i]
-        })
-    }
-
-    pub(super) fn parent_slots(&self, page: u32) -> impl Iterator<Item = Option<u32>> + '_ {
-        self.streaming_parents(page).map(|p| self.stream_slot(p))
-    }
-}
-
-pub(super) struct RootPage {
-    pub(super) slot: u32,
-    pub(super) shared_bin: Option<u32>,
-    pub(super) flags: PageFlags,
-}
-
-pub(super) struct ResidentStreamingPage {
-    pub(super) runtime_asset_id: u32,
-    pub(super) resource_page_idx: u32,
-    pub(super) lod_level: u8,
-    pub(super) last_used_timeline: u64,
-    /// A page cannot be evicted while any of its children are resident.
-    pub(super) child_resident_count: u32,
-    pub(super) fixup: FixupChunk,
-    pub(super) flags: PageFlags,
-}
-
-pub(super) enum RootUploadPayload {
-    Full(Vec<u8>),
-    Slices(Vec<shared_root::SharedSliceUpload>),
-}
-
-impl RootUploadPayload {
-    pub(super) fn byte_len(&self) -> u64 {
-        match self {
-            Self::Full(bytes) => bytes.len() as u64,
-            Self::Slices(slices) => slices.iter().map(|s| s.bytes.len() as u64 + 16).sum(),
-        }
-    }
-}
-
-pub(super) struct PendingRootUpload {
-    /// A detached shared slice still carries the header for its surviving siblings.
-    pub(super) owner: Option<u32>,
-    pub(super) phys_slot: u32,
-    pub(super) shared_bin: Option<u32>,
-    pub(super) cluster_base: u32,
-    pub(super) cluster_count: u32,
-    pub(super) payload: RootUploadPayload,
-    pub(super) fixup: FixupChunk,
-}
-
-pub(super) struct ReadyStreamingPage {
-    pub(super) receipt: Option<IoReceipt>,
-    pub(super) runtime_asset_id: u32,
-    pub(super) resource_page_idx: u32,
-    pub(super) fixup: FixupChunk,
-    pub(super) payload: Vec<u8>,
-}
-
-impl ReadyStreamingPage {
-    pub(super) fn decode(
-        runtime_asset_id: u32,
-        resource_page_idx: u32,
-        state: PageStreamingState,
-        raw: &[u8],
-    ) -> Option<Self> {
-        let (fixup, payload) = decode_streaming_page_blob(raw, state.fixup_size, state.page_size)?;
-        Some(Self {
-            receipt: None,
-            runtime_asset_id,
-            resource_page_idx,
-            fixup,
-            payload,
-        })
-    }
+    (!unpacked.indices.is_empty()).then_some(unpacked)
 }
 
 impl GeometryStreamingSystem {
@@ -359,35 +266,12 @@ impl GeometryStreamingSystem {
         let reuse = self.free_asset_ids.last().copied();
         let runtime_asset_id = reuse.unwrap_or(self.assets.len() as u32);
 
-        let allocate = |name: &str, data: &[u8]| {
-            GpuBuffer::new(
-                Arc::clone(&self.device),
-                MemoryClass::Geometry,
-                &format!("{name}_{mesh_name}"),
-                data.len().max(16) as u64,
-                BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )
-        };
-        let bvh_buf = allocate("DagBvh", bytemuck::cast_slice(&meta.bvh_nodes))?;
-        let groups_buf = allocate("DagGrp", bytemuck::cast_slice(&meta.groups))?;
-        let desc = GpuClusterAsset {
-            bvh_bda: bvh_buf.device_address,
-            groups_bda: groups_buf.device_address,
-            bvh_node_count: meta.bvh_nodes.len() as u32,
-            group_count: meta.groups.len() as u32,
-            meshlet_count: meta.total_meshlets,
-            bvh_depth: meta.bvh_depth,
-            voxel_cluster_count: meta.voxel_cluster_count,
-            root_group_start: meta.root_group_start,
-            root_group_count: meta.root_group_count,
-            root_max_error: meta.root_max_error,
-            runtime_asset_id,
-            num_root_pages: meta.num_root_pages,
-            num_streaming_pages: meta.num_streaming_pages,
-            flags: u32::from(meta.has_voxel_bricks) | (u32::from(meta.has_skin_stream) << 1),
-        };
-        let asset_desc_buf = allocate("DagDesc", bytemuck::bytes_of(&desc))?;
+        let AssetGpuBuffers {
+            bvh_buf,
+            groups_buf,
+            asset_desc_buf,
+            desc,
+        } = allocate_asset_buffers(&self.device, mesh_name, runtime_asset_id, &meta)?;
         let has_voxel_bricks = meta.has_voxel_bricks || meta.voxel_cluster_count > 0;
         let (pinned_ray_pages, min_voxel_error, preloaded_ray_pages) = if has_voxel_bricks {
             self.voxel_asset_count += 1;
@@ -397,11 +281,7 @@ impl GeometryStreamingSystem {
         };
 
         let khr_root_triangles = if !self.clas_tracking_enabled && !meta.has_voxel_bricks {
-            let mut unpacked = engine_assets::UnpackedPageTriangles::default();
-            for (_, payload) in &meta.root_pages {
-                engine_assets::append_page_triangles(payload, &mut unpacked);
-            }
-            (!unpacked.indices.is_empty()).then_some(unpacked)
+            unpack_khr_root_triangles(&meta)
         } else {
             None
         };
@@ -540,26 +420,23 @@ impl GeometryStreamingSystem {
             .sum::<u64>();
         let mut reclaimed_bins = Vec::new();
         for r in asset.roots {
-            if let Some(bin_id) = r.shared_bin {
-                if let Some(reclaimed_slot) = self.shared_roots.release(bin_id) {
+            let reclaimed_slot = match r.shared_bin {
+                Some(bin_id) => {
+                    let Some(slot) = self.shared_roots.release(bin_id) else {
+                        continue;
+                    };
                     reclaimed_bins.push(bin_id);
-                    self.root_slot_resident[reclaimed_slot as usize] = false;
-                    self.free_root_slots.push(reclaimed_slot);
-                    self.push_clas_event(PageClasEvent::Evicted {
-                        is_root: true,
-                        phys_slot: reclaimed_slot,
-                    });
-                    self.stats.root_pages_resident -= 1;
+                    slot
                 }
-            } else {
-                self.root_slot_resident[r.slot as usize] = false;
-                self.free_root_slots.push(r.slot);
-                self.push_clas_event(PageClasEvent::Evicted {
-                    is_root: true,
-                    phys_slot: r.slot,
-                });
-                self.stats.root_pages_resident -= 1;
-            }
+                None => r.slot,
+            };
+            self.root_slot_resident[reclaimed_slot as usize] = false;
+            self.free_root_slots.push(reclaimed_slot);
+            self.push_clas_event(PageClasEvent::Evicted {
+                is_root: true,
+                phys_slot: reclaimed_slot,
+            });
+            self.stats.root_pages_resident -= 1;
         }
         if !reclaimed_bins.is_empty() {
             self.pending_root_uploads

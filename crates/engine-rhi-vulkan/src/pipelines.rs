@@ -6,12 +6,14 @@ use crate::convert::{
     from_vk_pipeline, vk_color_blend_attachment, vk_compare_op, vk_cull_mode, vk_format,
     vk_front_face, vk_pipeline_layout, vk_polygon_mode, vk_sample_count,
 };
+use crate::device::spirv_words;
 use anyhow::{Result, anyhow, ensure};
-use ash::vk;
+use ash::vk::{self, TaggedStructure as _};
 use engine_rhi::{
     ColorBlendAttachment, ComputePipelineDesc, GraphicsPipelineDesc, GraphicsShaderStages,
     PipelineHandle, PipelineLayoutHandle, SpecializationEntry,
 };
+use std::borrow::Cow;
 use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -47,17 +49,34 @@ impl PackedSpecialization {
     }
 }
 
-struct Shader<'a> {
-    device: &'a VulkanDevice,
-    handle: vk::ShaderModule,
+/// Shader stage source: uses Vulkan 1.4 / `VK_KHR_maintenance5` inline `ShaderModuleCreateInfo`
+/// when available (zero `vkCreateShaderModule`/`vkDestroyShaderModule` driver calls) with a clean
+/// `VkShaderModule` RAII fallback on older Vulkan 1.3 devices.
+enum Shader<'a, 'c> {
+    Inline(Cow<'c, [u32]>),
+    Module {
+        device: &'a VulkanDevice,
+        handle: vk::ShaderModule,
+    },
 }
 
-impl<'a> Shader<'a> {
-    fn new(device: &'a VulkanDevice, code: &[u8]) -> Result<Self> {
-        Ok(Self {
-            device,
-            handle: device.create_shader_module(code)?,
-        })
+impl<'a, 'c> Shader<'a, 'c> {
+    fn new(device: &'a VulkanDevice, code: &'c [u8]) -> Result<Self> {
+        if device.supports_maintenance5 {
+            Ok(Self::Inline(spirv_words(code)?))
+        } else {
+            Ok(Self::Module {
+                device,
+                handle: device.create_shader_module(code)?,
+            })
+        }
+    }
+
+    fn inline_create_info(&self) -> Option<vk::ShaderModuleCreateInfo<'_>> {
+        match self {
+            Self::Inline(words) => Some(vk::ShaderModuleCreateInfo::default().code(words)),
+            Self::Module { .. } => None,
+        }
     }
 
     fn stage<'n>(
@@ -65,11 +84,16 @@ impl<'a> Shader<'a> {
         stage: vk::ShaderStageFlags,
         entry: &'n CString,
         spec: Option<&'n vk::SpecializationInfo<'n>>,
+        inline_mod: Option<&'n mut vk::ShaderModuleCreateInfo<'n>>,
     ) -> vk::PipelineShaderStageCreateInfo<'n> {
         let mut info = vk::PipelineShaderStageCreateInfo::default()
             .stage(stage)
-            .module(self.handle)
             .name(entry.as_c_str());
+        if let Some(mod_info) = inline_mod {
+            info = info.push(mod_info);
+        } else if let Self::Module { handle, .. } = self {
+            info = info.module(*handle);
+        }
         if let Some(spec) = spec {
             info = info.specialization_info(spec);
         }
@@ -77,17 +101,19 @@ impl<'a> Shader<'a> {
     }
 }
 
-impl Drop for Shader<'_> {
+impl Drop for Shader<'_, '_> {
     fn drop(&mut self) {
-        unsafe { self.device.device.destroy_shader_module(self.handle, None) }
+        if let Self::Module { device, handle } = self {
+            unsafe { device.device.destroy_shader_module(*handle, None) }
+        }
     }
 }
 
-fn compile_graphics_stages<'a>(
+fn compile_graphics_stages<'a, 'c>(
     device: &'a VulkanDevice,
-    stages: GraphicsShaderStages<'_>,
-) -> Result<(Vec<(vk::ShaderStageFlags, Shader<'a>)>, bool)> {
-    let mut owned_shaders: Vec<(vk::ShaderStageFlags, Shader<'a>)> = Vec::with_capacity(3);
+    stages: GraphicsShaderStages<'c>,
+) -> Result<(Vec<(vk::ShaderStageFlags, Shader<'a, 'c>)>, bool)> {
+    let mut owned_shaders: Vec<(vk::ShaderStageFlags, Shader<'a, 'c>)> = Vec::with_capacity(3);
     let is_vertex_pipeline = match stages {
         GraphicsShaderStages::Vertex { vertex, fragment } => {
             owned_shaders.push((vk::ShaderStageFlags::VERTEX, Shader::new(device, vertex)?));
@@ -125,6 +151,7 @@ pub struct PipelinePool {
     layout: vk::PipelineLayout,
     cache: vk::PipelineCache,
     cache_path: Option<PathBuf>,
+    cache_dirty: bool,
     handles: Vec<vk::Pipeline>,
 }
 
@@ -168,6 +195,7 @@ impl PipelinePool {
             layout: vk_pipeline_layout(layout),
             cache,
             cache_path,
+            cache_dirty: false,
             handles: Vec::new(),
         }
     }
@@ -188,12 +216,13 @@ impl PipelinePool {
                     .device
                     .merge_pipeline_caches(self.cache, &srcs)?;
             }
+            self.cache_dirty = true;
         }
         Ok(())
     }
 
     /// Flush the current `VkPipelineCache` bytes atomically to disk if a cache path is configured.
-    pub fn save_cache(&self) -> Result<()> {
+    pub fn save_cache(&mut self) -> Result<()> {
         let Some(path) = &self.cache_path else {
             return Ok(());
         };
@@ -210,6 +239,7 @@ impl PipelinePool {
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
         }
+        self.cache_dirty = false;
         Ok(())
     }
 
@@ -220,17 +250,24 @@ impl PipelinePool {
     pub fn compute_desc(&mut self, desc: &ComputePipelineDesc<'_>) -> Result<PipelineHandle> {
         let entry = CString::new(desc.entry_point)?;
         let shader = Shader::new(&self.device, desc.code)?;
+        let mut inline_mod = shader.inline_create_info();
         let packed_spec = PackedSpecialization::from_slice(desc.specialization);
         let spec_info = packed_spec.as_ref().map(PackedSpecialization::as_vk_info);
+        let stage = shader.stage(
+            vk::ShaderStageFlags::COMPUTE,
+            &entry,
+            spec_info.as_ref(),
+            inline_mod.as_mut(),
+        );
         let info = vk::ComputePipelineCreateInfo::default()
-            .stage(shader.stage(vk::ShaderStageFlags::COMPUTE, &entry, spec_info.as_ref()))
+            .stage(stage)
             .layout(self.layout);
         let result = unsafe {
             self.device
                 .device
                 .create_compute_pipelines(self.cache, &[info], None)
         };
-        Self::track(&mut self.handles, result, "compute")
+        Self::track(&mut self.handles, &mut self.cache_dirty, result, "compute")
     }
 
     /// General graphics pipeline builder supporting color attachments, blending,
@@ -248,9 +285,16 @@ impl PipelinePool {
 
         let packed_spec = PackedSpecialization::from_slice(desc.specialization);
         let spec_info = packed_spec.as_ref().map(PackedSpecialization::as_vk_info);
+        let mut inline_mods: [Option<vk::ShaderModuleCreateInfo<'_>>; 3] = [None, None, None];
+        for (slot, (_, shader)) in inline_mods.iter_mut().zip(owned_shaders.iter()) {
+            *slot = shader.inline_create_info();
+        }
         let stages: Vec<vk::PipelineShaderStageCreateInfo<'_>> = owned_shaders
             .iter()
-            .map(|(flag, shader)| shader.stage(*flag, &entry, spec_info.as_ref()))
+            .zip(inline_mods.iter_mut())
+            .map(|((flag, shader), inline_mod)| {
+                shader.stage(*flag, &entry, spec_info.as_ref(), inline_mod.as_mut())
+            })
             .collect();
 
         let viewport = vk::PipelineViewportStateCreateInfo::default()
@@ -303,7 +347,7 @@ impl PipelinePool {
             .color_blend_state(&blend)
             .dynamic_state(&dynamic)
             .layout(self.layout)
-            .push_next(&mut rendering);
+            .push(&mut rendering);
 
         // Mesh stages supply primitives directly and must omit vertex input and assembly states.
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
@@ -319,11 +363,12 @@ impl PipelinePool {
                 .device
                 .create_graphics_pipelines(self.cache, &[info], None)
         };
-        Self::track(&mut self.handles, result, "graphics")
+        Self::track(&mut self.handles, &mut self.cache_dirty, result, "graphics")
     }
 
     fn track(
         handles: &mut Vec<vk::Pipeline>,
+        cache_dirty: &mut bool,
         result: Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
         kind: &str,
     ) -> Result<PipelineHandle> {
@@ -334,6 +379,7 @@ impl PipelinePool {
         })?;
         let pipeline = created[0];
         handles.push(pipeline);
+        *cache_dirty = true;
         Ok(from_vk_pipeline(pipeline))
     }
 }
@@ -350,7 +396,11 @@ impl engine_rhi::RhiPipelineBuilder for PipelinePool {
 
 impl Drop for PipelinePool {
     fn drop(&mut self) {
-        let _ = self.save_cache();
+        if self.cache_dirty
+            && let Err(err) = self.save_cache()
+        {
+            eprintln!("[PipelinePool] failed to persist pipeline cache: {err:#}");
+        }
         for pipeline in self.handles.drain(..) {
             unsafe { self.device.device.destroy_pipeline(pipeline, None) }
         }

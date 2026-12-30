@@ -43,13 +43,8 @@ pub fn f32_to_f16(val: f32) -> u16 {
 }
 
 #[inline]
-fn radical_inverse_vdc(mut bits: u32) -> f32 {
-    bits = bits.rotate_right(16);
-    bits = ((bits & 0x5555_5555) << 1) | ((bits & 0xAAAA_AAAA) >> 1);
-    bits = ((bits & 0x3333_3333) << 2) | ((bits & 0xCCCC_CCCC) >> 2);
-    bits = ((bits & 0x0F0F_0F0F) << 4) | ((bits & 0xF0F0_F0F0) >> 4);
-    bits = ((bits & 0x00FF_00FF) << 8) | ((bits & 0xFF00_FF00) >> 8);
-    (bits as f32) * 2.328_306_4e-10
+fn radical_inverse_vdc(bits: u32) -> f32 {
+    (bits.reverse_bits() as f32) * 2.328_306_4e-10
 }
 
 #[inline]

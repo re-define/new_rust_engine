@@ -79,10 +79,7 @@ impl RenderSystem for IrradianceField {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        use Buffer::{
-            ComputeStorageRead as Read, ComputeStorageReadWrite as Both,
-            ComputeStorageWrite as Write,
-        };
+        use Buffer::{ComputeStorageRead as Read, ComputeStorageWrite as Write};
         let atlas = *bb.require_slot::<FieldAtlas>()?;
         if matches!(self, Self::Integrate | Self::Occlusion) {
             atlas.finish(env, rdg, matches!(self, Self::Occlusion))?;
@@ -136,7 +133,10 @@ impl RenderSystem for IrradianceField {
             buffers.extend([
                 (samples.id, Read),
                 (rdg.track_buffer(f.world_light_grid.handle), Read),
-                (rdg.track_buffer(f.feedback_buf.handle), Both),
+                (
+                    rdg.track_buffer(f.feedback_buf.handle),
+                    Buffer::ComputeAtomicOverlap,
+                ),
             ]);
             if let Some(world) = bb.slot::<LightingCacheFrame>() {
                 pc.cache = world.cache.address;

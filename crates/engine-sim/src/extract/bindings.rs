@@ -1,7 +1,13 @@
 //! Dense, generational projection of World columns. Only changed bindings
 //! cross the ECS boundary. Static pages track the assets used for their bounds.
 use super::*;
-use engine_world::BoneSocketAttachment;
+use engine_assets::{MaterialKey, MeshAsset};
+use engine_core::AssetId;
+use engine_world::{
+    AssemblyComponent, BoneSocketAttachment, ClusterGeometryComponent, DrawDistance,
+    MaterialComponent, MaterialInstanceComponent, MeshComponent, ShadowComponent,
+    SkeletonComponent, SkinComponent, TextureOverrideComponent, TintComponent, VisibilityComponent,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Binding {

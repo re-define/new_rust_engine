@@ -31,21 +31,11 @@ fn changes(a: &[u8], b: &[u8]) -> [usize; 2] {
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn afterlight_hlod_fixed_view_round_trip() -> Result<()> {
-    compare_hlod_cuts(LocalShadows::Auto)
-}
-
-#[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn afterlight_hlod_without_sampled_local_shadows() -> Result<()> {
-    compare_hlod_cuts(LocalShadows::Off)
-}
-
-fn compare_hlod_cuts(local_shadows: LocalShadows) -> Result<()> {
     let scene = packages::afterlight()?;
     let run = packages::StudioRun {
         size: [1280, 720],
         render: RenderOptions {
-            local_shadows,
+            local_shadows: LocalShadows::Auto,
             shadow: ShadowMode::Vsm,
             direct: DirectMode::Clustered,
             indirect: IndirectMode::Ibl,
@@ -64,81 +54,84 @@ fn compare_hlod_cuts(local_shadows: LocalShadows) -> Result<()> {
         max_error_px: near.max_error_px * 0.8,
         ..near
     };
-    let mut transitions = 0;
-    let mut largest_endpoint = 0;
-    let mut largest_step = 0;
-    for position in [0., 0.395, 0.565, 0.657, 0.716, 0.951] {
-        let view = scene.sample_camera(position);
-        install_cut(&mut engine.world, near)?;
-        prime_view(&mut engine.world, scene.camera(), view, run.size)?;
-        let mut last = Vec::new();
-        let mut reference = Vec::new();
-        let mut peak = [0; 2];
-        let mut overlap = 0;
-        for step in -48..=48 {
-            if step == 1 || step == 25 {
-                install_cut(&mut engine.world, if step == 1 { fine } else { near })?;
-                peak = [0; 2];
-                overlap = 0;
-            }
-            let input = if step == -48 {
-                FrameInput::WARMUP.with_camera_cut()
-            } else {
-                FrameInput::WARMUP
-            };
-            let cel = sky.publish_daylight(
-                &mut engine.sim.world,
-                engine.studio.hour_override,
-                false,
-                input,
-            );
-            let camera = make_camera(scene.camera(), view, run.size, run.size, &cel, [0.; 2]);
-            let out = engine.step_frame(camera, input, step >= -1, None, cel.phase)?;
-            if step < -1 {
-                continue;
-            }
-            let block = out.metrics.gpu_stream.static_blocks;
-            assert_eq!(block.skipped_transitions, 0);
-            overlap = overlap.max(block.transition_rows);
-            let rgba = out.rgba8.unwrap();
-            if step >= 0 {
-                let delta = changes(&last, &rgba);
-                for i in 0..2 {
-                    peak[i] = peak[i].max(delta[i]);
+    for local_shadows in [LocalShadows::Auto, LocalShadows::Off] {
+        engine.render_config.options.local_shadows = local_shadows;
+        let mut transitions = 0;
+        let mut largest_endpoint = 0;
+        let mut largest_step = 0;
+        for position in [0., 0.395, 0.565, 0.657, 0.716, 0.951] {
+            let view = scene.sample_camera(position);
+            install_cut(&mut engine.world, near)?;
+            prime_view(&mut engine.world, scene.camera(), view, run.size)?;
+            let mut last = Vec::new();
+            let mut reference = Vec::new();
+            let mut peak = [0; 2];
+            let mut overlap = 0;
+            for step in -48..=48 {
+                if step == 1 || step == 25 {
+                    install_cut(&mut engine.world, if step == 1 { fine } else { near })?;
+                    peak = [0; 2];
+                    overlap = 0;
                 }
-                if step % 24 == 0 {
-                    let ab = if step == 0 {
-                        delta
-                    } else {
-                        changes(&reference, &rgba)
-                    };
-                    println!(
-                        "HLOD {local_shadows:?} view={position:.3} step={step} overlap={overlap} peak={peak:?} endpoint={ab:?}"
-                    );
-                    assert_eq!(block.transition_rows, 0);
-                    if step == 0 {
-                        // No representation has changed yet. A noisy baseline
-                        // would dominate both the step and endpoint metrics.
-                        assert!(
-                            delta[0] < 64 && delta[1] < 16,
-                            "unstable fixed view {position:.3} before HLOD transition: {delta:?}"
-                        );
-                    } else if overlap != 0 {
-                        transitions += 1;
-                        largest_endpoint = largest_endpoint.max(ab[0]);
-                        largest_step = largest_step.max(peak[0]);
+                let input = if step == -48 {
+                    FrameInput::WARMUP.with_camera_cut()
+                } else {
+                    FrameInput::WARMUP
+                };
+                let cel = sky.publish_daylight(
+                    &mut engine.sim.world,
+                    engine.studio.hour_override,
+                    false,
+                    input,
+                );
+                let camera = make_camera(scene.camera(), view, run.size, run.size, &cel, [0.; 2]);
+                let out = engine.step_frame(camera, input, step >= -1, None, cel.phase)?;
+                if step < -1 {
+                    continue;
+                }
+                let block = out.metrics.gpu_stream.static_blocks;
+                assert_eq!(block.skipped_transitions, 0);
+                overlap = overlap.max(block.transition_rows);
+                let rgba = out.rgba8.unwrap();
+                if step >= 0 {
+                    let delta = changes(&last, &rgba);
+                    for i in 0..2 {
+                        peak[i] = peak[i].max(delta[i]);
                     }
-                    reference.clone_from(&rgba);
+                    if step % 24 == 0 {
+                        let ab = if step == 0 {
+                            delta
+                        } else {
+                            changes(&reference, &rgba)
+                        };
+                        println!(
+                            "HLOD {local_shadows:?} view={position:.3} step={step} overlap={overlap} peak={peak:?} endpoint={ab:?}"
+                        );
+                        assert_eq!(block.transition_rows, 0);
+                        if step == 0 {
+                            // No representation has changed yet. A noisy baseline
+                            // would dominate both the step and endpoint metrics.
+                            assert!(
+                                delta[0] < 64 && delta[1] < 16,
+                                "unstable fixed view {position:.3} before HLOD transition: {delta:?}"
+                            );
+                        } else if overlap != 0 {
+                            transitions += 1;
+                            largest_endpoint = largest_endpoint.max(ab[0]);
+                            largest_step = largest_step.max(peak[0]);
+                        }
+                        reference.clone_from(&rgba);
+                    }
                 }
+                last = rgba;
             }
-            last = rgba;
         }
+        assert!(transitions > 0, "the probe must exercise a real handoff");
+        assert!(
+            largest_step < largest_endpoint,
+            "a handoff frame changed {largest_step} pixels, endpoint difference was {largest_endpoint}"
+        );
     }
-    assert!(transitions > 0, "the probe must exercise a real handoff");
-    assert!(
-        largest_step < largest_endpoint,
-        "a handoff frame changed {largest_step} pixels, endpoint difference was {largest_endpoint}"
-    );
     engine.flush_gpu()
 }
 

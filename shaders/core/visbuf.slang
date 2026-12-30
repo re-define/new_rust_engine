@@ -74,10 +74,9 @@ float2 octSignNotZero(float2 v) {
 }
 
 float2 octEncode(float3 n) {
-    float3 vn = normalize(n + float3(0.0, 1e-6, 0.0));
-    float l1 = abs(vn.x) + abs(vn.y) + abs(vn.z);
-    float2 p = vn.xy / max(l1, 1e-6);
-    if (vn.z < 0.0) {
+    float3 v = n + float3(0.0, 1e-6, 0.0);
+    float2 p = v.xy * rcp(max(abs(v.x) + abs(v.y) + abs(v.z), 1e-30));
+    if (v.z < 0.0) {
         p = (1.0 - abs(p.yx)) * octSignNotZero(p);
     }
     return p;
@@ -85,9 +84,8 @@ float2 octEncode(float3 n) {
 
 float3 octDecode(float2 e) {
     float3 n = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
-    if (n.z < 0.0) {
-        n.xy = (1.0 - abs(n.yx)) * octSignNotZero(n.xy);
-    }
+    float t = max(-n.z, 0.0);
+    n.xy += select(n.xy >= 0.0, -t, t);
     return normalize(n);
 }
 
@@ -123,9 +121,8 @@ float2 unpackHalf2(uint w) {
 }
 
 float3 unpackVertexNormal(uint packed) {
-    int ix = (int(packed << 16u)) >> 16;
-    int iy = (int(packed)) >> 16;
-    return octDecode(clamp(float2(float(ix), float(iy)) * (1.0 / 32767.0), -1.0, 1.0));
+    float2 e = spirv_asm { result:$$float2 = OpExtInst glsl450 UnpackSnorm2x16 $packed; };
+    return octDecode(e);
 }
 
 /// Sample Time-Sliced 4-Band Octahedral GGX Prefiltered SkyLight Env Map (`256×64` = 4 × `64×64` bands)!

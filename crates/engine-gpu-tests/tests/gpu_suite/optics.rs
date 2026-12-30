@@ -2,13 +2,83 @@
 use super::*;
 use engine_assets::{MaterialAsset, primitives};
 use engine_render_core::{
-    CameraSnapshot, IndirectMode, ParticleMode, RenderOptions, ShadowMode, SurfaceMode,
+    CameraSnapshot, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode, SurfaceMode,
 };
-use engine_runtime::EngineRuntime;
-use engine_world::{ClusterGeometryComponent, EntitySpawnDesc, GeometryMode, ShadowComponent};
+use engine_runtime::{EngineConfig, EngineRuntime, scene::CelestialFrame};
+use engine_world::{
+    ClusterGeometryComponent, EntitySpawnDesc, GeometryMode, LightComponent, ShadowComponent,
+};
 use glam::{DVec3, Vec3};
 
 const SIZE: [u32; 2] = [320, 180];
+
+fn afterlight_celestial(hour: f32) -> CelestialFrame {
+    let (s, c) = ((hour - 6.) * std::f32::consts::TAU / 24.).sin_cos();
+    let sun = Vec3::new(c, s * 0.82, s * 0.55 - c * 0.28).normalize();
+    let day = sun.y > 0.;
+    let twilight = (sun.y * 3. + 0.45).clamp(0., 1.);
+    let exposure_ev = -0.70 + 0.5 * twilight * twilight * (3. - 2. * twilight);
+    CelestialFrame {
+        hour,
+        phase: if day { "Day" } else { "Night market" },
+        true_sun_dir: sun,
+        true_moon_dir: -sun,
+        exposure_ev,
+        wind_strength: 0.48,
+    }
+}
+
+/// Apply Afterlight's sky atmosphere and directional sun/moon key without loading its 374 chunks.
+pub(super) fn install_afterlight_sky(
+    engine: &mut EngineRuntime,
+    hour: f32,
+) -> Result<CelestialFrame> {
+    let atmo = &mut engine.render_config.atmosphere;
+    atmo.aerial_and_airglow = [0.26, 0.42, 0.83, 0.49];
+    atmo.atmosphere_globals = [0.018, 0.0, 0.0, 0.0];
+    atmo.horizon_haze = [241., 465., 224., 0.048];
+    atmo.cloud_layer = [870., 290., 0.47, 1.65];
+    atmo.cloud_wind = [5.8, -1.6, 5800., 0.95];
+
+    let cel = afterlight_celestial(hour);
+    let h = cel.true_sun_dir.y;
+    let (key, color, peak) = if h >= 0. {
+        (cel.true_sun_dir, [1., 0.74, 0.55], 2.7)
+    } else {
+        (cel.true_moon_dir, [0.41, 0.62, 1.], 0.46)
+    };
+    let elev = h.abs();
+    let horizon = (elev / 0.08).clamp(0., 1.);
+    let fade = horizon * horizon * (3. - 2. * horizon);
+    let power = peak * elev.max(0.08).sqrt() * fade;
+    engine.world.spawn(EntitySpawnDesc {
+        name: "Celestial key".into(),
+        tags: engine_core::EntityTags::PERSISTENT | engine_core::EntityTags::LIGHT,
+        rotation: LightComponent::aiming_rotation(-key),
+        light: Some(LightComponent::directional(color, power, 0.42, 0.).with_casts_shadows(true)),
+        ..Default::default()
+    })?;
+    Ok(cel)
+}
+
+pub(super) fn optics_camera(size: [u32; 2], cel: &CelestialFrame) -> CameraSnapshot {
+    let center = DVec3::new(0., 340., 0.);
+    CameraSnapshot {
+        world_pos: center,
+        target: center + DVec3::Z,
+        fov_y_rad: 60_f32.to_radians(),
+        near: 0.065,
+        aspect: (size[0].max(1) as f32 / size[1].max(1) as f32).clamp(0.25, 4.),
+        width: size[0],
+        height: size[1],
+        hour_of_day: cel.hour,
+        sun_toward_sky: cel.true_sun_dir,
+        moon_toward_sky: cel.true_moon_dir,
+        wind_strength: cel.wind_strength,
+        exposure_ev: cel.exposure_ev,
+        jitter_ndc: [0.; 2],
+    }
+}
 
 fn fixture(options: RenderOptions) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
     fixture_at(options, 20.65)
@@ -22,6 +92,35 @@ fn fixture_at(
 }
 
 fn fixture_sized(
+    options: RenderOptions,
+    hour: f32,
+    size: [u32; 2],
+) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
+    let render = RenderOptions {
+        particles: ParticleMode::Off,
+        pcg: PcgMode::Off,
+        ..options
+    };
+    let mut engine = EngineRuntime::new(
+        EngineConfig {
+            validation: engine_runtime::ResourceValidation::capture(),
+            width: size[0],
+            height: size[1],
+            render,
+            ..Default::default()
+        },
+        None,
+    )?;
+    engine.synchronous_streaming = true;
+    engine.studio.use_scene_camera = true;
+    engine.render_config.enable_taa = false;
+    let cel = install_afterlight_sky(&mut engine, hour)?;
+    let cam = optics_camera(size, &cel);
+    Ok((engine, cam, cel.phase))
+}
+
+/// Full Afterlight fixture retained only for RDG graph checks that observe real city passes.
+fn fixture_afterlight_sized(
     options: RenderOptions,
     hour: f32,
     size: [u32; 2],
@@ -62,12 +161,41 @@ fn fixture_sized(
     Ok((engine, cam, cel.phase))
 }
 
+fn clear_phase(
+    e: &mut EngineRuntime,
+    ids: &mut Vec<engine_core::EntityId>,
+    cam: &CameraSnapshot,
+    phase: &str,
+    options: RenderOptions,
+) -> Result<()> {
+    despawn_all(&mut e.world, ids);
+    e.render_config.options = RenderOptions {
+        particles: ParticleMode::Off,
+        pcg: PcgMode::Off,
+        ..options
+    };
+    e.render_config.enable_taa = false;
+    e.render_config.capture_visibility = false;
+    e.render_config.capture_graph = false;
+    e.render_config.geometry = Default::default();
+    e.render_config.debug_view = engine_runtime::telemetry::DebugViewId::LIT;
+    e.step_frame(
+        cam.clone(),
+        FrameInput::WARMUP.with_camera_cut(),
+        false,
+        None,
+        phase,
+    )?;
+    Ok(())
+}
+
 mod daylight;
 mod filtering;
 mod gi;
 mod hud;
 mod lights;
 mod market;
+mod materials;
 mod ray_fixture;
 mod reconstruction;
 mod reflections;
@@ -79,14 +207,7 @@ fn image(
     phase: &str,
     frames: usize,
 ) -> Result<Vec<u8>> {
-    for _ in 1..frames {
-        e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?;
-    }
-    Ok(
-        e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?
-            .rgba8
-            .unwrap(),
-    )
+    Ok(step_warmup(e, cam, phase, frames)?.rgba8.unwrap())
 }
 
 fn center_pixels(radius: u32) -> impl Iterator<Item = usize> {
@@ -171,222 +292,65 @@ fn spawn_light(
 }
 
 #[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn material_program_matches_baked_value_and_respects_visibility_slice() -> Result<()> {
-    use engine_assets::{
-        MaterialGraph, TextureAsset,
-        material_graph::{Input, Node},
-    };
+#[ignore = "requires Vulkan NV clusters"]
+fn optics_material_exposure_transmission_and_filtering() -> Result<()> {
+    use engine_render_core::{CameraExposure::Fixed, SecondaryRays};
     let (mut e, cam, phase) = fixture(RenderOptions {
+        shadow: ShadowMode::Off,
+        indirect: IndirectMode::Ibl,
+        reflections: SurfaceMode::Off,
+        ..Default::default()
+    })?;
+    let mut ids = Vec::new();
+
+    // Phase 1 (cold auto-exposure): display exposure is applied once and metering restarts after manual.
+    ids.extend(materials::check_exposure_modes(&mut e, &cam, phase)?);
+
+    // Phase 2: material program matches baked value and respects visibility slice.
+    let vsm_ibl = RenderOptions {
         indirect: IndirectMode::Ibl,
         reflections: SurfaceMode::Off,
         shadow: ShadowMode::Vsm,
         ..Default::default()
-    })?;
-    let assets = e.assets.clone();
-    let cube = assets.insert_named("optics/tile", primitives::unit_cube());
-    let tex = assets.insert_named(
-        "optics/layer",
-        TextureAsset::new("layer", 4, 4, false, [255, 0, 0, 255].repeat(16)),
-    );
-    let graph = MaterialGraph {
-        nodes: vec![
-            Node::Input(Input::Parameter),
-            Node::Input(Input::Detail),
-            Node::Constant([0.25; 4]),
-            Node::Mix(0, 1, 2),
-            Node::Input(Input::Coverage),
-            Node::Channel(0, 3),
-            Node::Mul(4, 5),
-        ],
-        emission: Some(3),
-        opacity: Some(6),
-        ..Default::default()
-    }
-    .compile()?;
-    let parameter = [0., 0.6, 2., 1.];
-    let wall = MaterialAsset {
-        base_color: [0., 0., 0., 1.],
-        parameter,
-        detail_tex_a: Some(tex),
-        program: Some(graph.clone()),
-        alpha_cutoff: 0.5,
-        ..Default::default()
     };
-    let mat = assets.insert_named("optics/program", wall.clone());
-    spawn_traditional(
+    clear_phase(&mut e, &mut ids, &cam, phase, vsm_ibl)?;
+    ids.extend(materials::check_material_program_slice(
+        &mut e, &cam, phase,
+    )?);
+
+    // Phase 3: transmission separates sheets, closed solids and occluded backgrounds.
+    clear_phase(
         &mut e,
-        EntitySpawnDesc {
-            mesh: cube.id,
-            material: mat.id,
-            world_position: cam.world_pos + 3. * DVec3::Z,
-            scale: Vec3::new(10., 10., 0.2),
-            bounds_radius: 10.,
+        &mut ids,
+        &cam,
+        phase,
+        RenderOptions {
+            exposure: Fixed { gain_ev: 0. },
+            shadow: ShadowMode::Off,
+            indirect: IndirectMode::Ibl,
+            reflections: SurfaceMode::Off,
+            rays: SecondaryRays::Mega,
             ..Default::default()
         },
-        false,
     )?;
-    let shader = capture(&mut e, &cam, phase, 16)?;
-    let compiled = graph.evaluate(false, |i| match i {
-        Input::Parameter => parameter,
-        Input::Coverage => [1.; 4],
-        Input::Detail => [1., 0., 0., 1.],
-        _ => unreachable!(),
-    })[2]
-        .unwrap();
-    assets.insert_with_id(
-        mat.id,
-        MaterialAsset {
-            program: None,
-            emissive: compiled[..3].try_into()?,
-            ..wall.clone()
-        },
-    );
-    let reference = capture(&mut e, &cam, phase, 8)?;
-    let mut cut = wall;
-    cut.parameter[3] = 0.;
-    assets.insert_with_id(mat.id, cut);
-    let hidden = capture(&mut e, &cam, phase, 8)?;
-    println!("Baked {compiled:?} GPU {shader:?} reference {reference:?} hidden {hidden:?}");
-    assert!(shader[2] > shader[0]);
-    assert!((0..3).all(|i| (shader[i] - reference[i]).abs() < 3.));
-    assert!((0..3).any(|i| (shader[i] - hidden[i]).abs() > 50.));
-    Ok(())
-}
+    ids.extend(materials::check_transmission_layers(&mut e, &cam, phase)?);
 
-fn display(x: f32) -> f32 {
-    255. * ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).powf(1. / 2.2)
-}
+    // Phase 4: unresolved cutout retains area for direct and paged images.
+    clear_phase(&mut e, &mut ids, &cam, phase, vsm_ibl)?;
+    ids.extend(filtering::check_unresolved_cutout(&mut e, &cam, phase)?);
 
-#[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn display_exposure_is_applied_once_and_metering_restarts_after_manual() -> Result<()> {
-    use engine_render_core::CameraExposure::{Auto, Fixed, Physical};
-    let (mut e, mut cam, phase) = fixture(RenderOptions {
-        shadow: ShadowMode::Off,
-        indirect: IndirectMode::Ibl,
-        reflections: SurfaceMode::Off,
-        ..Default::default()
-    })?;
-    let gray = e.assets.insert_named(
-        "exposure/gray",
-        MaterialAsset {
-            shading: engine_assets::ShadingModel::EMITTER,
-            emissive: [0.18; 3],
-            base_color: [0., 0., 0., 1.],
-            ..Default::default()
-        },
-    );
-    panel(&mut e, &cam, gray.id, 2., 32.)?;
-    let mut measure = |mode, scene| -> Result<f32> {
-        cam.exposure_ev = scene;
-        e.render_config.options.exposure = mode;
-        Ok(capture(&mut e, &cam, phase, 1)?[0])
-    };
-    let metered = measure(Auto, 0.)?;
-    let linear = measure(Fixed { gain_ev: 0. }, 3.)?;
-    let brighter = measure(Fixed { gain_ev: 1. }, -2.)?;
-    let equivalent = measure(
-        Physical {
-            aperture: 1.,
-            shutter_s: 1.,
-            iso: 120.,
-        },
-        -6.,
-    )?;
-    let restarted = measure(Auto, 0.)?;
-    println!(
-        "Gray chart auto {metered:.2}, gain=1 {linear:.2}, gain=2 {brighter:.2}, physical {equivalent:.2}, auto again {restarted:.2}"
-    );
-    assert!((linear - display(0.18)).abs() < 2. && (brighter - display(0.36)).abs() < 2.);
-    assert!((linear - equivalent).abs() < 1. && (metered - restarted).abs() < 2.);
+    // Phase 5: hot material edits match interpreted pixels and release the program.
+    clear_phase(&mut e, &mut ids, &cam, phase, vsm_ibl)?;
+    ids.extend(filtering::check_hot_material_edits(&mut e, &cam, phase)?);
+    despawn_all(&mut e.world, &mut ids);
     Ok(())
 }
 
 #[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn transmission_separates_sheets_closed_solids_and_occluded_backgrounds() -> Result<()> {
-    use engine_assets::OpticalLayers;
-    use engine_render_core::{CameraExposure, SecondaryRays};
-    let (mut e, cam, phase) = fixture(RenderOptions {
-        exposure: CameraExposure::Fixed { gain_ev: 0. },
-        shadow: ShadowMode::Off,
-        indirect: IndirectMode::Ibl,
-        reflections: SurfaceMode::Off,
-        rays: SecondaryRays::Mega,
-        ..Default::default()
-    })?;
-    let assets = e.assets.clone();
-    let window = |thin, absorption| MaterialAsset {
-        layers: OpticalLayers {
-            thin,
-            absorption,
-            thickness: 0.008,
-            transmission: 1.,
-            ior: 1.5,
-            ..Default::default()
-        },
-        base_color: [0., 0., 0., 1.],
-        roughness: 0.09,
-        metallic: 0.,
-        ..Default::default()
-    };
-    let emitter = |emissive| MaterialAsset {
-        shading: engine_assets::ShadingModel::EMITTER,
-        emissive,
-        base_color: [0., 0., 0., 1.],
-        ..Default::default()
-    };
-    let sheet = assets.insert_named("glass/pane", window(true, [0.; 3]));
-    let back = assets.insert_named("glass/back", emitter([0.45, 0., 0.]));
-    panel(&mut e, &cam, sheet.id, 2., 8.)?;
-    let source = panel(&mut e, &cam, back.id, 6., 4.)?;
-    let red = capture(&mut e, &cam, phase, 4)?;
-    assets.insert_with_id(back.id, emitter([0., 0., 0.45]));
-    let blue = capture(&mut e, &cam, phase, 2)?;
-    e.render_config.options.transmission = SurfaceMode::Screen;
-    let screen = capture(&mut e, &cam, phase, 2)?;
-    assets.insert_with_id(back.id, emitter([0.45, 0., 0.]));
-    let hidden = capture(&mut e, &cam, phase, 2)?;
-    e.render_config.options.transmission = SurfaceMode::Off;
-    let off = capture(&mut e, &cam, phase, 2)?;
-    e.render_config.options.transmission = SurfaceMode::Hybrid;
-    assets.insert_with_id(back.id, emitter([0.45; 3]));
-    assets.insert_with_id(sheet.id, window(true, [0., 25., 180.]));
-    let thin = capture(&mut e, &cam, phase, 2)?;
-    let second = panel(&mut e, &cam, sheet.id, 3.5, 8.)?;
-    let stacked = capture(&mut e, &cam, phase, 2)?;
-    e.world.despawn(second);
-    assets.insert_with_id(sheet.id, window(false, [0., 25., 180.]));
-    let solid = capture(&mut e, &cam, phase, 2)?;
-    e.render_config.enable_taa = true;
-    assets.insert_with_id(sheet.id, window(true, [0.; 3]));
-    let lit = capture(&mut e, &cam, phase, 10)?;
-    e.world.set_world_transform(
-        source,
-        cam.world_pos + DVec3::new(35., 0., 6.),
-        glam::Quat::IDENTITY,
-        None,
-    );
-    let gone = capture(&mut e, &cam, phase, 1)?;
-    println!("Glass {red:?} {blue:?}, screen {screen:?} {hidden:?}, off {off:?}");
-    println!(
-        "Absorption thin {thin:?}, stacked {stacked:?}, solid {solid:?}, TAA {lit:?} -> {gone:?}"
-    );
-    assert!(red[0] > red[2] + 100. && blue[2] > blue[0] + 100.);
-    assert!(red[0] > off[0] + 80.);
-    assert!((0..3).all(|i| (screen[i] - hidden[i]).abs() < 2.));
-    assert!(thin[0] > thin[2] + 45. && thin[1] > solid[1] + 45.);
-    assert!(thin[2] > stacked[2] + 25. && stacked[0] > 150.);
-    assert!(lit[0] > gone[0] + 80.);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn cloud_extinction_reaches_the_receiver_and_clear_sky_is_recoverable() -> Result<()> {
+#[ignore = "requires Vulkan"]
+fn cloud_extinction_and_rvt_snow_footprint_recovery() -> Result<()> {
     use engine_render_core::{CameraExposure, CloudMode, SecondaryRays};
-    let (mut e, mut cam, phase) = fixture_at(
+    let (mut e, base_cam, phase) = fixture_at(
         RenderOptions {
             exposure: CameraExposure::Fixed { gain_ev: 0. },
             shadow: ShadowMode::Off,
@@ -399,6 +363,7 @@ fn cloud_extinction_reaches_the_receiver_and_clear_sky_is_recoverable() -> Resul
         },
         12.,
     )?;
+    let mut cam = base_cam.clone();
     let normal = cam.sun_toward_sky.normalize();
     let matte = e.assets.insert_named(
         "sky/matte",
@@ -435,5 +400,21 @@ fn cloud_extinction_reaches_the_receiver_and_clear_sky_is_recoverable() -> Resul
     assert!(clear[0] > dark[0] + 35.);
     assert!((0..3).all(|i| (clear[i] - recovered[i]).abs() <= 1.));
     assert!(sun[0] > behind[0] + 5.);
-    Ok(())
+
+    // Phase 2: RVT grading, dynamic snow coat without rebaking, and local footprint.
+    let mut ids = vec![id];
+    clear_phase(
+        &mut e,
+        &mut ids,
+        &base_cam,
+        phase,
+        RenderOptions {
+            shadow: ShadowMode::Off,
+            rays: SecondaryRays::Screen,
+            indirect: IndirectMode::Ibl,
+            reflections: SurfaceMode::Off,
+            ..Default::default()
+        },
+    )?;
+    rvt::check_snow_and_footprint(&mut e, &base_cam, phase)
 }

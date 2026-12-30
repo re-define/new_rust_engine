@@ -9,6 +9,37 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_i8(&mut self, i: i8) {
+        self.write_u8(i as u8);
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i as u32)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Base spatial hash cell width $S_0$ at scale level 0 (meters).
 pub const BASE_CELL_SIZE_M: f32 = 8.0;
@@ -106,6 +137,7 @@ pub struct InstanceChunk {
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     pub coarse_cell_mask: u64,
+    block_pos: u32,
 }
 
 impl InstanceChunk {
@@ -117,6 +149,7 @@ impl InstanceChunk {
             bounds_min: Vec3::splat(f32::INFINITY),
             bounds_max: Vec3::splat(f32::NEG_INFINITY),
             coarse_cell_mask: cell.coarse_sub_cell_bit(),
+            block_pos: u32::MAX,
         }
     }
 
@@ -217,8 +250,10 @@ pub struct CullWorkItem {
 
 #[derive(Clone, Copy, Debug)]
 struct InstanceRecord {
+    sphere: [f32; 4],
     cell: SpatialCellCoord,
     chunk_id: u32,
+    slot_in_chunk: u16,
 }
 
 #[derive(Default)]
@@ -234,9 +269,9 @@ pub struct SpatialHashSceneIndex {
     base_cell_size: f32,
     chunks: Vec<Option<InstanceChunk>>,
     free_chunks: Vec<u32>,
-    cell_chunks: HashMap<SpatialCellCoord, Vec<u32>>,
-    blocks: HashMap<SpatialCellCoord, SpatialBlock>,
-    /// Flat slot-indexed table (`slot -> InstanceRecord`) avoiding SipHash lookups in `upsert`/`remove`.
+    cell_chunks: FastMap<SpatialCellCoord, Vec<u32>>,
+    blocks: FastMap<SpatialCellCoord, SpatialBlock>,
+    /// Flat slot-indexed table (`slot -> InstanceRecord`) avoiding hash lookups in `upsert`/`remove`.
     instances: Vec<Option<InstanceRecord>>,
     instance_count: usize,
 }
@@ -253,8 +288,8 @@ impl SpatialHashSceneIndex {
             base_cell_size: base_cell_size.max(0.25),
             chunks: Vec::new(),
             free_chunks: Vec::new(),
-            cell_chunks: HashMap::new(),
-            blocks: HashMap::new(),
+            cell_chunks: FastMap::default(),
+            blocks: FastMap::default(),
             instances: Vec::new(),
             instance_count: 0,
         }
@@ -270,20 +305,28 @@ impl SpatialHashSceneIndex {
     }
 
     /// Incrementally insert or update an instance's bounding sphere.
-    /// Fast path when the instance stays inside the same spatial cell.
+    /// Fast path skips unchanged spheres (e.g. flag/skin-only patches) in O(1).
     pub fn upsert(&mut self, instance_id: u32, center: Vec3, radius: f32) {
         if !center.is_finite() || !radius.is_finite() {
             return;
         }
         let r = radius.max(0.0);
+        let sphere = [center.x, center.y, center.z, r];
+        let slot = instance_id as usize;
+        if let Some(Some(rec)) = self.instances.get(slot)
+            && rec.sphere == sphere
+        {
+            return;
+        }
         let cell = SpatialCellCoord::for_sphere(center, r, self.base_cell_size);
         let inst_min = center - Vec3::splat(r);
         let inst_max = center + Vec3::splat(r);
 
-        let slot = instance_id as usize;
         if let Some(Some(rec)) = self.instances.get_mut(slot) {
             if rec.cell == cell {
-                if let Some(chunk) = self.chunks[rec.chunk_id as usize].as_mut() {
+                rec.sphere = sphere;
+                let cid = rec.chunk_id;
+                if let Some(chunk) = self.chunks[cid as usize].as_mut() {
                     chunk.bounds_min = chunk.bounds_min.min(inst_min);
                     chunk.bounds_max = chunk.bounds_max.max(inst_max);
                 }
@@ -296,15 +339,16 @@ impl SpatialHashSceneIndex {
             }
             // Moved across spatial cell or scale level: remove from old chunk first.
             let old = *rec;
-            self.remove_from_chunk(instance_id, old.cell, old.chunk_id);
+            self.remove_from_chunk(old);
         } else {
             self.instance_count += 1;
         }
 
-        let chunk_id = self.acquire_chunk_for_cell(cell);
+        let (chunk_id, is_new_chunk) = self.acquire_chunk_for_cell(cell);
         let chunk = self.chunks[chunk_id as usize]
             .as_mut()
             .expect("acquired chunk exists");
+        let slot_in_chunk = chunk.instances.len() as u16;
         chunk.instances.push(instance_id);
         chunk.bounds_min = chunk.bounds_min.min(inst_min);
         chunk.bounds_max = chunk.bounds_max.max(inst_max);
@@ -322,14 +366,24 @@ impl SpatialHashSceneIndex {
         block.coarse_mask |= cell.coarse_sub_cell_bit();
         block.bounds_min = block.bounds_min.min(inst_min);
         block.bounds_max = block.bounds_max.max(inst_max);
-        if !block.chunk_ids.contains(&chunk_id) {
+        if is_new_chunk {
+            let block_pos = block.chunk_ids.len() as u32;
             block.chunk_ids.push(chunk_id);
+            self.chunks[chunk_id as usize]
+                .as_mut()
+                .expect("acquired chunk exists")
+                .block_pos = block_pos;
         }
 
         if slot >= self.instances.len() {
             self.instances.resize(slot + 1, None);
         }
-        self.instances[slot] = Some(InstanceRecord { cell, chunk_id });
+        self.instances[slot] = Some(InstanceRecord {
+            sphere,
+            cell,
+            chunk_id,
+            slot_in_chunk,
+        });
     }
 
     pub fn remove(&mut self, instance_id: u32) -> bool {
@@ -340,17 +394,17 @@ impl SpatialHashSceneIndex {
             return false;
         };
         self.instance_count -= 1;
-        self.remove_from_chunk(instance_id, rec.cell, rec.chunk_id);
+        self.remove_from_chunk(rec);
         true
     }
 
-    fn acquire_chunk_for_cell(&mut self, cell: SpatialCellCoord) -> u32 {
+    fn acquire_chunk_for_cell(&mut self, cell: SpatialCellCoord) -> (u32, bool) {
         if let Some(ids) = self.cell_chunks.get(&cell) {
             for &cid in ids {
                 if let Some(c) = self.chunks[cid as usize].as_ref()
                     && c.instances.len() < MAX_INSTANCES_PER_CHUNK
                 {
-                    return cid;
+                    return (cid, false);
                 }
             }
         }
@@ -363,22 +417,33 @@ impl SpatialHashSceneIndex {
             cid
         };
         self.cell_chunks.entry(cell).or_default().push(cid);
-        cid
+        (cid, true)
     }
 
-    fn remove_from_chunk(&mut self, instance_id: u32, cell: SpatialCellCoord, chunk_id: u32) {
+    fn remove_from_chunk(&mut self, rec: InstanceRecord) {
+        let chunk_id = rec.chunk_id;
+        let cell = rec.cell;
         let Some(chunk) = self.chunks[chunk_id as usize].as_mut() else {
             return;
         };
-        if let Some(pos) = chunk.instances.iter().position(|&id| id == instance_id) {
+        let pos = rec.slot_in_chunk as usize;
+        if pos < chunk.instances.len() {
             chunk.instances.swap_remove(pos);
+            if let Some(&moved_id) = chunk.instances.get(pos)
+                && let Some(Some(moved_rec)) = self.instances.get_mut(moved_id as usize)
+            {
+                moved_rec.slot_in_chunk = pos as u16;
+            }
         }
         if chunk.instances.is_empty() {
+            let block_pos = chunk.block_pos as usize;
             self.chunks[chunk_id as usize] = None;
             self.free_chunks.push(chunk_id);
             let mut cell_empty = false;
             if let Some(list) = self.cell_chunks.get_mut(&cell) {
-                list.retain(|&id| id != chunk_id);
+                if let Some(p) = list.iter().position(|&id| id == chunk_id) {
+                    list.swap_remove(p);
+                }
                 cell_empty = list.is_empty();
             }
             if cell_empty {
@@ -387,7 +452,14 @@ impl SpatialHashSceneIndex {
             let bcoord = cell.block_coord();
             let mut block_empty = false;
             if let Some(block) = self.blocks.get_mut(&bcoord) {
-                block.chunk_ids.retain(|&id| id != chunk_id);
+                if block_pos < block.chunk_ids.len() && block.chunk_ids[block_pos] == chunk_id {
+                    block.chunk_ids.swap_remove(block_pos);
+                    if let Some(&moved_cid) = block.chunk_ids.get(block_pos)
+                        && let Some(moved_chunk) = self.chunks[moved_cid as usize].as_mut()
+                    {
+                        moved_chunk.block_pos = block_pos as u32;
+                    }
+                }
                 block_empty = block.chunk_ids.is_empty();
                 if !block_empty && cell_empty {
                     // Recompute 64-bit coarse mask from remaining chunks in this block.

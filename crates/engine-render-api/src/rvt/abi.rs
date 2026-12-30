@@ -263,7 +263,6 @@ impl RvtConfig {
         (self.virtual_resolution / SVT_TILE_INNER)
             .clamp(1, 128)
             .next_power_of_two()
-            .min(128)
     }
 
     #[inline]

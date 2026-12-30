@@ -5,6 +5,7 @@
 //! characters (including `UAFMass` aliased crowds) and near-field wind foliage share ONE unified
 //! `.ndag` GPU deformation pipeline (`DeformedMegaPool`) with 1 TLAS instance per actor.
 
+mod assembly;
 mod dag_blas;
 mod deformed_mega;
 mod khr_blas;
@@ -21,14 +22,14 @@ pub use khr_blas::KhrBlasPool;
 pub(crate) use persistent::RayUpdatePipelines;
 
 use crate::geometry_streaming::{ClasPagePool, ClasPipelines, GeometryStreamingSystem};
-use crate::{GpuSystemGraph, RdgBufferUsage, RenderSnapshot};
+use crate::{GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgQueue, RenderSnapshot};
 use anyhow::Result;
 use dag_blas::DagBlasPool;
 use deformed_mega::DeformedMegaPool;
 use engine_assets::{AssetRegistry, MaterialKey};
 use engine_core::AssetId;
 use engine_rhi::BufferHandle;
-use engine_rhi_vulkan::{MAX_FRAMES_IN_FLIGHT, VulkanDevice, mega::*};
+use engine_rhi_vulkan::{DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT, VulkanDevice, mega::*};
 use glam::Mat4;
 use std::{
     collections::{HashMap, HashSet},
@@ -61,6 +62,9 @@ pub struct RayScene {
     pub bindings: u64,
     pub cutouts: u64,
     fixed_opaque: bool,
+    opaque_geometry: bool,
+    interpreted_materials: bool,
+    interpreted_cutouts: bool,
     reads: Vec<BufferHandle>,
     selected_wind: HashSet<(AssetId, u32)>,
     pub(crate) wind_stats: [u32; 3],
@@ -69,6 +73,8 @@ pub struct RayScene {
     prepare_epoch: u64,
     touch_l1: Vec<(u64, AssetId)>,
     static_emit_cache: static_emit::StaticEmitCache,
+    shared_page_cache: HashMap<usize, mega_frame::CachedRaySharedPage>,
+    rebuilt_aids: Vec<u32>,
     persistent: persistent::PersistentRayPool,
     ptlas: Option<PtlasTopLevel>,
     last_tlas_slot: Option<usize>,
@@ -76,7 +82,15 @@ pub struct RayScene {
 
 #[inline]
 pub(super) fn is_valid_affine(m: Mat4) -> bool {
-    m.is_finite() && m.determinant().abs() >= 1e-12
+    if !m.is_finite() {
+        return false;
+    }
+    let det3 = m
+        .x_axis
+        .truncate()
+        .cross(m.y_axis.truncate())
+        .dot(m.z_axis.truncate());
+    det3.abs() >= 1e-12
 }
 
 pub(super) fn transform(model: Mat4) -> [f32; 12] {
@@ -89,6 +103,7 @@ pub(crate) struct RayMaterial {
     pub slot: u32,
     pub cutout: bool,
     pub interpreted: bool,
+    pub cutout_interpreted: bool,
 }
 
 /// Both address tables occupy the tail of one frame-slot CameraPacket. The
@@ -121,6 +136,7 @@ pub(crate) struct RayInput<'a> {
     pub wind: crate::RayWind,
     pub scene_origin: glam::DVec3,
     pub surface_edits: u32,
+    pub surface_pool_edits: u32,
     pub skins_buf: (BufferHandle, u64),
     pub update_pipes: RayUpdatePipelines,
     pub clas_pipes: ClasPipelines,
@@ -130,8 +146,19 @@ pub(crate) struct RayInput<'a> {
     pub asset_dag_id: &'a HashMap<AssetId, u32>,
     pub camera_packet: crate::BufferRef,
     pub cur_tl: u64,
-    pub deletions: &'a engine_rhi_vulkan::DeferredDeletionQueue,
+    pub deletions: &'a DeferredDeletionQueue,
     pub materials: &'a dyn Fn(MaterialKey) -> RayMaterial,
+}
+
+pub(super) struct KhrTlasSubmit<'a> {
+    pub pass_name: &'static str,
+    pub frame_slot: usize,
+    pub compact_tlas_bda: u64,
+    pub total_count: u32,
+    pub can_refit: bool,
+    pub deps: Vec<(RdgBufferId, RdgBufferUsage)>,
+    pub retire_tl: u64,
+    pub deletions: &'a DeferredDeletionQueue,
 }
 
 impl RayScene {
@@ -143,6 +170,16 @@ impl RayScene {
     }
     pub fn fixed_opaque_surfaces(&self) -> bool {
         self.fixed_opaque
+    }
+    /// True when zero alpha-cutout surfaces exist in the TLAS (trace-only / shadow rays can safely use `RAY_FLAG_FORCE_OPAQUE`).
+    pub fn opaque_geometry(&self) -> bool {
+        self.opaque_geometry
+    }
+    pub fn has_interpreted_materials(&self) -> bool {
+        self.interpreted_materials
+    }
+    pub fn has_interpreted_cutout(&self) -> bool {
+        self.interpreted_cutouts
     }
     pub fn surface(&self) -> u64 {
         if self.demand.surface { self.tlas } else { 0 }
@@ -163,6 +200,9 @@ impl RayScene {
         self.bindings = 0;
         self.cutouts = 0;
         self.fixed_opaque = false;
+        self.opaque_geometry = false;
+        self.interpreted_materials = false;
+        self.interpreted_cutouts = false;
         self.tlas = 0;
     }
     /// Consumers that reconstruct a surface, unlike any-hit shadow queries,
@@ -190,11 +230,72 @@ impl RayScene {
         self.last_tlas_slot = None;
     }
 
+    pub(super) fn begin_prepare_epoch(&mut self) -> u64 {
+        self.prepare_epoch = self.prepare_epoch.wrapping_add(1).max(1);
+        if self.touch_l1.len() != static_emit::TOUCH_L1_LEN {
+            self.touch_l1
+                .resize(static_emit::TOUCH_L1_LEN, (0, AssetId::INVALID));
+        }
+        self.prepare_epoch
+    }
+
+    fn apply_surface_bindings(
+        &mut self,
+        bindings_bda: u64,
+        bindings_handle: BufferHandle,
+        flags: persistent::RaySurfaceFlags,
+    ) {
+        self.bindings = bindings_bda;
+        self.fixed_opaque = flags.fixed_opaque;
+        self.opaque_geometry = flags.opaque_geometry;
+        self.interpreted_materials = flags.has_interpreted;
+        self.interpreted_cutouts = flags.has_cutout_interpreted;
+        self.cutouts = if flags.needs_coverage {
+            bindings_bda
+        } else {
+            0
+        };
+        self.reads.push(bindings_handle);
+    }
+
+    pub(super) fn submit_khr_tlas(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        rdg: &mut GpuSystemGraph,
+        submit: KhrTlasSubmit<'_>,
+    ) -> Result<()> {
+        let refit_source = self
+            .last_tlas_slot
+            .and_then(|prev| self.slots[prev].top.as_ref().and_then(|t| t.refit_source()));
+        let refit = submit.can_refit.then_some(refit_source).flatten();
+        let slot = &mut self.slots[submit.frame_slot];
+        let (build, _did_refit) = RayTopLevel::prepare_from_gpu_buffer(
+            d,
+            &mut slot.top,
+            submit.compact_tlas_bda,
+            submit.total_count,
+            refit,
+            submit.retire_tl,
+            submit.deletions,
+        )?;
+        rdg.add_system(
+            submit.pass_name,
+            RdgQueue::AsyncCompute,
+            vec![],
+            submit.deps,
+            GpuCommand::acceleration(build),
+            true,
+        );
+        self.tlas = slot.top.as_ref().unwrap().address;
+        self.last_tlas_slot = Some(submit.frame_slot);
+        Ok(())
+    }
+
     pub(crate) fn unregister_dag_asset(
         &mut self,
         aid: u32,
         retire: u64,
-        deferred: &engine_rhi_vulkan::DeferredDeletionQueue,
+        deferred: &DeferredDeletionQueue,
     ) {
         self.dag_blas.unregister_asset(aid, retire, deferred);
     }
@@ -205,7 +306,7 @@ impl RayScene {
         ids: &HashSet<AssetId>,
         idle_frames: u64,
         retire: u64,
-        deferred: &engine_rhi_vulkan::DeferredDeletionQueue,
+        deferred: &DeferredDeletionQueue,
     ) {
         self.epoch = self.epoch.wrapping_add(1).max(1);
         let before = self.touched.len();

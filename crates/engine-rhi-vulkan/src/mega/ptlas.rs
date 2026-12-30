@@ -1,4 +1,4 @@
-//! `VK_NV_partitioned_acceleration_structure` revision 1 Vulkan ABI, device loader & PTLAS wrapper.
+//! `VK_NV_partitioned_acceleration_structure` device loader & PTLAS wrapper using `ash::nv`.
 //!
 //! Partitioned TLAS (PTLAS) divides top-level ray-tracing instances into spatial partitions
 //! (e.g. 128 m World Partition cells) plus a `PTLAS_PARTITION_GLOBAL` dynamic partition.
@@ -7,148 +7,48 @@
 //! `OpConvertUToAccelerationStructureKHR` with zero shader changes.
 
 use super::abi::storage;
-#[cfg(test)]
-use super::abi::upload;
-#[cfg(test)]
-use super::build::BuildResources;
 use super::build::{AccelerationBuild, Build};
 use crate::device::has_extension;
 use crate::{GpuBuffer, VulkanDevice};
 use anyhow::{Context, Result, ensure};
-use ash::vk;
-use bytemuck::{Pod, Zeroable};
-use std::{
-    ffi::{CStr, c_void},
-    sync::Arc,
-};
-
-const PTLAS_BASE: i32 = 1_000_570_000;
-const EXT: &CStr = c"VK_NV_partitioned_acceleration_structure";
+use ash::vk::{self, TaggedStructure as _};
+use std::sync::Arc;
 
 /// Sentinel partition index for global dynamic instances (`VK_PARTITIONED_ACCELERATION_STRUCTURE_PARTITION_INDEX_GLOBAL_NV`).
-pub const PTLAS_PARTITION_GLOBAL: u32 = u32::MAX;
+pub const PTLAS_PARTITION_GLOBAL: u32 =
+    vk::PARTITIONED_ACCELERATION_STRUCTURE_PARTITION_INDEX_GLOBAL_NV;
 
-/// `VkPartitionedAccelerationStructureOpTypeNV`.
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PtlasOp {
-    WriteInstance = 0,
-}
+/// Byte stride of `VkBuildPartitionedAccelerationStructureIndirectCommandNV` (24 B).
+pub const PTLAS_INDIRECT_COMMAND_BYTES: usize =
+    size_of::<vk::BuildPartitionedAccelerationStructureIndirectCommandNV>();
+/// Byte stride of `VkPartitionedAccelerationStructureWriteInstanceDataNV` (104 B).
+pub const PTLAS_WRITE_INSTANCE_BYTES: usize =
+    size_of::<vk::PartitionedAccelerationStructureWriteInstanceDataNV>();
 
-#[repr(C)]
-pub(crate) struct PtlasFeatures {
-    ty: i32,
-    next: *mut c_void,
-    enabled: u32,
-}
-unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PtlasFeatures {}
+const _: () = assert!(PTLAS_INDIRECT_COMMAND_BYTES == 24 && PTLAS_WRITE_INSTANCE_BYTES == 104);
 
-impl PtlasFeatures {
-    pub fn new() -> Self {
-        Self {
-            ty: PTLAS_BASE,
-            next: std::ptr::null_mut(),
-            enabled: 0,
-        }
+pub(crate) fn probe_partitioned_acceleration(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    available: &[vk::ExtensionProperties],
+    names: &mut Vec<*const i8>,
+) -> bool {
+    let ext_name = ash::nv::partitioned_acceleration_structure::NAME;
+    if !has_extension(available, ext_name) {
+        return false;
     }
-
-    pub fn probe(
-        &mut self,
-        instance: &ash::Instance,
-        physical: vk::PhysicalDevice,
-        available: &[vk::ExtensionProperties],
-        names: &mut Vec<*const i8>,
-    ) -> bool {
-        if !has_extension(available, EXT) {
-            return false;
-        }
-        let mut f = vk::PhysicalDeviceFeatures2::default().push_next(self);
-        unsafe { instance.get_physical_device_features2(physical, &mut f) };
-        self.next = std::ptr::null_mut();
-        if self.enabled == 0 {
-            return false;
-        }
-        names.push(EXT.as_ptr());
-        true
+    let mut feat = vk::PhysicalDevicePartitionedAccelerationStructureFeaturesNV::default();
+    let mut f = vk::PhysicalDeviceFeatures2::default().push(&mut feat);
+    unsafe { instance.get_physical_device_features2(physical, &mut f) };
+    if feat.partitioned_acceleration_structure == vk::FALSE {
+        return false;
     }
+    names.push(ext_name.as_ptr());
+    true
 }
-
-#[repr(C)]
-struct PtlasProperties {
-    ty: i32,
-    next: *mut c_void,
-    max_partition_count: u32,
-}
-unsafe impl vk::ExtendsPhysicalDeviceProperties2 for PtlasProperties {}
-
-/// `VkPartitionedAccelerationStructureInstancesInputNV` (40 B on 64-bit).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PtlasInstancesInput {
-    ty: i32,
-    next: *const c_void,
-    flags: vk::BuildAccelerationStructureFlagsKHR,
-    instance_count: u32,
-    max_instance_per_partition_count: u32,
-    partition_count: u32,
-    max_instance_in_global_partition_count: u32,
-}
-
-/// `VkBuildPartitionedAccelerationStructureInfoNV` (96 B on 64-bit).
-#[repr(C)]
-struct PtlasBuildInfo {
-    ty: i32,
-    next: *const c_void,
-    input: PtlasInstancesInput,
-    src_as_data: u64,
-    dst_as_data: u64,
-    scratch_data: u64,
-    src_infos: u64,
-    src_infos_count: u64,
-}
-
-/// `VkBuildPartitionedAccelerationStructureIndirectCommandNV` (24 B).
-#[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
-pub struct PtlasIndirectCommand {
-    pub op_type: u32,
-    pub arg_count: u32,
-    pub arg_start_address: u64,
-    pub arg_stride_bytes: u64,
-}
-
-/// `VkPartitionedAccelerationStructureWriteInstanceDataNV` (104 B).
-#[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
-pub struct PtlasWriteInstance {
-    pub transform: [f32; 12],
-    pub explicit_aabb: [f32; 6],
-    pub instance_id: u32,
-    pub instance_mask: u32,
-    pub sbt_offset: u32,
-    pub instance_flags: u32,
-    pub instance_index: u32,
-    pub partition_index: u32,
-    pub blas: u64,
-}
-
-const _: () = assert!(
-    size_of::<PtlasInstancesInput>() == 40
-        && size_of::<PtlasBuildInfo>() == 96
-        && size_of::<PtlasIndirectCommand>() == 24
-        && size_of::<PtlasWriteInstance>() == 104
-);
-
-type PtlasSizesFn = unsafe extern "system" fn(
-    vk::Device,
-    *const PtlasInstancesInput,
-    *mut vk::AccelerationStructureBuildSizesInfoKHR<'_>,
-);
-type PtlasCmdBuildFn = unsafe extern "system" fn(vk::CommandBuffer, *const PtlasBuildInfo);
 
 pub struct PtlasDevice {
-    sizes: PtlasSizesFn,
-    record: PtlasCmdBuildFn,
+    ext: ash::nv::partitioned_acceleration_structure::Device,
     pub max_partition_count: u32,
     pub scratch_alignment: u64,
 }
@@ -158,48 +58,33 @@ impl PtlasDevice {
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
         device: &ash::Device,
-    ) -> Result<Self> {
-        let mut p = PtlasProperties {
-            ty: PTLAS_BASE + 1,
-            next: std::ptr::null_mut(),
-            max_partition_count: 0,
-        };
+    ) -> Self {
+        let mut p = vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV::default();
         let mut khr = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut props = vk::PhysicalDeviceProperties2::default()
-            .push_next(&mut p)
-            .push_next(&mut khr);
+            .push(&mut p)
+            .push(&mut khr);
         unsafe { instance.get_physical_device_properties2(physical, &mut props) };
-        let get = |name: &CStr| {
-            unsafe { instance.get_device_proc_addr(device.handle(), name.as_ptr()) }
-                .with_context(|| format!("missing {name:?}"))
-        };
-        let sizes = unsafe {
-            std::mem::transmute::<unsafe extern "system" fn(), PtlasSizesFn>(get(
-                c"vkGetPartitionedAccelerationStructuresBuildSizesNV",
-            )?)
-        };
-        let record = unsafe {
-            std::mem::transmute::<unsafe extern "system" fn(), PtlasCmdBuildFn>(get(
-                c"vkCmdBuildPartitionedAccelerationStructuresNV",
-            )?)
-        };
-        Ok(Self {
-            sizes,
-            record,
+        let ext = ash::nv::partitioned_acceleration_structure::Device::load(instance, device);
+        Self {
+            ext,
             max_partition_count: p.max_partition_count,
             scratch_alignment: u64::from(
                 khr.min_acceleration_structure_scratch_offset_alignment
                     .max(256),
             ),
-        })
+        }
     }
 
     /// Query storage and reusable build/update scratch without allocating either buffer.
-    pub(super) fn build_sizes(&self, d: &VulkanDevice, cfg: PtlasConfig) -> Result<(u64, u64)> {
+    pub(super) fn build_sizes(&self, cfg: PtlasConfig) -> Result<(u64, u64)> {
         cfg.validate_partition_limit(self.max_partition_count)?;
         let input = cfg.to_vk();
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        unsafe { (self.sizes)(d.device.handle(), &input, &mut sizes) };
+        unsafe {
+            self.ext
+                .get_partitioned_acceleration_structures_build_sizes(&input, &mut sizes);
+        }
         ensure!(
             sizes.acceleration_structure_size > 0,
             "driver returned empty PTLAS size for {cfg:?}"
@@ -236,7 +121,7 @@ impl PtlasConfig {
         Ok(())
     }
 
-    fn to_vk(self) -> PtlasInstancesInput {
+    fn to_vk(self) -> vk::PartitionedAccelerationStructureInstancesInputNV<'static> {
         let flags = if self.fast_build {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
                 | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE
@@ -244,15 +129,12 @@ impl PtlasConfig {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
                 | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE
         };
-        PtlasInstancesInput {
-            ty: PTLAS_BASE + 3,
-            next: std::ptr::null(),
-            flags,
-            instance_count: self.instance_count,
-            max_instance_per_partition_count: self.max_instance_per_partition,
-            partition_count: self.partition_count,
-            max_instance_in_global_partition_count: self.max_instance_in_global_partition,
-        }
+        vk::PartitionedAccelerationStructureInstancesInputNV::default()
+            .flags(flags)
+            .instance_count(self.instance_count)
+            .max_instance_per_partition_count(self.max_instance_per_partition)
+            .partition_count(self.partition_count)
+            .max_instance_in_global_partition_count(self.max_instance_in_global_partition)
     }
 }
 
@@ -291,17 +173,17 @@ impl PtlasBuild {
             .ptlas
             .as_ref()
             .expect("enabled partitioned acceleration structure");
-        let info = PtlasBuildInfo {
-            ty: PTLAS_BASE + 4,
-            next: std::ptr::null(),
-            input: self.config.to_vk(),
-            src_as_data: self.src_as,
-            dst_as_data: self.dst_as,
-            scratch_data: self.scratch,
-            src_infos: self.src_infos,
-            src_infos_count: self.src_infos_count,
-        };
-        unsafe { (ext.record)(cmd, &info) };
+        let info = vk::BuildPartitionedAccelerationStructureInfoNV::default()
+            .input(self.config.to_vk())
+            .src_acceleration_structure_data(self.src_as)
+            .dst_acceleration_structure_data(self.dst_as)
+            .scratch_data(self.scratch)
+            .src_infos(self.src_infos)
+            .src_infos_count(self.src_infos_count);
+        unsafe {
+            ext.ext
+                .cmd_build_partitioned_acceleration_structures(cmd, &info);
+        }
     }
 }
 
@@ -340,7 +222,7 @@ impl PtlasTopLevel {
         if fits {
             return Ok(());
         }
-        let (storage_bytes, scratch_bytes) = ext.build_sizes(d, cfg)?;
+        let (storage_bytes, scratch_bytes) = ext.build_sizes(cfg)?;
         let storage_buf = storage(d, storage_bytes, "PtlasStorage", Self::PTLAS_ALIGN)?;
         let scratch = storage(d, scratch_bytes, "PtlasScratch", ext.scratch_alignment)?;
         let address = storage_buf
@@ -421,41 +303,6 @@ impl PtlasTopLevel {
     #[inline]
     pub fn scratch_bytes(&self) -> u64 {
         self.scratch_bytes
-    }
-
-    /// Host-convenience builder: uploads `commands` + `[commands.len() as u32]` into `temp`
-    /// and prepares a PTLAS build/incremental update command.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_host_commands(
-        d: &Arc<VulkanDevice>,
-        slot: &mut Option<Self>,
-        cfg: PtlasConfig,
-        commands: &[PtlasIndirectCommand],
-        temp: &mut BuildResources,
-        force_rebuild: bool,
-        deletions: &crate::DeferredDeletionQueue,
-        retire_tl: u64,
-    ) -> Result<(AccelerationBuild, bool)> {
-        let count_addr = temp.keep(upload(d, "PtlasCmdCount", &[commands.len() as u32])?);
-        let (infos_addr, infos_bytes) = if commands.is_empty() {
-            (0, 0)
-        } else {
-            let bytes = std::mem::size_of_val(commands) as u64;
-            (temp.keep(upload(d, "PtlasCmds", commands)?), bytes)
-        };
-        Self::prepare_indirect_from(
-            d,
-            slot,
-            cfg,
-            infos_addr,
-            infos_bytes,
-            count_addr,
-            None,
-            force_rebuild,
-            deletions,
-            retire_tl,
-        )
     }
 
     pub fn declare(

@@ -8,10 +8,10 @@
 
 ## 1. 模块职责与双后端架构
 
-`render-shadow`（共编译 **20 个着色器目标**：13 Compute + 7 Raster）向黑板统一交付 `prod::ShadowMask`，根据硬件光追激活态选择以下路径：
+`render-shadow`（共编译 **24 个着色器目标**：15 Compute + 9 Raster，含 `FIXED_OPAQUE_SURFACES` 与 `NO_INTERPRETED_MATERIALS` 零 VM 栈特化变体）向黑板统一交付 `prod::ShadowMask`，根据硬件光追激活态选择以下路径：
 
-1. **硬件光追阴影路径（`RayShadow`，当 `rays.primary() != 0` 时启用，运行于 `RdgQueue::AsyncCompute`）**：单 Pass 8×8 Morton 瓦片 `RayQuery` 太阳圆盘软阴影（`prod::ShadowMask` 标记 `async = true`），只使用此路径的视口无需初始化 `VsmShadowState`，可省去 VSM 的 80 MiB 主资源和页账本。
-2. **5 级联滚动 Clipmap 虚拟阴影图路径（15 阶段 VSM 流水线，启用阴影且未启用主光追阴影时使用）**：5 层级联（物理页宽 `[8, 16, 32, 64, 128] m`）$\times 8 \times 8 = 320$ 个虚拟页映射至 256 个物理瓦片池（`2048×4096 R32Sfloat`，上下双切片分离静态缓存与动态重绘），`Vsm::ClearMask` 与 `Vsm::Invalidate` 运行于 `RdgQueue::AsyncCompute`；9 条 VSM 帧内遍历、可见列表、砖块与三角形队列（`VSM_BVH_NODES_A/B`、`VSM_CLUSTER_CANDIDATES`、`VSM_VISIBLE_NEAR/FAR`、`VSM_NEAR/FAR_BRICKS`、`VSM_NEAR/FAR_TRIANGLES`）全部经 `env.transient_buffer_typed(...)` 迁入 `TransientBufferPool`。这些缓冲可与主可见性及 Lighting/GI 中生存区间互不重叠的缓冲共用物理堆。`VsmShadowState` 经 `get_or_init_with_retire` 托管绑定与退役，结合队列溢出根簇自愈回退、SMRT 接触硬化软阴影、远景 $\pm 720\text{ m}$ 级联 PCF 与近距 `VisBuffer64` 屏幕空间接触阴影。
+1. **硬件光追阴影路径（`RayShadow`，当 `rays.primary() != 0` 时启用，运行于 `RdgQueue::AsyncCompute`）**：单 Pass `[128,1,1]` 16×8 Morton 瓦片 LDS 活跃光线紧致化 `RayQuery` 太阳圆盘软阴影（按场景能力选择 `fixed`/`no_vm`/完整三管线，并在无曲面细分时跳过 `surface_buf`/`GpuMaterial` 读取；`prod::ShadowMask` 标记 `async = true`），只使用此路径的视口无需初始化 `VsmShadowState`，可省去 VSM 的 80 MiB 主资源和页账本。
+2. **5 级联滚动 Clipmap 虚拟阴影图路径（15 阶段 VSM 流水线，启用阴影且未启用主光追阴影时使用）**：5 层级联（物理页宽 `[8, 16, 32, 64, 128] m`）$\times 8 \times 8 = 320$ 个虚拟页映射至 256 个物理瓦片池（`2048×4096 R32Sfloat`，上下双切片分离静态缓存与动态重绘），`Vsm::ClearMask` 与 `Vsm::Invalidate` 运行于 `RdgQueue::AsyncCompute`；9 条 VSM 帧内遍历、可见列表、砖块与三角形队列（`VSM_BVH_NODES_A/B`、`VSM_CLUSTER_CANDIDATES`、`VSM_VISIBLE_NEAR/FAR`、`VSM_NEAR/FAR_BRICKS`、`VSM_NEAR/FAR_TRIANGLES`）全部经 `env.transient_buffer_typed(...)` 迁入 `TransientBufferPool`。光栅片元（`vsm_raster`、`brick_shadow_frag`）在纹理镂空与 12 步 DDA 之前执行脏页校验与松弛 Early-Z 预检，Mesh 阶段预乘 `shadow_mvp`，SMRT 遮罩针对同物理页采样跳过重复页表查询。这些缓冲可与主可见性及 Lighting/GI 中生存区间互不重叠的缓冲共用物理堆。`VsmShadowState` 经 `get_or_init_with_retire` 托管绑定与退役，结合队列溢出根簇自愈回退、SMRT 接触硬化软阴影、远景 $\pm 720\text{ m}$ 级联 PCF 与近距 `VisBuffer64` 屏幕空间接触阴影。
 
 [`RenderConfig::use_ray_scene`](../../crates/engine-render-api/src/config.rs) 将主阴影与二次表面查询分开协商。显式 `Vsm` 可和硬件反射并存。`Auto` 只有在支持硬件光追且没有指定阴影队列测试上限时才选择光追主阴影。关闭阴影时两条主阴影路径均不录制。显式请求 `Mega` 但设备不支持时会返回错误。
 
@@ -21,7 +21,7 @@
 
 ```text
 crates/render-shadow/
-├── build.rs         # 20 个 Slang 目标 (含 ray_shadow RT 目标与 19 个 VSM 剔除/分配/光栅/SMRT 目标)
+├── build.rs         # 24 个 Slang 目标 (含 3 变体 ray_shadow RT 目标与 21 个 VSM 剔除/分配/光栅/SMRT 目标)
 └── src/
     ├── lib.rs       # RayShadow 与 VSM 各阶段 RenderSystem 实现及 ShadowMask 解析
     ├── vsm_state.rs # 按视口持有 VsmShadowState，按帧发布 VsmContext 与 RDG 句柄

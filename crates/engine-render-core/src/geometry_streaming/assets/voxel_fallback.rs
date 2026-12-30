@@ -7,57 +7,52 @@ use engine_assets::{
     CHILD_PAGE_NONE, FixupChunk, GpuGeomPageHeader, GpuMeshlet, MESHLET_FLAG_VOXEL_BRICKS,
     PagedDagMetadata, decode_streaming_page_blob,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-/// Discover the minimal watertight triangle cut directly beneath every voxel cluster in `meta`,
-/// returning `(pinned_ray_pages, min_voxel_error, preloaded_ray_pages)`.
-pub(super) fn collect_voxel_ray_fallback_pages(
-    meta: &PagedDagMetadata,
-    runtime_asset_id: u32,
-) -> Result<(Vec<bool>, f32, Vec<ReadyStreamingPage>)> {
-    let nr = meta.num_root_pages as usize;
-    let ns = meta.num_streaming_pages as usize;
-    let mut pinned_ray_pages = vec![false; ns];
-    let mut min_voxel_error = f32::INFINITY;
-    let mut visited_pages = vec![false; nr + ns];
-    let mut bfs: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
-    for (p_idx, (_, payload)) in meta.root_pages.iter().enumerate() {
-        visited_pages[p_idx] = true;
-        bfs.push_back((p_idx as u32, payload.clone()));
-    }
-    let mut decoded_streams: BTreeMap<u32, (FixupChunk, Vec<u8>)> = BTreeMap::new();
-    let mut disk_file = if meta.in_memory_streaming_blobs.is_none() {
-        meta.file_path
-            .as_ref()
-            .map(|p| {
-                std::fs::File::open(p).with_context(|| {
-                    format!(
-                        "open .ndag archive '{}' for voxel ray fallback",
-                        p.display()
-                    )
+struct StreamPageLoader<'a> {
+    meta: &'a PagedDagMetadata,
+    disk_file: Option<File>,
+}
+
+impl<'a> StreamPageLoader<'a> {
+    fn new(meta: &'a PagedDagMetadata) -> Result<Self> {
+        let disk_file = if meta.in_memory_streaming_blobs.is_none() {
+            meta.file_path
+                .as_ref()
+                .map(|p| {
+                    File::open(p).with_context(|| {
+                        format!(
+                            "open .ndag archive '{}' for voxel ray fallback",
+                            p.display()
+                        )
+                    })
                 })
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    let mut load_stream_page = |page_idx: u32| -> Result<Option<(FixupChunk, Vec<u8>)>> {
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(Self { meta, disk_file })
+    }
+
+    fn load(&mut self, page_idx: u32) -> Result<Option<(FixupChunk, Vec<u8>)>> {
         let Some(s_idx) = page_idx
-            .checked_sub(meta.num_root_pages)
+            .checked_sub(self.meta.num_root_pages)
             .map(|i| i as usize)
         else {
             return Ok(None);
         };
-        let Some(&st) = meta.page_states.get(page_idx as usize) else {
+        let Some(&st) = self.meta.page_states.get(page_idx as usize) else {
             return Ok(None);
         };
-        if let Some(blobs) = meta.in_memory_streaming_blobs.as_ref() {
+        if let Some(blobs) = self.meta.in_memory_streaming_blobs.as_ref() {
             return Ok(blobs
                 .get(s_idx)
                 .and_then(|raw| decode_streaming_page_blob(raw, st.fixup_size, st.page_size)));
         }
-        let Some(file) = disk_file.as_mut() else {
+        let Some(file) = self.disk_file.as_mut() else {
             return Ok(None);
         };
         file.seek(SeekFrom::Start(st.bulk_offset))
@@ -70,11 +65,31 @@ pub(super) fn collect_voxel_ray_fallback_pages(
             st.fixup_size,
             st.page_size,
         ))
-    };
+    }
+}
+
+/// Discover the minimal watertight triangle cut directly beneath every voxel cluster in `meta`,
+/// returning `(pinned_ray_pages, min_voxel_error, preloaded_ray_pages)`.
+pub(super) fn collect_voxel_ray_fallback_pages(
+    meta: &PagedDagMetadata,
+    runtime_asset_id: u32,
+) -> Result<(Vec<bool>, f32, Vec<ReadyStreamingPage>)> {
+    let nr = meta.num_root_pages as usize;
+    let ns = meta.num_streaming_pages as usize;
+    let mut pinned_ray_pages = vec![false; ns];
+    let mut min_voxel_error = f32::INFINITY;
+    let mut visited_pages = vec![false; nr + ns];
+    let mut bfs: VecDeque<Cow<'_, [u8]>> = VecDeque::new();
+    for (p_idx, (_, payload)) in meta.root_pages.iter().enumerate() {
+        visited_pages[p_idx] = true;
+        bfs.push_back(Cow::Borrowed(payload.as_slice()));
+    }
+    let mut decoded_streams: BTreeMap<u32, (FixupChunk, Vec<u8>)> = BTreeMap::new();
+    let mut loader = StreamPageLoader::new(meta)?;
 
     let hdr_sz = size_of::<GpuGeomPageHeader>();
     let m_sz = size_of::<GpuMeshlet>();
-    while let Some((_p_idx, payload)) = bfs.pop_front() {
+    while let Some(payload) = bfs.pop_front() {
         if payload.len() < hdr_sz {
             continue;
         }
@@ -116,8 +131,8 @@ pub(super) fn collect_voxel_ray_fallback_pages(
                         }
                     }
                 }
-                if let Some((fixup, child_payload)) = load_stream_page(req)? {
-                    bfs.push_back((req, child_payload.clone()));
+                if let Some((fixup, child_payload)) = loader.load(req)? {
+                    bfs.push_back(Cow::Owned(child_payload.clone()));
                     decoded_streams.insert(req, (fixup, child_payload));
                 }
             }

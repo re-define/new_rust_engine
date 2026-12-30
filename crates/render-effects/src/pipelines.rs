@@ -4,7 +4,7 @@
 //! or PCG particles compile zero unused effect pipelines.
 
 use anyhow::{Context, Result};
-use engine_render_core::RenderContext;
+use engine_render_core::{RenderContext, ray_scene::RayScene};
 use engine_rhi::{
     ColorBlendAttachment, CompareOp, CullMode, Format, FrontFace, GraphicsPipelineDesc,
     GraphicsShaderStages, PipelineHandle, PolygonMode, SampleCount,
@@ -33,9 +33,74 @@ engine_render_core::define_compute_pipelines! {
         }
         rays {
             reflections_rt_trace => shaders::REFLECTIONS_RT_TRACE_COMP,
+            reflections_rt_trace_no_vm => shaders::REFLECTIONS_RT_TRACE_NO_VM_COMP,
+            reflections_rt_trace_fixed => shaders::REFLECTIONS_RT_TRACE_FIXED_COMP,
             resampled_reflections_rt_trace => shaders::RESTIR_REFLECTIONS_RT_TRACE_COMP,
+            resampled_reflections_rt_trace_no_vm => shaders::RESTIR_REFLECTIONS_RT_TRACE_NO_VM_COMP,
+            resampled_reflections_rt_trace_fixed => shaders::RESTIR_REFLECTIONS_RT_TRACE_FIXED_COMP,
             reflections_rt_shade => shaders::REFLECTIONS_RT_SHADE_COMP,
+            reflections_rt_shade_no_vm => shaders::REFLECTIONS_RT_SHADE_NO_VM_COMP,
+            reflections_rt_shade_fixed => shaders::REFLECTIONS_RT_SHADE_FIXED_COMP,
         }
+    }
+}
+
+fn select_trace_variant(
+    rays: &RayScene,
+    fixed: PipelineHandle,
+    no_vm: PipelineHandle,
+    full: PipelineHandle,
+) -> PipelineHandle {
+    if rays.opaque_geometry() {
+        fixed
+    } else if !rays.has_interpreted_cutout() {
+        no_vm
+    } else {
+        full
+    }
+}
+
+fn select_shade_variant(
+    rays: &RayScene,
+    fixed: PipelineHandle,
+    no_vm: PipelineHandle,
+    full: PipelineHandle,
+) -> PipelineHandle {
+    if rays.fixed_opaque_surfaces() && !rays.has_interpreted_materials() {
+        fixed
+    } else if !rays.has_interpreted_materials() {
+        no_vm
+    } else {
+        full
+    }
+}
+
+impl ReflectionsPipelines {
+    pub(crate) fn select_rt_trace(&self, resampled: bool, rays: &RayScene) -> PipelineHandle {
+        if resampled {
+            select_trace_variant(
+                rays,
+                self.resampled_reflections_rt_trace_fixed,
+                self.resampled_reflections_rt_trace_no_vm,
+                self.resampled_reflections_rt_trace,
+            )
+        } else {
+            select_trace_variant(
+                rays,
+                self.reflections_rt_trace_fixed,
+                self.reflections_rt_trace_no_vm,
+                self.reflections_rt_trace,
+            )
+        }
+    }
+
+    pub(crate) fn select_rt_shade(&self, rays: &RayScene) -> PipelineHandle {
+        select_shade_variant(
+            rays,
+            self.reflections_rt_shade_fixed,
+            self.reflections_rt_shade_no_vm,
+            self.reflections_rt_shade,
+        )
     }
 }
 
@@ -47,7 +112,20 @@ engine_render_core::define_compute_pipelines! {
         }
         rays {
             transmission_rt => shaders::TRANSMISSION_RT_COMP,
+            transmission_rt_no_vm => shaders::TRANSMISSION_RT_NO_VM_COMP,
+            transmission_rt_fixed => shaders::TRANSMISSION_RT_FIXED_COMP,
         }
+    }
+}
+
+impl TransmissionPipelines {
+    pub(crate) fn select_rt(&self, rays: &RayScene) -> PipelineHandle {
+        select_shade_variant(
+            rays,
+            self.transmission_rt_fixed,
+            self.transmission_rt_no_vm,
+            self.transmission_rt,
+        )
     }
 }
 

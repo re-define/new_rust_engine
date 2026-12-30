@@ -190,23 +190,26 @@ pub struct GpuDrawInstance {
     pub motion_key: u32,
 }
 
+#[inline]
+const fn pack_u16_pair(lo: u32, hi: u32) -> u32 {
+    debug_assert!(lo <= 0xFFFF && hi <= 0xFFFF);
+    (lo & 0xFFFF) | ((hi & 0xFFFF) << 16)
+}
+
 impl GpuDrawInstance {
     #[inline]
     pub const fn pack_mesh_and_material(mesh_idx: u32, material_idx: u32) -> u32 {
-        debug_assert!(mesh_idx <= 0xFFFF && material_idx <= 0xFFFF);
-        (mesh_idx & 0xFFFF) | ((material_idx & 0xFFFF) << 16)
+        pack_u16_pair(mesh_idx, material_idx)
     }
 
     #[inline]
     pub const fn pack_prev_model_and_group(prev_model_idx: u32, draw_group: u32) -> u32 {
-        debug_assert!(prev_model_idx <= 0xFFFF && draw_group <= 0xFFFF);
-        (prev_model_idx & 0xFFFF) | ((draw_group & 0xFFFF) << 16)
+        pack_u16_pair(prev_model_idx, draw_group)
     }
 
     #[inline]
     pub const fn pack_assembly_slice(offset: u32, count: u32) -> u32 {
-        debug_assert!(offset <= 0xFFFF && count <= 0xFFFF);
-        (offset & 0xFFFF) | ((count & 0xFFFF) << 16)
+        pack_u16_pair(offset, count)
     }
 
     #[inline]

@@ -330,10 +330,68 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
     validation.finish()
 }
 
+/// Exercise both stochastic MegaLights (full MAX_LIGHTS froxel, last vs first slot)
+/// and Clustered direct lighting (sweeping 1024 down to 1 across packed lane boundaries).
 #[test]
 #[ignore = "requires a Vulkan device"]
-fn clustered_direct_reads_the_last_packed_light_without_duplicating_its_energy() -> Result<()> {
+fn clustered_and_mega_froxel_preserve_all_1024_lights() -> Result<()> {
     let (mut engine, cam, validation) = fixture([320, 180])?;
+
+    // Phase 1: Full MAX_LIGHTS froxel under stochastic MegaLights (last slot vs first slot).
+    engine.render_config.options.direct = DirectMode::Mega;
+    let probe_mesh = engine
+        .assets
+        .insert_named("light/probe", primitives::unit_cube());
+    let probe_mat = engine
+        .assets
+        .insert_named("light/white", MaterialAsset::default());
+    let probe = engine.world.spawn(EntitySpawnDesc {
+        mesh: probe_mesh.id,
+        material: probe_mat.id,
+        tags: T::VISIBLE | T::PERSISTENT | T::TRADITIONAL_MESH,
+        scale: Vec3::splat(1.5),
+        ..Default::default()
+    })?;
+    let lamp = |power| LightComponent::point([1., 0., 0.], power, 6., 0.1);
+    let mut lights = Vec::new();
+    for _ in 0..MAX_LIGHTS {
+        lights.push(engine.world.spawn(EntitySpawnDesc {
+            world_position: DVec3::Z * 2.,
+            light: Some(lamp(0.)),
+            tags: T::LIGHT | T::PERSISTENT,
+            ..Default::default()
+        })?);
+    }
+    let capture = |engine: &mut EngineRuntime| -> Result<Vec<u8>> {
+        let cut = FrameInput::WARMUP.with_camera_cut();
+        engine.step_frame(cam.clone(), cut, false, None, "Noon")?;
+        let out = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
+        assert_eq!(
+            out.metrics.gpu_stream.lights,
+            [MAX_LIGHTS, MAX_LIGHTS, 0],
+            "including unlit lamps, the full light list must reach the GPU"
+        );
+        let i = 4 * (90 * 320 + 160);
+        Ok(out.rgba8.unwrap()[i..i + 3].to_vec())
+    };
+    let dark = capture(&mut engine)?;
+    let last = *lights.last().unwrap();
+    engine.world.insert_component(last, lamp(36.));
+    let end = capture(&mut engine)?;
+    engine.world.insert_component(last, lamp(0.));
+    engine.world.insert_component(lights[0], lamp(36.));
+    let first = capture(&mut engine)?;
+    assert!(end[0].saturating_sub(dark[0]) > 36, "{dark:?} vs {end:?}");
+    assert!(
+        first.iter().zip(&end).all(|(a, b)| a.abs_diff(*b) < 5),
+        "{first:?} vs {end:?}"
+    );
+    engine.world.despawn(probe);
+    for id in lights.drain(..) {
+        engine.world.despawn(id);
+    }
+
+    // Phase 2: Clustered direct sweep across packed index lanes and group boundaries (1024..=1).
     engine.render_config.options.direct = DirectMode::Clustered;
     engine.render_config.options.reflections = engine_render_core::SurfaceMode::Off;
     engine.render_config.options.transmission = engine_render_core::SurfaceMode::Off;
@@ -361,9 +419,6 @@ fn clustered_direct_reads_the_last_packed_light_without_duplicating_its_energy()
             ..Default::default()
         })?);
     }
-    // Sweep over packed index lanes, group boundaries, and the old 512-light
-    // limit. Every frame has exactly one emitter. A stale alias read can be
-    // intermittent, so check the resolved pixel on *every* readback.
     let sample = |engine: &mut EngineRuntime, count: u32| -> Result<[u8; 5]> {
         let mut red = [0; 5];
         for (f, pixel) in red.iter_mut().enumerate() {
@@ -410,65 +465,6 @@ fn clustered_direct_reads_the_last_packed_light_without_duplicating_its_energy()
             "{n} lights: {values:?}, expected {solo}"
         );
     }
-    drop(engine);
-    validation.finish()
-}
-
-/// All lamps overlap the same froxel. Exercise the last mask word and the
-/// last packed slot, then move the same radiance to the first slot.
-#[test]
-#[ignore = "requires a Vulkan device"]
-fn a_full_froxel_preserves_the_last_light() -> Result<()> {
-    let (mut engine, cam, validation) = fixture([320, 180])?;
-    // Exercise the stochastic proposal independently of the clustered sweep.
-    engine.render_config.options.direct = DirectMode::Mega;
-    let mesh = engine
-        .assets
-        .insert_named("light/probe", primitives::unit_cube());
-    let material = engine
-        .assets
-        .insert_named("light/white", MaterialAsset::default());
-    engine.world.spawn(EntitySpawnDesc {
-        mesh: mesh.id,
-        material: material.id,
-        tags: T::VISIBLE | T::PERSISTENT | T::TRADITIONAL_MESH,
-        scale: Vec3::splat(1.5),
-        ..Default::default()
-    })?;
-    let lamp = |power| LightComponent::point([1., 0., 0.], power, 6., 0.1);
-    let mut lights = Vec::new();
-    for _ in 0..MAX_LIGHTS {
-        lights.push(engine.world.spawn(EntitySpawnDesc {
-            world_position: DVec3::Z * 2.,
-            light: Some(lamp(0.)),
-            tags: T::LIGHT | T::PERSISTENT,
-            ..Default::default()
-        })?);
-    }
-    let capture = |engine: &mut EngineRuntime| -> Result<Vec<u8>> {
-        let cut = FrameInput::WARMUP.with_camera_cut();
-        engine.step_frame(cam.clone(), cut, false, None, "Noon")?;
-        let out = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
-        assert_eq!(
-            out.metrics.gpu_stream.lights,
-            [MAX_LIGHTS, MAX_LIGHTS, 0],
-            "including unlit lamps, the full light list must reach the GPU"
-        );
-        let i = 4 * (90 * 320 + 160);
-        Ok(out.rgba8.unwrap()[i..i + 3].to_vec())
-    };
-    let dark = capture(&mut engine)?;
-    let last = *lights.last().unwrap();
-    engine.world.insert_component(last, lamp(36.));
-    let end = capture(&mut engine)?;
-    engine.world.insert_component(last, lamp(0.));
-    engine.world.insert_component(lights[0], lamp(36.));
-    let first = capture(&mut engine)?;
-    assert!(end[0].saturating_sub(dark[0]) > 36, "{dark:?} vs {end:?}");
-    assert!(
-        first.iter().zip(&end).all(|(a, b)| a.abs_diff(*b) < 5),
-        "{first:?} vs {end:?}"
-    );
     engine.flush_gpu()?;
     drop(engine);
     validation.finish()

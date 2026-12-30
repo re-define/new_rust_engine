@@ -4,7 +4,6 @@ use super::frame_slot::FrameSlot;
 use super::present::record_swapchain_blit;
 use super::{record, uploads};
 use crate::batch_pool::BatchPool;
-use crate::commands::{RhiQueueKind, RhiSubmitBatch, StagingCopyCmd, StagingImageCopyCmd};
 use crate::convert::{vk_buffer, vk_stage_flags};
 use crate::device::{QueueFamilyIndices, VulkanDevice};
 use crate::profiler::{GpuPassKind, GpuQueue, TimestampSlot};
@@ -12,7 +11,9 @@ use crate::resources::BindlessHeap;
 use crate::swapchain::{SwapchainImage, VulkanSwapchain};
 use anyhow::Result;
 use ash::vk;
-use engine_rhi::{Extent2D, ImageHandle};
+use engine_rhi::{
+    Extent2D, ImageHandle, RhiQueueKind, RhiSubmitBatch, StagingCopyCmd, StagingImageCopyCmd,
+};
 use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,10 +70,18 @@ impl BatchQueue {
 #[derive(Default)]
 pub(super) struct BatchMetrics {
     pub secondary_executed: u32,
-    pub parallel_secondary_cmds: u32,
     pub barriers_input: u32,
     pub barriers_submitted: u32,
     pub bind_calls_saved: u32,
+}
+
+/// Reusable RHI-thread scratch vectors eliminating per-batch and per-pass heap allocations.
+#[derive(Default)]
+pub(super) struct SubmitScratch {
+    pub rec_state: record::RecordState,
+    pub batch_signals: Vec<Option<(vk::Semaphore, u64)>>,
+    pub wait_infos: Vec<vk::SemaphoreSubmitInfo<'static>>,
+    pub sig_infos: Vec<vk::SemaphoreSubmitInfo<'static>>,
 }
 
 pub(super) struct BatchRecordArgs<'a> {
@@ -88,16 +97,17 @@ pub(super) struct BatchRecordArgs<'a> {
 }
 
 pub(super) struct PresentSubmit<'a> {
-    pub swapchain: Option<&'a VulkanSwapchain>,
+    pub swapchain: Option<&'a mut VulkanSwapchain>,
     pub image_available: vk::Semaphore,
     pub acquired: Option<SwapchainImage>,
     pub blit_src: Option<(ImageHandle, Extent2D)>,
     pub need_recreate: &'a mut bool,
     pub present_source: &'a mut Option<[u32; 2]>,
+    pub presented: bool,
 }
 
 pub(super) struct FrameSyncState<'a> {
-    pub batch_signals: Vec<Option<(vk::Semaphore, u64)>>,
+    pub scratch: &'a mut SubmitScratch,
     pub last_submitted_tl: u64,
     pub wait_transfer_val: u64,
     pub target_tl: u64,
@@ -160,16 +170,13 @@ pub(super) fn submit_transfer_batch(
         .fetch_add(1, Ordering::AcqRel)
         + 1;
     let cb_info = [vk::CommandBufferSubmitInfo::default().command_buffer(xfer_cmd)];
-    let mut xfer_waits = Vec::new();
-    // Synchronize shared GPU-buffer overwrites (e.g. material/mesh tables) against Frame N-1!
-    if !transfer_copies.is_empty() && last_submitted_tl > 0 {
-        xfer_waits.push(
-            vk::SemaphoreSubmitInfo::default()
-                .semaphore(device.graphics_timeline)
-                .value(last_submitted_tl)
-                .stage_mask(vk::PipelineStageFlags2::COPY),
-        );
-    }
+    // Synchronize shared GPU-buffer overwrites (e.g. material/mesh tables) against Frame N-1.
+    let wait_slot = (!transfer_copies.is_empty() && last_submitted_tl > 0).then(|| {
+        vk::SemaphoreSubmitInfo::default()
+            .semaphore(device.graphics_timeline)
+            .value(last_submitted_tl)
+            .stage_mask(vk::PipelineStageFlags2::COPY)
+    });
     let sig_info = [vk::SemaphoreSubmitInfo::default()
         .semaphore(device.transfer_timeline)
         .value(wait_transfer_val)
@@ -179,7 +186,7 @@ pub(super) fn submit_transfer_batch(
             vk::PipelineStageFlags2::COPY
         })];
     let submit = [vk::SubmitInfo2::default()
-        .wait_semaphore_infos(&xfer_waits)
+        .wait_semaphore_infos(wait_slot.as_slice())
         .command_buffer_infos(&cb_info)
         .signal_semaphore_infos(&sig_info)];
     let _lock = device.transfer_lock().lock().unwrap();
@@ -196,6 +203,7 @@ pub(super) fn record_batch(
     bindless: &BindlessHeap,
     slot: &mut FrameSlot,
     args: &BatchRecordArgs<'_>,
+    rec_state: &mut record::RecordState,
     metrics: &mut BatchMetrics,
 ) -> Result<vk::CommandBuffer> {
     let FrameSlot {
@@ -206,7 +214,7 @@ pub(super) fn record_batch(
         ..
     } = slot;
     let pool = match args.queue {
-        BatchQueue::AsyncCompute => compute,
+        BatchQueue::AsyncCompute => compute.as_mut().expect("dedicated compute batch pool"),
         BatchQueue::Transfer => transfer,
         BatchQueue::Graphics => graphics,
     };
@@ -238,12 +246,10 @@ pub(super) fn record_batch(
             }
         }
 
-        let mut rec_state = record::RecordState::default();
+        rec_state.reset_for_batch();
         for pass in &args.batch.passes {
-            let (sec, par_sec, fold) =
-                record::record_pass(device, bindless, cmd, ev_bank, pass, &mut rec_state);
+            let (sec, fold) = record::record_pass(device, bindless, cmd, ev_bank, pass, rec_state);
             metrics.secondary_executed += sec;
-            metrics.parallel_secondary_cmds += par_sec;
             metrics.barriers_input += fold.input_barriers as u32;
             metrics.barriers_submitted += fold.output_barriers as u32;
             profile.end_pass(cmd, pass);
@@ -275,24 +281,17 @@ pub(super) fn record_batch(
 }
 
 impl FrameSyncState<'_> {
-    pub(super) fn submit_batch(
+    fn build_wait_infos(
         &mut self,
         device: &VulkanDevice,
         batch_idx: usize,
         queue: BatchQueue,
         batch: &RhiSubmitBatch,
-        cmd: vk::CommandBuffer,
-        present: &mut PresentSubmit<'_>,
-    ) -> Result<()> {
-        let async_stages = vk::PipelineStageFlags2::COMPUTE_SHADER
-            | vk::PipelineStageFlags2::TRANSFER
-            | if device.rt_khr.is_some() {
-                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
-            } else {
-                vk::PipelineStageFlags2::NONE
-            };
-
-        let mut wait_infos = Vec::new();
+        async_stages: vk::PipelineStageFlags2,
+        present: &PresentSubmit<'_>,
+    ) {
+        let wait_infos = &mut self.scratch.wait_infos;
+        wait_infos.clear();
         let starts_frame = batch_idx == self.first_gfx_idx
             || (queue != BatchQueue::Graphics && batch.wait_batches.is_empty());
         if starts_frame {
@@ -315,7 +314,7 @@ impl FrameSyncState<'_> {
             }
         }
         for &(dep_idx, wait_stage) in &batch.wait_batches {
-            if let Some((sem, val)) = self.batch_signals.get(dep_idx).copied().flatten() {
+            if let Some((sem, val)) = self.scratch.batch_signals.get(dep_idx).copied().flatten() {
                 wait_infos.push(
                     vk::SemaphoreSubmitInfo::default()
                         .semaphore(sem)
@@ -334,8 +333,19 @@ impl FrameSyncState<'_> {
                     ),
             );
         }
+    }
 
-        let mut sig_infos = Vec::new();
+    fn build_signal_infos(
+        &mut self,
+        device: &VulkanDevice,
+        batch_idx: usize,
+        queue: BatchQueue,
+        batch: &RhiSubmitBatch,
+        async_stages: vk::PipelineStageFlags2,
+        present: &PresentSubmit<'_>,
+    ) {
+        let sig_infos = &mut self.scratch.sig_infos;
+        sig_infos.clear();
         match queue {
             BatchQueue::AsyncCompute => {
                 let c_val = device.compute_timeline_value.fetch_add(1, Ordering::AcqRel) + 1;
@@ -349,7 +359,7 @@ impl FrameSyncState<'_> {
                             async_stages
                         }),
                 );
-                self.batch_signals[batch_idx] = Some((device.compute_timeline, c_val));
+                self.scratch.batch_signals[batch_idx] = Some((device.compute_timeline, c_val));
                 self.last_frame_compute_tl = c_val;
             }
             BatchQueue::Transfer => {
@@ -367,7 +377,7 @@ impl FrameSyncState<'_> {
                             vk::PipelineStageFlags2::ALL_TRANSFER
                         }),
                 );
-                self.batch_signals[batch_idx] = Some((device.transfer_timeline, t_val));
+                self.scratch.batch_signals[batch_idx] = Some((device.transfer_timeline, t_val));
                 self.last_frame_transfer_tl = t_val;
             }
             BatchQueue::Graphics => {
@@ -380,7 +390,7 @@ impl FrameSyncState<'_> {
                             .value(f_val)
                             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
                     );
-                    self.batch_signals[batch_idx] = Some((self.fork_timeline, f_val));
+                    self.scratch.batch_signals[batch_idx] = Some((self.fork_timeline, f_val));
                 }
                 if batch_idx == self.last_gfx_idx {
                     sig_infos.push(
@@ -399,12 +409,33 @@ impl FrameSyncState<'_> {
                 }
             }
         }
+    }
+
+    pub(super) fn submit_batch(
+        &mut self,
+        device: &VulkanDevice,
+        batch_idx: usize,
+        queue: BatchQueue,
+        batch: &RhiSubmitBatch,
+        cmd: vk::CommandBuffer,
+        present: &mut PresentSubmit<'_>,
+    ) -> Result<()> {
+        let async_stages = vk::PipelineStageFlags2::COMPUTE_SHADER
+            | vk::PipelineStageFlags2::TRANSFER
+            | if device.rt_khr.is_some() {
+                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+            } else {
+                vk::PipelineStageFlags2::NONE
+            };
+
+        self.build_wait_infos(device, batch_idx, queue, batch, async_stages, present);
+        self.build_signal_infos(device, batch_idx, queue, batch, async_stages, present);
 
         let cb_info = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
         let submit = [vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&wait_infos)
+            .wait_semaphore_infos(&self.scratch.wait_infos)
             .command_buffer_infos(&cb_info)
-            .signal_semaphore_infos(&sig_infos)];
+            .signal_semaphore_infos(&self.scratch.sig_infos)];
 
         match queue {
             BatchQueue::AsyncCompute => {
@@ -437,9 +468,11 @@ impl FrameSyncState<'_> {
                     )?;
                 }
                 if batch_idx == self.last_gfx_idx
-                    && let (Some(dst), Some(sc)) = (present.acquired, present.swapchain)
+                    && let (Some(dst), Some(sc)) =
+                        (present.acquired, present.swapchain.as_deref_mut())
                 {
-                    match sc.present(device.graphics_queue, dst) {
+                    present.presented = true;
+                    match sc.present(device.graphics_queue, dst, self.target_tl) {
                         Ok(suboptimal) => {
                             *present.present_source =
                                 present.blit_src.map(|(_, size)| [size.width, size.height]);

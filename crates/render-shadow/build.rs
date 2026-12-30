@@ -15,6 +15,10 @@ fn main() {
         ShaderTarget::cs("shadow/vsm_populate"),
         ShaderTarget::cs("shadow/shadow_mask"),
         ShaderTarget::cs("shadow/ray_shadow"),
+        ShaderTarget::cs_entry("ray_shadow_fixed", "shadow/ray_shadow", "cs_main")
+            .define("FIXED_OPAQUE_SURFACES", "1"),
+        ShaderTarget::cs_entry("ray_shadow_no_vm", "shadow/ray_shadow", "cs_main")
+            .define("NO_INTERPRETED_MATERIALS", "1"),
         ShaderTarget::raster(
             "CLUSTER_SHADOW_MESH",
             "shadow/cluster_shadow_mesh",
@@ -48,6 +52,15 @@ fn main() {
             &[],
         ),
         ShaderTarget::raster(
+            "FAR_COVERAGE_NO_VM_FRAG",
+            "shadow/vsm_raster",
+            "fs_far",
+            "fragment",
+            "far_coverage_no_vm.frag",
+            &[],
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1"),
+        ShaderTarget::raster(
             "VSM_RASTER_FRAG",
             "shadow/vsm_raster",
             "fs_main",
@@ -55,6 +68,15 @@ fn main() {
             "vsm_raster.frag",
             &[],
         ),
+        ShaderTarget::raster(
+            "VSM_RASTER_NO_VM_FRAG",
+            "shadow/vsm_raster",
+            "fs_main",
+            "fragment",
+            "vsm_raster_no_vm.frag",
+            &[],
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1"),
         ShaderTarget::raster(
             "VSM_BRICK_FRAG",
             "shadow/brick_shadow_frag",

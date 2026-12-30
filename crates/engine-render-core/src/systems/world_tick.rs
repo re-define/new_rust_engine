@@ -119,43 +119,8 @@ impl RenderSystemGraph {
                     &mut copies,
                 )?,
                 TextureStreaming => {
-                    let scene = &mut *frame.gpu_scene;
-                    let staging = &mut frame.transfer.staging;
-                    let (buffers, images) = scene.world.vt.tick_svt_feedback_and_uploads(
-                        crate::virtual_texture::TileFeedback {
-                            keys: &scene.slots.last_svt_requests,
-                            serial: scene.slots.frame_bufs[slot].feedback_vt_serial,
-                            frame: snapshot.time.frame_id,
-                        },
-                        staging,
-                        current,
-                        completed,
-                        config.page_budgets,
-                    )?;
-                    copies.extend(buffers);
-                    image_copies = images;
-                    let fb = &mut scene.slots.frame_bufs[slot];
-                    let empty_rvt = crate::RvtFramePacket::default();
-                    let rvt_packet = snapshot
-                        .extensions
-                        .get::<crate::RvtFramePacket>()
-                        .unwrap_or(&empty_rvt);
-                    scene.world.rvt.tick_and_upload(RvtTickInput {
-                        device: &scene.shared.device,
-                        bindless: &scene.shared.bindless,
-                        deletions: &scene.shared.deletions,
-                        packet: rvt_packet,
-                        feedback_requests: &scene.slots.last_svt_requests,
-                        surface_edits: scene.world.surfaces.edits,
-                        svt_tiles_uploaded: scene.world.vt.stats.tiles_uploaded_this_frame,
-                        frame_id: snapshot.time.frame_id,
-                        staging,
-                        cur_tl: current,
-                        completed_tl: completed,
-                        rvt_stamps_buf: &mut fb.rvt_stamps_buf,
-                        rvt_table_buf: &mut fb.rvt_table_buf,
-                        copies: &mut copies,
-                    })?;
+                    image_copies =
+                        tick_texture_streaming(frame, config, current, completed, &mut copies)?;
                 }
                 GeometryStreaming => {
                     let scene = &mut *frame.gpu_scene;
@@ -198,6 +163,54 @@ impl RenderSystemGraph {
             viewport_start_idx,
         })
     }
+}
+
+fn tick_texture_streaming(
+    frame: &mut RenderFrame<'_>,
+    config: &crate::RenderConfig,
+    current: u64,
+    completed: u64,
+    copies: &mut Vec<engine_rhi::StagingCopyCmd>,
+) -> Result<Vec<engine_rhi::StagingImageCopyCmd>> {
+    let slot = frame.slot();
+    let snapshot = frame.snapshot;
+    let scene = &mut *frame.gpu_scene;
+    let staging = &mut frame.transfer.staging;
+    let (buffers, images) = scene.world.vt.tick_svt_feedback_and_uploads(
+        crate::virtual_texture::TileFeedback {
+            keys: &scene.slots.last_svt_requests,
+            serial: scene.slots.frame_bufs[slot].feedback_vt_serial,
+            frame: snapshot.time.frame_id,
+        },
+        staging,
+        current,
+        completed,
+        config.page_budgets,
+    )?;
+    copies.extend(buffers);
+    let fb = &mut scene.slots.frame_bufs[slot];
+    let empty_rvt = crate::RvtFramePacket::default();
+    let rvt_packet = snapshot
+        .extensions
+        .get::<crate::RvtFramePacket>()
+        .unwrap_or(&empty_rvt);
+    scene.world.rvt.tick_and_upload(RvtTickInput {
+        device: &scene.shared.device,
+        bindless: &scene.shared.bindless,
+        deletions: &scene.shared.deletions,
+        packet: rvt_packet,
+        feedback_requests: &scene.slots.last_svt_requests,
+        surface_edits: scene.world.surfaces.edits,
+        svt_tiles_uploaded: scene.world.vt.stats.tiles_uploaded_this_frame,
+        frame_id: snapshot.time.frame_id,
+        staging,
+        cur_tl: current,
+        completed_tl: completed,
+        rvt_stamps_buf: &mut fb.rvt_stamps_buf,
+        rvt_table_buf: &mut fb.rvt_table_buf,
+        copies,
+    })?;
+    Ok(images)
 }
 
 fn prepare_ray_scene(
@@ -287,7 +300,11 @@ fn prepare_ray_scene(
         crate::ray_scene::RayInput {
             frame_slot: slot,
             scene_origin,
-            surface_edits: surfaces.pool_edits,
+            // Resident `StaticPage` materials are touched every frame before `RayScene::prepare`,
+            // so recycling an unrelated off-screen material (`pool_edits`) cannot change them;
+            // only actual material hot-reloads (`edits`) invalidate resident ray bindings.
+            surface_edits: surfaces.edits,
+            surface_pool_edits: surfaces.pool_edits,
             wind: config.options.ray_wind,
             skins_buf,
             update_pipes: pipes.update,

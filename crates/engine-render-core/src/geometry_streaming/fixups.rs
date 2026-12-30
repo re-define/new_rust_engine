@@ -153,9 +153,7 @@ impl PageWrites {
             // An earlier eviction may have edited the old occupant. Only
             // examine patches inside this slot, leaving other pages alone.
             let end = (base.0, base.1 + STREAMING_PAGE_BYTES as u64);
-            while let Some((&key, _)) = self.words.range(base..end).next() {
-                self.words.remove(&key);
-            }
+            self.words.extract_if(base..end, |_, _| true).for_each(drop);
         }
         self.pages.insert(base, payload);
     }

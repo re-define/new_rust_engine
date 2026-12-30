@@ -84,6 +84,51 @@ struct OffloadWave {
     members: Vec<usize>,
 }
 
+fn compute_edf_windows(
+    offload_queue: &[Option<RhiQueueKind>],
+    deps: &Dependencies,
+    graphics: &mut Vec<usize>,
+    candidates: &mut Vec<usize>,
+    earliest: &mut [usize],
+    latest: &mut [usize],
+) {
+    let n = offload_queue.len();
+    graphics.clear();
+    candidates.clear();
+    // Forward pass: latest transitive graphics producer ordinal.
+    for i in 0..n {
+        if offload_queue[i].is_some() {
+            candidates.push(i);
+            earliest[i] = deps
+                .predecessors(i)
+                .iter()
+                .map(|&p| earliest[p])
+                .max()
+                .unwrap_or(0);
+        } else {
+            earliest[i] = graphics.len();
+            latest[i] = graphics.len();
+            graphics.push(i);
+        }
+    }
+    // Backward pass: earliest transitive graphics consumer ordinal.
+    for &i in candidates.iter().rev() {
+        latest[i] = deps
+            .successors(i)
+            .iter()
+            .map(|&s| latest[s])
+            .min()
+            .unwrap_or(n);
+    }
+
+    // Sort candidates by Earliest Deadline First `(latest[i], earliest[i], i)`.
+    // Since any DAG edge `p -> c` implies `latest[p] <= latest[c]`, `earliest[p] <= earliest[c]`,
+    // and `p < c`, this key is guaranteed to be a valid topological order while keeping
+    // earlier-joining waves (e.g. RayScene TLAS before RayShadows, MegaLights before Direct)
+    // ahead of later-joining waves (e.g. RadianceTrace overlapping Direct + WorldCache).
+    candidates.sort_unstable_by_key(|&i| (latest[i], earliest[i], i));
+}
+
 /// Two-pass monotonic multi-wave Fork/Join placement (UE 5.10 `AsyncComputeFences` algorithm):
 ///
 /// 1. Forward pass computes `fork[i]` (latest graphics producer) for every offloaded pass.
@@ -103,40 +148,14 @@ fn place_multi_wave(
     let mut candidates = Vec::new();
 
     loop {
-        graphics.clear();
-        candidates.clear();
-        // Forward pass: latest transitive graphics producer ordinal.
-        for i in 0..n {
-            if offload_queue[i].is_some() {
-                candidates.push(i);
-                earliest[i] = deps
-                    .predecessors(i)
-                    .iter()
-                    .map(|&p| earliest[p])
-                    .max()
-                    .unwrap_or(0);
-            } else {
-                earliest[i] = graphics.len();
-                latest[i] = graphics.len();
-                graphics.push(i);
-            }
-        }
-        // Backward pass: earliest transitive graphics consumer ordinal.
-        for &i in candidates.iter().rev() {
-            latest[i] = deps
-                .successors(i)
-                .iter()
-                .map(|&s| latest[s])
-                .min()
-                .unwrap_or(n);
-        }
-
-        // Sort candidates by Earliest Deadline First `(latest[i], earliest[i], i)`.
-        // Since any DAG edge `p -> c` implies `latest[p] <= latest[c]`, `earliest[p] <= earliest[c]`,
-        // and `p < c`, this key is guaranteed to be a valid topological order while keeping
-        // earlier-joining waves (e.g. RayScene TLAS before RayShadows, MegaLights before Direct)
-        // ahead of later-joining waves (e.g. RadianceTrace overlapping Direct + WorldCache).
-        candidates.sort_unstable_by_key(|&i| (latest[i], earliest[i], i));
+        compute_edf_windows(
+            &offload_queue,
+            deps,
+            &mut graphics,
+            &mut candidates,
+            &mut earliest,
+            &mut latest,
+        );
 
         let mut waves: Vec<OffloadWave> = Vec::new();
         let mut changed = false;
@@ -178,17 +197,18 @@ fn place_multi_wave(
                 let merged_join = last.join.min(raw_join);
                 // Start a fresh AsyncCompute wave when:
                 // 1) `raw_fork > last.fork` (do not delay an earlier wave's fork past graphics work), OR
-                // 2) `raw_join > last.join` AND `last` contains an `Acceleration` build (TLAS/BLAS),
-                //    so TLAS signals `MegaGeometryRayShadows` immediately instead of being delayed by
-                //    later-joining ALU passes (e.g. `OccluderScanX`), without splitting mid-frame
-                //    bandwidth-heavy compute passes into L2-contention windows over `Temporal/SpatialDirect`.
+                // 2) `raw_join > last.join` AND either `last` contains an `Acceleration` build (TLAS/BLAS)
+                //    or `raw_join >= last.join + 2` (unblocks an earlier Graphics consumer separated by
+                //    multiple Graphics passes without fragmenting adjacent 1-pass gaps into extra submits).
                 // Keep Transfer readbacks coalesced into one batch.
                 let last_has_accel = last
                     .members
                     .iter()
                     .any(|&m| matches!(systems[m].kind, GpuCommand::Acceleration(_)));
                 let can_split = q == RhiQueueKind::AsyncCompute
-                    && (raw_fork > last.fork || (raw_join > last.join && last_has_accel))
+                    && (raw_fork > last.fork
+                        || raw_join >= last.join + 2
+                        || (raw_join > last.join && last_has_accel))
                     && raw_fork.max(*cur_fork) + 1 < raw_join
                     && raw_join >= *cur_join;
                 if !can_split && merged_fork + 1 < merged_join && merged_join >= prev_same_join {
@@ -222,6 +242,33 @@ fn place_multi_wave(
     }
 }
 
+fn offload_queue_for(system: &GpuSystem, debug: RdgDebugConfig) -> Option<RhiQueueKind> {
+    match system.queue {
+        RdgQueue::Graphics => None,
+        RdgQueue::AsyncCompute if debug.enable_async_compute => match system.kind {
+            GpuCommand::Dispatch { reads_tlas, .. }
+                if !reads_tlas || debug.enable_compute_ray_query =>
+            {
+                Some(RhiQueueKind::AsyncCompute)
+            }
+            GpuCommand::Acceleration(_) if debug.enable_compute_ray_query => {
+                Some(RhiQueueKind::AsyncCompute)
+            }
+            GpuCommand::FillBuffer { .. } | GpuCommand::CopyBuffer { .. } => {
+                Some(RhiQueueKind::AsyncCompute)
+            }
+            _ => None,
+        },
+        RdgQueue::Transfer if debug.enable_transfer_queue => match system.kind {
+            GpuCommand::FillBuffer { .. }
+            | GpuCommand::CopyBuffer { .. }
+            | GpuCommand::CopyImageToBuffer { .. } => Some(RhiQueueKind::Transfer),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(super) fn schedule_batches(
     systems: &[GpuSystem],
     pass_images: &[RdgImageAccess],
@@ -229,50 +276,43 @@ pub(super) fn schedule_batches(
     deps: &Dependencies,
     debug: RdgDebugConfig,
 ) -> (Vec<BatchPlan>, usize, usize, CrossQueueFencePlan) {
-    use RhiQueueKind::{AsyncCompute, Graphics, Transfer};
-
-    let target_queue = |s: &GpuSystem| -> Option<RhiQueueKind> {
-        match s.queue {
-            RdgQueue::Graphics => None,
-            RdgQueue::AsyncCompute if debug.enable_async_compute => match s.kind {
-                GpuCommand::Dispatch { reads_tlas, .. }
-                    if !reads_tlas || debug.enable_compute_ray_query =>
-                {
-                    Some(AsyncCompute)
-                }
-                GpuCommand::Acceleration(_) if debug.enable_compute_ray_query => Some(AsyncCompute),
-                GpuCommand::FillBuffer { .. } | GpuCommand::CopyBuffer { .. } => Some(AsyncCompute),
-                _ => None,
-            },
-            RdgQueue::Transfer if debug.enable_transfer_queue => match s.kind {
-                GpuCommand::FillBuffer { .. }
-                | GpuCommand::CopyBuffer { .. }
-                | GpuCommand::CopyImageToBuffer { .. } => Some(Transfer),
-                _ => None,
-            },
-            _ => None,
+    let initial: Vec<Option<RhiQueueKind>> = systems
+        .iter()
+        .map(|s| offload_queue_for(s, debug))
+        .collect();
+    if initial.iter().any(Option::is_some) {
+        let (graphics, waves) = place_multi_wave(initial, systems, deps);
+        if !waves.is_empty() {
+            return materialize_batches(
+                systems,
+                pass_images,
+                pass_buffers,
+                deps,
+                &graphics,
+                &waves,
+            );
         }
-    };
-
-    let initial: Vec<Option<RhiQueueKind>> = systems.iter().map(target_queue).collect();
-    if initial.iter().all(Option::is_none) {
-        return (
-            vec![BatchPlan::new(Graphics, (0..systems.len()).collect())],
-            0,
-            0,
-            CrossQueueFencePlan::default(),
-        );
     }
+    (
+        vec![BatchPlan::new(
+            RhiQueueKind::Graphics,
+            (0..systems.len()).collect(),
+        )],
+        0,
+        0,
+        CrossQueueFencePlan::default(),
+    )
+}
 
-    let (graphics, waves) = place_multi_wave(initial, systems, deps);
-    if waves.is_empty() {
-        return (
-            vec![BatchPlan::new(Graphics, (0..systems.len()).collect())],
-            0,
-            0,
-            CrossQueueFencePlan::default(),
-        );
-    }
+fn materialize_batches(
+    systems: &[GpuSystem],
+    pass_images: &[RdgImageAccess],
+    pass_buffers: &[RdgBufferRange],
+    deps: &Dependencies,
+    graphics: &[usize],
+    waves: &[OffloadWave],
+) -> (Vec<BatchPlan>, usize, usize, CrossQueueFencePlan) {
+    use RhiQueueKind::{AsyncCompute, Graphics, Transfer};
 
     // Collect every unique Graphics split point:
     // - After `wave.fork` (so `wave.fork` is the last pass of a signaling Graphics batch)
@@ -280,7 +320,7 @@ pub(super) fn schedule_batches(
     let mut split_points: Vec<usize> = Vec::with_capacity(waves.len() * 2 + 2);
     split_points.push(0);
     split_points.push(graphics.len());
-    for w in &waves {
+    for w in waves {
         split_points.push(w.fork + 1);
         split_points.push(w.join);
     }
@@ -413,7 +453,7 @@ fn offload_wait_stage(queue: RhiQueueKind, members: &[usize], systems: &[GpuSyst
     wait_stage
 }
 
-fn push_epilogue_image(list: &mut Vec<EpilogueImageTransition>, entry: EpilogueImageTransition) {
+fn push_unique<T: PartialEq>(list: &mut Vec<T>, entry: T) {
     if !list.contains(&entry) {
         list.push(entry);
     }
@@ -438,7 +478,7 @@ fn handoff(
                 written_images.insert(a.id);
             } else if !written_images.contains(&a.id) {
                 read_image_ids.insert(a.id);
-                push_epilogue_image(
+                push_unique(
                     &mut fork.epilogue_read_images,
                     EpilogueImageTransition::from_access(a),
                 );
@@ -449,9 +489,7 @@ fn handoff(
                 written_buffers.insert(br.id);
             } else if !written_buffers.contains(&br.id) {
                 read_buffers.insert(br.id);
-                if !fork.epilogue_read_buffers.contains(&br.id) {
-                    fork.epilogue_read_buffers.push(br.id);
-                }
+                push_unique(&mut fork.epilogue_read_buffers, br.id);
             }
         }
     }
@@ -473,7 +511,7 @@ fn handoff(
                 // Only transition the exact subresource & target usage on queues that support it
                 // (Transfer-only queues cannot perform SHADER_READ_ONLY layout transitions).
                 if !a.usage.is_write() && offload.queue != RhiQueueKind::Transfer {
-                    push_epilogue_image(
+                    push_unique(
                         &mut offload.epilogue_read_images,
                         EpilogueImageTransition::from_access(a),
                     );
@@ -485,11 +523,8 @@ fn handoff(
                 || (br.usage.is_write() && read_buffers.contains(&br.id))
             {
                 stages |= br.usage.rhi_state_for_queue(RhiQueueKind::Graphics).0;
-                if !br.usage.is_write()
-                    && offload.queue != RhiQueueKind::Transfer
-                    && !offload.epilogue_read_buffers.contains(&br.id)
-                {
-                    offload.epilogue_read_buffers.push(br.id);
+                if !br.usage.is_write() && offload.queue != RhiQueueKind::Transfer {
+                    push_unique(&mut offload.epilogue_read_buffers, br.id);
                 }
             }
         }

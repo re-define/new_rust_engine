@@ -110,73 +110,55 @@ impl GeometryPipelines {
                 ],
             )?;
             let mesh = env.gpu_scene.supports_mesh_shader();
-            let (
-                geometry_vis,
-                geometry_vis_cull,
-                geometry_vis_opaque,
-                geometry_vis_opaque_cull,
-                cluster,
-            ) = reg.compile_graphics_batch("render_geometry_raster", |builder| {
+            reg.compile_graphics_batch("render_geometry_raster", |builder| {
                 let vert = Vertex(shaders::GEOMETRY_VIS_VERT);
-                let geometry_vis = depth_pipeline(
-                    builder,
-                    vert,
-                    shaders::GEOMETRY_VIS_FRAG,
-                    CullMode::None,
-                    "geometry_vis",
-                )?;
-                let geometry_vis_cull = depth_pipeline(
-                    builder,
-                    vert,
-                    shaders::GEOMETRY_VIS_FRAG,
-                    CullMode::Back,
-                    "geometry_vis_cull",
-                )?;
-                let geometry_vis_opaque = depth_pipeline(
-                    builder,
-                    vert,
-                    shaders::GEOMETRY_VIS_OPAQUE_FRAG,
-                    CullMode::None,
-                    "geometry_vis_opaque",
-                )?;
-                let geometry_vis_opaque_cull = depth_pipeline(
-                    builder,
-                    vert,
-                    shaders::GEOMETRY_VIS_OPAQUE_FRAG,
-                    CullMode::Back,
-                    "geometry_vis_opaque_cull",
-                )?;
-                let cluster = if mesh {
-                    ClusterMeshPipelines::compile(
+                Ok(Self {
+                    gpu_scene_scatter: h[0],
+                    cull_frustum: h[1],
+                    hiz_build: h[2],
+                    cluster_instances: h[3],
+                    cluster_bvh: h[4],
+                    cluster_occlusion: h[5],
+                    cluster_soft_rast: h[6],
+                    geometry_vis: depth_pipeline(
                         builder,
-                        shaders::VIS_TRI_FRAG,
-                        shaders::VIS_OPAQUE_FRAG,
-                        ["cluster_mesh", "cluster_opaque", "cluster_opaque_twosided"],
-                    )?
-                } else {
-                    ClusterMeshPipelines::null()
-                };
-                Ok((
-                    geometry_vis,
-                    geometry_vis_cull,
-                    geometry_vis_opaque,
-                    geometry_vis_opaque_cull,
-                    cluster,
-                ))
-            })?;
-            Ok(Self {
-                gpu_scene_scatter: h[0],
-                cull_frustum: h[1],
-                hiz_build: h[2],
-                cluster_instances: h[3],
-                cluster_bvh: h[4],
-                cluster_occlusion: h[5],
-                cluster_soft_rast: h[6],
-                geometry_vis,
-                geometry_vis_cull,
-                geometry_vis_opaque,
-                geometry_vis_opaque_cull,
-                cluster,
+                        vert,
+                        shaders::GEOMETRY_VIS_FRAG,
+                        CullMode::None,
+                        "geometry_vis",
+                    )?,
+                    geometry_vis_cull: depth_pipeline(
+                        builder,
+                        vert,
+                        shaders::GEOMETRY_VIS_FRAG,
+                        CullMode::Back,
+                        "geometry_vis_cull",
+                    )?,
+                    geometry_vis_opaque: depth_pipeline(
+                        builder,
+                        vert,
+                        shaders::GEOMETRY_VIS_OPAQUE_FRAG,
+                        CullMode::None,
+                        "geometry_vis_opaque",
+                    )?,
+                    geometry_vis_opaque_cull: depth_pipeline(
+                        builder,
+                        vert,
+                        shaders::GEOMETRY_VIS_OPAQUE_FRAG,
+                        CullMode::Back,
+                        "geometry_vis_opaque_cull",
+                    )?,
+                    cluster: if mesh {
+                        ClusterMeshPipelines::compile(
+                            builder,
+                            shaders::VIS_TRI_FRAG,
+                            shaders::VIS_OPAQUE_FRAG,
+                            ["cluster_mesh", "cluster_opaque", "cluster_opaque_twosided"],
+                        )?
+                    } else {
+                        ClusterMeshPipelines::null()
+                    },
+                })
             })
         })
     }

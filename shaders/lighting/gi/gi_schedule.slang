@@ -49,11 +49,11 @@ struct GuideCorner {
     uint physical;
 };
 groupshared GuideCorner guideCorners[8];
+groupshared RcRegion sharedRcRegion;
+groupshared uint sharedHasRcRegion;
 
-GuideCorner guideCorner(GpuCamera cam,float3 p,uint index) {
+GuideCorner guideCornerFromRegion(GpuCamera cam,RcRegion r,uint index) {
     GuideCorner tap=(GuideCorner)0;
-    RcRegion r;
-    if(pc.directional==0 || !rcRegion(cam,p,r))return tap;
     int3 offset=rcCorner(index);
     int3 coord=r.cell+offset;
     float3 w=1-abs(float3(offset)-r.fraction);
@@ -97,10 +97,18 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     Probe p=probes[index];
     if(p.depth<=0)return;
     uint64_t fb=viewFeedback(cam);
-    if(lane<8)guideCorners[lane]=guideCorner(cam,p.position,lane);
     if(lane==0) {
+        RcRegion r=(RcRegion)0;
+        sharedHasRcRegion=(pc.directional!=0 && rcRegion(cam,p.position,r))?1u:0u;
+        sharedRcRegion=r;
         sharedBrdf=probeDistributions(pc.rayLights)[index];
         sharedBrdf.first.w=abs(sharedBrdf.first.w);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(lane<8) {
+        guideCorners[lane]=sharedHasRcRegion!=0
+            ? guideCornerFromRegion(cam,sharedRcRegion,lane)
+            : (GuideCorner)0;
     }
     GroupMemoryBarrierWithGroupSync();
     if(lane==0) {

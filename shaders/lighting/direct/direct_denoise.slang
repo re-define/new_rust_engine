@@ -22,12 +22,13 @@ bool gatherDirect(GpuCamera cam,uint2 px,float4 motion,float noV,uint lights,flo
     float3 cd=0,cs=0;
     float sum=0,csum=0;
     bool complete=all(base>=1) && all(base+2<int2(size));
+    float depthTol=motion.z*(0.03/lerp(0.1,1.,saturate(noV)));
     [unroll]for(uint i=0;i<4;i++) {
         int2 d=int2(i&1u,i>>1);
         int2 q=base+d;
         if(any(q>=int2(size)))continue;
         DirectRecord r=history[indexOf(size,uint2(q))];
-        if(!directTap(r.receiver,motion,noV,lights,n)) { complete=false;continue; }
+        if(!directTapTol(r.receiver,motion,depthTol,lights,n)) { complete=false;continue; }
         float2 b=1-abs(float2(d)-f);
         float w=b.x*b.y;
         float3 diffuse=unpackRadiance(r.color.x),specular=unpackRadiance(r.color.y);
@@ -44,12 +45,12 @@ bool gatherDirect(GpuCamera cam,uint2 px,float4 motion,float noV,uint lights,flo
     }
     if(sum<1.e-5)return false;
     if(complete) {
-        [unroll]for(uint k=0;k<8;k++) {
+        [loop]for(uint k=0;k<8;k++) {
             int2 xy=int2(k&1u,(k&2u)!=0?2:-1);
             int2 d=k<4?xy:xy.yx;
-            float w=wx[d.x+1]*wy[d.y+1];
             DirectRecord r=history[indexOf(size,uint2(base+d))];
-            complete=complete && directTap(r.receiver,motion,noV,lights,n);
+            if(!directTapTol(r.receiver,motion,depthTol,lights,n)) { complete=false; break; }
+            float w=wx[d.x+1]*wy[d.y+1];
             cd+=unpackRadiance(r.color.x)*w;
             cs+=unpackRadiance(r.color.y)*w;
             csum+=w;
@@ -119,20 +120,29 @@ float3 temporalLobe(float3 old,float3 current,float3 mean,float3 radius,
 [numthreads(8,8,1)]
 void cs_direct(uint3 gid:SV_GroupID,uint3 tid:SV_GroupThreadID,uint lane:SV_GroupIndex) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
+    // Zero-local-light fast path: clear only the 16 B history stamp header so frame N+1 stays clean.
+    if (pc.source == 0) {
+        if (all(gid == 0) && lane == 0u) {
+            uint* stamp = directStamp(cam, pc.current);
+            stamp[0] = 0u; stamp[1] = 0u; stamp[2] = 0u; stamp[3] = 0u;
+        }
+        return;
+    }
     uint2 px=gid.xy*8+tid.xy;
     uint2 size=cam.screen_and_counts.xy;
     DirectSignal* input=(DirectSignal*)pc.source;
     float exposure=lightingExposure(cam,pc.exposure,(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0);
+    float specClamp=(16.0*sqrt(65504.0))/exposure;
     [loop]for(uint k=lane;k<CACHE_TEXELS;k+=64) {
         int2 q=int2(gid.xy*8+uint2(k%CACHE_EDGE,k/CACHE_EDGE))-2;
         Neighborhood a=(Neighborhood)0;
         if(all(q>=0) && all(q<int2(size))) {
-            DirectSignal raw=input[indexOf(size,uint2(q))];
-            if(supportedDirect(raw)) {
-                a.d=directChroma(unpackRadiance(raw.diffuse));
-                a.s=directChroma(unpackRadiance(raw.specular));
-                a.s*=min(1.,(16*sqrt(65504.))/(exposure*max(a.s.x,1.e-6)));
-                a.valid=1;
+            DirectSignal sRaw=input[indexOf(size,uint2(q))];
+            if(supportedDirect(sRaw)) {
+                a.d=directChroma(unpackRadiance(sRaw.diffuse));
+                a.s=directChroma(unpackRadiance(sRaw.specular));
+                a.s*=min(1.0,specClamp/max(a.s.x,1.e-6));
+                a.valid=1.0;
             }
         }
         directTile[k]=a;
@@ -140,12 +150,12 @@ void cs_direct(uint3 gid:SV_GroupID,uint3 tid:SV_GroupThreadID,uint lane:SV_Grou
     GroupMemoryBarrierWithGroupSync();
     if(any(px>=size))return;
     uint index=indexOf(size,px);
-    if(index==0)stampSignal(cam,directStamp(cam,pc.current),pc.stride);
+    if(index==0u)stampSignal(cam,directStamp(cam,pc.current),pc.stride);
     DirectRecord* output=(DirectRecord*)pc.current;
     DirectSignal raw=input[index];
     Receiver s;
-    if(raw.quality==0 || !receiver(cam,px,s)) {
-        output[index]=(DirectRecord)0;
+    if(raw.quality==0u || !receiver(cam,px,s)) {
+        output[index].receiver.x=0u;
         return;
     }
     float4 motion=gTextures[pc.io_slot].Load(int3(px,0));
@@ -161,7 +171,7 @@ void cs_direct(uint3 gid:SV_GroupID,uint3 tid:SV_GroupThreadID,uint lane:SV_Grou
     accumulateCounter(fb,FB_DIRECT_BICUBIC,uint(cubic));
     accumulateCounter(fb,FB_DIRECT_RECOVERED,uint(!fresh && reuse));
     if(!fresh && !reuse) {
-        output[index]=(DirectRecord)0;
+        output[index].receiver.x=0u;
         return;
     }
     float2 trust=1;

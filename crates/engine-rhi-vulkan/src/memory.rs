@@ -8,7 +8,7 @@ mod tests;
 use crate::VulkanDevice;
 use crate::convert::gpu_memory_location;
 use anyhow::{Context, Result};
-use ash::vk;
+use ash::vk::{self, TaggedStructure as _};
 use engine_rhi::MemoryLocation;
 use gpu_allocator::vulkan::{
     Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc,
@@ -119,7 +119,7 @@ impl VulkanDevice {
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut query = vk::PhysicalDeviceMemoryProperties2::default();
         if self.memory.has_budget {
-            query = query.push_next(&mut budget);
+            query = query.push(&mut budget);
         }
         unsafe {
             self.instance

@@ -20,19 +20,25 @@ struct RvtRasterPush {
     uint     pad0;
 };
 
-struct RvtFinalizePush {
+struct GpuRvtFinalizeJob {
+    float4 tile_bounds;       // xy = bordered_min_xz, zw = bordered_span_xz
+    uint   dst_color_u;       // 0xFFFFFFFF if volume has no surface stack
+    uint   dst_normal_u;
+    uint   dst_height_u;      // 0xFFFFFFFF if volume has no height stack
+    uint   phys_origin_x;
+    uint   phys_origin_y;
+    uint   scratch_origin_x;
+    uint   scratch_origin_y;
+    uint   stamp_count_and_vol; // low 16: stamp_count, high 16: volume_bit
+};
+
+struct RvtFinalizeBatchPush {
     uint64_t stamps_bda;
-    float4   tile_bounds;    // xy = bordered_min_xz, zw = bordered_span_xz
+    uint64_t jobs_bda;
     uint     scratch_color_slot;
     uint     scratch_normal_slot;
     uint     scratch_height_slot;
-    uint     dst_color_u;    // 0xFFFFFFFF if volume has no surface stack
-    uint     dst_normal_u;
-    uint     dst_height_u;   // 0xFFFFFFFF if volume has no height stack
-    uint     phys_origin_x;
-    uint     phys_origin_y;
-    uint     stamp_count;
-    uint     volume_bit;
+    uint     job_offset;
 };
 
 [[vk::push_constant]] ConstantBuffer<RvtRasterPush> pc_rast;
@@ -141,20 +147,24 @@ RvtFsOut fs_rvt_bake(RvtVsOut inp) {
 }
 
 // =============================================================================
-// Pass B: Composite Dynamic/Static World Stamps & Finalize Bordered `136×136` Tile
+// Pass B: Batched World Stamp Compositing & Finalization of Up to 32 `136×136` Tiles
 // =============================================================================
-[[vk::push_constant]] ConstantBuffer<RvtFinalizePush> pc_fin;
+[[vk::push_constant]] ConstantBuffer<RvtFinalizeBatchPush> pc_fin;
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= 136u || tid.y >= 136u) return;
 
-    float4 col_srgb = gTextures[pc_fin.scratch_color_slot].Load(int3(tid.xy, 0));
-    float4 nrm_rm   = gTextures[pc_fin.scratch_normal_slot].Load(int3(tid.xy, 0));
-    float4 h_pack   = gTextures[pc_fin.scratch_height_slot].Load(int3(tid.xy, 0));
+    GpuRvtFinalizeJob job = ((GpuRvtFinalizeJob*)pc_fin.jobs_bda)[pc_fin.job_offset + tid.z];
+    int2 src_px = int2(job.scratch_origin_x + tid.x, job.scratch_origin_y + tid.y);
 
-    float3 albedo = srgbToLinear(col_srgb.rgb);
+    float4 col_srgb = gTextures[pc_fin.scratch_color_slot].Load(int3(src_px, 0));
+    float4 nrm_rm   = gTextures[pc_fin.scratch_normal_slot].Load(int3(src_px, 0));
+    float4 h_pack   = gTextures[pc_fin.scratch_height_slot].Load(int3(src_px, 0));
+
+    float3 albedo = float3(0.0);
+    bool albedo_dirty = false;
     float coatMask = col_srgb.a;
     float2 oct_n  = (h_pack.w > 0.5) ? nrm_rm.xy : encodeOctNormal01(float3(0.0, 1.0, 0.0));
     float rough   = nrm_rm.z;
@@ -164,15 +174,17 @@ void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
     float cav_ao  = (h_pack.w > 0.5) ? h_pack.z : 1.0;
     float valid   = h_pack.w;
 
-    float2 tile_uv = (float2(tid.xy) + 0.5) * (1.0 / 136.0);
-    float2 wxz = pc_fin.tile_bounds.xy + tile_uv * pc_fin.tile_bounds.zw;
+    uint stamp_count = job.stamp_count_and_vol & 0xFFFFu;
+    uint volume_bit  = job.stamp_count_and_vol >> 16u;
 
-    if (pc_fin.stamps_bda != 0 && pc_fin.stamp_count > 0u) {
+    if (pc_fin.stamps_bda != 0 && stamp_count > 0u) {
+        float2 tile_uv = (float2(tid.xy) + 0.5) * (1.0 / 136.0);
+        float2 wxz = job.tile_bounds.xy + tile_uv * job.tile_bounds.zw;
         GpuRvtStamp* stamps = (GpuRvtStamp*)pc_fin.stamps_bda;
-        for (uint i = 0u; i < pc_fin.stamp_count; ++i) {
+        for (uint i = 0u; i < stamp_count; ++i) {
             GpuRvtStamp st = stamps[i];
             uint mask = uint(st.meta.y + 0.5);
-            if ((mask & pc_fin.volume_bit) == 0u) continue;
+            if ((mask & volume_bit) == 0u) continue;
 
             float2 d = wxz - st.center_extents.xy;
             float max_r = max(st.center_extents.z, st.center_extents.w) * 2.0;
@@ -191,11 +203,10 @@ void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
                 float rim_height = st.dir_strength.w; // positive meters
                 float ao_str = st.meta.z;
                 if (r < 1.0) {
+                    if (!albedo_dirty) { albedo = srgbToLinear(col_srgb.rgb); albedo_dirty = true; }
                     float pit = pow(saturate(1.0 - r * r), 0.80);
                     disp_y = min(disp_y, pit_depth * pit);
                     cav_ao = min(cav_ao, 1.0 - ao_str * pit);
-                    // A compressed snow print carries the stamp tint and locally
-                    // loses loose cover, even when the surrounding snow is full.
                     float3 pigment = lerp(albedo, float3(1.0), coatMask) * st.color_rough.rgb;
                     albedo = lerp(albedo, pigment, pit * 0.65);
                     coatMask *= 1.0 - pit * 0.65;
@@ -209,6 +220,7 @@ void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
                 }
             } else if (kind == RVT_STAMP_COLOR_DECAL) {
                 if (r < 1.0) {
+                    if (!albedo_dirty) { albedo = srgbToLinear(col_srgb.rgb); albedo_dirty = true; }
                     float soft = saturate(st.dir_strength.w);
                     float w = (1.0 - smoothstep(1.0 - soft, 1.0, r)) * saturate(st.dir_strength.z);
                     albedo = lerp(albedo, st.color_rough.rgb, w);
@@ -219,6 +231,7 @@ void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
                 float ax = abs(along) - max(st.center_extents.z - st.center_extents.w, 0.0);
                 float dist_seg = length(float2(max(ax, 0.0), across)) / max(st.center_extents.w, 0.04);
                 if (dist_seg < 1.0) {
+                    if (!albedo_dirty) { albedo = srgbToLinear(col_srgb.rgb); albedo_dirty = true; }
                     float pit = pow(saturate(1.0 - dist_seg * dist_seg), 0.85);
                     disp_y = min(disp_y, st.dir_strength.z * pit);
                     cav_ao = min(cav_ao, 1.0 - st.meta.z * pit);
@@ -240,14 +253,15 @@ void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    uint2 dst = uint2(pc_fin.phys_origin_x + tid.x, pc_fin.phys_origin_y + tid.y);
-    if (pc_fin.dst_color_u != 0xFFFFFFFFu) {
-        gStorageImages[pc_fin.dst_color_u][dst] = float4(linearToSrgb(saturate(albedo)), rvtSurfaceAlpha(valid, coatMask));
+    uint2 dst = uint2(job.phys_origin_x + tid.x, job.phys_origin_y + tid.y);
+    if (job.dst_color_u != 0xFFFFFFFFu) {
+        float3 out_srgb = albedo_dirty ? linearToSrgb(saturate(albedo)) : col_srgb.rgb;
+        gStorageImages[job.dst_color_u][dst] = float4(out_srgb, rvtSurfaceAlpha(valid, coatMask));
     }
-    if (pc_fin.dst_normal_u != 0xFFFFFFFFu) {
-        gStorageImages[pc_fin.dst_normal_u][dst] = float4(oct_n, saturate(rough), saturate(metal));
+    if (job.dst_normal_u != 0xFFFFFFFFu) {
+        gStorageImages[job.dst_normal_u][dst] = float4(oct_n, saturate(rough), saturate(metal));
     }
-    if (pc_fin.dst_height_u != 0xFFFFFFFFu) {
-        gStorageImages[pc_fin.dst_height_u][dst] = float4(base_y, disp_y, cav_ao, valid);
+    if (job.dst_height_u != 0xFFFFFFFFu) {
+        gStorageImages[job.dst_height_u][dst] = float4(base_y, disp_y, cav_ao, valid);
     }
 }

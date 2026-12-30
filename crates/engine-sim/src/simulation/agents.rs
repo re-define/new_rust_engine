@@ -7,6 +7,12 @@ use engine_uaf::UafInstance;
 use engine_world::{MessageCursor, PhysicsActivityEvent, ResidencyEvent, streaming::chunk_coord};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[inline]
+fn xz_distance_sq(a: DVec3, b: DVec3) -> f64 {
+    let d = a - b;
+    d.x * d.x + d.z * d.z
+}
+
 #[derive(Default, Clone, Copy, Debug)]
 pub struct AgentCounts {
     /// Full-rate agents with at least one enabled domain, excluding reduced poses.
@@ -222,16 +228,12 @@ impl AgentSets {
             let max_enter = sim_cfg.max_agent_enter_m();
             let active_sq = f64::from(max_enter).powi(2);
             let outer_sq = f64::from(sim_cfg.background_ai_m).powi(2);
-            let distance = |p: DVec3, o: DVec3| {
-                let d = p - o;
-                d.x * d.x + d.z * d.z
-            };
             let resting = &self.resting;
             self.candidates
                 .extend(self.background.iter().copied().filter(|&i| {
                     self.origins
                         .iter()
-                        .all(|&o| distance(resting[i].0, o) > outer_sq)
+                        .all(|&o| xz_distance_sq(resting[i].0, o) > outer_sq)
                 }));
             let radius = DVec3::splat(f64::from(sim_cfg.background_ai_m.max(max_enter)));
             for &o in &self.origins {
@@ -242,7 +244,7 @@ impl AgentSets {
                         // Only actors that crossed a ring need an ECS lookup.
                         self.candidates.extend(slots.iter().copied().filter(|&i| {
                             let (feet, background) = resting[i];
-                            distance(feet, o)
+                            xz_distance_sq(feet, o)
                                 <= if background {
                                     active_sq
                                 } else {
@@ -264,6 +266,7 @@ impl AgentSets {
         rebuild: bool,
     ) -> AgentCounts {
         let cfg = w.config();
+        let bg_sq = f64::from(sim_cfg.background_ai_m).powi(2);
         let mut counts = AgentCounts::default();
         self.candidates.sort_unstable();
         self.candidates.dedup();
@@ -337,10 +340,10 @@ impl AgentSets {
                     let cell = chunk_coord(feet, cfg.chunk_size_m);
                     self.set_cell(slot, enabled.then_some((cell.x, cell.z)));
                     let nearby = enabled
-                        && self.origins.iter().any(|o| {
-                            let d = feet - *o;
-                            d.x * d.x + d.z * d.z <= f64::from(sim_cfg.background_ai_m).powi(2)
-                        });
+                        && self
+                            .origins
+                            .iter()
+                            .any(|&o| xz_distance_sq(feet, o) <= bg_sq);
                     self.resting[slot] = (feet, nearby);
                     if nearby {
                         self.background.insert(slot);

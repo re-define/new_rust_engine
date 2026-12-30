@@ -18,17 +18,88 @@ pub(crate) use record::ClasSyncInput;
 
 use arena::CompactArena;
 use bytemuck::{Pod, Zeroable};
+use engine_gpu_abi::{DAG_MAX_TRIANGLES, DAG_MAX_VERTICES};
 use engine_rhi::{BufferHandle, PipelineHandle, ResourceAuditFrame, ResourceSiteDesc};
-use engine_rhi_vulkan::GpuBuffer;
+use engine_rhi_vulkan::{
+    GpuBuffer,
+    mega::{
+        CLUSTER_TEMPLATE_INFO_BYTES, ClusterBuildLimits, ClusterOp, ClusterOpMode, ClusterType,
+        TRIANGLE_CLUSTER_INFO_BYTES,
+    },
+};
 
 pub(super) const CLAS_FIRST_SLAB_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const CLAS_SLAB_BYTES: u64 = 32 * 1024 * 1024;
 pub(super) const TPL_FIRST_SLAB_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const TPL_SLAB_BYTES: u64 = 16 * 1024 * 1024;
-pub(super) const MAX_CLAS_BATCH: usize = 2_048;
-pub(super) const MAX_TPL_BATCH: usize = 1_024;
+const MAX_CLAS_BATCH: usize = 2_048;
+const MAX_TPL_BATCH: usize = 1_024;
 /// Worst-case packed 3-byte u8 indices per cluster (`128 tris -> 32 quads * 12 B = 384 B`).
 pub(super) const MAX_IDX_BYTES_PER_CLUSTER: u64 = 384;
+
+/// Shared hardware build parameters differentiating CLAS builds vs Cluster-Template builds.
+#[derive(Clone, Copy)]
+pub(super) struct ClasKindSpec {
+    pub(super) max_batch: usize,
+    pub(super) op: ClusterOp,
+    pub(super) ctype: ClusterType,
+    pub(super) info_stride: usize,
+    pub(super) align: u64,
+    pub(super) tag: &'static str,
+}
+
+impl ClasKindSpec {
+    pub(super) fn new(is_template: bool, cluster_align: u64, template_align: u64) -> Self {
+        if is_template {
+            Self {
+                max_batch: MAX_TPL_BATCH,
+                op: ClusterOp::BuildTriangleClusterTemplate,
+                ctype: ClusterType::TriangleClusterTemplate,
+                info_stride: CLUSTER_TEMPLATE_INFO_BYTES,
+                align: template_align,
+                tag: "Tpl",
+            }
+        } else {
+            Self {
+                max_batch: MAX_CLAS_BATCH,
+                op: ClusterOp::BuildTriangleCluster,
+                ctype: ClusterType::TriangleCluster,
+                info_stride: TRIANGLE_CLUSTER_INFO_BYTES,
+                align: cluster_align,
+                tag: "Clas",
+            }
+        }
+    }
+}
+
+pub(super) fn triangle_cluster_limits(op: ClusterOp, count: u32) -> ClusterBuildLimits {
+    ClusterBuildLimits::triangle_clusters(
+        op,
+        ClusterOpMode::ImplicitDestinations,
+        count,
+        [DAG_MAX_TRIANGLES, DAG_MAX_VERTICES],
+        [count * DAG_MAX_TRIANGLES, count * DAG_MAX_VERTICES],
+        false,
+    )
+}
+
+#[derive(Default)]
+pub(super) struct ClasTable {
+    pub(super) buf: Option<GpuBuffer>,
+    pub(super) pages: u32,
+}
+
+impl ClasTable {
+    #[inline]
+    pub(super) fn bda(&self) -> u64 {
+        self.buf.as_ref().map_or(0, |b| b.device_address)
+    }
+
+    #[inline]
+    pub(super) fn handle(&self) -> Option<BufferHandle> {
+        self.buf.as_ref().map(|b| b.handle)
+    }
+}
 
 /// Lifecycle event emitted by `GeometryStreamingSystem` for `ClasPagePool`.
 #[derive(Clone, Copy, Debug)]
@@ -113,65 +184,55 @@ crate::assert_push_abi!(ClasPlanMovePush => crate::shaders::CLAS_PLAN_MOVE_COMP_
 
 #[derive(Default)]
 pub(crate) struct ClasPagePool {
-    root_clas_table: Option<GpuBuffer>,
-    root_table_pages: u32,
-    stream_clas_table: Option<GpuBuffer>,
-    stream_table_pages: u32,
-    clas_arena: CompactArena,
+    pub(super) root_clas: ClasTable,
+    pub(super) stream_clas: ClasTable,
+    pub(super) clas_arena: CompactArena,
     /// Lazy per-page NV `TriangleClusterTemplate` tables (allocated only if `has_skin` pages exist).
-    root_tpl_table: Option<GpuBuffer>,
-    root_tpl_pages: u32,
-    stream_tpl_table: Option<GpuBuffer>,
-    stream_tpl_pages: u32,
-    tpl_arena: CompactArena,
-    has_any_skin_pages: bool,
+    pub(super) root_tpl: ClasTable,
+    pub(super) stream_tpl: ClasTable,
+    pub(super) tpl_arena: CompactArena,
+    pub(super) has_any_skin_pages: bool,
 }
 
 impl ClasPagePool {
     #[inline]
     pub(crate) fn root_clas_bda(&self) -> u64 {
-        self.root_clas_table
-            .as_ref()
-            .map_or(0, |b| b.device_address)
+        self.root_clas.bda()
     }
 
     #[inline]
     pub(crate) fn stream_clas_bda(&self) -> u64 {
-        self.stream_clas_table
-            .as_ref()
-            .map_or(0, |b| b.device_address)
+        self.stream_clas.bda()
     }
 
     #[inline]
     pub(crate) fn root_clas_handle(&self) -> Option<BufferHandle> {
-        self.root_clas_table.as_ref().map(|b| b.handle)
+        self.root_clas.handle()
     }
 
     #[inline]
     pub(crate) fn stream_clas_handle(&self) -> Option<BufferHandle> {
-        self.stream_clas_table.as_ref().map(|b| b.handle)
+        self.stream_clas.handle()
     }
 
     #[inline]
     pub(crate) fn root_tpl_bda(&self) -> u64 {
-        self.root_tpl_table.as_ref().map_or(0, |b| b.device_address)
+        self.root_tpl.bda()
     }
 
     #[inline]
     pub(crate) fn stream_tpl_bda(&self) -> u64 {
-        self.stream_tpl_table
-            .as_ref()
-            .map_or(0, |b| b.device_address)
+        self.stream_tpl.bda()
     }
 
     #[inline]
     pub(crate) fn root_tpl_handle(&self) -> Option<BufferHandle> {
-        self.root_tpl_table.as_ref().map(|b| b.handle)
+        self.root_tpl.handle()
     }
 
     #[inline]
     pub(crate) fn stream_tpl_handle(&self) -> Option<BufferHandle> {
-        self.stream_tpl_table.as_ref().map(|b| b.handle)
+        self.stream_tpl.handle()
     }
 
     pub(crate) fn slab_handles(&self) -> impl Iterator<Item = BufferHandle> + '_ {
@@ -188,10 +249,10 @@ impl ClasPagePool {
         site: ResourceSiteDesc,
     ) -> anyhow::Result<()> {
         for b in [
-            self.root_clas_table.as_ref(),
-            self.stream_clas_table.as_ref(),
-            self.root_tpl_table.as_ref(),
-            self.stream_tpl_table.as_ref(),
+            self.root_clas.buf.as_ref(),
+            self.stream_clas.buf.as_ref(),
+            self.root_tpl.buf.as_ref(),
+            self.stream_tpl.buf.as_ref(),
         ]
         .into_iter()
         .flatten()

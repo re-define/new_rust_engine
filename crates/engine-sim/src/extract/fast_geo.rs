@@ -301,20 +301,19 @@ impl ExtractionCache {
             dirty_mounts.extend(world.fast_geo_pages().map(|p| p.key()));
         } else {
             let mut mount_set = HashSet::new();
-            for delta in world.read_messages(&mut self.fast_geo_cursor) {
+            let mut cursor = self.fast_geo_cursor;
+            for delta in world.read_messages(&mut cursor) {
                 match delta {
                     engine_world::FastGeoDelta::Unmounted { key, .. } => {
                         mount_set.remove(key);
-                        if let Some(entry) = self.fast_geo_cache.remove(key) {
-                            self.fast_geo_slots.free(entry.slot_range);
-                            self.fast_geo_page_ids.free_all(&entry.static_page_ids);
-                        }
+                        self.evict_fast_geo_entry(key);
                     }
                     engine_world::FastGeoDelta::Mounted { key, .. } => {
                         mount_set.insert(*key);
                     }
                 }
             }
+            self.fast_geo_cursor = cursor;
             if stamps_changed {
                 mount_set.extend(self.fast_geo_cache.keys().copied());
             }
@@ -323,6 +322,25 @@ impl ExtractionCache {
         self.fast_geo_asset_revision = current_asset_rev;
         self.fast_geo_foliage_offsets = current_foliage;
         dirty_mounts
+    }
+
+    fn allocate_page_slots(
+        &mut self,
+        key: FastGeoPageKey,
+        needed: u32,
+    ) -> ((u32, u32), u32, Vec<u32>) {
+        if let Some(old) = self.fast_geo_cache.remove(&key) {
+            let (slot_range, slot_gen) = if old.slot_range.1 >= needed {
+                (old.slot_range, old.slot_gen)
+            } else {
+                self.fast_geo_slots.free(old.slot_range);
+                self.fast_geo_slots.alloc(needed)
+            };
+            (slot_range, slot_gen, old.static_page_ids)
+        } else {
+            let (slot_range, slot_gen) = self.fast_geo_slots.alloc(needed);
+            (slot_range, slot_gen, Vec::new())
+        }
     }
 
     fn compile_fast_geo_page(
@@ -340,20 +358,7 @@ impl ExtractionCache {
                 .filter(|c| c.assembly.is_valid())
                 .map(|c| c.len())
                 .sum::<usize>();
-        let needed = col_needed as u32;
-        let old_entry = self.fast_geo_cache.remove(&key);
-        let mut recycled_ids = Vec::new();
-        let (slot_range, slot_gen) = if let Some(old) = old_entry {
-            recycled_ids = old.static_page_ids;
-            if old.slot_range.1 >= needed {
-                (old.slot_range, old.slot_gen)
-            } else {
-                self.fast_geo_slots.free(old.slot_range);
-                self.fast_geo_slots.alloc(needed)
-            }
-        } else {
-            self.fast_geo_slots.alloc(needed)
-        };
+        let (slot_range, slot_gen, recycled_ids) = self.allocate_page_slots(key, col_needed as u32);
 
         let mut writer = FastGeoColumnWriter::new(col_needed, slot_range.0, slot_gen, stamp.2);
         let mut page_static_pages = Vec::with_capacity(page.clusters.len());
@@ -501,7 +506,7 @@ impl ExtractionCache {
         let mut fast_geo_static_pages = Vec::new();
         let mut fast_geo_static_rows = 0usize;
         for (key, entry) in &self.fast_geo_cache {
-            if !freshly_compiled.contains(key) {
+            if freshly_compiled.is_empty() || !freshly_compiled.contains(key) {
                 self.reused_items += entry.columns.len() + entry.static_page_rows;
             }
             for (sp, max_dist) in &entry.static_pages {

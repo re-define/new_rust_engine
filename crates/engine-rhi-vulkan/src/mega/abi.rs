@@ -1,17 +1,34 @@
-//! `VK_NV_cluster_acceleration_structure` revision 4 Vulkan ABI definitions and device loader.
+//! `VK_NV_cluster_acceleration_structure` device loader and build-limit builders using `ash::nv`.
 
 use crate::device::has_extension;
 use crate::{BufferUsage, GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice};
-use anyhow::{Context, Result};
-use ash::vk;
-use bytemuck::{Pod, Zeroable};
-use std::{
-    ffi::{CStr, c_void},
-    sync::Arc,
-};
+use anyhow::Result;
+use ash::vk::{self, TaggedStructure as _};
+use std::sync::Arc;
 
-pub(super) const NV_BASE: i32 = 1_000_569_000;
-const EXT: &CStr = c"VK_NV_cluster_acceleration_structure";
+/// Byte stride of `VkClusterAccelerationStructureBuildTriangleClusterInfoNV` (64 B).
+pub const TRIANGLE_CLUSTER_INFO_BYTES: usize =
+    size_of::<vk::ClusterAccelerationStructureBuildTriangleClusterInfoNV>();
+/// Byte stride of `VkClusterAccelerationStructureBuildTriangleClusterTemplateInfoNV` (72 B).
+pub const CLUSTER_TEMPLATE_INFO_BYTES: usize =
+    size_of::<vk::ClusterAccelerationStructureBuildTriangleClusterTemplateInfoNV>();
+/// Byte stride of `VkClusterAccelerationStructureInstantiateClusterInfoNV` (32 B).
+pub const INSTANTIATE_CLUSTER_INFO_BYTES: usize =
+    size_of::<vk::ClusterAccelerationStructureInstantiateClusterInfoNV>();
+/// Byte stride of `VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV` (16 B).
+pub const CLUSTERS_BOTTOM_LEVEL_INFO_BYTES: usize =
+    size_of::<vk::ClusterAccelerationStructureBuildClustersBottomLevelInfoNV>();
+/// Byte stride of `VkClusterAccelerationStructureMoveObjectsInfoNV` (8 B).
+pub const MOVE_OBJECTS_INFO_BYTES: usize =
+    size_of::<vk::ClusterAccelerationStructureMoveObjectsInfoNV>();
+
+const _: () = assert!(
+    TRIANGLE_CLUSTER_INFO_BYTES == 64
+        && CLUSTER_TEMPLATE_INFO_BYTES == 72
+        && INSTANTIATE_CLUSTER_INFO_BYTES == 32
+        && CLUSTERS_BOTTOM_LEVEL_INFO_BYTES == 16
+        && MOVE_OBJECTS_INFO_BYTES == 8
+);
 
 /// `VkClusterAccelerationStructureTypeNV`.
 #[repr(u32)]
@@ -20,6 +37,20 @@ pub enum ClusterType {
     ClustersBottomLevel = 0,
     TriangleCluster = 1,
     TriangleClusterTemplate = 2,
+}
+
+impl ClusterType {
+    const fn to_vk(self) -> vk::ClusterAccelerationStructureTypeNV {
+        match self {
+            Self::ClustersBottomLevel => {
+                vk::ClusterAccelerationStructureTypeNV::CLUSTERS_BOTTOM_LEVEL
+            }
+            Self::TriangleCluster => vk::ClusterAccelerationStructureTypeNV::TRIANGLE_CLUSTER,
+            Self::TriangleClusterTemplate => {
+                vk::ClusterAccelerationStructureTypeNV::TRIANGLE_CLUSTER_TEMPLATE
+            }
+        }
+    }
 }
 
 /// `VkClusterAccelerationStructureOpTypeNV`.
@@ -33,12 +64,45 @@ pub enum ClusterOp {
     InstantiateTriangleCluster = 4,
 }
 
+impl ClusterOp {
+    const fn to_vk(self) -> vk::ClusterAccelerationStructureOpTypeNV {
+        match self {
+            Self::MoveObjects => vk::ClusterAccelerationStructureOpTypeNV::MOVE_OBJECTS,
+            Self::BuildClustersBottomLevel => {
+                vk::ClusterAccelerationStructureOpTypeNV::BUILD_CLUSTERS_BOTTOM_LEVEL
+            }
+            Self::BuildTriangleCluster => {
+                vk::ClusterAccelerationStructureOpTypeNV::BUILD_TRIANGLE_CLUSTER
+            }
+            Self::BuildTriangleClusterTemplate => {
+                vk::ClusterAccelerationStructureOpTypeNV::BUILD_TRIANGLE_CLUSTER_TEMPLATE
+            }
+            Self::InstantiateTriangleCluster => {
+                vk::ClusterAccelerationStructureOpTypeNV::INSTANTIATE_TRIANGLE_CLUSTER
+            }
+        }
+    }
+}
+
 /// `VkClusterAccelerationStructureOpModeNV`.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClusterOpMode {
     ImplicitDestinations = 0,
     ExplicitDestinations = 1,
+}
+
+impl ClusterOpMode {
+    const fn to_vk(self) -> vk::ClusterAccelerationStructureOpModeNV {
+        match self {
+            Self::ImplicitDestinations => {
+                vk::ClusterAccelerationStructureOpModeNV::IMPLICIT_DESTINATIONS
+            }
+            Self::ExplicitDestinations => {
+                vk::ClusterAccelerationStructureOpModeNV::EXPLICIT_DESTINATIONS
+            }
+        }
+    }
 }
 
 /// Returned build-size query (backend-agnostic wrapper over `VkAccelerationStructureBuildSizesInfoKHR`).
@@ -48,124 +112,28 @@ pub struct ClusterBuildSizes {
     pub build_scratch_size: u64,
 }
 
-#[repr(C)]
-pub(crate) struct Features {
-    ty: i32,
-    next: *mut c_void,
-    enabled: u32,
-}
-unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Features {}
-impl Features {
-    pub fn new() -> Self {
-        Self {
-            ty: NV_BASE,
-            next: std::ptr::null_mut(),
-            enabled: 0,
-        }
+pub(crate) fn probe_cluster_acceleration(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    available: &[vk::ExtensionProperties],
+    names: &mut Vec<*const i8>,
+) -> bool {
+    let ext_name = ash::nv::cluster_acceleration_structure::NAME;
+    if !has_extension(available, ext_name) {
+        return false;
     }
-    pub fn probe(
-        &mut self,
-        instance: &ash::Instance,
-        physical: vk::PhysicalDevice,
-        available: &[vk::ExtensionProperties],
-        names: &mut Vec<*const i8>,
-    ) -> bool {
-        if !has_extension(available, EXT) {
-            return false;
-        }
-        let mut f = vk::PhysicalDeviceFeatures2::default().push_next(self);
-        unsafe { instance.get_physical_device_features2(physical, &mut f) };
-        self.next = std::ptr::null_mut();
-        if self.enabled == 0 {
-            return false;
-        }
-        names.push(EXT.as_ptr());
-        true
+    let mut feat = vk::PhysicalDeviceClusterAccelerationStructureFeaturesNV::default();
+    let mut f = vk::PhysicalDeviceFeatures2::default().push(&mut feat);
+    unsafe { instance.get_physical_device_features2(physical, &mut f) };
+    if feat.cluster_acceleration_structure == vk::FALSE {
+        return false;
     }
+    names.push(ext_name.as_ptr());
+    true
 }
-
-#[repr(C)]
-struct Properties {
-    ty: i32,
-    next: *mut c_void,
-    vertices: u32,
-    triangles: u32,
-    scratch: u32,
-    cluster: u32,
-    template: u32,
-    blas: u32,
-    bounds: u32,
-    geometry: u32,
-}
-unsafe impl vk::ExtendsPhysicalDeviceProperties2 for Properties {}
-
-#[repr(C)]
-struct TriangleInput {
-    ty: i32,
-    next: *const c_void,
-    format: vk::Format,
-    geometry: u32,
-    unique: u32,
-    triangles: u32,
-    vertices: u32,
-    total_triangles: u32,
-    total_vertices: u32,
-    truncate: u32,
-}
-
-#[repr(C)]
-struct BottomInput {
-    ty: i32,
-    next: *const c_void,
-    total: u32,
-    per_blas: u32,
-}
-
-#[repr(C)]
-struct MoveObjectsInput {
-    ty: i32,
-    next: *const c_void,
-    cluster_type: u32,
-    no_move_overlap: u32,
-    max_moved_bytes: u64,
-}
-const _: () = assert!(size_of::<MoveObjectsInput>() == 32);
-
-#[repr(C)]
-pub(super) struct Input {
-    ty: i32,
-    next: *const c_void,
-    count: u32,
-    flags: vk::BuildAccelerationStructureFlagsKHR,
-    op: u32,
-    mode: u32,
-    params: *const c_void,
-}
-
-#[repr(C)]
-pub(super) struct Commands {
-    pub(super) ty: i32,
-    pub(super) next: *const c_void,
-    pub(super) input: Input,
-    pub(super) implicit: u64,
-    pub(super) scratch: u64,
-    pub(super) destinations: vk::StridedDeviceAddressRegionKHR,
-    pub(super) sizes: vk::StridedDeviceAddressRegionKHR,
-    pub(super) sources: vk::StridedDeviceAddressRegionKHR,
-    pub(super) count_address: u64,
-    pub(super) resolution: u32,
-}
-
-type Sizes = unsafe extern "system" fn(
-    vk::Device,
-    *const Input,
-    *mut vk::AccelerationStructureBuildSizesInfoKHR<'_>,
-);
-type Record = unsafe extern "system" fn(vk::CommandBuffer, *const Commands);
 
 pub struct MegaDevice {
-    sizes: Sizes,
-    pub(super) record: Record,
+    pub(super) ext: ash::nv::cluster_acceleration_structure::Device,
     pub cluster_alignment: u64,
     pub template_alignment: u64,
     pub blas_alignment: u64,
@@ -179,47 +147,27 @@ impl MegaDevice {
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
         device: &ash::Device,
-    ) -> Result<Self> {
-        let mut p = Properties {
-            ty: NV_BASE + 1,
-            ..unsafe { std::mem::zeroed() }
-        };
+    ) -> Self {
+        let mut p = vk::PhysicalDeviceClusterAccelerationStructurePropertiesNV::default();
         let mut khr = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut props = vk::PhysicalDeviceProperties2::default()
-            .push_next(&mut p)
-            .push_next(&mut khr);
+            .push(&mut p)
+            .push(&mut khr);
         unsafe { instance.get_physical_device_properties2(physical, &mut props) };
-        let get = |name: &CStr| {
-            unsafe { instance.get_device_proc_addr(device.handle(), name.as_ptr()) }
-                .with_context(|| format!("missing {name:?}"))
-        };
-        let sizes = unsafe {
-            std::mem::transmute::<unsafe extern "system" fn(), Sizes>(get(
-                c"vkGetClusterAccelerationStructureBuildSizesNV",
-            )?)
-        };
-        let record = unsafe {
-            std::mem::transmute::<unsafe extern "system" fn(), Record>(get(
-                c"vkCmdBuildClusterAccelerationStructureIndirectNV",
-            )?)
-        };
-        let cluster_alignment = u64::from(p.cluster.max(128));
-        let template_alignment = u64::from(p.template.max(128));
-        let blas_alignment = u64::from(p.blas.max(128));
-        Ok(Self {
-            sizes,
-            record,
-            cluster_alignment,
-            template_alignment,
-            blas_alignment,
+        let ext = ash::nv::cluster_acceleration_structure::Device::load(instance, device);
+        Self {
+            ext,
+            cluster_alignment: u64::from(p.cluster_byte_alignment.max(128)),
+            template_alignment: u64::from(p.cluster_template_byte_alignment.max(128)),
+            blas_alignment: u64::from(p.cluster_bottom_level_byte_alignment.max(128)),
             scratch_alignment: u64::from(
-                p.scratch
+                p.cluster_scratch_byte_alignment
                     .max(khr.min_acceleration_structure_scratch_offset_alignment)
                     .max(1),
             ),
-            max_vertices: p.vertices,
-            max_triangles: p.triangles,
-        })
+            max_vertices: p.max_vertices_per_cluster,
+            max_triangles: p.max_triangles_per_cluster,
+        }
     }
 }
 
@@ -310,38 +258,38 @@ impl ClusterBuildLimits {
         }
     }
 
-    pub(super) fn with_input<T>(&self, call: impl FnOnce(Input) -> T) -> T {
-        let tri = TriangleInput {
-            ty: NV_BASE + 3,
-            next: std::ptr::null(),
-            format: vk::Format::R32G32B32_SFLOAT,
-            geometry: 0,
-            unique: 1,
-            triangles: self.max_tri,
-            vertices: self.max_vert,
-            total_triangles: self.total_tri,
-            total_vertices: self.total_vert,
-            truncate: 0,
-        };
-        let bottom = BottomInput {
-            ty: NV_BASE + 2,
-            next: std::ptr::null(),
-            total: self.total_tri,
-            per_blas: self.max_tri,
-        };
-        let mv = MoveObjectsInput {
-            ty: NV_BASE + 4,
-            next: std::ptr::null(),
-            cluster_type: self.move_type as u32,
-            no_move_overlap: u32::from(self.move_no_overlap),
-            max_moved_bytes: self.max_moved_bytes,
-        };
-        let params: *const c_void = match self.op {
-            ClusterOp::MoveObjects => std::ptr::from_ref(&mv).cast(),
-            ClusterOp::BuildClustersBottomLevel => std::ptr::from_ref(&bottom).cast(),
+    pub(super) fn with_input<T>(
+        &self,
+        call: impl FnOnce(vk::ClusterAccelerationStructureInputInfoNV<'_>) -> T,
+    ) -> T {
+        let mut tri = vk::ClusterAccelerationStructureTriangleClusterInputNV::default()
+            .vertex_format(vk::Format::R32G32B32_SFLOAT)
+            .max_geometry_index_value(0)
+            .max_cluster_unique_geometry_count(1)
+            .max_cluster_triangle_count(self.max_tri)
+            .max_cluster_vertex_count(self.max_vert)
+            .max_total_triangle_count(self.total_tri)
+            .max_total_vertex_count(self.total_vert)
+            .min_position_truncate_bit_count(0);
+        let mut bottom = vk::ClusterAccelerationStructureClustersBottomLevelInputNV::default()
+            .max_total_cluster_count(self.total_tri)
+            .max_cluster_count_per_acceleration_structure(self.max_tri);
+        let mut mv = vk::ClusterAccelerationStructureMoveObjectsInputNV::default()
+            .ty(self.move_type.to_vk())
+            .no_move_overlap(self.move_no_overlap)
+            .max_moved_bytes(self.max_moved_bytes);
+        let op_input = match self.op {
+            ClusterOp::MoveObjects => vk::ClusterAccelerationStructureOpInputNV {
+                p_move_objects: &mut mv,
+            },
+            ClusterOp::BuildClustersBottomLevel => vk::ClusterAccelerationStructureOpInputNV {
+                p_clusters_bottom_level: &mut bottom,
+            },
             ClusterOp::BuildTriangleCluster
             | ClusterOp::BuildTriangleClusterTemplate
-            | ClusterOp::InstantiateTriangleCluster => std::ptr::from_ref(&tri).cast(),
+            | ClusterOp::InstantiateTriangleCluster => vk::ClusterAccelerationStructureOpInputNV {
+                p_triangle_clusters: &mut tri,
+            },
         };
         let flags = if self.op == ClusterOp::MoveObjects {
             vk::BuildAccelerationStructureFlagsKHR::empty()
@@ -350,21 +298,21 @@ impl ClusterBuildLimits {
         } else {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
         };
-        call(Input {
-            ty: NV_BASE + 5,
-            next: std::ptr::null(),
-            count: self.count,
-            flags,
-            op: self.op as u32,
-            mode: self.mode as u32,
-            params,
-        })
+        let info = vk::ClusterAccelerationStructureInputInfoNV::default()
+            .max_acceleration_structure_count(self.count)
+            .flags(flags)
+            .op_type(self.op.to_vk())
+            .op_mode(self.mode.to_vk())
+            .op_input(op_input);
+        call(info)
     }
 
     pub fn build_sizes(self, d: &VulkanDevice) -> ClusterBuildSizes {
+        let ext = d.mega.as_ref().expect("enabled cluster acceleration");
         let mut s = vk::AccelerationStructureBuildSizesInfoKHR::default();
         self.with_input(|info| unsafe {
-            (d.mega.as_ref().unwrap().sizes)(d.device.handle(), &info, &mut s)
+            ext.ext
+                .get_cluster_acceleration_structure_build_sizes(&info, &mut s);
         });
         ClusterBuildSizes {
             acceleration_structure_size: s.acceleration_structure_size,
@@ -372,80 +320,6 @@ impl ClusterBuildLimits {
         }
     }
 }
-
-/// `VkClusterAccelerationStructureBuildTriangleClusterInfoNV` (64 B).
-#[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
-pub struct TriangleClusterInfo {
-    pub id: u32,
-    pub flags: u32,
-    pub counts: u32,
-    pub geometry: u32,
-    pub index_stride: u16,
-    pub vertex_stride: u16,
-    pub geo_stride: u16,
-    pub micro_stride: u16,
-    pub indices: u64,
-    pub vertices: u64,
-    pub geometry_buffer: u64,
-    pub micromap: u64,
-    pub micro_indices: u64,
-}
-
-/// `VkClusterAccelerationStructureBuildTriangleClusterTemplateInfoNV` (72 B).
-#[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
-pub struct Template {
-    pub id: u32,
-    pub flags: u32,
-    pub counts: u32,
-    pub geometry: u32,
-    pub index_stride: u16,
-    pub vertex_stride: u16,
-    pub geo_stride: u16,
-    pub micro_stride: u16,
-    pub indices: u64,
-    pub vertices: u64,
-    pub geometry_buffer: u64,
-    pub micromap: u64,
-    pub micro_indices: u64,
-    pub bounds: u64,
-}
-
-/// `VkClusterAccelerationStructureInstantiateClusterInfoNV` (32 B).
-#[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
-pub struct Instantiate {
-    pub id: u32,
-    pub geometry: u32,
-    pub template: u64,
-    pub vertices: u64,
-    pub stride: u64,
-}
-
-/// `VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV` (16 B).
-#[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
-pub struct Bottom {
-    pub count: u32,
-    pub stride: u32,
-    pub clusters: u64,
-}
-
-/// `VkClusterAccelerationStructureMoveObjectsInfoNV` (8 B).
-#[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
-pub struct MoveObjectsInfo {
-    pub src_as: u64,
-}
-
-const _: () = assert!(
-    size_of::<TriangleClusterInfo>() == 64
-        && size_of::<Template>() == 72
-        && size_of::<Instantiate>() == 32
-        && size_of::<Bottom>() == 16
-        && size_of::<MoveObjectsInfo>() == 8
-);
 
 pub(super) fn storage(
     d: &Arc<VulkanDevice>,
@@ -464,17 +338,39 @@ pub(super) fn storage(
 }
 
 #[cfg(test)]
-pub(super) fn upload<T: Pod>(d: &Arc<VulkanDevice>, name: &str, items: &[T]) -> Result<GpuBuffer> {
+fn upload_bytes(d: &Arc<VulkanDevice>, name: &str, bytes: &[u8]) -> Result<GpuBuffer> {
     let mut b = GpuBuffer::new(
         d.clone(),
         MemoryClass::RayTracing,
         name,
-        std::mem::size_of_val(items) as u64,
+        bytes.len() as u64,
         BufferUsage::STORAGE_BUFFER
             | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY
             | BufferUsage::INDIRECT_BUFFER,
         MemoryLocation::CpuToGpu,
     )?;
-    b.write_mapped(0, bytemuck::cast_slice(items))?;
+    b.write_mapped(0, bytes)?;
     Ok(b)
+}
+
+#[cfg(test)]
+pub(super) fn upload<T: bytemuck::Pod>(
+    d: &Arc<VulkanDevice>,
+    name: &str,
+    items: &[T],
+) -> Result<GpuBuffer> {
+    upload_bytes(d, name, bytemuck::cast_slice(items))
+}
+
+/// Upload Vulkan ABI structs whose `Default` zeroes all padding bytes.
+#[cfg(test)]
+pub(super) unsafe fn upload_vk_structs<T: Copy>(
+    d: &Arc<VulkanDevice>,
+    name: &str,
+    items: &[T],
+) -> Result<GpuBuffer> {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(items.as_ptr().cast::<u8>(), std::mem::size_of_val(items))
+    };
+    upload_bytes(d, name, bytes)
 }

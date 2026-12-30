@@ -51,16 +51,20 @@ void traceCompacted<let reuse:bool>(uint3 id) {
     const float nearRange = 2.0;
     float farWeight = reflFarWeight(s.width, s.energy, origin.w);
     if ((cam.camera_flags & CAMERA_FLAG_REFLECTION_SSR) != 0) {
-        hit = evalSsrHit(cam, pixel, start, origin, traceDir, s.width);
+        float2 ssrUv;
+        float ssrCone;
+        hit = evalSsrGeometry(cam, pixel, start, origin, traceDir, s.width, ssrUv, ssrCone);
         // A depth crossing can be a silhouette or a back face. Require the same
-        // visible surface and distance budget as a projected hardware hit.
+        // visible surface and distance budget as a projected hardware hit before 5-tap shading.
         if (hit.confidence > 0) {
             uint2 px;
             float2 uv;
             if (!visibleProjection(cam, pc.visibility, reflNormal(), start + hit.distance * traceDir, traceDir, px, uv))
                 hit = (SpecularHit)0;
-            else
+            else {
+                hit.light = reflScreenLight(ssrUv, ssrCone);
                 hit.confidence *= lerp(1.0, farWeight, smoothstep(0.5 * nearRange, nearRange, hit.distance));
+            }
         }
     }
     if (hit.confidence < 0.94) {
@@ -124,7 +128,7 @@ void traceCompacted<let reuse:bool>(uint3 id) {
                 pending.obj2 = packHalf2(ray.objectToWorld[1].yz);
                 pending.obj3 = packHalf2(ray.objectToWorld[2].xy);
                 pending.obj4PropW = packHalf2(float2(ray.objectToWorld[2].z, glossy ? proposal.weight : 1.0));
-                pending._pad = 0;
+                pending._pad = asuint(origin.w);
                 reflPendingHits()[appendJob64((uint*)pc.hits)] = pending;
                 return;
             }

@@ -61,11 +61,11 @@ bool loadReflSurface(GpuCamera cam, uint2 pixel, out ReflSurface s) {
     bool sggx;
     if (!unpackGbufNormal(gTextures[reflNormal()].Load(int3(pixel, 0)), s.n, s.rough, sggx, alpha) || sggx)
         return false;
+    unpackGbufAlbedo(gTextures[reflAlbedo()].Load(int3(pixel, 0)), color, shading, metal);
+    if (shading != SHADING_PBR && shading != SHADING_WATER && shading != SHADING_TERRAIN) return false;
     Lobes l = pixelLobes(cam, pixel);
     s.width = l.coat > 0 ? min(s.rough, l.coatRough) : s.rough;
     if (s.width >= TRACE_ROUGHNESS_LIMIT) return false;
-    unpackGbufAlbedo(gTextures[reflAlbedo()].Load(int3(pixel, 0)), color, shading, metal);
-    if (shading != SHADING_PBR && shading != SHADING_WATER && shading != SHADING_TERRAIN) return false;
     if (!reconstructWorldPosFromVis64(cam, pc.visibility, pixel, cam.screen_and_counts.xy, s.p)) return false;
     float3 view = normalize(-s.p);
     float nv = dot(s.n, view);
@@ -124,8 +124,7 @@ float reflDepthAt(float2 uv) {
     uint w = reflWidth(), h = reflHeight();
     uint2 sz = uint2(w, h);
     uint2 pixel = min(uint2(saturate(uv) * float2(sz)), sz - 1);
-    uint64_t v = ((uint64_t*)pc.visibility)[pixel.y * w + pixel.x];
-    return asfloat(uint(v >> 32ull));
+    return asfloat(((uint*)pc.visibility)[(pixel.y * w + pixel.x) * 2u + 1u]);
 }
 
 float3 reflProjectToScreen(float4 clip) {
@@ -169,15 +168,16 @@ float3 traceSsr(float4 origin, float4 step, float rough, float2 size, float jitt
         }
         if (!inFront) continue;
         float low = previous, high = s;
+        float hitDepth = surface;
         [unroll]
         for (uint j = 0; j < 5; ++j) {
             float mid = (low + high) * 0.5;
             float3 at = p + ray * mid;
-            if (reflDepthAt(at.xy) <= at.z) low = mid;
-            else high = mid;
+            float d = reflDepthAt(at.xy);
+            if (d <= at.z) low = mid;
+            else { high = mid; hitDepth = d; }
         }
         float3 hit = p + ray * high;
-        float hitDepth = reflDepthAt(hit.xy);
         float relativeError = (hitDepth - hit.z) / max(hitDepth, 1e-7);
         float thickness = 0.032 + 0.07 / max(origin.w, 0.5);
         inFront = false;
@@ -207,9 +207,15 @@ float3 reflScreenLight(float2 uv, float cone) {
     );
 }
 
-// Shared SSR trace + world-space plane-error validation (used by both `reflections.slang` and `reflections_rt_trace.slang`).
-SpecularHit evalSsrHit(GpuCamera cam, uint2 pixel, float3 start, float4 origin, float3 dir, float rough) {
+// Shared SSR trace + world-space plane-error validation without shading
+// so callers can run extra visibility checks before the 5-tap `reflScreenLight` cone filter.
+SpecularHit evalSsrGeometry(
+    GpuCamera cam, uint2 pixel, float3 start, float4 origin, float3 dir, float rough,
+    out float2 outSsrUv, out float outCone
+) {
     SpecularHit hit = (SpecularHit)0;
+    outSsrUv = 0;
+    outCone = 0;
     uint w = reflWidth(), h = reflHeight();
     float cone = 0;
     float jit = interleavedGradient(pixel, cam.screen_and_counts.w);
@@ -223,13 +229,24 @@ SpecularHit evalSsrHit(GpuCamera cam, uint2 pixel, float3 start, float4 origin, 
             float error = length(q - start - t * dir);
             float limit = 0.035 + length(q) * 2.5 / float(h);
             if (t > 0.02 && error < limit) {
-                hit.light = reflScreenLight(ssr.xy, cone);
+                outSsrUv = ssr.xy;
+                outCone = cone;
                 hit.confidence = ssr.z * (1 - smoothstep(0.3 * limit, limit, error))
                     * (1 - smoothstep(0.6 * extent, extent, t));
                 hit.distance = t;
                 hit.source = 1;
             }
         }
+    }
+    return hit;
+}
+
+SpecularHit evalSsrHit(GpuCamera cam, uint2 pixel, float3 start, float4 origin, float3 dir, float rough) {
+    float2 ssrUv;
+    float cone;
+    SpecularHit hit = evalSsrGeometry(cam, pixel, start, origin, dir, rough, ssrUv, cone);
+    if (hit.confidence > 0) {
+        hit.light = reflScreenLight(ssrUv, cone);
     }
     return hit;
 }

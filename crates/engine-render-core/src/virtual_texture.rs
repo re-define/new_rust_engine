@@ -181,9 +181,12 @@ impl VirtualTextureSystem {
         self.reads.stats
     }
 
-    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.asset_to_vt.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.asset_to_vt.is_empty()
     }
 
     /// Shader indirection through the VT descriptor table bypasses RDG images.

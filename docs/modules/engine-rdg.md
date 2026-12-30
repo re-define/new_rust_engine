@@ -39,7 +39,7 @@ crates/engine-rdg/src/
 │   ├── buffers.rs  # 字节子区间级读写屏障、原子重叠免除 WAW 与 Buffer 别名交接
 │   ├── finalize.rs # 指令下降、事件插槽拼接与 MergeRenderPasses 动态渲染融合
 │   └── epilogue.rs # 跨队列尾声图像/局部缓冲刷新与帧尾外部输出最终布局转换
-└── tests/          # 按主题拆分的图编译/多队列调度/别名装箱/诊断单元测试 (mod.rs, async_queues.rs, barriers.rs, culling.rs, transient.rs)
+└── tests/          # 按主题拆分的图编译/多队列调度/渲染通道融合/别名装箱/诊断单元测试 (mod.rs, async_queues.rs, barriers.rs, culling.rs, render_pass_merge.rs, transient.rs)
 ```
 
 ---
@@ -58,7 +58,7 @@ crates/engine-rdg/src/
 
 1. **双趟 Graphics 锚点窗口收紧**：记主轴 `Graphics` Pass 序号为 $0, 1, \dots, G - 1$。对每个异步 Pass $u \in \{\text{AsyncCompute}, \text{Transfer}\}$：
    $$\text{earliest}[u] = \max_{(p \to u)} \text{gfx\_anchor}(p), \qquad \text{latest}[u] = \min_{(u \to c)} \text{gfx\_anchor}(c)$$
-2. **EDF 单调多波次切分**：按 $(\text{latest}[u], \text{earliest}[u], u)$ 排序，分别为 `AsyncCompute` 与 `Transfer` 维护**相互独立的单调不减游标** $(\text{cur\_fork}, \text{cur\_join})$（使 DMA 上传绝不阻塞或拉长异步计算波次）。仅当满足真重叠不变量 $\text{fork} + 1 < \text{join}$（中间至少夹有 1 个可并发执行的 Graphics Pass）时才派发至异步队列，否则自动内联回 Graphics 队列消除无效跨队列信号量开销。
+2. **EDF 单调多波次切分**：按 $(\text{latest}[u], \text{earliest}[u], u)$ 排序，分别为 `AsyncCompute` 与 `Transfer` 维护**相互独立的单调不减游标** $(\text{cur\_fork}, \text{cur\_join})$（使 DMA 上传绝不阻塞或拉长异步计算波次），并仅在 `raw_join >= last.join + 2` 或上一波次含加速结构构建且 `raw_join > last.join` 时才切分新波次，避免将连续计算节点拆碎为微批次。仅当满足真重叠不变量 $\text{fork} + 1 < \text{join}$（中间至少夹有 1 个可并发执行的 Graphics Pass）时才派发至异步队列，否则自动内联回 Graphics 队列消除无效跨队列信号量开销。
 3. **3D 向量时钟因果完备性验证（`verify_waits`）**：为每个批次 $b$ 递推三维已知进度向量 $\mathbf{C}[b] \in \mathbb{N}^3$（对应 `[Graphics, AsyncCompute, Transfer]`）：
    $$\mathbf{C}[b][q] = \max\!\Big(\text{prev\_on\_same\_queue}[q],\ \max_{w \in \text{waits}(b)} \mathbf{C}[w.\text{source}][q]\Big)$$
    对图中任意跨队列依赖边 $(p \to c)$，编译期断言 $\mathbf{C}[b_c][q_p] \ge \text{seq}(b_p)$，从数学上杜绝漏等信号量与跨队列环路死锁。

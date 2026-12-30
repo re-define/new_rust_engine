@@ -39,15 +39,14 @@ pub struct RenderThreadMetrics {
 type FrameOutput = (RenderThreadMetrics, Option<Vec<u8>>);
 type FrameReply = Result<(FrameOutput, SnapshotBuffers)>;
 
-// The bounded queue owns its slots for the lifetime of the thread. Inline the
-// snapshot to avoid a per-frame Box allocation on the game thread.
-#[allow(clippy::large_enum_variant)]
+struct RenderFrameMsg {
+    snapshot: RenderSnapshot,
+    config: RenderConfig,
+    readback_rgba: bool,
+}
+
 enum RtMsg {
-    RenderFrame {
-        snapshot: RenderSnapshot,
-        config: RenderConfig,
-        readback_rgba: bool,
-    },
+    RenderFrame(Box<RenderFrameMsg>),
     Flush {
         done: Sender<Result<()>>,
     },
@@ -55,6 +54,17 @@ enum RtMsg {
         done: Sender<Result<Option<VulkanSwapchain>>>,
     },
     Shutdown,
+}
+
+pub(crate) struct RenderThreadInit<'a> {
+    pub device: Arc<VulkanDevice>,
+    pub assets: Arc<AssetRegistry>,
+    pub workers: Arc<WorkerPool>,
+    pub cfg: &'a crate::EngineConfig,
+    pub pipeline: RenderSystemGraph,
+    pub swapchain: Option<VulkanSwapchain>,
+    pub io: engine_jobs::io::IoPool,
+    pub reconstruction: engine_render_core::reconstruction::Reconstruction,
 }
 
 fn pack_extent(extent: [u32; 2]) -> u64 {
@@ -86,17 +96,17 @@ pub struct RenderThread {
 }
 
 impl RenderThread {
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn(
-        device: Arc<VulkanDevice>,
-        assets: Arc<AssetRegistry>,
-        workers: Arc<WorkerPool>,
-        cfg: &crate::EngineConfig,
-        pipeline: RenderSystemGraph,
-        swapchain: Option<VulkanSwapchain>,
-        io: engine_jobs::io::IoPool,
-        reconstruction: engine_render_core::reconstruction::Reconstruction,
-    ) -> Result<Self> {
+    pub(crate) fn spawn(init: RenderThreadInit<'_>) -> Result<Self> {
+        let RenderThreadInit {
+            device,
+            assets,
+            workers,
+            cfg,
+            pipeline,
+            swapchain,
+            io,
+            reconstruction,
+        } = init;
         let initial_extent = [cfg.width, cfg.height];
         let device_name = device.device_name.clone();
         let render_device = Arc::clone(&device);
@@ -169,11 +179,11 @@ impl RenderThread {
             .trace
             .frame(frame)
             .mark("Frame", "DispatchRT", &[]);
-        self.tx.send(RtMsg::RenderFrame {
+        self.tx.send(RtMsg::RenderFrame(Box::new(RenderFrameMsg {
             snapshot,
             config,
             readback_rgba,
-        })?;
+        })))?;
         self.in_flight = Some(frame);
         // A graph capture needs the matching CPU plan. Keep RHI execution
         // asynchronous and avoid inserting an artificial colour readback.
@@ -184,7 +194,19 @@ impl RenderThread {
         } else {
             None
         };
+        let entered = if delivered {
+            std::mem::take(&mut self.last_metrics.resident_static_entered)
+        } else {
+            Vec::new()
+        };
+        let exited = if delivered {
+            std::mem::take(&mut self.last_metrics.resident_static_exited)
+        } else {
+            Vec::new()
+        };
         let mut out = self.last_metrics.clone();
+        out.resident_static_entered = entered;
+        out.resident_static_exited = exited;
         out.fresh_delivery = delivered;
         Ok((out, pixels))
     }

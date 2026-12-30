@@ -12,6 +12,7 @@ struct Entry {
     slot: u32,
     cutout: bool,
     interpreted: bool,
+    cutout_interpreted: bool,
     transmissive: bool,
     tessellated: bool,
     textures: [TextureKey; 8],
@@ -104,6 +105,7 @@ impl SurfacePool {
                 slot: e.slot,
                 cutout: e.cutout,
                 interpreted: e.interpreted,
+                cutout_interpreted: e.cutout_interpreted,
             })
     }
     fn touch(&mut self, key: MaterialKey) -> Option<u32> {
@@ -127,6 +129,7 @@ impl SurfacePool {
                 slot,
                 cutout: false,
                 interpreted: false,
+                cutout_interpreted: false,
                 transmissive: false,
                 tessellated: false,
                 touched: self.epoch,
@@ -206,6 +209,14 @@ impl GpuSceneCache {
     pub fn has_transmission(&self) -> bool {
         self.world.surfaces.entries.values().any(|entry| {
             entry.transmissive
+                && (entry.assemblies != 0
+                    || self.world.surfaces.effective_touched(entry) == self.world.surfaces.epoch)
+        })
+    }
+    /// True when any live/warm material runs an interpreted visibility/cutout graph (`visibility_offset != 0`).
+    pub fn has_interpreted_cutout(&self) -> bool {
+        self.world.surfaces.entries.values().any(|entry| {
+            entry.cutout_interpreted
                 && (entry.assemblies != 0
                     || self.world.surfaces.effective_touched(entry) == self.world.surfaces.epoch)
         })
@@ -338,8 +349,29 @@ impl GpuSceneCache {
                 *out = self.world.vt.resolve_or_upload(id, assets, usage)?;
             }
         }
-        let [albedo, normal, orm, lut, a, b, c, disp] = textures;
-        let mut encoded = encode_material_gpu(&m, albedo, lut, normal, orm, a, b, c, disp);
+        let [
+            albedo,
+            normal,
+            orm,
+            uv_lut,
+            detail_a,
+            detail_b,
+            detail_c,
+            displacement,
+        ] = textures;
+        let mut encoded = encode_material_gpu(
+            &m,
+            MaterialTextureSlots {
+                albedo,
+                uv_lut,
+                normal,
+                orm,
+                detail_a,
+                detail_b,
+                detail_c,
+                displacement,
+            },
+        );
         let tag = engine_assets::BakeSurface::new(&m, assets).voxel_tag();
         encoded.displacement[2] = (tag & 0xffff) as f32;
         encoded.displacement[3] = (tag >> 16) as f32;
@@ -361,6 +393,10 @@ impl GpuSceneCache {
         let entry = self.world.surfaces.entries.get_mut(&key).unwrap();
         entry.cutout = is_cutout;
         entry.interpreted = encoded.program != 0;
+        entry.cutout_interpreted = encoded.program != 0
+            && m.program
+                .as_ref()
+                .is_some_and(|p| p.visibility_offset() != 0);
         entry.transmissive = m.shading == engine_assets::ShadingModel::PBR
             && m.layers.transmission > 0.
             && m.layers.subsurface == 0.;

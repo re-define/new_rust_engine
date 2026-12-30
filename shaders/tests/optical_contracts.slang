@@ -21,6 +21,7 @@ import core.common;
 #include "lighting/direct/light_proposal.slang"
 #include "lighting/direct/light_screen_guide.slang"
 #include "lighting/direct/light_packet.slang"
+#include "lighting/direct/tube_light.slang"
 #include "lighting/direct/direct_signal.slang"
 
 #include "lighting/radiance/probe_support.slang"
@@ -696,6 +697,58 @@ void main(uint3 thread:SV_DispatchThreadID) {
     pageScoreContracts(r+278);
     r[281]=reflectionBudgetContract();
     r[282]=skySpriteContract();
+    {
+        // Tube per-sample integration & packet receiver metadata contracts.
+        LightPacket metaPkt = encodePacket(p, up, sourcePacket, encodePacketMeta(0.25, true));
+        SelectedLights metaDec = decodePacket(metaPkt);
+        float mr0; bool mc0;
+        decodePacketMeta(metaPkt, mr0, mc0);
+        LightPacket metaPkt1 = encodePacket(p, up, sourcePacket, encodePacketMeta(0.85, false));
+        float mr1; bool mc1;
+        decodePacketMeta(metaPkt1, mr1, mc1);
+        r[283] = sizeof(LightPacket) == 40 && all(metaDec.sample == sourcePacket.sample)
+            && abs(mr0 - 0.25) < 0.01 && mc0 && abs(mr1 - 0.85) < 0.01 && !mc1;
+
+        GpuLight tube = (GpuLight)0;
+        tube.pos_and_range = float4(0.0, 3.3, 0.0, 14.0);
+        tube.dir_and_type = float4(1.0, 0.0, 0.0, 5.0);
+        tube.shape_params = float4(0.26, 9.1, 0.0, 2.0);
+        float3 recvP = float3(0.0, 0.0, 5.7);
+        bool pdfOk = true, surfOk = true;
+        [unroll] for (uint ri = 0; ri < 2; ri++) {
+            float roughTest = ri == 0 ? 0.14 : 0.85;
+            TubeDistribution dist = makeTubeDistribution(tube, recvP, up, roughTest, true);
+            float invSum = 0.0;
+            [loop] for (uint j = 0; j < 256; j++) {
+                float2 uv = float2(frac(float(j) * 0.618034), (float(j) + 0.5) / 256.0);
+                TubeSample ts = sampleTube(dist, uv);
+                invSum += rcp(max(ts.pdfS, 1e-12));
+                float3 q = dist.c0 + dist.axis * ts.s;
+                float3 off = ts.surfacePt - q;
+                surfOk = surfOk && all(isfinite(ts.surfacePt))
+                    && abs(length(off) - dist.radius) < 1e-3 && dot(off, q) <= 1e-3;
+            }
+            float span = dist.sMax - dist.sMin;
+            pdfOk = pdfOk && dist.valid && abs((invSum / 256.0) / span - 1.0) < 0.015;
+        }
+        // Axial view (receiver on the tube axis beyond one end) must stay finite.
+        TubeDistribution axialDist = makeTubeDistribution(tube, float3(8.0, 3.3, 0.0), float3(-1, 0, 0), 0.2, true);
+        TubeSample axialTs = sampleTube(axialDist, float2(0.25, 0.25));
+        r[284] = pdfOk && surfOk && axialDist.valid && all(isfinite(axialTs.surfacePt)) && axialTs.pdfS > 0.0;
+
+        // Horizon clipping trims below `-radius` for opaque PBR and rejects fully buried tubes.
+        GpuLight vert = tube;
+        vert.pos_and_range = float4(0.0, 0.5, 4.0, 12.0);
+        vert.dir_and_type = float4(0.0, 1.0, 0.0, 5.0);
+        vert.shape_params = float4(0.2, 4.0, 0.0, 2.0);
+        TubeDistribution clipped = makeTubeDistribution(vert, float3(0, 0, 1), up, 0.2, true);
+        TubeDistribution unclipped = makeTubeDistribution(vert, float3(0, 0, 1), up, 0.2, false);
+        GpuLight buried = vert;
+        buried.pos_and_range = float4(0.0, -3.0, 4.0, 12.0);
+        TubeDistribution dead = makeTubeDistribution(buried, float3(0, 0, 1), up, 0.2, true);
+        r[285] = clipped.valid && abs(clipped.sMin - (-0.7)) < 1e-4 && abs(clipped.sMax - 2.0) < 1e-4
+            && unclipped.valid && abs(unclipped.sMin - (-2.0)) < 1e-4 && !dead.valid;
+    }
     r[384]=svtTileKey(0,0,0,0);
     r[385]=svtTileKey(18,0,32,0);
     r[386]=svtTileKey(124,1,0,63);

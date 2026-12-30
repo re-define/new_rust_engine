@@ -8,7 +8,6 @@ mod submit;
 mod tests;
 mod uploads;
 
-use crate::commands::RhiFramePacket;
 use crate::device::{MAX_FRAMES_IN_FLIGHT, VulkanDevice};
 use crate::profiler::GpuProfiler;
 use crate::resources::{BindlessHeap, DeferredDeletionQueue};
@@ -16,6 +15,7 @@ use crate::swapchain::VulkanSwapchain;
 use anyhow::Result;
 use ash::vk;
 use crossbeam_channel::{Sender, bounded};
+use engine_rhi::RhiFramePacket;
 use present::pack_extent;
 use std::sync::{
     Arc,
@@ -32,7 +32,6 @@ pub struct RhiStats {
     pub last_submit_ms: f32,
     pub total_frames_submitted: u64,
     pub secondary_cmdbufs_executed: u32,
-    pub parallel_secondary_cmds: u32,
     pub transfer_copies_executed: u32,
     /// Logical Sync2 barriers before global memory barrier folding.
     pub barriers_input: u32,
@@ -136,6 +135,10 @@ impl RhiThread {
 
     /// A failed asynchronous submission will never signal its reserved timeline value.
     pub fn wait_frame(&self, value: u64) -> Result<()> {
+        self.check_health()?;
+        if self.device.completed_graphics_timeline()? >= value {
+            return Ok(());
+        }
         let sems = [self.device.graphics_timeline];
         let vals = [value];
         let info = vk::SemaphoreWaitInfo::default()

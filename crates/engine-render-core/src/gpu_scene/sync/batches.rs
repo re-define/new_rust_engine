@@ -24,6 +24,14 @@ struct ResolvedDraw {
     asm_count: u32,
 }
 
+struct ResolvedItem {
+    draw: ResolvedDraw,
+    /// `Some((mesh, two_sided, has_discard))` for non-assembly items.
+    mesh: Option<(MeshDrawInfo, bool, bool)>,
+    bvh_depth: u32,
+    tris: u64,
+}
+
 struct DrawMotion {
     prev_model_idx: u32,
     skin_off: u32,
@@ -119,6 +127,70 @@ impl GpuSceneCache {
         }
     }
 
+    fn resolve_item_draw(
+        &mut self,
+        ctx: &SyncContext,
+        item: &crate::RenderItem<'_>,
+        flags: u32,
+        assets: &AssetRegistry,
+        indexed: &mut batches::IndexedBatches,
+        run_cache: &mut RunCache,
+    ) -> Result<Option<ResolvedItem>> {
+        let geometry = item.geometry();
+        if geometry.assembly.is_valid() {
+            let Some(assembly) = self.ensure_assembly_uploaded(geometry.assembly, assets)? else {
+                return Ok(None);
+            };
+            return Ok(Some(ResolvedItem {
+                draw: ResolvedDraw {
+                    is_dag: true,
+                    mesh_idx: 0,
+                    mat_idx: 0,
+                    revision: assembly.revision,
+                    group: 0,
+                    asm_offset: assembly.offset,
+                    asm_count: assembly.count,
+                },
+                mesh: None,
+                bvh_depth: assembly.depth,
+                tris: assembly.triangles,
+            }));
+        }
+        let Some(mesh) =
+            self.resolve_mesh_cached((geometry.mesh.id, geometry.policy), assets, run_cache)?
+        else {
+            return Ok(None);
+        };
+        let mat_idx = self.resolve_material_cached(item.surface().material, assets, run_cache)?;
+        if let Some(dag) = mesh.dag {
+            self.hint_dag_item(ctx, item, dag);
+        }
+        let two_sided = mesh.dag.is_none()
+            && (!mesh.backface_cullable
+                || self.world.surfaces.is_double_sided(mat_idx)
+                || item.transform().rotation_scale.determinant() < 0.0);
+        let has_discard = mesh.dag.is_none() && self.world.surfaces.is_cutout(mat_idx);
+        let group = indexed.add(&mesh, flags, 1, two_sided, has_discard);
+        Ok(Some(ResolvedItem {
+            draw: ResolvedDraw {
+                is_dag: mesh.dag.is_some(),
+                mesh_idx: mesh.mesh_idx,
+                mat_idx,
+                revision: mesh.revision,
+                group,
+                asm_offset: 0,
+                asm_count: 0,
+            },
+            mesh: Some((mesh, two_sided, has_discard)),
+            bvh_depth: if mesh.dag.is_some() {
+                mesh.bvh_depth
+            } else {
+                1
+            },
+            tris: (mesh.index_count as u64) / 3,
+        }))
+    }
+
     pub(super) fn sync_entity_batches(
         &mut self,
         ctx: &SyncContext,
@@ -207,55 +279,19 @@ impl GpuSceneCache {
                 );
             }
 
-            let draw = if geometry.assembly.is_valid() {
-                let Some(assembly) = self.ensure_assembly_uploaded(geometry.assembly, assets)?
-                else {
-                    continue;
-                };
-                if !touched_assemblies.contains(&geometry.assembly) {
-                    touched_assemblies.push(geometry.assembly);
-                }
-                c_dag += 1;
-                c_asm += 1;
-                c_depth = c_depth.max(assembly.depth);
-                c_tris += assembly.triangles;
-                ResolvedDraw {
-                    is_dag: true,
-                    mesh_idx: 0,
-                    mat_idx: 0,
-                    revision: assembly.revision,
-                    group: 0,
-                    asm_offset: assembly.offset,
-                    asm_count: assembly.count,
-                }
-            } else {
-                let Some(mesh) = self.resolve_mesh_cached(
-                    (geometry.mesh.id, geometry.policy),
-                    assets,
-                    run_cache,
-                )?
-                else {
-                    continue;
-                };
+            let Some(resolved) =
+                self.resolve_item_draw(ctx, &item, flags, assets, &mut acc.indexed, run_cache)?
+            else {
+                continue;
+            };
+            if let Some((mesh, two_sided, has_discard)) = resolved.mesh {
                 if !touched_meshes.contains(&mesh.mesh_idx) {
                     touched_meshes.push(mesh.mesh_idx);
                 }
-                let mat_idx =
-                    self.resolve_material_cached(item.surface().material, assets, run_cache)?;
-                if mat_idx != 0 && !touched_materials.contains(&mat_idx) {
-                    touched_materials.push(mat_idx);
+                if resolved.draw.mat_idx != 0 && !touched_materials.contains(&resolved.draw.mat_idx)
+                {
+                    touched_materials.push(resolved.draw.mat_idx);
                 }
-                if let Some(dag) = mesh.dag {
-                    self.hint_dag_item(ctx, &item, dag);
-                    c_dag += 1;
-                    c_depth = c_depth.max(mesh.bvh_depth);
-                }
-                let two_sided = mesh.dag.is_none()
-                    && (!mesh.backface_cullable
-                        || self.world.surfaces.is_double_sided(mat_idx)
-                        || item.transform().rotation_scale.determinant() < 0.0);
-                let has_discard = mesh.dag.is_none() && self.world.surfaces.is_cutout(mat_idx);
-                let group = acc.indexed.add(&mesh, flags, 1, two_sided, has_discard);
                 if mesh.dag.is_none() {
                     if let Some(grp) = indexed_groups
                         .iter_mut()
@@ -274,22 +310,18 @@ impl GpuSceneCache {
                         });
                     }
                 }
-                c_tris += (mesh.index_count as u64) / 3;
-                ResolvedDraw {
-                    is_dag: mesh.dag.is_some(),
-                    mesh_idx: mesh.mesh_idx,
-                    mat_idx,
-                    revision: mesh.revision,
-                    group,
-                    asm_offset: 0,
-                    asm_count: 0,
-                }
-            };
+            } else if !touched_assemblies.contains(&geometry.assembly) {
+                touched_assemblies.push(geometry.assembly);
+            }
+            c_dag += u32::from(resolved.draw.is_dag);
+            c_asm += u32::from(resolved.mesh.is_none());
+            c_depth = c_depth.max(resolved.bvh_depth);
+            c_tris += resolved.tris;
 
             let inst = build_draw_instance(
                 ctx,
                 &item,
-                &draw,
+                &resolved.draw,
                 flags,
                 DrawMotion {
                     prev_model_idx: PREV_MODEL_NONE,
@@ -300,7 +332,7 @@ impl GpuSceneCache {
                 },
             );
             entities.push(item.entity());
-            rows.push((draw.is_dag, inst));
+            rows.push((resolved.draw.is_dag, inst));
             if any_skin {
                 skins.push(sk);
             }
@@ -439,57 +471,15 @@ impl GpuSceneCache {
                 geometry.wind && !item.dynamic(),
             ) | (u32::from(geometry.coverage) << 24);
 
-            let draw = if geometry.assembly.is_valid() {
-                let Some(assembly) = self.ensure_assembly_uploaded(geometry.assembly, assets)?
-                else {
-                    continue;
-                };
-                acc.dag_inst_cnt += 1;
-                acc.asm_inst_cnt += 1;
-                acc.max_bvh_depth = acc.max_bvh_depth.max(assembly.depth);
-                acc.tri_sum += assembly.triangles;
-                ResolvedDraw {
-                    is_dag: true,
-                    mesh_idx: 0,
-                    mat_idx: 0,
-                    revision: assembly.revision,
-                    group: 0,
-                    asm_offset: assembly.offset,
-                    asm_count: assembly.count,
-                }
-            } else {
-                let Some(mesh) = self.resolve_mesh_cached(
-                    (geometry.mesh.id, geometry.policy),
-                    assets,
-                    run_cache,
-                )?
-                else {
-                    continue;
-                };
-                let mat_idx =
-                    self.resolve_material_cached(item.surface().material, assets, run_cache)?;
-                if let Some(dag) = mesh.dag {
-                    self.hint_dag_item(ctx, &item, dag);
-                    acc.dag_inst_cnt += 1;
-                    acc.max_bvh_depth = acc.max_bvh_depth.max(mesh.bvh_depth);
-                }
-                let two_sided = mesh.dag.is_none()
-                    && (!mesh.backface_cullable
-                        || self.world.surfaces.is_double_sided(mat_idx)
-                        || item.transform().rotation_scale.determinant() < 0.0);
-                let has_discard = mesh.dag.is_none() && self.world.surfaces.is_cutout(mat_idx);
-                let group = acc.indexed.add(&mesh, flags, 1, two_sided, has_discard);
-                acc.tri_sum += (mesh.index_count as u64) / 3;
-                ResolvedDraw {
-                    is_dag: mesh.dag.is_some(),
-                    mesh_idx: mesh.mesh_idx,
-                    mat_idx,
-                    revision: mesh.revision,
-                    group,
-                    asm_offset: 0,
-                    asm_count: 0,
-                }
+            let Some(resolved) =
+                self.resolve_item_draw(ctx, &item, flags, assets, &mut acc.indexed, run_cache)?
+            else {
+                continue;
             };
+            acc.dag_inst_cnt += u32::from(resolved.draw.is_dag);
+            acc.asm_inst_cnt += u32::from(resolved.mesh.is_none());
+            acc.max_bvh_depth = acc.max_bvh_depth.max(resolved.bvh_depth);
+            acc.tri_sum += resolved.tris;
 
             let (skin_off, prev_skin_off, skin_cnt) =
                 resolve_skin_slice(item.skin(), ctx.uploaded_skin_count);
@@ -509,7 +499,7 @@ impl GpuSceneCache {
             let inst = build_draw_instance(
                 ctx,
                 &item,
-                &draw,
+                &resolved.draw,
                 flags,
                 DrawMotion {
                     prev_model_idx,
@@ -523,7 +513,7 @@ impl GpuSceneCache {
                 },
             );
             self.world.sync_entities.push(item.entity());
-            self.world.sync_rows.push((draw.is_dag, inst));
+            self.world.sync_rows.push((resolved.draw.is_dag, inst));
         }
         Ok(())
     }

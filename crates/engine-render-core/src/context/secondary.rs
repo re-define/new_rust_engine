@@ -5,7 +5,7 @@ use crate::gpu_scene::DrawBatch;
 use anyhow::Result;
 use engine_rhi::{
     BufferHandle, CommandBufferHandle, DeviceSize, Extent2D, Format, IndexType, PipelineHandle,
-    RenderEncoder,
+    Rect2D, RenderEncoder,
 };
 use engine_rhi_vulkan::SecondaryRecorder;
 
@@ -98,6 +98,10 @@ impl SecondaryRenderEncoder<'_> {
 }
 
 impl RenderEncoder for SecondaryRenderEncoder<'_> {
+    #[inline]
+    fn set_viewport_scissor(&self, rect: Rect2D) {
+        self.0.set_viewport_scissor(rect);
+    }
     #[inline]
     fn bind_graphics_pipeline(&self, pipeline: PipelineHandle) {
         self.0.bind_graphics_pipeline(pipeline);

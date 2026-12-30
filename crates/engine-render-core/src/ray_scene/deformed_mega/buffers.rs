@@ -2,14 +2,14 @@
 
 use super::{
     DEFORMED_VERTEX_BYTES, DeformSlotDesc, DeformedPoseJob, MAX_DEFORMED_CLUSTERS,
-    MAX_DEFORMED_POSES, MAX_DEFORMED_VERTS, POSE_HEADER_BYTES,
+    MAX_DEFORMED_POSES, MAX_DEFORMED_VERTS, POSE_HEADER_BYTES, deform_blas_limits,
+    inst_cluster_limits,
 };
 use anyhow::{Context, Result};
-use engine_gpu_abi::{DAG_MAX_TRIANGLES, DAG_MAX_VERTICES};
 use engine_rhi::{BufferUsage, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{
     GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice,
-    mega::{Bottom, ClusterBuildLimits, ClusterOp, ClusterOpMode, Instantiate},
+    mega::{CLUSTERS_BOTTOM_LEVEL_INFO_BYTES, INSTANTIATE_CLUSTER_INFO_BYTES},
 };
 use std::sync::Arc;
 
@@ -38,6 +38,29 @@ pub(super) struct DeformedSlotBuffers {
     pub(super) scratch_bytes: u64,
 }
 
+fn compute_slot_build_sizes(
+    d: &VulkanDevice,
+    cap_poses: usize,
+    cap_clusters: usize,
+    cap_verts: usize,
+    scratch_alignment: u64,
+) -> (u64, u64, u64) {
+    let inst_sizes = inst_cluster_limits(cap_clusters as u32, cap_verts as u32).build_sizes(d);
+    let blas_sizes = deform_blas_limits(
+        cap_poses as u32,
+        cap_clusters.min(4_096) as u32,
+        cap_clusters as u32,
+    )
+    .build_sizes(d);
+    let clas_implicit_bytes = inst_sizes.acceleration_structure_size.max(65_536);
+    let blas_implicit_bytes = blas_sizes.acceleration_structure_size.max(65_536);
+    let scratch_bytes = inst_sizes
+        .build_scratch_size
+        .max(blas_sizes.build_scratch_size)
+        .max(scratch_alignment);
+    (clas_implicit_bytes, blas_implicit_bytes, scratch_bytes)
+}
+
 impl DeformedSlotBuffers {
     pub(super) fn new(
         d: &Arc<VulkanDevice>,
@@ -50,33 +73,8 @@ impl DeformedSlotBuffers {
         let cc = cap_clusters.clamp(2_048, MAX_DEFORMED_CLUSTERS);
         let cv = cap_verts.clamp(65_536, MAX_DEFORMED_VERTS);
 
-        let inst_limits = ClusterBuildLimits::triangle_clusters(
-            ClusterOp::InstantiateTriangleCluster,
-            ClusterOpMode::ImplicitDestinations,
-            cc as u32,
-            [DAG_MAX_TRIANGLES, DAG_MAX_VERTICES],
-            [
-                (cc as u32).saturating_mul(DAG_MAX_TRIANGLES),
-                (cv as u32).max(cc as u32),
-            ],
-            true,
-        );
-        let inst_sizes = inst_limits.build_sizes(d);
-        let blas_limits = ClusterBuildLimits::bottom_level(
-            ClusterOpMode::ImplicitDestinations,
-            cp as u32,
-            cc.min(4_096) as u32,
-            cc as u32,
-            true,
-        );
-        let blas_sizes = blas_limits.build_sizes(d);
-
-        let clas_implicit_bytes = inst_sizes.acceleration_structure_size.max(65_536);
-        let blas_implicit_bytes = blas_sizes.acceleration_structure_size.max(65_536);
-        let scratch_bytes = inst_sizes
-            .build_scratch_size
-            .max(blas_sizes.build_scratch_size)
-            .max(ext.scratch_alignment);
+        let (clas_implicit_bytes, blas_implicit_bytes, scratch_bytes) =
+            compute_slot_build_sizes(d, cp, cc, cv, ext.scratch_alignment);
 
         let gpu_buf = |name: &str, bytes: u64, usage: BufferUsage, loc: MemoryLocation| {
             GpuBuffer::new(
@@ -130,13 +128,13 @@ impl DeformedSlotBuffers {
         )?;
         let inst_infos = gpu_buf(
             "DeformInstInfos",
-            (cc * size_of::<Instantiate>()) as u64,
+            (cc * INSTANTIATE_CLUSTER_INFO_BYTES) as u64,
             rw_as,
             MemoryLocation::GpuOnly,
         )?;
         let blas_infos = gpu_buf(
             "DeformBlasInfos",
-            (cp * size_of::<Bottom>()) as u64,
+            (cp * CLUSTERS_BOTTOM_LEVEL_INFO_BYTES) as u64,
             rw_as,
             MemoryLocation::GpuOnly,
         )?;
@@ -182,30 +180,13 @@ impl DeformedSlotBuffers {
             as_store,
             MemoryLocation::GpuOnly,
         )?;
-        let mut slot_desc = gpu_buf(
+        let slot_desc = gpu_buf(
             "DeformSlotDesc",
             size_of::<DeformSlotDesc>() as u64,
             BufferUsage::STORAGE_BUFFER,
             MemoryLocation::CpuToGpu,
         )?;
-        let desc = DeformSlotDesc {
-            pose_headers_bda: pose_headers.device_address,
-            deform_blas_table_bda: deform_blas_table.device_address,
-            tasks_bda: tasks.device_address,
-            cluster_meta_bda: cluster_meta.device_address,
-            inst_infos_bda: inst_infos.device_address,
-            blas_infos_bda: blas_infos.device_address,
-            blas_slots_bda: blas_slots.device_address,
-            tmp_clas_addrs_bda: tmp_clas_addrs.device_address,
-            deformed_verts_bda: deformed_verts.device_address,
-            counters_bda: counters.device_address,
-            max_inst_clusters: cc as u32,
-            max_deformed_verts: cv as u32,
-            max_poses: cp as u32,
-            _pad0: 0,
-        };
-        slot_desc.write_mapped(0, bytemuck::bytes_of(&desc))?;
-        Ok(Self {
+        let mut out = Self {
             cap_poses: cp,
             cap_clusters: cc,
             cap_verts: cv,
@@ -228,7 +209,29 @@ impl DeformedSlotBuffers {
             blas_implicit_bytes,
             scratch,
             scratch_bytes,
-        })
+        };
+        out.write_slot_desc()?;
+        Ok(out)
+    }
+
+    fn write_slot_desc(&mut self) -> Result<()> {
+        let desc = DeformSlotDesc {
+            pose_headers_bda: self.pose_headers.device_address,
+            deform_blas_table_bda: self.deform_blas_table.device_address,
+            tasks_bda: self.tasks.device_address,
+            cluster_meta_bda: self.cluster_meta.device_address,
+            inst_infos_bda: self.inst_infos.device_address,
+            blas_infos_bda: self.blas_infos.device_address,
+            blas_slots_bda: self.blas_slots.device_address,
+            tmp_clas_addrs_bda: self.tmp_clas_addrs.device_address,
+            deformed_verts_bda: self.deformed_verts.device_address,
+            counters_bda: self.counters.device_address,
+            max_inst_clusters: self.cap_clusters as u32,
+            max_deformed_verts: self.cap_verts as u32,
+            max_poses: self.cap_poses as u32,
+            _pad0: 0,
+        };
+        self.slot_desc.write_mapped(0, bytemuck::bytes_of(&desc))
     }
 
     pub(super) fn declare(

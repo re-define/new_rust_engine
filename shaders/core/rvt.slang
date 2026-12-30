@@ -118,7 +118,7 @@ bool rvtResolvePhysicalUv(
     return true;
 }
 
-RvtSurfaceSample rvtSampleSurface<let EMIT_FEEDBACK:bool>(
+RvtSurfaceSample rvtSampleSurface<let EMIT_FEEDBACK:bool, let COLOR_ONLY:bool = false>(
     GpuCamera cam,
     GpuVisFrameDesc vf,
     GpuWorldSurfaceParams ws,
@@ -160,21 +160,27 @@ RvtSurfaceSample rvtSampleSurface<let EMIT_FEEDBACK:bool>(
     float2 phys_ddx = ddx_uv * res_dim * inv_atlas;
     float2 phys_ddy = ddy_uv * res_dim * inv_atlas;
     float max_grad = 3.5 * inv_atlas;
-    float lx = length(phys_ddx);
-    if (lx > max_grad) phys_ddx *= (max_grad / lx);
-    float ly = length(phys_ddy);
-    if (ly > max_grad) phys_ddy *= (max_grad / ly);
+    float max_grad2 = max_grad * max_grad;
+    float lx2 = dot(phys_ddx, phys_ddx);
+    if (lx2 > max_grad2) phys_ddx *= (max_grad * rsqrt(lx2));
+    float ly2 = dot(phys_ddy, phys_ddy);
+    if (ly2 > max_grad2) phys_ddy *= (max_grad * rsqrt(ly2));
 
     float4 col_srgb = gTextures[vol.atlas_slots_flags.x].SampleGrad(
         gSamplers[2], phys_uv, phys_ddx, phys_ddy
     );
     if (col_srgb.a < 0.25) return o;
-    float4 nrm_rm = gTextures[vol.atlas_slots_flags.y].SampleGrad(
-        gSamplers[2], phys_uv, phys_ddx, phys_ddy
-    );
     o.paletteMask = saturate((col_srgb.a * 255.0 - 128.0) * (1.0 / 127.0));
     o.coatCoverage = o.paletteMask * saturate(ws.coat_altitude.z);
     float3 dry = gradeGroundPalette(srgbToLinear(col_srgb.rgb), o.paletteMask * saturate(ws.palette_weight), ws);
+    if (COLOR_ONLY) {
+        o.albedo = lerp(dry, ws.coat_tint_rough.rgb, 0.94 * o.coatCoverage);
+        o.valid = true;
+        return o;
+    }
+    float4 nrm_rm = gTextures[vol.atlas_slots_flags.y].SampleGrad(
+        gSamplers[2], phys_uv, phys_ddx, phys_ddy
+    );
     float4 surface = coatPaletteSurface(float4(dry, nrm_rm.z), o.coatCoverage, ws);
     o.albedo = surface.rgb;
     o.normal = octDecode(nrm_rm.xy * 2.0 - 1.0);

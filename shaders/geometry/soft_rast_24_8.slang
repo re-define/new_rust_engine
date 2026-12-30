@@ -59,13 +59,33 @@ void rasterizeTri24_8<let AUDIT : bool>(
         e1.x * r2.y - e1.y * r2.x,
         e2.x * r0.y - e2.y * r0.x
     ) + bias;
+    int span_x = max_x - min_x;
+    int span_y = max_y - min_y;
+
+    // 1x1 micro-triangle fast path (most common case in Nanite SW raster!):
+    // Reject subpixel misses BEFORE `rcp(abs(area))`, `dz`, and loop setup!
+    if (span_x == 0 && span_y == 0) {
+        if (all(row >= 0.0)) {
+            float inv_area = rcp(abs(area));
+            float2 dz = (float2(z0, z1) - z2) * inv_area;
+            float depth = z2 + fma(row.x, dz.x, row.y * dz.y);
+            if (depth > 0.0 && depth <= 1.0 && hlodCovers(hlod, uint2(min_x, min_y))) {
+                bool rejected = submitVisibility<AUDIT>(vis64, uint(min_y) * scr_w + uint(min_x), packVis64(depth, vis_id));
+                if (AUDIT) {
+                    ++covered;
+                    lost += uint(rejected);
+                }
+            }
+        }
+        return;
+    }
+
     float3 dx = -float3(e0.y, e1.y, e2.y);
     float3 dy =  float3(e0.x, e1.x, e2.x);
     float inv_area = rcp(abs(area));
     float2 dz = (float2(z0, z1) - z2) * inv_area;
-    int span_x = max_x - min_x;
 
-    if (span_x > 4) {
+    if (span_x > 4 && span_y >= 2) {
         // UE `RasterizeTri_Scanline`: skip empty bounding-box pixels on wide/diagonal slivers!
         float3 inv_dx = float3(
             (dx.x != 0.0) ? rcp(dx.x) : 0.0,

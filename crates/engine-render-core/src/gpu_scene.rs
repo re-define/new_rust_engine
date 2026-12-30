@@ -6,9 +6,9 @@ use crate::snapshot::{
     FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart, GpuCamera, GpuDrawInstance, GpuFeedbackPacket,
     GpuInstancePatch, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuVertex, GpuVisFrameDesc,
     GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_MOTION_INVALID,
-    INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_BACKFACE_CULLABLE, MESH_FLAG_INDEX_U16, PREV_MODEL_NONE,
-    RenderSnapshot, encode_material_gpu, mat4_to_rows3, pack_oct_normal_snorm16x2,
-    pack_skin_vertex, pack_unorm8x4,
+    INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_BACKFACE_CULLABLE, MESH_FLAG_INDEX_U16,
+    MaterialTextureSlots, PREV_MODEL_NONE, RenderSnapshot, encode_material_gpu, mat4_to_rows3,
+    pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
 };
 use crate::virtual_texture::VirtualTextureSystem;
 use anyhow::Result;
@@ -201,6 +201,9 @@ pub struct GpuWorldScene {
     pub active_skeletal_foliage_count: u32,
     pub active_light_count: u32,
     pub light_load: [u32; 2],
+    /// Tracks whether the lamp list prefix `[0 .. 55_296 * 17)` of `shared.world_light_grid`
+    /// may contain non-zero entries and requires a full clear before clearing only revisions.
+    pub world_light_list_dirty: std::sync::atomic::AtomicBool,
     pub dirty_patch_count: u32,
     pub max_scene_bvh_depth: u32,
     pub dag_assets_baked: u32,

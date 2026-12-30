@@ -47,6 +47,11 @@ pub struct RayInstance {
 const _: () =
     assert!(size_of::<RayInstance>() == size_of::<vk::AccelerationStructureInstanceKHR>());
 
+/// Opaque refit-source handle encapsulating `VkAccelerationStructureKHR` for callers
+/// outside `engine-rhi-vulkan`.
+#[derive(Clone, Copy)]
+pub struct TlasRefitHandle(vk::AccelerationStructureKHR);
+
 pub struct RayTopLevel {
     storage: GpuBuffer,
     scratch: GpuBuffer,
@@ -91,7 +96,7 @@ impl RayTopLevel {
             khr.accel.get_acceleration_structure_build_sizes(
                 vk::AccelerationStructureBuildTypeKHR::DEVICE,
                 &top_info_with_mode(&geometry, vk::BuildAccelerationStructureModeKHR::BUILD),
-                &[capacity as u32],
+                Some(&[capacity as u32]),
                 &mut sizes,
             )
         };
@@ -160,7 +165,7 @@ impl RayTopLevel {
         slot: &mut Option<Self>,
         instances_bda: u64,
         count: u32,
-        refit_from: Option<(vk::AccelerationStructureKHR, u32)>,
+        refit_from: Option<(TlasRefitHandle, u32)>,
         retire_tl: u64,
         deletions: &DeferredDeletionQueue,
     ) -> Result<(AccelerationBuild, bool)> {
@@ -170,7 +175,7 @@ impl RayTopLevel {
         }
         let s = slot.as_mut().unwrap();
         let (src, update) = match refit_from {
-            Some((src_handle, src_count))
+            Some((TlasRefitHandle(src_handle), src_count))
                 if count > 0
                     && src_count == count
                     && src_handle != vk::AccelerationStructureKHR::null() =>
@@ -197,8 +202,8 @@ impl RayTopLevel {
     }
 
     #[inline]
-    pub fn refit_source(&self) -> Option<(vk::AccelerationStructureKHR, u32)> {
-        self.built_count.map(|c| (self.handle, c))
+    pub fn refit_source(&self) -> Option<(TlasRefitHandle, u32)> {
+        self.built_count.map(|c| (TlasRefitHandle(self.handle), c))
     }
 }
 

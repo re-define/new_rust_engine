@@ -70,121 +70,122 @@ impl VsmShadowState {
         let scene = env.gpu_scene;
         let rhi = Arc::clone(&scene.shared.rhi);
         scene.viewport.features.get_or_init_with_retire(
-            || {
-                let buf = |name, size, usage| {
-                    scene.create_buffer(
-                        MemoryClass::Shadow,
-                        name,
-                        size,
-                        usage,
-                        MemoryLocation::GpuOnly,
-                    )
-                };
-                let storage = BufferUsage::STORAGE_BUFFER;
-                let storage_dst = storage | BufferUsage::TRANSFER_DST;
-                let page_texels = u64::from(VSM_PAGE_TEXELS);
-                let depth_buf = buf(
-                    "VsmStaticDynamicDepth",
-                    2 * VSM_POOL_CAPACITY * page_texels * page_texels * 4,
-                    storage,
-                )?;
-                let tags_buf = buf(
-                    "VsmPersistentTags256",
-                    VSM_POOL_CAPACITY * (16 + 8),
-                    storage_dst,
-                )?;
-                // Allocation overwrites the entire page table and all 30 footprint words.
-                let mapping_buf = buf(
-                    "VsmMapping320",
-                    (VSM_TOTAL_PAGES + VSM_FOOTPRINT_WORDS) * 4,
-                    storage,
-                )?;
-                let dirty_buf = buf("VsmDirtyList256", VSM_POOL_CAPACITY * 8, storage)?;
-                let args_buf = buf(
-                    "VsmDispatchArgs",
-                    16,
-                    storage | BufferUsage::INDIRECT_BUFFER,
-                )?;
-                let wanted_buf = buf(
-                    "VsmWanted",
-                    VSM_MASK_BYTES
-                        + u64::from(engine_render_core::layout::FAR_RECEIVER_SIDE).pow(2) / 8,
-                    storage_dst,
-                )?;
-                let dynamic_mask_buf = buf(
-                    "VsmCasterState",
-                    VSM_MASK_BYTES + VSM_TOTAL_PAGES * 8,
-                    storage_dst,
-                )?;
-                let shadow_map_far = scene.create_image_2d(
-                    MemoryClass::Shadow,
-                    "ShadowMap_Far",
-                    engine_render_core::layout::FAR_SHADOW_RES,
-                    engine_render_core::layout::FAR_SHADOW_RES,
-                    Format::D32Sfloat,
-                    ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
-                    ImageAspect::DEPTH,
-                    1,
-                )?;
-                let vsm_pool = scene.create_image_2d(
-                    MemoryClass::Shadow,
-                    "VsmPhysicalPool_DualSlice_2048x4096",
-                    VSM_POOL_TILES_X * VSM_PAGE_TEXELS,
-                    2 * (VSM_POOL_CAPACITY as u32 / VSM_POOL_TILES_X) * VSM_PAGE_TEXELS,
-                    Format::R32Sfloat,
-                    ImageUsage::SAMPLED | ImageUsage::STORAGE,
-                    ImageAspect::COLOR,
-                    1,
-                )?;
-
-                scene.immediate_submit(|enc| {
-                    enc.fill_buffer(tags_buf.handle, 0, WHOLE_SIZE, 0);
-                    enc.pipeline_barrier(&BarrierPlan {
-                        image_barriers: vec![ImageBarrierDesc {
-                            image: vsm_pool.handle,
-                            aspect: ImageAspect::COLOR,
-                            base_mip: 0,
-                            mip_count: 1,
-                            base_layer: 0,
-                            layer_count: 1,
-                            src_stage: StageFlags::TOP_OF_PIPE,
-                            src_access: AccessFlags::NONE,
-                            dst_stage: StageFlags::COMPUTE_SHADER,
-                            dst_access: AccessFlags::SHADER_SAMPLED_READ,
-                            old_layout: ImageLayout::Undefined,
-                            new_layout: ImageLayout::ShaderReadOnlyOptimal,
-                        }],
-                        ..Default::default()
-                    });
-                })?;
-
-                let vsm_pool_s =
-                    scene.register_sampled_image(&vsm_pool, ImageLayout::ShaderReadOnlyOptimal);
-                let vsm_pool_u = scene.register_storage_image(&vsm_pool);
-                let shadow_map_far_s = scene
-                    .register_sampled_image(&shadow_map_far, ImageLayout::DepthReadOnlyOptimal);
-
-                Ok(Self {
-                    depth_buf,
-                    tags_buf,
-                    mapping_buf,
-                    dirty_buf,
-                    args_buf,
-                    wanted_buf,
-                    dynamic_mask_buf,
-                    vsm_pool,
-                    shadow_map_far,
-                    vsm_pool_s,
-                    vsm_pool_u,
-                    shadow_map_far_s,
-                })
-            },
+            || Self::create(scene),
             move |vsm, retire_tl| {
                 rhi.retire_sampled_image(vsm.vsm_pool_s, retire_tl);
                 rhi.retire_storage_image(vsm.vsm_pool_u, retire_tl);
                 rhi.retire_sampled_image(vsm.shadow_map_far_s, retire_tl);
             },
         )
+    }
+
+    fn create(scene: &GpuSceneCache) -> Result<Self> {
+        let buf = |name, size, usage| {
+            scene.create_buffer(
+                MemoryClass::Shadow,
+                name,
+                size,
+                usage,
+                MemoryLocation::GpuOnly,
+            )
+        };
+        let storage = BufferUsage::STORAGE_BUFFER;
+        let storage_dst = storage | BufferUsage::TRANSFER_DST;
+        let page_texels = u64::from(VSM_PAGE_TEXELS);
+        let depth_buf = buf(
+            "VsmStaticDynamicDepth",
+            2 * VSM_POOL_CAPACITY * page_texels * page_texels * 4,
+            storage,
+        )?;
+        let tags_buf = buf(
+            "VsmPersistentTags256",
+            VSM_POOL_CAPACITY * (16 + 8),
+            storage_dst,
+        )?;
+        // Allocation overwrites the entire page table and all 30 footprint words.
+        let mapping_buf = buf(
+            "VsmMapping320",
+            (VSM_TOTAL_PAGES + VSM_FOOTPRINT_WORDS) * 4,
+            storage,
+        )?;
+        let dirty_buf = buf("VsmDirtyList256", VSM_POOL_CAPACITY * 8, storage)?;
+        let args_buf = buf(
+            "VsmDispatchArgs",
+            16,
+            storage | BufferUsage::INDIRECT_BUFFER,
+        )?;
+        let wanted_buf = buf(
+            "VsmWanted",
+            VSM_MASK_BYTES + u64::from(engine_render_core::layout::FAR_RECEIVER_SIDE).pow(2) / 8,
+            storage_dst,
+        )?;
+        let dynamic_mask_buf = buf(
+            "VsmCasterState",
+            VSM_MASK_BYTES + VSM_TOTAL_PAGES * 8,
+            storage_dst,
+        )?;
+        let shadow_map_far = scene.create_image_2d(
+            MemoryClass::Shadow,
+            "ShadowMap_Far",
+            engine_render_core::layout::FAR_SHADOW_RES,
+            engine_render_core::layout::FAR_SHADOW_RES,
+            Format::D32Sfloat,
+            ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
+            ImageAspect::DEPTH,
+            1,
+        )?;
+        let vsm_pool = scene.create_image_2d(
+            MemoryClass::Shadow,
+            "VsmPhysicalPool_DualSlice_2048x4096",
+            VSM_POOL_TILES_X * VSM_PAGE_TEXELS,
+            2 * (VSM_POOL_CAPACITY as u32 / VSM_POOL_TILES_X) * VSM_PAGE_TEXELS,
+            Format::R32Sfloat,
+            ImageUsage::SAMPLED | ImageUsage::STORAGE,
+            ImageAspect::COLOR,
+            1,
+        )?;
+
+        scene.immediate_submit(|enc| {
+            enc.fill_buffer(tags_buf.handle, 0, WHOLE_SIZE, 0);
+            enc.pipeline_barrier(&BarrierPlan {
+                image_barriers: vec![ImageBarrierDesc {
+                    image: vsm_pool.handle,
+                    aspect: ImageAspect::COLOR,
+                    base_mip: 0,
+                    mip_count: 1,
+                    base_layer: 0,
+                    layer_count: 1,
+                    src_stage: StageFlags::TOP_OF_PIPE,
+                    src_access: AccessFlags::NONE,
+                    dst_stage: StageFlags::COMPUTE_SHADER,
+                    dst_access: AccessFlags::SHADER_SAMPLED_READ,
+                    old_layout: ImageLayout::Undefined,
+                    new_layout: ImageLayout::ShaderReadOnlyOptimal,
+                }],
+                ..Default::default()
+            });
+        })?;
+
+        let vsm_pool_s =
+            scene.register_sampled_image(&vsm_pool, ImageLayout::ShaderReadOnlyOptimal);
+        let vsm_pool_u = scene.register_storage_image(&vsm_pool);
+        let shadow_map_far_s =
+            scene.register_sampled_image(&shadow_map_far, ImageLayout::DepthReadOnlyOptimal);
+
+        Ok(Self {
+            depth_buf,
+            tags_buf,
+            mapping_buf,
+            dirty_buf,
+            args_buf,
+            wanted_buf,
+            dynamic_mask_buf,
+            vsm_pool,
+            shadow_map_far,
+            vsm_pool_s,
+            vsm_pool_u,
+            shadow_map_far_s,
+        })
     }
 }
 

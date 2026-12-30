@@ -96,6 +96,12 @@ ShadowDepthOut fs_main(BrickShadowIn inp) {
 
 [shader("fragment")]
 void fs_vsm(BrickShadowIn inp) {
+    uint index;
+    if (!vsmResolveDirtyTexel(raster, inp.rev_occ_bounds.w, uint2(inp.fragCoord.xy), index)) return;
+    // `traceBrick` returns `min(fragCoord.z, hit_depth)` (Reverse-Z: always <= front face `fragCoord.z`).
+    // Skip the entire 12-step voxel DDA when the VSM physical texel already holds a closer occluder!
+    uint max_key = vsmDepthKey(raster, inp.fragCoord.z);
+    if (((uint*)raster.depth)[index] >= max_key) return;
     float depth = traceBrick(inp);
-    writeVsmDepth(raster, inp.rev_occ_bounds.w, uint2(inp.fragCoord.xy), depth);
+    writeVsmDepthAt(raster, index, depth);
 }

@@ -2,15 +2,11 @@
 use super::*;
 use engine_assets::TextureAsset;
 
-#[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn unresolved_cutout_retains_area_for_direct_and_paged_images() -> Result<()> {
-    let (mut e, cam, phase) = fixture(RenderOptions {
-        indirect: IndirectMode::Ibl,
-        reflections: SurfaceMode::Off,
-        shadow: ShadowMode::Vsm,
-        ..Default::default()
-    })?;
+pub(super) fn check_unresolved_cutout(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+) -> Result<Vec<engine_core::EntityId>> {
     e.render_config.capture_visibility = true;
     let assets = e.assets.clone();
     let mut plane = primitives::unit_cube();
@@ -22,8 +18,8 @@ fn unresolved_cutout_retains_area_for_direct_and_paged_images() -> Result<()> {
     }
     let mesh = assets.insert_named("filter/plane", plane);
     let mat = assets.insert_named("filter/cutout", MaterialAsset::default());
-    spawn_traditional(
-        &mut e,
+    let id = spawn_traditional(
+        e,
         EntitySpawnDesc {
             mesh: mesh.id,
             material: mat.id,
@@ -76,29 +72,25 @@ fn unresolved_cutout_retains_area_for_direct_and_paged_images() -> Result<()> {
             .count();
         assert_eq!(changed, 0, "static visibility changed");
     }
-    Ok(())
+    Ok(vec![id])
 }
 
-#[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn hot_material_edits_match_interpreted_pixels_and_release_the_program() -> Result<()> {
+pub(super) fn check_hot_material_edits(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+) -> Result<Vec<engine_core::EntityId>> {
     use engine_assets::{
         MaterialGraph,
         material_graph::{Input, Node},
     };
     use engine_render_core::layout::MATERIAL_PBR_EXTENDED;
-    let (mut e, cam, phase) = fixture(RenderOptions {
-        indirect: IndirectMode::Ibl,
-        reflections: SurfaceMode::Off,
-        shadow: ShadowMode::Vsm,
-        ..Default::default()
-    })?;
     let assets = e.assets.clone();
     e.render_config.geometry.raster_audit = true;
     let cube = assets.insert_named("filter/swatch", primitives::unit_cube());
     let mat = assets.insert_named("filter/material", MaterialAsset::default());
-    spawn_traditional(
-        &mut e,
+    let id = spawn_traditional(
+        e,
         EntitySpawnDesc {
             mesh: cube.id,
             material: mat.id,
@@ -187,33 +179,29 @@ fn hot_material_edits_match_interpreted_pixels_and_release_the_program() -> Resu
     assert_eq!((m, k, j), (n + 1, n, n));
     assert!((0..3).all(|c| (reference[c] - r[c]).abs() < 3. && (again[c] - r[c]).abs() < 3.));
     assert!(r[0] > g[0] + 8. && g[1] > r[1] + 8.);
-    Ok(())
+    Ok(vec![id])
 }
 
-#[test]
-#[ignore = "requires Vulkan hardware ray tracing"]
-fn offscreen_non_casters_select_the_required_probe_material_path() -> Result<()> {
-    use engine_render_core::RayAccelBackend;
-    for backend in [RayAccelBackend::Auto, RayAccelBackend::StandardKhr] {
-        check_probe_material(backend)?;
-    }
-    Ok(())
-}
-
-fn check_probe_material(backend: engine_render_core::RayAccelBackend) -> Result<()> {
+pub(super) fn check_probe_material_on(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    backend: engine_render_core::RayAccelBackend,
+) -> Result<()> {
     use engine_assets::{
         MaterialGraph,
         material_graph::{Input, Node},
     };
     use engine_render_core::{RadianceMode, SecondaryRays};
-    let (mut e, cam, validation) = ray_fixture::isolated(RenderOptions {
+    e.render_config.options = RenderOptions {
         ray_backend: backend,
         rays: SecondaryRays::Hardware,
         indirect: IndirectMode::Gi12,
         radiance_cache: RadianceMode::Off,
         reflections: SurfaceMode::Off,
+        particles: ParticleMode::Off,
+        pcg: PcgMode::Off,
         ..Default::default()
-    })?;
+    };
     let assets = e.assets.clone();
     let matte = assets.insert_named(
         "filter/receiver",
@@ -225,8 +213,10 @@ fn check_probe_material(backend: engine_render_core::RayAccelBackend) -> Result<
         },
     );
     let emitter = assets.insert_named("filter/emitter", MaterialAsset::default());
-    panel(&mut e, &cam, matte.id, 3., 10.)?;
-    panel(&mut e, &cam, emitter.id, -2., 45.)?;
+    let mut spawned = vec![
+        panel(e, cam, matte.id, 3., 10.)?,
+        panel(e, cam, emitter.id, -2., 45.)?,
+    ];
 
     let sample = |e: &mut EngineRuntime, m, fixed| -> Result<[f32; 3]> {
         assets.insert_with_id(emitter.id, m);
@@ -243,7 +233,7 @@ fn check_probe_material(backend: engine_render_core::RayAccelBackend) -> Result<
         emissive: [6., 0., 0.],
         ..Default::default()
     };
-    let fixed = sample(&mut e, red.clone(), true)?;
+    let fixed = sample(e, red.clone(), true)?;
     let program = MaterialGraph {
         nodes: vec![Node::Input(Input::Parameter)],
         emission: Some(0),
@@ -251,7 +241,7 @@ fn check_probe_material(backend: engine_render_core::RayAccelBackend) -> Result<
     }
     .compile()?;
     let interpreted = sample(
-        &mut e,
+        e,
         MaterialAsset {
             emissive: [0.; 3],
             parameter: [6., 0., 0., 1.],
@@ -261,7 +251,7 @@ fn check_probe_material(backend: engine_render_core::RayAccelBackend) -> Result<
         false,
     )?;
     let cutout = sample(
-        &mut e,
+        e,
         MaterialAsset {
             base_color: [0.01, 0.01, 0.01, 0.],
             alpha_cutoff: 0.5,
@@ -269,13 +259,14 @@ fn check_probe_material(backend: engine_render_core::RayAccelBackend) -> Result<
         },
         false,
     )?;
-    let rebound = sample(&mut e, red, true)?;
+    let rebound = sample(e, red, true)?;
     println!(
         "Hidden panel fixed {fixed:?}, interpreted {interpreted:?}, cutout {cutout:?}, rebound {rebound:?}"
     );
     assert!((fixed[0] - interpreted[0]).abs() < 8. && (fixed[0] - rebound[0]).abs() < 8.);
     assert!(fixed[0] > cutout[0] + 15.);
-    e.flush_gpu()?;
-    drop(e);
-    validation.finish()
+    for id in spawned.drain(..) {
+        e.world.despawn(id);
+    }
+    Ok(())
 }

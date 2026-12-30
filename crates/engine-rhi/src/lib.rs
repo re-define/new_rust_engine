@@ -29,14 +29,14 @@ pub use encoder::{
 pub use handles::{
     BufferHandle, CommandBufferHandle, DescriptorSetHandle, DeviceSize, ImageHandle,
     ImageViewHandle, PipelineHandle, PipelineLayoutHandle, REMAINING_ARRAY_LAYERS,
-    REMAINING_MIP_LEVELS, SamplerHandle, WHOLE_SIZE,
+    REMAINING_MIP_LEVELS, WHOLE_SIZE,
 };
 pub use pipeline::{
     BlendFactor, BlendOp, ColorBlendAttachment, ColorWriteMask, CompareOp, ComputePipelineDesc,
     CullMode, FrontFace, GraphicsPipelineDesc, GraphicsShaderStages, PolygonMode, RasterSource,
     RhiPipelineBuilder, SampleCount, SpecializationEntry, SpecializationValue,
 };
-pub use surface::{AcquireStatus, PresentMode, SurfaceColorSpace, SwapchainConfig};
+pub use surface::{AcquireStatus, PresentMode, PresentPacing, SurfaceColorSpace, SwapchainConfig};
 pub use types::{
     AccessFlags, BufferCopy, BufferImageCopy, BufferUsage, ClearColorValue, ClearDepthStencilValue,
     ClearValue, Extent2D, Extent3D, Format, GeometryInstanceFlags, ImageAspect, ImageLayout,

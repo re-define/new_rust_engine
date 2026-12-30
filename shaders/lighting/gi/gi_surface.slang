@@ -25,6 +25,7 @@ bool screenSurface(GpuCamera cam,float3 p,float3 dir,out Surface s,out float3 li
     light=screenDirect(cam,px);
     return true;
 }
+#ifndef GI_DECODE_ONLY
 #include "raytracing/screen_depth_trace.slang"
 
 // The gather rejects uncertain silhouettes and foliage before consulting
@@ -42,6 +43,7 @@ bool screenRay(GpuCamera cam,float3 origin,float3 dir,float extent,out Surface s
     float unusedFree;
     return screenRay(cam,origin,dir,extent,s,light,unusedFree);
 }
+#endif
 
 #ifdef USE_RAY_QUERY
 bool decodeHit(GpuCamera cam,RayHit hit,float3 origin,float3 dir,

@@ -1,11 +1,12 @@
 //! Runtime Virtual Texture GPU Tile Baker (`RvtBakeStage`).
 //!
 //! Zero-overhead when no RVT tiles are pending bake (`is_enabled == false`).
-//! Each volume has a separate bake budget. For each scheduled tile:
-//! 1. `RvtRasterTile{i}` (`GraphicsSecondary`): top-down orthographic rasterization of all
-//!    overlapping `MAT_FLAG_RVT_WRITER` meshes into the shared `136×136` scratch MRT.
-//! 2. `RvtFinalizeTile{i}` (`Compute`): composites world-space `GpuRvtStamp` overlays
-//!    (footprints, decals, tracks, sculpts) and writes directly into the persistent physical atlases.
+//! Batches up to 32 tiles (`8×4` grid on the `1088×544` shared scratch MRT) into:
+//! 1. `RvtRasterTiles` (`GraphicsSecondary`): 1 DynamicRendering pass clearing the active grid
+//!    once and setting per-tile viewport/scissor rects for all overlapping `MAT_FLAG_RVT_WRITER`
+//!    meshes (replacing up to 32 separate render passes & MRT layout transitions).
+//! 2. `RvtFinalizeTiles` (`Compute`): 1 `[17, 17, batch_len]` dispatch compositing world-space
+//!    `GpuRvtStamp` overlays (only on CPU-culled overlapping tiles) into persistent physical atlases.
 
 use crate::pipelines::{RVT_COLOR_FORMATS, RvtPipelines, shaders};
 use anyhow::Result;
@@ -37,34 +38,15 @@ assert_push_abi!(RvtRasterPush =>
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-struct RvtFinalizePush {
+struct RvtFinalizeBatchPush {
     stamps_bda: u64,
-    tile_bounds: [f32; 4],
+    jobs_bda: u64,
     scratch_color_slot: u32,
     scratch_normal_slot: u32,
     scratch_height_slot: u32,
-    dst_color_u: u32,
-    dst_normal_u: u32,
-    dst_height_u: u32,
-    phys_origin_x: u32,
-    phys_origin_y: u32,
-    stamp_count: u32,
-    volume_bit: u32,
+    job_offset: u32,
 }
-assert_push_abi!(RvtFinalizePush => shaders::RVT_FINALIZE_COMP_PUSH_BYTES);
-
-// Keep existing profiler keys for the base budget. Explicitly group extra
-// tiles from other volumes and dirty-page bursts instead of attributing them to tile 7.
-const TILE_LABELS: [(&str, &str); 8] = [
-    ("RvtRasterTile0", "RvtFinalizeTile0"),
-    ("RvtRasterTile1", "RvtFinalizeTile1"),
-    ("RvtRasterTile2", "RvtFinalizeTile2"),
-    ("RvtRasterTile3", "RvtFinalizeTile3"),
-    ("RvtRasterTile4", "RvtFinalizeTile4"),
-    ("RvtRasterTile5", "RvtFinalizeTile5"),
-    ("RvtRasterTile6", "RvtFinalizeTile6"),
-    ("RvtRasterTile7", "RvtFinalizeTile7"),
-];
+assert_push_abi!(RvtFinalizeBatchPush => shaders::RVT_FINALIZE_COMP_PUSH_BYTES);
 
 pub(crate) struct RvtBakeStage;
 
@@ -95,6 +77,7 @@ impl RenderSystem for RvtBakeStage {
         let pipes = RvtPipelines::get(env)?;
         let fb = env.frame_buffers();
         let stamps_buf = rdg.track_buffer(fb.rvt_stamps_buf.handle);
+        let jobs_buf = rdg.track_buffer(scratch.finalize_jobs_buf.handle);
         let mut raster_reads = Vec::with_capacity(10);
         raster_reads.extend(
             [
@@ -122,21 +105,20 @@ impl RenderSystem for RvtBakeStage {
         let scratch_read =
             [sc_col, sc_nrm, sc_hgt].map(|id| RdgImageAccess::all(id, RdgUsage::ShaderSampledRead));
 
-        for (i, bake) in bakes.iter().enumerate() {
-            let min_xz = bake.job.bordered_min_xz;
-            let max_xz = bake.job.bordered_max_xz;
-            let span = [
-                (max_xz[0] - min_xz[0]).max(1e-3) as f32,
-                (max_xz[1] - min_xz[1]).max(1e-3) as f32,
-            ];
-            let (rast_name, fin_name) = TILE_LABELS
-                .get(i)
-                .copied()
-                .unwrap_or(("RvtRasterTileExtra", "RvtFinalizeTileExtra"));
+        for (chunk_idx, chunk) in bakes.chunks(RvtScratchTargets::MAX_BATCH_TILES).enumerate() {
+            let job_offset = (chunk_idx * RvtScratchTargets::MAX_BATCH_TILES) as u32;
+            let count = chunk.len() as u32;
+            let active_cols = count.min(RvtScratchTargets::GRID_COLS);
+            let active_rows = count.div_ceil(RvtScratchTargets::GRID_COLS);
+            let render_extent = Extent2D {
+                width: active_cols * RVT_TILE_PX,
+                height: active_rows * RVT_TILE_PX,
+            };
 
-            let raster = record_raster(env, &pipes, scratch, bake, span)?;
+            // 1. Batched top-down orthographic rasterization into the `8×4` scratch MRT grid.
+            let raster = record_raster_batch(env, &pipes, scratch, chunk, render_extent)?;
             rdg.add_system(
-                rast_name,
+                "RvtRasterTiles",
                 RdgQueue::Graphics,
                 scratch_write.to_vec(),
                 raster_reads.clone(),
@@ -144,24 +126,48 @@ impl RenderSystem for RvtBakeStage {
                 false,
             );
 
-            // 2. Finalize bordered `136×136` tile with dynamic stamps into persistent physical atlases.
+            // 2. Single batched compute dispatch finalizing all tiles in this chunk!
             let mut fin_imgs = Vec::with_capacity(6);
             fin_imgs.extend_from_slice(&scratch_read);
-            scene
-                .world
-                .rvt
-                .track_volume_write_images(bake.volume_idx, rdg, &mut fin_imgs);
-            let fin_bufs = if bake.stamp_count > 0 {
-                vec![(stamps_buf, RdgBufferUsage::ComputeStorageRead)]
-            } else {
-                Vec::new()
+            let mut vol_mask = 0u32;
+            let mut any_stamps = false;
+            for bake in chunk {
+                let bit = 1u32 << bake.volume_idx;
+                if (vol_mask & bit) == 0 {
+                    vol_mask |= bit;
+                    scene
+                        .world
+                        .rvt
+                        .track_volume_write_images(bake.volume_idx, rdg, &mut fin_imgs);
+                }
+                any_stamps |= bake.stamp_count > 0;
+            }
+            let mut fin_bufs = vec![(jobs_buf, RdgBufferUsage::ComputeStorageRead)];
+            if any_stamps {
+                fin_bufs.push((stamps_buf, RdgBufferUsage::ComputeStorageRead));
+            }
+            let fin_pc = RvtFinalizeBatchPush {
+                stamps_bda: if any_stamps {
+                    fb.rvt_stamps_buf.device_address
+                } else {
+                    0
+                },
+                jobs_bda: scratch.finalize_jobs_buf.device_address,
+                scratch_color_slot: scratch.color_sampled_slot,
+                scratch_normal_slot: scratch.normal_sampled_slot,
+                scratch_height_slot: scratch.height_sampled_slot,
+                job_offset,
             };
             rdg.add_system(
-                fin_name,
+                "RvtFinalizeTiles",
                 RdgQueue::Graphics,
                 fin_imgs,
                 fin_bufs,
-                finalize_command(&pipes, scratch, bake, span),
+                GpuCommand::compute(
+                    pipes.rvt_finalize,
+                    &fin_pc,
+                    [RVT_TILE_PX.div_ceil(8), RVT_TILE_PX.div_ceil(8), count],
+                ),
                 false,
             );
         }
@@ -169,81 +175,65 @@ impl RenderSystem for RvtBakeStage {
     }
 }
 
-fn finalize_command(
-    pipes: &RvtPipelines,
-    scratch: &RvtScratchTargets,
-    bake: &RvtScheduledBake,
-    [span_x, span_z]: [f32; 2],
-) -> GpuCommand {
-    let min_xz = bake.job.bordered_min_xz;
-    let fin_pc = RvtFinalizePush {
-        stamps_bda: bake.stamps_bda,
-        tile_bounds: [min_xz[0] as f32, min_xz[1] as f32, span_x, span_z],
-        scratch_color_slot: scratch.color_sampled_slot,
-        scratch_normal_slot: scratch.normal_sampled_slot,
-        scratch_height_slot: scratch.height_sampled_slot,
-        dst_color_u: bake.color_storage_slot,
-        dst_normal_u: bake.normal_storage_slot,
-        dst_height_u: bake.height_storage_slot,
-        phys_origin_x: u32::from(bake.job.phys_tx) * RVT_TILE_PX,
-        phys_origin_y: u32::from(bake.job.phys_ty) * RVT_TILE_PX,
-        stamp_count: bake.stamp_count,
-        volume_bit: 1u32 << bake.volume_idx,
-    };
-    GpuCommand::compute(
-        pipes.rvt_finalize,
-        &fin_pc,
-        [RVT_TILE_PX.div_ceil(8), RVT_TILE_PX.div_ceil(8), 1],
-    )
-}
-
-fn record_raster(
+fn record_raster_batch(
     env: &RenderContext,
     pipes: &RvtPipelines,
     scratch: &RvtScratchTargets,
-    bake: &RvtScheduledBake,
-    [span_x, span_z]: [f32; 2],
+    chunk: &[RvtScheduledBake],
+    render_extent: Extent2D,
 ) -> Result<GpuCommand> {
-    let min_xz = bake.job.bordered_min_xz;
-    let max_xz = bake.job.bordered_max_xz;
-    let extent = Extent2D {
-        width: RVT_TILE_PX,
-        height: RVT_TILE_PX,
-    };
     let vis_frame_bda = env.frame_buffers().vis_frame_buf.device_address;
-    let tile_bounds = [
-        min_xz[0] as f32,
-        min_xz[1] as f32,
-        1.0 / span_x,
-        1.0 / span_z,
-    ];
-    // 1. Top-down orthographic hardware rasterization into shared `136×136` scratch MRT.
-    let rec = env.begin_color_secondary(0, &RVT_COLOR_FORMATS, Format::D32Sfloat, extent)?;
+    let writers = env.gpu_scene.world.rvt.writers();
+    let rec = env.begin_color_secondary(0, &RVT_COLOR_FORMATS, Format::D32Sfloat, render_extent)?;
     rec.bind_graphics_pipeline(pipes.rvt_raster);
-    for w in env.gpu_scene.world.rvt.writers() {
-        let r = f64::from(w.world_radius);
-        if w.world_center_xz[0] + r < min_xz[0]
-            || w.world_center_xz[0] - r > max_xz[0]
-            || w.world_center_xz[1] + r < min_xz[1]
-            || w.world_center_xz[1] - r > max_xz[1]
-        {
-            continue;
+    for (local_i, bake) in chunk.iter().enumerate() {
+        let col = (local_i as u32) % RvtScratchTargets::GRID_COLS;
+        let row = (local_i as u32) / RvtScratchTargets::GRID_COLS;
+        let min_xz = bake.job.bordered_min_xz;
+        let max_xz = bake.job.bordered_max_xz;
+        let span_x = (max_xz[0] - min_xz[0]).max(1e-3) as f32;
+        let span_z = (max_xz[1] - min_xz[1]).max(1e-3) as f32;
+        let tile_bounds = [
+            min_xz[0] as f32,
+            min_xz[1] as f32,
+            1.0 / span_x,
+            1.0 / span_z,
+        ];
+        rec.set_viewport_scissor(Rect2D {
+            offset: Offset2D {
+                x: (col * RVT_TILE_PX) as i32,
+                y: (row * RVT_TILE_PX) as i32,
+            },
+            extent: Extent2D {
+                width: RVT_TILE_PX,
+                height: RVT_TILE_PX,
+            },
+        });
+        for w in writers {
+            let r = f64::from(w.world_radius);
+            if w.world_center_xz[0] + r < min_xz[0]
+                || w.world_center_xz[0] - r > max_xz[0]
+                || w.world_center_xz[1] + r < min_xz[1]
+                || w.world_center_xz[1] - r > max_xz[1]
+            {
+                continue;
+            }
+            let pc = RvtRasterPush {
+                vis_frame_bda,
+                tile_bounds,
+                height_bounds: bake.height_bounds_y,
+                instance_idx: w.instance_slot,
+                pad0: 0,
+            };
+            rec.push_constants(&pc);
+            rec.bind_index_buffer(w.index_buffer, 0, w.index_type);
+            rec.draw_indexed(w.index_count, 1, 0, 0, 0);
         }
-        let pc = RvtRasterPush {
-            vis_frame_bda,
-            tile_bounds,
-            height_bounds: bake.height_bounds_y,
-            instance_idx: w.instance_slot,
-            pad0: 0,
-        };
-        rec.push_constants(&pc);
-        rec.bind_index_buffer(w.index_buffer, 0, w.index_type);
-        rec.draw_indexed(w.index_count, 1, 0, 0, 0);
     }
     let secondary_cmd = rec.finish()?;
 
     Ok(GpuCommand::GraphicsSecondary {
-        rendering: scratch_attachments(scratch, extent),
+        rendering: scratch_attachments(scratch, render_extent),
         secondary_cmds: vec![secondary_cmd],
     })
 }

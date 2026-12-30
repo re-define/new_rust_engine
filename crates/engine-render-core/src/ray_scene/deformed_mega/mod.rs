@@ -14,7 +14,9 @@ pub(crate) use record::{DeformRecordInput, DeformedMegaPool, DeformedRecordOutpu
 use crate::geometry_streaming::GeometryStreamingSystem;
 use bytemuck::{Pod, Zeroable};
 use engine_core::AssetId;
+use engine_gpu_abi::{DAG_MAX_TRIANGLES, DAG_MAX_VERTICES};
 use engine_rhi::PipelineHandle;
+use engine_rhi_vulkan::mega::{ClusterBuildLimits, ClusterOp, ClusterOpMode};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Bit-62 tag in `PersistentRayPool::src_tlas[slot].blas` indicating an indirect deformed pose
@@ -220,10 +222,40 @@ impl WindRequests {
     }
 }
 
+pub(super) fn inst_cluster_limits(clusters: u32, verts: u32) -> ClusterBuildLimits {
+    ClusterBuildLimits::triangle_clusters(
+        ClusterOp::InstantiateTriangleCluster,
+        ClusterOpMode::ImplicitDestinations,
+        clusters,
+        [DAG_MAX_TRIANGLES, DAG_MAX_VERTICES],
+        [
+            clusters.saturating_mul(DAG_MAX_TRIANGLES),
+            verts.max(clusters),
+        ],
+        true,
+    )
+}
+
+pub(super) fn deform_blas_limits(
+    poses: u32,
+    max_per_blas: u32,
+    clusters: u32,
+) -> ClusterBuildLimits {
+    ClusterBuildLimits::bottom_level(
+        ClusterOpMode::ImplicitDestinations,
+        poses,
+        max_per_blas,
+        clusters,
+        true,
+    )
+}
+
 /// Per-frame builder accumulating unique character & wind poses before dispatching ONE batched GPU pass.
+#[derive(Default)]
 pub(crate) struct DeformedFramePlan {
     key_to_slot: HashMap<DeformedPoseKey, u32>,
-    pub(super) jobs: Vec<(DeformedPoseJob, u32)>,
+    pub(super) jobs: Vec<DeformedPoseJob>,
+    pub(super) max_clusters_per_pose: u32,
     pub(super) est_clusters: usize,
     pub(super) est_verts: usize,
     pub(crate) wind_poses: u32,
@@ -243,14 +275,7 @@ pub(crate) struct PoseRequest {
 
 impl DeformedFramePlan {
     pub(crate) fn new() -> Self {
-        Self {
-            key_to_slot: HashMap::new(),
-            jobs: Vec::new(),
-            est_clusters: 0,
-            est_verts: 0,
-            wind_poses: 0,
-            wind_est_tris: 0,
-        }
+        Self::default()
     }
 
     /// Deduplicate & enqueue a pose, returning its `pose_slot` (or `None` if budget reached or asset not ready).
@@ -281,7 +306,7 @@ impl DeformedFramePlan {
         } else {
             info.resident_clusters.max(1) as usize
         };
-        let est_v = est_c * (engine_gpu_abi::DAG_MAX_VERTICES as usize);
+        let est_v = est_c * (DAG_MAX_VERTICES as usize);
         if self.est_clusters + est_c > MAX_DEFORMED_CLUSTERS
             || self.est_verts + est_v > MAX_DEFORMED_VERTS
         {
@@ -296,20 +321,18 @@ impl DeformedFramePlan {
         };
         let slot = self.jobs.len() as u32;
         self.key_to_slot.insert(key, slot);
-        self.jobs.push((
-            DeformedPoseJob {
-                asset_desc_bda: info.asset_desc_bda,
-                pose_slot: slot,
-                skin_offset: req.skin_offset,
-                prev_skin_offset: req.prev_skin_offset,
-                skin_count: req.skin_count,
-                strength: req.strength,
-                error_threshold,
-                min_voxel_error: info.min_voxel_error,
-                _pad0: 0,
-            },
-            est_c as u32,
-        ));
+        self.jobs.push(DeformedPoseJob {
+            asset_desc_bda: info.asset_desc_bda,
+            pose_slot: slot,
+            skin_offset: req.skin_offset,
+            prev_skin_offset: req.prev_skin_offset,
+            skin_count: req.skin_count,
+            strength: req.strength,
+            error_threshold,
+            min_voxel_error: info.min_voxel_error,
+            _pad0: 0,
+        });
+        self.max_clusters_per_pose = self.max_clusters_per_pose.max(est_c as u32);
         self.est_clusters += est_c;
         self.est_verts += est_v;
         if req.is_wind {

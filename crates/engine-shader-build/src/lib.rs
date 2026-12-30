@@ -256,6 +256,7 @@ fn compile_target(t: &ShaderTarget, compiler: &OsStr, shader_dir: &Path, out_dir
         .arg("-I")
         .arg(out_dir)
         .args([
+            "-O2",
             "-target",
             "spirv",
             "-profile",

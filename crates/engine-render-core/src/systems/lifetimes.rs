@@ -104,6 +104,7 @@ pub(super) fn transient_config_hash(
     config.enable_shadows.hash(&mut h);
     config.rdg.enable_async_compute.hash(&mut h);
     config.options.hash_topology(&mut h);
+    config.geometry.hash_topology(&mut h);
     gpu_scene.has_voxel_bricks().hash(&mut h);
     gpu_scene.has_tessellation().hash(&mut h);
     h.finish().max(1)

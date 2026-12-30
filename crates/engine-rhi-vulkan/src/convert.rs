@@ -1,7 +1,7 @@
 //! Zero-overhead conversions between backend-agnostic `engine-rhi` types and `ash::vk` / `gpu-allocator`.
 
 mod barriers;
-pub(crate) use barriers::{BarrierFoldStats, build_vk_barriers, build_vk_barriers_with_stats};
+pub(crate) use barriers::{BarrierFoldStats, build_vk_barriers_into};
 
 use ash::vk::{self, Handle};
 use engine_rhi::*;
@@ -66,7 +66,7 @@ pub(crate) fn from_vk_descriptor_set(h: vk::DescriptorSet) -> DescriptorSetHandl
 }
 
 #[inline]
-pub(crate) fn vk_extent2d(e: Extent2D) -> vk::Extent2D {
+fn vk_extent2d(e: Extent2D) -> vk::Extent2D {
     vk::Extent2D {
         width: e.width,
         height: e.height,
@@ -127,14 +127,12 @@ pub(crate) fn vk_format(f: Format) -> vk::Format {
         Format::Bc5UnormBlock => vk::Format::BC5_UNORM_BLOCK,
         Format::Bc7UnormBlock => vk::Format::BC7_UNORM_BLOCK,
         Format::Bc7SrgbBlock => vk::Format::BC7_SRGB_BLOCK,
-        Format::Custom(raw) => vk::Format::from_raw(raw),
     }
 }
 
 #[inline]
 pub(crate) fn gpu_memory_location(loc: MemoryLocation) -> gpu_allocator::MemoryLocation {
     match loc {
-        MemoryLocation::Unknown => gpu_allocator::MemoryLocation::Unknown,
         MemoryLocation::GpuOnly => gpu_allocator::MemoryLocation::GpuOnly,
         MemoryLocation::CpuToGpu => gpu_allocator::MemoryLocation::CpuToGpu,
         MemoryLocation::GpuToCpu => gpu_allocator::MemoryLocation::GpuToCpu,
@@ -515,6 +513,7 @@ pub(crate) fn vk_present_mode(mode: PresentMode) -> vk::PresentModeKHR {
         PresentMode::Mailbox => vk::PresentModeKHR::MAILBOX,
         PresentMode::Fifo => vk::PresentModeKHR::FIFO,
         PresentMode::FifoRelaxed => vk::PresentModeKHR::FIFO_RELAXED,
+        PresentMode::FifoLatestReady => vk::PresentModeKHR::FIFO_LATEST_READY,
     }
 }
 

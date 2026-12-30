@@ -55,11 +55,11 @@
 
 ### 3.1 窄编码器、零后端设备抽象与数据导向帧提交包（`engine-rhi`）
 - `PushConstants::from_pod` 在编译期限制载荷至 128 字节。批内每个已声明的 Split 事件槽必须设置一次并至少等待一次，后端提交前检查配对。
-- `engine-rhi` 提供 `RhiDevice`、`RhiBuffer`、`RhiImage` 与无头 `MockRhiDevice`；生产端由 `engine_rhi_vulkan::VulkanRhiDevice` 实现 `RhiDevice` 并托管于 `RenderDeviceShared::rhi`，供 `GpuSceneCache` 统一路由能力查询、缓冲/图像创建、Bindless 槽注册与即时命令提交；`engine-render-core/src/{resources,signals,blackboard,reconstruction}.rs` 全部零 `engine_rhi_vulkan` 导入运行。
+- `engine-rhi` 提供 `RhiDevice`、`RhiBuffer`、`RhiImage` 与无头审计桩 `MockResourceAudit`；生产端由 `engine_rhi_vulkan::VulkanRhiDevice` 实现 `RhiDevice` 并托管于 `RenderDeviceShared::rhi`，供 `GpuSceneCache` 统一路由能力查询、缓冲/图像创建、Bindless 槽注册与即时命令提交；`engine-render-core/src/{resources,signals,blackboard,reconstruction}.rs` 全部零 `engine_rhi_vulkan` 导入运行。
 - 上层渲染模块通过 `RenderEncoder`（光栅次级录制）与 `ImmediateEncoder`（单次计算/传输录制）发射命令，所有 Push Constants（含 `ExternalDispatch::fallback_push`）统一通过栈内联 128 B `PushConstants::from_pod(&pc)` 零堆分配传递；`DeviceCapabilities::r11g11b10_storage` 以能力标志向上层暴露 `B10G11R11_UFLOAT` 存储图像支持。
 - **全工作区 100% Push Constant 编译期 ABI 校验（`assert_push_abi!`）**：`engine-shader-build` 直接在工作线程内存中反射每个 SPIR-V 着色器的 `StorageClass::PushConstant` 字节跨度导出 `<SYM>_PUSH_BYTES`，`engine-render-core` 导出 `assert_push_abi!` 宏并在全部 9 个渲染 Crate（`engine-render-core` 与 7 个 `render-*` 包）中覆盖每一条 GPU 派发与光栅 Push 结构体。
 - `engine-rdg` 输出纯数据 `RhiFramePacket`，在入队前必须通过 `RhiFramePacket::prepare_submission()` 四项因果不变量校验（前向批次等待、精确传递规约去重、外部内核合法回退、32 槽 Split-Event 配对、帧尾悬空 `AsyncCompute/Transfer` 强制汇合至最末 `Graphics` 批次）；在 `parallel_record_compute_batches` 折叠连续 Compute/Transfer 为 `ParallelSecondary` 前，必须对每个待折叠 Pass 先调用 `ResourceAuditFrame::audit_pass(queue, pass)` 以消除验证盲区。
-- 多视口同帧录制契约：`RenderFrame::frame_slot` 由调用方按单调 RHI 提交计数 `submission_seq % MAX_FRAMES_IN_FLIGHT` 独立轮转并等待对应 `slot_in_flight_tl[frame_slot]`，禁止以 `frame_id % MAX_FRAMES_IN_FLIGHT` 推导槽位，避免同帧多视口踩踏 `WorkerCommandPools` 与主机映射 `frame_bufs`。
+- 多视口同帧录制契约：`RenderFrame::frame_slot` 与 `RhiExecutor` 均按单调 RHI 提交计数 `submission_seq % MAX_FRAMES_IN_FLIGHT`（`total_submitted % MAX_FRAMES_IN_FLIGHT`）独立轮转并等待对应时间线，禁止以 `frame_id % MAX_FRAMES_IN_FLIGHT` 推导槽位，避免同帧多视口踩踏 `WorkerCommandPools`、主机映射 `frame_bufs` 与 `FrameSlot`。
 
 ### 3.2 去中心化 `RenderSystem`、`BlackboardSlot` 与 `WorldExtractor` 契约（`engine-render-api` / `engine-render-core` / `engine-sim`）
 - 帧间资源由对应视口持有，帧内绑定经 `BlackboardSlot` 声明生产者和消费者。材质注册表允许在 GPU 间接调度表的已有槽位中替换执行器，扩容需同步修改 ABI 和分桶着色器。

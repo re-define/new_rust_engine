@@ -1,14 +1,16 @@
 //! MegaGeometry top-level acceleration structure submission (PTLAS and KHR TLAS fallback).
 
-use crate::ray_scene::dag_blas::DAG_CLOD_TIERS;
-use crate::ray_scene::persistent::FlushInput;
-use crate::ray_scene::{RayScene, RayUpdatePipelines, deformed_mega::DeformedRecordOutput};
+use crate::ray_scene::dag_blas::{DAG_CLOD_TIERS, DagBlasPool};
+use crate::ray_scene::persistent::{FlushInput, RaySurfaceFlags};
+use crate::ray_scene::{
+    KhrTlasSubmit, RayScene, RayUpdatePipelines, deformed_mega::DeformedRecordOutput,
+};
 use crate::{GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgQueue};
 use anyhow::Result;
 use engine_rhi::{BufferHandle, ResourceSiteDesc};
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT, VulkanDevice,
-    mega::{PtlasIndirectCommand, PtlasTopLevel, RayTopLevel},
+    mega::{PTLAS_INDIRECT_COMMAND_BYTES, PtlasTopLevel},
 };
 use std::sync::Arc;
 
@@ -23,6 +25,34 @@ pub(super) struct MegaSubmitInput<'a> {
     pub deletions: &'a DeferredDeletionQueue,
 }
 
+struct PublishedMegaBindings {
+    bindings_bda: u64,
+    bindings_handle: BufferHandle,
+    flags: RaySurfaceFlags,
+}
+
+fn make_flush_input<'a>(
+    dag_blas: &DagBlasPool,
+    rebuilt_aids: &'a [u32],
+    input: &MegaSubmitInput<'_>,
+) -> FlushInput<'a> {
+    let dag_table = dag_blas
+        .table_handle()
+        .map(|h| (dag_blas.table_bda(), h, DAG_CLOD_TIERS));
+    let deform_table = input
+        .deform_out
+        .map(|o| (o.blas_table_bda, o.blas_table_handle));
+    FlushInput {
+        frame_slot: input.frame_slot,
+        pipelines: input.update_pipes,
+        force_rebuild: input.force_rebuild,
+        rebuilt_aids,
+        asset_blas_table: dag_table,
+        deform_blas_table: deform_table,
+        cam_in_origin: input.cam_in_origin,
+    }
+}
+
 impl RayScene {
     fn publish_mega_bindings_and_deps(
         &mut self,
@@ -30,14 +60,10 @@ impl RayScene {
         geom_streaming: &crate::geometry_streaming::GeometryStreamingSystem,
         frame_slot: usize,
         deform_out: Option<&DeformedRecordOutput>,
-        bindings: (u64, BufferHandle, bool, bool),
+        b: PublishedMegaBindings,
         deps: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
     ) -> Result<()> {
-        let (bindings_bda, bindings_handle, needs_coverage, fixed_opaque) = bindings;
-        self.bindings = bindings_bda;
-        self.fixed_opaque = fixed_opaque;
-        self.cutouts = if needs_coverage { bindings_bda } else { 0 };
-        self.reads.push(bindings_handle);
+        self.apply_surface_bindings(b.bindings_bda, b.bindings_handle, b.flags);
         self.reads.extend(geom_streaming.root_bank_handles());
         self.reads.extend(geom_streaming.stream_bank_handles_live());
         if let Some(out) = deform_out {
@@ -68,32 +94,14 @@ impl RayScene {
         rdg: &mut GpuSystemGraph,
         input: MegaSubmitInput<'_>,
     ) -> Result<()> {
-        let dag_table = self
-            .dag_blas
-            .table_handle()
-            .map(|h| (self.dag_blas.table_bda(), h, DAG_CLOD_TIERS));
-        let deform_table = input
-            .deform_out
-            .map(|o| (o.blas_table_bda, o.blas_table_handle));
-
-        let prepared = self.persistent.flush_to_ptlas(
-            d,
-            rdg,
-            FlushInput {
-                frame_slot: input.frame_slot,
-                pipelines: input.update_pipes,
-                force_rebuild: input.force_rebuild,
-                asset_blas_table: dag_table,
-                deform_blas_table: deform_table,
-                cam_in_origin: input.cam_in_origin,
-            },
-        )?;
+        let flush = make_flush_input(&self.dag_blas, &self.rebuilt_aids, &input);
+        let prepared = self.persistent.flush_to_ptlas(d, rdg, flush)?;
         let (build, _did_incremental) = PtlasTopLevel::prepare_indirect_from(
             d,
             &mut self.ptlas,
             prepared.config,
             prepared.cmds_bda,
-            std::mem::size_of::<PtlasIndirectCommand>() as u64,
+            PTLAS_INDIRECT_COMMAND_BYTES as u64,
             prepared.count_bda,
             None,
             prepared.force_rebuild,
@@ -115,12 +123,11 @@ impl RayScene {
             input.geom_streaming,
             input.frame_slot,
             input.deform_out,
-            (
-                prepared.bindings_bda,
-                prepared.bindings_handle,
-                prepared.needs_coverage,
-                prepared.fixed_opaque,
-            ),
+            PublishedMegaBindings {
+                bindings_bda: prepared.bindings_bda,
+                bindings_handle: prepared.bindings_handle,
+                flags: prepared.flags,
+            },
             &mut ptlas_deps,
         )?;
         if let (Some(frame), Some(ptlas)) = (rdg.resources_mut(), &self.ptlas) {
@@ -146,29 +153,8 @@ impl RayScene {
         rdg: &mut GpuSystemGraph,
         input: MegaSubmitInput<'_>,
     ) -> Result<()> {
-        let refit_source = self
-            .last_tlas_slot
-            .and_then(|prev| self.slots[prev].top.as_ref().and_then(|t| t.refit_source()));
-        let dag_table = self
-            .dag_blas
-            .table_handle()
-            .map(|h| (self.dag_blas.table_bda(), h, DAG_CLOD_TIERS));
-        let deform_table = input
-            .deform_out
-            .map(|o| (o.blas_table_bda, o.blas_table_handle));
-
-        let prepared_gpu = self.persistent.flush_to_gpu(
-            d,
-            rdg,
-            FlushInput {
-                frame_slot: input.frame_slot,
-                pipelines: input.update_pipes,
-                force_rebuild: input.force_rebuild,
-                asset_blas_table: dag_table,
-                deform_blas_table: deform_table,
-                cam_in_origin: input.cam_in_origin,
-            },
-        )?;
+        let flush = make_flush_input(&self.dag_blas, &self.rebuilt_aids, &input);
+        let prepared_gpu = self.persistent.flush_to_gpu(d, rdg, flush)?;
         let compact_id = rdg.track_buffer(prepared_gpu.compact_tlas_handle);
         let mut tlas_deps = vec![(compact_id, RdgBufferUsage::AccelerationInput)];
         self.publish_mega_bindings_and_deps(
@@ -176,36 +162,26 @@ impl RayScene {
             input.geom_streaming,
             input.frame_slot,
             input.deform_out,
-            (
-                prepared_gpu.bindings_bda,
-                prepared_gpu.bindings_handle,
-                prepared_gpu.needs_coverage,
-                prepared_gpu.fixed_opaque,
-            ),
+            PublishedMegaBindings {
+                bindings_bda: prepared_gpu.bindings_bda,
+                bindings_handle: prepared_gpu.bindings_handle,
+                flags: prepared_gpu.flags,
+            },
             &mut tlas_deps,
         )?;
-        let retire_tl = input.cur_tl + MAX_FRAMES_IN_FLIGHT as u64;
-        let slot = &mut self.slots[input.frame_slot];
-        let refit = prepared_gpu.can_refit.then_some(refit_source).flatten();
-        let (build, _did_refit) = RayTopLevel::prepare_from_gpu_buffer(
+        self.submit_khr_tlas(
             d,
-            &mut slot.top,
-            prepared_gpu.compact_tlas_bda,
-            prepared_gpu.total_count,
-            refit,
-            retire_tl,
-            input.deletions,
-        )?;
-        rdg.add_system(
-            "MegaGeometryBuildTLAS",
-            RdgQueue::AsyncCompute,
-            vec![],
-            tlas_deps,
-            GpuCommand::acceleration(build),
-            true,
-        );
-        self.tlas = slot.top.as_ref().unwrap().address;
-        self.last_tlas_slot = Some(input.frame_slot);
-        Ok(())
+            rdg,
+            KhrTlasSubmit {
+                pass_name: "MegaGeometryBuildTLAS",
+                frame_slot: input.frame_slot,
+                compact_tlas_bda: prepared_gpu.compact_tlas_bda,
+                total_count: prepared_gpu.total_count,
+                can_refit: prepared_gpu.can_refit,
+                deps: tlas_deps,
+                retire_tl: input.cur_tl + MAX_FRAMES_IN_FLIGHT as u64,
+                deletions: input.deletions,
+            },
+        )
     }
 }

@@ -16,7 +16,7 @@ impl WorldExtractor for Overlay {
 }
 
 #[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
+#[ignore = "requires Vulkan"]
 fn post_hud_composes_shared_art_and_diagnostics_after_debug() -> Result<()> {
     let size = [321, 185];
     let (mut engine, cam, phase) = fixture_sized(

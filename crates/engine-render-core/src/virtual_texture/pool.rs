@@ -7,11 +7,12 @@ use engine_assets::{
     CompressedFormat, CompressedTexture, SVT_TILE_STRIDE, SvtMipDesc, SvtTiledData,
 };
 use engine_rhi::{
-    AccessFlags, BarrierPlan, BufferImageCopy, BufferUsage, Format, ImageAspect, ImageBarrierDesc,
-    ImageHandle, ImageLayout, ImageUsage, StageFlags,
+    AccessFlags, BarrierPlan, BufferImageCopy, BufferUsage, Extent3D, Format, ImageAspect,
+    ImageBarrierDesc, ImageHandle, ImageLayout, ImageUsage, StageFlags,
 };
 use engine_rhi_vulkan::{
-    BindlessHeap, GpuBuffer, GpuImage, MemoryClass, MemoryLocation, VulkanDevice,
+    BindlessHeap, GpuBuffer, GpuImage, MemoryClass, MemoryLocation, StagingImageRegion,
+    StagingRingBuffer, VulkanDevice,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -71,10 +72,7 @@ impl SvtPhysicalPool {
         )?;
         let atlas_slot =
             bindless.register_sampled_image(atlas.view, ImageLayout::ShaderReadOnlyOptimal);
-        let mut free_tiles = Vec::with_capacity(capacity as usize);
-        for t in (0..capacity).rev() {
-            free_tiles.push(t);
-        }
+        let free_tiles: Vec<u32> = (0..capacity).rev().collect();
         Ok(Self {
             atlas,
             atlas_slot,
@@ -123,6 +121,84 @@ impl SvtPhysicalPool {
         self.mip_bias = next_bias(self.mip_bias, visible, self.pinned.len(), self.capacity);
         self.mip_bias
     }
+
+    /// Acquire or reuse a physical slot, copy bordered tile bytes into `staging`, append the
+    /// atlas upload region, and update residency/pinning/LRU state.
+    pub(super) fn stage_tile_slot(
+        &mut self,
+        spec: TileStageSpec,
+        tile_bytes: &[u8],
+        staging: &mut StagingRingBuffer,
+        regions: &mut Vec<StagingImageRegion>,
+    ) -> Result<TileStageOutcome> {
+        let existing = self.resident.get(&spec.key).copied();
+        let Some((phys_tile, evicted_vt)) = existing
+            .map(|p| (p.physical_page, None))
+            .or_else(|| self.alloc_or_evict(spec.oldest_evict_tl))
+        else {
+            return Ok(TileStageOutcome {
+                staged: false,
+                evicted_vt: None,
+            });
+        };
+        let Some(alloc) = staging.allocate_and_write(tile_bytes, 16)? else {
+            if existing.is_none() {
+                self.free_tiles.push(phys_tile);
+            }
+            return Ok(TileStageOutcome {
+                staged: false,
+                evicted_vt,
+            });
+        };
+
+        let atlas_x = ((phys_tile % self.tiles_per_row) * SVT_TILE_STRIDE) as i32;
+        let atlas_y = ((phys_tile / self.tiles_per_row) * SVT_TILE_STRIDE) as i32;
+        regions.push(StagingImageRegion {
+            buffer_offset: alloc.offset,
+            mip_level: 0,
+            dst_offset: [atlas_x, atlas_y, 0],
+            extent: Extent3D {
+                width: SVT_TILE_STRIDE,
+                height: SVT_TILE_STRIDE,
+                depth: 1,
+            },
+        });
+
+        self.resident.insert(
+            spec.key,
+            PageLease {
+                physical_page: phys_tile,
+                last_used_timeline: spec.cur_tl,
+            },
+        );
+        if spec.pin {
+            self.pinned.insert(spec.key);
+        } else {
+            self.lru.touch(
+                spec.key,
+                spec.mip,
+                existing.map(|p| p.last_used_timeline),
+                spec.cur_tl,
+            );
+        }
+        Ok(TileStageOutcome {
+            staged: true,
+            evicted_vt,
+        })
+    }
+}
+
+pub(super) struct TileStageSpec {
+    pub(super) key: u32,
+    pub(super) mip: u32,
+    pub(super) pin: bool,
+    pub(super) cur_tl: u64,
+    pub(super) oldest_evict_tl: u64,
+}
+
+pub(super) struct TileStageOutcome {
+    pub(super) staged: bool,
+    pub(super) evicted_vt: Option<u32>,
 }
 
 /// Render-thread request for one bordered 136x136 tile, in the target atlas format.

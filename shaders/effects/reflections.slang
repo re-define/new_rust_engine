@@ -74,10 +74,14 @@ void cs_composite(uint3 id:SV_DispatchThreadID) {
     if (id.x>=w || id.y>=h) return;
     uint i=id.y*w+id.x;
     uint2 data=((uint2*)pc.signal)[i*(1u+pc.temporal)];
+    // Non-reflective pixels with no disappeared-reflection tag already carry `spec_occ <= 1.0`,
+    // which `AtmosphereComposite` (`max(1.0, surface.a)`) and `Transmission` clamp identically.
+    if (data.y == 0u) return;
     uint outSlot=reflOutput();
     float4 base=gStorageImages[outSlot][id.xy];
-    if(data.y!=0){
-        float confidence=float((data.y>>16)&255u)*(1.0/255.0);
+    uint confBits=(data.y>>16)&255u;
+    if(confBits!=0u){
+        float confidence=float(confBits)*(1.0/255.0);
         float3 sky=unpackRadiance(((uint*)pc.environment)[i]);
         base.rgb=max(0.0,base.rgb+confidence*(unpackRadiance(data.x)-sky));
     }

@@ -18,7 +18,7 @@ float3 outgoingRadiance(GpuCamera cam, uint64_t tlas, uint64_t skySh, uint skySl
                         float3 rayDir, SurfaceData s, uint path = 0u) {
     float3 diffuse = diffuseResponse(s);
     float3 direct = diffuseHitLighting(cam, tlas, s.p, s.ng, s.n, diffuse, s.emission, path);
-    float3 env = diffuse * evalSkyLightSH(skySh, s.n);
+    float3 env = any(diffuse > 0.0) ? diffuse * evalSkyLightSH(skySh, s.n) : float3(0.0);
     // Give off-screen reflected/transmitted metals single-bounce sky IBL instead of pitch black.
     if (s.metal > 0.01) {
         env += s.base * s.metal * sampleSkyPrefilter(skySlot, reflect(rayDir, s.n), s.rough);

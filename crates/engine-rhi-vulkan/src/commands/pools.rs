@@ -64,16 +64,18 @@ impl WorkerCommandPools {
         })
     }
 
-    /// Reset all worker pools for `frame_slot` after its GPU timeline has completed.
+    /// Reset only worker pools that actually recorded commands during `frame_slot`.
     pub fn reset_frame_slot(&self, frame_slot: usize) -> Result<()> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
         for w in 0..self.pools.len() {
-            unsafe {
-                self.device
-                    .device
-                    .reset_command_pool(self.pools[w][slot], vk::CommandPoolResetFlags::empty())?;
+            if self.cursors[w][slot].swap(0, std::sync::atomic::Ordering::Relaxed) > 0 {
+                unsafe {
+                    self.device.device.reset_command_pool(
+                        self.pools[w][slot],
+                        vk::CommandPoolResetFlags::empty(),
+                    )?;
+                }
             }
-            self.cursors[w][slot].store(0, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }

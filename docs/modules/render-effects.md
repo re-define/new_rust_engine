@@ -8,11 +8,11 @@
 
 ## 1. 模块职责与系统定位
 
-`render-effects`（共编译 **25 个着色器目标**：21 Compute + 4 Raster，SSR 二次步进追踪器收敛至共享 `shaders/effects/reflections_common.slang`，噪声收敛至 `shaders/core/noise.slang`）负责主表面光照解析后的所有高阶光学层、大气体积合成与粒子特效渲染：
+`render-effects`（共编译 **33 个着色器目标**：29 Compute + 4 Raster，含反射追踪/着色与透射的 `FIXED_OPAQUE_SURFACES` / `NO_INTERPRETED_MATERIALS` 零 VM 栈特化变体，SSR 二次步进追踪器收敛至共享 `shaders/effects/reflections_common.slang`，噪声收敛至 `shaders/core/noise.slang`）负责主表面光照解析后的所有高阶光学层、大气体积合成与粒子特效渲染：
 
-1. **三段式混合光线追踪反射与镜面相位空间 ReSTIR（`ReflectionClassify` + `ReflectionTrace` + `ReflectionComposite`）**：`ReflectionClassify` 作为独立 `AsyncCompute` 系统提前基于 `GBuffer`/`Vis64` 生成反射工作列表（零 `ResolvedLighting` 读依赖，与直接光并发执行）；后续融合 IGN 抖动二次步进 SSR（共享 `evalSsrHit` 与 13-bit 命中距离钳制 `<= 8191`）、远场 `DirectionalCache` 与硬件 `RayQuery` + `WorldCache` 命中着色（金属表面离屏回退采样 `SkyPrefilter` IBL），并对中高粗糙度表面（`rough > 0.20`）启用截断 GGX 相位空间时空重采样（ReSTIR）。
-2. **原地更新 Snell 电介质折射透射（`TransmissionClassify` + `Transmission`）**：独立 `AsyncCompute` `TransmissionClassify` 提前完成透明像素波前预分类（零 `ResolvedLighting` 读依赖），随后在硬件追踪路径上原地更新 `resolved_lighting`，计算精确非偏振 Fresnel 透射、Beer-Lambert 体积吸收、最多 3 层透明穿透与闭合介质最多 2 次全内反射（TIR），通过显式 `exited` 标志在循环结束未穿出时安全回退天空辐照度，省去整幅背景颜色拷贝。
-3. **物理空中透视与吉卜力风格多瓣积云天穹（`add_atmosphere`）**：融合三线性 `AerialPerspective` 3D LUT、连续海拔指数地平线薄雾、反走样星空以及基于无缝柱面 `fbm3(cos, sin, y)` 噪声的 7 塔花椰菜体积积云 SDF 三色阶着色（当风格化天空权重 `>= 0.999` 时跳过物理天空采样）。
+1. **三段式混合光线追踪反射与镜面相位空间 ReSTIR（`ReflectionClassify` + `ReflectionTrace` + `ReflectionComposite`）**：`ReflectionClassify` 作为独立 `AsyncCompute` 系统提前基于 `GBuffer`/`Vis64`（先按着色模型早退再读取 `pixelLobes`）生成反射工作列表（零 `ResolvedLighting` 读依赖，与直接光并发执行）；后续融合 IGN 抖动二次步进 SSR（32-bit 深度读取、追踪二分深度并延后 5-tap `reflScreenLight` 至 `visibleProjection` 通过后执行）、远场 `DirectionalCache` 与硬件 `RayQuery` + `WorldCache` 命中着色（通过 `pending._pad` 复用 `origin.w`，未查缓存时走轻量 `hitSurface`，金属表面离屏回退采样 `SkyPrefilter` IBL），并对中高粗糙度表面（`rough > 0.20`）启用截断 GGX 相位空间时空重采样（ReSTIR）；`ReflectionComposite` 对 `data.y == 0` 的非反射像素直接跳过读写。
+2. **原地更新 Snell 电介质折射透射（`TransmissionClassify` + `Transmission`）**：独立 `AsyncCompute` `TransmissionClassify` 提前完成透明像素波前预分类（零 `ResolvedLighting` 读依赖），随后在硬件追踪路径上原地更新 `resolved_lighting`（延后读取目标光照以降低射线循环寄存器压力），计算精确非偏振 Fresnel 透射、Beer-Lambert 体积吸收、最多 3 层透明穿透与闭合介质最多 2 次全内反射（TIR），通过显式 `exited` 标志在循环结束未穿出时安全回退天空辐照度，省去整幅背景颜色拷贝。
+3. **物理空中透视与吉卜力风格多瓣积云天穹（`add_atmosphere`）**：融合三线性 `AerialPerspective` 3D LUT、连续海拔指数地平线薄雾、反走样星空以及基于无缝柱面 `fbm3(cos, sin, y)` 噪声的 7 塔花椰菜体积积云 SDF 三色阶着色（单 `sqrt` 7 塔 28 瓣最小平方距离、无三角函数方位角折返与两级解析 `fbm3` 上界早退；前景像素延后读取 `GpuStylizedParams`；当风格化天空权重 `>= 0.999` 时跳过物理天空采样）。
 4. **无状态 PCG 环境粒子与 UE6 Niagara GPU 特效管线（`add_particle_systems`）**：
    - 无状态环境粒子在 `AsyncCompute` 上求值相机跟随 $13^3$ 格点的萤火虫/飞雪轨迹（单次 `view_proj` 变换 + 平滑亚像素圆形窗口）并通过定点原子累加实现顺序无关发光混合；
    - `NiagaraStage`（由 `VfxFramePacket::has_gpu_work()` 门控并按需懒加载，从未产生 GPU 工作的视口无需分配粒子池，已有粒子池在空闲期保留且不录制 Niagara Pass；单帧排序与绘制列表 `NIAGARA_ALIVE_ALPHA` / `NIAGARA_ALIVE_ALPHA_UNSORTED` / `NIAGARA_ALPHA_BUCKETS` / `NIAGARA_ALIVE_ADD` 全部经 `TransientBufferPool` 别名复用）在 `AsyncCompute` 上以 **64 B 瘦身粒子（4.0 MiB）+ 1,024 槽持久发射器表（256 KiB）+ Ping-Pong 存活列表间接模拟派发（`cs_finalize_sim_args` + `DispatchSize::Indirect`）**驱动 65,536 粒子模拟（消除空闲/轻量场景的全池盲扫，支持 `VFX_FLAG_NEW_SPAWN` 首帧隔离、LWC 零移位快路径、`SimSpace::Local` 实时局部追踪、`SimTarget::Stateless` 确定性解析积分、24-hash 解析导数无散 3D Curl Noise、波前聚合原子、涡旋、吸引子、解析地面反弹），并对 `AlphaBlend` 烟雾粒子执行 **O(N) 256 桶对数距离深度计数排序**（1 屏障子群 `NiagaraAlphaPrefix` + 间接派发 `NiagaraAlphaScatter`）消除重叠半透明闪烁，最终以 **RGB 写掩码管线（`ColorWriteMask::RGB` 保护 `HdrColor.a` 天空标志）** 与独立烟雾丝带 `niagara_ribbon_alpha` 管线输出 `VkDrawIndirectCommand` 硬件光栅化 7 类程序化 SDF 精灵（在读取 `vis64` 软粒子深度前提前剔除圆/针外部像素）与双边刀光/闪电/烟雾丝带。
@@ -23,7 +23,7 @@
 
 ```text
 crates/render-effects/
-├── build.rs            # 25 个 Slang 目标 (21 Compute 含硬件光追与 2 个 Alpha 深度排序目标 + 4 个 Niagara 光栅目标)
+├── build.rs            # 33 个 Slang 目标 (29 Compute 含硬件光追特化变体与 2 个 Alpha 深度排序目标 + 4 个 Niagara 光栅目标)
 └── src/
     ├── lib.rs          # Atmosphere 天穹/积云/空中透视合成与表面波动矩写入
     ├── reflections.rs  # ReflectionClassify -> Hybrid/ReSTIR Trace -> Shade -> ReflectionComposite

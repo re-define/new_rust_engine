@@ -15,18 +15,13 @@
 //! into `compact_tlas_buf` (`GpuOnly`) for direct hardware TLAS build or `ALLOW_UPDATE` refit!
 
 use super::RayMaterial;
+use super::static_emit::static_row_transform;
 use super::surfaces::{Binding, Blas, Surface};
-use crate::{GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue};
-use anyhow::Result;
+use buffers::RayGpuBuffers;
 use bytemuck::{Pod, Zeroable};
 use engine_assets::StaticPage;
-use engine_rhi::{
-    BufferHandle, BufferUsage, GeometryInstanceFlags, PipelineHandle, ResourceSiteDesc,
-};
-use engine_rhi_vulkan::{
-    GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation, VulkanDevice,
-    mega::{PtlasConfig, PtlasWriteInstance, RayInstance},
-};
+use engine_rhi::{BufferHandle, GeometryInstanceFlags, PipelineHandle};
+use engine_rhi_vulkan::mega::{PtlasConfig, RayInstance};
 use glam::{DVec3, Mat4};
 use std::ops::Range;
 use std::sync::Arc;
@@ -51,12 +46,15 @@ pub(super) struct RayPatch {
 }
 const _: () = assert!(std::mem::size_of::<RayPatch>() == 80);
 
+mod buffers;
 mod gpu_ops;
+mod ptlas;
 mod static_sync;
 #[cfg(test)]
 mod tests;
 
 pub(in crate::ray_scene) use gpu_ops::FlushInput;
+pub(in crate::ray_scene) use static_sync::StaticSyncInput;
 
 #[derive(Clone, Copy)]
 pub(crate) struct RayUpdatePipelines {
@@ -66,71 +64,82 @@ pub(crate) struct RayUpdatePipelines {
     pub ptlas_emit: PipelineHandle,
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::ray_scene) struct RaySurfaceFlags {
+    pub(in crate::ray_scene) needs_coverage: bool,
+    pub(in crate::ray_scene) fixed_opaque: bool,
+    pub(in crate::ray_scene) opaque_geometry: bool,
+    pub(in crate::ray_scene) has_interpreted: bool,
+    pub(in crate::ray_scene) has_cutout_interpreted: bool,
+}
+
 #[derive(Default)]
-struct SlotUpload {
-    patches: Option<GpuBuffer>,
-    clears: Option<GpuBuffer>,
-    motion: Option<GpuBuffer>,
-    ptlas_writes: Option<GpuBuffer>,
-    ptlas_cmds: Option<GpuBuffer>,
-    ptlas_dirty_static: Option<GpuBuffer>,
+struct StaticPageCounts {
+    coverage: u32,
+    cutout: u32,
+    non_fixed: u32,
+    interpreted: u32,
+    cutout_interpreted: u32,
 }
 
-struct RayGpuBuffers {
-    tlas: GpuBuffer,
-    bindings: GpuBuffer,
-    compact_tlas: Option<GpuBuffer>,
-    uploads: [SlotUpload; MAX_FRAMES_IN_FLIGHT],
-}
-
-impl RayGpuBuffers {
-    fn new(d: &Arc<VulkanDevice>) -> Result<Self> {
-        let tlas_bytes = (MAX_RAY_INSTANCES * std::mem::size_of::<RayInstance>()) as u64;
-        let tlas = GpuBuffer::new(
-            Arc::clone(d),
-            MemoryClass::RayTracing,
-            "PersistentRayTlas_GpuOnly",
-            tlas_bytes,
-            BufferUsage::STORAGE_BUFFER
-                | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY
-                | BufferUsage::TRANSFER_DST,
-            MemoryLocation::GpuOnly,
-        )?;
-        let bindings = GpuBuffer::new(
-            Arc::clone(d),
-            MemoryClass::RayTracing,
-            "PersistentRayBindings_GpuOnly",
-            BINDINGS_TOTAL_BYTES,
-            BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
-            MemoryLocation::GpuOnly,
-        )?;
-        // Initialize all persistent `tlas` slots to zero (`blas == 0` -> hardware-skipped) once.
-        d.immediate_submit(|enc| {
-            enc.fill_buffer(tlas.handle, 0, tlas_bytes, 0);
-            enc.fill_buffer(bindings.handle, 0, 16, 0);
-        })?;
-        Ok(Self {
-            tlas,
-            bindings,
-            compact_tlas: None,
-            uploads: Default::default(),
-        })
+impl StaticPageCounts {
+    fn add(&mut self, page: &RayResidentPage) {
+        self.coverage += u32::from(page.coverage);
+        self.cutout += u32::from(page.cutout);
+        self.non_fixed += u32::from(page.non_fixed_opaque);
+        self.interpreted += u32::from(page.interpreted);
+        self.cutout_interpreted += u32::from(page.cutout_interpreted);
     }
 
-    fn ensure_compact_tlas(&mut self, d: &Arc<VulkanDevice>) -> Result<&GpuBuffer> {
-        if self.compact_tlas.is_none() {
-            let tlas_bytes = (MAX_RAY_INSTANCES * std::mem::size_of::<RayInstance>()) as u64;
-            self.compact_tlas = Some(GpuBuffer::new(
-                Arc::clone(d),
-                MemoryClass::RayTracing,
-                "CompactRayTlas_GpuOnly",
-                tlas_bytes,
-                BufferUsage::STORAGE_BUFFER
-                    | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
-                MemoryLocation::GpuOnly,
-            )?);
+    fn sub(&mut self, page: &RayResidentPage) {
+        self.coverage -= u32::from(page.coverage);
+        self.cutout -= u32::from(page.cutout);
+        self.non_fixed -= u32::from(page.non_fixed_opaque);
+        self.interpreted -= u32::from(page.interpreted);
+        self.cutout_interpreted -= u32::from(page.cutout_interpreted);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DynSurfaceState {
+    needs_coverage: bool,
+    has_cutout: bool,
+    fixed_opaque: bool,
+    has_interpreted: bool,
+    has_cutout_interpreted: bool,
+}
+
+impl Default for DynSurfaceState {
+    fn default() -> Self {
+        Self {
+            needs_coverage: false,
+            has_cutout: false,
+            fixed_opaque: true,
+            has_interpreted: false,
+            has_cutout_interpreted: false,
         }
-        Ok(self.compact_tlas.as_ref().unwrap())
+    }
+}
+
+impl DynSurfaceState {
+    #[inline]
+    fn observe(&mut self, surface: Surface) {
+        self.needs_coverage |= surface.material.cutout && surface.casts;
+        self.has_cutout |= surface.material.cutout;
+        self.fixed_opaque &= !surface.material.cutout && !surface.material.interpreted;
+        self.has_interpreted |= surface.material.interpreted;
+        self.has_cutout_interpreted |= surface.material.cutout_interpreted;
+    }
+
+    #[inline]
+    fn combine(self, counts: &StaticPageCounts) -> RaySurfaceFlags {
+        RaySurfaceFlags {
+            needs_coverage: self.needs_coverage || counts.coverage > 0,
+            fixed_opaque: self.fixed_opaque && counts.non_fixed == 0,
+            opaque_geometry: !self.has_cutout && counts.cutout == 0,
+            has_interpreted: self.has_interpreted || counts.interpreted > 0,
+            has_cutout_interpreted: self.has_cutout_interpreted || counts.cutout_interpreted > 0,
+        }
     }
 }
 
@@ -142,9 +151,58 @@ struct RayResidentPage {
     material: RayMaterial,
     ranges: Vec<Range<usize>>,
     seen_epoch: u64,
+    /// Indirect `.ndag` runtime asset ID (`ABSENT` if non-DAG) and position in `aid_residents[aid]`.
+    aid: u32,
+    aid_pos: u32,
     coverage: bool,
+    cutout: bool,
     non_fixed_opaque: bool,
+    interpreted: bool,
+    cutout_interpreted: bool,
     dirty: bool,
+}
+
+struct PagePatchData {
+    delta: glam::Vec3,
+    mask_hi: u32,
+    flags: u32,
+    blas: u64,
+    bind: Binding,
+}
+
+impl RayResidentPage {
+    fn patch_data(&self, origin: DVec3) -> PagePatchData {
+        PagePatchData {
+            delta: (self.page.origin - origin).as_vec3(),
+            mask_hi: (2u32 | u32::from(self.page.cast_shadow)) << 24,
+            flags: if self.material.cutout {
+                GeometryInstanceFlags::FORCE_NO_OPAQUE.as_raw() << 24
+            } else {
+                0
+            },
+            blas: self.blas.address,
+            bind: Binding {
+                batch: self.blas.data,
+                material: self.material.slot,
+                tint: self.page.tint,
+            },
+        }
+    }
+}
+
+impl PagePatchData {
+    #[inline]
+    fn patch(&self, model: [[f32; 4]; 3], slot: u32) -> Option<RayPatch> {
+        Some(RayPatch {
+            inst: RayInstance {
+                transform: static_row_transform(model, self.delta)?,
+                id_and_mask: slot | self.mask_hi,
+                flags: self.flags,
+                blas: self.blas,
+            },
+            bind: self.bind,
+        })
+    }
 }
 
 /// Persistent GPU-backed static & dynamic RayScene instance/binding manager.
@@ -155,16 +213,22 @@ pub(super) struct PersistentRayPool {
     lookup: Vec<u32>,
     fast_geo_lookup: Vec<u32>,
     residents: Vec<RayResidentPage>,
+    /// Reverse index `aid -> resident indices` for O(affected pages) incremental PTLAS updates
+    /// when `DagBlasPool` rebuilds 1–5 `.ndag` assets on a streaming frame.
+    aid_residents: Vec<Vec<u32>>,
     /// Stage only changed pages until the full resident row count has been validated.
     pending_pages: Vec<(Arc<StaticPage>, Blas)>,
     free_ranges: Vec<Range<usize>>,
     free_dirty: bool,
     static_high_water: usize,
     sync_epoch: u64,
-    static_coverage_pages: u32,
-    static_non_fixed_pages: u32,
-    /// Original static patches restored before the next frame’s wind overrides.
-    wind_restores: Vec<RayPatch>,
+    static_counts: StaticPageCounts,
+    /// Static slots currently suppressed (`blas == 0`) because their near-field wind pose is
+    /// emitted into `PTLAS_PARTITION_GLOBAL` (0..dyn_count). Steady-state wind touches ZERO static
+    /// partitions; only entry (clear once) and exit (restore once) touch the static slot.
+    wind_hidden_static: std::collections::HashMap<u32, (u64, RayPatch)>,
+    /// Overflow fallback restores only if `dyn_count >= RAY_DYN_RESERVED`.
+    wind_fallback_restores: Vec<RayPatch>,
     prev_dyn_count: usize,
     prev_dyn_blas_hash: u64,
     prev_tlas_count: u32,
@@ -195,8 +259,7 @@ pub(super) struct PersistentRayPool {
     dyn_count: usize,
     dyn_dropped: u32,
     dyn_blas_hash: u64,
-    dyn_needs_coverage: bool,
-    dyn_fixed_opaque: bool,
+    dyn_surface: DynSurfaceState,
     force_full_static_rebuild: bool,
     last_surface_edits: u32,
 }
@@ -210,14 +273,15 @@ impl Default for PersistentRayPool {
             lookup: Vec::new(),
             fast_geo_lookup: Vec::new(),
             residents: Vec::new(),
+            aid_residents: Vec::new(),
             pending_pages: Vec::new(),
             free_ranges: Vec::new(),
             free_dirty: false,
             static_high_water: RAY_DYN_RESERVED,
             sync_epoch: 0,
-            static_coverage_pages: 0,
-            static_non_fixed_pages: 0,
-            wind_restores: Vec::new(),
+            static_counts: StaticPageCounts::default(),
+            wind_hidden_static: std::collections::HashMap::new(),
+            wind_fallback_restores: Vec::new(),
             prev_dyn_count: 0,
             prev_dyn_blas_hash: 0,
             prev_tlas_count: 0,
@@ -239,8 +303,7 @@ impl Default for PersistentRayPool {
             dyn_count: 0,
             dyn_dropped: 0,
             dyn_blas_hash: 0,
-            dyn_needs_coverage: false,
-            dyn_fixed_opaque: true,
+            dyn_surface: DynSurfaceState::default(),
             force_full_static_rebuild: false,
             last_surface_edits: u32::MAX,
         }
@@ -253,8 +316,7 @@ pub(super) struct PreparedGpuTlas {
     pub(super) bindings_bda: u64,
     pub(super) bindings_handle: BufferHandle,
     pub(super) total_count: u32,
-    pub(super) needs_coverage: bool,
-    pub(super) fixed_opaque: bool,
+    pub(super) flags: RaySurfaceFlags,
     pub(super) can_refit: bool,
 }
 
@@ -266,8 +328,7 @@ pub(super) struct PreparedGpuPtlas {
     pub(super) writes_handle: BufferHandle,
     pub(super) bindings_bda: u64,
     pub(super) bindings_handle: BufferHandle,
-    pub(super) needs_coverage: bool,
-    pub(super) fixed_opaque: bool,
+    pub(super) flags: RaySurfaceFlags,
     pub(super) force_rebuild: bool,
 }
 
@@ -310,8 +371,12 @@ impl PersistentRayPool {
         self.dyn_count = 0;
         self.dyn_dropped = 0;
         self.dyn_blas_hash = 0;
-        self.dyn_needs_coverage = false;
-        self.dyn_fixed_opaque = true;
+        self.dyn_surface = DynSurfaceState::default();
+    }
+
+    #[inline]
+    fn surface_flags(&self) -> RaySurfaceFlags {
+        self.dyn_surface.combine(&self.static_counts)
     }
 
     #[inline]
@@ -382,6 +447,16 @@ impl PersistentRayPool {
 
     #[inline]
     pub(super) fn emit_dynamic(&mut self, model: Mat4, blas: Blas, surface: Surface) {
+        self.emit_dynamic_pretransposed(super::transform(model), blas, surface);
+    }
+
+    #[inline]
+    pub(super) fn emit_dynamic_pretransposed(
+        &mut self,
+        transform: [f32; 12],
+        blas: Blas,
+        surface: Surface,
+    ) {
         if self.dyn_count >= RAY_DYN_RESERVED {
             self.dyn_dropped = self.dyn_dropped.saturating_add(1);
             return;
@@ -389,8 +464,7 @@ impl PersistentRayPool {
         let slot = self.dyn_count as u32;
         self.dyn_count += 1;
         let mask = 2 | u32::from(surface.casts);
-        self.dyn_needs_coverage |= surface.material.cutout && surface.casts;
-        self.dyn_fixed_opaque &= !surface.material.cutout && !surface.material.interpreted;
+        self.dyn_surface.observe(surface);
         // Vulkan §36.4.4 allows TLAS UPDATE to replace any non-zero BLAS address with another
         // non-zero BLAS address (e.g. rotating per-frame wind/skinned slots); only 0 <-> non-0
         // active-instance transitions invalidate refit.
@@ -402,7 +476,7 @@ impl PersistentRayPool {
         };
         self.push_patch(RayPatch {
             inst: RayInstance {
-                transform: super::transform(model),
+                transform,
                 id_and_mask: slot | (mask << 24),
                 flags,
                 blas: blas.address,

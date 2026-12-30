@@ -1,5 +1,5 @@
 //! Lazy GPU Runtime Virtual Texture (RVT) physical tile pools, page table SSBOs,
-//! shared `136×136` top-down orthographic scratch MRT, and per-frame bake scheduling.
+//! shared `8×4` (`1088×544`) batched top-down orthographic scratch MRT, and per-frame bake scheduling.
 //!
 //! Zero-overhead when unused: allocates 0 bytes of VRAM and records 0 RDG passes on scenes
 //! that do not register an `RvtWorld` resource.
@@ -8,7 +8,9 @@ mod resources;
 
 pub use resources::RvtScratchTargets;
 
-use super::rvt::{GpuRvtVolumeTable, RvtBakeJob, RvtFramePacket, RvtPageKey, RvtStats};
+use super::rvt::{
+    GpuRvtStamp, GpuRvtVolumeTable, RvtBakeJob, RvtFramePacket, RvtPageKey, RvtStats,
+};
 use crate::layout::rvt::{FEEDBACK_SLOT_BASE, MAX_STAMPS, MAX_VOLUMES};
 use crate::{
     GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgImageAccess, RdgImageId, RdgUsage,
@@ -34,6 +36,22 @@ pub struct RvtWriterDraw {
     pub world_center_xz: [f64; 2],
     pub world_radius: f32,
 }
+
+/// GPU descriptor for one tile in a batched `cs_rvt_finalize` compute dispatch (`48 B`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuRvtFinalizeJob {
+    pub tile_bounds: [f32; 4], // xy = bordered_min_xz, zw = bordered_span_xz
+    pub dst_color_u: u32,
+    pub dst_normal_u: u32,
+    pub dst_height_u: u32,
+    pub phys_origin_x: u32,
+    pub phys_origin_y: u32,
+    pub scratch_origin_x: u32,
+    pub scratch_origin_y: u32,
+    pub stamp_count_and_vol: u32, // low 16: stamp_count (0 if culled), high 16: volume_bit
+}
+const _: () = assert!(size_of::<GpuRvtFinalizeJob>() == 48);
 
 /// One scheduled GPU RVT tile bake consumed by `render-material`'s `RvtBakeStage`.
 #[derive(Clone, Copy, Debug)]
@@ -74,7 +92,6 @@ pub struct RvtGpuRuntime {
     scratch: Option<RvtScratchTargets>,
     pending_bakes: Vec<RvtScheduledBake>,
     writers: Vec<RvtWriterDraw>,
-    active_stamp_count: u32,
 }
 
 impl RvtGpuRuntime {
@@ -163,7 +180,7 @@ impl RvtGpuRuntime {
         }
     }
 
-    /// Track the `136×136` scratch MRT images in RDG for `RvtRasterTile` & `RvtFinalizeTile`.
+    /// Track the `8×4` (`1088×544`) batched scratch MRT images in RDG for `RvtRasterTiles` & `RvtFinalizeTiles`.
     pub fn track_scratch_images(&self, rdg: &mut GpuSystemGraph) -> Option<[RdgImageId; 4]> {
         let s = self.scratch.as_ref()?;
         let c = Self::track_gpu_image(
@@ -228,6 +245,9 @@ impl RvtGpuRuntime {
             return Ok(());
         }
         let site = ResourceSiteDesc::new("RvtBake", "RVT physical cache & page tables", "Graphics");
+        if let Some(scratch) = &self.scratch {
+            frame.audit_buffer(scratch.finalize_jobs_buf.handle, site, false)?;
+        }
         for vol in &self.volumes {
             frame.audit_buffer(vol.page_table_buf.handle, site, false)?;
             for (img, s_slot, u_slot) in vol.atlases().into_iter().flatten() {
@@ -243,7 +263,7 @@ impl RvtGpuRuntime {
     /// Synchronize scene RVT volumes, consume retired GPU feedback keys (`vt_id >= FEEDBACK_SLOT_BASE`),
     /// process dirty rects & preloads, schedule budgeted GPU tile bakes, stage page table updates,
     /// and populate `rvt_stamps_buf` + `rvt_table_buf` for the current frame slot.
-    pub(crate) fn tick_and_upload(&mut self, input: RvtTickInput<'_>) -> Result<()> {
+    pub(crate) fn tick_and_upload(&mut self, mut input: RvtTickInput<'_>) -> Result<()> {
         self.pending_bakes.clear();
 
         if input.packet.volumes.is_empty() {
@@ -265,13 +285,11 @@ impl RvtGpuRuntime {
         )?;
 
         let stamp_count = input.packet.stamps.len().min(MAX_STAMPS as usize);
-        self.active_stamp_count = stamp_count as u32;
         if stamp_count > 0 {
             input
                 .rvt_stamps_buf
                 .write_mapped(0, bytemuck::cast_slice(&input.packet.stamps[..stamp_count]))?;
         }
-        let stamps_bda = input.rvt_stamps_buf.device_address;
 
         self.ingest_feedback_and_invalidations(
             input.packet,
@@ -281,14 +299,7 @@ impl RvtGpuRuntime {
             input.frame_id,
         );
 
-        let table = self.schedule_bakes_and_stage_tables(
-            stamps_bda,
-            input.frame_id,
-            input.staging,
-            input.cur_tl,
-            input.completed_tl,
-            input.copies,
-        )?;
+        let table = self.schedule_bakes_and_stage_tables(&mut input, stamp_count)?;
         input
             .rvt_table_buf
             .write_mapped(0, bytemuck::bytes_of(&table))
@@ -407,20 +418,31 @@ impl RvtGpuRuntime {
 
     fn schedule_bakes_and_stage_tables(
         &mut self,
-        stamps_bda: u64,
-        frame_id: u64,
-        staging: &mut StagingRingBuffer,
-        cur_tl: u64,
-        completed_tl: u64,
-        copies: &mut Vec<StagingCopyCmd>,
+        input: &mut RvtTickInput<'_>,
+        stamp_count: usize,
     ) -> Result<GpuRvtVolumeTable> {
+        let stamps = &input.packet.stamps[..stamp_count];
+        let active_stamps = stamp_count as u32;
+        let stamps_bda = input.rvt_stamps_buf.device_address;
+        let frame_id = input.frame_id;
+        let cur_tl = input.cur_tl;
+        let completed_tl = input.completed_tl;
+        let staging = &mut *input.staging;
+        let copies = &mut *input.copies;
         let mut table = GpuRvtVolumeTable {
             volume_count: self.volumes.len() as u32,
             ..Default::default()
         };
         for (idx, vol) in self.volumes.iter_mut().enumerate() {
             let jobs = vol.cpu.begin_frame_bakes(frame_id, completed_tl);
+            let vol_bit = 1u32 << idx;
             for job in jobs {
+                if self.pending_bakes.len() >= RvtScratchTargets::MAX_PENDING_JOBS {
+                    break;
+                }
+                // CPU per-tile stamp AABB cull: ~90% of terrain tiles overlap zero stamps,
+                // letting `cs_rvt_finalize` skip the stamp loop & sRGB round-trip completely!
+                let tile_has_stamp = tile_overlaps_any_stamp(stamps, vol_bit, &job);
                 self.pending_bakes.push(RvtScheduledBake {
                     volume_idx: idx,
                     job,
@@ -429,24 +451,20 @@ impl RvtGpuRuntime {
                     normal_storage_slot: vol.normal_storage_slot,
                     height_storage_slot: vol.height_storage_slot,
                     stamps_bda,
-                    stamp_count: self.active_stamp_count,
+                    stamp_count: if tile_has_stamp { active_stamps } else { 0 },
                 });
             }
-            if vol.cpu.take_page_table_dirty() {
-                let bytes = bytemuck::cast_slice(vol.cpu.page_table_slice());
-                if let Some(alloc) = staging.allocate_and_write(bytes, 16)? {
-                    copies.push(StagingCopyCmd {
-                        src_buffer: alloc.buffer,
-                        src_offset: alloc.offset,
-                        dst_buffer: vol.page_table_buf.handle,
-                        dst_offset: 0,
-                        size: alloc.size,
-                    });
-                    staging.mark_submitted(cur_tl);
-                } else {
-                    // Staging ring saturated this frame: keep dirty so next frame retries upload.
-                    vol.cpu.mark_page_table_dirty();
-                }
+            if vol.cpu.take_page_table_dirty()
+                && !stage_buffer_copy(
+                    staging,
+                    vol.page_table_buf.handle,
+                    bytemuck::cast_slice(vol.cpu.page_table_slice()),
+                    cur_tl,
+                    copies,
+                )?
+            {
+                // Staging ring saturated this frame: keep dirty so next frame retries upload.
+                vol.cpu.mark_page_table_dirty();
             }
             if table.active_surface_vol == u32::MAX && vol.desc.material_type.has_surface() {
                 table.active_surface_vol = idx as u32;
@@ -454,8 +472,95 @@ impl RvtGpuRuntime {
             if table.active_height_vol == u32::MAX && vol.desc.material_type.has_height() {
                 table.active_height_vol = idx as u32;
             }
-            table.volumes[idx] = vol.gpu_descriptor(idx, stamps_bda, self.active_stamp_count);
+            table.volumes[idx] = vol.gpu_descriptor(idx, stamps_bda, active_stamps);
         }
+        self.stage_finalize_jobs(staging, cur_tl, copies)?;
         Ok(table)
     }
+
+    fn stage_finalize_jobs(
+        &self,
+        staging: &mut StagingRingBuffer,
+        cur_tl: u64,
+        copies: &mut Vec<StagingCopyCmd>,
+    ) -> Result<()> {
+        let Some(scratch) = &self.scratch else {
+            return Ok(());
+        };
+        if self.pending_bakes.is_empty() {
+            return Ok(());
+        }
+        let tile_px = engine_assets::SVT_TILE_STRIDE;
+        let gpu_jobs: Vec<GpuRvtFinalizeJob> = self
+            .pending_bakes
+            .iter()
+            .enumerate()
+            .map(|(i, bake)| {
+                let local = (i % RvtScratchTargets::MAX_BATCH_TILES) as u32;
+                let col = local % RvtScratchTargets::GRID_COLS;
+                let row = local / RvtScratchTargets::GRID_COLS;
+                let min_xz = bake.job.bordered_min_xz;
+                let max_xz = bake.job.bordered_max_xz;
+                let span_x = (max_xz[0] - min_xz[0]).max(1e-3) as f32;
+                let span_z = (max_xz[1] - min_xz[1]).max(1e-3) as f32;
+                let vol_bit = 1u32 << bake.volume_idx;
+                GpuRvtFinalizeJob {
+                    tile_bounds: [min_xz[0] as f32, min_xz[1] as f32, span_x, span_z],
+                    dst_color_u: bake.color_storage_slot,
+                    dst_normal_u: bake.normal_storage_slot,
+                    dst_height_u: bake.height_storage_slot,
+                    phys_origin_x: u32::from(bake.job.phys_tx) * tile_px,
+                    phys_origin_y: u32::from(bake.job.phys_ty) * tile_px,
+                    scratch_origin_x: col * tile_px,
+                    scratch_origin_y: row * tile_px,
+                    stamp_count_and_vol: (bake.stamp_count & 0xFFFF) | ((vol_bit & 0xFFFF) << 16),
+                }
+            })
+            .collect();
+        stage_buffer_copy(
+            staging,
+            scratch.finalize_jobs_buf.handle,
+            bytemuck::cast_slice(&gpu_jobs),
+            cur_tl,
+            copies,
+        )?;
+        Ok(())
+    }
+}
+
+fn tile_overlaps_any_stamp(stamps: &[GpuRvtStamp], vol_bit: u32, job: &RvtBakeJob) -> bool {
+    stamps.iter().any(|st| {
+        let mask = (st.meta[1] + 0.5) as u32;
+        if (mask & vol_bit) == 0 {
+            return false;
+        }
+        let max_r = f64::from(st.center_extents[2].max(st.center_extents[3]) * 2.0);
+        let cx = f64::from(st.center_extents[0]);
+        let cz = f64::from(st.center_extents[1]);
+        cx + max_r >= job.bordered_min_xz[0]
+            && cx - max_r <= job.bordered_max_xz[0]
+            && cz + max_r >= job.bordered_min_xz[1]
+            && cz - max_r <= job.bordered_max_xz[1]
+    })
+}
+
+fn stage_buffer_copy(
+    staging: &mut StagingRingBuffer,
+    dst_buffer: BufferHandle,
+    bytes: &[u8],
+    cur_tl: u64,
+    copies: &mut Vec<StagingCopyCmd>,
+) -> Result<bool> {
+    let Some(alloc) = staging.allocate_and_write(bytes, 16)? else {
+        return Ok(false);
+    };
+    copies.push(StagingCopyCmd {
+        src_buffer: alloc.buffer,
+        src_offset: alloc.offset,
+        dst_buffer,
+        dst_offset: 0,
+        size: alloc.size,
+    });
+    staging.mark_submitted(cur_tl);
+    Ok(true)
 }

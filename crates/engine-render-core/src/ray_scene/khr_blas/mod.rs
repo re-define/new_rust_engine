@@ -171,13 +171,10 @@ impl KhrBlasPool {
             slices.uvs,
             slices.positions.len(),
         )?;
-        let handle = Blas {
-            address: blas.address,
-            data: surface_data.device_address,
-        };
+        let entry = KhrBlasEntry { blas, surface_data };
+        let handle = entry.binding();
         builds.push(build_cmd);
-        self.static_entries
-            .insert(id, KhrBlasEntry { blas, surface_data });
+        self.static_entries.insert(id, entry);
         self.static_blas_map.insert(id, handle);
         Ok(Some(handle))
     }
@@ -203,7 +200,18 @@ impl KhrBlasPool {
             && !m.positions.is_empty()
             && m.indices.len() >= 3
         {
-            return self.ensure_static(d, id, m, opaque, builds);
+            return self.build_and_insert_static(
+                d,
+                id,
+                StaticMeshSlices {
+                    positions: &m.positions,
+                    indices: &m.indices,
+                    normals: &m.normals,
+                    uvs: &m.uvs,
+                },
+                opaque,
+                builds,
+            );
         }
         let (Some(aid), geom) = dag else {
             return Ok(None);

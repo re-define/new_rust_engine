@@ -1,6 +1,6 @@
 //! Acceleration structure build commands and frame-slot temporary build resources.
 
-use super::abi::{ClusterBuildLimits, ClusterOpMode, Commands, NV_BASE};
+use super::abi::{ClusterBuildLimits, ClusterOpMode};
 use super::ptlas::PtlasBuild;
 use super::tlas::{RayInstance, instance_geometry, top_info_with_mode};
 use crate::{GpuBuffer, VulkanDevice};
@@ -129,27 +129,35 @@ impl AccelerationBuild {
             Build::ClustersIndirect(b) => {
                 let ext = d.mega.as_ref().expect("enabled cluster acceleration");
                 b.limits.with_input(|input| {
-                    let info = Commands {
-                        ty: NV_BASE + 6,
-                        next: std::ptr::null(),
-                        input,
-                        implicit: b.implicit,
-                        scratch: b.scratch,
-                        destinations: explicit_region(
+                    let info = vk::ClusterAccelerationStructureCommandsInfoNV::default()
+                        .input(input)
+                        .dst_implicit_data(b.implicit)
+                        .scratch_data(b.scratch)
+                        .dst_addresses_array(explicit_region(
                             b.dst_addresses,
                             b.dst_addresses_stride,
                             b.dst_addresses_bytes,
-                        ),
-                        sizes: explicit_region(b.dst_sizes, b.dst_sizes_stride, b.dst_sizes_bytes),
-                        sources: explicit_region(
+                        ))
+                        .dst_sizes_array(explicit_region(
+                            b.dst_sizes,
+                            b.dst_sizes_stride,
+                            b.dst_sizes_bytes,
+                        ))
+                        .src_infos_array(explicit_region(
                             b.src_infos,
                             b.src_infos_stride,
                             b.src_infos_bytes,
-                        ),
-                        count_address: b.count_address,
-                        resolution: b.resolution_flags,
-                    };
-                    unsafe { (ext.record)(cmd, &info) };
+                        ))
+                        .src_infos_count(b.count_address)
+                        .address_resolution_flags(
+                            vk::ClusterAccelerationStructureAddressResolutionFlagsNV::from_raw(
+                                b.resolution_flags,
+                            ),
+                        );
+                    unsafe {
+                        ext.ext
+                            .cmd_build_cluster_acceleration_structure_indirect(cmd, &info);
+                    }
                 });
             }
             Build::KhrBlas(b) => b.record(d, cmd),
@@ -173,7 +181,7 @@ impl AccelerationBuild {
                     vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(b.count);
                 unsafe {
                     khr.accel
-                        .cmd_build_acceleration_structures(cmd, &[info], &[&[range]])
+                        .cmd_build_acceleration_structures(cmd, &[info], &[Some(&[range])])
                 };
             }
             Build::Ptlas(b) => b.record(d, cmd),

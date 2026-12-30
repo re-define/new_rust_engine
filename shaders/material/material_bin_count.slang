@@ -20,12 +20,7 @@ struct MaterialBinPush {
 
 [[vk::push_constant]] ConstantBuffer<MaterialBinPush> pc;
 
-groupshared uint sTileBins[8]; // 64 pixels × 4 bits = 8 uint32 words per 8×8 tile
-
 void classify<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
-    if (gtid.x < 8u) sTileBins[gtid.x] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-
     // Official UE `ZOrder2D` Morton walk inside each 8×8 tile for L1 VisBuffer & texture locality!
     uint2 local_px = decodeMorton2D(gtid.x);
     uint2 px = groupID.xy * 8u + local_px;
@@ -58,11 +53,15 @@ void classify<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
             }
             GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[mat_idx];
             bin = min(uint(round(mat.pbr_params.w)), MATERIAL_MODEL_COUNT - 1u);
-            // Only the extended path needs the interpreter, cutout graph,
-            // indexed palette and joint coverage machinery.
-            if (bin==SHADING_PBR && (mat.program!=0 || mat.pbr_params.z>0 ||
-                (mat.extra_slots.w&(MAT_FLAG_COVERAGE_PAIR|MAT_FLAG_UV_LUT))!=0))
-                bin=MATERIAL_PBR_EXTENDED;
+            // Only the extended path needs the interpreter, cutout graph, indexed palette,
+            // joint coverage, RVT sampling, or Nanite tessellation (`cs_pbr` dead-strips them all!).
+            static const uint PBR_EXTENDED_FLAGS =
+                MAT_FLAG_COVERAGE_PAIR | MAT_FLAG_UV_LUT | MAT_FLAG_RVT_WRITER
+                | MAT_FLAG_RVT_SAMPLE_SURFACE | MAT_FLAG_RVT_SAMPLE_HEIGHT
+                | MAT_FLAG_TESSELLATE_DISPLACE | MAT_FLAG_TESSELLATE_PN;
+            if (bin == SHADING_PBR && (mat.program != 0 || mat.pbr_params.z > 0
+                || (mat.extra_slots.w & PBR_EXTENDED_FLAGS) != 0))
+                bin = MATERIAL_PBR_EXTENDED;
             if (AUDIT) {
                 if ((mat.extra_slots.w & MAT_FLAG_BASE_SCALE)!=0)
                     auditSum(vf.feedback_bda,FB_AUDIT_BASE_SCALE,1);
@@ -89,12 +88,16 @@ void classify<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
         }
     }
 
-    // Publish shading and cast-shadow bits in the same eight words.
-    InterlockedOr(sTileBins[gtid.x >> 3u], shadingClass(bin,casts) << ((gtid.x & 7u) * 4u));
-    GroupMemoryBarrierWithGroupSync();
-    if (gtid.x < 8u && vf.shading_mask_bda != 0) {
+    // Zero-LDS, zero-atomic, zero-barrier 8-lane subgroup butterfly XOR nibble pack!
+    // Works across Wave8 / Wave16 / Wave32 / Wave64 (`WaveGetLaneCount() >= 8`).
+    uint lane = WaveGetLaneIndex();
+    uint word = shadingClass(bin, casts) << ((gtid.x & 7u) * 4u);
+    word |= WaveReadLaneAt(word, lane ^ 1u);
+    word |= WaveReadLaneAt(word, lane ^ 2u);
+    word |= WaveReadLaneAt(word, lane ^ 4u);
+    if ((gtid.x & 7u) == 0u && vf.shading_mask_bda != 0) {
         uint tile_idx = groupID.y * pc.tiles_x + groupID.x;
-        ((uint*)vf.shading_mask_bda)[tile_idx * 8u + gtid.x] = sTileBins[gtid.x];
+        ((uint*)vf.shading_mask_bda)[tile_idx * 8u + (gtid.x >> 3u)] = word;
     }
 
     // Official UE `BinScalarization` wave-coalesced pixel count (`FCountPixelsTask`)!

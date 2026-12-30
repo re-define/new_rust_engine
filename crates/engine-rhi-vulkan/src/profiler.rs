@@ -1,6 +1,8 @@
 //! Optional GPU completion timestamps for the actual Vulkan submissions.
-//! Use one query per boundary. Never subtract clocks
-//! from two different hardware queues.
+//! Uses `VK_KHR_calibrated_timestamps` / `VK_EXT_calibrated_timestamps` when available to map
+//! GPU timestamps onto the shared CPU `Trace` monotonic clock, with a clean per-queue relative
+//! fallback on drivers without calibrated timestamp support.
+use crate::device::ClockAnchor;
 use crate::{CompiledPassSubmit, RhiFramePacket, VulkanDevice};
 use ash::vk;
 use engine_rhi::StageFlags;
@@ -47,6 +49,13 @@ impl GpuProfiler {
     #[inline]
     pub fn is_enabled(&self) -> bool {
         self.0.config.load(Ordering::Relaxed) as u32 != 0
+    }
+
+    /// True iff `frame_index` will actually record GPU timestamps under the current stride.
+    #[inline]
+    pub fn will_sample(&self, frame_index: u64) -> bool {
+        let stride = u64::from(self.0.config.load(Ordering::Relaxed) as u32);
+        stride != 0 && frame_index.is_multiple_of(stride)
     }
 
     pub fn latest(&self) -> Option<Arc<GpuFrame>> {
@@ -110,35 +119,26 @@ pub(crate) struct TimestampSlot {
     // One entry per recorded batch, including unsupported queue families.
     first_queries: Vec<Option<u32>>,
     capture: Option<u64>,
+    clock_anchor: Option<ClockAnchor>,
     frame: GpuFrame,
 }
 
 impl TimestampSlot {
     pub(crate) fn new(device: Arc<VulkanDevice>, output: GpuProfiler) -> Self {
-        let props = unsafe {
-            device
-                .instance
-                .get_physical_device_properties(device.physical_device)
-        };
-        let families = unsafe {
-            device
-                .instance
-                .get_physical_device_queue_family_properties(device.physical_device)
-        };
-        let q = device.queues;
-        let bits =
-            [q.graphics, q.compute, q.transfer].map(|i| families[i as usize].timestamp_valid_bits);
+        let period_ns = f64::from(device.timestamp_period_ns);
+        let bits = device.timestamp_valid_bits;
         Self {
             device,
             output,
             bits,
-            period_ns: f64::from(props.limits.timestamp_period),
+            period_ns,
             pool: vk::QueryPool::null(),
             capacity: 0,
             used: 0,
             ticks: Vec::new(),
             first_queries: Vec::new(),
             capture: None,
+            clock_anchor: None,
             frame: GpuFrame::default(),
         }
     }
@@ -148,12 +148,21 @@ impl TimestampSlot {
         let config = self.output.0.config.load(Ordering::Acquire);
         let stride = u64::from(config as u32);
         let profile = stride != 0 && packet.frame_index.is_multiple_of(stride);
-        if !profile && !self.device.trace.frame(packet.frame_index).enabled() {
+        let trace_enabled = self.device.trace.frame(packet.frame_index).enabled();
+        if !profile && !trace_enabled {
             return;
         }
         // Trace-only slots never publish into a UI/CSV capture, even if it
         // starts while this frame is in flight.
         self.capture = Some(if profile { config } else { 0 });
+        self.clock_anchor = if trace_enabled {
+            self.device
+                .calibrated_timestamps
+                .as_ref()
+                .and_then(|cal| cal.sample_anchor(&self.device.trace))
+        } else {
+            None
+        };
         self.frame.mode = if profile && config & (1 << 32) == 0 {
             GpuProfileMode::Isolated
         } else {
@@ -297,6 +306,7 @@ impl TimestampSlot {
         if !self.enabled() {
             return;
         }
+        let mut ticks_ok = false;
         if self.used > 0 {
             self.ticks.resize(self.used as usize, 0);
             // Slot timeline waits already covered ALL_COMMANDS. Never WAIT here.
@@ -309,60 +319,88 @@ impl TimestampSlot {
                 )
             };
             match result {
-                Ok(()) => decode(
-                    &mut self.frame,
-                    &self.first_queries,
-                    &self.ticks,
-                    self.period_ns,
-                ),
+                Ok(()) => {
+                    decode(
+                        &mut self.frame,
+                        &self.first_queries,
+                        &self.ticks,
+                        self.period_ns,
+                    );
+                    ticks_ok = true;
+                }
                 Err(err) => eprintln!(
                     "[GPU profiler] frame {} unavailable: {err:?}",
                     self.frame.frame_index
                 ),
             }
         }
+        let anchor = self.clock_anchor.take();
         let frame = std::mem::take(&mut self.frame);
-        let trace = self.device.trace.frame(frame.frame_index);
-        if trace.enabled() {
-            let ns = |ms: f64| (ms * 1e6).round() as u64;
-            for (batch_index, batch) in frame.batches.iter().enumerate() {
-                let queue = match batch.queue {
-                    GpuQueue::Graphics => "GPU Graphics",
-                    GpuQueue::AsyncCompute => "GPU Compute",
-                    GpuQueue::Transfer => "GPU Transfer",
-                };
-                for pass in &batch.passes {
-                    if let (Some(offset), Some(duration)) = (pass.start_ms, pass.gpu_ms) {
-                        trace.gpu_pass(
-                            queue,
-                            pass.name.clone(),
-                            ns(offset),
-                            ns(duration),
-                            &[
-                                ("family", batch.family.into()),
-                                ("submission", batch_index as u64),
-                                ("waits", batch.waits.len() as u64),
-                                (
-                                    "isolated",
-                                    u64::from(frame.mode == GpuProfileMode::Isolated),
-                                ),
-                            ],
-                        );
-                    } else {
-                        trace.mark(
-                            "GPU",
-                            "TimestampUnavailable",
-                            &[("family", batch.family.into())],
-                        );
-                    }
-                }
-            }
-        }
+        self.emit_trace_passes(&frame, anchor, ticks_ok);
         if let Some(generation) = self.capture.take().filter(|&n| n != 0) {
             self.output.publish(generation, frame);
         }
         self.used = 0;
         self.first_queries.clear();
+    }
+
+    fn emit_trace_passes(&self, frame: &GpuFrame, anchor: Option<ClockAnchor>, ticks_ok: bool) {
+        let trace = self.device.trace.frame(frame.frame_index);
+        if !trace.enabled() {
+            return;
+        }
+        let ns = |ms: f64| (ms * 1e6).round() as u64;
+        let isolated = u64::from(frame.mode == GpuProfileMode::Isolated);
+        let cal_dev_ns = anchor.map_or(0, |cal| cal.max_deviation_ns);
+        for (batch_index, (batch, &first_q)) in
+            frame.batches.iter().zip(&self.first_queries).enumerate()
+        {
+            let queue = match batch.queue {
+                GpuQueue::Graphics => "GPU Graphics",
+                GpuQueue::AsyncCompute => "GPU Compute",
+                GpuQueue::Transfer => "GPU Transfer",
+            };
+            let tags = [
+                ("family", batch.family.into()),
+                ("submission", batch_index as u64),
+                ("waits", batch.waits.len() as u64),
+                ("isolated", isolated),
+                ("cal_dev_ns", cal_dev_ns),
+            ];
+            for (pass_idx, pass) in batch.passes.iter().enumerate() {
+                let (Some(offset), Some(duration)) = (pass.start_ms, pass.gpu_ms) else {
+                    trace.mark(
+                        "GPU",
+                        "TimestampUnavailable",
+                        &[("family", batch.family.into())],
+                    );
+                    continue;
+                };
+                if let (true, Some(cal), Some(first)) = (ticks_ok, anchor, first_q) {
+                    let start_ns = calibrate_tick_ns(
+                        self.ticks[first as usize + pass_idx],
+                        cal,
+                        batch.valid_bits,
+                        self.period_ns,
+                    );
+                    trace.gpu_pass_calibrated(
+                        queue,
+                        pass.name.clone(),
+                        start_ns,
+                        ns(duration),
+                        &tags,
+                    );
+                } else {
+                    trace.gpu_pass(
+                        queue,
+                        pass.name.clone(),
+                        ns(offset),
+                        ns(duration),
+                        &tags[..4],
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -371,6 +409,15 @@ impl Drop for TimestampSlot {
         // The RHI loop drains the device before tearing down command pools.
         unsafe { self.device.device.destroy_query_pool(self.pool, None) };
     }
+}
+
+fn calibrate_tick_ns(tick: u64, anchor: ClockAnchor, valid_bits: u32, period_ns: f64) -> u64 {
+    let shift = 64u32.saturating_sub(valid_bits.clamp(1, 64));
+    // Signed modular tick difference centered around `anchor.gpu_tick`, handling
+    // timestamps recorded slightly before or after calibration across bit-width wraps.
+    let signed_ticks = (tick.wrapping_sub(anchor.gpu_tick) << shift) as i64 >> shift;
+    let delta_ns = (signed_ticks as f64 * period_ns).round() as i64;
+    anchor.cpu_trace_ns.saturating_add_signed(delta_ns)
 }
 
 fn decode(frame: &mut GpuFrame, first_queries: &[Option<u32>], ticks: &[u64], period_ns: f64) {
@@ -390,75 +437,4 @@ fn decode(frame: &mut GpuFrame, first_queries: &[Option<u32>], ticks: &[u64], pe
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn batch(queue: GpuQueue, bits: u32) -> GpuBatch {
-        GpuBatch {
-            queue,
-            family: 0,
-            valid_bits: bits,
-            index: None,
-            waits: vec![],
-            passes: vec![GpuPass {
-                name: "test".into(),
-                kind: GpuPassKind::Dispatch,
-                start_ms: None,
-                gpu_ms: None,
-            }],
-        }
-    }
-
-    #[test]
-    fn wraps_valid_bits_and_keeps_queue_origins_independent() {
-        use GpuQueue::*;
-        let mut frame = GpuFrame {
-            mode: GpuProfileMode::Overlap,
-            frame_index: 17,
-            batches: vec![
-                batch(Graphics, 36),
-                batch(AsyncCompute, 64),
-                batch(Transfer, 0),
-                batch(Graphics, 36),
-            ],
-        };
-        decode(
-            &mut frame,
-            &[Some(0), Some(2), None, Some(4)],
-            &[(1 << 36) - 3, 2, u64::MAX - 1, 1, 8, 12],
-            2.0,
-        );
-        let g = &frame.batches;
-        assert!((g[0].duration_ms().unwrap() - 0.000010).abs() < 1e-12);
-        assert_eq!(g[1].passes[0].start_ms, Some(0.));
-        assert!((g[1].duration_ms().unwrap() - 0.000006).abs() < 1e-12);
-        assert!(g[2].duration_ms().is_none());
-        assert!((g[3].passes[0].start_ms.unwrap() - 0.000022).abs() < 1e-12);
-    }
-
-    #[test]
-    fn late_results_do_not_leak_into_new_captures() {
-        let p = GpuProfiler::default();
-        p.set_interval(12);
-        let old = p.0.config.load(Ordering::Relaxed);
-        p.set_interval(1);
-        p.publish(old, GpuFrame::default());
-        assert!(p.latest().is_none());
-        let current = p.0.config.load(Ordering::Relaxed);
-        for n in [12, 11] {
-            p.publish(
-                current,
-                GpuFrame {
-                    frame_index: n,
-                    ..Default::default()
-                },
-            );
-        }
-        assert_eq!(p.latest().unwrap().frame_index, 12);
-        assert_eq!(
-            p.drain().iter().map(|f| f.frame_index).collect::<Vec<_>>(),
-            [11, 12]
-        );
-        assert!(p.latest().is_none());
-    }
-}
+mod tests;

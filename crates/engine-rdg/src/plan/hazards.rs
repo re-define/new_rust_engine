@@ -37,49 +37,20 @@ impl Slots {
         self.image_offsets[i]..self.image_offsets[i + 1]
     }
 
-    pub(super) fn for_each_image_slot(
+    pub(super) fn image_slots(
         &self,
         images: &[ImageStateTrack],
         a: RdgImageAccess,
-        mut f: impl FnMut(usize),
-    ) {
+    ) -> impl Iterator<Item = usize> + use<> {
         let i = a.id.0 as usize;
         let base = self.image_offsets[i];
-        let total_mips = self.image_mips[i] as u32;
-        let total_layers = images[i].layer_count() as u32;
-        let (mb, me) = a.resolved_mip_range(total_mips);
-        let (lb, le) = a.resolved_layer_range(total_layers);
         let stride = self.image_mips[i];
-        for layer in lb..le {
+        let (mb, me) = a.resolved_mip_range(stride as u32);
+        let (lb, le) = a.resolved_layer_range(images[i].layer_count() as u32);
+        (lb..le).flat_map(move |layer| {
             let row = base + (layer as usize) * stride;
-            for mip in mb..me {
-                f(row + mip as usize);
-            }
-        }
-    }
-
-    pub(super) fn any_image_slot(
-        &self,
-        images: &[ImageStateTrack],
-        a: RdgImageAccess,
-        mut pred: impl FnMut(usize) -> bool,
-    ) -> bool {
-        let i = a.id.0 as usize;
-        let base = self.image_offsets[i];
-        let total_mips = self.image_mips[i] as u32;
-        let total_layers = images[i].layer_count() as u32;
-        let (mb, me) = a.resolved_mip_range(total_mips);
-        let (lb, le) = a.resolved_layer_range(total_layers);
-        let stride = self.image_mips[i];
-        for layer in lb..le {
-            let row = base + (layer as usize) * stride;
-            for mip in mb..me {
-                if pred(row + mip as usize) {
-                    return true;
-                }
-            }
-        }
-        false
+            (mb..me).map(move |mip| row + mip as usize)
+        })
     }
 
     pub(super) fn buffer(&self, id: RdgBufferId) -> usize {

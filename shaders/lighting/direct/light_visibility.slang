@@ -1,3 +1,5 @@
+#ifndef LIGHT_VISIBILITY_INCLUDED
+#define LIGHT_VISIBILITY_INCLUDED
 // Common local emitter sample. World distances and emitter dimensions are in
 // metres. The estimator budget never selects a visibility implementation.
 bool requiresVisibility(GpuLight light,bool enabled) {
@@ -20,10 +22,20 @@ VisibilityQuery lightQuery(GpuLight light,float3 p,float3 n,float2 sampleUV){
     q.cone=radius/max(distance,0.001);
     return q;
 }
-float localVisibility(GpuCamera cam,uint64_t tlas,uint64_t table,uint64_t vis,
-                      bool enabled,GpuLight light,float3 p,float3 n,float2 sampleUV) {
-    if(!requiresVisibility(light,enabled))return 1;
-    VisibilityQuery q=lightQuery(light,p,n,sampleUV);
+// Variant for callers that already handle non-degenerate TubeArea lights via `tubeVisibilityQuery`,
+// dead-stripping `capsuleVector` from the RT shader.
+VisibilityQuery lightQueryNonTube(GpuLight light,float3 p,float3 n,float2 sampleUV){
+    VisibilityQuery q;
+    float radius;
+    float3 d=sampleNonTubeEmitter(light,p,sampleUV,radius);
+    q.origin=p+n*(dot(n,d)>=0?0.001:-0.001);
+    float distance=length(d);
+    q.distance=distance;
+    q.direction=d/max(distance,1e-6);
+    q.cone=radius/max(distance,0.001);
+    return q;
+}
+float queryVisibility(GpuCamera cam,uint64_t tlas,uint64_t table,uint64_t vis,VisibilityQuery q) {
     if(q.distance<=0.01) return 1;
 #ifdef USE_RAY_QUERY
     return shadowRay(cam,tlas,table,q.origin,q.direction,q.distance,0.01)?0:1;
@@ -34,6 +46,11 @@ float localVisibility(GpuCamera cam,uint64_t tlas,uint64_t table,uint64_t vis,
     uint steps=uint(lerp(8.0,5.0,saturate(q.cone*4.0)));
     return traceDepth(cam,vis,q.origin,q.direction,reach,steps,hit)?0:1;
 #endif
+}
+float localVisibility(GpuCamera cam,uint64_t tlas,uint64_t table,uint64_t vis,
+                      bool enabled,GpuLight light,float3 p,float3 n,float2 sampleUV) {
+    if(!requiresVisibility(light,enabled))return 1;
+    return queryVisibility(cam,tlas,table,vis,lightQuery(light,p,n,sampleUV));
 }
 
 // Hardware-opaque shadow ray for secondary/indirect hit lighting (GI, RadianceCache,
@@ -49,3 +66,4 @@ float indirectLocalVisibility(GpuCamera cam,uint64_t tlas,bool enabled,GpuLight 
     return 1;
 #endif
 }
+#endif

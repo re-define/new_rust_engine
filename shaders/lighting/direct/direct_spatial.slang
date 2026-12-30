@@ -6,6 +6,7 @@ struct FilterTap {
     uint confidence;
 };
 groupshared FilterTap spatialTile[CACHE_TEXELS];
+groupshared float2 sDisk8[4][8];
 
 float2 confidenceDeviation(uint index) {
     float2 sum=0,sum2=0;
@@ -56,24 +57,29 @@ void filterLobes(GpuCamera cam,uint2 px,uint center,Receiver s,DirectRecord r,
     active.y=young?(cv.y>0.2 && frames>=4):(cv.y>0.5 || noisy.y);
     if(!any(active))return;
     uint count=uint(round(MEGA_QUALITY.spatialSamples*(1+disocclusion)));
-    uint2 seed=uint2(pcg16(uint3(px&1u,cam.screen_and_counts.w)).xy*65536.);
+    uint parity=(px.x&1u)|((px.y&1u)<<1u);
+    bool useTable=(count==8u);
+    uint2 seed=useTable?uint2(0u):uint2(pcg16(uint3(px&1u,cam.screen_and_counts.w)).xy*65536.);
     float halfAngle=min(1.5707963,(atan(3*s.rough*s.rough)+0.01)*(1+disocclusion));
+    float cosMaxAngle=cos(max(active.x?1.0:0.0,active.y?halfAngle:0.0));
     float3 sumD=diffuse,sumS=specular;
     float2 total=1;
     float2 y=float2(lightLuma(diffuse),lightLuma(specular));
     float2 invStd=rcp(max(sigma,0.001/exposure));
     uint2 size=cam.screen_and_counts.xy;
     DirectRecord* records=(DirectRecord*)pc.current;
-    // `cam.view` is an orthonormal camera-origin rotation, so `dot(p-s.p, s.n)` is
-    // exact in view space — reconstruct `qView` directly from packed FP16 depth in
-    // `tap.receiver.x` with 2 MADs (eliminates 20-40x `vis64` reads + `inv_view_proj`!).
+    // Factor view-space `dot(qView - sView, sNView) / s.depth` into 3 scalar constants per pixel.
     float3 sView=mul((float3x3)cam.view,s.p);
     float3 sNView=mul((float3x3)cam.view,s.n);
+    float invDepth=rcp(s.depth);
     float2 invProj=rcp(float2(cam.proj[0][0],cam.proj[1][1]));
+    float2 cXY=sNView.xy*invProj*invDepth;
+    float cZ=-sNView.z*invDepth;
+    float cBias=-dot(sView,sNView)*invDepth;
     float2 invSize2=2.0/float2(size);
     float2 ndcBias=cam.jitter_and_flags.xy-1.0;
     [loop]for(uint k=0;k<count;k++) {
-        float2 offset=8*concentricDisk(hammersley16(k,count,seed));
+        float2 offset=useTable?sDisk8[parity][k]:(8.0*concentricDisk(hammersley16(k,count,seed)));
         int2 q=int2(floor(float2(px)+offset+0.5));
         if(any(q<0) || any(q>=int2(size)))continue;
         DirectRecord tap=records[indexOf(size,uint2(q))];
@@ -81,13 +87,16 @@ void filterLobes(GpuCamera cam,uint2 px,uint center,Receiver s,DirectRecord r,
         float qDepth=unpackPair(tap.receiver.x).x;
         if(qDepth<=1e-4)continue;
         float2 qNdc=(float2(q)+0.5)*invSize2+ndcBias;
-        float3 qView=float3(qNdc*(qDepth*invProj),-qDepth);
-        float dz=dot(qView-sView,sNView)/s.depth;
-        float angle=acos(saturate(dot(s.n,previousNormal(tap.receiver.y))));
+        float dz=qDepth*(dot(qNdc,cXY)+cZ)+cBias;
+        float dz2=10000.0*dz*dz;
+        if(dz2>18.0)continue; // exp2(-18) < 4e-6
+        float ndot=dot(s.n,previousNormal(tap.receiver.y));
+        if(ndot<=cosMaxAngle)continue;
+        float angle=acos(saturate(ndot));
         float2 normalWeight=saturate(1-angle/float2(1,halfAngle));
         float3 d=unpackRadiance(tap.color.x),v=unpackRadiance(tap.color.y);
         float2 delta=abs(y-float2(lightLuma(d),lightLuma(v)));
-        float2 w=normalWeight*exp2(-10000*dz*dz-delta*invStd);
+        float2 w=normalWeight*exp2(-dz2-delta*invStd);
         w=select(active,w,0.);
         sumD+=w.x*d;
         sumS+=w.y*v;
@@ -100,23 +109,31 @@ void filterLobes(GpuCamera cam,uint2 px,uint center,Receiver s,DirectRecord r,
 [shader("compute")]
 [numthreads(8,8,1)]
 void cs_direct_spatial(uint3 gid:SV_GroupID,uint3 tid:SV_GroupThreadID,uint lane:SV_GroupIndex) {
+    if (pc.stride == 0u) return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 size=cam.screen_and_counts.xy;
     DirectRecord* history=(DirectRecord*)pc.current;
-    [loop]for(uint k=lane;k<CACHE_TEXELS;k+=64) {
-        int2 q=int2(gid.xy*8+uint2(k%CACHE_EDGE,k/CACHE_EDGE))-2;
+    // Precompute the 4x8 `count == 8` concentricDisk offsets once per workgroup (eliminates 7.4M sin/cos!).
+    if (lane < 32u) {
+        uint parity = lane >> 3u;
+        uint k = lane & 7u;
+        uint2 seed = uint2(pcg16(uint3(parity & 1u, parity >> 1u, cam.screen_and_counts.w)).xy * 65536.0);
+        sDisk8[parity][k] = 8.0 * concentricDisk(hammersley16(k, 8u, seed));
+    }
+    [loop]for(uint k=lane;k<CACHE_TEXELS;k+=64u) {
+        int2 q=int2(gid.xy*8u+uint2(k%CACHE_EDGE,k/CACHE_EDGE))-2;
         DirectRecord a=history[indexOf(size,uint2(clamp(q,0,int2(size)-1)))];
-        bool valid=all(q>=0) && all(q<int2(size)) && a.receiver.x!=0;
-        FilterTap tap={a.moments,valid?a.confidence:packPair(float2(1))};
+        bool valid=all(q>=0) && all(q<int2(size)) && a.receiver.x!=0u;
+        FilterTap tap={valid?a.moments:uint2(0u),valid?a.confidence:packPair(float2(1))};
         spatialTile[k]=tap;
     }
     GroupMemoryBarrierWithGroupSync();
-    uint2 px=gid.xy*8+tid.xy;
+    uint2 px=gid.xy*8u+tid.xy;
     if(any(px>=size))return;
     uint index=indexOf(size,px);
     DirectRecord r=history[index];
     Receiver s;
-    if(r.receiver.x==0 || !receiver(cam,px,s))return;
+    if(r.receiver.x==0u || !receiver(cam,px,s))return;
     float3 diffuse=unpackRadiance(r.color.x),specular=unpackRadiance(r.color.y);
     filterLobes(cam,px,tid.x+2+(tid.y+2)*CACHE_EDGE,s,r,diffuse,specular);
     float3 albedo;

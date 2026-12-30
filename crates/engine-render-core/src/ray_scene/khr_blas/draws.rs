@@ -1,11 +1,12 @@
 //! Sort character draws before other instances, preserving all per-instance motion and shading.
 use super::KhrBlasPool;
+use crate::ray_scene::assembly::{AssemblyCache, AssemblyExpandCtx, previous_model};
 use crate::ray_scene::surfaces::{Blas, Surface};
 use crate::ray_scene::{RayInput, RayScene, is_valid_affine};
 use crate::{RenderItem, RenderSnapshot, snapshot::pack_unorm8x4};
 use anyhow::Result;
-use engine_assets::{AssetRegistry, MeshAsset, NaniteAssemblyAsset};
-use engine_core::{AssetHandle, AssetId};
+use engine_assets::{AssetRegistry, MeshAsset};
+use engine_core::AssetHandle;
 use engine_rhi_vulkan::{VulkanDevice, mega::AccelerationBuild};
 use glam::Mat4;
 use std::sync::Arc;
@@ -92,135 +93,6 @@ impl KhrBlasPool {
     }
 }
 
-fn previous_model(item: RenderItem<'_>, origin: glam::DVec3, model: Mat4) -> Mat4 {
-    if item.motion_valid() {
-        item.previous_model_at(origin)
-    } else {
-        model
-    }
-}
-
-struct AssemblyFrame<'a> {
-    device: &'a Arc<VulkanDevice>,
-    assets: &'a AssetRegistry,
-    matrices: &'a [Mat4],
-    uploaded: usize,
-    cache: Vec<(AssetId, Option<Arc<NaniteAssemblyAsset>>)>,
-}
-
-impl AssemblyFrame<'_> {
-    fn emit(
-        &mut self,
-        scene: &mut RayScene,
-        item: RenderItem<'_>,
-        model: Mat4,
-        input: &mut RayInput<'_>,
-        builds: &mut Vec<AccelerationBuild>,
-    ) -> Result<()> {
-        let asm_id = item.geometry().assembly;
-        let assembly = if let Some((_, cached)) = self.cache.iter().find(|(cid, _)| *cid == asm_id)
-        {
-            cached.clone()
-        } else {
-            let fetched = self
-                .assets
-                .get(AssetHandle::<NaniteAssemblyAsset>::new(asm_id));
-            if self.cache.len() < 64 {
-                self.cache.push((asm_id, fetched.clone()));
-            }
-            fetched
-        };
-        let Some(assembly) = assembly else {
-            return Ok(());
-        };
-        let has_skin = item.skin().count > 0;
-        let is_dynamic = item.dynamic() || has_skin;
-        let prev_m = if is_dynamic {
-            previous_model(item, input.scene_origin, model)
-        } else {
-            model
-        };
-        let model_ok = !has_skin && is_valid_affine(model);
-        let tint = item.surface().tint;
-        let casts = item.geometry().cast_shadow;
-        let skin = item.skin();
-        let prev_b = if item.motion_valid()
-            && skin.previous.saturating_add(skin.count) as usize <= self.uploaded
-        {
-            skin.previous
-        } else {
-            skin.offset
-        };
-        for p in &assembly.placements {
-            let Some(part) = assembly.parts.get(p.part_index as usize) else {
-                continue;
-            };
-            let id = part.mesh.id;
-            if !id.is_valid() {
-                continue;
-            }
-            let (part_model, part_prev) = if !has_skin && p.local_transform == Mat4::IDENTITY {
-                if !model_ok {
-                    continue;
-                }
-                (model, prev_m)
-            } else {
-                let bone = |base: u32| {
-                    if p.bone_index >= item.skin().count {
-                        return Mat4::IDENTITY;
-                    }
-                    self.matrices
-                        .get(base.saturating_add(p.bone_index) as usize)
-                        .copied()
-                        .unwrap_or(Mat4::IDENTITY)
-                };
-                let m = model * bone(item.skin().offset) * p.local_transform;
-                if !is_valid_affine(m) {
-                    continue;
-                }
-                let pm = if is_dynamic {
-                    prev_m * bone(prev_b) * p.local_transform
-                } else {
-                    m
-                };
-                (m, pm)
-            };
-            let mesh = self.assets.get(AssetHandle::<MeshAsset>::new(id));
-            scene.touched.insert(id, scene.epoch);
-            let mat = scene.static_emit_cache.lookup_material(
-                scene.prepare_epoch,
-                part.material.id,
-                input.materials,
-            );
-            let Some(blas) = scene.khr_pool.ensure_static_or_ndag(
-                self.device,
-                id,
-                mesh.as_deref(),
-                (input.asset_dag_id.get(&id).copied(), input.geom_streaming),
-                !mat.cutout,
-                builds,
-            )?
-            else {
-                continue;
-            };
-            let surface = Surface {
-                material: mat,
-                tint: pack_unorm8x4(std::array::from_fn(|i| tint[i] * p.tint[i])),
-                casts,
-            };
-            if is_dynamic {
-                scene
-                    .persistent
-                    .emit_dynamic_animated(part_model, part_prev, blas, surface);
-            } else {
-                scene.persistent.emit_dynamic(part_model, blas, surface);
-            }
-        }
-
-        Ok(())
-    }
-}
-
 impl RayScene {
     pub(super) fn emit_khr_instances(
         &mut self,
@@ -233,13 +105,13 @@ impl RayScene {
         let origin = input.scene_origin;
         let matrices = &snapshot.scene.skin_matrices;
         let uploaded = matrices.len().min(crate::GpuSceneCache::MAX_SKIN_MATRICES);
-        let mut assemblies = AssemblyFrame {
-            device: d,
+        let asm_ctx = AssemblyExpandCtx {
             assets,
+            origin,
             matrices,
             uploaded,
-            cache: Vec::new(),
         };
+        let mut asm_cache = AssemblyCache::new();
         self.persistent.begin_frame(origin);
         let draws = self
             .khr_pool
@@ -248,7 +120,45 @@ impl RayScene {
             let item = draw.item;
             let model = item.model_at(origin);
             let Some(mesh) = draw.mesh else {
-                assemblies.emit(self, item, model, input, builds)?;
+                asm_cache.try_for_each_part(&asm_ctx, item, model, |part| -> Result<()> {
+                    let mesh = assets.get(AssetHandle::<MeshAsset>::new(part.mesh_id));
+                    self.touched.insert(part.mesh_id, self.epoch);
+                    let mat = self.static_emit_cache.lookup_material(
+                        self.prepare_epoch,
+                        part.material_id,
+                        input.materials,
+                    );
+                    let Some(blas) = self.khr_pool.ensure_static_or_ndag(
+                        d,
+                        part.mesh_id,
+                        mesh.as_deref(),
+                        (
+                            input.asset_dag_id.get(&part.mesh_id).copied(),
+                            input.geom_streaming,
+                        ),
+                        !mat.cutout,
+                        builds,
+                    )?
+                    else {
+                        return Ok(());
+                    };
+                    let surface = Surface {
+                        material: mat,
+                        tint: part.tint,
+                        casts: part.casts,
+                    };
+                    if part.is_dynamic {
+                        self.persistent.emit_dynamic_animated(
+                            part.model,
+                            part.previous,
+                            blas,
+                            surface,
+                        );
+                    } else {
+                        self.persistent.emit_dynamic(part.model, blas, surface);
+                    }
+                    Ok(())
+                })?;
                 continue;
             };
             let id = item.geometry().mesh.id;

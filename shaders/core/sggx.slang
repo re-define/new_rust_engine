@@ -2,7 +2,7 @@
 // Official UE Analytic SGGX Microflake Functions (`Engine/Shaders/Private/SGGX.ush`)
 // =============================================================================
 float sggxProjectedArea(float a2, float NoV) {
-    return sqrt(max(NoV * NoV + a2 * (1.0 - NoV * NoV), 1e-6));
+    return sqrt(max(lerp(a2, 1.0, NoV * NoV), 1e-6));
 }
 
 float sggxConvolve(float geo_a2, float mat_a2) {

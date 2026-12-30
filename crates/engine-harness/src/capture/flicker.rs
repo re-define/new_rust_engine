@@ -181,42 +181,12 @@ fn measure(
             warmup_jittered += u32::from(phase != [0.; 2]);
             continue;
         };
-        ensure!(
-            out.metrics.fresh_delivery
-                && out.metrics.frame_id == start + u64::from(step)
-                && out.metrics.frame_id == out.time.frame_id
-                && out.time.history_epoch == start,
-            "unexpected audit readback at sample {f}: GPU {}, simulation {}, history {} (expected frame {}, history {start})",
-            out.metrics.frame_id,
-            out.time.frame_id,
-            out.time.history_epoch,
-            start + u64::from(step)
-        );
-        ensure!(
-            out.rendered_view == view && out.time.input.game_s() == input.game_s(),
-            "camera or simulation step changed at sample {f}"
-        );
+        verify_sample_outcome(&out, start, step, f, view, input)?;
         if phase != [0.; 2] && !phases.contains(&phase) {
             phases.push(phase);
         }
         if matches!(f, 5 | 10 | 15) {
-            let gs = out.metrics.gpu_stream;
-            let cands_est =
-                gs.tri_clusters_pass1 + gs.tri_clusters_hiz_culled + gs.voxel_clusters_visible;
-            println!(
-                "[{label}] f={f:2} | hour={:.4} | VSM req={} hit={} dirty={} pool={} | BVH={} Grp={} Cand~={} SWBr={} HWBr={} ShBr={}",
-                cel.hour,
-                gs.vsm_pages_requested,
-                gs.vsm_cache_hits,
-                gs.vsm_dirty_updates,
-                gs.vsm_pool_used,
-                gs.bvh_nodes_visited,
-                gs.dag_groups_selected,
-                cands_est,
-                gs.soft_bricks_rendered,
-                gs.voxel_bricks_rendered,
-                gs.shadow_bricks,
-            );
+            print_sample_telemetry(label, f, cel.hour, &out.metrics.gpu_stream);
         }
         let pixels = out.rgba8.as_deref().context("missing audit image")?;
         let visibility = out
@@ -248,4 +218,52 @@ fn measure(
         frames,
         flicker: audit.save(out_dir, label)?,
     })
+}
+
+fn verify_sample_outcome(
+    out: &engine_runtime::FrameOutcome,
+    start: u64,
+    step: u32,
+    sample: u32,
+    view: (glam::DVec3, glam::DVec3),
+    input: FrameInput,
+) -> Result<()> {
+    ensure!(
+        out.metrics.fresh_delivery
+            && out.metrics.frame_id == start + u64::from(step)
+            && out.metrics.frame_id == out.time.frame_id
+            && out.time.history_epoch == start,
+        "unexpected audit readback at sample {sample}: GPU {}, simulation {}, history {} (expected frame {}, history {start})",
+        out.metrics.frame_id,
+        out.time.frame_id,
+        out.time.history_epoch,
+        start + u64::from(step)
+    );
+    ensure!(
+        out.rendered_view == view && out.time.input.game_s() == input.game_s(),
+        "camera or simulation step changed at sample {sample}"
+    );
+    Ok(())
+}
+
+fn print_sample_telemetry(
+    label: &str,
+    sample: u32,
+    hour: f32,
+    gs: &engine_runtime::GpuStreamStats,
+) {
+    let cands_est = gs.tri_clusters_pass1 + gs.tri_clusters_hiz_culled + gs.voxel_clusters_visible;
+    println!(
+        "[{label}] f={sample:2} | hour={hour:.4} | VSM req={} hit={} dirty={} pool={} | BVH={} Grp={} Cand~={} SWBr={} HWBr={} ShBr={}",
+        gs.vsm_pages_requested,
+        gs.vsm_cache_hits,
+        gs.vsm_dirty_updates,
+        gs.vsm_pool_used,
+        gs.bvh_nodes_visited,
+        gs.dag_groups_selected,
+        cands_est,
+        gs.soft_bricks_rendered,
+        gs.voxel_bricks_rendered,
+        gs.shadow_bricks,
+    );
 }

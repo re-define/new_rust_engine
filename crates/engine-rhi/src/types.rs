@@ -109,14 +109,11 @@ pub enum Format {
     Bc5UnormBlock,
     Bc7UnormBlock,
     Bc7SrgbBlock,
-    /// Backend-specific raw format code (e.g. uncommon swapchain surface formats).
-    Custom(i32),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MemoryLocation {
     #[default]
-    Unknown,
     GpuOnly,
     CpuToGpu,
     GpuToCpu,

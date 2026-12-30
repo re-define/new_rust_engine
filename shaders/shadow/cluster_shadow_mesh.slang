@@ -64,6 +64,9 @@ void ms_main(
     uint level = job.z;
     float4x4 svp = cam.shadow_view_proj_far;
     if (pc.raster.frame != 0) svp = vsmProjection(cam, *(GpuVsmFrame*)pc.raster.frame, level);
+    // Pre-multiply shadow MVP once per meshlet (halves per-vertex mat4 multiplies!).
+    float4x4 shadow_mvp = mul(svp, model);
+    uint view_bits = level | (vsmDynamic(inst) ? VSM_DYNAMIC : 0u);
     VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
     uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
     uint* page_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
@@ -74,11 +77,10 @@ void ms_main(
         uint pvi = m_voff + i;
         VertexData v = page_verts[pvi];
         float3 local_pos = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
-        float4 world4 = mul(model, float4(local_pos, 1.0));
-        verts[i].position = mul(svp, world4);
+        verts[i].position = mul(shadow_mvp, float4(local_pos, 1.0));
         verts[i].material = eff_mat_idx;
         verts[i].uv = v.uv;
-        verts[i].view = level | (vsmDynamic(inst) ? VSM_DYNAMIC : 0u);
+        verts[i].view = view_bits;
     }
 
     for (uint t = gtid.x; t < tcnt; t += 32u) {

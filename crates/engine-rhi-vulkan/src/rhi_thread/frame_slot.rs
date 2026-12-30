@@ -21,6 +21,12 @@ impl FrameTimelines {
             debug_assert_eq!((self.compute, self.transfer), (0, 0));
             return Ok(());
         }
+        if self.compute == 0
+            && self.transfer == 0
+            && device.completed_graphics_timeline()? >= self.graphics
+        {
+            return Ok(());
+        }
         let semaphores = [
             device.graphics_timeline,
             device.compute_timeline,
@@ -40,7 +46,7 @@ impl FrameTimelines {
 pub(super) struct FrameSlot {
     device: Arc<VulkanDevice>,
     pub graphics: BatchPool,
-    pub compute: BatchPool,
+    pub compute: Option<BatchPool>,
     pub transfer: BatchPool,
     pub profile: TimestampSlot,
     pub image_available: vk::Semaphore,
@@ -49,10 +55,15 @@ pub(super) struct FrameSlot {
 
 impl FrameSlot {
     pub fn new(device: &Arc<VulkanDevice>, output: &GpuProfiler) -> Result<Self> {
+        let compute = if device.queues.has_dedicated_compute {
+            Some(BatchPool::new(device.clone(), device.queues.compute)?)
+        } else {
+            None
+        };
         Ok(Self {
             device: device.clone(),
             graphics: BatchPool::new(device.clone(), device.queues.graphics)?,
-            compute: BatchPool::new(device.clone(), device.queues.compute)?,
+            compute,
             transfer: BatchPool::new(device.clone(), device.queues.transfer)?,
             profile: TimestampSlot::new(device.clone(), output.clone()),
             image_available: unsafe {

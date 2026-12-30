@@ -31,7 +31,9 @@ bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
         Lobes l=lobes(m,0);
         float ndv=max(dot(s.n,normalize(-s.p)),0.004);
         float3 f0=baseF0(l,color,metal);
-        float f_dielectric=f0.r+(max(1.0-rough,f0.r)-f0.r)*pow(saturate(1.0-ndv),5.0);
+        float oneMinusNdv=saturate(1.0-ndv);
+        float f2=oneMinusNdv*oneMinusNdv;
+        float f_dielectric=f0.r+(max(1.0-rough,f0.r)-f0.r)*(f2*f2*oneMinusNdv);
         s.diffuseScale=(1.0-f_dielectric)*(1.0-metal)*(1.0-l.transmission)*coatTransmission(l,ndv);
         s.diffuse=saturate(color)*s.diffuseScale;
     } else s.emission=color;

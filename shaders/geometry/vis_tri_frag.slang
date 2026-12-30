@@ -60,12 +60,14 @@ void drawClusterMasked<let AUDIT : bool>(ClusterVisFragIn inp) {
 
 void drawClusterOpaque<let AUDIT : bool>(ClusterOpaqueFragIn inp) {
     uint2 px = uint2(inp.clip_pos.xy);
-    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    if (px.x < cam.screen_and_counts.x && px.y < cam.screen_and_counts.y) {
-        bool lost = submitVisibility<AUDIT>((uint64_t*)pc.vis64_bda, px.y * cam.screen_and_counts.x + px.x,
+    // Read only `screen_and_counts.xy` via pointer instead of copying the 864 B `GpuCamera` struct!
+    GpuCamera* cam = (GpuCamera*)pc.camera_bda;
+    uint2 scr = cam->screen_and_counts.xy;
+    if (px.x < scr.x && px.y < scr.y) {
+        bool lost = submitVisibility<AUDIT>((uint64_t*)pc.vis64_bda, px.y * scr.x + px.x,
                                             packVis64(inp.clip_pos.z, inp.vis_id));
         if (AUDIT) {
-            uint64_t fb = ((GpuVisFrameDesc*)cam.vis_frame_bda)->feedback_bda;
+            uint64_t fb = ((GpuVisFrameDesc*)cam->vis_frame_bda)->feedback_bda;
             auditSum(fb, FB_AUDIT_HW_COVERED, 1);
             auditSum(fb, FB_AUDIT_HW_LOST, uint(lost));
         }

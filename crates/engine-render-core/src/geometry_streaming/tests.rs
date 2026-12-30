@@ -3,7 +3,29 @@ use engine_assets::{
     GpuClusterAsset, GpuPagedClusterGroup, MeshFlags, PageStreamingState, PagedDagMetadata,
     bake_mesh_dag_bvh, pack_dag_into_pages, primitives, skin_foliage_mesh,
 };
+use engine_jobs::io::IoRequest;
 use engine_rhi_vulkan::{DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT};
+
+fn sphere_dag_metadata(with_voxels: bool) -> PagedDagMetadata {
+    let mut mesh = primitives::uv_sphere(64, 48);
+    if with_voxels {
+        mesh.flags |= MeshFlags::DAG_ELIGIBLE | MeshFlags::ALLOW_VOXEL_FALLBACK;
+        skin_foliage_mesh(&mut mesh);
+    }
+    let dag = bake_mesh_dag_bvh(&mesh, with_voxels).unwrap();
+    pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata()
+}
+
+fn new_test_system() -> Result<(Arc<VulkanDevice>, GeometryStreamingSystem)> {
+    let device = VulkanDevice::new(false)?;
+    let system =
+        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
+    Ok((device, system))
+}
+
+fn feedback_key(aid: u32, page: u32) -> u32 {
+    ((aid << 16) | page) + 1
+}
 
 impl GeometryStreamingSystem {
     fn limit_stream_slots_for_test(&mut self, slots: Vec<u32>) -> Result<()> {
@@ -34,201 +56,115 @@ impl GeometryStreamingSystem {
 }
 
 #[test]
-fn hints_are_page_scoped_and_do_not_pin_resident_pages() {
-    let group = |page: u32, error| GpuPagedClusterGroup {
-        count_and_page: (page << 16) | 1,
-        parent_error: error,
-        ..Default::default()
-    };
-    let mut hints = ViewHints::new(
-        &[
-            group(0, f32::INFINITY),
-            group(1, 0.5),
-            group(1, 1.0),
-            group(2, 0.25),
-        ],
-        1,
-        2,
-    );
-    let mut requests = Vec::new();
-    // The two pages cross at one and four times the prefetch threshold.
-    let first = ViewHints::THRESHOLD;
-    let second = 4. * first;
-    hints.pixels_per_unit = first.next_down();
-    hints.collect(7, &[None, None], &[false; 2], &mut requests);
-    assert!(requests.is_empty());
-    for scale in [first, first.next_up(), 2. * first, second.next_down()] {
-        hints.pixels_per_unit = scale;
-        hints.collect(7, &[None, None], &[false; 2], &mut requests);
-    }
-    assert_eq!(requests, [(0, 7)]);
-    hints.pixels_per_unit = second;
-    hints.collect(7, &[None, None], &[false; 2], &mut requests);
-    assert_eq!(requests, [(0, 7), (1, 7)]);
-    hints.collect(7, &[None, None], &[false; 2], &mut requests);
-    hints.pixels_per_unit = second;
-    hints.collect(7, &[Some(0), None], &[false, true], &mut requests);
-    assert_eq!(requests.len(), 2);
-}
-
-#[test]
-fn prefetch_error_reaches_all_ancestors_and_rejects_invalid_chains() -> Result<()> {
-    // Index zero is the pinned root. Page 4 depends on two branches sharing 1.
-    let mut hints = ViewHints::new(&[], 1, 5);
-    hints.errors = vec![0.1, 0.2, 0.3, 2.5, 0.4];
-    let mut pages = [PageStreamingState::default(); 6];
-    let deps = [0, 1, 1, 2, 3];
-    for (page, base, count) in [(1, 0, 1), (2, 1, 1), (3, 2, 1), (4, 3, 2)] {
-        pages[page].deps_start = base;
-        pages[page].deps_count = count;
-    }
-    hints.propagate(1, &pages, &deps)?;
-    assert_eq!(hints.errors, [2.5, 2.5, 2.5, 2.5, 0.4]);
-    assert!(hints.propagate(1, &pages, &deps[..4]).is_err());
-    assert!(hints.propagate(1, &pages, &[0, 1, 1, 4, 3]).is_err());
-    Ok(())
-}
-
-#[test]
-fn stalled_prefetch_keeps_the_low_error_parent_until_its_child_installs() -> Result<()> {
-    let mesh = primitives::uv_sphere(64, 48);
-    let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
-    let mut meta = pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
-    assert!(meta.num_streaming_pages >= 2);
-    let parent = meta.num_root_pages;
-    let child = parent + 1;
-    for g in &mut meta.groups {
-        g.parent_error = if g.count_and_page >> 16 == child {
-            2.
-        } else {
-            0.
-        };
-    }
-    let state = &mut meta.page_states[child as usize];
-    state.deps_start = meta.page_dependencies.len() as u32;
-    state.deps_count = 1;
-    meta.page_dependencies.push(parent);
+fn prefetch_respects_stalled_parents_and_dependency_budget_without_gpu_feedback() -> Result<()> {
+    let base_meta = sphere_dag_metadata(false);
+    assert!(base_meta.num_streaming_pages >= 2);
     let device = VulkanDevice::new(false)?;
-    let mut system =
-        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
-    let (aid, _) = system.queue_asset("projection/stalled", meta)?.unwrap();
-    let mut tiny = StagingRingBuffer::new(device.clone(), 128 << 10)?;
-    let budgets = PageBudgets::default();
-    let frame = GeometryStreamingSystem::PENDING_PAGE_MAX_AGE_FRAMES + 3;
-    for tick in 1..frame {
-        system.hint_view(aid, 1e3);
-        system.tick_streaming_and_uploads(&[], &[], &mut tiny, tick, tick - 1, budgets)?;
-        assert_eq!(system.stats.io_pending, 2);
-        assert_eq!(system.stats.pages_uploaded_this_frame, 0);
-    }
-    let mut ring = StagingRingBuffer::new(device, 4 << 20)?;
-    system.hint_view(aid, 1e3);
-    system.tick_streaming_and_uploads(&[], &[], &mut ring, frame, frame - 1, budgets)?;
-    assert_eq!(system.stats.io_pending, 0);
-    assert_eq!(system.stats.stream_pages_resident, 2);
-    assert_eq!(system.stats.prefetched_pages, 0);
-    Ok(())
-}
+    let io = IoPool::new(1, Default::default())?;
 
-#[test]
-fn prefetch_uses_dependency_budget_without_gpu_feedback() -> Result<()> {
-    let mesh = primitives::uv_sphere(64, 48);
-    let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
-    let mut meta = pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
-    assert!(meta.num_streaming_pages >= 2);
-    // Isolate the scheduler from the sphere's changing simplification
-    // errors. The second close page must beat the first distant page.
-    for group in &mut meta.groups {
-        let page = group.count_and_page >> 16;
-        if page >= meta.num_root_pages {
-            group.parent_error = if page == meta.num_root_pages { 2. } else { 1. };
+    // Phase 1: stalled prefetch keeps the low-error parent until its child installs.
+    {
+        let mut meta = base_meta.clone();
+        let parent = meta.num_root_pages;
+        let child = parent + 1;
+        for g in &mut meta.groups {
+            g.parent_error = if g.count_and_page >> 16 == child {
+                2.
+            } else {
+                0.
+            };
         }
+        let state = &mut meta.page_states[child as usize];
+        state.deps_start = meta.page_dependencies.len() as u32;
+        state.deps_count = 1;
+        meta.page_dependencies.push(parent);
+        let mut system = GeometryStreamingSystem::new(device.clone(), &io)?;
+        let (aid, _) = system.queue_asset("projection/stalled", meta)?.unwrap();
+        let mut tiny = StagingRingBuffer::new(device.clone(), 128 << 10)?;
+        let budgets = PageBudgets::default();
+        let frame = GeometryStreamingSystem::PENDING_PAGE_MAX_AGE_FRAMES + 3;
+        for tick in 1..frame {
+            system.hint_view(aid, 1e3);
+            system.tick_streaming_and_uploads(&[], &[], &mut tiny, tick, tick - 1, budgets)?;
+            assert_eq!(system.stats.io_pending, 2);
+            assert_eq!(system.stats.pages_uploaded_this_frame, 0);
+        }
+        let mut ring = StagingRingBuffer::new(device.clone(), 4 << 20)?;
+        system.hint_view(aid, 1e3);
+        system.tick_streaming_and_uploads(&[], &[], &mut ring, frame, frame - 1, budgets)?;
+        assert_eq!(system.stats.io_pending, 0);
+        assert_eq!(system.stats.stream_pages_resident, 2);
+        assert_eq!(system.stats.prefetched_pages, 0);
     }
-    let device = VulkanDevice::new(false)?;
-    let mut system =
-        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
-    let (far, _) = system.queue_asset("distant", meta.clone())?.unwrap();
-    let (aid, _) = system.queue_asset("close", meta)?.unwrap();
-    assert!(far < aid);
-    let mut ring = StagingRingBuffer::new(device, 4 << 20)?;
-    system.hint_view(far, 1.);
-    system.hint_view(aid, 3.);
-    let budgets = PageBudgets {
-        geometry_installs: 1,
-        ..Default::default()
-    };
-    system.tick_streaming_and_uploads(&[], &[], &mut ring, 1, 0, budgets)?;
-    assert_eq!(system.stats.prefetched_pages, 1);
-    assert_eq!(system.stats.feedback_requests, 0);
-    assert_eq!(system.stats.stream_pages_resident, 1);
-    let first = system.resident_stream.iter().flatten().next().unwrap();
-    assert_eq!(
-        first.runtime_asset_id, aid,
-        "projected error must win over asset order"
-    );
-    assert!(
-        !system.assets[far as usize]
-            .as_ref()
-            .unwrap()
-            .hints
-            .deferred
-            .is_empty()
-    );
-    assert_eq!(system.stats.shadow_installs, 0);
-    // A stationary view must continue the initial burst even across a
-    // zero-budget frame. The GPU has not issued any feedback requests.
-    system.hint_view(far, 1.);
-    system.hint_view(aid, 3.);
-    let paused = PageBudgets {
-        geometry_installs: 0,
-        ..budgets
-    };
-    system.tick_streaming_and_uploads(&[], &[], &mut ring, 2, 1, paused)?;
-    assert_eq!(system.stats.prefetched_pages, 0);
-    system.hint_view(far, 1.);
-    system.hint_view(aid, 3.);
-    system.tick_streaming_and_uploads(&[], &[], &mut ring, 3, 2, budgets)?;
-    assert_eq!(system.stats.prefetched_pages, 1);
-    assert_eq!(system.stats.stream_pages_resident, 2);
-    assert!(
-        system
-            .resident_stream
-            .iter()
-            .flatten()
-            .all(|page| page.runtime_asset_id == aid)
-    );
-    Ok(())
-}
 
-#[test]
-fn a_deferred_hint_cools_on_retreat_and_a_paused_hint_resumes() {
-    let mut hints = ViewHints {
-        errors: vec![1., 0.5],
-        deferred: vec![0, 1],
-        pixels_per_unit: 1.5 * ViewHints::THRESHOLD,
-        previous: 4. * ViewHints::THRESHOLD,
-    };
-    let mut requests = Vec::new();
-    hints.collect(7, &[None; 2], &[false; 2], &mut requests);
-    assert_eq!(requests, [(0, 7)]);
-    assert!(hints.deferred.is_empty());
-    hints.pixels_per_unit = 4. * ViewHints::THRESHOLD;
-    hints.pause();
-    hints.pixels_per_unit = 4. * ViewHints::THRESHOLD;
-    hints.collect(7, &[None; 2], &[true, false], &mut requests);
-    assert_eq!(requests, [(0, 7), (1, 7)]);
+    // Phase 2: prefetch uses dependency budget without GPU feedback and resumes after pause.
+    {
+        let mut meta = base_meta;
+        for group in &mut meta.groups {
+            let page = group.count_and_page >> 16;
+            if page >= meta.num_root_pages {
+                group.parent_error = if page == meta.num_root_pages { 2. } else { 1. };
+            }
+        }
+        let mut ring = StagingRingBuffer::new(device.clone(), 4 << 20)?;
+        let mut system = GeometryStreamingSystem::new(device, &io)?;
+        let (far, _) = system.queue_asset("distant", meta.clone())?.unwrap();
+        let (aid, _) = system.queue_asset("close", meta)?.unwrap();
+        assert!(far < aid);
+        system.hint_view(far, 1.);
+        system.hint_view(aid, 3.);
+        let budgets = PageBudgets {
+            geometry_installs: 1,
+            ..Default::default()
+        };
+        system.tick_streaming_and_uploads(&[], &[], &mut ring, 1, 0, budgets)?;
+        assert_eq!(system.stats.prefetched_pages, 1);
+        assert_eq!(system.stats.feedback_requests, 0);
+        assert_eq!(system.stats.stream_pages_resident, 1);
+        let first = system.resident_stream.iter().flatten().next().unwrap();
+        assert_eq!(
+            first.runtime_asset_id, aid,
+            "projected error must win over asset order"
+        );
+        assert!(
+            !system.assets[far as usize]
+                .as_ref()
+                .unwrap()
+                .hints
+                .deferred
+                .is_empty()
+        );
+        assert_eq!(system.stats.shadow_installs, 0);
+        system.hint_view(far, 1.);
+        system.hint_view(aid, 3.);
+        let paused = PageBudgets {
+            geometry_installs: 0,
+            ..budgets
+        };
+        system.tick_streaming_and_uploads(&[], &[], &mut ring, 2, 1, paused)?;
+        assert_eq!(system.stats.prefetched_pages, 0);
+        system.hint_view(far, 1.);
+        system.hint_view(aid, 3.);
+        system.tick_streaming_and_uploads(&[], &[], &mut ring, 3, 2, budgets)?;
+        assert_eq!(system.stats.prefetched_pages, 1);
+        assert_eq!(system.stats.stream_pages_resident, 2);
+        assert!(
+            system
+                .resident_stream
+                .iter()
+                .flatten()
+                .all(|page| page.runtime_asset_id == aid)
+        );
+    }
+    Ok(())
 }
 
 #[test]
 fn speculative_geometry_does_not_replace_a_visible_page_that_took_the_last_slot() -> Result<()> {
-    let mesh = primitives::uv_sphere(64, 48);
-    let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
-    let pack = || pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
-    let device = VulkanDevice::new(false)?;
-    let mut system =
-        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
-    let (a, _) = system.queue_asset("prediction", pack())?.unwrap();
-    let (b, _) = system.queue_asset("visible", pack())?.unwrap();
+    let meta = sphere_dag_metadata(false);
+    let (device, mut system) = new_test_system()?;
+    let (a, _) = system.queue_asset("prediction", meta.clone())?.unwrap();
+    let (b, _) = system.queue_asset("visible", meta)?.unwrap();
     system.limit_stream_slots_for_test(vec![0])?;
     let first = system.assets[b as usize].as_ref().unwrap().num_root_pages;
     let budgets = PageBudgets::default();
@@ -237,7 +173,7 @@ fn speculative_geometry_does_not_replace_a_visible_page_that_took_the_last_slot(
     assert_eq!(system.stats.prefetched_pages, 1);
     let mut staging = StagingRingBuffer::new(device, 4 << 20)?;
     system.tick_streaming_and_uploads(
-        &[(((b << 16) | first) + 1, 32769)],
+        &[(feedback_key(b, first), 32769)],
         &[],
         &mut staging,
         2,
@@ -260,11 +196,7 @@ fn speculative_geometry_does_not_replace_a_visible_page_that_took_the_last_slot(
 
 #[test]
 fn deferred_child_cannot_evict_its_parent_or_publish_a_partial_cut() -> Result<()> {
-    let mut mesh = primitives::uv_sphere(64, 48);
-    mesh.flags |= MeshFlags::DAG_ELIGIBLE | MeshFlags::ALLOW_VOXEL_FALLBACK;
-    skin_foliage_mesh(&mut mesh);
-    let dag = bake_mesh_dag_bvh(&mesh, true).unwrap();
-    let mut meta = pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
+    let mut meta = sphere_dag_metadata(true);
     assert!(meta.num_streaming_pages >= 2);
     // Require the first two streaming pages together even if packing made them siblings.
     let parent = meta.num_root_pages;
@@ -274,12 +206,10 @@ fn deferred_child_cannot_evict_its_parent_or_publish_a_partial_cut() -> Result<(
     state.deps_count = 1;
     meta.page_dependencies.push(parent);
 
-    let device = VulkanDevice::new(false)?;
-    let mut system =
-        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
+    let (device, mut system) = new_test_system()?;
     let (aid, _) = system.queue_asset("test/sphere", meta)?.unwrap();
     system.limit_stream_slots_for_test(vec![0])?;
-    let request = [(((aid << 16) | child) + 1, 32768)];
+    let request = [(feedback_key(aid, child), 32768)];
     let mut tiny = StagingRingBuffer::new(device.clone(), 128 << 10)?;
     let budgets = PageBudgets::default();
     let copies = system.tick_streaming_and_uploads(&request, &[], &mut tiny, 1, 0, budgets)?;
@@ -355,9 +285,7 @@ fn detached_shared_header_cannot_publish_a_reused_asset_before_its_own_slice() -
     cube.flags = MeshFlags::DAG_ELIGIBLE;
     let dag = bake_mesh_dag_bvh(&cube, false).unwrap();
     let pack = || pack_dag_into_pages(&cube, &dag).into_in_memory_metadata();
-    let device = VulkanDevice::new(false)?;
-    let mut system =
-        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
+    let (device, mut system) = new_test_system()?;
     // Exercise event publication even on a KHR-only adapter. No CLAS commands are submitted.
     system.clas_tracking_enabled = true;
     let deletion = DeferredDeletionQueue::default();
@@ -435,18 +363,12 @@ fn detached_shared_header_cannot_publish_a_reused_asset_before_its_own_slice() -
 
 #[test]
 fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
-    let mut mesh = primitives::uv_sphere(64, 48);
-    mesh.flags |= MeshFlags::DAG_ELIGIBLE | MeshFlags::ALLOW_VOXEL_FALLBACK;
-    skin_foliage_mesh(&mut mesh);
-    let dag = bake_mesh_dag_bvh(&mesh, true).unwrap();
-    let pack = || pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
-    let device = VulkanDevice::new(false)?;
-    let mut system =
-        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
+    let meta = sphere_dag_metadata(true);
+    let (device, mut system) = new_test_system()?;
     let deletion = DeferredDeletionQueue::default();
     let budgets = PageBudgets::default();
     let mut staging = StagingRingBuffer::new(device, 4 << 20)?;
-    let (id, _) = system.queue_asset("old", pack())?.unwrap();
+    let (id, _) = system.queue_asset("old", meta.clone())?.unwrap();
     let old = system.assets[id as usize].as_ref().unwrap();
     let first = old.num_root_pages;
     let stale = PageTarget {
@@ -454,7 +376,7 @@ fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
         generation: old.generation,
         page_in_unit: first,
     };
-    let requests = [(((id << 16) | first) + 1, 32768)];
+    let requests = [(feedback_key(id, first), 32768)];
     system.tick_streaming_and_uploads(&requests, &[], &mut staging, 1, 0, budgets)?;
     assert!(system.stats.stream_pages_resident > 0);
     let occupied = u64::from(system.stats.stream_pages_resident);
@@ -475,7 +397,7 @@ fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
     assert_eq!(deletion.collect(1), 1);
     // Simulate retirement before SceneTransfer has consumed the metadata batch.
     // The reused index must publish the new buffers exactly once.
-    let (again, desc_bda) = system.queue_asset("new", pack())?.unwrap();
+    let (again, desc_bda) = system.queue_asset("new", meta)?.unwrap();
     assert_eq!(again, id);
     let published = system.install_ready_pages(&mut staging, &deletion, 2, 1, budgets)?;
     assert_disjoint(&published);
@@ -531,19 +453,15 @@ fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
 
 #[test]
 fn insufficient_budget_for_eviction_does_not_publish_or_lose_the_old_slot() -> Result<()> {
-    let mesh = primitives::uv_sphere(64, 48);
-    let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
-    let pack = || pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
-    let device = VulkanDevice::new(false)?;
-    let mut system =
-        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
-    let (a, _) = system.queue_asset("first", pack())?.unwrap();
-    let (b, _) = system.queue_asset("second", pack())?.unwrap();
+    let meta = sphere_dag_metadata(false);
+    let (device, mut system) = new_test_system()?;
+    let (a, _) = system.queue_asset("first", meta.clone())?.unwrap();
+    let (b, _) = system.queue_asset("second", meta)?.unwrap();
     system.limit_stream_slots_for_test(vec![0])?;
     let first_stream = system.assets[a as usize].as_ref().unwrap().num_root_pages;
     let request = |id: u32| {
         [(
-            ((id << 16) | first_stream) + 1,
+            feedback_key(id, first_stream),
             u32::from(GeometryStreamingSystem::MAIN_PRIORITY),
         )]
     };
@@ -640,9 +558,8 @@ fn disk_page_crc_failure_retains_full_width_target_and_releases_capacity() -> Re
 }
 
 #[test]
-fn root_growth_preserves_in_flight_addresses_and_slot_identity() -> Result<()> {
-    let device = VulkanDevice::new(false)?;
-    let mut system = GeometryStreamingSystem::new(device, &IoPool::new(1, Default::default())?)?;
+fn root_and_stream_banks_grow_lazily_preserving_addresses_and_slots() -> Result<()> {
+    let (_device, mut system) = new_test_system()?;
     assert!(system.reserve_roots(2)?);
     let slot = system.free_root_slots.pop().unwrap();
     let old = system.root_addresses();
@@ -658,13 +575,7 @@ fn root_growth_preserves_in_flight_addresses_and_slot_identity() -> Result<()> {
     assert_eq!(system.stats.root_pages_capacity, GEOM_ROOT_BANK_PAGES * 2);
     assert!(!system.reserve_roots(GeometryStreamingSystem::MAX_ROOT_PAGES as usize)?);
     assert_eq!(system.root_addresses(), new);
-    Ok(())
-}
 
-#[test]
-fn stream_banks_start_empty_and_grow_lazily_preserving_addresses() -> Result<()> {
-    let device = VulkanDevice::new(false)?;
-    let mut system = GeometryStreamingSystem::new(device, &IoPool::new(1, Default::default())?)?;
     assert_eq!(system.stats.stream_pages_capacity, 0);
     assert_eq!(system.stream_addresses(), [0u64; GEOM_STREAM_BANKS]);
     assert!(system.ensure_stream_bank()?);

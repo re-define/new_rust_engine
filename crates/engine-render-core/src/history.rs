@@ -265,34 +265,26 @@ mod tests {
     }
 
     #[test]
-    fn strict_hardware_disables_only_the_automatic_reflection_pretrace() {
-        let auto = active();
+    fn history_compare_isolates_provider_changes_and_reflection_pretrace() {
+        let a = active();
         let mut config = RenderConfig::default();
         config.options.rays = SecondaryRays::Hardware;
         let strict = active_with(config);
-        assert_ne!(auto.flags & CAMERA_FLAG_HARDWARE_TRACE, 0);
-        assert_ne!(auto.flags & CAMERA_FLAG_REFLECTION_SSR, 0);
-        assert_eq!(auto.flags ^ strict.flags, CAMERA_FLAG_REFLECTION_SSR);
-        let (reuse, reset) = strict.compare(auto);
+        assert_ne!(a.flags & CAMERA_FLAG_HARDWARE_TRACE, 0);
+        assert_ne!(a.flags & CAMERA_FLAG_REFLECTION_SSR, 0);
+        assert_eq!(a.flags ^ strict.flags, CAMERA_FLAG_REFLECTION_SSR);
+        let (reuse, reset) = strict.compare(a);
         assert!(reuse.shadow && reuse.direct && reuse.indirect && !reuse.reflection);
         assert_eq!(reset, CAMERA_FLAG_RESET_DISPLAY);
-    }
 
-    #[test]
-    fn change_proposals_without_changing_scene_radiance() {
-        let a = active();
         let mut b = a;
         b.options.light_samples = LightSamples::One;
         b.options.exposure = crate::CameraExposure::Fixed { gain_ev: -1. };
         let (reuse, reset) = b.compare(a);
         assert!(reuse.shadow && reuse.direct && reuse.indirect && reuse.reflection);
         assert_eq!(reset, 0);
-    }
 
-    #[test]
-    fn changing_one_provider_does_not_discard_other_signals() {
-        let a = active();
-        let mut b = a;
+        b = a;
         b.options.reflection_cache = ReflectionCache::Off;
         let (r, flags) = b.compare(a);
         assert!(r.shadow && r.direct && r.indirect && !r.reflection);

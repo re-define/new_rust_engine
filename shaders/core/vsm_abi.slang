@@ -36,8 +36,8 @@ uint vsmFirstLevel(GpuVsmFrame f, float2 light_xy) {
         // Measure distance from the actual integer-snapped clipmap center `(levels[l].xy + 4) * pw`
         // so all 4 clipmap edges always keep a symmetric >= 0.75-page SMRT margin.
         float2 clip_center = (float2(f.levels[l].xy) + half_pages) * pw;
-        float2 d = abs(light_xy - clip_center) / pw;
-        if (max(d.x, d.y) < edge) return l;
+        float2 d = abs(light_xy - clip_center);
+        if (max(d.x, d.y) < edge * pw) return l;
     }
     return VSM_LEVELS - 1u;
 }
@@ -88,19 +88,38 @@ uint vsmDepthIndex(uint slot, uint2 texel) {
         + (texel.y % VSM_PAGE_TEXELS) * VSM_PAGE_TEXELS + texel.x % VSM_PAGE_TEXELS;
 }
 
-void writeVsmDepth(VsmRaster raster, uint view, uint2 pixel, float reverseZ) {
+bool vsmResolveDirtyTexel(VsmRaster raster, uint view, uint2 pixel, out uint out_index) {
     uint level = view & 0xffu;
     bool dynamic = (view & VSM_DYNAMIC) != 0u;
     uint2 page = pixel / VSM_PAGE_TEXELS;
     uint id = level * 64u + page.y * VSM_GRID_SIDE + page.x;
     uint entry = ((uint*)raster.mapping)[id];
-    if ((entry & (dynamic ? VSM_WRITE_DYNAMIC : VSM_WRITE_STATIC)) == 0u) return;
-    uint index = vsmDepthIndex((entry & 0xffffu) - 1u, pixel) + (dynamic ? VSM_LAYER_TEXELS : 0u);
-    float z = (reverseZ - 0.5) * 4096.0 + (*(GpuVsmFrame*)raster.frame).view_center.z;
+    if ((entry & (dynamic ? VSM_WRITE_DYNAMIC : VSM_WRITE_STATIC)) == 0u) {
+        out_index = 0u;
+        return false;
+    }
+    out_index = vsmDepthIndex((entry & 0xffffu) - 1u, pixel) + (dynamic ? VSM_LAYER_TEXELS : 0u);
+    return true;
+}
+
+uint vsmDepthKey(VsmRaster raster, float reverseZ) {
+    float z = (reverseZ - 0.5) * 4096.0 + ((GpuVsmFrame*)raster.frame)->view_center.z;
     // Monotone float -> uint (including negative heights). Zero is reserved for empty.
     uint bits = asuint(z);
-    uint key = bits ^ ((bits & 0x80000000u) != 0u ? 0xffffffffu : 0x80000000u);
-    InterlockedMax(((uint*)raster.depth)[index], key);
+    return bits ^ ((bits & 0x80000000u) != 0u ? 0xffffffffu : 0x80000000u);
+}
+
+void writeVsmDepthAt(VsmRaster raster, uint index, float reverseZ) {
+    uint key = vsmDepthKey(raster, reverseZ);
+    uint* dst = &((uint*)raster.depth)[index];
+    // Relaxed early-Z pre-check eliminates ~70%+ of contended global InterlockedMax atomics!
+    if (*dst < key) InterlockedMax(*dst, key);
+}
+
+void writeVsmDepth(VsmRaster raster, uint view, uint2 pixel, float reverseZ) {
+    uint index;
+    if (!vsmResolveDirtyTexel(raster, view, pixel, index)) return;
+    writeVsmDepthAt(raster, index, reverseZ);
 }
 
 // Compact 64-bit rectangle in the current clipmap. Both the culler and

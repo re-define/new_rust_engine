@@ -38,23 +38,49 @@ struct LightHistory {
 SelectedLights propose(GpuCamera cam,DirectReceiver s,uint2 px,uint2 cell,uint n) {
     uint frame=cam.screen_and_counts.w;
     uint budget=lightBudget();
-    float2 jitter=blueSample(pc.noise,cell,frame);
+    float2 jitter;
+    float u;
+    blueSampleAndScalar(pc.noise,cell,frame,jitter,u);
     float4 motion=gTextures[pc.motion].Load(int3(px,0));
     float2 previous=motion.z>0?previousPixel(cam,float2(px),motion):float2(px);
     VisibilityGuide guide;
     bool guided=readGuide(cam,pc.visibilityHash,previous,jitter,guide);
     bool valid=guided && anyDirectHistory(cam,pc.previousColors,sampleStride(),previous,motion,dot(s.v,s.n),s.p,s.n);
     float exposure=lightingExposure(cam,pc.exposure,(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0);
+    float a2=max(s.rough*s.rough,0.01);
+    float responseBound=max(max(s.albedo.r,max(s.albedo.g,s.albedo.b)),0.25/a2);
+    float boundScale=exposure*responseBound*(1.0/3.14159265);
+    bool clipsHorizon=tubeClipsHorizon(s);
+    bool transmission=s.layers.transmission>0 || s.layers.subsurface>0;
     uint* grid=(uint*)pc.light_grid_bda;
     GpuLight* lights=(GpuLight*)cam.primaryLights;
     LightHistory* history=(LightHistory*)(lights+cam.screen_and_counts.z);
-    float u=blueScalar(pc.noise,cell,frame);
     StratifiedCdf4 stream=stratifiedCdf4(u,budget);
     [loop]for(uint i=0;i<n;i++) {
         uint id=localLightIndex(grid,s.offset,i);
         GpuLight l=lights[id];
-        if(!lightInRange(l,s,exposure))continue;
-        LightResponse response=localResponse(l,s);
+        uint kind=uint(l.dir_and_type.w+0.5);
+        float3 d=localLightVector(l,kind,s.p);
+        float d2=dot(d,d);
+        float range=max(l.pos_and_range.w,0.1);
+        if(d2>range*range)continue;
+        if(kind!=3u && kind!=4u && clipsHorizon) {
+            if(kind==5u && l.shape_params.y>0.0) {
+                float halfLen=0.5*l.shape_params.y;
+                float radius=max(l.shape_params.x,0.05);
+                if(dot(s.n,l.pos_and_range.xyz-s.p)+halfLen*abs(dot(s.n,normalize(l.dir_and_type.xyz)))<=-radius)continue;
+            } else if(dot(s.n,d)<=0.0) {
+                continue;
+            }
+        }
+        float d2Clamped=max(0.01,d2);
+        float power=lightLuma(l.color_and_power.rgb)*l.color_and_power.w;
+        if(kind==3u)power*=l.shape_params.x*l.shape_params.y;
+        else if(kind==4u)power*=3.14159265*l.shape_params.x*l.shape_params.x;
+        float estimate=power*lightRangeWindow(d2Clamped,l.pos_and_range.w)/d2Clamped;
+        if(estimate*boundScale<MEGA_QUALITY.minSampleWeight)continue;
+
+        LightResponse response=localImportanceResponseKnownVec(l,kind,d,d2,s);
         float y=lightLuma(combined(response))*exposure;
         if(y<=MEGA_QUALITY.minSampleWeight)continue;
         // The tile is in last frame's index space. Match entity + generation
@@ -63,8 +89,8 @@ SelectedLights propose(GpuCamera cam,DirectReceiver s,uint2 px,uint2 cell,uint n
         bool known=guided && old.previousIndex!=0xffffffffu;
         bool visible=!known || wasVisible(guide,old.previousIndex) || y*old.powerRatio<MEGA_QUALITY.minSampleWeight;
         bool penumbra=!known || !valid || (visible && wasHidden(guide,old.previousIndex));
-        bool transmission=s.layers.transmission>0 || s.layers.subsurface>0;
-        bool independent=castsLocalShadow(l) && anyArea(l) && (penumbra || transmission);
+        // Keep shadowed TubeArea slots unmerged so each draw integrates its own stratified point along the strip.
+        bool independent=castsLocalShadow(l) && anyArea(l) && (penumbra || transmission || isTubeLight(l));
         uint tag=id|(visible?0u:LIGHT_SUPPRESSED)|(independent?LIGHT_INDEPENDENT:0u);
         appendMass(stream,tag,MEGA_QUALITY.mass(y,visible,valid));
     }
@@ -89,6 +115,7 @@ SelectedLights propose(GpuCamera cam,DirectReceiver s,uint2 px,uint2 cell,uint n
 [shader("compute")]
 [numthreads(8,8,1)]
 void cs_generate(uint3 tid:SV_DispatchThreadID) {
+    if (!hasLocalLights()) return;
     GpuCamera cam=*(GpuCamera*)pc.camera_bda;
     uint2 size=cam.screen_and_counts.xy,extent=cellExtent(size);
     if(any(tid.xy>=extent))return;
@@ -96,20 +123,46 @@ void cs_generate(uint3 tid:SV_DispatchThreadID) {
     uint2 px=samplePixel(tid.xy,size,cam.screen_and_counts.w);
     uint64_t vis=(*(GpuVisFrameDesc*)cam.vis_frame_bda).vis64_bda;
     DirectReceiver s;
-    bool valid=loadReceiver(cam,vis,px,s) && s.shading!=SHADING_EMITTER;
+    bool valid=loadReceiverBase(cam,vis,px,s) && s.shading!=SHADING_EMITTER;
     LightPacket packet=(LightPacket)0;
+    uint myJobs[4];
+    uint myRays=0u;
+    VisibilityGuide nonShadowVotes=(VisibilityGuide)0;
     if(valid) {
         uint n=min(((uint*)pc.light_grid_bda)[s.offset],LG_MAX_LIGHTS);
         SelectedLights selected=(SelectedLights)0;
-        if(n>0)selected=propose(cam,s,px,tid.xy,n);
-        packet=encodePacket(s.p,s.n,selected);
+        if(n>0) {
+            s.layers=pixelLobes(cam,px,s.emission);
+            selected=propose(cam,s,px,tid.xy,n);
+        }
+        packet=encodePacket(s.p,s.n,selected,encodePacketMeta(s.rough,tubeClipsHorizon(s)));
         if(any(selected.weight>0)) {
-            uint* queue=(uint*)pc.work;
-            uint slot=appendJob64(queue);
-            queue[4+slot]=index;
+            uint budget=lightBudget();
+            GpuLight* lights=(GpuLight*)cam.primaryLights;
+            [unroll]for(uint j=0u;j<4u;++j) {
+                if(j>=budget || selected.weight[j]==0.0)continue;
+                uint id=selected.sample[j]&LIGHT_INDEX_MASK;
+                if(castsLocalShadow(lights[id])) {
+                    myJobs[myRays++]=(index<<2u)|j;
+                } else {
+                    observeLight(nonShadowVotes,id,true);
+                }
+            }
         }
     }
     ((LightPacket*)pc.packets)[index]=packet;
+    if(myRays>0u) {
+        uint prefix=WavePrefixSum(myRays);
+        uint total=WaveActiveSum(myRays);
+        uint base=0u;
+        if(WaveIsFirstLane())base=reserveJobs64((uint*)pc.work,total);
+        uint dst=WaveReadLaneFirst(base)+prefix;
+        uint* queue=(uint*)pc.work;
+        for(uint k=0u;k<myRays;++k)queue[4u+dst+k]=myJobs[k];
+    }
+    if(pc.directSamples!=0 && any(nonShadowVotes.visible!=0u)) {
+        publishGuide(pc.directSamples,guideTile(size,px),nonShadowVotes);
+    }
     accumulateCounter(viewFeedback(cam),FB_MEGA_CELLS,uint(valid));
 }
 
@@ -117,11 +170,12 @@ void cs_generate(uint3 tid:SV_DispatchThreadID) {
 
 // Pick one of the four jittered footprints, including footprints on the
 // neighbouring work group. Never fill a depth discontinuity with a forced ray.
-bool sampleFootprint(GpuCamera cam,DirectReceiver s,uint2 px,out SelectedLights selected) {
+bool sampleFootprint(GpuCamera cam,DirectReceiver s,uint2 px,out LightPacket packet,out uint2 packetCell) {
     LightPacket* packets=(LightPacket*)pc.packets;
     uint2 size=cam.screen_and_counts.xy;
     if(sampleStride()==1) {
-        selected=decodePacket(packets[px.x+size.x*px.y]);
+        packetCell=px;
+        packet=packets[px.x+size.x*px.y];
         return true;
     }
     uint2 extent=cellExtent(size);
@@ -132,7 +186,7 @@ bool sampleFootprint(GpuCamera cam,DirectReceiver s,uint2 px,out SelectedLights 
     [unroll]for(uint i=0;i<4;i++) {
         int2 q=origin+int2(i&1u,i>>1u);
         if(any(q<0) || any(q>=int2(extent)))continue;
-        uint index=q.x+q.y*extent.x;
+        uint index=uint(q.x)+uint(q.y)*extent.x;
         indices[i]=index;
         LightPacket tap=packets[index];
         if(!any(tap.p!=0))continue;
@@ -141,7 +195,8 @@ bool sampleFootprint(GpuCamera cam,DirectReceiver s,uint2 px,out SelectedLights 
         weights[i]=upsampleWeight(offset,error,dot(s.n,unpackDirection16(tap.normal)));
     }
     float total=dot(weights,1.);
-    selected=(SelectedLights)0;
+    packet=(LightPacket)0;
+    packetCell=0;
     if(total<1.e-4)return false;
     if(total<0.01 && pc.directSamples!=0 && pc.previousColors!=0) {
         // A weak fallback is useful on disocclusion. Prefer valid history otherwise.
@@ -151,7 +206,8 @@ bool sampleFootprint(GpuCamera cam,DirectReceiver s,uint2 px,out SelectedLights 
     }
     float u=blueScalar(pc.noise,px,cam.screen_and_counts.w);
     uint idx=indices[selectBilinear(weights,u)];
-    selected=decodePacket(packets[idx]);
+    packetCell=uint2(idx%extent.x,idx/extent.x);
+    packet=packets[idx];
     return true;
 }
 
@@ -165,14 +221,61 @@ void addResponse(inout LightResponse dst,LightResponse value,float weight) {
     dst.specular+=value.specular*weight;
 }
 
-void resolveSelected(GpuCamera cam,DirectReceiver s,SelectedLights selected,inout LocalLighting sum) {
+void resolveSelected(GpuCamera cam,DirectReceiver s,LightPacket packet,uint2 packetCell,inout LocalLighting sum) {
+    SelectedLights selected=decodePacket(packet);
     uint budget=lightBudget();
     if(!any(selected.weight!=0)) { sum.confidence=1; return; }
     float exposure=lightingExposure(cam,pc.exposure,(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0);
+    float3 packetNormal=unpackDirection16(packet.normal);
+    float packetRough;
+    bool packetClip;
+    decodePacketMeta(packet,packetRough,packetClip);
     uint pending=(1u<<budget)-1u;
     [loop]while(pending!=0) {
         uint lead=uint(firstbitlow(pending));
         uint id=selected.sample[lead]&LIGHT_INDEX_MASK;
+        GpuLight l=((GpuLight*)cam.primaryLights)[id];
+        if(isTubeLight(l) && castsLocalShadow(l)) {
+            float4 slotWeights=0.0;
+            bool anyLit=false;
+            uint draws=1;
+            [unroll]for(uint j=0;j<4;j++) {
+                if(j>=budget || (selected.sample[j]&LIGHT_INDEX_MASK)!=id)continue;
+                pending&=~(1u<<j);
+                float inversePdf=selected.weight[j];
+                if(inversePdf==0) { draws++; continue; }
+                if(inversePdf>0) {
+                    bool visible=(selected.sample[j]&LIGHT_SUPPRESSED)==0;
+                    slotWeights[j]=MEGA_QUALITY.shadingWeight(inversePdf,visible)*float(draws);
+                    if(visible)sum.confidence+=float(draws)/inversePdf;
+                    anyLit=true;
+                }
+                draws=1;
+            }
+            if(anyLit) {
+                float weightScale=tubeWeightScale(l,s.p);
+                TubeDistribution dist=makeTubeDistribution(l,packet.p,packetNormal,packetRough,packetClip);
+                if(weightScale>0.0 && dist.valid) {
+                    LightResponse tubeSum=(LightResponse)0;
+                    uint2 ranks=blueRanks(pc.noise,packetCell+uint2(NOISE_TILE_SIDE/2u,0),cam.screen_and_counts.w);
+                    [unroll]for(uint j=0;j<4;j++) {
+                        if(slotWeights[j]<=0.0)continue;
+                        float2 uv=emitterStratum(ranks,j);
+                        float spineS,pdfS;
+                        sampleTubeSpine(dist,uv.y,spineS,pdfS);
+                        LightResponse value=evalTubePointBrdf(l,s,dist.axis,dist.radius,weightScale,spineS,pdfS);
+                        addResponse(tubeSum,value,slotWeights[j]/float(budget));
+                    }
+                    float sampleY=lightLuma(combined(tubeSum))*exposure;
+                    // Only run the deterministic 4-point threshold fade when luminance is near the culling floor.
+                    float mask=(sampleY>MEGA_QUALITY.minSampleWeight*16.0)
+                        ?1.0
+                        :MEGA_QUALITY.falloff(lightLuma(combined(localImportanceResponse(l,s)))*exposure);
+                    addResponse(sum.noisy,tubeSum,mask);
+                }
+            }
+            continue;
+        }
         float weight=0;
         uint draws=1;
         [unroll]for(uint j=0;j<4;j++) {
@@ -188,7 +291,6 @@ void resolveSelected(GpuCamera cam,DirectReceiver s,SelectedLights selected,inou
             draws=1;
         }
         if(weight>0) {
-            GpuLight l=((GpuLight*)cam.primaryLights)[id];
             LightResponse value=localResponse(l,s);
             float mask=MEGA_QUALITY.falloff(lightLuma(combined(value))*exposure);
             addResponse(sum.noisy,value,mask*weight/float(budget));
@@ -204,10 +306,11 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
     LocalLighting sum=(LocalLighting)0;
     sum.supported=true;
     if(pc.packets!=0 && n>0) {
-        SelectedLights selected;
+        LightPacket packet;
+        uint2 packetCell;
         sum.sampled=true;
-        sum.supported=sampleFootprint(cam,s,px,selected);
-        if(sum.supported)resolveSelected(cam,s,selected,sum);
+        sum.supported=sampleFootprint(cam,s,px,packet,packetCell);
+        if(sum.supported)resolveSelected(cam,s,packet,packetCell,sum);
         accumulateCounter(viewFeedback(cam),FB_MEGA_UNSUPPORTED,uint(!sum.supported));
         accumulateCounter(viewFeedback(cam),FB_MEGA_SUPPORTED,uint(sum.supported));
     } else if(pc.packets==0) {
@@ -217,19 +320,42 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
             GpuLight l=((GpuLight*)cam.primaryLights)[id];
             if(!reaches(l,s))continue;
             bool shadow=castsLocalShadow(l);
-            // Beyond eight diameters, integrate a tube with four symmetric
-            // pairs. Its deterministic contribution stays out of the noisy
-            // light history. Raw captures still take one stochastic sample.
             bool filtered=pc.directSamples!=0;
-            bool longTube=filtered && shadow && uint(l.dir_and_type.w+0.5)==5u
-                && l.shape_params.y>16.0*l.shape_params.x;
-            bool noisy=shadow && anyArea(l) && !longTube;
-            uint count=longTube?8u:(filtered && noisy?4u:1u);
+            if(isTubeLight(l)) {
+                if(!shadow) {
+                    addResponse(sum.exact,evalTubeQuad(l,s,8u),1.0);
+                    continue;
+                }
+                float weightScale=tubeWeightScale(l,s.p);
+                TubeDistribution dist=makeTubeDistribution(l,s.p,s.n,s.rough,tubeClipsHorizon(s));
+                if(weightScale<=0.0 || !dist.valid)continue;
+                // Beyond eight diameters, integrate a tube deterministically with
+                // 4 diffuse + 4 specular stratified samples so it stays out of the
+                // noisy direct history. Raw captures still take one stochastic sample.
+                bool longTube=filtered && l.shape_params.y>16.0*l.shape_params.x;
+                bool noisy=!longTube;
+                uint count=longTube?8u:(filtered?4u:1u);
+                sum.sampled=sum.sampled || noisy;
+                float invCount=rcp(float(count));
+                [loop]for(uint j=0;j<count;j++) {
+                    float t=(float(j)+0.5)/8.0;
+                    float2 uv=longTube?float2(frac(3.0*t),t)
+                        :emitterUV(px,(lightKey(l)+j)&3u,cam.screen_and_counts.w);
+                    TubeSample ts=sampleTube(dist,uv);
+                    VisibilityQuery q=tubeVisibilityQuery(ts,dist.radius,s.p,s.n);
+                    float visSample=queryVisibility(cam,pc.tlas,pc.cutouts,vis,q);
+                    if(visSample<=0.0)continue;
+                    LightResponse v=evalTubePointBrdf(l,s,dist.axis,dist.radius,weightScale,ts.s,ts.pdfS);
+                    if(noisy)addResponse(sum.noisy,v,visSample*invCount);
+                    else addResponse(sum.exact,v,visSample*invCount);
+                }
+                continue;
+            }
+            bool noisy=shadow && anyArea(l);
+            uint count=filtered && noisy?4u:1u;
             float w=0;
             [loop]for(uint j=0;j<count;j++) {
-                float t=(float(j)+0.5)/8.0;
-                float2 uv=longTube?float2(frac(3.0*t),t)
-                    :emitterUV(px,(lightKey(l)+j)&3u,cam.screen_and_counts.w);
+                float2 uv=emitterUV(px,(lightKey(l)+j)&3u,cam.screen_and_counts.w);
                 w+=localVisibility(cam,pc.tlas,pc.cutouts,vis,shadow,l,s.p,s.n,uv);
             }
             w/=count;

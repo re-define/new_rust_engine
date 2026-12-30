@@ -112,6 +112,21 @@ const MAX_SHARED_VERTS_SKINNED: usize = 600;
 const MAX_SHARED_TRIS: usize = 2_168;
 const MAX_SHARED_BONE_INFS: usize = 416;
 
+fn read_pod_vec<T: bytemuck::Pod>(payload: &[u8], offset: u32, count: usize) -> Option<Vec<T>> {
+    let start = offset as usize;
+    let byte_len = count.checked_mul(size_of::<T>())?;
+    let end = start.checked_add(byte_len)?;
+    if start == 0 || end > payload.len() {
+        return None;
+    }
+    Some(
+        payload[start..end]
+            .chunks_exact(size_of::<T>())
+            .map(bytemuck::pod_read_unaligned)
+            .collect(),
+    )
+}
+
 /// Parsed raw triangle-only single-root page ready for relocation into a shared bin.
 pub(super) struct ParsedSmallRoot {
     has_skin: bool,
@@ -186,58 +201,15 @@ impl ParsedSmallRoot {
             return None;
         }
 
-        let v_start = hdr.vertices_off as usize;
-        let v_end = v_start.checked_add(max_vert_end * size_of::<GpuVertex>())?;
-        if v_start == 0 || v_end > payload.len() {
-            return None;
-        }
-        let verts: Vec<GpuVertex> = payload[v_start..v_end]
-            .as_chunks::<{ size_of::<GpuVertex>() }>()
-            .0
-            .iter()
-            .map(|bytes| bytemuck::pod_read_unaligned(bytes))
-            .collect();
-
-        let skin_verts = if has_skin {
-            let s_start = hdr.skin_verts_off as usize;
-            let s_end = s_start.checked_add(max_vert_end * size_of::<GpuSkinVertex>())?;
-            if s_start == 0 || s_end > payload.len() {
-                return None;
-            }
-            payload[s_start..s_end]
-                .as_chunks::<{ size_of::<GpuSkinVertex>() }>()
-                .0
-                .iter()
-                .map(|bytes| bytemuck::pod_read_unaligned(bytes))
-                .collect()
+        let verts: Vec<GpuVertex> = read_pod_vec(payload, hdr.vertices_off, max_vert_end)?;
+        let skin_verts: Vec<GpuSkinVertex> = if has_skin {
+            read_pod_vec(payload, hdr.skin_verts_off, max_vert_end)?
         } else {
             Vec::new()
         };
-
-        let t_start = hdr.triangles_off as usize;
-        let t_end = t_start.checked_add(max_tri_end * size_of::<u32>())?;
-        if t_start == 0 || t_end > payload.len() {
-            return None;
-        }
-        let tris: Vec<u32> = payload[t_start..t_end]
-            .as_chunks::<{ size_of::<u32>() }>()
-            .0
-            .iter()
-            .map(|bytes| bytemuck::pod_read_unaligned(bytes))
-            .collect();
-
-        let bone_infs = if max_bone_end > 0 {
-            let b_start = hdr.bone_inf_off as usize;
-            let b_end = b_start.checked_add(max_bone_end * size_of::<u32>())?;
-            if b_start == 0 || b_end > payload.len() {
-                return None;
-            }
-            payload[b_start..b_end]
-                .as_chunks::<{ size_of::<u32>() }>()
-                .0
-                .iter()
-                .map(|bytes| bytemuck::pod_read_unaligned(bytes))
-                .collect()
+        let tris: Vec<u32> = read_pod_vec(payload, hdr.triangles_off, max_tri_end)?;
+        let bone_infs: Vec<u32> = if max_bone_end > 0 {
+            read_pod_vec(payload, hdr.bone_inf_off, max_bone_end)?
         } else {
             Vec::new()
         };
@@ -378,30 +350,35 @@ impl SharedRootBin {
             });
         }
 
-        slices.push(SharedSliceUpload {
-            byte_offset: self.layout.meshlets_off + c_base * size_of::<GpuMeshlet>() as u32,
-            bytes: bytemuck::cast_slice(&relocated).to_vec(),
-        });
-        slices.push(SharedSliceUpload {
-            byte_offset: self.layout.vertices_off + v_base * size_of::<GpuVertex>() as u32,
-            bytes: bytemuck::cast_slice(&parsed.verts).to_vec(),
-        });
+        let mut push_slice = |byte_offset: u32, bytes: &[u8]| {
+            slices.push(SharedSliceUpload {
+                byte_offset,
+                bytes: bytes.to_vec(),
+            });
+        };
+        push_slice(
+            self.layout.meshlets_off + c_base * size_of::<GpuMeshlet>() as u32,
+            bytemuck::cast_slice(&relocated),
+        );
+        push_slice(
+            self.layout.vertices_off + v_base * size_of::<GpuVertex>() as u32,
+            bytemuck::cast_slice(&parsed.verts),
+        );
         if self.layout.has_skin && !parsed.skin_verts.is_empty() {
-            slices.push(SharedSliceUpload {
-                byte_offset: self.layout.skin_verts_off
-                    + v_base * size_of::<GpuSkinVertex>() as u32,
-                bytes: bytemuck::cast_slice(&parsed.skin_verts).to_vec(),
-            });
+            push_slice(
+                self.layout.skin_verts_off + v_base * size_of::<GpuSkinVertex>() as u32,
+                bytemuck::cast_slice(&parsed.skin_verts),
+            );
         }
-        slices.push(SharedSliceUpload {
-            byte_offset: self.layout.triangles_off + t_base * size_of::<u32>() as u32,
-            bytes: bytemuck::cast_slice(&parsed.tris).to_vec(),
-        });
+        push_slice(
+            self.layout.triangles_off + t_base * size_of::<u32>() as u32,
+            bytemuck::cast_slice(&parsed.tris),
+        );
         if self.layout.has_skin && !parsed.bone_infs.is_empty() {
-            slices.push(SharedSliceUpload {
-                byte_offset: self.layout.bone_inf_off + b_base * size_of::<u32>() as u32,
-                bytes: bytemuck::cast_slice(&parsed.bone_infs).to_vec(),
-            });
+            push_slice(
+                self.layout.bone_inf_off + b_base * size_of::<u32>() as u32,
+                bytemuck::cast_slice(&parsed.bone_infs),
+            );
         }
 
         SharedRootPlacement {

@@ -18,7 +18,7 @@ use engine_rhi::{
 pub(super) fn record(
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
-    bb: &mut RenderBlackboard,
+    bb: &RenderBlackboard,
     state: &NiagaraGpuState,
     pipes: &NiagaraPipelines,
 ) -> Result<()> {

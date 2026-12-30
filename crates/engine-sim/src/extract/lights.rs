@@ -1,7 +1,11 @@
 //! A lamp change never invalidates static mesh columns in the same spatial block.
 use super::*;
+use engine_core::EntityTags;
+use engine_render_api::abi::GpuLight;
 use engine_render_api::layout::draw_flags::{WORLD_LIGHT_CELL, WORLD_LIGHT_XZ, WORLD_LIGHT_Y};
 use engine_render_api::layout::{GLOBAL_LIGHT_WORDS, LIGHT_GRID_FAR_METRES, MAX_LIGHTS};
+use engine_render_api::snapshot::GpuLightHistory;
+use engine_world::LightKind;
 
 fn luminance(light: &GpuLight) -> f32 {
     let [r, g, b, power] = light.color_and_power;
@@ -107,19 +111,24 @@ fn encode_world_light(
 
 type LocalLightEntry = (EntityId, GpuLight, f32, Option<(u32, f32)>);
 
+struct LightBuckets<'a> {
+    secondary: &'a mut Vec<GpuLight>,
+    directional: Vec<(EntityId, GpuLight, bool)>,
+    local: Vec<LocalLightEntry>,
+    candidates: u32,
+}
+
 /// Inject transient dynamic point lights published via `SnapshotExtensions` (e.g., Niagara VFX bursts).
 fn collect_dynamic_lights(
     extensions: &engine_render_api::SnapshotExtensions,
     camera: &CameraSnapshot,
     view: &ViewFrustum,
     half: Vec3,
-    secondary: &mut Vec<GpuLight>,
-    local_lights: &mut Vec<LocalLightEntry>,
-) -> u32 {
+    out: &mut LightBuckets<'_>,
+) {
     let Some(dyn_lights) = extensions.get::<engine_render_api::DynamicLightPacket>() else {
-        return 0;
+        return;
     };
-    let mut added = 0u32;
     for (vi, dl) in dyn_lights.0.iter().enumerate() {
         if dl.intensity <= 0.0 || dl.range <= 0.0 {
             continue;
@@ -131,7 +140,7 @@ fn collect_dynamic_lights(
         if !in_view && !nearby {
             continue;
         }
-        added += 1;
+        out.candidates += 1;
         // Bit 2 (`4.0`) = `LIGHT_FLAG_MOVABLE` so VFX flashes never wipe static GI/Cache history.
         let key = ((0x7F00_0000u32 ^ (vi as u32).wrapping_mul(0x9e37_79b9)) & 0x1fffff) << 3;
         let gpu_l = GpuLight {
@@ -150,11 +159,11 @@ fn collect_dynamic_lights(
             shape_params: [dl.radius.max(0.05), 0.0, 0.0, 4.0 + key as f32],
         };
         if nearby {
-            secondary.push(gpu_l);
+            out.secondary.push(gpu_l);
         }
         if in_view {
             let synth_id = EntityId::new(u32::MAX - 1024 - vi as u32, 1);
-            local_lights.push((
+            out.local.push((
                 synth_id,
                 gpu_l,
                 2.0 * contribution(&gpu_l, rel_pos, reach),
@@ -162,27 +171,17 @@ fn collect_dynamic_lights(
             ));
         }
     }
-    added
 }
 
 impl ExtractionCache {
-    pub(super) fn project_lights(
-        &mut self,
+    fn collect_world_lights(
+        &self,
         world: &World,
         camera: &CameraSnapshot,
         view: &ViewFrustum,
-        extensions: &engine_render_api::SnapshotExtensions,
-        secondary: &mut Vec<GpuLight>,
-        history: &mut Vec<GpuLightHistory>,
-    ) -> (Vec<GpuLight>, Vec<EntityId>, u32, [u32; 2]) {
-        let half = Vec3::new(
-            WORLD_LIGHT_XZ as f32,
-            WORLD_LIGHT_Y as f32,
-            WORLD_LIGHT_XZ as f32,
-        ) * (0.5 * WORLD_LIGHT_CELL as f32);
-        let mut candidates = 0;
-        let mut dir_lights = Vec::new();
-        let mut local_lights = Vec::new();
+        half: Vec3,
+        out: &mut LightBuckets<'_>,
+    ) {
         for (id, light) in world.query_activated::<engine_world::LightComponent>() {
             let engine_world::SpatialSample {
                 position: pos,
@@ -193,7 +192,7 @@ impl ExtractionCache {
                 .spatial_sample(id)
                 .expect("live light has a spatial row");
             let (world_pos, rotation) = self.display.get(&id).copied().unwrap_or((pos, rot));
-            candidates += 1;
+            out.candidates += 1;
             let rel_pos = (world_pos - camera.world_pos).as_vec3();
             let infinite = light.kind.is_infinite();
             let reach = light.kind.range()
@@ -212,7 +211,7 @@ impl ExtractionCache {
             }
             let gpu_l = encode_world_light(id, light, rel_pos, rotation, tags);
             if nearby {
-                secondary.push(gpu_l);
+                out.secondary.push(gpu_l);
             }
             if !in_view {
                 continue;
@@ -220,13 +219,13 @@ impl ExtractionCache {
             if infinite {
                 let caster =
                     matches!(light.kind, LightKind::Directional { .. }) && light.casts_shadows;
-                dir_lights.push((id, gpu_l, caster));
+                out.directional.push((id, gpu_l, caster));
             } else {
                 // Reuse the membership lookup. Entity generation survives
                 // sorting and prevents a recycled index inheriting a light.
                 let previous = self.retained_lights.get(&id).copied();
                 let keep = if previous.is_some() { 1.15 } else { 1. };
-                local_lights.push((
+                out.local.push((
                     id,
                     gpu_l,
                     keep * contribution(&gpu_l, rel_pos, reach),
@@ -234,8 +233,37 @@ impl ExtractionCache {
                 ));
             }
         }
-        candidates +=
-            collect_dynamic_lights(extensions, camera, view, half, secondary, &mut local_lights);
+    }
+
+    pub(super) fn project_lights(
+        &mut self,
+        world: &World,
+        camera: &CameraSnapshot,
+        view: &ViewFrustum,
+        extensions: &engine_render_api::SnapshotExtensions,
+        secondary: &mut Vec<GpuLight>,
+        history: &mut Vec<GpuLightHistory>,
+    ) -> (Vec<GpuLight>, Vec<EntityId>, u32, [u32; 2]) {
+        let half = Vec3::new(
+            WORLD_LIGHT_XZ as f32,
+            WORLD_LIGHT_Y as f32,
+            WORLD_LIGHT_XZ as f32,
+        ) * (0.5 * WORLD_LIGHT_CELL as f32);
+        let mut buckets = LightBuckets {
+            secondary,
+            directional: Vec::new(),
+            local: Vec::new(),
+            candidates: 0,
+        };
+        self.collect_world_lights(world, camera, view, half, &mut buckets);
+        collect_dynamic_lights(extensions, camera, view, half, &mut buckets);
+
+        let LightBuckets {
+            secondary,
+            mut directional,
+            mut local,
+            candidates,
+        } = buckets;
         if secondary.len() > MAX_LIGHTS as usize {
             let score = |l: &GpuLight| {
                 contribution(l, Vec3::from_slice(&l.pos_and_range), l.pos_and_range[3])
@@ -247,38 +275,38 @@ impl ExtractionCache {
             });
             secondary.truncate(MAX_LIGHTS as usize);
         }
-        let visible = dir_lights.len() + local_lights.len();
+        let visible = directional.len() + local.len();
         // The grid header has a separate capacity. Prioritize shadow casters
         // before reserving the remaining slots for local lamps.
-        dir_lights.sort_unstable_by_key(|(id, _, caster)| (!caster, id.to_u64()));
-        dir_lights.truncate((GLOBAL_LIGHT_WORDS - 1) as usize);
-        let budget = MAX_LIGHTS as usize - dir_lights.len();
-        if local_lights.len() > budget {
-            local_lights.select_nth_unstable_by(budget, |a, b| {
+        directional.sort_unstable_by_key(|(id, _, caster)| (!caster, id.to_u64()));
+        directional.truncate((GLOBAL_LIGHT_WORDS - 1) as usize);
+        let budget = MAX_LIGHTS as usize - directional.len();
+        if local.len() > budget {
+            local.select_nth_unstable_by(budget, |a, b| {
                 b.2.total_cmp(&a.2)
                     .then_with(|| a.0.to_u64().cmp(&b.0.to_u64()))
             });
-            local_lights.truncate(budget);
+            local.truncate(budget);
         }
         // Only membership uses importance. Stable output order preserves
         // temporal proposal indices when two lamps exchange rank.
-        local_lights.sort_unstable_by_key(|(id, ..)| id.to_u64());
+        local.sort_unstable_by_key(|(id, ..)| id.to_u64());
         self.retained_lights.clear();
         let mut primary_shadow_light_idx = u32::MAX;
-        let count = dir_lights.len() + local_lights.len();
+        let count = directional.len() + local.len();
         let mut lights = reuse_vec(std::mem::take(&mut self.spare.lights), count);
         let mut light_entities = reuse_vec(std::mem::take(&mut self.spare.light_entities), count);
         history.clear();
         history.reserve(count);
-        history.resize(dir_lights.len(), GpuLightHistory::ABSENT);
-        for (id, gpu_l, casts_shadows) in dir_lights {
+        history.resize(directional.len(), GpuLightHistory::ABSENT);
+        for (id, gpu_l, casts_shadows) in directional {
             light_entities.push(id);
             if casts_shadows && primary_shadow_light_idx == u32::MAX {
                 primary_shadow_light_idx = lights.len() as u32;
             }
             lights.push(gpu_l);
         }
-        for (id, light, _, previous) in local_lights {
+        for (id, light, _, previous) in local {
             let power = luminance(&light);
             history.push(match previous {
                 Some((previous_index, old)) => GpuLightHistory {

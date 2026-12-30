@@ -18,10 +18,11 @@ bool loadSkinWeights(GpuDrawInstance inst, uint64_t matrices, uint64_t vertices,
 
 float4x4 blendedSkinMatrix(uint64_t matrices, uint offset, uint4 j, float4 w) {
     float4x4* skins = (float4x4*)matrices;
-    return skins[offset + j.x] * w.x
-         + skins[offset + j.y] * w.y
-         + skins[offset + j.z] * w.z
-         + skins[offset + j.w] * w.w;
+    float4x4 m = skins[offset + j.x] * w.x;
+    if (w.y > 0.0) m += skins[offset + j.y] * w.y;
+    if (w.z > 0.0) m += skins[offset + j.z] * w.z;
+    if (w.w > 0.0) m += skins[offset + j.w] * w.w;
+    return m;
 }
 
 float3 skinnedPosition(GpuDrawInstance inst, uint64_t matrices, uint64_t vertices,

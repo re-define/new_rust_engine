@@ -179,7 +179,7 @@ fn reconstruction_options_are_order_independent() -> Result<()> {
 }
 
 #[test]
-fn lighting_reuse_belongs_to_each_provider() -> Result<()> {
+fn render_provider_backends_reuse_and_debug_views() -> Result<()> {
     let defaults = parse("")?.render;
     assert!(!defaults.reflection_resampling);
     let specular = parse("--reflection-resampling on")?.render;
@@ -201,12 +201,7 @@ fn lighting_reuse_belongs_to_each_provider() -> Result<()> {
     ] {
         assert!(parse(removed).is_err(), "{removed}");
     }
-    Ok(())
-}
 
-#[test]
-fn selects_backends_independently() -> Result<()> {
-    let defaults = parse("")?.render;
     assert_eq!(defaults.direct, DirectMode::Mega);
     assert_eq!(
         parse("--direct mega-full")?.render.direct,
@@ -270,51 +265,7 @@ fn selects_backends_independently() -> Result<()> {
             ..Default::default()
         }
     );
-    Ok(())
-}
 
-#[test]
-fn geometry_controls_are_independent_of_the_shadow_provider() -> Result<()> {
-    let opt = parse(
-        "--shadows mega --benchmark 2 --dag-hiz cluster --dag-flat --dag-expand 0 --sw-triangle-px 0 --sw-brick-px 9 --raster-audit",
-    )?;
-    let g = opt.benchmark.geometry;
-    assert!(g.raster_audit);
-    assert!(g.cluster_hiz && !g.node_hiz && !g.instance_hiz && !g.instance_hierarchy);
-    assert_eq!(
-        (
-            g.expansion_groups,
-            g.software_triangle_px,
-            g.software_brick_px
-        ),
-        (0, 0., 9.)
-    );
-    Ok(())
-}
-
-#[test]
-fn memory_report_does_not_require_gpu_queries() -> Result<()> {
-    let opts = parse("--gpu-budget-mib 512 --gpu-memory-report memory.csv --benchmark 1")?;
-    assert_eq!(opts.benchmark.gpu_budget_bytes, 512 * 1024 * 1024);
-    assert!(opts.benchmark.profile.is_none());
-    assert_eq!(
-        opts.benchmark.memory_report,
-        Some(PathBuf::from("memory.csv"))
-    );
-    Ok(())
-}
-
-#[test]
-fn accepts_profile_options_in_any_order() -> Result<()> {
-    let opts = parse("--gpu-overlap --npcs 0 --benchmark 7 --gpu-profile out.csv")?;
-    assert!(matches!(opts.mode, Mode::Benchmark(7)));
-    assert_eq!(opts.npcs, Some(0));
-    assert_eq!(opts.benchmark.profile_mode, GpuProfileMode::Overlap);
-    Ok(())
-}
-
-#[test]
-fn parses_clod_and_voxel_debug_view_modes() -> Result<()> {
     assert_eq!(parse("")?.debug_view, DebugViewId::LIT);
     assert_eq!(
         parse("--debug-view clod --shots out")?.debug_view,
@@ -333,5 +284,37 @@ fn parses_clod_and_voxel_debug_view_modes() -> Result<()> {
         DebugViewId::NORMALS
     );
     assert!(parse("--debug-view invalid").is_err());
+    Ok(())
+}
+
+#[test]
+fn benchmark_geometry_memory_and_profile_flags_parse_independently() -> Result<()> {
+    let opt = parse(
+        "--shadows mega --benchmark 2 --dag-hiz cluster --dag-flat --dag-expand 0 --sw-triangle-px 0 --sw-brick-px 9 --raster-audit",
+    )?;
+    let g = opt.benchmark.geometry;
+    assert!(g.raster_audit);
+    assert!(g.cluster_hiz && !g.node_hiz && !g.instance_hiz && !g.instance_hierarchy);
+    assert_eq!(
+        (
+            g.expansion_groups,
+            g.software_triangle_px,
+            g.software_brick_px
+        ),
+        (0, 0., 9.)
+    );
+
+    let opts = parse("--gpu-budget-mib 512 --gpu-memory-report memory.csv --benchmark 1")?;
+    assert_eq!(opts.benchmark.gpu_budget_bytes, 512 * 1024 * 1024);
+    assert!(opts.benchmark.profile.is_none());
+    assert_eq!(
+        opts.benchmark.memory_report,
+        Some(PathBuf::from("memory.csv"))
+    );
+
+    let opts = parse("--gpu-overlap --npcs 0 --benchmark 7 --gpu-profile out.csv")?;
+    assert!(matches!(opts.mode, Mode::Benchmark(7)));
+    assert_eq!(opts.npcs, Some(0));
+    assert_eq!(opts.benchmark.profile_mode, GpuProfileMode::Overlap);
     Ok(())
 }

@@ -77,26 +77,8 @@ pub fn run_benchmark(
     // Keep the warm-up frames out of the GPU sample set.
     let first_frame = engine.frame_time().frame_id + 1;
     let resolved_before = engine.reconstruction.evaluations();
-    let mut gpu_profile = options
-        .profile
-        .as_deref()
-        .map(|path| {
-            gpu_report::Report::start(
-                path,
-                options.profile_mode,
-                engine.render_thread.gpu_profiler.clone(),
-                first_frame,
-            )
-        })
-        .transpose()?;
-    let mut memory = options
-        .memory_report
-        .as_deref()
-        .map(|path| memory_report::Report::start(path, first_frame))
-        .transpose()?;
-    let mut streaming = stream_report_path
-        .map(|path| stream_report::Report::start(path, &engine.world))
-        .transpose()?;
+    let mut reporters =
+        BenchmarkReporters::start(engine, &options, stream_report_path, first_frame)?;
 
     let mut render = RenderAccum::default();
     let mut cpu = CpuSimAccum::new(engine, frames);
@@ -120,24 +102,19 @@ pub fn run_benchmark(
             offset,
         );
 
-        let lens = streaming.as_ref().map(|_| cam.clone());
+        let lens = reporters.streaming.as_ref().map(|_| cam.clone());
         let out = engine.step_frame(cam, input, false, None, cel.phase)?;
-        if let (Some(report), Some(cam)) = (&mut streaming, lens) {
-            let view = stream_report::View::rendered(&cam, out.rendered_view);
-            report.record(out.time.frame_id, &engine.world, view, None)?;
-        }
+        reporters.record_stream(&engine.world, &out, lens)?;
         if f > 0 {
             render.record(
                 &out.metrics,
                 first_frame,
                 f - 1,
                 geometry.raster_audit,
-                &mut memory,
+                &mut reporters.memory,
             )?;
         }
-        if let Some(report) = &mut gpu_profile {
-            report.collect()?;
-        }
+        reporters.collect_gpu()?;
         cpu.record_frame(engine, &out);
     }
     // Wait for all in-flight pipelined frames to complete on GPU before stopping the benchmark clock!
@@ -151,15 +128,10 @@ pub fn run_benchmark(
         first_frame,
         frames - 1,
         geometry.raster_audit,
-        &mut memory,
+        &mut reporters.memory,
     )?;
     print_vtex_io(last, &render);
-    if let Some(report) = streaming {
-        report.finish()?;
-    }
-    if let Some(report) = memory {
-        finish_memory_report(engine, report, first_frame + u64::from(frames))?;
-    }
+    reporters.finish_stream_and_memory(engine, first_frame + u64::from(frames))?;
     report::print_summary(
         engine,
         last,
@@ -173,13 +145,89 @@ pub fn run_benchmark(
             raster_audit: geometry.raster_audit,
         },
     );
-    if let Some(report) = gpu_profile {
-        report.finish(frames)?;
-    }
+    reporters.finish_gpu(frames)?;
     if let Some(check) = options.check_queues {
         check.verify(&render)?;
     }
     Ok(())
+}
+
+struct BenchmarkReporters<'a> {
+    gpu_profile: Option<gpu_report::Report<'a>>,
+    memory: Option<memory_report::Report<std::io::BufWriter<std::fs::File>>>,
+    streaming: Option<stream_report::Report>,
+}
+
+impl<'a> BenchmarkReporters<'a> {
+    fn start(
+        engine: &EngineRuntime,
+        options: &'a BenchmarkOptions,
+        stream_report_path: Option<&Path>,
+        first_frame: u64,
+    ) -> Result<Self> {
+        let gpu_profile = options
+            .profile
+            .as_deref()
+            .map(|path| {
+                gpu_report::Report::start(
+                    path,
+                    options.profile_mode,
+                    engine.render_thread.gpu_profiler.clone(),
+                    first_frame,
+                )
+            })
+            .transpose()?;
+        let memory = options
+            .memory_report
+            .as_deref()
+            .map(|path| memory_report::Report::start(path, first_frame))
+            .transpose()?;
+        let streaming = stream_report_path
+            .map(|path| stream_report::Report::start(path, &engine.world))
+            .transpose()?;
+        Ok(Self {
+            gpu_profile,
+            memory,
+            streaming,
+        })
+    }
+
+    fn record_stream(
+        &mut self,
+        world: &engine_world::World,
+        out: &engine_runtime::FrameOutcome,
+        lens: Option<engine_render_api::CameraSnapshot>,
+    ) -> Result<()> {
+        if let (Some(report), Some(cam)) = (&mut self.streaming, lens) {
+            let view = stream_report::View::rendered(&cam, out.rendered_view);
+            report.record(out.time.frame_id, world, view, None)?;
+        }
+        Ok(())
+    }
+
+    fn collect_gpu(&mut self) -> Result<()> {
+        if let Some(report) = &mut self.gpu_profile {
+            report.collect()?;
+        }
+        Ok(())
+    }
+
+    fn finish_stream_and_memory(&mut self, engine: &EngineRuntime, end_frame: u64) -> Result<()> {
+        if let Some(report) = self.streaming.take() {
+            report.finish()?;
+        }
+        if let Some(report) = self.memory.take() {
+            finish_memory_report(engine, report, end_frame)?;
+        }
+        Ok(())
+    }
+
+    fn finish_gpu(self, frames: u32) -> Result<()> {
+        if let Some(report) = self.gpu_profile {
+            report.finish(frames)?;
+        }
+        Ok(())
+    }
 }
 
 /// Warm up `WARMUP_FRAMES` frames so pipelines, meshes, mipmaps, and streaming settle,

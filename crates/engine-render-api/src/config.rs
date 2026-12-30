@@ -1,7 +1,11 @@
 //! View options and feature negotiation. No per-frame resource handles.
-use crate::GpuAtmosphereParams;
-use anyhow::Result;
+use crate::{
+    CameraExposure, GpuAtmosphereParams, GpuStylizedParams, PageBudgets, RdgDebugConfig,
+    ReconstructionMode, ReconstructionRequest,
+};
+use anyhow::{Result, ensure};
 use engine_assets::GpuWorldSurfaceParams;
+use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DenoiseMode {
@@ -165,7 +169,7 @@ pub enum PcgMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RenderOptions {
-    pub exposure: crate::CameraExposure,
+    pub exposure: CameraExposure,
     pub shadow: ShadowMode,
     pub rays: SecondaryRays,
     pub ray_wind: RayWind,
@@ -175,7 +179,7 @@ pub struct RenderOptions {
     pub direct: DirectMode,
     pub light_samples: LightSamples,
     pub reflection_resampling: bool,
-    pub reconstruction: crate::reconstruction::ReconstructionRequest,
+    pub reconstruction: ReconstructionRequest,
     pub indirect: IndirectMode,
     pub reflections: SurfaceMode,
     pub transmission: SurfaceMode,
@@ -190,8 +194,7 @@ pub struct RenderOptions {
 impl RenderOptions {
     /// Exhaustively hash all pass-topology-affecting options so adding any new
     /// field to `RenderOptions` forces updating the transient-pool cache key.
-    pub fn hash_topology<H: std::hash::Hasher>(&self, h: &mut H) {
-        use std::hash::Hash;
+    pub fn hash_topology<H: Hasher>(&self, h: &mut H) {
         let Self {
             exposure,
             shadow,
@@ -286,12 +289,36 @@ impl GeometryTuning {
             | (u32::from(self.cluster_hiz) * CLUSTER_HIZ)
             | (u32::from(self.cluster_samples) * CLUSTER_SAMPLES)
     }
+
+    /// Hash geometry pass-topology toggles that add or remove RDG passes (e.g.
+    /// two-pass Hi-Z recovery or software rasterizer paths) so transient buffer
+    /// pools repack cleanly when `GeometryTuning` changes at runtime.
+    pub fn hash_topology<H: Hasher>(&self, h: &mut H) {
+        let Self {
+            instance_hierarchy,
+            instance_hiz,
+            node_hiz,
+            cluster_hiz,
+            cluster_samples: _,
+            expansion_groups,
+            software_triangle_px,
+            software_brick_px,
+            raster_audit: _,
+        } = *self;
+        instance_hierarchy.hash(h);
+        instance_hiz.hash(h);
+        node_hiz.hash(h);
+        cluster_hiz.hash(h);
+        (expansion_groups > 0).hash(h);
+        (software_triangle_px > 0.).hash(h);
+        (software_brick_px > 0.).hash(h);
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub struct RenderConfig {
     pub geometry: GeometryTuning,
     pub options: RenderOptions,
-    pub rdg: crate::RdgDebugConfig,
+    pub rdg: RdgDebugConfig,
     pub enable_shadows: bool,
     /// Build diagnostic nodes, edges and queue assignments only for selected frames.
     pub capture_graph: bool,
@@ -301,7 +328,7 @@ pub struct RenderConfig {
     pub capture_visibility: bool,
     /// Optional diagnostic threshold on live device-local bytes. Zero disables it.
     pub gpu_memory_budget_bytes: u64,
-    pub page_budgets: crate::PageBudgets,
+    pub page_budgets: PageBudgets,
     pub enable_taa: bool,
     pub taa_blend: f32,
     /// Optional Look-Dev debug visualization mode toggled from Studio UI.
@@ -312,16 +339,14 @@ pub struct RenderConfig {
     /// top-coat deposition, and global wetness).
     pub world_surface: GpuWorldSurfaceParams,
     /// Scene-authored Stylized Rendering, Saturated Penumbra Post-Process & Ramp Sky params.
-    pub stylized: crate::GpuStylizedParams,
+    pub stylized: GpuStylizedParams,
 }
 
 impl RenderConfig {
     /// A joint provider replaces the per-pixel direct, shadow, reflection
     /// and final image denoisers. Probe integration remains independent.
     pub fn denoiser(&self) -> DenoiseMode {
-        if self.options.reconstruction.mode
-            == crate::reconstruction::ReconstructionMode::RayReconstruction
-        {
+        if self.options.reconstruction.mode == ReconstructionMode::RayReconstruction {
             DenoiseMode::Off
         } else {
             self.options.denoise
@@ -331,8 +356,7 @@ impl RenderConfig {
     pub fn filter_direct_samples(&self) -> bool {
         if self.options.direct.sampled() {
             // Integrated MegaLights reconstruction is part of sampled shading.
-            self.options.reconstruction.mode
-                != crate::reconstruction::ReconstructionMode::RayReconstruction
+            self.options.reconstruction.mode != ReconstructionMode::RayReconstruction
         } else {
             self.denoiser() != DenoiseMode::Off && self.local_shadows_enabled()
         }
@@ -344,7 +368,7 @@ impl RenderConfig {
         self.shadows_enabled() && self.options.local_shadows != LocalShadows::Off
     }
     pub fn ray_demand(&self, supported: bool, requested: RayDemand) -> Result<RayDemand> {
-        anyhow::ensure!(
+        ensure!(
             self.options.indirect != IndirectMode::Irradiance
                 || (supported && self.options.rays != SecondaryRays::Screen),
             "irradiance field GI needs hardware surface queries (use --gi gi12 for screen rays)"
@@ -367,7 +391,7 @@ impl RenderConfig {
                 SecondaryRays::Mega | SecondaryRays::Hardware => true,
                 SecondaryRays::Screen => false,
             };
-        anyhow::ensure!(
+        ensure!(
             supported || !(local || surface),
             "requested hardware ray visibility or surface queries require VK_KHR_ray_query support"
         );
@@ -385,7 +409,7 @@ impl RenderConfig {
             ShadowMode::Auto => Ok(supported && self.page_budgets.shadow_job_limit == u32::MAX),
             ShadowMode::Vsm | ShadowMode::Off => Ok(false),
             ShadowMode::Mega => {
-                anyhow::ensure!(
+                ensure!(
                     supported,
                     "ray-traced primary shadows require VK_KHR_ray_query support"
                 );
@@ -405,13 +429,13 @@ impl Default for RenderConfig {
             options: Default::default(),
             rdg: Default::default(),
             gpu_memory_budget_bytes: 0,
-            page_budgets: crate::PageBudgets::default(),
+            page_budgets: PageBudgets::default(),
             enable_taa: true,
             taa_blend: 0.16,
             debug_view: engine_telemetry::DebugViewId::LIT,
             atmosphere: GpuAtmosphereParams::default(),
             world_surface: GpuWorldSurfaceParams::default(),
-            stylized: crate::GpuStylizedParams::default(),
+            stylized: GpuStylizedParams::default(),
         }
     }
 }
@@ -434,13 +458,12 @@ mod tests {
         config.options.denoise = DenoiseMode::Off;
         assert!(config.filter_direct_samples());
         config.options.denoise = DenoiseMode::RelaxAtrous;
-        config.options.reconstruction.mode =
-            crate::reconstruction::ReconstructionMode::RayReconstruction;
+        config.options.reconstruction.mode = ReconstructionMode::RayReconstruction;
         assert!(!config.filter_direct_samples());
     }
 
     #[test]
-    fn light_and_surface_queries_route_independently() -> Result<()> {
+    fn ray_demand_irradiance_and_ray_scene_routing() -> Result<()> {
         let mut c = RenderConfig::default();
         let all = RayDemand {
             primary: true,
@@ -476,10 +499,7 @@ mod tests {
             assert!(c.ray_demand(false, all).is_err());
             assert!(c.ray_demand(true, all)?.surface);
         }
-        Ok(())
-    }
-    #[test]
-    fn irradiance_rejects_missing_hardware_instead_of_publishing_an_empty_volume() -> Result<()> {
+
         let mut config = RenderConfig::default();
         config.options.indirect = IndirectMode::Irradiance;
         let surface = RayDemand {
@@ -492,11 +512,7 @@ mod tests {
         assert!(config.ray_demand(true, surface).is_err());
         config.options.indirect = IndirectMode::Gi12;
         assert!(!config.ray_demand(true, surface)?.surface);
-        Ok(())
-    }
 
-    #[test]
-    fn ray_scene_requires_a_consumer_and_handles_missing_features() -> Result<()> {
         let mut config = RenderConfig::default();
         assert!(config.use_ray_scene(true, true)?);
         assert!(!config.use_ray_scene(false, true)?);

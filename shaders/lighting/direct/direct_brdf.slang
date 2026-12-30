@@ -208,9 +208,11 @@ LightResponse evalBrdfAreaNorm(
         return response(albedo * (band * (1.0 / 3.14159265)) * lightCol, (spec + rim) * lightCol * 0.28);
     }
     if (shading == SHADING_FOLIAGE) {
+        if (shadowVis <= 0.0) return (LightResponse)0;
         // Triangles are the narrow-distribution limit of the same leaf BRDF.
         return evalSggxFoliageBrdf(N, V, L_diff, albedo, roughness, ndf_alpha, lightCol, shadowVis);
     }
+    if (shadowVis <= 0.0) return (LightResponse)0;
 
     float NdotL = max(rawNdotL, 0.0);
     float wrap = layers.subsurface*0.5;
@@ -233,10 +235,9 @@ LightResponse evalBrdfAreaNorm(
     // while keeping total hemispherical energy normalized to 1.0 (no duplicate `* energy_norm`!).
     float a = max(roughness * roughness, 0.004);
     float a_prime = saturate(a + source_radius / max(2.0 * light_dist, 0.1));
-    float eff_rough = sqrt(a_prime);
 
     float3 F0 = baseF0(layers,albedo,metallic);
-    float D = (layers.aniso==0 ? distributionGGX(NdotH,eff_rough) :
+    float D = (layers.aniso==0 ? distributionGGXAlpha2(NdotH,a_prime*a_prime) :
         ellipticalD(N,H,layers,a_prime));
     float G = geometrySmith(NdotV, NdotL, roughness);
     float3 F = fresnelSchlick(HdotV, F0);
@@ -247,7 +248,7 @@ LightResponse evalBrdfAreaNorm(
     spec*=NdotL;
     if (layers.coat>0) {
         float ca=saturate(layers.coatRough*layers.coatRough+source_radius/max(2.0*light_dist,0.1));
-        float coat=distributionGGX(NdotH,sqrt(ca))*geometrySmith(NdotV,NdotL,layers.coatRough)
+        float coat=distributionGGXAlpha2(NdotH,ca*ca)*geometrySmith(NdotV,NdotL,layers.coatRough)
                   * schlick(HdotV,0.04)/max(4*NdotV,1e-4);
         float trans=coatTransmission(layers,NdotV)*coatTransmission(layers,NdotL);
         diffuse*=trans;
@@ -256,21 +257,17 @@ LightResponse evalBrdfAreaNorm(
     return response(diffuse*lightCol*shadowVis,spec*lightCol*shadowVis);
 }
 
-LightResponse evalLocalLight(
-    GpuLight l, float3 P, float3 N, float3 V, float3 R,
+LightResponse evalLocalLightKnownVec(
+    GpuLight l, uint ltype, float3 toL, float dist2,
+    float3 P, float3 N, float3 V, float3 R,
     float3 albedo, float metallic, float roughness, uint shading,
     float ndf_alpha, Lobes layers
 ) {
-    uint ltype = (uint)(l.dir_and_type.w + 0.5);
-    float3 col = l.color_and_power.rgb * l.color_and_power.w;
-
     if (ltype == 3u || ltype == 4u) {
         // Heitz 64×64 LTC Analytic Area Light (RectArea / DiskArea)
-        return evalLtcAreaLight(l, P, N, V, albedo, metallic, roughness,layers);
+        return evalLtcAreaLight(l, P, N, V, albedo, metallic, roughness, layers);
     }
-
-    float3 toL = localLightVector(l, ltype, P);
-    float dist2 = dot(toL, toL);
+    float3 col = l.color_and_power.rgb * l.color_and_power.w;
     float range = max(l.pos_and_range.w, 0.1);
     if (dist2 < 1e-8 || dist2 > range * range) return (LightResponse)0;
     float dist = sqrt(max(dist2, 1e-4));
@@ -280,35 +277,29 @@ LightResponse evalLocalLight(
     float atten = localAttenuation(l,ltype,dist2);
     atten *= lightAngularWeight(l, ltype, L_diff);
 
-    if (ltype == 1u || ltype == 2u) {
-        // Karis Sphere Representative Point for crisp area specular highlights
+    if (ltype == 1u || ltype == 2u || ltype == 5u) {
+        // Karis Sphere Representative Point for point/spot lights (and zero-length degenerate tubes).
+        // Non-degenerate TubeArea lights (`shape_params.y > 0`) are integrated per sample point in `tube_light.slang`.
         float3 center_to_ray = dot(toL, R) * R - toL;
         float3 closest_pt = toL + center_to_ray * saturate(src_radius / max(length(center_to_ray), 1e-4));
         if (dot(closest_pt,closest_pt)>1e-8) L_spec = normalize(closest_pt);
-
-    } else if (ltype == 5u) {
-        // Karis `ClosestPointLineToRay` Analytic TubeArea Light
-        float3 axis = normalize(l.dir_and_type.xyz);
-        float halfLen = 0.5 * max(l.shape_params.y, 0.0);
-        float3 p0 = l.pos_and_range.xyz - axis * halfLen;
-        float3 p1 = l.pos_and_range.xyz + axis * halfLen;
-        float3 L0 = p0 - P;
-        float3 L1 = p1 - P;
-        float3 Ld = L1 - L0;
-
-        // Closest point on segment to reflection ray R for exact elongated specular tube highlight
-        float r_dot_ld = dot(R, Ld);
-        float t_num = dot(R, L0) * r_dot_ld - dot(L0, Ld);
-        float t_den = dot(Ld, Ld) - r_dot_ld * r_dot_ld;
-        float t_seg = saturate(t_num / max(t_den, 1e-4));
-        float3 rep_pt = L0 + Ld * t_seg;
-        float3 c2r = dot(rep_pt, R) * R - rep_pt;
-        float3 aim = rep_pt + c2r * saturate(src_radius / max(length(c2r), 1e-4));
-        if (dot(aim,aim)>1e-8) L_spec = normalize(aim);
     }
 
     return evalBrdfAreaNorm(
         N, V, L_diff, L_spec, albedo, metallic, roughness, shading,
-        ndf_alpha, col * atten, 1.0, src_radius, dist,layers
+        ndf_alpha, col * atten, 1.0, src_radius, dist, layers
     );
+}
+
+LightResponse evalLocalLight(
+    GpuLight l, float3 P, float3 N, float3 V, float3 R,
+    float3 albedo, float metallic, float roughness, uint shading,
+    float ndf_alpha, Lobes layers
+) {
+    uint ltype = (uint)(l.dir_and_type.w + 0.5);
+    if (ltype == 3u || ltype == 4u) {
+        return evalLtcAreaLight(l, P, N, V, albedo, metallic, roughness, layers);
+    }
+    float3 toL = localLightVector(l, ltype, P);
+    return evalLocalLightKnownVec(l, ltype, toL, dot(toL, toL), P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha, layers);
 }

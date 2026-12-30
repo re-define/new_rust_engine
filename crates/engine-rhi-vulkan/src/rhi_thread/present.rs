@@ -13,7 +13,7 @@ pub(super) fn pack_extent(ext: [u32; 2]) -> u64 {
 }
 
 #[inline]
-pub(super) fn unpack_extent(packed: u64) -> [u32; 2] {
+fn unpack_extent(packed: u64) -> [u32; 2] {
     [(packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32]
 }
 
@@ -42,7 +42,7 @@ pub(super) fn acquire_swapchain_image(
         match sc.acquire_next_image(img_avail_sem)? {
             AcquireStatus::Image { index, suboptimal } => {
                 *need_recreate = suboptimal;
-                return Ok(Some(sc.images[index as usize]));
+                return Ok(Some(sc.checkout_image(index)?));
             }
             AcquireStatus::OutOfDate => *need_recreate = true,
             AcquireStatus::Timeout => return Ok(None),
@@ -111,7 +111,7 @@ pub(super) unsafe fn record_swapchain_blit(
     let to_present = [vk::ImageMemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::BLIT)
         .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-        .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+        .dst_stage_mask(vk::PipelineStageFlags2::NONE)
         .dst_access_mask(vk::AccessFlags2::NONE)
         .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
         .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)

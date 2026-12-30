@@ -182,11 +182,7 @@ impl GpuSceneCache {
         }
         if !self.world.instances.patches.is_empty() {
             let bytes = bytemuck::cast_slice(&self.world.instances.patches);
-            let retire_tl = self
-                .shared
-                .device
-                .graphics_timeline_value
-                .load(std::sync::atomic::Ordering::Acquire);
+            let retire_tl = self.retire_value();
             self.slots.frame_bufs[slot].ensure_dirty_patches_capacity(
                 &self.shared.device,
                 &self.shared.deletions,
@@ -206,10 +202,9 @@ impl GpuSceneCache {
         let init_indirect = &self.world.instances.indirect;
         if !init_indirect.is_empty() {
             if self.slots.cached_groups != self.world.instances.groups {
-                self.slots.cached_groups.clear();
                 self.slots
                     .cached_groups
-                    .extend_from_slice(&self.world.instances.groups);
+                    .clone_from(&self.world.instances.groups);
                 self.slots.draw_groups_version =
                     self.slots.draw_groups_version.wrapping_add(1).max(1);
             }
@@ -227,10 +222,7 @@ impl GpuSceneCache {
                     .zip(init_indirect.iter())
                     .any(|(a, b)| a.index_count != b.index_count);
             if ind_changed {
-                self.slots.cached_init_indirect.clear();
-                self.slots
-                    .cached_init_indirect
-                    .extend_from_slice(init_indirect);
+                self.slots.cached_init_indirect.clone_from(init_indirect);
                 self.slots.indirect_template_version =
                     self.slots.indirect_template_version.wrapping_add(1).max(1);
             }

@@ -31,7 +31,7 @@ apps/citadel-studio/
     ├── main.rs              # CLI 分发、加载内置画质路线和资源校验
     ├── cli/                 # 手写命令行参数定义、解析与组合校验
     │   ├── mod.rs           # HELP、Mode、Options 与内部解析状态
-    │   ├── parse.rs         # 参数值读取与模式/渲染/基准开关分派
+    │   ├── parse.rs & render.rs # 参数值读取、模式/基准分派与渲染开关解析
     │   ├── validate.rs      # 跨模式约束、输出路径防冲突与重构组合校验
     │   └── tests.rs         # 模式、参数组合和无效输入验证
     ├── packages.rs          # 内置场景包注册 (project 数据驱动工程构建器, afterlight, afterlight-combat, meadow)、UiLaunchConfig、StudioRun 与离屏运行时引导

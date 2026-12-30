@@ -146,42 +146,69 @@ macro_rules! define_compute_pipelines {
     (
         $vis:vis struct $name:ident {
             compute { $($field:ident => $sym:path,)* }
-            $(rays { $($ray:ident => $rsym:path,)* })?
         }
     ) => {
         $vis struct $name {
             $(pub $field: ::engine_rhi::PipelineHandle,)*
-            $($(pub $ray: ::engine_rhi::PipelineHandle,)*)?
         }
 
         impl $name {
             $vis fn get(env: &$crate::RenderContext) -> ::anyhow::Result<::std::sync::Arc<Self>> {
                 env.gpu_scene.shared.features.get_or_init(|| {
-                    #[allow(unused_mut)]
-                    let mut programs: ::std::vec::Vec<(&'static str, &'static [u8])> = ::std::vec![
+                    let programs: &[(&'static str, &[u8])] = &[
                         $((stringify!($field), $sym),)*
                     ];
-                    $(
-                        let rays = env.gpu_scene.supports_ray_queries();
-                        if rays {
-                            $(programs.push((stringify!($ray), $rsym));)*
-                        }
-                    )?
                     let handles = env
                         .gpu_scene
                         .shared
                         .pipeline_registry
-                        .compile_compute_batch(env.workers, &programs)?;
+                        .compile_compute_batch(env.workers, programs)?;
                     let mut iter = handles.into_iter();
                     Ok(Self {
                         $($field: iter.next().unwrap(),)*
-                        $($(
+                    })
+                })
+            }
+        }
+    };
+    (
+        $vis:vis struct $name:ident {
+            compute { $($field:ident => $sym:path,)* }
+            rays { $($ray:ident => $rsym:path,)* }
+        }
+    ) => {
+        $vis struct $name {
+            $(pub $field: ::engine_rhi::PipelineHandle,)*
+            $(pub $ray: ::engine_rhi::PipelineHandle,)*
+        }
+
+        impl $name {
+            $vis fn get(env: &$crate::RenderContext) -> ::anyhow::Result<::std::sync::Arc<Self>> {
+                env.gpu_scene.shared.features.get_or_init(|| {
+                    let rays = env.gpu_scene.supports_ray_queries();
+                    let base: &[(&'static str, &[u8])] = &[
+                        $((stringify!($field), $sym),)*
+                    ];
+                    let with_rays: &[(&'static str, &[u8])] = &[
+                        $((stringify!($field), $sym),)*
+                        $((stringify!($ray), $rsym),)*
+                    ];
+                    let programs = if rays { with_rays } else { base };
+                    let handles = env
+                        .gpu_scene
+                        .shared
+                        .pipeline_registry
+                        .compile_compute_batch(env.workers, programs)?;
+                    let mut iter = handles.into_iter();
+                    Ok(Self {
+                        $($field: iter.next().unwrap(),)*
+                        $(
                             $ray: if rays {
                                 iter.next().unwrap()
                             } else {
                                 ::engine_rhi::PipelineHandle::null()
                             },
-                        )*)?
+                        )*
                     })
                 })
             }

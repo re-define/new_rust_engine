@@ -14,12 +14,12 @@ fn assert_frame_reads(nodes: &[engine_core::system_graph::GraphNode]) {
             .peekable();
         assert!(chunks.peek().is_some(), "missing {prefix} passes");
         while let Some(chunk) = chunks.next() {
-            let camera = chunk.reads.iter().any(|s| s.starts_with("camera_buf [B"));
+            let camera = node_reads(chunk, "camera_buf [B");
             assert_eq!(camera, chunks.peek().is_none(), "{}", chunk.name);
         }
     }
     for node in nodes.iter().filter(|p| !p.skipped) {
-        let reads = |label: &str| node.reads.iter().any(|s| s.starts_with(label));
+        let reads = |label: &str| node_reads(node, label);
         let (camera, atmosphere, shadow) = match node.name.as_str() {
             "AtmosphereComposite" | "HybridReflectionsShade" | "HybridTransmission" => {
                 (true, true, false)
@@ -100,157 +100,12 @@ fn assert_frame_reads(nodes: &[engine_core::system_graph::GraphNode]) {
     }
 }
 
-#[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn consumers_request_the_world_grid_and_vsm_owns_its_clear() -> Result<()> {
-    use engine_render_core::PcgMode;
-    let base = RenderOptions {
-        direct: DirectMode::Clustered,
-        indirect: IndirectMode::Ibl,
-        reflections: SurfaceMode::Off,
-        transmission: SurfaceMode::Off,
-        shadow: ShadowMode::Off,
-        local_shadows: LocalShadows::Off,
-        rays: SecondaryRays::Screen,
-        particles: ParticleMode::Off,
-        ..Default::default()
-    };
-    let (mut e, cam, phase) = fixture(base)?;
-    let mat = e
-        .assets
-        .insert_named("grid/receiver", MaterialAsset::default());
-    panel(&mut e, &cam, mat.id, 3., 2.)?;
-    e.render_config.capture_graph = true;
-    e.render_config.enable_shadows = true;
-    // Keep the device, scene and frame slots alive across all mode changes.
-    for (options, lights, revisions) in [
-        (base, false, false),
-        (
-            RenderOptions {
-                reflections: SurfaceMode::Screen,
-                ..base
-            },
-            true,
-            true,
-        ),
-        (
-            RenderOptions {
-                direct: DirectMode::Mega,
-                ..base
-            },
-            true,
-            false,
-        ),
-        (
-            RenderOptions {
-                indirect: IndirectMode::Gi12,
-                ..base
-            },
-            true,
-            true,
-        ),
-        (
-            RenderOptions {
-                shadow: ShadowMode::Vsm,
-                pcg: PcgMode::Scatter,
-                particles: ParticleMode::Fireflies,
-                ..base
-            },
-            false,
-            false,
-        ),
-        (base, false, false),
-    ] {
-        e.render_config.options = options;
-        let result = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
-        let graph = result.metrics.rdg.graph.as_ref().unwrap();
-        let ran = |name: &str| graph.gpu.nodes.iter().any(|p| p.name == name && !p.skipped);
-        assert_frame_reads(&graph.gpu.nodes);
-        assert!(ran("AtmosphereComposite"));
-        assert!(ran("GpuCullPass1_FrustumAndPrevHiZ") && ran("VisibilityGeometryPass1"));
-        assert_eq!(
-            ran("ScreenReflections"),
-            options.reflections == SurfaceMode::Screen
-        );
-        assert_eq!(ran("WorldLightGridReset"), lights, "{options:?}");
-        assert_eq!(ran("WorldOccluders"), revisions, "{options:?}");
-        let wanted = graph
-            .gpu
-            .nodes
-            .iter()
-            .find(|p| p.name == "ClearVsmWantedBuf");
-        if options.shadow == ShadowMode::Vsm {
-            let clear = wanted.expect("VSM has to initialize its own request mask");
-            assert_eq!(clear.group, "VsmMark");
-            assert!(!clear.skipped && ran("VsmMarkVisiblePagesPass"));
-            assert!(ran("VsmAllocatePhysicalPagesPass") && ran("ShadowMaskResolvePass"));
-            assert!(
-                ran("PcgScatter") && ran("ParticleSimulateAndSplat") && ran("ParticleComposite")
-            );
-        } else {
-            assert!(wanted.is_none());
-        }
-    }
-    Ok(())
-}
-
-fn assert_cache_layer_frame(
-    result: &engine_runtime::FrameOutcome,
-    cam: &CameraSnapshot,
+fn assert_irradiance_field_stats(
+    stats: &engine_render_core::GpuStreamStats,
     opts: RenderOptions,
     surface: bool,
-    far: bool,
+    field: bool,
 ) {
-    let graph = result.metrics.rdg.graph.as_ref().unwrap();
-    let ran = |name: &str| graph.gpu.nodes.iter().any(|p| p.name == name && !p.skipped);
-    assert_frame_reads(&graph.gpu.nodes);
-    let hybrid = opts.reflections == SurfaceMode::Hybrid && opts.rays != SecondaryRays::Screen;
-    assert_eq!(ran("HybridReflectionsShade"), hybrid, "{opts:?}");
-    assert_eq!(ran("PublishWorldCache"), surface, "{opts:?}");
-    assert_eq!(ran("TraceWorldCache"), surface, "{opts:?}");
-    assert_eq!(ran("RadianceMark"), far, "{opts:?}");
-    assert_eq!(ran("RadianceTrace"), far, "{opts:?}");
-    assert_eq!(ran("RadianceDecodeHits"), far, "{opts:?}");
-    let gather = opts.indirect == IndirectMode::Gi12;
-    assert_eq!(ran("Gi12TraceProbes"), gather);
-    let field = opts.indirect == IndirectMode::Irradiance;
-    for pass in [
-        "IrradianceMark",
-        "IrradianceRelocate",
-        "IrradianceTrace",
-        "IrradianceDecodeHits",
-        "IrradianceIntegrate",
-        "IrradianceOcclusion",
-        "IrradianceInterpolate",
-        "IrradianceResolve",
-    ] {
-        assert_eq!(ran(pass), field, "{pass} {opts:?}");
-    }
-    assert_eq!(ran("Gi12Resolve"), gather);
-    let produced = graph
-        .gpu
-        .nodes
-        .iter()
-        .any(|n| !n.skipped && n.writes.iter().any(|s| s.starts_with("DiffuseExitance ")));
-    assert_eq!(produced, surface || far || gather || field);
-    for node in graph.gpu.nodes.iter().filter(|p| !p.skipped) {
-        // The split ray pass only finds hits. Screen lighting is looked up
-        // during decode, while the other consumers sample it directly.
-        let reads_exitance = match node.name.as_str() {
-            "RadianceTrace" | "IrradianceTrace" => false,
-            "TraceWorldCache"
-            | "RadianceDecodeHits"
-            | "IrradianceDecodeHits"
-            | "Gi12TraceProbes"
-            | "GiTraceBounces" => true,
-            _ => continue,
-        };
-        let reads = |label: &str| node.reads.iter().any(|s| s.starts_with(label));
-        assert_eq!(reads("DiffuseExitance "), reads_exitance, "{}", node.name);
-        assert!(!reads("RawDirect "), "{}", node.name);
-    }
-    let stats = result.metrics.gpu_stream;
-    assert_eq!(stats.directional[0] > 0, far, "{opts:?}");
     let [
         marked,
         ready,
@@ -292,6 +147,70 @@ fn assert_cache_layer_frame(
     } else {
         assert_eq!(stats.irradiance_field, [0; 15]);
     }
+}
+
+fn assert_cache_layer_frame(
+    result: &engine_runtime::FrameOutcome,
+    cam: &CameraSnapshot,
+    opts: RenderOptions,
+    surface: bool,
+    far: bool,
+) {
+    let nodes = &result.metrics.rdg.graph.as_ref().unwrap().gpu.nodes;
+    let ran = |name: &str| pass_ran(nodes, name);
+    assert_frame_reads(nodes);
+    let hybrid = opts.reflections == SurfaceMode::Hybrid && opts.rays != SecondaryRays::Screen;
+    assert_eq!(ran("HybridReflectionsShade"), hybrid, "{opts:?}");
+    assert_eq!(ran("PublishWorldCache"), surface, "{opts:?}");
+    assert_eq!(ran("TraceWorldCache"), surface, "{opts:?}");
+    assert_eq!(ran("RadianceMark"), far, "{opts:?}");
+    assert_eq!(ran("RadianceTrace"), far, "{opts:?}");
+    assert_eq!(ran("RadianceDecodeHits"), far, "{opts:?}");
+    let gather = opts.indirect == IndirectMode::Gi12;
+    assert_eq!(ran("Gi12TraceProbes"), gather);
+    let field = opts.indirect == IndirectMode::Irradiance;
+    for pass in [
+        "IrradianceMark",
+        "IrradianceRelocate",
+        "IrradianceTrace",
+        "IrradianceDecodeHits",
+        "IrradianceIntegrate",
+        "IrradianceOcclusion",
+        "IrradianceInterpolate",
+        "IrradianceResolve",
+    ] {
+        assert_eq!(ran(pass), field, "{pass} {opts:?}");
+    }
+    assert_eq!(ran("Gi12Resolve"), gather);
+    let produced = nodes
+        .iter()
+        .any(|n| !n.skipped && n.writes.iter().any(|s| s.starts_with("DiffuseExitance ")));
+    assert_eq!(produced, surface || far || gather || field);
+    let gi_wavefront = opts.rays != SecondaryRays::Screen && !opts.rays.screen_first(true);
+    for node in nodes.iter().filter(|p| !p.skipped) {
+        // Split ray passes only find hits; screen lighting (`DiffuseExitance`) is sampled during
+        // pure-compute decode, while non-split paths sample it directly.
+        let reads_exitance = match node.name.as_str() {
+            "RadianceTrace" | "IrradianceTrace" => false,
+            "Gi12TraceProbes" | "GiTraceBounces" => !gi_wavefront,
+            "TraceWorldCache"
+            | "RadianceDecodeHits"
+            | "IrradianceDecodeHits"
+            | "Gi12DecodeHits"
+            | "GiBounceDecodeHits" => true,
+            _ => continue,
+        };
+        assert_eq!(
+            node_reads(node, "DiffuseExitance "),
+            reads_exitance,
+            "{}",
+            node.name
+        );
+        assert!(!node_reads(node, "RawDirect "), "{}", node.name);
+    }
+    let stats = result.metrics.gpu_stream;
+    assert_eq!(stats.directional[0] > 0, far, "{opts:?}");
+    assert_irradiance_field_stats(&stats, opts, surface, field);
     let [redundant, rejected, pairs] = stats.adaptive_allocation;
     let allocated = stats.radiance[1];
     let tiles = cam.width.div_ceil(16) * cam.height.div_ceil(16);
@@ -318,36 +237,111 @@ fn assert_cache_layer_frame(
     }
 }
 
-#[test]
-#[ignore = "requires MegaGeometry, Vulkan and Afterlight assets"]
-fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()> {
-    let base = RenderOptions {
-        indirect: IndirectMode::Ibl,
-        rays: SecondaryRays::Mega,
-        reflection_cache: ReflectionCache::Request,
-        ..Default::default()
-    };
-    let (mut e, cam, phase) = fixture_sized(base, 20.65, [323, 185])?;
+fn check_world_grid_and_vsm_clears(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+    base: RenderOptions,
+) -> Result<Vec<engine_core::EntityId>> {
+    let mat = e
+        .assets
+        .insert_named("grid/receiver", MaterialAsset::default());
+    let receiver = panel(e, cam, mat.id, 3., 2.)?;
+    e.render_config.capture_graph = true;
+    e.render_config.enable_shadows = true;
+    for (options, lights, revisions) in [
+        (base, false, false),
+        (
+            RenderOptions {
+                reflections: SurfaceMode::Screen,
+                ..base
+            },
+            true,
+            true,
+        ),
+        (
+            RenderOptions {
+                direct: DirectMode::Mega,
+                ..base
+            },
+            true,
+            false,
+        ),
+        (
+            RenderOptions {
+                indirect: IndirectMode::Gi12,
+                ..base
+            },
+            true,
+            true,
+        ),
+        (
+            RenderOptions {
+                shadow: ShadowMode::Vsm,
+                pcg: PcgMode::Scatter,
+                particles: ParticleMode::Fireflies,
+                ..base
+            },
+            false,
+            false,
+        ),
+        (base, false, false),
+    ] {
+        e.render_config.options = options;
+        let result = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
+        let nodes = &result.metrics.rdg.graph.as_ref().unwrap().gpu.nodes;
+        let ran = |name: &str| pass_ran(nodes, name);
+        assert_frame_reads(nodes);
+        assert!(ran("AtmosphereComposite"));
+        assert!(ran("GpuCullPass1_FrustumAndPrevHiZ") && ran("VisibilityGeometryPass1"));
+        assert_eq!(
+            ran("ScreenReflections"),
+            options.reflections == SurfaceMode::Screen
+        );
+        assert_eq!(ran("WorldLightGridReset"), lights, "{options:?}");
+        assert_eq!(ran("WorldOccluders"), revisions, "{options:?}");
+        let wanted = nodes.iter().find(|p| p.name == "ClearVsmWantedBuf");
+        if options.shadow == ShadowMode::Vsm {
+            let clear = wanted.expect("VSM has to initialize its own request mask");
+            assert_eq!(clear.group, "VsmMark");
+            assert!(!clear.skipped && ran("VsmMarkVisiblePagesPass"));
+            assert!(ran("VsmAllocatePhysicalPagesPass") && ran("ShadowMaskResolvePass"));
+            assert!(
+                ran("PcgScatter") && ran("ParticleSimulateAndSplat") && ran("ParticleComposite")
+            );
+        } else {
+            assert!(wanted.is_none());
+        }
+    }
+    Ok(vec![receiver])
+}
+
+fn check_cache_layer_combinations(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+    cache_base: RenderOptions,
+) -> Result<Vec<engine_core::EntityId>> {
     let mat = e
         .assets
         .insert_named("cache/receiver", MaterialAsset::default());
-    panel(&mut e, &cam, mat.id, 3., 2.)?;
+    let receiver = panel(e, cam, mat.id, 3., 2.)?;
     e.render_config.capture_graph = true;
     for (opts, surface, far) in [
         (
             RenderOptions {
                 indirect: IndirectMode::Gi12,
                 rays: SecondaryRays::Hardware,
-                ..base
+                ..cache_base
             },
             true,
             true,
         ),
-        (base, true, true),
+        (cache_base, true, true),
         (
             RenderOptions {
                 radiance_cache: RadianceMode::Directional,
-                ..base
+                ..cache_base
             },
             false,
             true,
@@ -355,7 +349,7 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
         (
             RenderOptions {
                 radiance_cache: RadianceMode::World,
-                ..base
+                ..cache_base
             },
             true,
             false,
@@ -363,7 +357,7 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
         (
             RenderOptions {
                 reflection_cache: ReflectionCache::Shared,
-                ..base
+                ..cache_base
             },
             false,
             false,
@@ -371,7 +365,7 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
         (
             RenderOptions {
                 reflection_cache: ReflectionCache::Off,
-                ..base
+                ..cache_base
             },
             false,
             false,
@@ -379,7 +373,7 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
         (
             RenderOptions {
                 rays: SecondaryRays::Screen,
-                ..base
+                ..cache_base
             },
             false,
             false,
@@ -387,7 +381,7 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
         (
             RenderOptions {
                 reflections: SurfaceMode::Off,
-                ..base
+                ..cache_base
             },
             false,
             false,
@@ -396,7 +390,7 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
             RenderOptions {
                 indirect: IndirectMode::Gi12,
                 reflection_cache: ReflectionCache::Off,
-                ..base
+                ..cache_base
             },
             true,
             true,
@@ -404,7 +398,7 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
         (
             RenderOptions {
                 indirect: IndirectMode::Irradiance,
-                ..base
+                ..cache_base
             },
             true,
             true,
@@ -413,7 +407,7 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
             RenderOptions {
                 indirect: IndirectMode::Irradiance,
                 reflection_cache: ReflectionCache::Shared,
-                ..base
+                ..cache_base
             },
             true,
             false,
@@ -422,32 +416,35 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
             RenderOptions {
                 indirect: IndirectMode::Irradiance,
                 radiance_cache: RadianceMode::Off,
-                ..base
+                ..cache_base
             },
             false,
             false,
         ),
-        (base, true, true),
+        (cache_base, true, true),
     ] {
         e.render_config.options = opts;
-        for _ in 0..4 {
-            e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?;
-        }
-        let result = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
-        assert_cache_layer_frame(&result, &cam, opts, surface, far);
+        let result = step_warmup(e, cam, phase, 5)?;
+        assert_cache_layer_frame(&result, cam, opts, surface, far);
     }
-    super::indirect::check_world_gi_switches(&mut e, &cam, phase)
+    super::indirect::check_world_gi_switches(e, cam, phase)?;
+    Ok(vec![receiver])
 }
 
-#[test]
-#[ignore = "requires MegaGeometry, Vulkan and Afterlight assets"]
-fn changing_direct_sampling_preserves_probe_and_cache_history_until_a_cut() -> Result<()> {
-    let (mut e, cam, phase) = fixture(RenderOptions::default())?;
+fn check_direct_sampling_preserves_history(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+) -> Result<Vec<engine_core::EntityId>> {
     let mat = e
         .assets
         .insert_named("history/receiver", MaterialAsset::default());
-    panel(&mut e, &cam, mat.id, 3., 20.)?;
-    panel(&mut e, &cam, mat.id, -4., 20.)?;
+    let ids = vec![
+        panel(e, cam, mat.id, 3., 20.)?,
+        panel(e, cam, mat.id, -4., 20.)?,
+    ];
+    // Ignore pipelined feedback frames retired from Phase 2 or clear_phase's camera cut.
+    let phase_start = e.frame_time().frame_id + 1;
     let mut start = u64::MAX;
     let mut cut = None;
     let mut checked = 0;
@@ -475,6 +472,9 @@ fn changing_direct_sampling_preserves_probe_and_cache_history_until_a_cut() -> R
         let Some(frame) = stats.feedback_frame_id else {
             continue;
         };
+        if frame < phase_start {
+            continue;
+        }
         // Every successful reservation contributes a measurement. Many
         // observers may merge into one row, but a row is published only once.
         let [_, _, _, offers, stored, _] = stats.radiance;
@@ -507,5 +507,63 @@ fn changing_direct_sampling_preserves_probe_and_cache_history_until_a_cut() -> R
     }
     assert!(cleared);
     assert_eq!(checked, 10);
+    Ok(ids)
+}
+
+#[test]
+#[ignore = "requires MegaGeometry, Vulkan and Afterlight assets"]
+fn rdg_frame_reads_cache_layers_and_irradiance_overlap() -> Result<()> {
+    let base = RenderOptions {
+        direct: DirectMode::Clustered,
+        indirect: IndirectMode::Ibl,
+        reflections: SurfaceMode::Off,
+        transmission: SurfaceMode::Off,
+        shadow: ShadowMode::Off,
+        local_shadows: LocalShadows::Off,
+        rays: SecondaryRays::Screen,
+        particles: ParticleMode::Off,
+        ..Default::default()
+    };
+    let (mut e, cam, phase) = fixture_afterlight_sized(base, 20.65, [323, 185])?;
+    let mut ids = Vec::new();
+
+    // Phase 1: consumers request the world grid and VSM owns its clear.
+    ids.extend(check_world_grid_and_vsm_clears(&mut e, &cam, phase, base)?);
+
+    // Phase 2: independent cache consumers request and release each layer + world GI switches.
+    let cache_base = RenderOptions {
+        indirect: IndirectMode::Ibl,
+        rays: SecondaryRays::Mega,
+        reflection_cache: ReflectionCache::Request,
+        ..Default::default()
+    };
+    clear_phase(&mut e, &mut ids, &cam, phase, cache_base)?;
+    ids.extend(check_cache_layer_combinations(
+        &mut e, &cam, phase, cache_base,
+    )?);
+
+    // Phase 3: changing direct sampling preserves probe and cache history until a cut.
+    clear_phase(&mut e, &mut ids, &cam, phase, RenderOptions::default())?;
+    ids.extend(check_direct_sampling_preserves_history(
+        &mut e, &cam, phase,
+    )?);
+
+    // Phase 4: irradiance field reuses overlap after travel and clears on explicit cut.
+    clear_phase(
+        &mut e,
+        &mut ids,
+        &cam,
+        phase,
+        RenderOptions {
+            indirect: IndirectMode::Irradiance,
+            radiance_cache: RadianceMode::Off,
+            reflections: SurfaceMode::Off,
+            ..Default::default()
+        },
+    )?;
+    ids.extend(super::super::gi::check_irradiance_overlap_and_cut(
+        &mut e, &cam, phase,
+    )?);
+    despawn_all(&mut e.world, &mut ids);
     Ok(())
 }

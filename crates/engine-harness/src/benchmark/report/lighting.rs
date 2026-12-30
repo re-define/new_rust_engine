@@ -67,6 +67,7 @@ pub(super) fn print_lighting_summary(r: &RenderAccum, n: f64) {
         );
     }
     print_world_cache(r, n);
+    print_radiance_and_irradiance(r, n);
 }
 
 fn print_world_cache(r: &RenderAccum, n: f64) {
@@ -135,6 +136,9 @@ fn print_world_cache(r: &RenderAccum, n: f64) {
             100. * (1. - gaps / pixels.max(1.))
         );
     }
+}
+
+fn print_radiance_and_irradiance(r: &RenderAccum, n: f64) {
     if r.irradiance[0] > 0 {
         let [
             marked,

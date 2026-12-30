@@ -226,6 +226,7 @@ pub mod lighting_stride {
         DIRECTION_BIN: u64 = 8;
         DIRECTION_TILE: u64 = 16 + DIRECTIONS * DIRECTION_BIN;
         BOUNCE_JOB: u64 = 24;
+        GI_PENDING_HIT: u64 = 72;
         GI_SHADE_JOB: u64 = 40;
         WC_SURFACE: u64 = 32;
         WC_LIGHT: u64 = 32;

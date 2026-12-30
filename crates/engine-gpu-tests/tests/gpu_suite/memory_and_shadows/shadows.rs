@@ -1,25 +1,26 @@
 //! VSM shadow queue isolation, recovery, and static cache residency invariants.
 use super::*;
 
-#[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
-    use engine_render_core::{RenderOptions, ShadowMode};
-    let run = packages::StudioRun {
-        size: [641, 359],
-        render: RenderOptions {
-            shadow: ShadowMode::Vsm,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let (mut engine, scene, cel, cam) = load_afterlight_view(&run, 0.32)?;
+pub(super) fn check_vsm_retries_on(
+    engine: &mut EngineRuntime,
+    scene: &StudioScene,
+    cel: &CelestialFrame,
+    size: [u32; 2],
+) -> Result<()> {
+    let cam = make_camera(
+        scene.camera(),
+        scene.sample_camera(0.32),
+        size,
+        size,
+        cel,
+        [0.; 2],
+    );
     let next = make_camera(
         scene.camera(),
         scene.sample_camera(0.57),
-        run.size,
-        run.size,
-        &cel,
+        size,
+        size,
+        cel,
         [0.; 2],
     );
     let mut step = |limit, away| -> Result<_> {

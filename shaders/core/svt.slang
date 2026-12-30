@@ -29,6 +29,13 @@ uint vtTilesDim(uint dim, uint m) {
 }
 
 uint vtMipTableOffset(uint w, uint h, uint target_mip) {
+    // O(1) geometric-series closed form for square power-of-2 SVT/RVT textures >= 128px!
+    if (w == h && w >= 128u && (w & (w - 1u)) == 0u) {
+        uint k = uint(firstbitlow(w >> 7u));
+        uint n = min(target_mip, k);
+        uint geom = ((1u << ((k + 1u) * 2u)) - (1u << ((k + 1u - n) * 2u))) / 3u;
+        return geom + (target_mip - n);
+    }
     uint off = 0u;
     for (uint m = 0u; m < target_mip; ++m) {
         off += vtTilesDim(w, m) * vtTilesDim(h, m);
@@ -61,6 +68,9 @@ void emitSvtFeedbackKey(
     uint frame_idx,
     uint slot_salt
 ) {
+#ifdef RVT_BAKE_PASS
+    return;
+#else
     if (feedback_bda == 0) return;
     // Temporal-jittered 8×8 subsampling with slot salt visits every pixel & texture slot smoothly!
     uint seed = frame_idx + slot_salt * 17u;
@@ -69,7 +79,8 @@ void emitSvtFeedbackKey(
 
     uint tile_key = svtTileKey(vt_id,req_mip,tx,ty);
     if (tile_key == 0u) return;
-    requestPage(feedback_bda, mask, tile_key, 1u, true);
+    requestPageConst<true>(feedback_bda, mask, tile_key, 1u);
+#endif
 }
 
 uint vtResponse(GpuVtDescriptor d,uint mip) {
@@ -123,11 +134,15 @@ float4 vtReadTile<let MASK:bool>(GpuVtDescriptor out_desc, uint entry, uint req_
 
     float res_mw = float(max(out_desc.width >> res_mip, 1u));
     float res_mh = float(max(out_desc.height >> res_mip, 1u));
-    uint res_gx = vtTilesDim(out_desc.width, res_mip);
-    uint res_gy = vtTilesDim(out_desc.height, res_mip);
-    uint mip_shift = (res_mip >= req_mip) ? (res_mip - req_mip) : 0u;
-    uint res_tx = min(tile.x >> mip_shift, res_gx - 1u);
-    uint res_ty = min(tile.y >> mip_shift, res_gy - 1u);
+    uint res_tx = tile.x;
+    uint res_ty = tile.y;
+    if (res_mip != req_mip) {
+        uint res_gx = vtTilesDim(out_desc.width, res_mip);
+        uint res_gy = vtTilesDim(out_desc.height, res_mip);
+        uint mip_shift = (res_mip > req_mip) ? (res_mip - req_mip) : 0u;
+        res_tx = min(tile.x >> mip_shift, res_gx - 1u);
+        res_ty = min(tile.y >> mip_shift, res_gy - 1u);
+    }
     float2 res_texel = uv_wrap * float2(res_mw, res_mh);
     float2 in_tile = clamp(
         res_texel - float2(float(res_tx), float(res_ty)) * SVT_TILE_INNER_F,
@@ -139,10 +154,11 @@ float4 vtReadTile<let MASK:bool>(GpuVtDescriptor out_desc, uint entry, uint req_
     float2 phys_ddx = ddx_uv * float2(res_mw, res_mh) * inv_atlas;
     float2 phys_ddy = ddy_uv * float2(res_mw, res_mh) * inv_atlas;
     float max_grad = 3.5 * inv_atlas;
-    float lx = length(phys_ddx);
-    if (lx > max_grad) phys_ddx *= (max_grad / lx);
-    float ly = length(phys_ddy);
-    if (ly > max_grad) phys_ddy *= (max_grad / ly);
+    float max_grad2 = max_grad * max_grad;
+    float lx2 = dot(phys_ddx, phys_ddx);
+    if (lx2 > max_grad2) phys_ddx *= (max_grad * rsqrt(lx2));
+    float ly2 = dot(phys_ddy, phys_ddy);
+    if (ly2 > max_grad2) phys_ddy *= (max_grad * rsqrt(ly2));
 
     float4 value=gTextures[NonUniformResourceIndex(out_desc.physical_slot)].SampleGrad(
         gSamplers[2], phys_uv, phys_ddx, phys_ddy
@@ -169,7 +185,7 @@ float4 vtReadPage<let MASK:bool>(uint64_t table, GpuVtDescriptor d, uint entry, 
     return lerp(current,prior,smoothstep(0.0,1.0,float(steps)*0.125));
 }
 
-float4 vtSampleGradEx<let MASK:bool,let SINGLE_MIP:bool=false>(
+float4 vtSampleGradEx<let MASK:bool,let SINGLE_MIP:bool=false,let EMIT_FEEDBACK:bool=true>(
     GpuVisFrameDesc vf,
     GpuCamera cam,
     uint vt_id,
@@ -211,11 +227,13 @@ float4 vtSampleGradEx<let MASK:bool,let SINGLE_MIP:bool=false>(
         uint tx = min(uint(floor(uv_wrap.x * float(mip_w) * (1.0 / SVT_TILE_INNER_F))), gx - 1u);
         uint ty = min(uint(floor(uv_wrap.y * float(mip_h) * (1.0 / SVT_TILE_INNER_F))), gy - 1u);
 
-        emitSvtFeedbackKey(
-            desc_vt_id, req_mip, tx, ty,
-            vf.svt_feedback_bda, cam.feedback_mask,
-            px, frame_idx, slot_salt
-        );
+        if (EMIT_FEEDBACK) {
+            emitSvtFeedbackKey(
+                desc_vt_id, req_mip, tx, ty,
+                vf.svt_feedback_bda, cam.feedback_mask,
+                px, frame_idx, slot_salt
+            );
+        }
 
         uint pt_idx = out_desc.vt_page_base + vtMipTableOffset(out_desc.width, out_desc.height, req_mip) + ty * gx + tx;
         uint entry = ((uint*)cam.svt_page_table_bda)[pt_idx];
@@ -230,8 +248,10 @@ float4 vtSampleGradEx<let MASK:bool,let SINGLE_MIP:bool=false>(
             uint parent = req_mip+1u;
             uint2 dims = uint2(vtTilesDim(out_desc.width,parent), vtTilesDim(out_desc.height,parent));
             uint2 par = min(uint2(tx,ty)>>1u,dims-1u);
-            emitSvtFeedbackKey(desc_vt_id, parent, par.x, par.y,
-                vf.svt_feedback_bda, cam.feedback_mask, px, frame_idx, slot_salt);
+            if (EMIT_FEEDBACK) {
+                emitSvtFeedbackKey(desc_vt_id, parent, par.x, par.y,
+                    vf.svt_feedback_bda, cam.feedback_mask, px, frame_idx, slot_salt);
+            }
             if (((entry >> 16u) & 15u) == req_mip) {
                 uint next = pt_idx - ty*gx - tx + gx*gy + par.y*dims.x + par.x;
                 uint coarse = ((uint*)cam.svt_page_table_bda)[next];
@@ -266,7 +286,7 @@ float vtSampleAlpha(GpuCamera cam,uint64_t table,uint id,float2 uv,float2 dx,flo
     GpuVisFrameDesc vf=(GpuVisFrameDesc)0;
     vf.vt_table_bda=table;
     GpuVtDescriptor d;
-    return vtSampleGradEx<true>(vf,cam,id,uv,dx,dy,0,0,0,0,d).a;
+    return vtSampleGradEx<true,false,false>(vf,cam,id,uv,dx,dy,0,0,0,0,d).a;
 }
 
 void vtLoadPalette(uint64_t vt_table_bda, uint vt_id, int swatch, out float3 out_albedo, out float2 out_rm) {
@@ -304,7 +324,7 @@ SurfaceMaps sampleSurfaceMaps<let SINGLE_MIP:bool=false>(GpuVisFrameDesc vf, Gpu
         if(ids[i]==0xffffffffu)continue;
         uint salt=i==3?1u:(i==1?2u:0u);
         GpuVtDescriptor d;
-        float4 s=vtSampleGradEx<false,SINGLE_MIP>(vf,cam,ids[i],uv,dx,dy,px,cam.screen_and_counts.w,mipBias,salt,d);
+        float4 s=vtSampleGradEx<false,SINGLE_MIP,!SINGLE_MIP>(vf,cam,ids[i],uv,dx,dy,px,cam.screen_and_counts.w,mipBias,salt,d);
         if(i==3){result.normal=vtDecodeNormal(d,s);result.variance=s.a;}
         else if(i==1)result.orm=s;
         else {
@@ -368,7 +388,7 @@ TerrainMaps sampleTerrainMaps<let PROBE_FAST:bool=false>(GpuVisFrameDesc vf,GpuC
                     continue;
                 }
                 GpuVtDescriptor d;
-                float4 s=vtSampleGradEx<false,PROBE_FAST>(vf,cam,id,planarUV(p,axis)*scale,planarUV(dx,axis)*scale,
+                float4 s=vtSampleGradEx<false,PROBE_FAST,!PROBE_FAST>(vf,cam,id,planarUV(p,axis)*scale,planarUV(dx,axis)*scale,
                     planarUV(dy,axis)*scale,px,cam.screen_and_counts.w,mipBias,3u+layer,d);
                 float3 v=s.rgb;
                 if(layer<4)v=vtDecodeColor(d,v);
@@ -389,9 +409,13 @@ TerrainMaps sampleTerrainMaps<let PROBE_FAST:bool=false>(GpuVisFrameDesc vf,GpuC
 
 float coverage(GpuCamera cam, uint64_t textures, GpuMaterial m, float2 uv,float2 dx,float2 dy) {
     float a = m.tex_slots.x == 0xffffffffu ? 1.0 : vtSampleAlpha(cam,textures,m.tex_slots.x,uv,dx,dy);
+#if defined(FIXED_OPAQUE_SURFACES) || defined(NO_INTERPRETED_MATERIALS)
+    return saturate(m.base_color.w * a);
+#else
     MaterialValues inputs = (MaterialValues)0;
     inputs.coverage = m.base_color.w*a;
     inputs.uv = uv;
     if (m.visibility_offset!=0) runMaterial(m.program+16*m.visibility_offset,m.parameter,inputs);
     return saturate(inputs.coverage);
+#endif
 }

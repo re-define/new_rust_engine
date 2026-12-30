@@ -32,9 +32,10 @@ struct ClusterTessPush {
 
 [[vk::push_constant]] ConstantBuffer<ClusterTessPush> pc;
 
-// Compact cluster vertex cache (64 verts max per NDAG meshlet): packed oct normals save 1 KiB LDS!
+// Compact cluster vertex cache (64 verts max per NDAG meshlet): unpack normals ONCE in Phase A
+// instead of calling `octDecode` 3x per diced micro-vertex in Phase B!
 groupshared float3 sLocalPos[DAG_MAX_VERTICES];
-groupshared uint   sLocalNrm[DAG_MAX_VERTICES];
+groupshared float3 sLocalNrm[DAG_MAX_VERTICES];
 groupshared float2 sUv[DAG_MAX_VERTICES];
 groupshared float3 sViewPos[DAG_MAX_VERTICES];
 
@@ -124,19 +125,17 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
         uint pvi = m_voff + i;
         VertexData v = page_verts[pvi];
         float3 lp = v.pos;
-        uint packed_nrm = v.oct_normal;
+        float3 ln = unpackVertexNormal(v.oct_normal);
         uint4 j;
         float4 w;
         if (loadSkinWeights(inst, pc.skin_mats_bda, skin_bda, pvi, j, w)) {
             float4x4 sm = blendedSkinMatrix(pc.skin_mats_bda, inst.skin_offset, j, w);
             lp = mul(sm, float4(v.pos, 1.0)).xyz;
-            float3 ln = normalize(mul((float3x3)sm, unpackVertexNormal(packed_nrm)));
-            int2 oct = int2(round(octEncode(ln) * 32767.0));
-            packed_nrm = (uint(oct.x) & 65535u) | (uint(oct.y) << 16u);
+            ln = normalize(mul((float3x3)sm, ln));
         }
         float3 pv = mul(mv, float4(lp, 1.0)).xyz;
         sLocalPos[i] = lp;
-        sLocalNrm[i] = packed_nrm;
+        sLocalNrm[i] = ln;
         sUv[i] = v.uv;
         // Convert RH view Z to positive forward depth matching UE6 `GetTessFactors`.
         sViewPos[i] = float3(pv.x, pv.y, -pv.z);
@@ -229,9 +228,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
                         cam, pc.vt_table_bda, mat, model, mvp,
                         inst_scale, low_tess_dist, inv_dice_rate,
                         sLocalPos[v_i0], sLocalPos[v_i1], sLocalPos[v_i2],
-                        unpackVertexNormal(sLocalNrm[v_i0]),
-                        unpackVertexNormal(sLocalNrm[v_i1]),
-                        unpackVertexNormal(sLocalNrm[v_i2]),
+                        sLocalNrm[v_i0], sLocalNrm[v_i1], sLocalNrm[v_i2],
                         sUv[v_i0], sUv[v_i1], sUv[v_i2],
                         bary
                     );

@@ -166,6 +166,15 @@ fn build_patch(tf: [u32; 3]) -> (Vec<u32>, Vec<u32>) {
     (verts, indices)
 }
 
+#[inline]
+fn unpack_tri(packed: u32) -> [usize; 3] {
+    [
+        (packed & 0x3FF) as usize,
+        ((packed >> 10) & 0x3FF) as usize,
+        ((packed >> 20) & 0x3FF) as usize,
+    ]
+}
+
 /// Direct Rust port of UE6 `FTessellationTable::ConstrainToCacheWindow` (`TessellationTable.cpp:427-695`).
 fn constrain_to_cache_window(verts: &mut Vec<u32>, indices: &mut [u32]) {
     let num_old_verts = verts.len();
@@ -174,9 +183,7 @@ fn constrain_to_cache_window(verts: &mut Vec<u32>, indices: &mut [u32]) {
 
     let mut vert_to_tri_masks = vec![vec![0u32; tri_dwords]; num_old_verts];
     for (i, &packed) in indices.iter().enumerate() {
-        let i0 = (packed & 1023) as usize;
-        let i1 = ((packed >> 10) & 1023) as usize;
-        let i2 = ((packed >> 20) & 1023) as usize;
+        let [i0, i1, i2] = unpack_tri(packed);
         vert_to_tri_masks[i0][i >> 5] |= 1u32 << (i & 31);
         vert_to_tri_masks[i1][i >> 5] |= 1u32 << (i & 31);
         vert_to_tri_masks[i2][i >> 5] |= 1u32 << (i & 31);
@@ -214,18 +221,10 @@ fn constrain_to_cache_window(verts: &mut Vec<u32>, indices: &mut [u32]) {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let ti = (dw << 5) + bit;
-                let packed = indices[ti];
-                let score = score_vertex((packed & 1023) as usize, &old_to_new, new_verts.len())
-                    + score_vertex(
-                        ((packed >> 10) & 1023) as usize,
-                        &old_to_new,
-                        new_verts.len(),
-                    )
-                    + score_vertex(
-                        ((packed >> 20) & 1023) as usize,
-                        &old_to_new,
-                        new_verts.len(),
-                    );
+                let [i0, i1, i2] = unpack_tri(indices[ti]);
+                let score = score_vertex(i0, &old_to_new, new_verts.len())
+                    + score_vertex(i1, &old_to_new, new_verts.len())
+                    + score_vertex(i2, &old_to_new, new_verts.len());
                 if score > next_score {
                     next_tri = ti;
                     next_score = score;
@@ -245,12 +244,7 @@ fn constrain_to_cache_window(verts: &mut Vec<u32>, indices: &mut [u32]) {
             }
         }
 
-        let packed = indices[next_tri];
-        let old_idx = [
-            (packed & 1023) as usize,
-            ((packed >> 10) & 1023) as usize,
-            ((packed >> 20) & 1023) as usize,
-        ];
+        let old_idx = unpack_tri(indices[next_tri]);
         for dw in 0..tri_dwords {
             tris_touched[dw] |= vert_to_tri_masks[old_idx[0]][dw]
                 | vert_to_tri_masks[old_idx[1]][dw]
@@ -324,9 +318,7 @@ fn constrain_for_immediate_tessellation(verts: &mut Vec<u32>, indices: &mut Vec<
     const MAX_WINDOW_LAG: usize = 31;
 
     for &index_data in indices.iter() {
-        let i0 = (index_data & 0x3FF) as usize;
-        let i1 = ((index_data >> 10) & 0x3FF) as usize;
-        let i2 = (index_data >> 20) as usize;
+        let [i0, i1, i2] = unpack_tri(index_data);
 
         let mut num_added = 0usize;
         loop {

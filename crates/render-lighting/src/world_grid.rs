@@ -37,6 +37,8 @@ struct OcclusionScanPush {
 }
 engine_render_core::assert_push_abi!(OcclusionScanPush =>
     shaders::OCCLUSION_SCAN_COMP_PUSH_BYTES,
+    shaders::OCCLUSION_SCAN_Y_COMP_PUSH_BYTES,
+    shaders::OCCLUSION_SCAN_Z_COMP_PUSH_BYTES,
 );
 
 /// View-frustum froxels cannot supply lights for a hit behind the eye.
@@ -56,8 +58,38 @@ impl RenderSystem for WorldLightGrid {
         let fb = env.frame_buffers();
         let cam_bda = fb.camera_buf.device_address;
         let grid = rdg.track_buffer(fb.world_light_grid.handle);
-        rdg.fill_buffer_on_queue("WorldLightGridReset", RdgQueue::AsyncCompute, grid, 0);
         let count = env.snapshot.scene.secondary_lights.len() as u32;
+        if count > 0 {
+            env.gpu_scene
+                .world
+                .world_light_list_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            rdg.fill_buffer_on_queue("WorldLightGridReset", RdgQueue::AsyncCompute, grid, 0);
+        } else if env
+            .gpu_scene
+            .world
+            .world_light_list_dirty
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            rdg.fill_buffer_on_queue("WorldLightGridReset", RdgQueue::AsyncCompute, grid, 0);
+        } else {
+            // Lamp list prefix `[0 .. cells * WORLD_LIGHT_STRIDE)` is already zeroed; clear only
+            // the 3 revision arrays (`influence`, `geometry`, `dynamic` = 663 KiB vs 4.42 MiB).
+            use engine_render_core::layout::draw_flags::{
+                WORLD_LIGHT_STRIDE as STRIDE, WORLD_LIGHT_XZ as XZ, WORLD_LIGHT_Y as Y,
+            };
+            let cells = u64::from(XZ) * u64::from(XZ) * u64::from(Y);
+            let list_bytes = cells * u64::from(STRIDE) * 4;
+            let rev_bytes = cells * 3 * 4;
+            rdg.fill_buffer_range(
+                "WorldLightGridReset",
+                RdgQueue::AsyncCompute,
+                grid,
+                list_bytes,
+                rev_bytes,
+                0,
+            );
+        }
         if count > 0 {
             let pipes = crate::pipelines::DirectPipelines::get(env)?;
             let camera = rdg.track_buffer(fb.camera_buf.handle);
@@ -133,15 +165,26 @@ impl RenderSystem for WorldOccluders {
         }
         use engine_render_core::layout::draw_flags::{WORLD_LIGHT_XZ as XZ, WORLD_LIGHT_Y as Y};
         const _: () = assert!(XZ <= 64 && Y <= 64);
-        let dims = [XZ, Y, XZ];
-        for (axis, name) in ["OccluderScanX", "OccluderScanY", "OccluderScanZ"]
-            .into_iter()
-            .enumerate()
-        {
+        let scans = [
+            ("OccluderScanX", pipes.occlusion_scan, 0u64, [Y, XZ, 1]),
+            (
+                "OccluderScanY",
+                pipes.occlusion_scan_y,
+                1u64,
+                [(XZ * XZ).div_ceil(32), 1, 1],
+            ),
+            (
+                "OccluderScanZ",
+                pipes.occlusion_scan_z,
+                2u64,
+                [(XZ * Y).div_ceil(32), 1, 1],
+            ),
+        ];
+        for (name, pipe, axis, groups) in scans {
             let scan = OcclusionScanPush {
                 camera: fb.camera_buf.device_address,
                 _unused: 0,
-                axis: axis as u64,
+                axis,
             };
             rdg.add_system(
                 name,
@@ -151,11 +194,7 @@ impl RenderSystem for WorldOccluders {
                     (camera, RdgBufferUsage::ComputeStorageRead),
                     (grid, RdgBufferUsage::ComputeStorageReadWrite),
                 ],
-                GpuCommand::compute(
-                    pipes.occlusion_scan,
-                    &scan,
-                    [dims[(axis + 1) % 3], dims[(axis + 2) % 3], 1],
-                ),
+                GpuCommand::compute(pipe, &scan, groups),
                 false,
             );
         }

@@ -4,9 +4,9 @@ use crate::pipelines::TransmissionPipelines;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    BlackboardSlot, ComputeBuffer, DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer,
-    RdgImageAccess as Image, RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext,
-    RenderRequests, RenderSystem, SkyResources, SurfaceMode, prod,
+    BlackboardSlot, ComputeBuffer, DispatchSize, GpuCommand, GpuSystemGraph,
+    RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Access,
+    RenderBlackboard, RenderContext, RenderRequests, RenderSystem, SkyResources, SurfaceMode, prod,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -31,6 +31,8 @@ engine_render_core::assert_push_abi!(Push =>
     crate::pipelines::shaders::TRANSMISSION_COMP_PUSH_BYTES,
     crate::pipelines::shaders::TRANSMISSION_CLASSIFY_COMP_PUSH_BYTES,
     crate::pipelines::shaders::TRANSMISSION_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::TRANSMISSION_RT_NO_VM_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::TRANSMISSION_RT_FIXED_COMP_PUSH_BYTES,
 );
 
 struct TransmissionWorkState;
@@ -40,6 +42,14 @@ impl BlackboardSlot for TransmissionWorkState {
     type Value = ComputeBuffer;
 }
 
+fn hybrid_tlas(env: &RenderContext) -> u64 {
+    if env.config.options.transmission == SurfaceMode::Hybrid {
+        env.gpu_scene.world.rays.surface()
+    } else {
+        0
+    }
+}
+
 pub(crate) enum Transmission {
     Classify,
     Trace,
@@ -47,11 +57,7 @@ pub(crate) enum Transmission {
 impl RenderSystem for Transmission {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         match self {
-            Self::Classify => {
-                env.config.options.transmission == SurfaceMode::Hybrid
-                    && env.gpu_scene.has_transmission()
-                    && env.gpu_scene.world.rays.surface() != 0
-            }
+            Self::Classify => env.gpu_scene.has_transmission() && hybrid_tlas(env) != 0,
             Self::Trace => {
                 env.config.options.transmission != SurfaceMode::Off
                     && env.gpu_scene.has_transmission()
@@ -89,11 +95,7 @@ fn trace(
     let scene = env.gpu_scene;
     let targets = &scene.viewport.targets;
     let frame = env.frame_buffers();
-    let tlas = if env.config.options.transmission == SurfaceMode::Hybrid {
-        scene.world.rays.surface()
-    } else {
-        0
-    };
+    let tlas = hybrid_tlas(env);
     let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
     let pc = Push {
         camera: frame.camera_buf.device_address,
@@ -112,7 +114,8 @@ fn trace(
         height: targets.height,
     };
     if tlas != 0 {
-        record_hybrid(env, rdg, bb, pipes.transmission_rt, pc, sky)
+        let pipe = pipes.select_rt(&scene.world.rays);
+        record_hybrid(env, rdg, bb, pipe, pc, sky)
     } else {
         record_screen(env, rdg, bb, pipes.transmission, pc, sky)
     }
@@ -133,13 +136,12 @@ fn record_hybrid(
 
     // Stage 2: Trace hardware refraction exclusively on compacted glass pixels,
     // reading opaque background pixels & writing glass pixels in-place (disjoint sets!).
-    let mut trace_images = vec![Image::all(
-        bb.resolved_lighting,
-        Access::ComputeStorageReadWrite,
-    )];
-    for input in [bb.gbuf_normal, bb.gbuf_albedo, sky.prefilter] {
-        trace_images.push(Image::all(input, Access::ShaderSampledRead));
-    }
+    let mut trace_images = vec![
+        Image::all(bb.resolved_lighting, Access::ComputeStorageReadWrite),
+        Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
+        Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
+        Image::all(sky.prefilter, Access::ShaderSampledRead),
+    ];
     env.read_clouds(bb, &mut trace_images);
     let mut trace_buffers = Vec::with_capacity(12);
     trace_buffers.extend(crate::surface_read_buffers(env, rdg));
@@ -191,7 +193,7 @@ fn record_screen(
         Buffer::ComputeStorageRead,
     ));
     let groups = [pc.width.div_ceil(8), pc.height.div_ceil(8), 1];
-    let cmd = DispatchSize::Groups(groups).command(pipeline, &pc, false);
+    let cmd = GpuCommand::compute(pipeline, &pc, groups);
     rdg.add_system(
         "ScreenTransmission",
         RdgQueue::Graphics,
@@ -250,7 +252,7 @@ fn classify(
         RdgQueue::AsyncCompute,
         classify_images,
         classify_buffers,
-        DispatchSize::Groups(groups).command(pipeline, &pc, false),
+        GpuCommand::compute(pipeline, &pc, groups),
         false,
     );
     bb.insert_slot::<TransmissionWorkState>(work);

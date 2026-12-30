@@ -4,10 +4,10 @@ use crate::pipelines::ReflectionsPipelines;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    BlackboardSlot, ComputeBuffer, DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer,
-    RdgImageAccess as Image, RdgQueue, RdgUsage as Access, ReflectionCache, RenderBlackboard,
-    RenderContext, RenderRequests, RenderSystem, SkyResources, SkySpecular, SpecularSignal,
-    SurfaceMode, prod,
+    BlackboardSlot, ComputeBuffer, DispatchSize, GpuCommand, GpuSystemGraph,
+    RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Access,
+    ReflectionCache, RenderBlackboard, RenderContext, RenderRequests, RenderSystem, SkyResources,
+    SkySpecular, SpecularSignal, SurfaceMode, prod,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -39,8 +39,14 @@ engine_render_core::assert_push_abi!(Push =>
     crate::pipelines::shaders::REFLECTIONS_CLASSIFY_COMP_PUSH_BYTES,
     crate::pipelines::shaders::REFLECTIONS_COMPOSITE_COMP_PUSH_BYTES,
     crate::pipelines::shaders::REFLECTIONS_RT_TRACE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::REFLECTIONS_RT_TRACE_NO_VM_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::REFLECTIONS_RT_TRACE_FIXED_COMP_PUSH_BYTES,
     crate::pipelines::shaders::RESTIR_REFLECTIONS_RT_TRACE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RESTIR_REFLECTIONS_RT_TRACE_NO_VM_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RESTIR_REFLECTIONS_RT_TRACE_FIXED_COMP_PUSH_BYTES,
     crate::pipelines::shaders::REFLECTIONS_RT_SHADE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::REFLECTIONS_RT_SHADE_NO_VM_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::REFLECTIONS_RT_SHADE_FIXED_COMP_PUSH_BYTES,
 );
 
 impl Push {
@@ -80,13 +86,18 @@ impl BlackboardSlot for ReflectionWorkState {
     type Product = prod::ReflectionWork;
     type Value = Self;
 }
+fn hybrid_tlas(env: &RenderContext) -> u64 {
+    if env.config.options.reflections == SurfaceMode::Hybrid {
+        env.gpu_scene.world.rays.surface()
+    } else {
+        0
+    }
+}
+
 impl RenderSystem for Reflections {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         match self {
-            Self::Classify => {
-                env.config.options.reflections == SurfaceMode::Hybrid
-                    && env.gpu_scene.world.rays.surface() != 0
-            }
+            Self::Classify => hybrid_tlas(env) != 0,
             Self::Trace | Self::Composite => env.config.options.reflections != SurfaceMode::Off,
         }
     }
@@ -169,7 +180,7 @@ fn classify(
         RdgQueue::AsyncCompute,
         classify_images,
         classify_buffers,
-        DispatchSize::Groups(groups).command(pipeline, &pc, false),
+        GpuCommand::compute(pipeline, &pc, groups),
         false,
     );
     bb.insert_slot::<ReflectionWorkState>(ReflectionWorkState { signal, work, hits });
@@ -205,11 +216,7 @@ fn trace(
     } else {
         None
     };
-    let tlas = if env.config.options.reflections == SurfaceMode::Hybrid {
-        scene.world.rays.surface()
-    } else {
-        0
-    };
+    let tlas = hybrid_tlas(env);
     let work_state = if tlas != 0 {
         Some(*bb.require_slot::<ReflectionWorkState>()?)
     } else {
@@ -250,6 +257,8 @@ fn trace(
         sky_sh: sky.sky_sh_bda,
         previous: paths.map_or(0, |p| p.previous_address()),
         current: paths.map_or(0, |p| p.current.address),
+        work: work_state.map_or(0, |ws| ws.work.address),
+        hits: work_state.map_or(0, |ws| ws.hits.address),
         lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
         output_motion: engine_render_core::pack_u16_pair(0, motion_slot),
         ..Push::surface(env, rdg, bb, sky_slot)
@@ -313,7 +322,7 @@ impl TraceInputs {
             ));
             buffers.push((
                 rdg.track_buffer(frame.feedback_buf.handle),
-                Buffer::ComputeStorageReadWrite,
+                Buffer::ComputeAtomicOverlap,
             ));
         }
         let (name, pipeline) = if self.paths.is_some() {
@@ -321,12 +330,12 @@ impl TraceInputs {
         } else {
             ("ScreenReflections", pipes.reflections)
         };
-        let cmd = DispatchSize::Groups(groups).command(pipeline, &self.pc, false);
+        let cmd = GpuCommand::compute(pipeline, &self.pc, groups);
         rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
     }
 
     fn record_hybrid(
-        mut self,
+        self,
         env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &RenderBlackboard,
@@ -334,8 +343,6 @@ impl TraceInputs {
         work_state: ReflectionWorkState,
     ) {
         debug_assert_eq!(self.signal.id, work_state.signal.id);
-        self.pc.work = work_state.work.address;
-        self.pc.hits = work_state.hits.address;
         self.record_hybrid_trace(env, rdg, bb, pipes, work_state);
         self.record_hybrid_shade(env, rdg, bb, pipes, work_state.hits);
     }
@@ -373,14 +380,13 @@ impl TraceInputs {
             ));
         }
         env.secondary_reads(rdg, &mut trace_buffers);
-        let (trace_name, trace_pipe) = if self.paths.is_some() {
-            (
-                "ResampledHybridReflections",
-                pipes.resampled_reflections_rt_trace,
-            )
+        let resampled = self.paths.is_some();
+        let trace_name = if resampled {
+            "ResampledHybridReflections"
         } else {
-            ("HybridReflections", pipes.reflections_rt_trace)
+            "HybridReflections"
         };
+        let trace_pipe = pipes.select_rt_trace(resampled, &env.gpu_scene.world.rays);
         rdg.add_system(
             trace_name,
             RdgQueue::Graphics,
@@ -426,12 +432,13 @@ impl TraceInputs {
             ));
         }
         env.secondary_reads(rdg, &mut shade_buffers);
+        let shade_pipe = pipes.select_rt_shade(&env.gpu_scene.world.rays);
         rdg.add_system(
             "HybridReflectionsShade",
             RdgQueue::Graphics,
             shade_images,
             shade_buffers,
-            DispatchSize::indirect(hits.id).command(pipes.reflections_rt_shade, &self.pc, true),
+            DispatchSize::indirect(hits.id).command(shade_pipe, &self.pc, true),
             false,
         );
     }
@@ -470,7 +477,7 @@ fn composite(
             (environment.id, Buffer::ComputeStorageRead),
             (specular.samples.id, Buffer::ComputeStorageRead),
         ],
-        DispatchSize::Groups([w.div_ceil(8), h.div_ceil(8), 1]).command(pipeline, &pc, false),
+        GpuCommand::compute(pipeline, &pc, [w.div_ceil(8), h.div_ceil(8), 1]),
         false,
     );
     Ok(())

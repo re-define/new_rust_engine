@@ -97,6 +97,24 @@ impl Drop for AllocatedTransient {
     }
 }
 
+/// Inputs for repacking [`TransientTargetPool`] in place.
+pub struct TransientTargetRepack<'a> {
+    pub device: &'a Arc<VulkanDevice>,
+    pub bindless: &'a BindlessHeap,
+    pub deletions: &'a DeferredDeletionQueue,
+    pub input_extent: [u32; 2],
+    pub display_extent: [u32; 2],
+    pub descs: &'a [TransientImageDesc],
+    pub plan: Option<&'a TransientLifetimePlan>,
+    pub retire_tl: u64,
+}
+
+struct ResolvedImageSpecs {
+    unbound: Vec<Option<TransientImage<'static>>>,
+    specs: Vec<IntervalPackSpec>,
+    meta: Vec<([u32; 2], u32, ImageUsage)>,
+}
+
 /// Dynamically packed pool of aliased transient images backed by persistent pooled
 /// `TransientMemoryHeap`s, a 16-frame GC `PlacedResourceCache`, and Pass-level observed
 /// lifetime interval refinement.
@@ -141,16 +159,16 @@ impl TransientTargetPool {
             gantt: Vec::new(),
         };
         let dummy_del = DeferredDeletionQueue::default();
-        pool.repack(
+        pool.repack(TransientTargetRepack {
             device,
             bindless,
-            &dummy_del,
+            deletions: &dummy_del,
             input_extent,
             display_extent,
             descs,
             plan,
-            0,
-        )?;
+            retire_tl: 0,
+        })?;
         Ok(pool)
     }
 
@@ -194,34 +212,13 @@ impl TransientTargetPool {
         }
     }
 
-    /// Repack transient images in place using persistent pooled physical heaps and
-    /// `PlacedResourceCache` (avoids reallocating `VkDeviceMemory` or `VkImage` on hit!).
-    #[allow(clippy::too_many_arguments)]
-    pub fn repack(
-        &mut self,
-        device: &Arc<VulkanDevice>,
-        bindless: &BindlessHeap,
-        deletions: &DeferredDeletionQueue,
-        input_extent: [u32; 2],
-        display_extent: [u32; 2],
-        descs: &[TransientImageDesc],
-        plan: Option<&TransientLifetimePlan>,
-        retire_tl: u64,
-    ) -> Result<()> {
-        self.epoch += 1;
-        let epoch = self.epoch;
-        for item in self.items.drain(..) {
-            let key = item.key;
-            self.cache.release(key, item, epoch);
-        }
-
-        // 1. Resolve Vulkan memory requirements (hitting `mem_req_cache` on steady-state repacks).
-        let mut unbound: Vec<Option<TransientImage<'_>>> = Vec::with_capacity(descs.len());
-        let mut specs: Vec<IntervalPackSpec> = Vec::with_capacity(descs.len());
-        let mut resolved_meta: Vec<([u32; 2], u32, ImageUsage)> = Vec::with_capacity(descs.len());
-        let fallback_last = descs.len().max(1);
-        for desc in descs {
-            let ext = desc.extent.resolve(input_extent, display_extent);
+    fn resolve_specs(&mut self, req: &TransientTargetRepack<'_>) -> Result<ResolvedImageSpecs> {
+        let mut unbound = Vec::with_capacity(req.descs.len());
+        let mut specs = Vec::with_capacity(req.descs.len());
+        let mut meta = Vec::with_capacity(req.descs.len());
+        let fallback_last = req.descs.len().max(1);
+        for desc in req.descs {
+            let ext = desc.extent.resolve(req.input_extent, req.display_extent);
             let mips = desc.resolved_mips(ext);
             let usage = desc.usage | ImageUsage::TRANSFER_DST;
             let req_key = ImageReqKey {
@@ -230,20 +227,21 @@ impl TransientTargetPool {
                 usage,
                 mip_levels: mips,
             };
-            let (req, pending_img) = if let Some(&cached) = self.mem_req_cache.get(&req_key) {
+            let (mem_req, pending_img) = if let Some(&cached) = self.mem_req_cache.get(&req_key) {
                 (cached, None)
             } else {
                 let img =
-                    TransientImage::color_2d(device, desc.name, ext, desc.format, usage, mips)?;
-                let req = CachedMemReq {
+                    TransientImage::color_2d(req.device, desc.name, ext, desc.format, usage, mips)?;
+                let mem_req = CachedMemReq {
                     size: img.size_bytes(),
                     alignment: img.alignment_bytes(),
                     memory_type_bits: img.memory_type_bits(),
                 };
-                self.mem_req_cache.insert(req_key, req);
-                (req, Some(img))
+                self.mem_req_cache.insert(req_key, mem_req);
+                (mem_req, Some(img))
             };
-            let interval = plan
+            let interval = req
+                .plan
                 .and_then(|p| p.interval_for_image(desc.name, desc.products, desc.external_output))
                 .unwrap_or(TransientInterval::new(
                     0,
@@ -251,45 +249,120 @@ impl TransientTargetPool {
                     desc.external_output,
                 ));
             specs.push(IntervalPackSpec {
-                size: req.size,
-                alignment: req.alignment,
-                memory_type_bits: req.memory_type_bits,
+                size: mem_req.size,
+                alignment: mem_req.alignment,
+                memory_type_bits: mem_req.memory_type_bits,
                 interval,
             });
-            resolved_meta.push((ext, mips, usage));
+            meta.push((ext, mips, usage));
             unbound.push(pending_img);
         }
+        Ok(ResolvedImageSpecs {
+            unbound,
+            specs,
+            meta,
+        })
+    }
+
+    fn bind_placed_image(
+        req: &TransientTargetRepack<'_>,
+        desc: &TransientImageDesc,
+        pending: Option<TransientImage<'static>>,
+        heap: &Arc<TransientMemoryHeap>,
+        placement: crate::rdg::transient::PackedPlacement,
+        key: PlacedImageKey,
+    ) -> Result<AllocatedTransient> {
+        let pending = match pending {
+            Some(img) => img,
+            None => TransientImage::color_2d(
+                req.device,
+                desc.name,
+                key.extent,
+                key.format,
+                key.usage,
+                key.mip_levels,
+            )?,
+        };
+        let img = pending
+            .at_offset(placement.byte_start)
+            .bind_into_heap(Arc::clone(heap))?;
+        let ro = ImageLayout::ShaderReadOnlyOptimal;
+        let mut mip_views = Vec::new();
+        let mut mip_sampled_slots = Vec::new();
+        let mut mip_storage_slots = Vec::new();
+        let (sampled_slot, storage_slot) = if desc.per_mip_views {
+            for lvl in 0..img.mip_levels {
+                let view = img.create_mip_view(lvl).inspect_err(|_| {
+                    for &v in &mip_views {
+                        unsafe { img.destroy_mip_view(v) };
+                    }
+                })?;
+                mip_sampled_slots.push(req.bindless.register_sampled_image(view, ro));
+                mip_storage_slots.push(req.bindless.register_storage_image(view));
+                mip_views.push(view);
+            }
+            (u32::MAX, u32::MAX)
+        } else {
+            (
+                req.bindless.register_sampled_image(img.view, ro),
+                req.bindless.register_storage_image(img.view),
+            )
+        };
+        Ok(AllocatedTransient {
+            name: desc.name,
+            image: img,
+            mip_views,
+            sampled_slot,
+            storage_slot,
+            mip_sampled_slots,
+            mip_storage_slots,
+            region: placement.as_rdg_region(),
+            key,
+        })
+    }
+
+    /// Repack transient images in place using persistent pooled physical heaps and
+    /// `PlacedResourceCache` (avoids reallocating `VkDeviceMemory` or `VkImage` on hit!).
+    pub fn repack(&mut self, req: TransientTargetRepack<'_>) -> Result<()> {
+        self.epoch += 1;
+        let epoch = self.epoch;
+        for item in self.items.drain(..) {
+            let key = item.key;
+            self.cache.release(key, item, epoch);
+        }
+
+        // 1. Resolve Vulkan memory requirements (hitting `mem_req_cache` on steady-state repacks).
+        let mut resolved = self.resolve_specs(&req)?;
 
         // 2. Pack all images via 1D dual-pipe interval bin-packing & reconcile persistent heaps.
-        let packed = pack_transient_intervals(&specs);
+        let packed = pack_transient_intervals(&resolved.specs);
         let cache = &mut self.cache;
         let selected_heaps = reconcile_heaps(
             &mut self.heaps,
-            &specs,
+            &resolved.specs,
             &packed,
             HeapReconcile {
-                device,
-                deletions,
-                retire_tl,
+                device: req.device,
+                deletions: req.deletions,
+                retire_tl: req.retire_tl,
                 linear: false,
                 name_prefix: "RdgTransientImageHeap",
             },
             |old_id| {
                 for stale in cache.evict_where(|k| k.heap_alloc_id == old_id) {
-                    stale.retire_slots(bindless, retire_tl);
-                    deletions.push(retire_tl, stale);
+                    stale.retire_slots(req.bindless, req.retire_tl);
+                    req.deletions.push(req.retire_tl, stale);
                 }
             },
         )?;
 
-        // 4. Acquire cached Placed images or bind newly placed `TransientImage`s into pooled heaps.
-        let ro = ImageLayout::ShaderReadOnlyOptimal;
-        let mut items = Vec::with_capacity(descs.len());
-        let mut gantt = Vec::with_capacity(descs.len());
-        for (idx, desc) in descs.iter().enumerate() {
+        // 3. Acquire cached Placed images or bind newly placed `TransientImage`s into pooled heaps.
+        let mut items = Vec::with_capacity(req.descs.len());
+        let mut gantt = Vec::with_capacity(req.descs.len());
+        for (idx, desc) in req.descs.iter().enumerate() {
             let p = packed.placements[idx];
             let heap = &selected_heaps[p.heap_id as usize];
-            let (ext, mips, usage) = resolved_meta[idx];
+            let (ext, mips, usage) = resolved.meta[idx];
             let key = PlacedImageKey {
                 extent: ext,
                 format: desc.format,
@@ -304,47 +377,7 @@ impl TransientTargetPool {
                 cached.region = p.as_rdg_region();
                 cached
             } else {
-                let pending = match unbound[idx].take() {
-                    Some(img) => img,
-                    None => {
-                        TransientImage::color_2d(device, desc.name, ext, desc.format, usage, mips)?
-                    }
-                };
-                let img = pending
-                    .at_offset(p.byte_start)
-                    .bind_into_heap(Arc::clone(heap))?;
-                let mut mip_views = Vec::new();
-                let mut mip_sampled_slots = Vec::new();
-                let mut mip_storage_slots = Vec::new();
-                let (sampled_slot, storage_slot) = if desc.per_mip_views {
-                    for lvl in 0..img.mip_levels {
-                        let view = img.create_mip_view(lvl).inspect_err(|_| {
-                            for &v in &mip_views {
-                                unsafe { img.destroy_mip_view(v) };
-                            }
-                        })?;
-                        mip_sampled_slots.push(bindless.register_sampled_image(view, ro));
-                        mip_storage_slots.push(bindless.register_storage_image(view));
-                        mip_views.push(view);
-                    }
-                    (u32::MAX, u32::MAX)
-                } else {
-                    (
-                        bindless.register_sampled_image(img.view, ro),
-                        bindless.register_storage_image(img.view),
-                    )
-                };
-                AllocatedTransient {
-                    name: desc.name,
-                    image: img,
-                    mip_views,
-                    sampled_slot,
-                    storage_slot,
-                    mip_sampled_slots,
-                    mip_storage_slots,
-                    region: p.as_rdg_region(),
-                    key,
-                }
+                Self::bind_placed_image(&req, desc, resolved.unbound[idx].take(), heap, p, key)?
             };
             gantt.push(make_gantt_bar(
                 desc.name,
@@ -352,20 +385,20 @@ impl TransientTargetPool {
                 p.heap_id,
                 p.byte_start,
                 p.byte_end,
-                specs[idx].interval,
+                resolved.specs[idx].interval,
             ));
             items.push(item);
         }
 
-        // 5. Garbage-collect stale cached images past the 16-cycle latency window.
+        // 4. Garbage-collect stale cached images past the 16-cycle latency window.
         for evicted in self.cache.collect_garbage(epoch) {
-            evicted.retire_slots(bindless, retire_tl);
-            deletions.push(retire_tl, evicted);
+            evicted.retire_slots(req.bindless, req.retire_tl);
+            req.deletions.push(req.retire_tl, evicted);
         }
 
-        self.topology_hash = plan.map_or(0, |p| p.topology_hash);
+        self.topology_hash = req.plan.map_or(0, |p| p.topology_hash);
         self.packed_intervals.clear();
-        for (desc, spec) in descs.iter().zip(&specs) {
+        for (desc, spec) in req.descs.iter().zip(&resolved.specs) {
             self.packed_intervals.insert(desc.name, spec.interval);
         }
         self.items = items;

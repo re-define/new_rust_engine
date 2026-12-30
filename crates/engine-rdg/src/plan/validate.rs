@@ -1,10 +1,71 @@
 //! Pre-cull graph input validation and physical transient alias conflict checking / DAG linking.
 
+use crate::types::ranges_overlap;
 use crate::{
-    DispatchSize, GpuCommand, GpuSystem, GpuSystemGraph, RdgAliasRegion, RdgBufferUsage, RdgQueue,
+    DispatchSize, GpuCommand, GpuSystem, GpuSystemGraph, RdgAliasRegion, RdgBufferRange,
+    RdgBufferUsage, RdgQueue,
 };
 use anyhow::ensure;
 use engine_core::system_graph::Dependencies;
+
+#[inline]
+const fn valid_subresource_range(base: u32, count: u32, total: u32) -> bool {
+    if count == 0 {
+        base == 0
+    } else {
+        base < total && count <= total - base
+    }
+}
+
+fn validate_pass_command(
+    system: &GpuSystem,
+    pass_buffers: &[RdgBufferRange],
+) -> anyhow::Result<()> {
+    let name = system.name;
+    match system.kind {
+        GpuCommand::Dispatch {
+            size:
+                DispatchSize::Indirect {
+                    args_buffer,
+                    args_offset,
+                },
+            ..
+        } => {
+            ensure!(
+                args_offset.is_multiple_of(4),
+                "{name} indirect offset is not word aligned"
+            );
+            ensure!(
+                system
+                    .buffer_slice(pass_buffers)
+                    .iter()
+                    .any(|r| r.id == args_buffer
+                        && matches!(
+                            r.usage,
+                            RdgBufferUsage::IndirectArgsRead
+                                | RdgBufferUsage::IndirectAndComputeRead
+                                | RdgBufferUsage::IndirectAndComputeReadWrite
+                        )),
+                "{name} uses conflicting indirect arguments on {args_buffer:?}"
+            );
+        }
+        GpuCommand::CopyBuffer {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            size,
+        } => {
+            let same_overlap = src == dst && ranges_overlap(src_offset, size, dst_offset, size);
+            ensure!(
+                !same_overlap && size != 0,
+                "{name} needs non-overlapping copy ranges and a non-empty copy"
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 impl GpuSystemGraph {
     pub(super) fn validate_accesses(&self) -> anyhow::Result<()> {
@@ -47,23 +108,14 @@ impl GpuSystemGraph {
                 let mips = image.mip_count() as u32;
                 let layers = image.layer_count() as u32;
                 ensure!(
-                    if access.mip_count == 0 {
-                        access.base_mip == 0
-                    } else {
-                        access.base_mip < mips && access.mip_count <= mips - access.base_mip
-                    },
+                    valid_subresource_range(access.base_mip, access.mip_count, mips),
                     "{name} uses invalid mip range {} + {} of {mips} on image {}",
                     access.base_mip,
                     access.mip_count,
                     access.id.0
                 );
                 ensure!(
-                    if access.layer_count == 0 {
-                        access.base_layer == 0
-                    } else {
-                        access.base_layer < layers
-                            && access.layer_count <= layers - access.base_layer
-                    },
+                    valid_subresource_range(access.base_layer, access.layer_count, layers),
                     "{name} uses invalid layer range {} + {} of {layers} on image {}",
                     access.base_layer,
                     access.layer_count,
@@ -77,50 +129,7 @@ impl GpuSystemGraph {
                     br.id
                 );
             }
-            match system.kind {
-                GpuCommand::Dispatch {
-                    size:
-                        DispatchSize::Indirect {
-                            args_buffer,
-                            args_offset,
-                        },
-                    ..
-                } => {
-                    ensure!(
-                        args_offset.is_multiple_of(4),
-                        "{name} indirect offset is not word aligned"
-                    );
-                    ensure!(
-                        system
-                            .buffer_slice(&self.pass_buffers)
-                            .iter()
-                            .any(|r| r.id == args_buffer
-                                && matches!(
-                                    r.usage,
-                                    RdgBufferUsage::IndirectArgsRead
-                                        | RdgBufferUsage::IndirectAndComputeRead
-                                        | RdgBufferUsage::IndirectAndComputeReadWrite
-                                )),
-                        "{name} uses conflicting indirect arguments on {args_buffer:?}"
-                    );
-                }
-                GpuCommand::CopyBuffer {
-                    src,
-                    src_offset,
-                    dst,
-                    dst_offset,
-                    size,
-                } => {
-                    let same_overlap = src == dst
-                        && src_offset < dst_offset.saturating_add(size)
-                        && dst_offset < src_offset.saturating_add(size);
-                    ensure!(
-                        !same_overlap && size != 0,
-                        "{name} needs non-overlapping copy ranges and a non-empty copy"
-                    );
-                }
-                _ => {}
-            }
+            validate_pass_command(system, &self.pass_buffers)?;
         }
         Ok(())
     }

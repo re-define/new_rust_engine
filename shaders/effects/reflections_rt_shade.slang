@@ -44,7 +44,7 @@ void cs_shade(uint3 id : SV_DispatchThreadID) {
     hit.source = (pending.packedMeta >> 1) & 7u;
 
     float3 start = offsetSurface(surf.p, surf.n, traceDir);
-    float4 origin = mul(cam.view_proj, float4(start, 1));
+    float originW = asfloat(pending._pad);
     float3 point = start + pending.rayT * traceDir;
 
     float2 bary = unpackUnorm16x2(pending.baryPacked);
@@ -70,26 +70,33 @@ void cs_shade(uint3 id : SV_DispatchThreadID) {
     ray.normalToWorld = inverseTranspose3x3(ray.objectToWorld);
 
     SurfaceData s;
-    float speed;
-    bool dynamic;
-    if (hitSurfaceMotion(cam, pc.bindings, ray, point, traceDir, s, speed, dynamic)) {
+    float speed = 0.0;
+    bool dynamic = false;
+    bool wantCache = (pc.cache != 0 && surf.width > 0.15);
+    bool validHit = wantCache
+        ? hitSurfaceMotion(cam, pc.bindings, ray, point, traceDir, s, speed, dynamic)
+        : hitSurface(cam, pc.bindings, ray, point, traceDir, s);
+    if (validHit) {
         float3 value = 0;
         bool reused = false;
-        if (pc.cache != 0 && surf.width > 0.15 && s.rough > 0.25 && any(diffuseResponse(s) > 0)) {
-            uint rev = ((GpuMaterial*)cam.cull_materials_bda)[s.material].revision;
-            SurfaceRecord key = makeSurface(cam, s.p, s.ng, rev, diffuseResponse(s), s.emission);
-            RadianceRecord old;
-            if (!dynamic && readCache(cam, pc.cache, key, old)) {
-                value = unpackRadiance(old.outgoing);
-                reused = true;
-                incrementCounter(viewFeedback(cam), FB_CACHE_REFLECTED);
+        if (wantCache && !dynamic && s.rough > 0.25) {
+            float3 diffResp = diffuseResponse(s);
+            if (any(diffResp > 0)) {
+                uint rev = ((GpuMaterial*)cam.cull_materials_bda)[s.material].revision;
+                SurfaceRecord key = makeSurface(cam, s.p, s.ng, rev, diffResp, s.emission);
+                RadianceRecord old;
+                if (readCache(cam, pc.cache, key, old)) {
+                    value = unpackRadiance(old.outgoing);
+                    reused = true;
+                    incrementCounter(viewFeedback(cam), FB_CACHE_REFLECTED);
+                }
             }
         }
         if (!reused) value = outgoingRadiance(cam, pc.tlas, pc.skySh, reflSky(), traceDir, s, index);
 
         const float nearRange = 2.0;
         float extent = reflExtent(surf.width);
-        float farWeight = reflFarWeight(surf.width, surf.energy, origin.w);
+        float farWeight = reflFarWeight(surf.width, surf.energy, originW);
         float weight = lerp(1.0, farWeight, smoothstep(0.5 * nearRange, nearRange, ray.t));
         float wBlend = (1.0 - hit.confidence) * weight
             * (1.0 - smoothstep(0.75 * extent, extent, ray.t));
@@ -102,7 +109,7 @@ void cs_shade(uint3 id : SV_DispatchThreadID) {
         hit.confidence = total;
     }
 
-    hit.confidence *= 1.0 - smoothstep(60.0, 95.0, origin.w);
+    hit.confidence *= 1.0 - smoothstep(60.0, 95.0, originW);
     if (glossy) {
         ((SpecularPath*)pc.current)[index].distance = hit.confidence < 0.002 ? 0 : hit.distance;
         hit.light *= o4.y;

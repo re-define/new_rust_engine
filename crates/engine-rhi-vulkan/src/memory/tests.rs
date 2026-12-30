@@ -1,4 +1,5 @@
 use super::*;
+use crate::TransientMemoryHeap;
 use crate::convert::{vk_buffer, vk_image};
 use crate::{
     BufferUsage, DeferredDeletionQueue, Format, GpuBuffer, GpuImage, ImageAspect, ImageUsage,
@@ -37,7 +38,7 @@ fn check_ledger(device: &VulkanDevice) -> GpuMemoryStats {
 }
 
 #[test]
-fn shared_heaps_and_retirement_match_physical_allocations() -> Result<()> {
+fn shared_heaps_errors_alignment_and_retirement_match_physical_allocations() -> Result<()> {
     let device = VulkanDevice::new(false)?;
     let budget = device.memory_budget();
     assert!(budget.heap_bytes > 0);
@@ -66,7 +67,16 @@ fn shared_heaps_and_retirement_match_physical_allocations() -> Result<()> {
     )?;
     let a = TransientImage::color_2d(&device, "alias a", [64, 64], format, usage, 1)?;
     let b = TransientImage::color_2d(&device, "alias b", [64, 64], format, usage, 1)?;
-    let (heap, [a, b]) = TransientImage::bind("shared", [a, b])?;
+    let heap = TransientMemoryHeap::allocate_raw(
+        &device,
+        "shared",
+        a.range().end.max(b.range().end),
+        a.alignment_bytes().max(b.alignment_bytes()),
+        a.memory_type_bits() & b.memory_type_bits(),
+        false,
+    )?;
+    let a = a.bind_into_heap(Arc::clone(&heap))?;
+    let b = b.bind_into_heap(Arc::clone(&heap))?;
     assert_eq!(image.memory_class(), MemoryClass::Texture);
     assert!(image.transient_heap().is_none());
     assert_eq!(buffer.memory_class(), MemoryClass::Upload);
@@ -110,13 +120,9 @@ fn shared_heaps_and_retirement_match_physical_allocations() -> Result<()> {
     assert_eq!(empty.allocations_total, 3);
     assert_eq!(empty.allocated_bytes_total, full.live.bytes);
     assert_eq!(empty.release_failures, 0);
-    Ok(())
-}
 
-#[test]
-fn allocation_error_does_not_charge_memory() -> Result<()> {
-    let device = VulkanDevice::new(false)?;
-    let req = vk::MemoryRequirements {
+    // Failed allocations must record the failure without charging live usage.
+    let bad_req = vk::MemoryRequirements {
         size: 4096,
         alignment: 256,
         memory_type_bits: 0,
@@ -125,22 +131,19 @@ fn allocation_error_does_not_charge_memory() -> Result<()> {
         .allocate(
             MemoryClass::Compute,
             "unsupported",
-            req,
+            bad_req,
             MemoryLocation::GpuOnly,
             true,
         )
         .err()
         .expect("no compatible memory type");
     assert!(error.to_string().contains("unsupported"));
-    let stats = check_ledger(&device);
-    assert_eq!(stats.allocation_failures, 1);
-    assert_eq!(stats.live, MemoryUsage::default());
-    Ok(())
-}
+    let after_err = check_ledger(&device);
+    assert_eq!(after_err.allocation_failures, 1);
+    assert_eq!(after_err.live.bytes, 0);
+    assert_eq!(after_err.live.allocations, 0);
 
-#[test]
-fn alignment_gaps_are_not_charged_to_resources() -> Result<()> {
-    let device = VulkanDevice::new(false)?;
+    // Alignment gaps are tracked as padding, not resource bytes, and overlaps fail reconciliation.
     let req = |alignment| vk::MemoryRequirements {
         size: 7,
         alignment,
@@ -165,7 +168,6 @@ fn alignment_gaps_are_not_charged_to_resources() -> Result<()> {
     assert_eq!(block.chunks[1].name, "b");
     assert_eq!(block.chunks[1].offset, 7);
     assert_eq!(block.chunks[1].occupied_bytes, 4096);
-    // Corrupt only the diagnostic copy. An overlap must fail reconciliation.
     let mut malformed = device
         .memory
         .state
@@ -183,9 +185,9 @@ fn alignment_gaps_are_not_charged_to_resources() -> Result<()> {
     drop(first);
     assert_eq!(device.allocation_report()?.padding_bytes, 4096 - 7);
     drop(second);
-    let empty = device.allocation_report()?;
-    assert_eq!(empty.padding_bytes, 0);
-    assert_eq!(empty.stats.live.allocations, 0);
+    let final_report = device.allocation_report()?;
+    assert_eq!(final_report.padding_bytes, 0);
+    assert_eq!(final_report.stats.live.allocations, 0);
     Ok(())
 }
 

@@ -1,17 +1,27 @@
+mod clock;
+mod logical;
 mod probe;
 mod rhi_adapter;
 
+pub(crate) use clock::{CalibratedTimestamps, ClockAnchor};
 pub(crate) use probe::has_extension;
 pub use rhi_adapter::VulkanRhiDevice;
 
 use crate::commands::VulkanImmediateEncoder;
 use crate::memory::DeviceMemory;
 use anyhow::{Result, bail};
-use ash::vk;
+use ash::vk::{self, TaggedStructure as _};
 use engine_rhi::{DeviceCapabilities, ExtensionRequest, RayTracingBackend, RayTracingCapabilities};
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionVariant {
+    Khr,
+    Ext,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct QueueFamilyIndices {
@@ -26,8 +36,87 @@ pub(crate) fn create_timeline_semaphore(device: &ash::Device) -> Result<vk::Sema
     let mut type_info = vk::SemaphoreTypeCreateInfo::default()
         .semaphore_type(vk::SemaphoreType::TIMELINE)
         .initial_value(0);
-    let info = vk::SemaphoreCreateInfo::default().push_next(&mut type_info);
+    let info = vk::SemaphoreCreateInfo::default().push(&mut type_info);
     Ok(unsafe { device.create_semaphore(&info, None) }?)
+}
+
+/// Decode SPIR-V bytes to 32-bit words with zero copy when 4-byte aligned.
+pub(crate) fn spirv_words(spv_bytes: &[u8]) -> Result<Cow<'_, [u32]>> {
+    if !spv_bytes.len().is_multiple_of(4) || spv_bytes.is_empty() {
+        bail!(
+            "SPIR-V byte length {} must be non-empty multiple of 4",
+            spv_bytes.len()
+        );
+    }
+    if let Ok(aligned) = bytemuck::try_cast_slice::<u8, u32>(spv_bytes) {
+        return Ok(Cow::Borrowed(aligned));
+    }
+    let mut words = vec![0u32; spv_bytes.len() / 4];
+    bytemuck::cast_slice_mut(&mut words).copy_from_slice(spv_bytes);
+    Ok(Cow::Owned(words))
+}
+
+/// RAII cleanup guard preventing Vulkan handle leaks if any fallible step in
+/// `VulkanDevice::with_extensions` fails partway through initialization.
+struct DeviceInitGuard {
+    instance: Option<ash::Instance>,
+    device: Option<ash::Device>,
+    memory: Option<DeviceMemory>,
+    semaphores: [vk::Semaphore; 3],
+    sem_count: usize,
+}
+
+impl DeviceInitGuard {
+    fn new(instance: ash::Instance) -> Self {
+        Self {
+            instance: Some(instance),
+            device: None,
+            memory: None,
+            semaphores: [vk::Semaphore::null(); 3],
+            sem_count: 0,
+        }
+    }
+
+    fn instance(&self) -> &ash::Instance {
+        self.instance.as_ref().expect("active instance")
+    }
+
+    fn device(&self) -> &ash::Device {
+        self.device.as_ref().expect("active device")
+    }
+
+    fn push_semaphore(&mut self, sem: vk::Semaphore) {
+        self.semaphores[self.sem_count] = sem;
+        self.sem_count += 1;
+    }
+
+    fn into_parts(mut self) -> (ash::Instance, ash::Device, DeviceMemory, [vk::Semaphore; 3]) {
+        let instance = self.instance.take().expect("active instance");
+        let device = self.device.take().expect("active device");
+        let memory = self.memory.take().expect("active memory");
+        let sems = self.semaphores;
+        self.sem_count = 0;
+        (instance, device, memory, sems)
+    }
+}
+
+impl Drop for DeviceInitGuard {
+    fn drop(&mut self) {
+        if let Some(mut mem) = self.memory.take() {
+            mem.shutdown();
+        }
+        if let Some(dev) = self.device.take() {
+            for &sem in &self.semaphores[..self.sem_count] {
+                if sem != vk::Semaphore::null() {
+                    unsafe { dev.destroy_semaphore(sem, None) };
+                }
+            }
+            unsafe { dev.destroy_device(None) };
+        }
+        if let Some(inst) = self.instance.take() {
+            unsafe { inst.destroy_instance(None) };
+        }
+    }
 }
 
 pub struct VulkanDevice {
@@ -39,10 +128,15 @@ pub struct VulkanDevice {
     pub(crate) mega: Option<crate::mega::MegaDevice>,
     /// Optional NVIDIA partitioned top-level acceleration structure (`VK_NV_partitioned_acceleration_structure`).
     pub(crate) ptlas: Option<crate::mega::PtlasDevice>,
+    /// Optional `VK_KHR_calibrated_timestamps` / `VK_EXT_calibrated_timestamps` clock calibrator.
+    pub(crate) calibrated_timestamps: Option<CalibratedTimestamps>,
     pub(crate) entry: ash::Entry,
     pub(crate) instance: ash::Instance,
     pub(crate) physical_device: vk::PhysicalDevice,
     pub device_name: String,
+    /// Negotiated Vulkan API version (`min(instance_api_version, physical_device.api_version)`):
+    /// `VK_API_VERSION_1_4` when both loader and GPU support 1.4, otherwise `VK_API_VERSION_1_3`.
+    pub api_version: u32,
     pub(crate) device: ash::Device,
     pub queues: QueueFamilyIndices,
     pub(crate) graphics_queue: vk::Queue,
@@ -61,6 +155,12 @@ pub struct VulkanDevice {
     pub transfer_timeline_value: AtomicU64,
     /// `VK_EXT_mesh_shader` extension loader (`vkCmdDrawMeshTasksIndirectEXT`), enabled natively on RTX/RDNA2+.
     pub(crate) mesh_shader_fn: Option<ash::ext::mesh_shader::Device>,
+    /// Vulkan 1.4 core `maintenance5` or 1.3 `VK_KHR_maintenance5` (enables inline `ShaderModuleCreateInfo`).
+    pub supports_maintenance5: bool,
+    pub(crate) surface_caps2_enabled: bool,
+    pub(crate) swapchain_maint1_variant: Option<ExtensionVariant>,
+    pub(crate) supports_present_wait2: bool,
+    pub supports_fifo_latest_ready: bool,
     pub supports_mesh_shader: bool,
     pub supports_task_shader: bool,
     pub supports_int64_atomics: bool,
@@ -68,20 +168,23 @@ pub struct VulkanDevice {
     pub supports_r11g11b10_storage: bool,
     pub max_push_constants_size: u32,
     pub(crate) host_query_reset: bool,
+    pub(crate) timestamp_period_ns: f32,
+    /// Valid timestamp counter bits for `[graphics, compute, transfer]` queue families.
+    pub(crate) timestamp_valid_bits: [u32; 3],
 }
 
 impl RayTracingBackend for VulkanDevice {
     fn ray_tracing_capabilities(&self) -> RayTracingCapabilities {
-        let Some(khr) = &self.rt_khr else {
+        if self.rt_khr.is_none() {
             return RayTracingCapabilities::default();
-        };
+        }
         RayTracingCapabilities {
             ray_query: true,
             acceleration_structure: true,
             cluster_acceleration: self.mega.is_some(),
             partitioned_acceleration: self.ptlas.is_some(),
-            ray_tracing_pipeline: khr.ray_tracing_pipeline,
-            invocation_reorder: khr.invocation_reorder,
+            ray_tracing_pipeline: false,
+            invocation_reorder: false,
         }
     }
 }
@@ -127,44 +230,79 @@ impl VulkanDevice {
         validation: crate::ResourceValidation,
         mut request: Option<&mut dyn ExtensionRequest>,
     ) -> Result<Arc<Self>> {
-        let (entry, instance) = probe::create_instance(enable_surface, request.as_deref_mut())?;
-        let (physical_device, device_name) = probe::select_physical_device(&instance)?;
-        let (queues, unique_families) = probe::probe_queue_families(&instance, physical_device)?;
-        let caps = probe::query_device_caps(&instance, physical_device)?;
+        let (entry, instance, instance_api_version, surface_caps) =
+            probe::create_instance(enable_surface, request.as_deref_mut())?;
+        let mut guard = DeviceInitGuard::new(instance);
 
-        let init = probe::create_logical_device(
-            &instance,
+        let (physical_device, device_name, pd_props) =
+            probe::select_physical_device(guard.instance())?;
+        let (queues, unique_families, timestamp_valid_bits) =
+            probe::probe_queue_families(guard.instance(), physical_device)?;
+        let caps = logical::query_device_caps(
+            guard.instance(),
+            physical_device,
+            instance_api_version,
+            &pd_props,
+            enable_surface,
+            surface_caps,
+        )?;
+
+        let init = logical::create_logical_device(
+            guard.instance(),
             physical_device,
             &unique_families,
             &caps,
             enable_surface,
             request,
         )?;
-        let device = init.device;
+        guard.device = Some(init.device);
+
         let mesh_shader_fn = caps
             .mesh_shader
-            .then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
+            .then(|| ash::ext::mesh_shader::Device::load(guard.instance(), guard.device()));
+        let calibrated_timestamps = caps.calibrated_timestamps.and_then(|variant| {
+            CalibratedTimestamps::load(
+                variant,
+                &entry,
+                guard.instance(),
+                physical_device,
+                guard.device(),
+            )
+        });
 
-        let graphics_queue = unsafe { device.get_device_queue(queues.graphics, 0) };
-        let compute_queue = unsafe { device.get_device_queue(queues.compute, 0) };
-        let transfer_queue = unsafe { device.get_device_queue(queues.transfer, 0) };
-        let memory = DeviceMemory::new(&instance, &device, physical_device, &caps.available_exts)?;
+        let graphics_queue = unsafe { guard.device().get_device_queue(queues.graphics, 0) };
+        let compute_queue = unsafe { guard.device().get_device_queue(queues.compute, 0) };
+        let transfer_queue = unsafe { guard.device().get_device_queue(queues.transfer, 0) };
 
-        let graphics_timeline = create_timeline_semaphore(&device)?;
-        let compute_timeline = create_timeline_semaphore(&device)?;
-        let transfer_timeline = create_timeline_semaphore(&device)?;
+        let memory = DeviceMemory::new(
+            guard.instance(),
+            guard.device(),
+            physical_device,
+            &caps.available_exts,
+        )?;
+        guard.memory = Some(memory);
+
+        for _ in 0..3 {
+            let sem = create_timeline_semaphore(guard.device())?;
+            guard.push_semaphore(sem);
+        }
 
         let rt_khr = init.khr_rt_enabled.then(|| {
-            crate::ray_tracing::KhrRayTracingDevice::load(&instance, physical_device, &device)
+            crate::ray_tracing::KhrRayTracingDevice::load(
+                guard.instance(),
+                physical_device,
+                guard.device(),
+            )
         });
-        let mega = init
-            .mega_enabled
-            .then(|| crate::mega::MegaDevice::load(&instance, physical_device, &device))
-            .transpose()?;
-        let ptlas = init
-            .ptlas_enabled
-            .then(|| crate::mega::PtlasDevice::load(&instance, physical_device, &device))
-            .transpose()?;
+        let mega = init.mega_enabled.then(|| {
+            crate::mega::MegaDevice::load(guard.instance(), physical_device, guard.device())
+        });
+        let ptlas = init.ptlas_enabled.then(|| {
+            crate::mega::PtlasDevice::load(guard.instance(), physical_device, guard.device())
+        });
+
+        let (instance, device, memory, [graphics_timeline, compute_timeline, transfer_timeline]) =
+            guard.into_parts();
 
         Ok(Arc::new(Self {
             trace,
@@ -172,10 +310,12 @@ impl VulkanDevice {
             rt_khr,
             mega,
             ptlas,
+            calibrated_timestamps,
             entry,
             instance,
             physical_device,
             device_name,
+            api_version: caps.effective_api_version,
             device,
             queues,
             graphics_queue,
@@ -192,6 +332,11 @@ impl VulkanDevice {
             compute_timeline_value: AtomicU64::new(0),
             transfer_timeline_value: AtomicU64::new(0),
             mesh_shader_fn,
+            supports_maintenance5: caps.maintenance5,
+            surface_caps2_enabled: surface_caps.surface_caps2,
+            swapchain_maint1_variant: caps.swapchain_maint1,
+            supports_present_wait2: caps.present_wait2,
+            supports_fifo_latest_ready: caps.fifo_latest_ready.is_some(),
             supports_mesh_shader: caps.mesh_shader,
             supports_task_shader: caps.task_shader,
             supports_int64_atomics: caps.int64_atomics,
@@ -199,6 +344,8 @@ impl VulkanDevice {
             supports_r11g11b10_storage: caps.r11g11b10_storage,
             max_push_constants_size: caps.max_push_constants_size,
             host_query_reset: caps.host_query_reset,
+            timestamp_period_ns: caps.timestamp_period_ns,
+            timestamp_valid_bits,
         }))
     }
 
@@ -217,16 +364,10 @@ impl VulkanDevice {
         Ok(())
     }
 
-    /// Create a SPIR-V shader module from compiled u32 words.
+    /// Create a SPIR-V shader module from compiled u32 words (used on devices without
+    /// `maintenance5` and in direct shader tests).
     pub(crate) fn create_shader_module(&self, spv_bytes: &[u8]) -> Result<vk::ShaderModule> {
-        if !spv_bytes.len().is_multiple_of(4) || spv_bytes.is_empty() {
-            bail!(
-                "SPIR-V byte length {} must be non-empty multiple of 4",
-                spv_bytes.len()
-            );
-        }
-        let mut words = vec![0u32; spv_bytes.len() / 4];
-        bytemuck::cast_slice_mut(&mut words).copy_from_slice(spv_bytes);
+        let words = spirv_words(spv_bytes)?;
         let info = vk::ShaderModuleCreateInfo::default().code(&words);
         Ok(unsafe { self.device.create_shader_module(&info, None) }?)
     }
@@ -239,8 +380,8 @@ impl VulkanDevice {
         })
     }
 
-    /// Synchronous DMA transfer submission using the backend-agnostic `VulkanImmediateEncoder`.
-    pub fn immediate_transfer_submit(
+    #[cfg(test)]
+    pub(crate) fn immediate_transfer_submit(
         &self,
         record: impl FnOnce(&VulkanImmediateEncoder<'_>),
     ) -> Result<()> {

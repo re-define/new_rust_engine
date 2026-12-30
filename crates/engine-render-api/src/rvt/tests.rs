@@ -3,7 +3,7 @@ use glam::DVec3;
 use std::collections::HashSet;
 
 #[test]
-fn rvt_ancestor_fallback_dirty_invalidation_and_lru_eviction() {
+fn rvt_ancestor_fallback_dirty_invalidation_and_stale_lru_eviction() {
     let cfg = RvtConfig {
         world_origin_xz: [0.0, 0.0],
         world_size_m: 1024.0,
@@ -54,6 +54,43 @@ fn rvt_ancestor_fallback_dirty_invalidation_and_lru_eviction() {
     let evict_jobs = rvt.begin_frame_bakes(20, 20);
     assert_eq!(evict_jobs.len(), 1);
     assert_eq!(rvt.stats().pages_evicted_this_frame, 1);
+
+    // Past RVT_DIRTY_PAGES_KEPT_MAPPED_FRAMES, invalidation evicts stale tiles cleanly from LRU.
+    let mut rvt = RuntimeVirtualTexture::new(
+        0,
+        RvtConfig {
+            world_size_m: 512.0,
+            ..cfg
+        },
+    );
+    rvt.begin_frame_bakes(1, 0);
+    for tx in 0..3 {
+        rvt.request_page(RvtPageKey::new(0, 0, tx, 0), 10, 2);
+    }
+    rvt.begin_frame_bakes(2, 1);
+    assert_eq!(rvt.stats().pages_resident, 4);
+    let later = 2 + RVT_DIRTY_PAGES_KEPT_MAPPED_FRAMES + 10;
+    let count = rvt.invalidate_world_rect(
+        RvtDirtyRect {
+            min_world_xz: [1.0, 1.0],
+            max_world_xz: [10.0, 10.0],
+        },
+        later,
+    );
+    assert!(count >= 1);
+    assert_eq!(rvt.stats().pages_resident, 3);
+    rvt.request_page(RvtPageKey::new(0, 0, 3, 0), 10, later + 1);
+    let jobs = rvt.begin_frame_bakes(later + 1, later);
+    assert!(
+        jobs.iter().any(|j| j.key == RvtPageKey::new(0, 0, 3, 0)),
+        "requested mip-0 tile must bake into freed slot"
+    );
+    assert_eq!(rvt.stats().pages_resident, 4);
+    assert_eq!(
+        rvt.lru.len(),
+        3,
+        "LRU must match exact live non-root page count"
+    );
 }
 
 #[test]
@@ -135,52 +172,6 @@ fn rvt_repeated_invalidate_all_rotates_all_tiles_without_starvation() {
         seen.len(),
         5,
         "all 5 resident tiles must rebake without starving fine mips"
-    );
-}
-
-#[test]
-fn invalidate_world_rect_evicts_stale_tile_from_lru_cleanly() {
-    let cfg = RvtConfig {
-        world_origin_xz: [0.0, 0.0],
-        world_size_m: 512.0,
-        virtual_resolution: 512,
-        physical_tiles_per_row: 2, // 4 slots total: 1 pinned root + 3 non-root
-        max_bakes_per_frame: 4,
-    };
-    let mut rvt = RuntimeVirtualTexture::new(0, cfg);
-    rvt.begin_frame_bakes(1, 0);
-    // Install 3 fine tiles at frame 2 so pool is full.
-    for tx in 0..3 {
-        rvt.request_page(RvtPageKey::new(0, 0, tx, 0), 10, 2);
-    }
-    rvt.begin_frame_bakes(2, 1);
-    assert_eq!(rvt.stats().pages_resident, 4);
-
-    // Advance well past RVT_DIRTY_PAGES_KEPT_MAPPED_FRAMES and invalidate tile (0,0,0) -> evicted!
-    let later = 2 + RVT_DIRTY_PAGES_KEPT_MAPPED_FRAMES + 10;
-    let count = rvt.invalidate_world_rect(
-        RvtDirtyRect {
-            min_world_xz: [1.0, 1.0],
-            max_world_xz: [10.0, 10.0],
-        },
-        later,
-    );
-    assert!(count >= 1);
-    assert_eq!(rvt.stats().pages_resident, 3);
-
-    // Re-request a different tile at mip 0 -> must cleanly reuse the freed slot (plus rebake
-    // the pinned root marked dirty by the rect) without leaving stale keys inside the LRU!
-    rvt.request_page(RvtPageKey::new(0, 0, 3, 0), 10, later + 1);
-    let jobs = rvt.begin_frame_bakes(later + 1, later);
-    assert!(
-        jobs.iter().any(|j| j.key == RvtPageKey::new(0, 0, 3, 0)),
-        "requested mip-0 tile must bake into freed slot"
-    );
-    assert_eq!(rvt.stats().pages_resident, 4);
-    assert_eq!(
-        rvt.lru.len(),
-        3,
-        "LRU must match exact live non-root page count"
     );
 }
 

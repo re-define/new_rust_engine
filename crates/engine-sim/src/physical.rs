@@ -65,6 +65,7 @@ pub struct PhysicalPose {
     source: Vec<Mat4>,
     displayed: Vec<Mat4>,
     order: Vec<usize>,
+    parent_inv_cache: Vec<Option<Mat4>>,
     /// Authoritative actor root `(origin, rot, scale)` submitted in Frame N's `prepare_targets`.
     submitted_root: Option<(DVec3, Quat, Vec3)>,
     /// Authoritative actor root corresponding to the async Frame N-1 solve currently in `World`.
@@ -365,7 +366,8 @@ impl PhysicalPose {
             fill_topological_order(&skeleton.parents, &mut self.order);
         }
         self.displayed.resize(self.source.len(), Mat4::IDENTITY);
-        let mut parent_inv_cache: Vec<Option<Mat4>> = vec![None; self.source.len()];
+        self.parent_inv_cache.clear();
+        self.parent_inv_cache.resize(self.source.len(), None);
 
         for &i in &self.order {
             let pose = self.source[i];
@@ -373,7 +375,7 @@ impl PhysicalPose {
                 Some(parent) if (parent as usize) < self.source.len() => {
                     let p = parent as usize;
                     let src_inv =
-                        *parent_inv_cache[p].get_or_insert_with(|| self.source[p].inverse());
+                        *self.parent_inv_cache[p].get_or_insert_with(|| self.source[p].inverse());
                     self.displayed[p] * src_inv * pose
                 }
                 _ => pose,

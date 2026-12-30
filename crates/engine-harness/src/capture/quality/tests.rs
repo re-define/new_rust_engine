@@ -138,7 +138,7 @@ fn black_flat_or_sky_only_readbacks_cannot_pass_as_stable() {
 }
 
 #[test]
-fn one_ulp_depth_noise_neither_invalidates_a_fixed_view_nor_proves_jitter() {
+fn depth_noise_and_jitter_phases_require_real_reverse_z_change() {
     let profile = Profile::for_tour("meadow", MEADOW).unwrap();
     let alternate = |case, step| {
         capture(case, |frame, _, vis| {
@@ -165,11 +165,7 @@ fn one_ulp_depth_noise_neither_invalidates_a_fixed_view_nor_proves_jitter() {
                 .contains("reverse-Z")
         );
     }
-}
 
-#[test]
-fn rotating_requested_phases_require_changed_depth_not_just_draw_slot_churn() {
-    let profile = Profile::for_tour("meadow", MEADOW).unwrap();
     let mut jittered = capture(Case::SteadyJitter, |_, _, _| {});
     profile.check(&jittered).unwrap();
     jittered.phases = 0;

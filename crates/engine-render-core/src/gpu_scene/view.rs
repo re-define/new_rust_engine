@@ -4,7 +4,64 @@ use super::*;
 use crate::GeometryTuning;
 use crate::snapshot::CameraPacket;
 
+fn resolve_primary_light_idx(snapshot: &RenderSnapshot) -> u32 {
+    if snapshot.scene.primary_shadow_light_idx != u32::MAX {
+        snapshot.scene.primary_shadow_light_idx
+    } else {
+        snapshot
+            .scene
+            .lights
+            .iter()
+            .position(|light| light.dir_and_type[3] == 0.)
+            .map_or(u32::MAX, |i| i as u32)
+    }
+}
+
 impl GpuSceneCache {
+    fn build_vis_frame_desc(
+        &self,
+        slot: usize,
+        config: &crate::RenderConfig,
+        rays: crate::config::RayDemand,
+    ) -> GpuVisFrameDesc {
+        let fb = &self.slots.frame_bufs[slot];
+        let targets = &self.viewport.targets;
+        GpuVisFrameDesc {
+            camera_bda: fb.camera_buf.device_address,
+            vis64_bda: targets.vis64_buf.device_address,
+            instances_bda: self.world.instances_gpu_buf.device_address,
+            materials_bda: self.world.material_table_buf.device_address,
+            skin_mats_bda: fb.skins_gpu_buf.device_address,
+            vt_table_bda: self.world.vt.table_bda(),
+            feedback_bda: fb.feedback_buf.device_address,
+            vis_tri_p1_bda: fb.cluster_vis_pass1_buf.device_address,
+            vis_tri_p2_bda: fb.cluster_vis_pass2_buf.device_address,
+            vis_brick_p1_bda: fb.brick_vis_pass1_buf.device_address,
+            vis_brick_p2_bda: fb.brick_vis_pass2_buf.device_address,
+            soft_brick_p1_bda: fb.brick_soft_pass1_buf.device_address,
+            soft_brick_p2_bda: fb.brick_soft_pass2_buf.device_address,
+            trad_vis_p1_bda: fb.visible_main_buf.device_address,
+            trad_vis_p2_bda: fb.visible_pass2_buf.device_address,
+            mat_pixel_list_bda: targets.mat_pixel_list_buf.device_address,
+            mat_bin_meta_bda: fb.mat_bin_meta_buf.device_address,
+            mat_args_bda: fb.mat_args_buf.device_address,
+            cluster_args_bda: fb.cluster_args_buf.device_address,
+            shading_mask_bda: targets.shading_mask_buf.device_address,
+            world_surface_bda: fb.world_surface_buf.device_address,
+            svt_feedback_bda: fb.svt_feedback_buf.device_address,
+            soft_tri_p1_bda: fb.cluster_soft_tri_pass1_buf.device_address,
+            soft_tri_p2_bda: fb.cluster_soft_tri_pass2_buf.device_address,
+            nearest_depth_bda: if config.options.rays.screen_first(rays.surface)
+                && self.world.active_instance_count > 0
+            {
+                targets.hiz_pyramid_buf.device_address
+                    + 4 * u64::from(targets.hiz_layout.nearest_offset)
+            } else {
+                0
+            },
+        }
+    }
+
     pub(crate) fn write_view(
         &mut self,
         slot: usize,
@@ -21,16 +78,8 @@ impl GpuSceneCache {
         let proj = cam.proj_matrix_reverse_z();
         let vp = proj * view;
         let inv_vp = vp.inverse();
-        let lights = &snapshot.scene.lights;
-        let key = if snapshot.scene.primary_shadow_light_idx != u32::MAX {
-            snapshot.scene.primary_shadow_light_idx
-        } else {
-            lights
-                .iter()
-                .position(|light| light.dir_and_type[3] == 0.)
-                .map_or(u32::MAX, |i| i as u32)
-        };
-        let primary = lights.get(key as usize);
+        let key = resolve_primary_light_idx(snapshot);
+        let primary = snapshot.scene.lights.get(key as usize);
         let shadow = crate::snapshot::ShadowView::new(cam, primary);
         let sky = crate::SkyState::get(self)?;
         let atmosphere =
@@ -57,8 +106,6 @@ impl GpuSceneCache {
         self.viewport.reset_reconstruction =
             camera_flags & crate::layout::draw_flags::CAMERA_FLAG_RESET_DISPLAY != 0;
         let mesh_table_bda = self.world.mesh_table_buf.device_address;
-        let instances_gpu_bda = self.world.instances_gpu_buf.device_address;
-        let skins_gpu_bda = self.slots.frame_bufs[slot].skins_gpu_buf.device_address;
         let stats = self.world.geom_streaming.stats;
         let demand = stats.active_used_pages + stats.feedback_requests;
         self.slots.geometry_error_scale = self
@@ -183,10 +230,6 @@ impl GpuSceneCache {
             level[3] ^= shadow_scale.to_bits() as i32;
         }
         gpu_vsm.limits[3] = budgets.shadow_updates.min(gpu_vsm.limits[2]);
-        let vis64_bda = self.viewport.targets.vis64_buf.device_address;
-        let shading_mask_bda = self.viewport.targets.shading_mask_buf.device_address;
-        let vt_table_bda = self.world.vt.table_bda();
-        let mat_table_bda = self.world.material_table_buf.device_address;
         let mut ws = config.world_surface;
         ws.weather_and_globals[2] = self.world.vt.stats.residency_mip_bias;
         // Displacement uses the render clock, which can pause or scrub independently of simulation.
@@ -196,6 +239,7 @@ impl GpuSceneCache {
             } else {
                 snapshot.time.input.dt()
             };
+        let gpu_vis_frame = self.build_vis_frame_desc(slot, config, rays);
         let fb = &mut self.slots.frame_bufs[slot];
         fb.world_surface_buf
             .write_mapped(0, bytemuck::bytes_of(&ws))?;
@@ -203,41 +247,6 @@ impl GpuSceneCache {
             .write_mapped(0, bytemuck::bytes_of(&atmosphere))?;
         fb.stylized_buf
             .write_mapped(0, bytemuck::bytes_of(&config.stylized))?;
-        let world_surface_bda = fb.world_surface_buf.device_address;
-        let gpu_vis_frame = GpuVisFrameDesc {
-            camera_bda: fb.camera_buf.device_address,
-            vis64_bda,
-            instances_bda: instances_gpu_bda,
-            materials_bda: mat_table_bda,
-            skin_mats_bda: skins_gpu_bda,
-            vt_table_bda,
-            feedback_bda: fb.feedback_buf.device_address,
-            vis_tri_p1_bda: fb.cluster_vis_pass1_buf.device_address,
-            vis_tri_p2_bda: fb.cluster_vis_pass2_buf.device_address,
-            vis_brick_p1_bda: fb.brick_vis_pass1_buf.device_address,
-            vis_brick_p2_bda: fb.brick_vis_pass2_buf.device_address,
-            soft_brick_p1_bda: fb.brick_soft_pass1_buf.device_address,
-            soft_brick_p2_bda: fb.brick_soft_pass2_buf.device_address,
-            trad_vis_p1_bda: fb.visible_main_buf.device_address,
-            trad_vis_p2_bda: fb.visible_pass2_buf.device_address,
-            mat_pixel_list_bda: self.viewport.targets.mat_pixel_list_buf.device_address,
-            mat_bin_meta_bda: fb.mat_bin_meta_buf.device_address,
-            mat_args_bda: fb.mat_args_buf.device_address,
-            cluster_args_bda: fb.cluster_args_buf.device_address,
-            shading_mask_bda,
-            world_surface_bda,
-            svt_feedback_bda: fb.svt_feedback_buf.device_address,
-            soft_tri_p1_bda: fb.cluster_soft_tri_pass1_buf.device_address,
-            soft_tri_p2_bda: fb.cluster_soft_tri_pass2_buf.device_address,
-            nearest_depth_bda: if config.options.rays.screen_first(rays.surface)
-                && self.world.active_instance_count > 0
-            {
-                self.viewport.targets.hiz_pyramid_buf.device_address
-                    + 4 * u64::from(self.viewport.targets.hiz_layout.nearest_offset)
-            } else {
-                0
-            },
-        };
         fb.vis_frame_buf
             .write_mapped(0, bytemuck::bytes_of(&gpu_vis_frame))?;
         fb.camera_buf.write_mapped(

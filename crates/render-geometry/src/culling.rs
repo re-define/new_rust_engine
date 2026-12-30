@@ -1,7 +1,7 @@
 //! Traditional instance candidates, BVH queues and the cluster cut.
 //! The recovery traversal has the same depth budget as the primary traversal.
 use super::*;
-use engine_render_core::gpu_scene::BvhPass;
+use engine_render_core::{RdgBufferRange, gpu_scene::BvhPass};
 
 impl Geometry<'_> {
     // Seed, BVH traversal and cluster selection all project bounds into the same view.
@@ -41,28 +41,57 @@ impl Geometry<'_> {
             pass_mode: phase.bit(),
             static_low: scene.world.active_static_low,
         };
-        let buffers = vec![
-            self.compute_read(&fb.camera_buf),
-            self.compute_read(&scene.world.instances_gpu_buf),
-            self.compute_read(&t.hiz_pyramid_buf),
-            self.compute_read(&fb.draw_groups_buf),
-            self.access(lists.indirect, ComputeStorageReadWrite),
-            self.access(lists.visible, ComputeStorageWrite),
-            (
+        let fb_id = self.track(&fb.feedback_buf);
+        let cmd = DispatchSize::Groups([dispatch_span.div_ceil(64), 1, 1]).command(
+            self.pipes.cull_frustum,
+            &pc,
+            false,
+        );
+        let mut ranges = vec![
+            RdgBufferRange::whole(self.track(&fb.camera_buf), ComputeStorageRead),
+            RdgBufferRange::whole(
+                self.track(&scene.world.instances_gpu_buf),
+                ComputeStorageRead,
+            ),
+            RdgBufferRange::whole(self.track(&t.hiz_pyramid_buf), ComputeStorageRead),
+            RdgBufferRange::whole(self.track(&fb.draw_groups_buf), ComputeStorageRead),
+            RdgBufferRange::whole(self.track(lists.indirect), ComputeStorageReadWrite),
+            RdgBufferRange::whole(self.track(lists.visible), ComputeStorageWrite),
+            RdgBufferRange::whole(
                 deferred_occ.id,
                 phase.choose(ComputeStorageWrite, ComputeStorageRead),
             ),
-            self.access(&fb.feedback_buf, ComputeStorageReadWrite),
         ];
-        self.emit_ids(
+        if matches!(phase, Phase::Main) {
+            ranges.push(RdgBufferRange::whole(fb_id, ComputeAtomicOverlap));
+        } else {
+            // Pass 2 reads `FB_HIZ_DEFERRED` written by Pass 1 and atomically increments
+            // `FB_VISIBLE_PASS2`; keep Pass 1 atomic-overlap so unrelated AsyncCompute feedback
+            // writers never serialize against `GpuCullPass1`.
+            let deferred_off = (engine_render_core::layout::feedback::HIZ_DEFERRED * 4) as u64;
+            ranges.push(RdgBufferRange::range(
+                fb_id,
+                ComputeStorageRead,
+                deferred_off,
+                4,
+            ));
+            ranges.push(RdgBufferRange::range(
+                fb_id,
+                ComputeAtomicOverlap,
+                deferred_off + 4,
+                4,
+            ));
+        }
+        self.gpu.add_system_ranged(
             phase.choose(
                 "GpuCullPass1_FrustumAndPrevHiZ",
                 "GpuCullPass2_RecoverDisoccluded",
             ),
-            self.pipes.cull_frustum,
-            pc,
-            Direct([dispatch_span.div_ceil(64), 1, 1]),
-            buffers,
+            RdgQueue::Graphics,
+            vec![],
+            ranges,
+            cmd,
+            false,
         );
         Ok(())
     }

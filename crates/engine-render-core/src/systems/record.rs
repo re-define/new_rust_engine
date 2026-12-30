@@ -100,49 +100,12 @@ impl RenderSystemGraph {
                 parallel::label_rdg_resources(&mut gpu, board, frame.gpu_scene, slot);
             }
         }
-        if let Some(resources) = gpu.resources_mut() {
-            let targets = &frame.gpu_scene.viewport.targets;
-            for item in &targets.transient.items {
-                for (&s, &u) in item
-                    .mip_sampled_slots
-                    .iter()
-                    .zip(item.mip_storage_slots.iter())
-                    .skip(1)
-                {
-                    resources.image_slot(item.image.handle, 0, s);
-                    resources.image_slot(item.image.handle, 1, u);
-                }
-            }
-            frame
-                .gpu_scene
-                .declare_resources(resources)
-                .inspect_err(|err| resources.record_rejection(err))?;
-        }
-        {
-            let t = &frame.gpu_scene.viewport.targets;
-            let (img_hits, img_misses) = t.transient.cache_stats();
-            let buf_pool = t.transient_buffers.lock().unwrap();
-            let (buf_hits, buf_misses) = buf_pool.cache_stats();
-            let gantt = if config.capture_graph || config.capture_timeline {
-                t.transient
-                    .gantt
-                    .iter()
-                    .chain(&buf_pool.gantt)
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            gpu.set_transient_telemetry(
-                t.transient.physical_bytes,
-                t.transient.saved_bytes,
-                buf_pool.physical_bytes,
-                buf_pool.saved_bytes,
-                img_hits + buf_hits,
-                img_misses + buf_misses,
-                gantt,
-            );
-        }
+        audit_frame_resources(&mut gpu, frame.gpu_scene)?;
+        publish_transient_telemetry(
+            &mut gpu,
+            &frame.gpu_scene.viewport.targets,
+            config.capture_graph || config.capture_timeline,
+        );
         let _compile = trace.span("Render", "CompileGPU");
         let compiled = gpu.compile_in_place(snapshot.time.frame_id, copies);
         *frame
@@ -239,4 +202,57 @@ impl RenderSystemGraph {
         };
         self.record_viewport(frame, state)
     }
+}
+
+fn audit_frame_resources(
+    gpu: &mut crate::GpuSystemGraph,
+    gpu_scene: &crate::GpuSceneCache,
+) -> Result<()> {
+    let Some(resources) = gpu.resources_mut() else {
+        return Ok(());
+    };
+    for item in &gpu_scene.viewport.targets.transient.items {
+        for (&s, &u) in item
+            .mip_sampled_slots
+            .iter()
+            .zip(item.mip_storage_slots.iter())
+            .skip(1)
+        {
+            resources.image_slot(item.image.handle, 0, s);
+            resources.image_slot(item.image.handle, 1, u);
+        }
+    }
+    gpu_scene
+        .declare_resources(resources)
+        .inspect_err(|err| resources.record_rejection(err))
+}
+
+fn publish_transient_telemetry(
+    gpu: &mut crate::GpuSystemGraph,
+    targets: &crate::FrameRenderTargets,
+    capture_gantt: bool,
+) {
+    let (img_hits, img_misses) = targets.transient.cache_stats();
+    let buf_pool = targets.transient_buffers.lock().unwrap();
+    let (buf_hits, buf_misses) = buf_pool.cache_stats();
+    let gantt = if capture_gantt {
+        targets
+            .transient
+            .gantt
+            .iter()
+            .chain(&buf_pool.gantt)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    gpu.set_transient_telemetry(
+        targets.transient.physical_bytes,
+        targets.transient.saved_bytes,
+        buf_pool.physical_bytes,
+        buf_pool.saved_bytes,
+        img_hits + buf_hits,
+        img_misses + buf_misses,
+        gantt,
+    );
 }

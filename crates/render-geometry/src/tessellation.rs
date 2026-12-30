@@ -3,7 +3,7 @@
 //! All 5 patch queues are acquired from `TransientBufferPool` on demand (zero VRAM when unused).
 
 use super::*;
-use engine_render_core::{RdgImageAccess, layout::tess};
+use engine_render_core::layout::tess;
 
 const SPLIT_NAMES_P1: [&str; tess::MAX_PATCH_SPLIT_LEVELS as usize] = [
     "TessPatchSplitP1_L0",
@@ -38,22 +38,6 @@ impl Geometry<'_> {
             self.compute_read(&table.verts_and_indices_buf),
         ]);
         buffers
-    }
-
-    fn tess_surface_reads(
-        &mut self,
-        buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
-    ) -> Vec<RdgImageAccess> {
-        self.scene.material_reads(self.gpu, buffers);
-        let mut images = Vec::new();
-        self.scene.rvt_read_accesses(
-            self.env.frame_slot(),
-            self.gpu,
-            &mut images,
-            buffers,
-            ComputeStorageRead,
-        );
-        images
     }
 
     fn tess_split_queue(&mut self, phase: Phase) -> Result<(ComputeBuffer, u32)> {
@@ -149,7 +133,8 @@ impl Geometry<'_> {
             self.access(&fb.cluster_args_buf, ComputeStorageReadWrite),
             self.access(&scene.viewport.targets.vis64_buf, ComputeAtomicOverlap),
         ]);
-        let images = self.tess_surface_reads(&mut buffers);
+        let mut images = Vec::new();
+        self.surface_reads(&mut images, &mut buffers, ComputeStorageRead);
         self.emit_raw(
             phase.choose("ClusterTessRastPass1", "ClusterTessRastPass2"),
             tess_pipes.cluster_tess_rast,
@@ -276,7 +261,8 @@ impl Geometry<'_> {
         if phase == Phase::Recovery {
             buffers.push(self.compute_read(&fb.cluster_soft_tri_pass2_buf));
         }
-        let images = self.tess_surface_reads(&mut buffers);
+        let mut images = Vec::new();
+        self.surface_reads(&mut images, &mut buffers, ComputeStorageRead);
         self.emit_raw(
             phase.choose("TessPatchRasterizePass1", "TessPatchRasterizePass2"),
             tess_pipes.tess_patch_rasterize,

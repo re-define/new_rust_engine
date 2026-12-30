@@ -19,10 +19,14 @@ uint directRevision(GpuCamera cam,float3 p) {
     // actor must not discard the histories of every receiver in its cell.
     return mixBits(revisionsAt(cam,p).structural^cam.surfaceEpoch^(cam.camera_flags&CAMERA_FLAG_LOCAL_SHADOW))>>18;
 }
-bool directTap(uint2 sample,float4 motion,float noV,uint lights,float3 n=float3(0.0)) {
+bool directTapTol(uint2 sample,float4 motion,float depthTol,uint lights,float3 n=float3(0.0)) {
     if((sample.x>>27)==0 || ((sample.x>>16)&2047u)+1u!=uint(motion.w) || (sample.y>>18)!=lights)return false;
+    if(abs(unpackPair(sample.x).x-motion.z)>=depthTol)return false;
     if(any(n!=0.0) && dot(previousNormal(sample.y),n)<0.75)return false;
-    return abs(unpackPair(sample.x).x-motion.z)<motion.z*(0.03/lerp(0.1,1.,saturate(noV)));
+    return true;
+}
+bool directTap(uint2 sample,float4 motion,float noV,uint lights,float3 n=float3(0.0)) {
+    return directTapTol(sample,motion,motion.z*(0.03/lerp(0.1,1.,saturate(noV))),lights,n);
 }
 bool anyDirectHistory(GpuCamera cam,uint64_t address,uint stride,float2 previous,
                       float4 motion,float noV,float3 p,float3 n=float3(0.0)) {
@@ -33,11 +37,12 @@ bool anyDirectHistory(GpuCamera cam,uint64_t address,uint stride,float2 previous
     if(address==0)return true;
     if(!validSignal(cam,directStamp(cam,address),stride))return false;
     uint lights=directRevision(cam,p);
+    float depthTol=motion.z*(0.03/lerp(0.1,1.,saturate(noV)));
     [unroll]for(uint i=0;i<4;i++) {
         uint2 q=uint2(previous)+uint2(i&1,i>>1);
         if(all(q<size)) {
             DirectRecord r=((DirectRecord*)address)[q.x+size.x*q.y];
-            if(directTap(r.receiver,motion,noV,lights,n))return true;
+            if(directTapTol(r.receiver,motion,depthTol,lights,n))return true;
         }
     }
     return false;

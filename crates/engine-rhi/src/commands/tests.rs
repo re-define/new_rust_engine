@@ -116,4 +116,75 @@ fn split_events_must_reach_a_wait_in_their_own_batch() {
         barriers: BarrierPlan::default(),
     });
     batch.validate_passes(0).unwrap();
+
+    // Wait-before-set and non-forward batch wait edges must also be rejected.
+    let mut invalid = frame_packet(
+        1,
+        vec![empty_batch(
+            RhiQueueKind::AsyncCompute,
+            vec![(0, StageFlags::ALL_COMMANDS)],
+            false,
+        )],
+    );
+    assert!(invalid.prepare_submission().is_err());
+    let b = &mut invalid.batches[0];
+    b.wait_batches.clear();
+    b.used_split_events = 1;
+    b.passes.push(CompiledPassSubmit::WaitSplitEvent {
+        name: "invalid",
+        event_idx: 0,
+        barriers: BarrierPlan::default(),
+    });
+    assert!(invalid.prepare_submission().is_err());
+}
+
+#[test]
+fn compute_tail_is_joined_once_and_external_requires_graphics_and_fallback() {
+    struct Kernel;
+    impl ExternalKernel for Kernel {
+        unsafe fn record(&self, _: CommandBufferHandle) -> anyhow::Result<()> {
+            unreachable!("submission validation must not invoke a provider")
+        }
+    }
+    let mut packet = frame_packet(
+        1,
+        vec![empty_batch(RhiQueueKind::AsyncCompute, vec![], false)],
+    );
+    packet.prepare_submission().unwrap();
+    packet.prepare_submission().unwrap();
+    assert_eq!(packet.batches.len(), 2);
+    assert!(packet.batches[0].needs_signal);
+    assert_eq!(
+        packet.batches[1].wait_batches,
+        [(0, StageFlags::ALL_COMMANDS)]
+    );
+
+    let mut ext = frame_packet(
+        1,
+        vec![empty_batch(RhiQueueKind::AsyncCompute, vec![], false)],
+    );
+    let pass = |write, groups| CompiledPassSubmit::External {
+        name: "Provider",
+        barriers: BarrierPlan::default(),
+        images: vec![(
+            ImageHandle::from_raw(1),
+            ImageViewHandle::from_raw(2),
+            write,
+        )],
+        dispatch: ExternalDispatch {
+            kernel: Box::new(Kernel),
+            fallback_pipeline: PipelineHandle::from_raw(3),
+            fallback_push: PushConstants::EMPTY,
+            groups,
+        },
+    };
+    ext.batches[0].passes.push(pass(true, [1; 3]));
+    assert!(ext.prepare_submission().is_err());
+    ext.batches[0].queue = RhiQueueKind::Graphics;
+    ext.batches[0].passes[0] = pass(false, [1; 3]);
+    assert!(ext.prepare_submission().is_err());
+    ext.batches[0].passes[0] = pass(true, [1, 0, 1]);
+    assert!(ext.prepare_submission().is_err());
+    ext.batches[0].passes[0] = pass(true, [1; 3]);
+    ext.prepare_submission().unwrap();
 }

@@ -1,16 +1,21 @@
 //! Build one transfer batch. Keep physical page ownership, uploads and
 //! descriptor publication on the render thread. Disk jobs never own a slot.
 use super::encoding::TILE_GRACE;
-use super::pool::{PageLease, TileFeedback, TileSource, VtBacking};
+use super::pool::{TileFeedback, TileSource, TileStageSpec, VtBacking};
 use super::{GpuVtDescriptor, VirtualTextureSystem, unpack_svt_tile_key};
 use crate::paging::PageBudgets;
 use anyhow::Result;
-use engine_assets::SVT_TILE_STRIDE;
-use engine_rhi::{Extent3D, ImageLayout};
+use engine_rhi::{BufferHandle, Extent3D, ImageLayout};
 use engine_rhi_vulkan::{
     StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer,
 };
 use std::borrow::Cow;
+
+/// Leave room in the staging ring for all modified page tables and descriptors,
+/// including alignment and one ring wrap.
+const TABLE_STAGING_RESERVE: u64 = (VirtualTextureSystem::SVT_PAGE_TABLE_CAPACITY * 8
+    + VirtualTextureSystem::MAX_VIRTUAL_TEXTURES * size_of::<GpuVtDescriptor>())
+    as u64;
 
 #[derive(Clone, Copy)]
 enum Origin {
@@ -220,78 +225,49 @@ impl VirtualTextureSystem {
             return defer();
         }
 
-        let tile_bytes = match origin {
-            Origin::Ready(g) => self.reads.ready(key, g).map(Cow::Borrowed),
-            _ => source.tile(mip, tx, ty),
+        let outcome = {
+            let tile_bytes = match origin {
+                Origin::Ready(g) => self.reads.ready(key, g).map(Cow::Borrowed),
+                _ => source.tile(mip, tx, ty),
+            };
+            let Some(tile_bytes) = tile_bytes else {
+                return defer();
+            };
+            if uploads.staging.available_bytes()
+                < TABLE_STAGING_RESERVE + 2 * tile_bytes.len() as u64
+            {
+                return defer();
+            }
+            let oldest_evict_tl = if pin_this {
+                completed_tl
+            } else {
+                completed_tl.min(cur_tl.saturating_sub(TILE_GRACE))
+            };
+            self.pools[pool_idx].stage_tile_slot(
+                TileStageSpec {
+                    key,
+                    mip,
+                    pin: pin_this,
+                    cur_tl,
+                    oldest_evict_tl,
+                },
+                &tile_bytes,
+                uploads.staging,
+                &mut uploads.regions[pool_idx],
+            )?
         };
-        let Some(tile_bytes) = tile_bytes else {
-            return defer();
-        };
-        // Leave room for all modified page tables, including alignment and one ring wrap.
-        let reserve = (Self::SVT_PAGE_TABLE_CAPACITY * 8
-            + Self::MAX_VIRTUAL_TEXTURES * size_of::<GpuVtDescriptor>())
-            as u64;
-        if uploads.staging.available_bytes() < reserve + 2 * tile_bytes.len() as u64 {
-            return defer();
-        }
-        let oldest = if pin_this {
-            completed_tl
-        } else {
-            completed_tl.min(cur_tl.saturating_sub(TILE_GRACE))
-        };
-        let existing = self.pools[pool_idx].resident.get(&key).copied();
-        let Some((phys_tile, evicted_vt)) = existing
-            .map(|p| (p.physical_page, None))
-            .or_else(|| self.pools[pool_idx].alloc_or_evict(oldest))
-        else {
-            return defer();
-        };
-        if let Some(ev) = evicted_vt {
+        if let Some(ev) = outcome.evicted_vt {
             self.stats.evicted += 1;
             self.dirty_pt_vts.insert(ev);
         }
-        let Some(alloc) = uploads.staging.allocate_and_write(&tile_bytes, 16)? else {
-            if existing.is_none() {
-                self.pools[pool_idx].free_tiles.push(phys_tile);
-            }
+        if !outcome.staged {
             return defer();
-        };
-
-        let tpr = self.pools[pool_idx].tiles_per_row;
-        let atlas_x = ((phys_tile % tpr) * SVT_TILE_STRIDE) as i32;
-        let atlas_y = ((phys_tile / tpr) * SVT_TILE_STRIDE) as i32;
-        uploads.regions[pool_idx].push(StagingImageRegion {
-            buffer_offset: alloc.offset,
-            mip_level: 0,
-            dst_offset: [atlas_x, atlas_y, 0],
-            extent: Extent3D {
-                width: SVT_TILE_STRIDE,
-                height: SVT_TILE_STRIDE,
-                depth: 1,
-            },
-        });
+        }
 
         if matches!(origin, Origin::Ready(_)) {
             self.reads.installed(key, uploads.frame);
         }
         self.runtime_refresh.remove(&key);
-        self.pools[pool_idx].resident.insert(
-            key,
-            PageLease {
-                physical_page: phys_tile,
-                last_used_timeline: cur_tl,
-            },
-        );
-        if pin_this {
-            self.pools[pool_idx].pinned.insert(key);
-        } else {
-            self.pools[pool_idx].lru.touch(
-                key,
-                mip,
-                existing.map(|p| p.last_used_timeline),
-                cur_tl,
-            );
-        }
         self.dirty_pt_vts.insert(vt_id);
         uploads.uploaded += 1;
         uploads.runtime += u32::from(runtime);
@@ -307,16 +283,13 @@ impl VirtualTextureSystem {
         for vt_id in pending_pts {
             if let Some((base, count)) = self.rebuild_vt_page_table_slice(vt_id) {
                 let slice = &self.svt_page_table_cpu[base as usize..(base + count) as usize];
-                let bytes: &[u8] = bytemuck::cast_slice(slice);
-                if let Some(alloc) = staging.allocate_and_write(bytes, 16)? {
-                    buf_copies.push(StagingCopyCmd {
-                        src_buffer: alloc.buffer,
-                        src_offset: alloc.offset,
-                        dst_buffer: self.svt_page_table_buf.handle,
-                        dst_offset: (base as u64) * 4,
-                        size: alloc.size,
-                    });
-                } else {
+                if !stage_table_copy(
+                    staging,
+                    self.svt_page_table_buf.handle,
+                    (base as u64) * 4,
+                    bytemuck::cast_slice(slice),
+                    &mut buf_copies,
+                )? {
                     self.dirty_pt_vts.insert(vt_id);
                 }
             }
@@ -333,19 +306,37 @@ impl VirtualTextureSystem {
                     physical_slot: u32::MAX,
                     ..Default::default()
                 });
-            if let Some(alloc) = staging.allocate_and_write(bytemuck::bytes_of(&desc), 16)? {
-                buf_copies.push(StagingCopyCmd {
-                    src_buffer: alloc.buffer,
-                    src_offset: alloc.offset,
-                    dst_buffer: self.vt_table_buf.handle,
-                    dst_offset: (vt_id as u64) * (std::mem::size_of::<GpuVtDescriptor>() as u64),
-                    size: alloc.size,
-                });
-            } else {
+            if !stage_table_copy(
+                staging,
+                self.vt_table_buf.handle,
+                (vt_id as u64) * (size_of::<GpuVtDescriptor>() as u64),
+                bytemuck::bytes_of(&desc),
+                &mut buf_copies,
+            )? {
                 self.dirty_vt_descs.insert(vt_id);
             }
         }
 
         Ok(buf_copies)
     }
+}
+
+fn stage_table_copy(
+    staging: &mut StagingRingBuffer,
+    dst_buffer: BufferHandle,
+    dst_offset: u64,
+    bytes: &[u8],
+    out: &mut Vec<StagingCopyCmd>,
+) -> Result<bool> {
+    let Some(alloc) = staging.allocate_and_write(bytes, 16)? else {
+        return Ok(false);
+    };
+    out.push(StagingCopyCmd {
+        src_buffer: alloc.buffer,
+        src_offset: alloc.offset,
+        dst_buffer,
+        dst_offset,
+        size: alloc.size,
+    });
+    Ok(true)
 }

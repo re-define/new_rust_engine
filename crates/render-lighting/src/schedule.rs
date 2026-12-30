@@ -1,7 +1,7 @@
 //! Logical products and replacement slots. Concrete GPU accesses live with each kernel.
 mod indirect;
-pub(crate) use indirect::ProbeVolume;
 pub use indirect::add_indirect_systems;
+pub(crate) use indirect::{ProbeHits, ProbeVolume};
 
 use crate::direct::DirectFilter;
 use crate::{

@@ -1,32 +1,39 @@
 //! Translate compiled RDG passes into Vulkan 1.3 commands with bind-state deduplication
 //! and optional worker-parallel secondary compute command buffer recording.
 use crate::convert::{
-    BarrierFoldStats, build_vk_barriers_with_stats, from_vk_cmd, vk_buffer, vk_clear_value, vk_cmd,
+    BarrierFoldStats, build_vk_barriers_into, from_vk_cmd, vk_buffer, vk_clear_value, vk_cmd,
     vk_extent3d, vk_image, vk_image_layout, vk_image_view, vk_load_op, vk_pipeline, vk_rect2d,
     vk_store_op,
 };
 use crate::mega::AccelerationBuild;
-use crate::{
-    BindlessHeap, VulkanDevice,
-    commands::{
-        BarrierPlan, CompiledPassSubmit, DynamicAttachmentDesc, DynamicRenderingPassDesc,
-        ExternalDispatch,
-    },
-};
+use crate::{BindlessHeap, VulkanDevice};
 use anyhow::Result;
 use ash::vk;
-use engine_rhi::{CommandBufferHandle, PipelineHandle};
+use engine_rhi::{
+    BarrierPlan, CommandBufferHandle, CompiledPassSubmit, DynamicAttachmentDesc,
+    DynamicRenderingPassDesc, ExternalDispatch, PipelineHandle,
+};
 
 /// Per-command-buffer compute bind-state tracker eliminating redundant
-/// `vkCmdBindDescriptorSets` and `vkCmdBindPipeline` calls across consecutive passes.
+/// `vkCmdBindDescriptorSets` and `vkCmdBindPipeline` calls across consecutive passes,
+/// plus a reusable barrier scratch buffer eliminating per-pass heap allocations.
 #[derive(Default)]
 pub(super) struct RecordState {
     compute_set_bound: bool,
     compute_pipeline: PipelineHandle,
     pub(super) bind_calls_saved: u32,
+    pub(super) barrier_scratch: Vec<vk::ImageMemoryBarrier2<'static>>,
 }
 
 impl RecordState {
+    #[inline]
+    pub(super) fn reset_for_batch(&mut self) {
+        self.compute_set_bound = false;
+        self.compute_pipeline = PipelineHandle::null();
+        self.bind_calls_saved = 0;
+        self.barrier_scratch.clear();
+    }
+
     #[inline]
     fn invalidate_compute(&mut self) {
         self.compute_set_bound = false;
@@ -204,7 +211,7 @@ pub fn record_parallel_secondary_slice(
     let mut barriers_input = 0u32;
     let mut barriers_submitted = 0u32;
     for pass in passes {
-        let (_, _, fold) = record_pass(device, bindless, cmd, &[], pass, &mut state);
+        let (_, fold) = record_pass(device, bindless, cmd, &[], pass, &mut state);
         barriers_input += fold.input_barriers as u32;
         barriers_submitted += fold.output_barriers as u32;
     }
@@ -219,7 +226,7 @@ pub fn record_parallel_secondary_slice(
     ))
 }
 
-/// Returns `(secondary_cmdbufs_executed, parallel_secondary_cmds, barrier_fold_stats)`.
+/// Returns `(secondary_cmdbufs_executed, barrier_fold_stats)`.
 pub(super) fn record_pass(
     device: &VulkanDevice,
     bindless: &BindlessHeap,
@@ -227,13 +234,12 @@ pub(super) fn record_pass(
     ev_bank: &[vk::Event],
     pass: &CompiledPassSubmit,
     state: &mut RecordState,
-) -> (u32, u32, BarrierFoldStats) {
+) -> (u32, BarrierFoldStats) {
     let vk = &device.device;
     let mut secondary_executed = 0u32;
-    let mut parallel_secondary = 0u32;
     let mut fold_stats = BarrierFoldStats::default();
-    let mut sync = |plan: &BarrierPlan, op| {
-        let s = record_sync(&device.device, cmd, plan, op);
+    let mut sync = |plan: &BarrierPlan, op, scratch: &mut Vec<vk::ImageMemoryBarrier2<'static>>| {
+        let s = record_sync(&device.device, cmd, plan, op, scratch);
         fold_stats.input_barriers += s.input_barriers;
         fold_stats.output_barriers += s.output_barriers;
     };
@@ -245,13 +251,13 @@ pub(super) fn record_pass(
                 dispatch,
                 ..
             } => {
-                sync(barriers, BarrierOp::Pipeline);
+                sync(barriers, BarrierOp::Pipeline, &mut state.barrier_scratch);
                 record_external_pass(vk, bindless, cmd, name, dispatch, state);
             }
             CompiledPassSubmit::Acceleration {
                 barriers, build, ..
             } => {
-                sync(barriers, BarrierOp::Pipeline);
+                sync(barriers, BarrierOp::Pipeline, &mut state.barrier_scratch);
                 let vk_build = build
                     .as_any()
                     .downcast_ref::<AccelerationBuild>()
@@ -259,7 +265,7 @@ pub(super) fn record_pass(
                 vk_build.record(device, cmd);
             }
             CompiledPassSubmit::BarrierOnly { barriers, .. } => {
-                sync(barriers, BarrierOp::Pipeline);
+                sync(barriers, BarrierOp::Pipeline, &mut state.barrier_scratch);
             }
             CompiledPassSubmit::SetSplitEvent {
                 event_idx,
@@ -267,7 +273,7 @@ pub(super) fn record_pass(
                 ..
             } => {
                 let ev = ev_bank[*event_idx as usize];
-                sync(barriers, BarrierOp::Set(ev));
+                sync(barriers, BarrierOp::Set(ev), &mut state.barrier_scratch);
             }
             CompiledPassSubmit::WaitSplitEvent {
                 event_idx,
@@ -275,7 +281,7 @@ pub(super) fn record_pass(
                 ..
             } => {
                 let ev = ev_bank[*event_idx as usize];
-                sync(barriers, BarrierOp::Wait(ev));
+                sync(barriers, BarrierOp::Wait(ev), &mut state.barrier_scratch);
             }
             CompiledPassSubmit::ComputeDispatch {
                 barriers,
@@ -284,7 +290,7 @@ pub(super) fn record_pass(
                 groups,
                 ..
             } => {
-                sync(barriers, BarrierOp::Pipeline);
+                sync(barriers, BarrierOp::Pipeline, &mut state.barrier_scratch);
                 record_compute_bind(
                     vk,
                     bindless,
@@ -303,7 +309,7 @@ pub(super) fn record_pass(
                 args_offset,
                 ..
             } => {
-                sync(barriers, BarrierOp::Pipeline);
+                sync(barriers, BarrierOp::Pipeline, &mut state.barrier_scratch);
                 record_compute_bind(
                     vk,
                     bindless,
@@ -322,14 +328,12 @@ pub(super) fn record_pass(
                 bind_calls_saved,
                 ..
             } => {
-                sync(barriers, BarrierOp::Pipeline);
+                sync(barriers, BarrierOp::Pipeline, &mut state.barrier_scratch);
                 fold_stats.input_barriers += *barriers_input as usize;
                 fold_stats.output_barriers += *barriers_submitted as usize;
                 if !secondary_cmds.is_empty() {
                     execute_secondary_cmds(vk, cmd, secondary_cmds);
-                    let count = secondary_cmds.len() as u32;
-                    secondary_executed += count;
-                    parallel_secondary += count;
+                    secondary_executed += secondary_cmds.len() as u32;
                     // Vulkan spec: secondary command buffers leave primary bind state undefined.
                     state.invalidate_compute();
                 }
@@ -341,7 +345,7 @@ pub(super) fn record_pass(
                 secondary_cmds,
                 ..
             } => {
-                sync(barriers, BarrierOp::Pipeline);
+                sync(barriers, BarrierOp::Pipeline, &mut state.barrier_scratch);
                 secondary_executed +=
                     record_graphics_secondary(vk, cmd, rendering, secondary_cmds, state);
             }
@@ -353,7 +357,7 @@ pub(super) fn record_pass(
                 extent,
                 ..
             } => {
-                sync(barriers, BarrierOp::Pipeline);
+                sync(barriers, BarrierOp::Pipeline, &mut state.barrier_scratch);
                 let region = [vk::BufferImageCopy::default()
                     .image_subresource(vk::ImageSubresourceLayers {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -381,7 +385,7 @@ pub(super) fn record_pass(
                 layer_count,
                 ..
             } => {
-                sync(barriers, BarrierOp::Pipeline);
+                sync(barriers, BarrierOp::Pipeline, &mut state.barrier_scratch);
                 let clear = vk::ClearColorValue { float32: *color };
                 let range = [vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -406,7 +410,7 @@ pub(super) fn record_pass(
                 value,
                 ..
             } => {
-                sync(barriers, BarrierOp::Pipeline);
+                sync(barriers, BarrierOp::Pipeline, &mut state.barrier_scratch);
                 vk.cmd_fill_buffer(cmd, vk_buffer(*buffer), *offset, *size, *value);
             }
             CompiledPassSubmit::CopyBuffer {
@@ -418,7 +422,7 @@ pub(super) fn record_pass(
                 size,
                 ..
             } => {
-                sync(barriers, BarrierOp::Pipeline);
+                sync(barriers, BarrierOp::Pipeline, &mut state.barrier_scratch);
                 let reg = [vk::BufferCopy {
                     src_offset: *src_offset,
                     dst_offset: *dst_offset,
@@ -428,7 +432,7 @@ pub(super) fn record_pass(
             }
         }
     }
-    (secondary_executed, parallel_secondary, fold_stats)
+    (secondary_executed, fold_stats)
 }
 
 enum BarrierOp {
@@ -442,14 +446,15 @@ fn record_sync(
     cmd: vk::CommandBuffer,
     plan: &BarrierPlan,
     op: BarrierOp,
+    img_scratch: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
 ) -> BarrierFoldStats {
     if plan.is_empty() {
         return BarrierFoldStats::default();
     }
-    let (memory, images, stats) = build_vk_barriers_with_stats(plan);
+    let (memory, stats) = build_vk_barriers_into(plan, img_scratch);
     let dep = vk::DependencyInfo::default()
-        .memory_barriers(&memory)
-        .image_memory_barriers(&images);
+        .memory_barriers(memory.as_slice())
+        .image_memory_barriers(img_scratch);
     unsafe {
         match op {
             BarrierOp::Pipeline => device.cmd_pipeline_barrier2(cmd, &dep),

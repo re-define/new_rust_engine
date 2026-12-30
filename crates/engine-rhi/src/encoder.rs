@@ -2,7 +2,7 @@
 
 use crate::commands::BarrierPlan;
 use crate::handles::{BufferHandle, DeviceSize, ImageHandle, PipelineHandle, PipelineLayoutHandle};
-use crate::types::{BufferCopy, BufferImageCopy, ImageLayout, IndexType, ShaderStage};
+use crate::types::{BufferCopy, BufferImageCopy, ImageLayout, IndexType, Rect2D, ShaderStage};
 use anyhow::Result;
 use std::any::Any;
 use std::ffi::CString;
@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 /// Backend-agnostic graphics command encoder implemented by secondary/primary render recorders.
 pub trait RenderEncoder {
+    fn set_viewport_scissor(&self, rect: Rect2D);
     fn bind_graphics_pipeline(&self, pipeline: PipelineHandle);
     fn push_constants_bytes(&self, bytes: &[u8]);
     fn bind_index_buffer(&self, buffer: BufferHandle, offset: u64, index_type: IndexType);

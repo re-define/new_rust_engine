@@ -35,9 +35,16 @@ bool reaches(GpuLight l,DirectReceiver s) {
     float3 d=localLightVector(l,kind,s.p);
     float range=max(l.pos_and_range.w,0.1);
     if(dot(d,d)>range*range)return false;
-    return kind==3u || kind==4u || s.layers.subsurface>0 || s.shading==SHADING_FOLIAGE ||
-        s.shading==SHADING_TOON || dot(s.n,d)>0;
+    if(kind==3u || kind==4u || !tubeClipsHorizon(s))return true;
+    if(isTubeLight(l)) {
+        float halfLen=0.5*l.shape_params.y;
+        float radius=max(l.shape_params.x,0.05);
+        return dot(s.n,l.pos_and_range.xyz-s.p)+halfLen*abs(dot(s.n,normalize(l.dir_and_type.xyz)))>-radius;
+    }
+    return dot(s.n,d)>0;
 }
+static const uint FLAG_HAS_LOCAL_LIGHTS = 128u;
+bool hasLocalLights() { return (pc.flags & FLAG_HAS_LOCAL_LIGHTS) != 0u; }
 uint lightBudget() { return (pc.flags>>4)&7u; }
 uint sampleStride() { return (pc.flags&8u)!=0?1u:2u; }
 
@@ -51,11 +58,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     if(any(tid.xy>=size))return;
     uint64_t vis=(*(GpuVisFrameDesc*)cam.vis_frame_bda).vis64_bda;
     uint index=tid.x+size.x*tid.y;
-    ((uint*)pc.environment)[index]=0;
-    if(pc.directSamples!=0)((DirectSignal*)pc.directSamples)[index]=(DirectSignal)0;
     DirectReceiver s;
     bool valid=loadReceiver(cam,vis,tid.xy,s);
     if(!valid || s.shading==SHADING_EMITTER) {
+        ((uint*)pc.environment)[index]=0;
+        if(pc.directSamples!=0)((DirectSignal*)pc.directSamples)[index]=(DirectSignal)0;
         if(pc.work!=0)((uint*)pc.work)[index]=valid?packRadiance(s.albedo):0;
         gStorageImages[pc.outputs&65535u][tid.xy]=float4(s.albedo,valid?1:0);
         gStorageImages[pc.outputs>>16][tid.xy]=float4(0,0,0,valid?1:0);
@@ -82,11 +89,14 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         uint li = grid[LG_GLOBAL_OFFSET + 1u + g];
         GpuLight l = lights[li];
         uint ltype = (uint)(l.dir_and_type.w + 0.5);
-        float3 col = l.color_and_power.rgb * l.color_and_power.w;
         if (ltype == 0u) {
-            float3 L = normalize(-l.dir_and_type.xyz);
             float vis = (li == cam.primary_shadow_light_idx) ? shadowVis : 1.0;
-            if(li==weather(cam).key_light) col=keyIlluminance(cam,P);
+            // Skip 4-tap transmittance/cloud lookup & BRDF on fully shadowed non-toon pixels!
+            if (vis <= 0.0 && shading != SHADING_TOON) continue;
+            float3 L = normalize(-l.dir_and_type.xyz);
+            float3 col = (li == weather(cam).key_light)
+                ? keyIlluminance(cam, P)
+                : (l.color_and_power.rgb * l.color_and_power.w);
             LightResponse global=evalBrdfAreaNorm(
                 N, V, L, L, albedo, metallic, roughness, shading,
                 ndf_alpha, col, vis, 0.0, 1000.0,layers
@@ -99,7 +109,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    LocalLighting local=shadeLocal(cam,vis,s,tid.xy);
+    LocalLighting local=(LocalLighting)0;
+    local.supported=true;
+    if (hasLocalLights()) {
+        local=shadeLocal(cam,vis,s,tid.xy);
+    } else if (all(tid.xy==min((tid.xy/8)*8+4,size-1))) {
+        incrementCounter(viewFeedback(cam),FB_LIGHT_TILES);
+    }
     direct.diffuse+=local.exact.diffuse;
     direct.specular+=local.exact.specular;
     if(pc.directSamples!=0 && local.sampled) {
@@ -110,6 +126,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         if(!local.supported)sample.quality=DIRECT_HOLE;
         ((DirectSignal*)pc.directSamples)[index]=sample;
     } else {
+        if(pc.directSamples!=0)((DirectSignal*)pc.directSamples)[index]=(DirectSignal)0;
         direct.diffuse+=local.noisy.diffuse;
         direct.specular+=local.noisy.specular;
     }

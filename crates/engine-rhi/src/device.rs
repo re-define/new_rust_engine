@@ -1,8 +1,8 @@
 //! Backend-agnostic GPU resource ownership and device allocation traits (`RhiBuffer`, `RhiImage`, `RhiDevice`).
 //!
 //! Enables `engine-render-core` (`RenderBuffer`, `RenderImage`, `SkyState`, `ExposureState`)
-//! and unit tests (`MockRhiDevice`) to allocate and manage GPU buffers/images without importing
-//! concrete backend types (`engine_rhi_vulkan::{GpuBuffer, GpuImage, VulkanDevice}`).
+//! to allocate and manage GPU buffers/images without importing concrete backend types
+//! (`engine_rhi_vulkan::{GpuBuffer, GpuImage, VulkanDevice}`).
 
 use crate::encoder::{DeviceCapabilities, ImmediateEncoder};
 use crate::handles::{BufferHandle, ImageHandle, ImageViewHandle};

@@ -45,7 +45,7 @@ fn assert_geometry_pool(metrics: &engine_runtime::RenderThreadMetrics) {
 
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
-fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> Result<()> {
+fn memory_telemetry_and_vsm_retry_recovery() -> Result<()> {
     use engine_render_core::{RenderOptions, ShadowMode};
     use engine_runtime::{MemoryClass, MemoryPressure};
     let run = packages::StudioRun {
@@ -56,7 +56,7 @@ fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> 
         },
         ..Default::default()
     };
-    let (mut engine, _, cel, cam) = load_afterlight_view(&run, 0.)?;
+    let (mut engine, scene, cel, cam) = load_afterlight_view(&run, 0.)?;
     let first = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, cel.phase)?;
     let base = first.metrics.gpu_memory;
     assert_eq!(base.frame_id, first.time.frame_id);
@@ -134,7 +134,9 @@ fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> 
         inventory.stats.usage(MemoryClass::Readback).bytes,
         readback.bytes
     );
-    Ok(())
+
+    // Phase 2: VSM retries only the overloaded view and recovers cleanly on the same [641, 359] scene.
+    shadows::check_vsm_retries_on(&mut engine, &scene, &cel, run.size)
 }
 
 fn inspect_streaming_under_pressure(

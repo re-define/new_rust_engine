@@ -1,16 +1,12 @@
 //! Compacted NV CLAS / Template arena slabs, scratch buffers, and deferred slab retirement.
 
-use super::{MAX_CLAS_BATCH, MAX_IDX_BYTES_PER_CLUSTER, MAX_TPL_BATCH};
+use super::{ClasKindSpec, MAX_IDX_BYTES_PER_CLUSTER, triangle_cluster_limits};
 use anyhow::{Context, Result};
-use engine_gpu_abi::{DAG_MAX_TRIANGLES, DAG_MAX_VERTICES};
 use engine_rhi::{BufferUsage, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation,
     VulkanDevice,
-    mega::{
-        ClusterBuildLimits, ClusterOp, ClusterOpMode, ClusterType, MoveObjectsInfo, Template,
-        TriangleClusterInfo,
-    },
+    mega::{ClusterBuildLimits, MOVE_OBJECTS_INFO_BYTES},
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -125,43 +121,13 @@ pub(super) struct ScratchBuffers {
 impl ScratchBuffers {
     pub(super) fn new(d: &Arc<VulkanDevice>, capacity: usize, is_template: bool) -> Result<Self> {
         let ext = d.mega_device().context("NV CLAS unavailable")?;
-        let max_batch = if is_template {
-            MAX_TPL_BATCH
-        } else {
-            MAX_CLAS_BATCH
-        };
-        let cap = capacity.clamp(128, max_batch);
-        let (op, ctype, info_stride, align, tag) = if is_template {
-            (
-                ClusterOp::BuildTriangleClusterTemplate,
-                ClusterType::TriangleClusterTemplate,
-                size_of::<Template>(),
-                ext.template_alignment,
-                "Tpl",
-            )
-        } else {
-            (
-                ClusterOp::BuildTriangleCluster,
-                ClusterType::TriangleCluster,
-                size_of::<TriangleClusterInfo>(),
-                ext.cluster_alignment,
-                "Clas",
-            )
-        };
-        let build_limits = ClusterBuildLimits::triangle_clusters(
-            op,
-            ClusterOpMode::ImplicitDestinations,
-            cap as u32,
-            [DAG_MAX_TRIANGLES, DAG_MAX_VERTICES],
-            [
-                cap as u32 * DAG_MAX_TRIANGLES,
-                cap as u32 * DAG_MAX_VERTICES,
-            ],
-            false,
-        );
+        let spec = ClasKindSpec::new(is_template, ext.cluster_alignment, ext.template_alignment);
+        let cap = capacity.clamp(128, spec.max_batch);
+        let tag = spec.tag;
+        let build_limits = triangle_cluster_limits(spec.op, cap as u32);
         let build_sizes = build_limits.build_sizes(d);
         let move_limits = ClusterBuildLimits::move_objects(
-            ctype,
+            spec.ctype,
             cap as u32,
             build_sizes.acceleration_structure_size,
             true,
@@ -193,7 +159,11 @@ impl ScratchBuffers {
                 16,
                 rw_as | BufferUsage::TRANSFER_DST,
             )?,
-            infos: gpu_buf(&format!("{tag}Infos"), (cap * info_stride) as u64, rw_as)?,
+            infos: gpu_buf(
+                &format!("{tag}Infos"),
+                (cap * spec.info_stride) as u64,
+                rw_as,
+            )?,
             target_slots: gpu_buf(
                 &format!("{tag}TargetSlots"),
                 (cap * 4) as u64,
@@ -208,13 +178,13 @@ impl ScratchBuffers {
             tmp_sizes: gpu_buf(&format!("{tag}TmpSizes"), (cap * 4) as u64, rw_as)?,
             move_srcs: gpu_buf(
                 &format!("{tag}MoveSrcs"),
-                (cap * size_of::<MoveObjectsInfo>()) as u64,
+                (cap * MOVE_OBJECTS_INFO_BYTES) as u64,
                 rw_as,
             )?,
             move_dsts: gpu_buf(&format!("{tag}MoveDsts"), (cap * 8) as u64, rw_as)?,
             implicit_tmp: gpu_buf(
                 &format!("{tag}ImplicitTmp"),
-                implicit_bytes + align,
+                implicit_bytes + spec.align,
                 BufferUsage::ACCELERATION_STRUCTURE_STORAGE | BufferUsage::STORAGE_BUFFER,
             )?,
             implicit_bytes,
@@ -247,7 +217,7 @@ impl ScratchBuffers {
 }
 
 #[derive(Default)]
-pub(super) struct CompactArena {
+pub(in crate::geometry_streaming) struct CompactArena {
     pub(super) slabs: Vec<ClasSlab>,
     active_slab: Option<usize>,
     next_slab_id: u32,
@@ -337,16 +307,18 @@ impl CompactArena {
     pub(super) fn retire_empty(&mut self, retire: u64, deferred: &DeferredDeletionQueue) {
         let active_id = self.active_slab.map(|i| self.slabs[i].id);
         let mut i = 0;
+        let mut removed = false;
         while i < self.slabs.len() {
             if self.slabs[i].live_refs == 0 && Some(self.slabs[i].id) != active_id {
                 let dead = self.slabs.swap_remove(i);
                 deferred.push(retire, dead);
-                if let Some(aid) = active_id {
-                    self.active_slab = self.slabs.iter().position(|s| s.id == aid);
-                }
+                removed = true;
             } else {
                 i += 1;
             }
+        }
+        if removed && let Some(aid) = active_id {
+            self.active_slab = self.slabs.iter().position(|s| s.id == aid);
         }
     }
 }

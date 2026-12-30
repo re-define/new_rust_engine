@@ -211,38 +211,18 @@ pub fn run_video_capture(
         let (mean_luma, dark_frac) = stats.record_frame(f, &outcome, st, &rgba);
 
         if let (Some(report), Some(cam)) = (&mut streaming, lens) {
-            let view = stream_report::View::rendered(&cam, outcome.rendered_view);
-            anyhow::ensure!(
-                outcome.metrics.frame_id == outcome.time.frame_id,
-                "readback frame mismatch"
-            );
-            let blocks = outcome.metrics.gpu_stream.static_blocks;
-            report.record(
-                outcome.time.frame_id,
+            record_video_stream_sample(
+                report,
                 &engine.world,
-                view,
-                Some(stream_report::VideoSample {
-                    index: f,
-                    pts_s: f64::from(f) / f64::from(fps),
-                    luma: mean_luma,
-                    dark_pct: dark_frac,
-                    overlap_rows: blocks.transition_rows,
-                    clipped: blocks.skipped_transitions,
-                }),
+                &cam,
+                &outcome,
+                (f, fps),
+                (mean_luma, dark_frac),
             )?;
         }
 
         recorder.push_rgba8_frame(&rgba)?;
-
-        // Save 7 representative keyframe PNGs across the tour for visual QA
-        if let Some(dir) = keyframes_dir {
-            let shot_step = (total_frames / 6).max(1);
-            if f.is_multiple_of(shot_step) || f + 1 == total_frames {
-                let img =
-                    image::RgbaImage::from_raw(width, height, rgba).expect("valid RGBA image");
-                img.save(dir.join(format!("shot_{:04}.png", f)))?;
-            }
-        }
+        save_keyframe_if_due(keyframes_dir, f, total_frames, size, rgba)?;
 
         if f.is_multiple_of(45) || f + 1 == total_frames {
             print_video_progress(f, total_frames, progress, &cel, &outcome, st);
@@ -269,6 +249,53 @@ pub fn run_video_capture(
         wall_s
     );
     stats.print_summary(total_frames);
+    Ok(())
+}
+
+fn record_video_stream_sample(
+    report: &mut stream_report::Report,
+    world: &engine_world::World,
+    cam: &engine_render_api::CameraSnapshot,
+    outcome: &FrameOutcome,
+    (frame, fps): (u32, u32),
+    (mean_luma, dark_frac): (f64, f64),
+) -> Result<()> {
+    let view = stream_report::View::rendered(cam, outcome.rendered_view);
+    anyhow::ensure!(
+        outcome.metrics.frame_id == outcome.time.frame_id,
+        "readback frame mismatch"
+    );
+    let blocks = outcome.metrics.gpu_stream.static_blocks;
+    report.record(
+        outcome.time.frame_id,
+        world,
+        view,
+        Some(stream_report::VideoSample {
+            index: frame,
+            pts_s: f64::from(frame) / f64::from(fps),
+            luma: mean_luma,
+            dark_pct: dark_frac,
+            overlap_rows: blocks.transition_rows,
+            clipped: blocks.skipped_transitions,
+        }),
+    )
+}
+
+/// Save 7 representative keyframe PNGs across the tour for visual QA.
+fn save_keyframe_if_due(
+    keyframes_dir: Option<&Path>,
+    frame: u32,
+    total_frames: u32,
+    [width, height]: [u32; 2],
+    rgba: Vec<u8>,
+) -> Result<()> {
+    if let Some(dir) = keyframes_dir {
+        let shot_step = (total_frames / 6).max(1);
+        if frame.is_multiple_of(shot_step) || frame + 1 == total_frames {
+            let img = image::RgbaImage::from_raw(width, height, rgba).expect("valid RGBA image");
+            img.save(dir.join(format!("shot_{:04}.png", frame)))?;
+        }
+    }
     Ok(())
 }
 

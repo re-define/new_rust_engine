@@ -151,6 +151,7 @@ pub mod prod {
         RadianceQueue       => "RadianceQueue";
         RadianceBrdf        => "RadianceBrdf";
         RadianceTiles       => "RadianceTiles";
+        RadianceHits        => "RadianceHits", async = true;
         NiagaraVfx          => "NiagaraVfx", async = true;
         RadianceRaw         => "RadianceRaw";
         RadianceFiltered    => "RadianceFiltered";
@@ -161,6 +162,7 @@ pub mod prod {
         IrradianceQueue     => "IrradianceQueue";
         FieldOffsets        => "FieldOffsets";
         IrradianceTiles     => "IrradianceTiles";
+        IrradianceHits      => "IrradianceHits", async = true;
         IrradianceRaw       => "IrradianceRaw";
         IrradianceFiltered  => "IrradianceFiltered";
         FieldRays           => "FieldRays";

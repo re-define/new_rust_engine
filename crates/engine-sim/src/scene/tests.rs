@@ -59,36 +59,7 @@ fn source_replacement_precedes_render_tile_extraction() -> Result<()> {
 }
 
 #[test]
-fn manifest_supports_both_2d_and_3d_external_chunk_coords() -> Result<()> {
-    let mut r = SceneRegistry::default();
-    let no_op: Build<()> = |_, _, _| Ok(());
-    r.register("vertical", no_op, |eye| eye)?;
-    let spec = serde_json::json!({
-        "version": 1, "title": "Vertical", "builder": "vertical", "npcs": 0,
-        "chunks": [
-            {"coord": [2, -3], "file": "cell_2_-3.wcell"},
-            {"coord": [2, 1, -3], "file": "cell_2_1_-3.wcell"}
-        ],
-        "camera": {"tour_seconds": 1, "fly_speed": 2, "fov_y_degrees": 60, "near": 0.1, "keys": [
-            {"t": 0, "eye": [0, 0, 1], "target": [0, 0, 0]},
-            {"t": 1, "eye": [1, 0, 1], "target": [1, 0, 0]}
-        ]}
-    });
-    let pkg = r.parse(&spec.to_string(), Path::new("vert/scene.json"))?;
-    assert_eq!(pkg.manifest.chunks[0].coord, [2, 0, -3]);
-    assert_eq!(pkg.manifest.chunks[1].coord, [2, 1, -3]);
-    // Duplicate 2D & equivalent 3D coord `[2, 0, -3]` must be rejected.
-    let mut dup = spec.clone();
-    dup["chunks"][1]["coord"] = serde_json::json!([2, 0, -3]);
-    assert!(
-        r.parse(&dup.to_string(), Path::new("vert/scene.json"))
-            .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn reject_invalid_manifests_before_creating_a_world() -> Result<()> {
+fn manifest_validates_chunk_coords_and_rejects_invalid_specs() -> Result<()> {
     let mut r = SceneRegistry::default();
     let no_op: Build<()> = |_, _, _| Ok(());
     r.register("example", no_op, |eye| eye)?;
@@ -96,6 +67,10 @@ fn reject_invalid_manifests_before_creating_a_world() -> Result<()> {
     let spec = serde_json::json!({
         "version":1,"title":"Test","builder":"example","npcs":0,
         "streaming":{"loading_range_m":50},
+        "chunks": [
+            {"coord": [2, -3], "file": "cell_2_-3.wcell"},
+            {"coord": [2, 1, -3], "file": "cell_2_1_-3.wcell"}
+        ],
         "camera":{"tour_seconds":1,"fly_speed":2,"fov_y_degrees":60,"near":0.1,"keys":[
             {"t":0,"eye":[0,0,1],"target":[0,0,0]},
             {"t":1,"eye":[1,0,1],"target":[1,0,0]}]}
@@ -104,6 +79,8 @@ fn reject_invalid_manifests_before_creating_a_world() -> Result<()> {
     let mut p = parse(&spec)?;
     assert_eq!(p.directory(), Path::new("test"));
     assert_eq!(p.manifest.streaming.loading_range_m, 50.0);
+    assert_eq!(p.manifest.chunks[0].coord, [2, 0, -3]);
+    assert_eq!(p.manifest.chunks[1].coord, [2, 1, -3]);
     assert_eq!(p.sample_camera(0.5).0, DVec3::new(0.5, 0.0, 1.0));
     let mut override_path = spec["camera"].clone();
     override_path["fly_speed"] = 16.into();
@@ -120,6 +97,7 @@ fn reject_invalid_manifests_before_creating_a_world() -> Result<()> {
         ("/version", serde_json::json!(2)),
         ("/streaming", serde_json::json!({"max_spawns_per_frame":0})),
         ("/streaming/loading_range_m", serde_json::json!(4000)),
+        ("/chunks/1/coord", serde_json::json!([2, 0, -3])),
         ("/camera/keys/1/t", serde_json::json!(0)),
         ("/camera/tour_seconds", serde_json::json!(0)),
         ("/camera/keys/1/target", serde_json::json!([1, 0, 1])),

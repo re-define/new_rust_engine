@@ -110,7 +110,7 @@ void skinVertexDual<let BIN : uint>(
     // Systematic RVT Height/Displacement vertex offset (traditional indexed meshes only;
     // Nanite-tessellated NDAG meshes keep base vertices undisplaced for UE6's 2-iteration inverse solver!).
     uint mflags = mat.extra_slots.w;
-    if (!is_dag_tri && !skip_rvt_vert_disp
+    if (BIN != SHADING_PBR && !is_dag_tri && !skip_rvt_vert_disp
         && (mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
             == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
     {
@@ -119,7 +119,7 @@ void skinVertexDual<let BIN : uint>(
         float inv_s = rcp(max(maxAxisScale(inst_model), 1e-4));
         lp += ln * (dh * inv_s);
         plp += prev_ln * (dh * inv_s);
-    } else if (!skip_rvt_vert_disp
+    } else if (BIN != SHADING_PBR && !skip_rvt_vert_disp
                && (mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE | MAT_FLAG_RVT_WRITER))
                    == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE)
                && v.uv.y > 0.05)
@@ -309,9 +309,14 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         ddx_wp = tb[0] * world_per_px;
         ddy_wp = tb[1] * world_per_px;
 
-        float3 c_trans = float3(curr_model[0][3], curr_model[1][3], curr_model[2][3]);
-        float3 unskinned_local = mul(world_to_local, world_pos - c_trans);
-        previous_position = mul(prev_model, float4(unskinned_local, 1.0)).xyz;
+        bool static_brick = !instHasPrevModel(inst) && inst.skin_offset == 0xffffffffu && part_slot == ASSEMBLY_PART_NONE;
+        if (static_brick) {
+            previous_position = world_pos;
+        } else {
+            float3 c_trans = float3(curr_model[0][3], curr_model[1][3], curr_model[2][3]);
+            float3 unskinned_local = mul(world_to_local, world_pos - c_trans);
+            previous_position = mul(prev_model, float4(unskinned_local, 1.0)).xyz;
+        }
     } else {
         VertexData* raw_verts;
         uint64_t skin_verts_bda;
@@ -341,7 +346,7 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         VertexData v2 = raw_verts[i2];
 
         bool is_dag_tri = (kind == VIS_KIND_DAG_TRI);
-        bool is_tess_dag = is_dag_tri && materialWantsTessellation(mat);
+        bool is_tess_dag = (BIN != SHADING_PBR) && is_dag_tri && materialWantsTessellation(mat);
         float dt_s = (BIN == SHADING_WATER && vf.world_surface_bda != 0)
             ? ((GpuWorldSurfaceParams*)vf.world_surface_bda)->weather_and_globals.w
             : 0.0;
@@ -372,8 +377,11 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
             float3 cam_local = mul(inv_m, -t_rel);
             tess_local_hit = mul(inv_m, world_pos - t_rel);
 
-            float4 hit_x = mul(cam.inv_view_proj, float4(pixel_ndc + float2(2.0 * inv_screen.x, 0.0), rev_z_depth, 1.0));
-            float4 hit_y = mul(cam.inv_view_proj, float4(pixel_ndc + float2(0.0, 2.0 * inv_screen.y), rev_z_depth, 1.0));
+            // `hit_x` and `hit_y` differ from `hit` only by one NDC column step (2 FMA adds vs 2 4x4 matmuls!).
+            float4 ivp_col0 = float4(cam.inv_view_proj[0][0], cam.inv_view_proj[1][0], cam.inv_view_proj[2][0], cam.inv_view_proj[3][0]);
+            float4 ivp_col1 = float4(cam.inv_view_proj[0][1], cam.inv_view_proj[1][1], cam.inv_view_proj[2][1], cam.inv_view_proj[3][1]);
+            float4 hit_x = hit + ivp_col0 * (2.0 * inv_screen.x);
+            float4 hit_y = hit + ivp_col1 * (2.0 * inv_screen.y);
             float3 pos_local_x = mul(inv_m, hit_x.xyz / max(abs(hit_x.w), 1e-6) - t_rel);
             float3 pos_local_y = mul(inv_m, hit_y.xyz / max(abs(hit_y.w), 1e-6) - t_rel);
 
@@ -409,18 +417,25 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
             );
         }
 
-        // Interpolate the change in pose, not a second absolute position.
-        // For Nanite-tessellated geometry, project the exact displaced local hit point
-        // through `inst_prev_model` (plus any skinning delta) for crisp zero-jitter TAA velocity!
-        float3 cur_local = lp0 * b.lambda.x + lp1 * b.lambda.y + lp2 * b.lambda.z;
-        float3 prev_local = plp0 * b.lambda.x + plp1 * b.lambda.y + plp2 * b.lambda.z;
-        if (is_tess_dag) {
-            float3 skin_delta = prev_local - cur_local;
-            previous_position = mul(inst_prev_model, float4(tess_local_hit + skin_delta, 1.0)).xyz;
+        // Static world geometry (`!prev_model && !skinned && !assembly && !animated_water`)
+        // has zero local displacement -> `previous_position == world_pos` directly (skips 2 mat4 muls!).
+        bool is_static_tri = !instHasPrevModel(inst)
+            && inst.skin_offset == 0xffffffffu
+            && part_slot == ASSEMBLY_PART_NONE
+            && !(BIN == SHADING_WATER && !is_dag_tri && mat.custom_vec1.w > 0.0);
+        if (is_static_tri) {
+            previous_position = world_pos;
         } else {
-            float3 displacement = mul(inst_prev_model, float4(prev_local, 1.0)).xyz
-                                - mul(inst_model, float4(cur_local, 1.0)).xyz;
-            previous_position = world_pos + displacement;
+            float3 cur_local = lp0 * b.lambda.x + lp1 * b.lambda.y + lp2 * b.lambda.z;
+            float3 prev_local = plp0 * b.lambda.x + plp1 * b.lambda.y + plp2 * b.lambda.z;
+            if (is_tess_dag) {
+                float3 skin_delta = prev_local - cur_local;
+                previous_position = mul(inst_prev_model, float4(tess_local_hit + skin_delta, 1.0)).xyz;
+            } else {
+                float3 displacement = mul(inst_prev_model, float4(prev_local, 1.0)).xyz
+                                    - mul(inst_model, float4(cur_local, 1.0)).xyz;
+                previous_position = world_pos + displacement;
+            }
         }
 
         if ((BIN == MATERIAL_PBR_EXTENDED || BIN == SHADING_TOON)

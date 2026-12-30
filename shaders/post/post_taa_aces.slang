@@ -23,11 +23,46 @@ struct PostPush {
 
 [[vk::push_constant]] ConstantBuffer<PostPush> pc;
 
-// Keep the lighting sample and its GBuffer reflectance at the same jitter
-// phase. A resolved color divided by a jittered albedo flickers at boundaries.
-float3 gradePenumbra(float3 hdr, uint2 pixel) {
+struct PenumbraParams {
+    float3 penColor;
+    float  invLightRange;
+    float3 shdColor;
+    float  center;
+    float  areaSize;
+    float  penLo;
+    float  shdLo;
+    float  shdHi;
+    float  satK;
+    float  penK;
+    float  shdK;
+    float  deepK;
+};
+
+PenumbraParams loadPenumbraParams() {
     GpuStylizedParams sty = *(GpuStylizedParams*)pc.stylized_bda;
     float strength = sty.penumbra_params.x;
+    float center = sty.penumbra_params.y;
+    float areaSize = max(sty.penumbra_params.z, 0.02);
+    float areaSoft = saturate(sty.penumbra_params.w);
+    PenumbraParams p;
+    p.penColor = sty.penumbra_color_range.rgb;
+    p.invLightRange = rcp(max(sty.penumbra_color_range.w, 0.08));
+    p.shdColor = sty.shadow_tint_sky.rgb;
+    p.center = center;
+    p.areaSize = areaSize;
+    p.penLo = areaSize * (1.0 - areaSoft);
+    p.shdLo = max(center - areaSize * 0.65, 0.0);
+    p.shdHi = center + areaSize * 0.45;
+    p.satK = min(strength, 2.8) * 0.48;
+    p.penK = strength * 0.38;
+    p.shdK = min(strength, 2.2) * 0.44;
+    p.deepK = saturate(strength * 0.45);
+    return p;
+}
+
+// Keep the lighting sample and its GBuffer reflectance at the same jitter
+// phase. A resolved color divided by a jittered albedo flickers at boundaries.
+float3 gradePenumbra(float3 hdr, uint2 pixel, PenumbraParams p) {
     float3 gAlbedo;
     uint gModel;
     float gMetal;
@@ -37,30 +72,26 @@ float3 gradePenumbra(float3 hdr, uint2 pixel) {
     }
     float lumHdr = dot(hdr, float3(0.2126, 0.7152, 0.0722));
     float lumAlb = max(dot(gAlbedo, float3(0.2126, 0.7152, 0.0722)), 0.05);
-    float lightRange = max(sty.penumbra_color_range.w, 0.08);
-    float lightVal = saturate((lumHdr / lumAlb) / lightRange);
+    float lightVal = saturate((lumHdr / lumAlb) * p.invLightRange);
 
-    float center = sty.penumbra_params.y;
-    float areaSize = max(sty.penumbra_params.z, 0.02);
-    float areaSoft = saturate(sty.penumbra_params.w);
-    float dist = abs(lightVal - center);
-    float penMask = 1.0 - smoothstep(areaSize * (1.0 - areaSoft), areaSize, dist);
-    float shadowMask = 1.0 - smoothstep(max(center - areaSize * 0.65, 0.0), center + areaSize * 0.45, lightVal);
+    float dist = abs(lightVal - p.center);
+    float penMask = 1.0 - smoothstep(p.penLo, p.areaSize, dist);
+    float shadowMask = 1.0 - smoothstep(p.shdLo, p.shdHi, lightVal);
 
     // Boost local color saturation in the penumbra zone + rich cool shadow value/hue separation
     float3 gray = float3(lumHdr);
-    float satBoost = 1.0 + penMask * min(strength, 2.8) * 0.48 + shadowMask * 0.18;
+    float satBoost = 1.0 + penMask * p.satK + shadowMask * 0.18;
     float3 vivid = max(lerp(gray, hdr, satBoost), 0.0);
-    float3 penTint = lerp(float3(1.0), sty.penumbra_color_range.rgb, saturate(penMask * strength * 0.38));
-    float3 shdTint = lerp(float3(1.0), sty.shadow_tint_sky.rgb, saturate(shadowMask * min(strength, 2.2) * 0.44));
-    float shadowDeepen = lerp(1.0, 0.72, shadowMask * saturate(strength * 0.45));
+    float3 penTint = lerp(float3(1.0), p.penColor, saturate(penMask * p.penK));
+    float3 shdTint = lerp(float3(1.0), p.shdColor, saturate(shadowMask * p.shdK));
+    float shadowDeepen = lerp(1.0, 0.72, shadowMask * p.deepK);
     return vivid * penTint * shdTint * shadowDeepen;
 }
 
-float4 loadCurrent(uint2 pixel) {
+float4 loadCurrent(uint2 pixel, bool hasStylized, PenumbraParams pen) {
     float4 tap = gTextures[pc.hdr_slot].Load(int3(pixel, 0));
-    if (pc.stylized_bda != 0 && tap.a >= 0.5)
-        tap.rgb = gradePenumbra(tap.rgb, pixel);
+    if (hasStylized && tap.a >= 0.5)
+        tap.rgb = gradePenumbra(tap.rgb, pixel, pen);
     return tap;
 }
 
@@ -162,10 +193,14 @@ void cs_taa(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid 
         return;
     }
 
+    bool hasStylized = (pc.stylized_bda != 0);
+    PenumbraParams pen = (PenumbraParams)0;
+    if (hasStylized) pen = loadPenumbraParams();
+
     bool doTaa = (pc.enable_taa != 0u) && ((cam.camera_flags & CAMERA_FLAG_RESET_DISPLAY) == 0u);
     if (!doTaa) {
         if (tid.x >= pc.width || tid.y >= pc.height) return;
-        float4 curSample = loadCurrent(tid.xy);
+        float4 curSample = loadCurrent(tid.xy, hasStylized, pen);
         DisplayHistory empty = (DisplayHistory)0;
         gStorageImages[pc.out_history_slot][tid.xy] = float4(max(curSample.rgb, 0.0), packDisplayHistory(curSample.a < 0.5, empty));
         return;
@@ -178,7 +213,7 @@ void cs_taa(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid 
         uint ly = i / 10u;
         uint lx = i - ly * 10u;
         int2 q = clamp(tileOrigin + int2(lx, ly), int2(0, 0), maxPx);
-        float4 tap = loadCurrent(uint2(q));
+        float4 tap = loadCurrent(uint2(q), hasStylized, pen);
         sPostTile[i] = float4(linearToGCS(tap.rgb), tap.a);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -194,13 +229,13 @@ void cs_taa(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid 
 
     float2 vel;
     if (isSky) {
-        // Analytic Sky Camera-Rotation Motion Vector (reprojects infinite sky ray via prev_view_proj!)
+        // Analytic Sky Camera-Rotation Motion Vector using orthonormal view unprojection
+        // (`curNdc = ndc + jitter`, skipping `inv_view_proj`, `normalize`, and `view_proj` mat4s).
         float2 ndc = uv * 2.0 - 1.0;
-        float4 farW = mul(cam.inv_view_proj, float4(ndc, 0.001, 1.0));
-        float3 viewDir = normalize(farW.xyz / max(abs(farW.w), 1e-5));
-        float4 curClip = mul(cam.view_proj, float4(viewDir, 0.0));
-        float4 prevClip = mul(cam.prev_view_proj, float4(viewDir, 0.0));
-        float2 curNdc = curClip.xy / max(abs(curClip.w), 1e-5) + cam.jitter_and_flags.xy;
+        float2 curNdc = ndc + cam.jitter_and_flags.xy;
+        float3 viewRay = float3(curNdc / float2(cam.proj[0][0], cam.proj[1][1]), -1.0);
+        float3 worldRay = mul(transpose((float3x3)cam.view), viewRay);
+        float4 prevClip = mul(cam.prev_view_proj, float4(worldRay, 0.0));
         float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-5);
         vel = prevClip.w > 0 ? (curNdc - prevNdc) * 0.5 : float2(2.0);
     } else {
@@ -236,14 +271,18 @@ void cs_taa(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid 
 
         // A subpixel line can miss the entire neighborhood during one
         // Halton phase. Decay a local contrast bound across those misses.
-        DisplayHistory prior = unpackDisplayHistory(gTextures[pc.history_slot].Load(int3(tid.xy, 0)).a);
+        float4 histCenter = gTextures[pc.history_slot].Load(int3(tid.xy, 0));
+        DisplayHistory prior = unpackDisplayHistory(histCenter.a);
         float previousRange = prior.contrast;
         float stillness = skyOnly ? 0.0 : 1.0 - smoothstep(0.03, 0.4, speed);
         next.contrast = max(edgeContrast, 0.716 * previousRange) * stillness;
         float slack = saturate(previousRange - edgeContrast) * (0.74 * stillness);
         cmin -= slack;
         cmax += slack;
-        float3 hist = sampleHistoryCatmullRom(pc.history_slot, prevUv, texSize);
+        // Zero motion puts Catmull-Rom at the exact texel center (`w1 = 1`, other taps 0).
+        float3 hist = all(vel == 0.0)
+            ? max(histCenter.rgb, 0.0)
+            : sampleHistoryCatmullRom(pc.history_slot, prevUv, texSize);
         float3 histGcs = linearToGCS(hist);
         float3 clampedHist = clamp(histGcs, cmin, cmax);
 
@@ -262,7 +301,7 @@ void cs_taa(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid 
         clampedHist = lerp(clampedHist, histGcs, max(keep, coverage));
         resolvedHdr = gcsToLinear(lerp(clampedHist, f.current, alpha));
     } else {
-        resolvedHdr = max(loadCurrent(tid.xy).rgb, 0.0);
+        resolvedHdr = max(loadCurrent(tid.xy, hasStylized, pen).rgb, 0.0);
     }
 
     // Tonemapping distinguishes sky from geometry at alpha 0.5.
@@ -276,30 +315,40 @@ void cs_taa(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid 
 [numthreads(8, 8, 1)]
 void cs_tonemap(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+    bool nativeHistory = pc.enable_taa != 2u;
 
-    // Cooperatively load 10x10 post-TAA HDR tile for 5-tap CAS (100 loads/WG vs 320 unshared!).
-    int2 maxPx = int2(int(pc.width) - 1, int(pc.height) - 1);
-    int2 tileOrigin = int2(gid.xy * 8u) - int2(1, 1);
-    for (uint i = lane; i < 100u; i += 64u) {
-        uint ly = i / 10u;
-        uint lx = i - ly * 10u;
-        int2 q = clamp(tileOrigin + int2(lx, ly), int2(0, 0), maxPx);
-        float4 s = gTextures[pc.hdr_slot].Load(int3(q, 0));
-        sPostTile[i] = float4(max(s.rgb, 0.0), s.a);
+    // Workgroup-uniform guard: spatial / external reconstruction skips CAS, so avoid
+    // populating the 10x10 LDS tile and barrier entirely when `nativeHistory == false`.
+    if (nativeHistory) {
+        int2 maxPx = int2(int(pc.width) - 1, int(pc.height) - 1);
+        int2 tileOrigin = int2(gid.xy * 8u) - int2(1, 1);
+        for (uint i = lane; i < 100u; i += 64u) {
+            uint ly = i / 10u;
+            uint lx = i - ly * 10u;
+            int2 q = clamp(tileOrigin + int2(lx, ly), int2(0, 0), maxPx);
+            float4 s = gTextures[pc.hdr_slot].Load(int3(q, 0));
+            sPostTile[i] = float4(max(s.rgb, 0.0), s.a);
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
-    GroupMemoryBarrierWithGroupSync();
 
     if (tid.x >= pc.width || tid.y >= pc.height) return;
 
     uint cIdx = (gtid.y + 1u) * 10u + (gtid.x + 1u);
-    float4 postSample = sPostTile[cIdx];
+    float4 postSample;
+    if (nativeHistory) {
+        postSample = sPostTile[cIdx];
+    } else {
+        float4 s = gTextures[pc.hdr_slot].Load(int3(tid.xy, 0));
+        postSample = float4(max(s.rgb, 0.0), s.a);
+    }
     float3 resolvedHdr = postSample.rgb;
-    bool nativeHistory = pc.enable_taa != 2u;
 
     float2 texSize = float2(pc.width, pc.height);
     float2 uv = (float2(tid.xy) + 0.5) / texSize;
 
     float ev = resolvedExposureEv(cam, pc.exposure_bda);
+    float expScale = exp2(clamp(ev, -32.0, 32.0));
 
     // True Post-TAA Contrast Adaptive Sharpening from LDS tile: exposure-normalized contrast +
     // clamped to local `[nbMin, nbMax]` to eliminate dark/bright ringing halos!
@@ -313,7 +362,7 @@ void cs_tonemap(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 g
         float3 nbMax = max(resolvedHdr, max(max(nN, nS), max(nE, nW)));
         float3 avgNb = 0.25 * (nN + nS + nE + nW);
         float3 hiPass = resolvedHdr - avgNb;
-        float invExp = rcp(max(exposeScene(float3(1.0), ev).r, 1e-4));
+        float invExp = rcp(max(expScale, 1e-4));
         float contrast = length(hiPass) / (length(resolvedHdr) + 0.25 * invExp);
         float sharpenAmt = 0.18 * saturate(1.0 - contrast * 1.8);
         sharpHdr = clamp(resolvedHdr + hiPass * sharpenAmt, nbMin, nbMax);
@@ -327,12 +376,12 @@ void cs_tonemap(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 g
         bool isSky;
         if (nativeHistory) isSky = postSample.a < 0.5;
         else isSky = gTextures[pc.guide_slot].Load(int3(rpx, 0)).w < -0.5;
-        if (!isSky) sharpHdr = gradePenumbra(sharpHdr, rpx);
+        if (!isSky) sharpHdr = gradePenumbra(sharpHdr, rpx, loadPenumbraParams());
     }
 
     // Post-TAA 6-Level Dual-Kawase HDR Bloom Pyramid + 64-Bin Log-Luminance Histogram Auto-Exposure!
     float3 bloom = gTextures[pc.bloom_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
-    float3 mapped = acesFilmic(exposeScene(sharpHdr + bloom * 0.065, ev));
+    float3 mapped = acesFilmic(finiteScene(sharpHdr + bloom * 0.065) * expScale);
     float3 srgb = linearToSrgb(mapped);
     gStorageImages[pc.out_ldr_slot][tid.xy] = float4(srgb, 1.0);
 }

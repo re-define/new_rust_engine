@@ -7,8 +7,9 @@ use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DispatchSize,
     DispatchSize::Groups,
-    GpuSystemGraph, LightingCacheFrame, RdgBufferUsage as Access, RdgImageAccess as Image,
-    RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem, SurfaceMode,
+    GpuSystemGraph, LightingCacheFrame, RdgBufferId, RdgBufferUsage as Access,
+    RdgImageAccess as Image, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
+    SurfaceMode,
     layout::draw_flags::{
         WC_BOUNCES, WC_CAPACITY, WC_HEADER_BYTES, WC_PROBE_STEPS, WC_SLOT_BITS, WC_TILE,
     },
@@ -64,6 +65,8 @@ engine_render_core::assert_push_abi!(WorldUpdate =>
     crate::pipelines::shaders::WC_PLACE_COMP_PUSH_BYTES,
     crate::pipelines::shaders::WC_DIRECT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::WC_PLACE_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::WC_FIXED_PLACE_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::WC_NO_VM_PLACE_RT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::WC_DIRECT_RT_COMP_PUSH_BYTES,
 );
 
@@ -135,6 +138,68 @@ fn prepare(
     Ok(work)
 }
 
+struct CachePassIo {
+    images: Vec<Image>,
+    buffers: Vec<(RdgBufferId, Access)>,
+}
+
+fn bind_trace(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    bb: &mut RenderBlackboard,
+    work: &mut Work,
+    pipes: &crate::pipelines::WorldCachePipelines,
+    io: &mut CachePassIo,
+) -> Result<(&'static str, engine_rhi::PipelineHandle, DispatchSize)> {
+    use Access::{
+        ComputeStorageRead as Read, ComputeStorageReadWrite as Both, ComputeStorageWrite as Write,
+    };
+    let scene = &env.gpu_scene;
+    let t = &scene.viewport.targets;
+    let f = env.frame_buffers();
+    let ray = work.push.tlas != 0;
+    work.push.exitance = bb.read_exitance(&mut io.buffers)?;
+    io.buffers
+        .extend([(work.vertices.id, Write), (work.sums.id, Both)]);
+    if ray {
+        let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
+        io.images
+            .push(Image::all(sky.prefilter, RdgUsage::ShaderSampledRead));
+    }
+    for b in [&t.vis64_buf, &t.surface_buf] {
+        io.buffers.push((rdg.track_buffer(b.handle), Read));
+    }
+    if !ray {
+        io.buffers
+            .push((rdg.track_buffer(f.vis_frame_buf.handle), Read));
+        io.buffers.push((
+            rdg.track_buffer(scene.world.material_table_buf.handle),
+            Read,
+        ));
+    }
+    for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
+        io.images.push(Image::all(i, RdgUsage::ShaderSampledRead));
+    }
+    let place_pipe = if !ray {
+        pipes.wc_place
+    } else if scene.world.rays.fixed_opaque_surfaces() {
+        pipes.wc_fixed_place_rt
+    } else if !scene.world.rays.has_interpreted_materials() {
+        pipes.wc_no_vm_place_rt
+    } else {
+        pipes.wc_place_rt
+    };
+    Ok((
+        "TraceWorldCache",
+        place_pipe,
+        Groups([
+            t.width.div_ceil(8 * WC_TILE),
+            t.height.div_ceil(8 * WC_TILE),
+            1,
+        ]),
+    ))
+}
+
 impl RenderSystem for LightingCache {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.has_demand::<engine_render_core::demand::WorldRadianceCacheDemand>()
@@ -151,99 +216,71 @@ impl RenderSystem for LightingCache {
             ComputeStorageWrite as Write,
         };
         use LightingCache::*;
-        let Work {
-            cache,
-            vertices,
-            sums,
-            mut push,
-        } = if matches!(self, Prepare) {
+        let mut work = if matches!(self, Prepare) {
             prepare(env, rdg, bb)?
         } else {
             *bb.require_slot::<Work>()?
         };
-        let scene = &env.gpu_scene;
-        let t = &scene.viewport.targets;
+        let t = &env.gpu_scene.viewport.targets;
         let f = env.frame_buffers();
         let p = crate::pipelines::WorldCachePipelines::get(env)?;
-        let mut buffers = vec![(
-            cache.id,
-            if matches!(self, Propagate) {
-                Read
-            } else {
-                Both
-            },
-        )];
-        buffers.push((rdg.track_buffer(f.camera_buf.handle), Read));
-        let mut images = Vec::new();
-        let ray = matches!(self, Trace | Direct) && push.tlas != 0;
+        let mut io = CachePassIo {
+            images: Vec::new(),
+            buffers: vec![
+                (
+                    work.cache.id,
+                    if matches!(self, Propagate) {
+                        Read
+                    } else {
+                        Both
+                    },
+                ),
+                (rdg.track_buffer(f.camera_buf.handle), Read),
+            ],
+        };
+        let ray = matches!(self, Trace | Direct) && work.push.tlas != 0;
         if matches!(self, Trace) && !ray && env.config.options.rays.screen_first(false) {
-            buffers.push((rdg.track_buffer(t.hiz_pyramid_buf.handle), Read));
+            io.buffers
+                .push((rdg.track_buffer(t.hiz_pyramid_buf.handle), Read));
         }
         if ray {
-            env.secondary_reads(rdg, &mut buffers);
+            env.secondary_reads(rdg, &mut io.buffers);
         } else if matches!(self, Retire | Trace | Propagate) {
-            buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
+            io.buffers
+                .push((rdg.track_buffer(f.world_light_grid.handle), Read));
         }
         if matches!(self, Retire | Trace | Propagate | Publish) || (matches!(self, Direct) && ray) {
-            buffers.push((
+            io.buffers.push((
                 rdg.track_buffer(f.feedback_buf.handle),
                 Access::ComputeAtomicOverlap,
             ));
         }
-        let count = push.paths * WC_BOUNCES;
+        let count = work.push.paths * WC_BOUNCES;
         let hits = Groups(dispatch_64(count));
         let (name, pipeline, size) = match self {
             Prepare => {
-                push.exposure = env.read_exposure(rdg, &mut buffers)?;
-                buffers.push((sums.id, Write));
+                work.push.exposure = env.read_exposure(rdg, &mut io.buffers)?;
+                io.buffers.push((work.sums.id, Write));
                 ("PrepareWorldCache", p.wc_begin, Groups([1; 3]))
             }
             Retire => {
-                buffers.push((sums.id, Both));
+                io.buffers.push((work.sums.id, Both));
                 (
                     "RetireWorldCache",
                     p.wc_retire,
-                    DispatchSize::indirect(sums.id),
+                    DispatchSize::indirect(work.sums.id),
                 )
             }
             Defrag => ("DefragWorldCache", p.wc_defrag, Groups([1; 3])),
-            Trace => {
-                push.exitance = bb.read_exitance(&mut buffers)?;
-                buffers.extend([(vertices.id, Write), (sums.id, Both)]);
-                if ray {
-                    let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
-                    images.push(Image::all(sky.prefilter, RdgUsage::ShaderSampledRead));
-                }
-                for b in [&t.vis64_buf, &t.surface_buf] {
-                    buffers.push((rdg.track_buffer(b.handle), Read));
-                }
-                if !ray {
-                    buffers.push((rdg.track_buffer(f.vis_frame_buf.handle), Read));
-                    buffers.push((
-                        rdg.track_buffer(scene.world.material_table_buf.handle),
-                        Read,
-                    ));
-                }
-                for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
-                    images.push(Image::all(i, RdgUsage::ShaderSampledRead));
-                }
-                (
-                    "TraceWorldCache",
-                    if ray { p.wc_place_rt } else { p.wc_place },
-                    Groups([
-                        t.width.div_ceil(8 * WC_TILE),
-                        t.height.div_ceil(8 * WC_TILE),
-                        1,
-                    ]),
-                )
-            }
+            Trace => bind_trace(env, rdg, bb, &mut work, &p, &mut io)?,
             Direct => {
                 if ray {
-                    env.read_clouds(bb, &mut images);
-                    buffers.push((rdg.track_buffer(f.atmosphere_buf.handle), Read));
-                    buffers.push(crate::sky_sh_read(env, rdg, bb)?);
+                    env.read_clouds(bb, &mut io.images);
+                    io.buffers
+                        .push((rdg.track_buffer(f.atmosphere_buf.handle), Read));
+                    io.buffers.push(crate::sky_sh_read(env, rdg, bb)?);
                 }
-                buffers.push((vertices.id, Both));
+                io.buffers.push((work.vertices.id, Both));
                 (
                     "DirectWorldCache",
                     if ray { p.wc_direct_rt } else { p.wc_direct },
@@ -251,13 +288,14 @@ impl RenderSystem for LightingCache {
                 )
             }
             Propagate => {
-                buffers.extend([(vertices.id, Read), (sums.id, Both)]);
+                io.buffers
+                    .extend([(work.vertices.id, Read), (work.sums.id, Both)]);
                 ("PropagateWorldCache", p.wc_propagate, hits)
             }
             Publish => {
-                buffers.push((sums.id, Read));
-                rdg.mark_external_buffer_output(cache.id);
-                bb.insert_slot::<LightingCacheFrame>(LightingCacheFrame { cache });
+                io.buffers.push((work.sums.id, Read));
+                rdg.mark_external_buffer_output(work.cache.id);
+                bb.insert_slot::<LightingCacheFrame>(LightingCacheFrame { cache: work.cache });
                 (
                     "PublishWorldCache",
                     p.wc_resolve,
@@ -265,7 +303,7 @@ impl RenderSystem for LightingCache {
                 )
             }
         };
-        let cmd = size.command(pipeline, &push, ray);
+        let cmd = size.command(pipeline, &work.push, ray);
         let queue = if matches!(self, Prepare | Retire | Defrag | Propagate | Publish)
             || (matches!(self, Direct) && !ray)
         {
@@ -273,7 +311,7 @@ impl RenderSystem for LightingCache {
         } else {
             RdgQueue::Graphics
         };
-        rdg.add_system(name, queue, images, buffers, cmd, false);
+        rdg.add_system(name, queue, io.images, io.buffers, cmd, false);
         Ok(())
     }
 }

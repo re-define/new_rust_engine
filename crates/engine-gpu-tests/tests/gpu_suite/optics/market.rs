@@ -71,19 +71,41 @@ fn check(name: &str, pixels: &[Pixel]) -> f64 {
 #[test]
 #[ignore = "requires Vulkan NV clusters and Afterlight assets"]
 fn stationary_wet_paving_under_moving_crowd() -> Result<()> {
-    check_neon_floor(Scenario::Fixed)
-}
-
-#[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn wet_paving_keeps_independent_histories_during_provider_changes() -> Result<()> {
-    check_neon_floor(Scenario::Reflection)
-}
-
-#[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn stationary_wet_paving_with_interactive_clock_and_async_streaming() -> Result<()> {
-    check_neon_floor(Scenario::Interactive)
+    let mut scene = packages::afterlight()?;
+    scene.set_camera(serde_json::from_slice(&std::fs::read(
+        scene.directory().join("cameras/neon-floor.json"),
+    )?)?)?;
+    let run = packages::StudioRun {
+        size: EXTENT,
+        npcs: 48,
+        hour: Some(20.65),
+        render: RenderOptions {
+            particles: ParticleMode::Off,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (mut engine, mut clock) = run.load_offscreen(&scene)?;
+    engine.synchronous_streaming = true;
+    engine.studio.use_scene_camera = true;
+    let view = scene.sample_camera(0.);
+    let (_, settled, _) = settle_view(&mut engine, &mut clock, &scene, view, EXTENT, false)?;
+    assert!(settled, "streaming must settle before measuring lighting");
+    let mut runner = MarketRunner {
+        engine,
+        clock,
+        scene,
+        view,
+        interactive: false,
+        fixed: FrameInput::offline(60)?,
+        previous: None,
+    };
+    // Run Fixed (plus ray mode switches), Interactive (async streaming), then
+    // Reflection resampling (plus provider transition checks) on one settled view.
+    for scenario in [Scenario::Fixed, Scenario::Interactive, Scenario::Reflection] {
+        runner.run_scenario(scenario)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -137,6 +159,89 @@ impl MarketRunner {
         );
         self.engine
             .step_frame(cam, input, readback, None, cel.phase)
+    }
+
+    fn run_scenario(&mut self, scenario: Scenario) -> Result<()> {
+        let resample = scenario == Scenario::Reflection;
+        let interactive = scenario == Scenario::Interactive;
+        self.interactive = interactive;
+        self.previous = None;
+        self.engine.synchronous_streaming = !interactive;
+        self.engine.render_config.options.reflection_resampling = resample;
+        let mut regions = [
+            region(|x, y| (x - 784).abs() <= 38 && (y - 416).abs() <= 31),
+            strip(731, 334, 709, 517, 14),
+            strip(1161, 214, 1056, 356, 13),
+            region(|x, y| (x - 815).abs() <= 15 && (y - 483).abs() <= 12),
+            // Test a short segment with a rough receiver. Its contrast can
+            // disappear even as the full strip remains bright and stable.
+            strip(737, 340, 732, 367, 7),
+            strip(714, 340, 709, 367, 7),
+            strip(760, 340, 755, 367, 7),
+        ];
+        let mut totals = [[0u64; 4]; 3];
+        const PRE: u32 = 48;
+        let mut measured = std::time::Instant::now();
+        for i in 0..PRE + FRAMES {
+            if i == PRE {
+                measured = std::time::Instant::now();
+            }
+            let frame = self.draw(i, i == 0, i >= PRE)?;
+            if i >= PRE {
+                let stats = frame.metrics.gpu_stream;
+                for (total, counters) in totals.iter_mut().zip([
+                    stats.direct_history,
+                    stats.gather_history,
+                    stats.reflection_resampling,
+                ]) {
+                    for (sum, n) in total.iter_mut().zip(counters) {
+                        *sum += u64::from(n);
+                    }
+                }
+                let rgba = frame.rgba8.expect("requested a frame readback");
+                for p in regions.iter_mut().flatten() {
+                    p.record(&rgba, i - PRE);
+                }
+            }
+        }
+        self.engine.flush_gpu()?;
+        if interactive {
+            eprintln!(
+                "neon-floor interactive {FRAMES} readbacks in {:.3}s",
+                measured.elapsed().as_secs_f64()
+            );
+        }
+        let background = check("tile", &regions[0]);
+        assert!(background > 38., "indirect lighting lost");
+        assert!(check("left", &regions[1]) > background + 20.);
+        assert!(check("right", &regions[2]) > background + 20.);
+        assert!(check("spot", &regions[3]) > background + 10.);
+        let near = check("near", &regions[4]);
+        let adjacent = (check("near_l", &regions[5]) + check("near_r", &regions[6])) * 0.5;
+        assert!(
+            near > adjacent + 15.,
+            "lost near reflection: {near} vs {adjacent}"
+        );
+        let [direct, gi, specular] = totals;
+        eprintln!("neon-floor direct {direct:?}, gather {gi:?}, specular {specular:?}");
+        assert!(direct[0] > 0 && direct[1] > 0 && direct[2] > 0 && direct[2] <= direct[1]);
+        assert!(gi[0] > 0 && gi[1] > 0);
+        assert!(
+            gi[2] * 2 < gi[1],
+            "stationary view stuck in fast-response mode"
+        );
+        if resample {
+            let [fresh, temporal, spatial, selected] = specular;
+            assert!(fresh > 0 && temporal > 0 && spatial > 0 && selected > 0);
+            assert!(temporal + spatial <= fresh && selected <= temporal + spatial);
+            self.check_resampling_transitions(PRE + FRAMES)?;
+        } else {
+            assert_eq!(specular, [0; 4]);
+        }
+        if !resample && !interactive {
+            self.check_ray_mode_switches(PRE + FRAMES)?;
+        }
+        Ok(())
     }
 
     fn check_resampling_transitions(&mut self, base_frame: u32) -> Result<()> {
@@ -201,114 +306,4 @@ impl MarketRunner {
         }
         Ok(())
     }
-}
-
-fn check_neon_floor(scenario: Scenario) -> Result<()> {
-    let resample = scenario == Scenario::Reflection;
-    let interactive = scenario == Scenario::Interactive;
-    let mut scene = packages::afterlight()?;
-    scene.set_camera(serde_json::from_slice(&std::fs::read(
-        scene.directory().join("cameras/neon-floor.json"),
-    )?)?)?;
-    let run = packages::StudioRun {
-        size: EXTENT,
-        npcs: 48,
-        hour: Some(20.65),
-        render: RenderOptions {
-            particles: ParticleMode::Off,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let (mut engine, mut clock) = run.load_offscreen(&scene)?;
-    engine.synchronous_streaming = true;
-    engine.studio.use_scene_camera = true;
-    let view = scene.sample_camera(0.);
-    let (_, settled, _) = settle_view(&mut engine, &mut clock, &scene, view, EXTENT, false)?;
-    assert!(settled, "streaming must settle before measuring lighting");
-    engine.synchronous_streaming = !interactive;
-    engine.render_config.options.reflection_resampling = resample;
-    let mut regions = [
-        region(|x, y| (x - 784).abs() <= 38 && (y - 416).abs() <= 31),
-        strip(731, 334, 709, 517, 14),
-        strip(1161, 214, 1056, 356, 13),
-        region(|x, y| (x - 815).abs() <= 15 && (y - 483).abs() <= 12),
-        // Test a short segment with a rough receiver. Its contrast can
-        // disappear even as the full strip remains bright and stable.
-        strip(737, 340, 732, 367, 7),
-        strip(714, 340, 709, 367, 7),
-        strip(760, 340, 755, 367, 7),
-    ];
-    let mut runner = MarketRunner {
-        engine,
-        clock,
-        scene,
-        view,
-        interactive,
-        fixed: FrameInput::offline(60)?,
-        previous: None,
-    };
-    let mut totals = [[0u64; 4]; 3];
-    const PRE: u32 = 48;
-    let mut measured = std::time::Instant::now();
-    for i in 0..PRE + FRAMES {
-        if i == PRE {
-            measured = std::time::Instant::now();
-        }
-        let frame = runner.draw(i, i == 0, i >= PRE)?;
-        if i >= PRE {
-            let stats = frame.metrics.gpu_stream;
-            for (total, counters) in totals.iter_mut().zip([
-                stats.direct_history,
-                stats.gather_history,
-                stats.reflection_resampling,
-            ]) {
-                for (sum, n) in total.iter_mut().zip(counters) {
-                    *sum += u64::from(n);
-                }
-            }
-            let rgba = frame.rgba8.expect("requested a frame readback");
-            for p in regions.iter_mut().flatten() {
-                p.record(&rgba, i - PRE);
-            }
-        }
-    }
-    runner.engine.flush_gpu()?;
-    if interactive {
-        eprintln!(
-            "neon-floor interactive {FRAMES} readbacks in {:.3}s",
-            measured.elapsed().as_secs_f64()
-        );
-    }
-    let background = check("tile", &regions[0]);
-    assert!(background > 38., "indirect lighting lost");
-    assert!(check("left", &regions[1]) > background + 20.);
-    assert!(check("right", &regions[2]) > background + 20.);
-    assert!(check("spot", &regions[3]) > background + 10.);
-    let near = check("near", &regions[4]);
-    let adjacent = (check("near_l", &regions[5]) + check("near_r", &regions[6])) * 0.5;
-    assert!(
-        near > adjacent + 15.,
-        "lost near reflection: {near} vs {adjacent}"
-    );
-    let [direct, gi, specular] = totals;
-    eprintln!("neon-floor direct {direct:?}, gather {gi:?}, specular {specular:?}");
-    assert!(direct[0] > 0 && direct[1] > 0 && direct[2] > 0 && direct[2] <= direct[1]);
-    assert!(gi[0] > 0 && gi[1] > 0);
-    assert!(
-        gi[2] * 2 < gi[1],
-        "stationary view stuck in fast-response mode"
-    );
-    if resample {
-        let [fresh, temporal, spatial, selected] = specular;
-        assert!(fresh > 0 && temporal > 0 && spatial > 0 && selected > 0);
-        assert!(temporal + spatial <= fresh && selected <= temporal + spatial);
-        runner.check_resampling_transitions(PRE + FRAMES)?;
-    } else {
-        assert_eq!(specular, [0; 4]);
-    }
-    if !resample && !interactive {
-        runner.check_ray_mode_switches(PRE + FRAMES)?;
-    }
-    Ok(())
 }

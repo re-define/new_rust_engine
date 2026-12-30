@@ -93,3 +93,59 @@ void cs_scan(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         grid[dynamicIndex(c)]=inclusive.y;
     }
 }
+
+// X-coalesced register column scan along Y (`[72, 1, 1]` groups of 32 contiguous X threads).
+// Eliminates 192 B strided reads/writes and skips redundant stores when prefix carry is 0.
+[shader("compute")]
+[numthreads(32,1,1)]
+void cs_scan_y(uint3 tid:SV_DispatchThreadID) {
+    uint col = tid.x;
+    uint totalCols = uint(WORLD_LIGHT_XZ * WORLD_LIGHT_XZ);
+    if (col >= totalCols) return;
+    GpuCamera cam = *(GpuCamera*)pc.camera;
+    uint* grid = (uint*)cam.world_light_grid;
+    int x = int(col % uint(WORLD_LIGHT_XZ));
+    int z = int(col / uint(WORLD_LIGHT_XZ));
+    uint gBase = geometryIndex(int3(x, 0, z));
+    uint dBase = dynamicIndex(int3(x, 0, z));
+    uint accG = 0u;
+    uint accD = 0u;
+    [loop] for (uint y = 0u; y < uint(WORLD_LIGHT_Y); ++y) {
+        uint off = y * uint(WORLD_LIGHT_XZ);
+        uint prevG = accG;
+        uint prevD = accD;
+        accG += grid[gBase + off];
+        accD += grid[dBase + off];
+        if (prevG != 0u) grid[gBase + off] = accG;
+        if (prevD != 0u) grid[dBase + off] = accD;
+    }
+}
+
+// X-coalesced register column scan along Z (`[36, 1, 1]` groups of 32 contiguous X threads).
+// Eliminates 4,608 B strided reads/writes, drops the dead `geometryIndex` write (only
+// `influenceIndex` and `dynamicIndex` are read after Z), and skips zero RMWs.
+[shader("compute")]
+[numthreads(32,1,1)]
+void cs_scan_z(uint3 tid:SV_DispatchThreadID) {
+    uint col = tid.x;
+    uint totalCols = uint(WORLD_LIGHT_XZ * WORLD_LIGHT_Y);
+    if (col >= totalCols) return;
+    GpuCamera cam = *(GpuCamera*)pc.camera;
+    uint* grid = (uint*)cam.world_light_grid;
+    int x = int(col % uint(WORLD_LIGHT_XZ));
+    int y = int(col / uint(WORLD_LIGHT_XZ));
+    uint iBase = influenceIndex(int3(x, y, 0));
+    uint gBase = geometryIndex(int3(x, y, 0));
+    uint dBase = dynamicIndex(int3(x, y, 0));
+    uint sliceStride = uint(WORLD_LIGHT_XZ * WORLD_LIGHT_Y);
+    uint accG = 0u;
+    uint accD = 0u;
+    [loop] for (uint z = 0u; z < uint(WORLD_LIGHT_XZ); ++z) {
+        uint off = z * sliceStride;
+        uint prevD = accD;
+        accG += grid[gBase + off];
+        accD += grid[dBase + off];
+        if (accG != 0u) grid[iBase + off] += accG;
+        if (prevD != 0u) grid[dBase + off] = accD;
+    }
+}

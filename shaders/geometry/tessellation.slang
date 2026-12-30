@@ -359,8 +359,9 @@ float4 evaluateTessDomain(
         p_local = lerp(p_local, p_phong, mat.tess_params.w);
     }
 
-    float4 base_clip = mul(mvp, float4(p_local, 1.0));
-    float view_z = max(base_clip.w, max(cam.cull_limits.w, 0.05));
+    // Compute only `clip.w` via a single dot product (saves a full 4x4 `mul(mvp)` on every displaced vertex!).
+    float base_w = dot(mvp[3], float4(p_local, 1.0));
+    float view_z = max(base_w, max(cam.cull_limits.w, 0.05));
     float fade = (low_tess_dist > 0.0)
         ? (1.0 - saturate((view_z - low_tess_dist) / max(low_tess_dist, 1e-3)))
         : 1.0;
@@ -396,11 +397,8 @@ float4 evaluateTessDomain(
         dh += (h - mat.tess_params.y) * mat.tess_params.x * fade;
     }
 
-    if (dh != 0.0) {
-        p_local += n_linear * dh;
-        return mul(mvp, float4(p_local, 1.0));
-    }
-    return base_clip;
+    p_local += n_linear * dh;
+    return mul(mvp, float4(p_local, 1.0));
 }
 
 /// Finite-difference surface normal perturbation for `MAT_FLAG_TESSELLATE_HEIGHT_MAP` in `MaterialResolve`.

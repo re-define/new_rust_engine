@@ -1,5 +1,6 @@
 use super::*;
 use crate::ray_scene::{deformed_mega::WindRequests, static_emit::StaticEmitCache};
+use anyhow::Result;
 use engine_assets::{FAST_GEO_PAGE_BIT, GeometryMode, StaticFrame, StaticRow};
 use engine_core::AssetId;
 use std::collections::HashMap;
@@ -86,20 +87,27 @@ fn fast_geo_id_reuse_removes_stale_blas_until_replacement_is_ready() -> Result<(
         );
         pool.begin_frame(DVec3::ZERO);
         let changes = pool.sync_static_pages(
-            frame,
-            bottom,
-            &pose,
-            base,
-            &|_| RayMaterial::default(),
-            0,
-            epoch,
+            StaticSyncInput {
+                blocks: frame,
+                bottom,
+                wind_map: &pose,
+                wind_base: base,
+                materials: &|_| RayMaterial::default(),
+                surface_edits: 0,
+                prep_epoch: epoch,
+            },
             &mut cache,
         )?;
         pool.finalize_slot_ops();
         Ok(changes)
     };
     assert_eq!(sync(&mut pool, &frame, &bottom, 1)?, (true, 1));
+    // Active wind row emits its pose in dynamic slot 0 (`PTLAS_PARTITION_GLOBAL`) and clears
+    // its static slot once so steady-state wind never dirties 128m static partitions.
+    assert_eq!(pool.patches.len(), 1);
+    assert_eq!(pool.patches[0].inst.id_and_mask & 0x00ff_ffff, 0);
     assert_eq!(pool.patches[0].inst.blas, 0xb0);
+    assert_eq!(pool.clear_slots, [RAY_DYN_RESERVED as u32]);
     frame.fast_geo_pages[0] = page(new);
     assert_eq!(sync(&mut pool, &frame, &bottom, 2)?, (true, 0));
     assert!(pool.residents.is_empty() && pool.patches.is_empty());
@@ -142,14 +150,17 @@ fn dag_retirement_rebinds_an_unchanged_page_even_when_the_mesh_remains_active() 
     let mut scene = RayScene::default();
     let sync = |scene: &mut RayScene, epoch| -> Result<bool> {
         scene.persistent.begin_frame(DVec3::ZERO);
+        let empty_wind = HashMap::new();
         let (changed, _) = scene.persistent.sync_static_pages(
-            &frame,
-            &scene.bottom,
-            &HashMap::new(),
-            None,
-            &|_| RayMaterial::default(),
-            0,
-            epoch,
+            StaticSyncInput {
+                blocks: &frame,
+                bottom: &scene.bottom,
+                wind_map: &empty_wind,
+                wind_base: None,
+                materials: &|_| RayMaterial::default(),
+                surface_edits: 0,
+                prep_epoch: epoch,
+            },
             &mut scene.static_emit_cache,
         )?;
         scene.persistent.finalize_slot_ops();
@@ -229,7 +240,8 @@ fn shared_wind_pose_only_patches_near_cluster_rows_and_restores_departures() -> 
             data: 21,
         },
     )]);
-    let mut sync = |epoch, x, enabled: bool| -> Result<Vec<(usize, u64)>> {
+    type SyncSnapshot = (Vec<(usize, u64)>, Vec<usize>, Vec<u64>);
+    let mut sync = |epoch, x, enabled: bool| -> Result<SyncSnapshot> {
         let base = pool.collect_static_wind(
             &frame,
             enabled.then_some((3, 5)),
@@ -238,51 +250,67 @@ fn shared_wind_pose_only_patches_near_cluster_rows_and_restores_departures() -> 
         );
         pool.begin_frame(origin);
         let changes = pool.sync_static_pages(
-            &frame,
-            &bottom,
-            &poses,
-            base,
-            &|_| RayMaterial::default(),
-            0,
-            epoch,
+            StaticSyncInput {
+                blocks: &frame,
+                bottom: &bottom,
+                wind_map: &poses,
+                wind_base: base,
+                materials: &|_| RayMaterial::default(),
+                surface_edits: 0,
+                prep_epoch: epoch,
+            },
             &mut cache,
         )?;
         pool.finalize_slot_ops();
         assert_eq!(changes, (epoch == 1, if enabled { 3 } else { 0 }));
-        assert!(pool.clear_slots.is_empty());
         assert_eq!(pool.static_high_water, RAY_DYN_RESERVED + 8);
-        let mut patches = pool
-            .patches
+        let mut static_patches = Vec::new();
+        let mut dyn_poses = Vec::new();
+        for p in &pool.patches {
+            let raw = (p.inst.id_and_mask & 0x00ff_ffff) as usize;
+            assert_eq!(p.bind.batch, p.inst.blas + 10);
+            if raw >= RAY_DYN_RESERVED {
+                static_patches.push((raw - RAY_DYN_RESERVED, p.inst.blas));
+            } else {
+                dyn_poses.push(p.inst.blas);
+            }
+        }
+        static_patches.sort_unstable();
+        let mut clears = pool
+            .clear_slots
             .iter()
-            .map(|p| {
-                let slot = (p.inst.id_and_mask & 0x00ff_ffff) as usize - RAY_DYN_RESERVED;
-                assert_eq!(p.bind.batch, p.inst.blas + 10);
-                (slot, p.inst.blas)
-            })
+            .map(|&s| s as usize - RAY_DYN_RESERVED)
             .collect::<Vec<_>>();
-        patches.sort_unstable();
-        Ok(patches)
+        clears.sort_unstable();
+        Ok((static_patches, clears, dyn_poses))
     };
+    // Frame 1: slots 1, 3, 6 enter wind -> emitted dynamically (`11`), static slots cleared once.
     assert_eq!(
         sync(1, 0., true)?,
-        [
-            (0, 10),
-            (1, 11),
-            (2, 10),
-            (3, 11),
-            (4, 10),
-            (5, 10),
-            (6, 11),
-            (7, 10)
-        ]
+        (
+            vec![(0, 10), (2, 10), (4, 10), (5, 10), (7, 10)],
+            vec![1, 3, 6],
+            vec![11, 11, 11],
+        )
     );
+    // Frame 2: camera moves -> 1, 3, 6 exit wind (restored once); 0, 2, 7 enter (cleared once).
     assert_eq!(
         sync(2, 32., true)?,
-        [(0, 11), (1, 10), (2, 11), (3, 10), (6, 10), (7, 11)]
+        (
+            vec![(1, 10), (3, 10), (6, 10)],
+            vec![0, 2, 7],
+            vec![11, 11, 11],
+        )
     );
-    assert_eq!(sync(3, 32., true)?, [(0, 11), (2, 11), (7, 11)]);
-    assert_eq!(sync(4, 32., false)?, [(0, 10), (2, 10), (7, 10)]);
-    assert!(sync(5, 32., false)?.is_empty());
+    // Frame 3 (steady wind): ZERO static patches and ZERO static clears!
+    assert_eq!(sync(3, 32., true)?, (vec![], vec![], vec![11, 11, 11]));
+    // Frame 4 (wind disabled): 0, 2, 7 restored once.
+    assert_eq!(
+        sync(4, 32., false)?,
+        (vec![(0, 10), (2, 10), (7, 10)], vec![], vec![])
+    );
+    // Frame 5 (steady static): completely idle.
+    assert_eq!(sync(5, 32., false)?, (vec![], vec![], vec![]));
     Ok(())
 }
 
@@ -368,14 +396,17 @@ fn dense_static_cut_reuses_fragmented_slots_and_rejects_overflow_before_mutation
                 casts: true,
             },
         );
+        let empty_wind = HashMap::new();
         let (changed, _) = pool.sync_static_pages(
-            frame,
-            &bottom,
-            &HashMap::new(),
-            None,
-            &|_| RayMaterial::default(),
-            0,
-            epoch,
+            StaticSyncInput {
+                blocks: frame,
+                bottom: &bottom,
+                wind_map: &empty_wind,
+                wind_base: None,
+                materials: &|_| RayMaterial::default(),
+                surface_edits: 0,
+                prep_epoch: epoch,
+            },
             &mut cache,
         )?;
         pool.finalize_slot_ops();

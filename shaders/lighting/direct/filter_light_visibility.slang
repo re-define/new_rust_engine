@@ -10,6 +10,10 @@ struct FilterPush {
 [shader("compute")]
 [numthreads(8,8,1)]
 void cs_main(uint3 tid:SV_DispatchThreadID) {
+    if(pc.votes==0) {
+        if(all(tid==0))*((uint4*)pc.history)=uint4(0);
+        return;
+    }
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 extent=(cam.screen_and_counts.xy+7u)/8u;
     if(any(tid.xy>=extent))return;

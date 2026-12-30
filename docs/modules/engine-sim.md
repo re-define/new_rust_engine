@@ -37,6 +37,7 @@ crates/engine-sim/
     ├── controls.rs            # 设备无关输入采样与场景控制状态 (PlayerInput, SceneControls)
     ├── extract.rs             # ExtractionCache, RenderWorld, SnapshotInput 纯 CPU World -> RenderSnapshot 列式投影器
     │   ├── bindings.rs        # 代际 ECS 组件增量绑定表 (RenderWorld::prepare)
+    │   ├── blocks.rs          # 空间块遍历、静态页列缓存与骨骼切片解析
     │   ├── fast_geo.rs        # MessageCursor<FastGeoDelta> 增量零实体 FastGeoPage 编译与缓存管理
     │   │   └── alloc.rs       # 零实体 FastGeo 代理槽与静态页 ID 复用分配器
     │   ├── geometry.rs        # 资产局部包围球引用计数池 (BoundsPool)
@@ -59,7 +60,7 @@ crates/engine-sim/
     └── simulation.rs          # AgentRoster, AgentActivity, AgentPart/JointChildren 关系与 ECS 元数据注册
         ├── agents.rs          # AgentCounts, AgentSets 4 域迟滞激活队列与 MassLOD 250 桶后台调度
         ├── bodies.rs          # BodyBindings 静态/动态刚体生命周期及 PhysicsShape::xz_bounding_radius 大地基保护
-        │   └── fast_geo.rs & links.rs # 零实体 FastGeo 代理静态碰撞体与增量 JointLink 关节同步
+        │   └── activity.rs & fast_geo.rs & links.rs # 物理激活域追踪、零实体 FastGeo 代理静态碰撞体与增量 JointLink 关节同步
         └── tests/             # 按主题拆分的 4 域激活、刚体绑定与元数据钩子单元测试 (mod.rs, agents.rs, bodies.rs)
 ```
 

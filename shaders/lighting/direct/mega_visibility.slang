@@ -1,14 +1,14 @@
-#ifdef USE_RAY_QUERY
+#if defined(USE_RAY_QUERY) && defined(MEGA_SCREEN_FIRST)
 #include "raytracing/screen_depth_trace.slang"
 #endif
 
 // Finish a shadow ray in screen space only for a confirmed blocker or a
 // completely covered short segment. Any other result continues in hardware.
-bool sampleVisible(GpuCamera cam,GpuVisFrameDesc vf,GpuLight light,float3 p,float3 normal,float2 uv) {
+bool sampleVisibleQuery(GpuCamera cam,GpuVisFrameDesc vf,float3 p,VisibilityQuery q) {
     uint64_t feedback=viewFeedback(cam);
 #ifdef USE_RAY_QUERY
-    VisibilityQuery q=lightQuery(light,p,normal,uv);
     float start=0.01;
+#ifdef MEGA_SCREEN_FIRST
     if((pc.flags&4u)!=0 && q.distance>start) {
         float3 origin=lerp(p,q.origin,0.5);
         ScreenSegment trace=traceVisibleDepth<true,0>(cam,vf.vis64_bda,origin,q.direction,min(1.,q.distance),0.005);
@@ -22,21 +22,28 @@ bool sampleVisible(GpuCamera cam,GpuVisFrameDesc vf,GpuLight light,float3 p,floa
         }
         start=max(start,min(trace.freeDistance-0.01,q.distance-0.01));
     }
+#endif
     incrementCounter(feedback,FB_MEGA_HW);
     return q.distance<=start || !shadowRay(cam,pc.tlas,pc.cutouts,q.origin,q.direction,q.distance,start);
 #else
     incrementCounter(feedback,FB_MEGA_CONTACT);
-    return localVisibility(cam,0,0,vf.vis64_bda,true,light,p,normal,uv)>0;
+    return queryVisibility(cam,0,0,vf.vis64_bda,q)>0;
 #endif
 }
 
+// Compacted 1-thread-per-active-shadow-ray visibility pass:
+// Queue items pack `(packetIndex << 2) | slotJ` for shadowing rays ONLY (non-shadowing votes
+// are already published in `cs_generate`), giving 100% active RT warp occupancy and race-free
+// scalar `weight[j]` updates only on occluded hits.
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_visibility(uint3 tid:SV_DispatchThreadID) {
     uint slot=linearThread64(tid);
     uint* queue=(uint*)pc.work;
     if(slot>=queue[3])return;
-    uint index=queue[4+slot];
+    uint packed=queue[4+slot];
+    uint index=packed>>2u;
+    uint j=packed&3u;
     GpuCamera cam=*(GpuCamera*)pc.camera_bda;
     uint2 size=cam.screen_and_counts.xy,extent=cellExtent(size);
     uint2 cell=uint2(index%extent.x,index/extent.x);
@@ -45,23 +52,36 @@ void cs_visibility(uint3 tid:SV_DispatchThreadID) {
     LightPacket* packets=(LightPacket*)pc.packets;
     LightPacket p=packets[index];
     SelectedLights selected=decodePacket(p);
+    uint id=selected.sample[j]&LIGHT_INDEX_MASK;
+    GpuLight light=((GpuLight*)cam.primaryLights)[id];
     float3 normal=unpackDirection16(p.normal);
-    VisibilityGuide votes=(VisibilityGuide)0;
-    uint queries=0;
-    [loop]for(uint j=0;j<lightBudget();j++) {
-        if(selected.weight[j]==0)continue;
-        uint id=selected.sample[j]&LIGHT_INDEX_MASK;
-        GpuLight light=((GpuLight*)cam.primaryLights)[id];
-        bool visible=true;
-        if(castsLocalShadow(light)) {
-            float2 uv=emitterUV(cell,j,cam.screen_and_counts.w);
-            visible=sampleVisible(cam,vf,light,p.p,normal,uv);
-            queries++;
+    float2 uv=emitterUV(cell,j,cam.screen_and_counts.w);
+
+    bool visible=true;
+    uint queries=0u;
+    if(isTubeLight(light)) {
+        float packetRough;
+        bool packetClip;
+        decodePacketMeta(p,packetRough,packetClip);
+        TubeDistribution dist=makeTubeDistribution(light,p.p,normal,packetRough,packetClip);
+        if(!dist.valid) {
+            visible=false;
+        } else {
+            TubeSample ts=sampleTube(dist,uv);
+            VisibilityQuery q=tubeVisibilityQuery(ts,dist.radius,p.p,normal);
+            visible=sampleVisibleQuery(cam,vf,p.p,q);
+            queries=1u;
         }
-        if(!visible)selected.weight[j]=-selected.weight[j];
-        observeLight(votes,id,visible);
+    } else {
+        visible=sampleVisibleQuery(cam,vf,p.p,lightQueryNonTube(light,p.p,normal,uv));
+        queries=1u;
     }
-    packets[index].weight=selected.weight;
+    if(!visible) {
+        // Distinct threads own distinct `(index, j)` lanes; 4-byte scalar write is race-free.
+        packets[index].weight[j]=-selected.weight[j];
+    }
+    VisibilityGuide votes=(VisibilityGuide)0;
+    observeLight(votes,id,visible);
     publishGuide(pc.visibilityHash,guideTile(size,px),votes);
-    accumulateCounter(viewFeedback(cam),FB_MEGA_QUERIES,queries);
+    if(queries!=0u)incrementCounter(viewFeedback(cam),FB_MEGA_QUERIES);
 }

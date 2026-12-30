@@ -1,30 +1,33 @@
-//! 3-stage wavefront probe tracing:
-//! 1) Primary RayQuery only (resolves ~30% sky misses & field backfaces immediately)
-//! 2) Pure-compute hit decode + screen/WorldCache resolve (0 RayQuery VGPRs)
-//! 3) Compacted uncached diffuse hit lighting + shadowRay (100% active lanes)
-use super::{ProbePipelines, Push, Resources, pick};
+//! 3-stage wavefront probe tracing split across two independent `RenderSystem` stages:
+//! - Stage 1 (`record_trace_rays`, `RdgQueue::AsyncCompute`): Primary RayQuery only (no WorldCache,
+//!   DiffuseExitance, GBuffer, or SkySH dependency -> overlaps Graphics `DirectLighting`/`Denoise`!).
+//! - Stages 2 & 3 (`record_decode_and_shade`, `RdgQueue::Graphics`): Pure-compute hit decode +
+//!   Screen/WorldCache resolve (0 RayQuery VGPRs) followed by compacted uncached diffuse hit shading.
+use super::{ProbePipelines, Push, Resources, WavefrontHits, pick};
+use crate::pipelines::select_ray_traversal_pipeline;
 use anyhow::Result;
 use engine_render_core::layout::draw_flags::{RC_COST_BUDGET, RC_MAX_UPDATES};
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
-    ComputeBuffer, DispatchSize, GpuSystemGraph, RdgBufferId, RdgBufferUsage as Buffer,
-    RdgImageAccess as Image, RdgQueue, RdgUsage, RenderBlackboard, RenderContext,
+    ComputeBuffer, DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image,
+    RdgQueue, RdgUsage, RenderBlackboard, RenderContext,
 };
 
-pub(super) struct WavefrontInput<const IRRADIANCE: bool> {
+pub(super) struct WavefrontDecodeInput<const IRRADIANCE: bool> {
     pub(super) resources: Resources<IRRADIANCE>,
+    pub(super) hits: WavefrontHits<IRRADIANCE>,
     pub(super) pipes: ProbePipelines,
     pub(super) pc: Push,
     pub(super) world: Option<ComputeBuffer>,
-    pub(super) sky_sh_id: RdgBufferId,
 }
 
-pub(super) fn record_wavefront<const IRRADIANCE: bool>(
+pub(super) fn record_trace_rays<const IRRADIANCE: bool>(
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
-    bb: &mut RenderBlackboard,
-    mut input: WavefrontInput<IRRADIANCE>,
-) -> Result<()> {
+    resources: Resources<IRRADIANCE>,
+    pipes: ProbePipelines,
+    mut pc: Push,
+) -> Result<WavefrontHits<IRRADIANCE>> {
     use Buffer::{
         ComputeStorageRead as Read, ComputeStorageReadWrite as Both, ComputeStorageWrite as Write,
     };
@@ -33,9 +36,8 @@ pub(super) fn record_wavefront<const IRRADIANCE: bool>(
         work,
         tiles,
         scratch,
-    } = input.resources;
+    } = resources;
     let f = env.frame_buffers();
-    let t = &env.gpu_scene.viewport.targets;
     let vol = Resources::<IRRADIANCE>::VOLUME;
     let max_hits = u64::from(RC_MAX_UPDATES) * vol.base_rays
         + u64::from(RC_COST_BUDGET / 3 + 1) * (vol.rays - vol.base_rays);
@@ -53,18 +55,19 @@ pub(super) fn record_wavefront<const IRRADIANCE: bool>(
         ),
         16 + max_hits * lighting_stride::RC_SHADE_JOB,
     )?;
-    input.pc.probes = hits_queue.address;
-    input.pc.brdf = shade_queue.address;
-    input.pc.probe_count = u32::try_from(max_hits)?;
+    let max_hits_u32 = u32::try_from(max_hits)?;
+    pc.probes = hits_queue.address;
+    pc.brdf = shade_queue.address;
+    pc.probe_count = max_hits_u32;
 
     env.reset_indirect_queues(
         rdg,
         pick::<IRRADIANCE>("ResetRadianceQueues", "ResetIrradianceQueues"),
-        RdgQueue::Graphics,
+        RdgQueue::AsyncCompute,
         &[hits_queue, shade_queue],
     )?;
 
-    // Stage 1: Trace primary rays.
+    // Stage 1: Primary rays on AsyncCompute (zero WorldCache / DiffuseExitance / GBuffer reads!).
     let mut trace_bufs = vec![
         (rdg.track_buffer(f.camera_buf.handle), Read),
         (work.id, Read),
@@ -78,14 +81,53 @@ pub(super) fn record_wavefront<const IRRADIANCE: bool>(
         ),
     ];
     env.secondary_reads(rdg, &mut trace_bufs);
+    let trace_pipe = select_ray_traversal_pipeline(
+        &env.gpu_scene.world.rays,
+        pipes.fixed_trace_rays,
+        pipes.no_vm_trace_rays,
+        pipes.trace_rays,
+    );
     rdg.add_system(
         pick::<IRRADIANCE>("RadianceTrace", "IrradianceTrace"),
-        RdgQueue::Graphics,
+        RdgQueue::AsyncCompute,
         Vec::new(),
         trace_bufs,
-        DispatchSize::indirect(tiles.id).command(input.pipes.trace_rays, &input.pc, true),
+        DispatchSize::indirect(tiles.id).command(trace_pipe, &pc, true),
         false,
     );
+
+    Ok(WavefrontHits {
+        hits_queue,
+        shade_queue,
+        max_hits: max_hits_u32,
+    })
+}
+
+pub(super) fn record_decode_and_shade<const IRRADIANCE: bool>(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    bb: &mut RenderBlackboard,
+    mut input: WavefrontDecodeInput<IRRADIANCE>,
+) -> Result<()> {
+    use Buffer::{ComputeStorageRead as Read, ComputeStorageReadWrite as Both};
+    let Resources {
+        data,
+        work,
+        scratch,
+        ..
+    } = input.resources;
+    let WavefrontHits {
+        hits_queue,
+        shade_queue,
+        max_hits,
+    } = input.hits;
+    let f = env.frame_buffers();
+    let t = &env.gpu_scene.viewport.targets;
+    let sky = engine_render_core::SkyState::bind_frame(env.gpu_scene, rdg, bb)?;
+    input.pc.probes = hits_queue.address;
+    input.pc.brdf = shade_queue.address;
+    input.pc.probe_count = max_hits;
+    input.pc.sky_sh = sky.sky_sh_bda;
 
     // Stage 2: Pure-compute decode + Screen/WorldCache resolve.
     let decode_imgs = [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors]
@@ -103,7 +145,7 @@ pub(super) fn record_wavefront<const IRRADIANCE: bool>(
             rdg.track_buffer(f.feedback_buf.handle),
             Buffer::ComputeAtomicOverlap,
         ),
-        (input.sky_sh_id, Read),
+        (sky.sky_sh_id, Read),
     ];
     input.pc.exitance = bb.read_exitance(&mut decode_bufs)?;
     for b in [&t.vis64_buf, &t.surface_buf] {
@@ -113,12 +155,17 @@ pub(super) fn record_wavefront<const IRRADIANCE: bool>(
         decode_bufs.push((c.id, Read));
     }
     env.secondary_reads(rdg, &mut decode_bufs);
+    let decode_pipe = if !env.gpu_scene.world.rays.has_interpreted_materials() {
+        input.pipes.no_vm_decode_hits
+    } else {
+        input.pipes.decode_hits
+    };
     rdg.add_system(
         pick::<IRRADIANCE>("RadianceDecodeHits", "IrradianceDecodeHits"),
         RdgQueue::Graphics,
         decode_imgs,
         decode_bufs,
-        DispatchSize::indirect(hits_queue.id).command(input.pipes.decode_hits, &input.pc, false),
+        DispatchSize::indirect(hits_queue.id).command(decode_pipe, &input.pc, false),
         false,
     );
 
@@ -135,7 +182,7 @@ pub(super) fn record_wavefront<const IRRADIANCE: bool>(
             rdg.track_buffer(f.feedback_buf.handle),
             Buffer::ComputeAtomicOverlap,
         ),
-        (input.sky_sh_id, Read),
+        (sky.sky_sh_id, Read),
     ];
     env.secondary_reads(rdg, &mut shade_bufs);
     rdg.add_system(

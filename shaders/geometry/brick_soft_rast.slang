@@ -157,7 +157,7 @@ void traceQueuedBatch32(
             if (hit_w > 0.05) {
                 float hit_depth = dot(bp.depth_row, hit_grid) / hit_w;
                 if (hit_depth > 0.0 && hit_depth <= 1.0) {
-                    writeBrickHit(*(GpuCamera*)pc.camera_bda, vis64, flat_px, (uint4*)pc.soft_bricks_bda,
+                    writeBrickHit(pc.camera_bda, vis64, flat_px, (uint4*)pc.soft_bricks_bda,
                                   hit_depth, bp.vis_base | (bit & 63u));
                 }
             }
@@ -278,10 +278,11 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                         if (np <= 4u) {
                             uint64_t nkey = uint64_t(asuint(nearest_z)) << 32ull;
                             any_vis = false;
-                            for (int py = y0; py <= y1; ++py) {
+                            for (int py = y0; py <= y1 && !any_vis; ++py) {
                                 for (int px = x0; px <= x1; ++px) {
                                     if (vis64[uint(py) * scr_w + uint(px)] < nkey) {
                                         any_vis = true;
+                                        break;
                                     }
                                 }
                             }

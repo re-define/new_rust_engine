@@ -10,9 +10,10 @@ use engine_render_core::{
 
 #[derive(Clone, Copy)]
 pub(super) struct DirectSamples {
-    pub samples: ComputeBuffer,
+    pub samples: Option<ComputeBuffer>,
     pub history: PixelHistory,
     pub stride: u32,
+    pub has_local: bool,
 }
 
 impl engine_render_core::BlackboardSlot for DirectSamples {
@@ -79,6 +80,7 @@ impl RenderSystem for DirectFilter {
             samples,
             history,
             stride,
+            has_local,
         }) = bb.slot::<DirectSamples>()
         else {
             // Another direct-light provider can supply complete HDR lighting.
@@ -112,6 +114,11 @@ impl RenderSystem for DirectFilter {
         ];
         pc.exposure = env.read_exposure(rdg, &mut buffers)?;
         let pipes = crate::pipelines::DirectPipelines::get(env)?;
+        let groups = if has_local {
+            [t.width.div_ceil(8), t.height.div_ceil(8), 1]
+        } else {
+            [1, 1, 1]
+        };
         let (pass, pipeline) = match self {
             Self::Temporal => {
                 images.push(Image::all(bb.motion_vectors, Access::ShaderSampledRead));
@@ -121,12 +128,14 @@ impl RenderSystem for DirectFilter {
                         rdg.track_buffer(frame.feedback_buf.handle),
                         Buffer::ComputeAtomicOverlap,
                     ),
-                    (samples.id, Read),
                 ]);
+                if let Some(samples) = samples {
+                    buffers.push((samples.id, Read));
+                    pc.source = samples.address;
+                }
                 history.declare(rdg, &mut buffers);
                 pc.previous = history.previous_address();
                 pc.io_slot = rdg.image_info(bb.motion_vectors).sampled_slot;
-                pc.source = samples.address;
                 ("TemporalDirect", pipes.temporal_direct)
             }
             Self::Spatial => {
@@ -136,6 +145,9 @@ impl RenderSystem for DirectFilter {
                     pc.exitance = output.address;
                 }
                 pc.io_slot = rdg.image_info(bb.raw_direct).storage_slot;
+                if !has_local {
+                    pc.stride = 0;
+                }
                 images.push(Image::all(bb.raw_direct, Access::ComputeStorageReadWrite));
                 ("SpatialDirect", pipes.spatial_direct)
             }
@@ -145,11 +157,7 @@ impl RenderSystem for DirectFilter {
             RdgQueue::Graphics,
             images,
             buffers,
-            GpuCommand::compute(
-                pipeline,
-                &pc,
-                [t.width.div_ceil(8), t.height.div_ceil(8), 1],
-            ),
+            GpuCommand::compute(pipeline, &pc, groups),
             false,
         );
         Ok(())

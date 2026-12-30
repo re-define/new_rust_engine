@@ -108,7 +108,10 @@ engine_render_core::assert_push_abi!(Push =>
     crate::pipelines::shaders::RC_TILES_COMP_PUSH_BYTES,
     crate::pipelines::shaders::RC_FILTER_COMP_PUSH_BYTES,
     crate::pipelines::shaders::RC_TRACE_RAYS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_FIXED_TRACE_RAYS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_NO_VM_TRACE_RAYS_COMP_PUSH_BYTES,
     crate::pipelines::shaders::RC_DECODE_HITS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_NO_VM_DECODE_HITS_COMP_PUSH_BYTES,
     crate::pipelines::shaders::RC_SHADE_HITS_COMP_PUSH_BYTES,
     crate::pipelines::shaders::FIELD_BEGIN_COMP_PUSH_BYTES,
     crate::pipelines::shaders::FIELD_MARK_COMP_PUSH_BYTES,
@@ -121,11 +124,14 @@ engine_render_core::assert_push_abi!(Push =>
     crate::pipelines::shaders::FIELD_INTEGRATE_COMP_PUSH_BYTES,
     crate::pipelines::shaders::FIELD_OCCLUSION_COMP_PUSH_BYTES,
     crate::pipelines::shaders::FIELD_TRACE_RAYS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_FIXED_TRACE_RAYS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_NO_VM_TRACE_RAYS_COMP_PUSH_BYTES,
     crate::pipelines::shaders::FIELD_DECODE_HITS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_NO_VM_DECODE_HITS_COMP_PUSH_BYTES,
     crate::pipelines::shaders::FIELD_SHADE_HITS_COMP_PUSH_BYTES,
 );
 
-const fn pick<const IRRADIANCE: bool>(r: &'static str, i: &'static str) -> &'static str {
+pub(crate) const fn pick<const IRRADIANCE: bool>(r: &'static str, i: &'static str) -> &'static str {
     if IRRADIANCE { i } else { r }
 }
 
@@ -140,7 +146,10 @@ struct ProbePipelines {
     tiles: engine_rhi::PipelineHandle,
     filter: engine_rhi::PipelineHandle,
     trace_rays: engine_rhi::PipelineHandle,
+    fixed_trace_rays: engine_rhi::PipelineHandle,
+    no_vm_trace_rays: engine_rhi::PipelineHandle,
     decode_hits: engine_rhi::PipelineHandle,
+    no_vm_decode_hits: engine_rhi::PipelineHandle,
     shade_hits: engine_rhi::PipelineHandle,
 }
 
@@ -158,7 +167,10 @@ impl ProbePipelines {
                 tiles: p.field_tiles,
                 filter: p.field_filter,
                 trace_rays: p.field_trace_rays,
+                fixed_trace_rays: p.field_fixed_trace_rays,
+                no_vm_trace_rays: p.field_no_vm_trace_rays,
                 decode_hits: p.field_decode_hits,
+                no_vm_decode_hits: p.field_no_vm_decode_hits,
                 shade_hits: p.field_shade_hits,
             })
         } else {
@@ -173,7 +185,10 @@ impl ProbePipelines {
                 tiles: p.rc_tiles,
                 filter: p.rc_filter,
                 trace_rays: p.rc_trace_rays,
+                fixed_trace_rays: p.rc_fixed_trace_rays,
+                no_vm_trace_rays: p.rc_no_vm_trace_rays,
                 decode_hits: p.rc_decode_hits,
+                no_vm_decode_hits: p.rc_no_vm_decode_hits,
                 shade_hits: p.rc_shade_hits,
             })
         }
@@ -194,6 +209,18 @@ impl<const IRRADIANCE: bool> engine_render_core::BlackboardSlot for Resources<IR
 }
 
 #[derive(Clone, Copy)]
+struct WavefrontHits<const IRRADIANCE: bool> {
+    hits_queue: ComputeBuffer,
+    shade_queue: ComputeBuffer,
+    max_hits: u32,
+}
+
+impl<const IRRADIANCE: bool> engine_render_core::BlackboardSlot for WavefrontHits<IRRADIANCE> {
+    type Product = crate::schedule::ProbeHits<IRRADIANCE>;
+    type Value = Self;
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum ProbeUpdate<const IRRADIANCE: bool> {
     Begin,
     Mark,
@@ -203,6 +230,7 @@ pub(crate) enum ProbeUpdate<const IRRADIANCE: bool> {
     Guide,
     Tiles,
     Trace,
+    Decode,
     Filter,
 }
 
@@ -291,7 +319,10 @@ impl FieldAtlas {
         let mut buffers = vec![(self.data.id, Both), (self.jobs.id, Read)];
         let pipes = crate::pipelines::IrradianceFieldPipelines::get(env)?;
         let (name, kernel) = if occlusion {
-            buffers.push((rdg.track_buffer(feedback.handle), Both));
+            buffers.push((
+                rdg.track_buffer(feedback.handle),
+                Buffer::ComputeAtomicOverlap,
+            ));
             ("IrradianceOcclusion", pipes.field_occlusion)
         } else {
             ("IrradianceIntegrate", pipes.field_integrate)
@@ -315,6 +346,156 @@ impl FieldAtlas {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AsyncStage {
+    Begin,
+    Mark,
+    Rank,
+    Budget,
+    Compact,
+    Guide,
+    Tiles,
+    Filter,
+}
+
+struct AsyncStageInput<const IRRADIANCE: bool> {
+    stage: AsyncStage,
+    resources: Resources<IRRADIANCE>,
+    pipes: ProbePipelines,
+    pc: Push,
+    seeds: Option<ScreenProbeSeeds>,
+    brdf: Option<ScreenBrdf>,
+}
+
+fn record_async_stage<const IRRADIANCE: bool>(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    bb: &mut RenderBlackboard,
+    input: AsyncStageInput<IRRADIANCE>,
+) {
+    use AsyncStage::*;
+    use Buffer::{
+        ComputeStorageRead as Read, ComputeStorageReadWrite as Both, ComputeStorageWrite as Write,
+    };
+    let AsyncStageInput {
+        stage,
+        resources:
+            Resources {
+                data,
+                work,
+                tiles,
+                scratch,
+            },
+        pipes,
+        pc,
+        seeds,
+        brdf,
+    } = input;
+    let f = env.frame_buffers();
+    let t = &env.gpu_scene.viewport.targets;
+    let mut images = Vec::new();
+    let access = match stage {
+        Begin => Write,
+        Filter => Read,
+        Guide if IRRADIANCE => Read,
+        _ => Both,
+    };
+    let mut buffers = vec![
+        (rdg.track_buffer(f.camera_buf.handle), Read),
+        (work.id, access),
+    ];
+    let relocates = IRRADIANCE && matches!(stage, Guide);
+    if relocates || matches!(stage, Begin | Rank | Compact | Filter) {
+        buffers.push((data.id, Both));
+    } else if matches!(stage, Budget) {
+        buffers.push((data.id, Read));
+    }
+    if relocates || matches!(stage, Rank | Compact) {
+        buffers.push((
+            rdg.track_buffer(f.feedback_buf.handle),
+            Buffer::ComputeAtomicOverlap,
+        ));
+    }
+    let slots = Groups([Resources::<IRRADIANCE>::VOLUME.cells.div_ceil(128), 1, 1]);
+    let probes = DispatchSize::indirect(work.id);
+    let (name, pipeline, size) = match stage {
+        Begin => {
+            buffers.push((tiles.id, Write));
+            (
+                pick::<IRRADIANCE>("RadianceBegin", "IrradianceBegin"),
+                pipes.begin,
+                slots,
+            )
+        }
+        Mark | Guide => {
+            if let Some(s) = seeds {
+                buffers.push((s.samples.id, Read));
+            } else {
+                buffers.push((rdg.track_buffer(t.vis64_buf.handle), Read));
+                images.push(Image::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead));
+            }
+            let size = Groups(dispatch_64(pc.probe_count));
+            if relocates {
+                ("IrradianceRelocate", pipes.guide, probes)
+            } else if matches!(stage, Guide) {
+                if let Some(b) = brdf {
+                    buffers.push((b.0.id, Read));
+                }
+                ("RadianceScatterBrdf", pipes.guide, size)
+            } else {
+                (
+                    pick::<IRRADIANCE>("RadianceMark", "IrradianceMark"),
+                    pipes.mark,
+                    size,
+                )
+            }
+        }
+        Rank => {
+            buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
+            (
+                pick::<IRRADIANCE>("RadianceRank", "IrradianceRank"),
+                pipes.rank,
+                slots,
+            )
+        }
+        Budget => (
+            pick::<IRRADIANCE>("RadianceBudget", "IrradianceBudget"),
+            pipes.budget,
+            Groups([1; 3]),
+        ),
+        Compact => (
+            pick::<IRRADIANCE>("RadianceCompact", "IrradianceCompact"),
+            pipes.compact,
+            slots,
+        ),
+        Tiles => {
+            buffers.push((tiles.id, Both));
+            (
+                pick::<IRRADIANCE>("RadianceBuildTiles", "IrradianceBuildTiles"),
+                pipes.tiles,
+                Groups(dispatch_64(RC_MAX_UPDATES)),
+            )
+        }
+        Filter => {
+            buffers.push((scratch.id, Read));
+            buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
+            rdg.mark_external_buffer_output(data.id);
+            if IRRADIANCE {
+                bb.insert_slot::<FieldAtlas>(FieldAtlas { data, jobs: work });
+            } else {
+                bb.insert_slot::<DirectionalCache>(DirectionalCache(data));
+            }
+            (
+                pick::<IRRADIANCE>("RadianceFilter", "IrradianceFilter"),
+                pipes.filter,
+                probes,
+            )
+        }
+    };
+    let cmd = size.command(pipeline, &pc, false);
+    rdg.add_system(name, RdgQueue::AsyncCompute, images, buffers, cmd, false);
+}
+
 impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         let requested = if IRRADIANCE {
@@ -331,10 +512,6 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        use Buffer::{
-            ComputeStorageRead as Read, ComputeStorageReadWrite as Both,
-            ComputeStorageWrite as Write,
-        };
         use ProbeUpdate::*;
         let res = if matches!(self, Begin) {
             let resources = Resources::<IRRADIANCE>::allocate(env, rdg)?;
@@ -364,7 +541,6 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             || t.width.div_ceil(spacing) * t.height.div_ceil(spacing),
             |s| s.count,
         );
-        let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
         let pc = Push {
             camera: f.camera_buf.device_address,
             probe_count: count,
@@ -380,134 +556,54 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             vis: t.vis64_buf.device_address,
             tlas: scene.world.rays.surface(),
             bindings: scene.world.rays.bindings,
-            sky_sh: sky.sky_sh_bda,
+            sky_sh: 0,
             exitance: 0,
             gbuf: bb.gbuffer_slots(rdg),
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
         };
-        if matches!(self, Trace) {
-            return trace::record_wavefront(
-                env,
-                rdg,
-                bb,
-                trace::WavefrontInput {
-                    resources: res,
-                    pipes,
-                    pc,
-                    world,
-                    sky_sh_id: sky.sky_sh_id,
-                },
-            );
-        }
-
-        let Resources {
-            data,
-            work,
-            tiles,
-            scratch,
-        } = res;
-        let mut images = Vec::new();
-        let access = match self {
-            Begin => Write,
-            Filter => Read,
-            Guide if IRRADIANCE => Read,
-            _ => Both,
+        let stage = match *self {
+            Trace => {
+                let hits = trace::record_trace_rays(env, rdg, res, pipes, pc)?;
+                bb.insert_slot::<WavefrontHits<IRRADIANCE>>(hits);
+                return Ok(());
+            }
+            Decode => {
+                let hits = *bb.require_slot::<WavefrontHits<IRRADIANCE>>()?;
+                return trace::record_decode_and_shade(
+                    env,
+                    rdg,
+                    bb,
+                    trace::WavefrontDecodeInput {
+                        resources: res,
+                        hits,
+                        pipes,
+                        pc,
+                        world,
+                    },
+                );
+            }
+            Begin => AsyncStage::Begin,
+            Mark => AsyncStage::Mark,
+            Rank => AsyncStage::Rank,
+            Budget => AsyncStage::Budget,
+            Compact => AsyncStage::Compact,
+            Guide => AsyncStage::Guide,
+            Tiles => AsyncStage::Tiles,
+            Filter => AsyncStage::Filter,
         };
-        let mut buffers = vec![
-            (rdg.track_buffer(f.camera_buf.handle), Read),
-            (work.id, access),
-        ];
-        let relocates = IRRADIANCE && matches!(self, Guide);
-        if relocates || matches!(self, Begin | Rank | Compact | Filter) {
-            buffers.push((data.id, Both));
-        } else if matches!(self, Budget) {
-            buffers.push((data.id, Read));
-        }
-        if relocates || matches!(self, Rank | Compact) {
-            buffers.push((
-                rdg.track_buffer(f.feedback_buf.handle),
-                Buffer::ComputeAtomicOverlap,
-            ));
-        }
-        let slots = Groups([Resources::<IRRADIANCE>::VOLUME.cells.div_ceil(128), 1, 1]);
-        let probes = DispatchSize::indirect(work.id);
-        let (name, pipeline, size) = match self {
-            Trace => unreachable!(),
-            Begin => {
-                buffers.push((tiles.id, Write));
-                (
-                    pick::<IRRADIANCE>("RadianceBegin", "IrradianceBegin"),
-                    pipes.begin,
-                    slots,
-                )
-            }
-            Mark | Guide => {
-                if let Some(s) = seeds {
-                    buffers.push((s.samples.id, Read));
-                } else {
-                    buffers.push((rdg.track_buffer(t.vis64_buf.handle), Read));
-                    images.push(Image::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead));
-                }
-                let size = Groups(dispatch_64(count));
-                if relocates {
-                    ("IrradianceRelocate", pipes.guide, probes)
-                } else if matches!(self, Guide) {
-                    if let Some(b) = brdf {
-                        buffers.push((b.0.id, Read));
-                    }
-                    ("RadianceScatterBrdf", pipes.guide, size)
-                } else {
-                    (
-                        pick::<IRRADIANCE>("RadianceMark", "IrradianceMark"),
-                        pipes.mark,
-                        size,
-                    )
-                }
-            }
-            Rank => {
-                buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
-                (
-                    pick::<IRRADIANCE>("RadianceRank", "IrradianceRank"),
-                    pipes.rank,
-                    slots,
-                )
-            }
-            Budget => (
-                pick::<IRRADIANCE>("RadianceBudget", "IrradianceBudget"),
-                pipes.budget,
-                Groups([1; 3]),
-            ),
-            Compact => (
-                pick::<IRRADIANCE>("RadianceCompact", "IrradianceCompact"),
-                pipes.compact,
-                slots,
-            ),
-            Tiles => {
-                buffers.push((tiles.id, Both));
-                (
-                    pick::<IRRADIANCE>("RadianceBuildTiles", "IrradianceBuildTiles"),
-                    pipes.tiles,
-                    Groups(dispatch_64(RC_MAX_UPDATES)),
-                )
-            }
-            Filter => {
-                buffers.push((scratch.id, Read));
-                buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
-                rdg.mark_external_buffer_output(data.id);
-                if IRRADIANCE {
-                    bb.insert_slot::<FieldAtlas>(FieldAtlas { data, jobs: work });
-                } else {
-                    bb.insert_slot::<DirectionalCache>(DirectionalCache(data));
-                }
-                (
-                    pick::<IRRADIANCE>("RadianceFilter", "IrradianceFilter"),
-                    pipes.filter,
-                    probes,
-                )
-            }
-        };
-        let cmd = size.command(pipeline, &pc, false);
-        rdg.add_system(name, RdgQueue::AsyncCompute, images, buffers, cmd, false);
+        record_async_stage(
+            env,
+            rdg,
+            bb,
+            AsyncStageInput {
+                stage,
+                resources: res,
+                pipes,
+                pc,
+                seeds,
+                brdf,
+            },
+        );
         Ok(())
     }
 }

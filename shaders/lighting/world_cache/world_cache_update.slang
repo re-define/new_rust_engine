@@ -139,7 +139,7 @@ uint4 historyFor(GpuCamera cam,RadianceRecord l,SurfaceRecord s) {
         float3 p=recordPosition(cam,s);
         SurfaceRecord parent=worldParent(s);
         RadianceRecord prior;
-        if(lookupSurface(cam,pc.cache,parent,p,cellWidth(surfaceLevel(s)+1u),prior))l=prior;
+        if(lookupSurface(cam,pc.cache,parent,p,cellWidth(surfaceLevel(s)+1u),structuralIncidentKey(cam,p),prior))l=prior;
     }
     return uint4(l.incoming,l.outgoing,l.moment,l.samples);
 }

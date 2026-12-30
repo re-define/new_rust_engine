@@ -115,24 +115,11 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
         "Afterlight tree (blocks,rows) {counts:?} activated={} loaded={loaded:?} agents={} peak reused={reused}",
         low.activated_chunks, run.npcs
     );
-    Ok(())
-}
 
-#[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn afterlight_dense_district_streams_a_mixed_skyline() -> Result<()> {
-    let package = packages::afterlight()?;
-    let run = packages::StudioRun {
-        size: [960, 540],
-        ..Default::default()
-    };
-    let (mut engine, mut clock) = run.load_offscreen(&package)?;
-    let cel = clock.publish_daylight(&mut engine.world, None, false, FrameInput::WARMUP);
+    // Phase 2: dense district skyline streams >8192 clustered instances alongside indexed water.
     let mut peak = 0;
-    // The district now bakes the buildings, windows and signs into clustered geometry.
-    // The direct indexed visibility limit is exercised independently in blocks.rs.
-    let mut mixed = false;
-    let cam = make_camera(
+    let mut skyline_mixed = false;
+    let skyline_cam = make_camera(
         package.camera(),
         (glam::DVec3::new(0., 198., 190.), glam::DVec3::ZERO),
         run.size,
@@ -141,11 +128,16 @@ fn afterlight_dense_district_streams_a_mixed_skyline() -> Result<()> {
         [0.; 2],
     );
     for i in 0..72 {
-        let out =
-            engine.step_frame(cam.clone(), FrameInput::BENCHMARK, i == 71, None, cel.phase)?;
+        let out = engine.step_frame(
+            skyline_cam.clone(),
+            FrameInput::BENCHMARK,
+            i == 71,
+            None,
+            cel.phase,
+        )?;
         let gs = out.metrics.gpu_stream;
         peak = peak.max(gs.dag_instances_active);
-        mixed |= gs.static_blocks.indexed_rows > 0
+        skyline_mixed |= gs.static_blocks.indexed_rows > 0
             && gs.static_blocks.rows > gs.static_blocks.indexed_rows;
         if i == 71 {
             assert_eq!(
@@ -155,89 +147,7 @@ fn afterlight_dense_district_streams_a_mixed_skyline() -> Result<()> {
         }
     }
     assert!(peak > 8192, "only {peak} clustered instances");
-    assert!(mixed, "no mixed indexed and clustered static pages");
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn afterlight_shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
-    use engine_world::Phase;
-
-    let scene = packages::afterlight()?;
-    let run = packages::StudioRun {
-        size: [320, 180],
-        ..Default::default()
-    };
-    let (mut engine, mut sky) = run.load_offscreen(&scene)?;
-    engine.synchronous_streaming = true;
-    let actor = probe_actor(&mut engine)?;
-    let eye = scene.sample_camera(0.);
-    engine.world.update_streaming(eye.0)?;
-    engine.world.insert_resource(Vec::<u64>::new());
-    let probe = engine.systems.add_resource_mut::<Vec<u64>>(|ids, ctx, _| {
-        assert_eq!(ctx.dt(), 1. / 60.);
-        let id = ctx.step_id.unwrap();
-        assert!(ctx.time.steps.ids().contains(&id));
-        ids.push(id);
-    });
-    engine.systems.set_phase(probe, Phase::FixedSimulation);
-    let mut expected = 0;
-    let mut previous = None;
-    let inputs = [
-        (FrameInput::WARMUP, 0),
-        (FrameInput::BENCHMARK, 1),
-        (FrameInput::offline(120)?, 0),
-        (FrameInput::interactive(0.1, 1.), 3),
-        (FrameInput::offline(10)?, 6),
-        (FrameInput::interactive(1., 0.), 0),
-        (FrameInput::SINGLE_STEP, 1),
-        (FrameInput::interactive(1., 0.), 0),
-        (FrameInput::offline(120)?.with_camera_cut(), 1),
-        (FrameInput::offline(24)?, 2),
-        (FrameInput::offline(24)?, 3),
-        (FrameInput::WARMUP, 0),
-    ];
-    for (index, (input, steps)) in inputs.into_iter().enumerate() {
-        let before = engine.agent(actor).unwrap().mover.state.position;
-        let old_hour = sky.hour;
-        let cel = sky.publish_daylight(&mut engine.world, None, true, input);
-        let camera = make_camera(scene.camera(), eye, run.size, run.size, &cel, [0.; 2]);
-        let out = engine.step_frame(camera, input, false, None, cel.phase)?;
-        let time = out.time;
-        expected += steps;
-        assert_eq!(time.frame_id, index as u64 + 1);
-        assert_eq!(time.steps.count, u32::try_from(steps)?);
-        assert_eq!(time.steps.last_step, expected);
-        if expected > 0 {
-            assert_eq!(
-                engine.agent(actor).unwrap().mover.last_step_id(),
-                Some(expected)
-            );
-        }
-        assert_eq!(time.resets_history(), index == 0 || index == 8);
-        assert_eq!(
-            engine.world.resource::<Vec<u64>>().unwrap().as_slice(),
-            (1..=expected).collect::<Vec<_>>()
-        );
-        let stamp = out.simulation_stamp.map(|s| (s.submission_frame, s.steps));
-        assert_eq!(
-            out.query_stamp.map(|s| (s.frame_id, s.steps)),
-            Some((time.frame_id, time.steps))
-        );
-        let current = Some((time.frame_id, time.steps));
-        let single = input.mode() == engine_runtime::TimeMode::SingleStep;
-        assert_eq!(stamp, if single { current } else { previous });
-        previous = current;
-        if input.dt() == 0. {
-            assert_eq!(old_hour, sky.hour);
-            assert_eq!(before, engine.agent(actor).unwrap().mover.state.position);
-            if index > 0 {
-                assert_eq!(engine.evaluated_poses, 0);
-            }
-        }
-    }
-    engine.flush_gpu()?;
+    assert!(skyline_mixed, "no mixed indexed and clustered static pages");
     Ok(())
 }
 

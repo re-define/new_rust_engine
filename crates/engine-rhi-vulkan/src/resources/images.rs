@@ -55,27 +55,6 @@ impl TransientMemoryHeap {
     pub fn allocation_id(&self) -> u64 {
         self.allocation.id
     }
-
-    fn allocate(
-        device: &Arc<VulkanDevice>,
-        name: &str,
-        targets: &[TransientImage<'_>],
-    ) -> Result<Arc<Self>> {
-        let mut total_size = 0u64;
-        let mut max_align = 1u64;
-        let mut mem_type_bits = u32::MAX;
-        for target in targets {
-            let reqs = target.requirements;
-            total_size = total_size.max(target.range().end);
-            max_align = max_align.max(reqs.alignment.max(1));
-            mem_type_bits &= reqs.memory_type_bits;
-        }
-        ensure!(
-            mem_type_bits != 0,
-            "TransientMemoryHeap '{name}' images have incompatible Vulkan memory_type_bits"
-        );
-        Self::allocate_raw(device, name, total_size, max_align, mem_type_bits, false)
-    }
 }
 
 enum ImageMemory {
@@ -154,6 +133,7 @@ fn image_queue_families(device: &VulkanDevice, usage: ImageUsage) -> ([u32; 3], 
     }
     if device.queues.transfer != device.queues.graphics
         && device.queues.transfer != device.queues.compute
+        && !usage.contains(ImageUsage::DEPTH_STENCIL_ATTACHMENT)
         && usage.intersects(ImageUsage::TRANSFER_DST | ImageUsage::TRANSFER_SRC)
     {
         qfams[len] = device.queues.transfer;
@@ -440,36 +420,6 @@ impl<'a> TransientImage<'a> {
 
     pub fn range(&self) -> Range<u64> {
         binding_range(self.requirements, self.offset)
-    }
-
-    fn bind_slice(name: &str, targets: &mut [Self]) -> Result<Arc<TransientMemoryHeap>> {
-        let first = targets.first().context("empty transient image group")?;
-        let device = Arc::clone(&first.image.device);
-        ensure!(
-            targets
-                .iter()
-                .all(|t| Arc::ptr_eq(&device, &t.image.device)),
-            "mixed devices in transient heap '{name}'"
-        );
-        let heap = TransientMemoryHeap::allocate(&device, name, targets)?;
-        for target in targets {
-            let offset = target.range().start;
-            target.image.bind(
-                target.name,
-                ImageMemory::Shared(Arc::clone(&heap)),
-                offset,
-                target.requirements.size,
-            )?;
-        }
-        Ok(heap)
-    }
-
-    pub fn bind<const N: usize>(
-        name: &str,
-        mut targets: [Self; N],
-    ) -> Result<(Arc<TransientMemoryHeap>, [GpuImage; N])> {
-        let heap = Self::bind_slice(name, &mut targets)?;
-        Ok((heap, targets.map(|t| t.image)))
     }
 
     /// Place and bind this unbound transient image at its configured offset inside an

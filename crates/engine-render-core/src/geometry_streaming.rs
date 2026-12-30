@@ -17,16 +17,12 @@ use assets::{
     ResidentStreamingPage, RootUploadPayload,
 };
 pub(crate) use clas_pool::{ClasPagePool, ClasPipelines, ClasSyncInput, PageClasEvent};
-#[cfg(test)]
-use hints::ViewHints;
 
 use crate::layout::{GEOM_ROOT_BANK_PAGES, GEOM_STREAM_BANK_PAGES};
 use crate::paging::{PageBudgets, PageLru};
 use anyhow::Result;
 use engine_assets::{ROOT_PAGE_BYTES, STREAMING_PAGE_BYTES};
 use engine_jobs::io::IoPool;
-#[cfg(test)]
-use engine_jobs::io::IoRequest;
 use engine_jobs::{PageStreamer, PageStreamerConfig};
 use engine_rhi::BufferUsage;
 use engine_rhi_vulkan::{
@@ -211,20 +207,25 @@ impl GeometryStreamingSystem {
     }
 
     #[inline]
-    pub(crate) fn can_grow_stream_pool(&self) -> bool {
+    fn pending_stream_count(&self) -> usize {
+        self.streamer.in_flight_count() + self.ready_stream_pages.len()
+    }
+
+    #[inline]
+    fn can_grow_stream_pool(&self) -> bool {
         self.stats.stream_pages_capacity < self.max_stream_pages
             && self.stream_banks.len() < GEOM_STREAM_BANKS
     }
 
     #[inline]
-    pub(crate) fn stream_unallocated_slots(&self) -> usize {
+    fn stream_unallocated_slots(&self) -> usize {
         self.max_stream_pages
             .saturating_sub(self.stats.stream_pages_capacity) as usize
     }
 
     /// Grow the streaming page pool by one 32 MiB bank (`GEOM_STREAM_BANK_PAGES = 256` slots)
     /// when free slots are exhausted and capacity remains below `max_stream_pages`.
-    pub(crate) fn ensure_stream_bank(&mut self) -> Result<bool> {
+    fn ensure_stream_bank(&mut self) -> Result<bool> {
         if !self.can_grow_stream_pool() {
             return Ok(false);
         }
@@ -248,15 +249,15 @@ impl GeometryStreamingSystem {
     }
 
     pub(crate) fn stream_addresses(&self) -> [u64; GEOM_STREAM_BANKS] {
-        std::array::from_fn(|i| self.stream_banks.get(i).map_or(0, |b| b.device_address))
+        bank_addresses(&self.stream_banks)
     }
 
-    pub(crate) fn stream_bank_handles(&self) -> [engine_rhi::BufferHandle; GEOM_STREAM_BANKS] {
-        std::array::from_fn(|i| {
-            self.stream_banks
-                .get(i)
-                .map_or(engine_rhi::BufferHandle::null(), |b| b.handle)
-        })
+    fn root_bank_handle_array(&self) -> [engine_rhi::BufferHandle; GEOM_ROOT_BANKS] {
+        bank_handles(&self.root_banks)
+    }
+
+    fn stream_bank_handles(&self) -> [engine_rhi::BufferHandle; GEOM_STREAM_BANKS] {
+        bank_handles(&self.stream_banks)
     }
 
     fn reserve_roots(&mut self, count: usize) -> Result<bool> {
@@ -283,16 +284,16 @@ impl GeometryStreamingSystem {
     }
 
     pub(crate) fn root_addresses(&self) -> [u64; GEOM_ROOT_BANKS] {
-        std::array::from_fn(|i| self.root_banks.get(i).map_or(0, |b| b.device_address))
+        bank_addresses(&self.root_banks)
     }
 
     #[inline]
-    pub(crate) fn root_pages_capacity(&self) -> u32 {
+    fn root_pages_capacity(&self) -> u32 {
         self.stats.root_pages_capacity
     }
 
     #[inline]
-    pub(crate) fn stream_pages_capacity(&self) -> u32 {
+    fn stream_pages_capacity(&self) -> u32 {
         self.stats.stream_pages_capacity
     }
 
@@ -304,24 +305,26 @@ impl GeometryStreamingSystem {
         self.stream_banks.iter().map(|b| b.handle).collect()
     }
 
-    pub(crate) fn root_page_bda(&self, slot: u32) -> Option<u64> {
-        let bank = (slot / GEOM_ROOT_BANK_PAGES) as usize;
-        let local = u64::from(slot % GEOM_ROOT_BANK_PAGES);
-        self.root_banks
-            .get(bank)
-            .map(|b| b.device_address + local * ROOT_PAGE_BYTES as u64)
+    fn root_page_bda(&self, slot: u32) -> Option<u64> {
+        page_bda(
+            &self.root_banks,
+            slot,
+            GEOM_ROOT_BANK_PAGES,
+            ROOT_PAGE_BYTES,
+        )
     }
 
-    pub(crate) fn stream_page_bda(&self, slot: u32) -> Option<u64> {
-        let bank = (slot / GEOM_STREAM_BANK_PAGES) as usize;
-        let local = u64::from(slot % GEOM_STREAM_BANK_PAGES);
-        self.stream_banks
-            .get(bank)
-            .map(|b| b.device_address + local * STREAMING_PAGE_BYTES as u64)
+    fn stream_page_bda(&self, slot: u32) -> Option<u64> {
+        page_bda(
+            &self.stream_banks,
+            slot,
+            GEOM_STREAM_BANK_PAGES,
+            STREAMING_PAGE_BYTES,
+        )
     }
 
     #[inline]
-    pub(crate) fn is_page_resident(&self, is_root: bool, phys_slot: u32) -> bool {
+    fn is_page_resident(&self, is_root: bool, phys_slot: u32) -> bool {
         if is_root {
             self.root_slot_resident
                 .get(phys_slot as usize)
@@ -334,7 +337,7 @@ impl GeometryStreamingSystem {
         }
     }
 
-    pub(crate) fn push_clas_event(&mut self, event: PageClasEvent) {
+    fn push_clas_event(&mut self, event: PageClasEvent) {
         if !self.clas_tracking_enabled {
             return;
         }
@@ -363,7 +366,7 @@ impl GeometryStreamingSystem {
         }
     }
 
-    pub(crate) fn drain_clas_events(&mut self) -> Vec<PageClasEvent> {
+    fn drain_clas_events(&mut self) -> Vec<PageClasEvent> {
         if self.pending_clas_evictions.is_empty() && self.pending_clas_installs.is_empty() {
             return Vec::new();
         }
@@ -386,4 +389,24 @@ impl GeometryStreamingSystem {
         }
         out
     }
+}
+
+fn bank_addresses<const N: usize>(banks: &[GpuBuffer]) -> [u64; N] {
+    std::array::from_fn(|i| banks.get(i).map_or(0, |b| b.device_address))
+}
+
+fn bank_handles<const N: usize>(banks: &[GpuBuffer]) -> [engine_rhi::BufferHandle; N] {
+    std::array::from_fn(|i| {
+        banks
+            .get(i)
+            .map_or(engine_rhi::BufferHandle::null(), |b| b.handle)
+    })
+}
+
+fn page_bda(banks: &[GpuBuffer], slot: u32, bank_pages: u32, page_bytes: usize) -> Option<u64> {
+    let bank = (slot / bank_pages) as usize;
+    let local = u64::from(slot % bank_pages);
+    banks
+        .get(bank)
+        .map(|b| b.device_address + local * page_bytes as u64)
 }

@@ -30,14 +30,21 @@ impl ImageInfo {
             vk::Format::BC5_UNORM_BLOCK
             | vk::Format::BC7_UNORM_BLOCK
             | vk::Format::BC7_SRGB_BLOCK => ([4, 4, 1], 16_u64),
+            vk::Format::R8_UNORM => ([1; 3], 1),
+            vk::Format::R8G8_UNORM | vk::Format::R16_SFLOAT => ([1; 3], 2),
             vk::Format::R8G8B8A8_UNORM
             | vk::Format::R8G8B8A8_SRGB
             | vk::Format::B8G8R8A8_UNORM
             | vk::Format::B8G8R8A8_SRGB
+            | vk::Format::A2B10G10R10_UNORM_PACK32
+            | vk::Format::B10G11R11_UFLOAT_PACK32
+            | vk::Format::R16G16_SFLOAT
             | vk::Format::R32_UINT
             | vk::Format::R32_SFLOAT => ([1; 3], 4),
-            vk::Format::R32G32_UINT | vk::Format::R16G16B16A16_SFLOAT => ([1; 3], 8),
-            vk::Format::R8_UNORM => ([1; 3], 1),
+            vk::Format::R32G32_UINT
+            | vk::Format::R32G32_SFLOAT
+            | vk::Format::R16G16B16A16_SFLOAT => ([1; 3], 8),
+            vk::Format::R32G32B32A32_SFLOAT => ([1; 3], 16),
             _ => anyhow::bail!("unknown copy footprint for Vulkan format {}", self.format),
         };
         let mut size = bytes;

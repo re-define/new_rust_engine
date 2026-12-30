@@ -6,7 +6,7 @@ mod buffers;
 mod images;
 
 pub use buffers::TransientBufferPool;
-pub use images::{AllocatedTransient, TransientTargetPool};
+pub use images::{AllocatedTransient, TransientTargetPool, TransientTargetRepack};
 
 use crate::rdg::transient::{IntervalPackSpec, PackResult, RdgGanttBar, TransientInterval};
 use anyhow::Result;

@@ -89,15 +89,16 @@ void cs_rank(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     uint slot=id.x;
     uint* control=rcControl();
     if(slot<RC_COUNT) {
-        rcReady(pc.data)[slot]=0;
         bool reset=control[3]==1u;
         if(reset) {
+            rcReady(pc.data)[slot]=0;
             if(slot<RC_PAGES)rcFree(pc.data)[slot]=slot+1u;
             rcCells(pc.data)[slot]=(RcCell)0;
         }
         uint demand=rcDemand()[slot];
         RcCell cell=rcCells(pc.data)[slot];
         if(demand!=0 || cell.page!=0) {
+            if(!reset && cell.page!=0)rcReady(pc.data)[slot]=0;
             GpuCamera cam=*(GpuCamera*)pc.camera;
             uint frame=cam.screen_and_counts.w;
             uint level=slot/RC_CELLS;

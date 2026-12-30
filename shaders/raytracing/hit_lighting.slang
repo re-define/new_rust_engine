@@ -17,19 +17,24 @@ float3 localHitLighting(GpuCamera cam, uint64_t tlas,
     bool inside = all(cell >= 0) && all(cell < WORLD_GRID);
     uint offset = worldCellIndex(clamp(cell, 0, WORLD_GRID - 1));
     uint* grid = (uint*)cam.world_light_grid;
-    uint tail = inside ? grid[offset + WORLD_LIGHT_STRIDE - 1u] : 0u;
-    uint count = inside ? (WORLD_LIGHT_ANCHORS + min(tail, WORLD_LIGHT_TAIL)) : 0u;
+    // Empty-cell fast path: `tail` is only incremented after all 4 anchor slots are populated,
+    // so `firstKey == 0` guarantees 0 local candidates (skipping `tail` load, `pcg32`, and loop).
+    uint firstKey = inside ? (grid[offset] & 4095u) : 0u;
+    uint tail = (firstKey != 0u) ? grid[offset + WORLD_LIGHT_STRIDE - 1u] : 0u;
+    uint count = (firstKey != 0u) ? (WORLD_LIGHT_ANCHORS + min(tail, WORLD_LIGHT_TAIL)) : 0u;
     bool shadows = (cam.camera_flags & CAMERA_FLAG_LOCAL_SHADOW) != 0;
     uint2 coord = worldVertexCoord(cam.screen_and_counts.xy, path);
     uint frame = cam.screen_and_counts.w;
-    float lightPhase = pcg32(worldDimension(coord, frame, 0, WORLD_SELECT_LIGHT)).x;
+    float lightPhase = (firstKey != 0u)
+        ? pcg32(worldDimension(coord, frame, 0, WORLD_SELECT_LIGHT)).x
+        : 0.0;
     float2 area = pcg16(worldDimension(coord, frame, 0, WORLD_AREA_SAMPLE)).xy;
     GpuLight* lights = (GpuLight*)cam.world_lights;
     Reservoir<HitEmitter> pick = (Reservoir<HitEmitter>)0;
     uint candidates = 0, shadowCandidates = 0;
     float3 result = 0;
     [loop] for (uint i = 0; i < count; i++) {
-        uint key = grid[offset + i] & 4095u;
+        uint key = (i == 0u) ? firstKey : (grid[offset + i] & 4095u);
         if (key == 0) break;
         ++candidates;
         GpuLight l = lights[key - 1];
@@ -60,17 +65,34 @@ float3 localHitLighting(GpuCamera cam, uint64_t tlas,
     }
     bool shadowSelected = false;
     if (pick.valid()) {
-        float visible = 1.0;
+        // Unify sun + local shadow queries into ONE `indirectShadowRay` so mixed warps execute
+        // a single converged hardware traversal instead of serializing two `RayQuery` branches.
+        bool traceShadow = false;
+        float3 sOrig = 0, sDir = 0;
+        float sDist = 0, sMin = 0.003;
         if (pick.selected.id == ~0u) {
             if (sunId == cam.primary_shadow_light_idx && (cam.camera_flags & CAMERA_FLAG_SUN_SHADOW) != 0) {
-                float3 d = normalize(sun + cam.shadow_direction_radius.w * diskDirection(sun, area));
-                visible = indirectShadowRay(cam, tlas, offsetSurface(p, ng, d), d, float(GI_TRACE_METRES)) ? 0.0 : 1.0;
+                sDir = normalize(sun + cam.shadow_direction_radius.w * diskDirection(sun, area));
+                sOrig = offsetSurface(p, ng, sDir);
+                sDist = float(GI_TRACE_METRES);
+                sMin = 0.003;
+                traceShadow = true;
             }
         } else {
             GpuLight l = lights[pick.selected.id];
             shadowSelected = requiresVisibility(l, shadows);
-            visible = indirectLocalVisibility(cam, tlas, shadows, l, p, ng, area);
+            if (shadowSelected && tlas != 0) {
+                VisibilityQuery q = lightQuery(l, p, ng, area);
+                if (q.distance > 0.01) {
+                    sOrig = q.origin;
+                    sDir = q.direction;
+                    sDist = q.distance;
+                    sMin = 0.01;
+                    traceShadow = true;
+                }
+            }
         }
+        float visible = (traceShadow && indirectShadowRay(cam, tlas, sOrig, sDir, sDist, sMin)) ? 0.0 : 1.0;
         result += pick.selected.energy * (visible * pick.enumeratedWeight());
     }
     uint64_t feedback = viewFeedback(cam);

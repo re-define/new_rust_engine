@@ -106,10 +106,12 @@ struct RayShadowPush {
     normal: u32,
     mask: u32,
     albedo: u32,
-    _pad: u32,
+    flags: u32,
 }
 engine_render_core::assert_push_abi!(RayShadowPush =>
     pipelines::shaders::RAY_SHADOW_COMP_PUSH_BYTES,
+    pipelines::shaders::RAY_SHADOW_FIXED_COMP_PUSH_BYTES,
+    pipelines::shaders::RAY_SHADOW_NO_VM_COMP_PUSH_BYTES,
 );
 
 pub(crate) struct RayShadows;
@@ -146,17 +148,25 @@ impl RenderSystem for RayShadows {
             let material = rdg.track_buffer(env.gpu_scene.world.material_table_buf.handle);
             buffers.push((material, RdgBufferUsage::ComputeStorageRead));
         }
+        let rays = &env.gpu_scene.world.rays;
         let pc = RayShadowPush {
             cutouts,
             camera: fb.camera_buf.device_address,
             vis64: targets.vis64_buf.device_address,
-            tlas: env.gpu_scene.world.rays.primary(),
+            tlas: rays.primary(),
             normal: rdg.image_info(normal).sampled_slot,
             mask: rdg.image_info(mask).storage_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
-            _pad: 0,
+            flags: u32::from(env.gpu_scene.has_tessellation()),
         };
         let pipes = RayShadowPipeline::get(env)?;
+        let pipe = if rays.opaque_geometry() {
+            pipes.ray_shadow_fixed
+        } else if !rays.has_interpreted_cutout() {
+            pipes.ray_shadow_no_vm
+        } else {
+            pipes.ray_shadow
+        };
         rdg.add_system(
             "MegaGeometryRayShadows",
             RdgQueue::AsyncCompute,
@@ -166,8 +176,8 @@ impl RenderSystem for RayShadows {
                 RdgImageAccess::all(mask, RdgUsage::ComputeStorageWrite),
             ],
             buffers,
-            DispatchSize::Groups([targets.width.div_ceil(8), targets.height.div_ceil(8), 1])
-                .command(pipes.ray_shadow, &pc, true),
+            DispatchSize::Groups([targets.width.div_ceil(16), targets.height.div_ceil(8), 1])
+                .command(pipe, &pc, true),
             false,
         );
         Ok(())
@@ -346,7 +356,7 @@ impl VsmContext {
                 (self.mapping, RdgBufferUsage::ComputeStorageWrite),
                 (self.dirty, RdgBufferUsage::ComputeStorageWrite),
                 (self.args, RdgBufferUsage::ComputeStorageWrite),
-                (feedback_buf, RdgBufferUsage::ComputeStorageReadWrite),
+                (feedback_buf, RdgBufferUsage::ComputeAtomicOverlap),
             ],
             GpuCommand::compute(self.pipes.vsm_allocate, &alloc_pc, [1, 1, 1]),
             false,
@@ -394,23 +404,19 @@ impl VsmContext {
     fn resolve(&self, env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &RenderBlackboard) {
         let targets = &env.gpu_scene.viewport.targets;
         let fb = env.frame_buffers();
-        let smap_far_id = self.far_map;
-        let vsm_pool_id = self.pool;
-        let smask_id = bb.shadow_mask;
-        let nrm_id = bb.gbuf_normal;
         let vis64_buf = rdg.track_buffer(targets.vis64_buf.handle);
-        let smap_far_info = rdg.image_info(smap_far_id);
-        let inv_shadow_far_res = 1.0 / (smap_far_info.extent.width.max(1) as f32);
+        let far_info = rdg.image_info(self.far_map);
+        let inv_shadow_far_res = 1.0 / (far_info.extent.width.max(1) as f32);
         let mask_pc = ShadowMaskPush {
             camera_bda: fb.camera_buf.device_address,
             vsm_frame_bda: fb.vsm_frame_buf.device_address,
             vsm_mapping_bda: self.vsm.mapping_buf.device_address,
             vis64_bda: targets.vis64_buf.device_address,
-            gbuf_nrm_slot: rdg.image_info(nrm_id).sampled_slot,
+            gbuf_nrm_slot: rdg.image_info(bb.gbuf_normal).sampled_slot,
             inv_shadow_far_res,
-            shadow_map_far_slot: smap_far_info.sampled_slot,
-            vsm_pool_slot: rdg.image_info(vsm_pool_id).sampled_slot,
-            out_shadow_mask_slot: rdg.image_info(smask_id).storage_slot,
+            shadow_map_far_slot: far_info.sampled_slot,
+            vsm_pool_slot: rdg.image_info(self.pool).sampled_slot,
+            out_shadow_mask_slot: rdg.image_info(bb.shadow_mask).storage_slot,
             width: targets.width,
             height: targets.height,
             _pad0: 0,
@@ -419,10 +425,10 @@ impl VsmContext {
             "ShadowMaskResolvePass",
             RdgQueue::Graphics,
             vec![
-                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(smap_far_id, RdgUsage::DepthAttachmentReadOnly),
-                RdgImageAccess::all(vsm_pool_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(smask_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(self.far_map, RdgUsage::DepthAttachmentReadOnly),
+                RdgImageAccess::all(self.pool, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(bb.shadow_mask, RdgUsage::ComputeStorageWrite),
             ],
             vec![
                 (self.camera, RdgBufferUsage::ComputeStorageRead),
@@ -437,7 +443,7 @@ impl VsmContext {
             ),
             false,
         );
-        rdg.mark_external_output_with_usage(vsm_pool_id, RdgUsage::ShaderSampledRead);
+        rdg.mark_external_output_with_usage(self.pool, RdgUsage::ShaderSampledRead);
         rdg.mark_external_buffer_output(self.tags);
         rdg.mark_external_buffer_output(self.depth);
     }

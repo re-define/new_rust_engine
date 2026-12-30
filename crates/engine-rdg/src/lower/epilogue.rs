@@ -62,6 +62,15 @@ impl EpilogueMode {
     }
 }
 
+#[inline]
+fn resolve_clamped_range(base: u32, count: u32, total: u32) -> (u32, u32) {
+    if count == 0 {
+        (0, total)
+    } else {
+        (base, (base + count).min(total))
+    }
+}
+
 /// Unified uniform-vs-per-subresource image transition helper shared by cross-queue epilogues (5E)
 /// and frame-end external output final transitions (5F).
 fn transition_image_epilogue_range(
@@ -76,22 +85,8 @@ fn transition_image_epilogue_range(
     let aspect = img.res.aspect;
     let total_mips = img.mip_count() as u32;
     let total_layers = img.layer_count() as u32;
-    let (mb, me) = if target.mip_count == 0 {
-        (0, total_mips)
-    } else {
-        (
-            target.base_mip,
-            (target.base_mip + target.mip_count).min(total_mips),
-        )
-    };
-    let (lb, le) = if target.layer_count == 0 {
-        (0, total_layers)
-    } else {
-        (
-            target.base_layer,
-            (target.base_layer + target.layer_count).min(total_layers),
-        )
-    };
+    let (mb, me) = resolve_clamped_range(target.base_mip, target.mip_count, total_mips);
+    let (lb, le) = resolve_clamped_range(target.base_layer, target.layer_count, total_layers);
     let full = mb == 0 && me == total_mips && lb == 0 && le == total_layers;
     let make_barrier = |sub: &SubresourceTrack, bm: u32, mc: u32, bl: u32, lc: u32| {
         let same_scope = mode.in_scope(sub);

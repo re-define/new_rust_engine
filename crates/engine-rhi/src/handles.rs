@@ -50,10 +50,6 @@ define_handle!(
     ImageViewHandle
 );
 define_handle!(
-    /// Opaque handle to a GPU texture sampler.
-    SamplerHandle
-);
-define_handle!(
     /// Opaque handle to a compiled graphics or compute pipeline.
     PipelineHandle
 );

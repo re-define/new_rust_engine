@@ -77,7 +77,10 @@ float4 sampleAerialLutTrilinear(uint aerial_slot, float2 uv, float dist_km) {
 #include "core/noise.slang"
 
 // Sculptural towering cumulus cloud SDF field on horizon panorama coordinates `(az, elev)`.
-float evalCumulusDensity(float2 q, float coverage, float puffiness, float drift) {
+// `earlyCull == true` skips 3D FBM noise octaves whenever the analytical upper bound proves `dens <= 0`.
+float evalCumulusDensity<let earlyCull:bool>(
+    float2 q, float coverage, float puffiness, float drift, float s_az, float c_az
+) {
     // 7 sculptural multi-lobe cauliflower cloud towers positioned around the horizon
     // (Hero tower at az ≈ +0.02 rises dramatically directly behind the Diving Bell!)
     static const float4 kTowers[7] = {
@@ -89,29 +92,39 @@ float evalCumulusDensity(float2 q, float coverage, float puffiness, float drift)
         float4(-1.05, 0.18, 0.38, 0.30),
         float4( 1.25, 0.17, 0.38, 0.26)
     };
-    float d = -1.0;
+    float minDist2 = 4.0;
     float2 qp = q + float2(drift, 0.0);
+    float rxScale = 0.76 + 0.46 * coverage;
+    float ryScale = puffiness * (0.68 + 0.50 * coverage);
     [unroll] for (int i = 0; i < 7; ++i) {
         float4 t = kTowers[i];
-        float da = atan2(sin(qp.x - t.x), cos(qp.x - t.x));
-        float rx = t.z * (0.76 + 0.46 * coverage);
-        float ry = t.w * puffiness * (0.68 + 0.50 * coverage);
-        float2 p = float2(da / max(rx, 0.05), (qp.y - t.y * puffiness) / max(ry, 0.05));
-        float lobeMain = 1.0 - length(p);
-        float lobeTop  = 1.0 - length((p - float2( 0.04, 0.56)) * float2(1.42, 1.32));
-        float lobeSideL = 1.0 - length((p - float2(-0.46,-0.16)) * float2(1.32, 1.48));
-        float lobeSideR = 1.0 - length((p - float2( 0.44,-0.14)) * float2(1.28, 1.44));
-        float tower = max(max(lobeMain, lobeTop), max(lobeSideL, lobeSideR));
-        d = max(d, tower);
+        float da = qp.x - t.x;
+        da -= 6.283185307 * floor((da + 3.141592654) * 0.15915494309);
+        float2 p = float2(
+            da * rcp(max(t.z * rxScale, 0.05)),
+            (qp.y - t.y * puffiness) * rcp(max(t.w * ryScale, 0.05))
+        );
+        float2 pTop = (p - float2( 0.04,  0.56)) * float2(1.42, 1.32);
+        float2 pSideL = (p - float2(-0.46, -0.16)) * float2(1.32, 1.48);
+        float2 pSideR = (p - float2( 0.44, -0.14)) * float2(1.28, 1.44);
+        float d2 = min(min(dot(p, p), dot(pTop, pTop)), min(dot(pSideL, pSideL), dot(pSideR, pSideR)));
+        minDist2 = min(minDist2, d2);
     }
+    float d = 1.0 - sqrt(minDist2);
+    float elevMask = smoothstep(-0.005, 0.045, q.y);
+    float thresh = lerp(0.56, 0.04, saturate(coverage));
+    // `fbm3` sums 4 octaves in `[0, 1]` with weights 0.5+0.25+0.125+0.0625 = 0.9375 (< 0.94):
+    // max billow delta <= (0.94 - 0.48) * 0.56 = 0.2576, max detail delta <= (0.94 - 0.5) * 0.20 = 0.0880.
+    if (earlyCull && (d + 0.3456) * elevMask <= thresh) return -1.0;
+
     // Seamless 3D cylindrical noise eliminates the `az = +-pi` (+Z meridian) hard discontinuity!
-    float s_az = sin(qp.x);
-    float c_az = cos(qp.x);
     float billow = fbm3(float3(c_az * 5.8, s_az * 5.8, qp.y * 11.5));
+    float cloudBillow = d + (billow - 0.48) * 0.56;
+    if (earlyCull && (cloudBillow + 0.0880) * elevMask <= thresh) return -1.0;
+
     float detail = fbm3(float3(c_az * 15.0 + 4.1, s_az * 15.0 - 2.7, qp.y * 28.0));
-    float cloud = d + (billow - 0.48) * 0.56 + (detail - 0.5) * 0.20;
-    cloud *= smoothstep(-0.005, 0.045, q.y);
-    return cloud - lerp(0.56, 0.04, saturate(coverage));
+    float cloud = cloudBillow + (detail - 0.5) * 0.20;
+    return cloud * elevMask - thresh;
 }
 
 // Ramp-shaded Ghibli sky & towering cumulus clouds (`CA_Ramp`: directional N·L + cavity AO)
@@ -129,16 +142,25 @@ float3 evalStylizedSky(GpuCamera cam, GpuStylizedParams sty, float3 viewDir) {
     // Gentle sunlit atmospheric glow toward sun direction
     float3 sunDir = normalize(cam.sun_dir_and_hour.xyz);
     float sunDot = saturate(dot(viewDir, sunDir));
-    sky += sty.cloud_lit_params.rgb * (pow(sunDot, 12.0) * 0.08 + pow(sunDot, 128.0) * 0.25);
+    float s2 = sunDot * sunDot;
+    float s4 = s2 * s2;
+    float s12 = s4 * s4 * s4;
+    float s16 = s4 * s4;
+    float s32 = s16 * s16;
+    float s64 = s32 * s32;
+    float s128 = s64 * s64;
+    sky += sty.cloud_lit_params.rgb * (s12 * 0.08 + s128 * 0.25);
 
     float cov = saturate(sty.sky_zenith_cloud.w);
-    if (cov > 0.01 && viewDir.y > -0.02) {
+    if (cov > 0.01 && viewDir.y > 0.004) {
         float az = atan2(viewDir.x, -viewDir.z);
         float2 q = float2(az, viewDir.y);
         float puff = max(sty.cloud_lit_params.w, 0.35);
         float drift = sty.cloud_shadow_drift.w;
+        float s_az, c_az;
+        sincos(q.x + drift, s_az, c_az);
 
-        float dens = evalCumulusDensity(q, cov, puff, drift);
+        float dens = evalCumulusDensity<true>(q, cov, puff, drift, s_az, c_az);
         float alpha = smoothstep(0.0, 0.068, dens);
 
         if (alpha > 1e-3) {
@@ -146,8 +168,11 @@ float3 evalStylizedSky(GpuCamera cam, GpuStylizedParams sty, float3 viewDir) {
             float sunAz = atan2(sunDir.x, -sunDir.z);
             float2 sun2 = normalize(float2(sin(sunAz - az), max(sunDir.y, 0.32)));
             float eps = 0.020;
-            float densTowardSun = evalCumulusDensity(q + sun2 * eps, cov, puff, drift);
-            float densUp        = evalCumulusDensity(q + float2(0.0, eps), cov, puff, drift);
+            float2 qSun = q + sun2 * eps;
+            float s_sun, c_sun;
+            sincos(qSun.x + drift, s_sun, c_sun);
+            float densTowardSun = evalCumulusDensity<false>(qSun, cov, puff, drift, s_sun, c_sun);
+            float densUp        = evalCumulusDensity<false>(q + float2(0.0, eps), cov, puff, drift, s_az, c_az);
             float dirLight = saturate(0.50 + (dens - densTowardSun) * 4.4 + (dens - densUp) * 1.8);
 
             // Cavity / vertical AO channel (G channel darkening in cloud underbelly!)
@@ -169,10 +194,14 @@ float3 evalStylizedSky(GpuCamera cam, GpuStylizedParams sty, float3 viewDir) {
 
         // Delicate high-altitude stylized cirrus wisps (seamless around full 360 deg azimuth)
         float wispElev = smoothstep(0.16, 0.42, viewDir.y) * (1.0 - smoothstep(0.65, 0.92, viewDir.y));
-        float wispAng = az + drift * 0.54;
-        float wispN = fbm3(float3(cos(wispAng) * 2.6, sin(wispAng) * 2.6, viewDir.y * 8.5));
-        float wispMask = smoothstep(0.58, 0.80, wispN) * wispElev * saturate(0.28 + cov * 0.35) * 0.24;
-        sky = lerp(sky, lerp(sty.cloud_shadow_drift.rgb, sty.cloud_lit_params.rgb, 0.82), wispMask);
+        if (wispElev > 0.0) {
+            float wispAng = az + drift * 0.54;
+            float s_w, c_w;
+            sincos(wispAng, s_w, c_w);
+            float wispN = fbm3(float3(c_w * 2.6, s_w * 2.6, viewDir.y * 8.5));
+            float wispMask = smoothstep(0.58, 0.80, wispN) * wispElev * saturate(0.28 + cov * 0.35) * 0.24;
+            sky = lerp(sky, lerp(sty.cloud_shadow_drift.rgb, sty.cloud_lit_params.rgb, 0.82), wispMask);
+        }
     }
     return sky;
 }
@@ -185,14 +214,14 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint2 screen_sz = uint2(pc.width, pc.height);
     uint64_t v64 = ((uint64_t*)pc.vis64_bda)[tid.y * pc.width + tid.x];
     bool is_sky = (v64 == 0ull);
-    GpuStylizedParams sty = (pc.stylized_bda != 0) ? *(GpuStylizedParams*)pc.stylized_bda : (GpuStylizedParams)0;
-    float stySkyW = saturate(sty.shadow_tint_sky.w);
 
     if (is_sky) {
+        GpuStylizedParams sty = (pc.stylized_bda != 0) ? *(GpuStylizedParams*)pc.stylized_bda : (GpuStylizedParams)0;
+        float stySkyW = saturate(sty.shadow_tint_sky.w);
         float2 uv = (float2(tid.xy) + 0.5) / float2(screen_sz);
         float2 ndc = uv * 2.0 - 1.0;
-        float4 far_w = mul(cam.inv_view_proj, float4(ndc, 0.001, 1.0));
-        float3 view_dir = normalize(far_w.xyz / max(abs(far_w.w), 1e-5));
+        float3 view_ray = float3((ndc + cam.jitter_and_flags.xy) / float2(cam.proj[0][0], cam.proj[1][1]), -1.0);
+        float3 view_dir = normalize(mul(transpose((float3x3)cam.view), view_ray));
         float pixelAngle = 2. / (float(pc.height) * abs(cam.proj[1][1]));
         bool skyLight = false;
         float3 sky = float3(0.0);
@@ -213,43 +242,47 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         float ap_w = saturate(atmo.aerial_and_airglow.w);
         float4 band = atmo.horizon_haze;
         bool has_haze = band.y > band.x;
-        float rev_z = asfloat(uint(v64 >> 32ull));
-        float view_z = cam.cull_limits.w / max(rev_z, 1e-7);
-        float2 uv = (float2(tid.xy) + 0.5) / float2(screen_sz);
-        float2 ndc = uv * 2.0 - 1.0;
-        float3 view_pos = float3((ndc + cam.jitter_and_flags.xy) * (view_z / float2(cam.proj[0][0], cam.proj[1][1])), -view_z);
-        float dist_m = length(view_pos);
+        if (ap_w > 0.001 || has_haze) {
+            float rev_z = asfloat(uint(v64 >> 32ull));
+            float view_z = cam.cull_limits.w / max(rev_z, 1e-7);
+            float2 uv = (float2(tid.xy) + 0.5) / float2(screen_sz);
+            float2 ndc = uv * 2.0 - 1.0;
+            float3 view_pos = float3((ndc + cam.jitter_and_flags.xy) * (view_z / float2(cam.proj[0][0], cam.proj[1][1])), -view_z);
+            float dist_m = length(view_pos);
 
-        // Fast-path near-field geometry (skips inv_view_proj, aerial LUT, and horizon haze!).
-        float aloft = has_haze ? smoothstep(12., 150., cam.camera_world_pos.y) : 0.0;
-        float haze_start = has_haze ? (band.x + band.z * aloft * 0.52) : 1e9;
-        bool need_aerial = ap_w > 0.001 && dist_m > 60.0;
-        bool need_haze = has_haze && dist_m > haze_start;
+            // Fast-path near-field geometry (skips inv_view_proj, aerial LUT, and horizon haze!).
+            float aloft = has_haze ? smoothstep(12., 150., cam.camera_world_pos.y) : 0.0;
+            float haze_start = has_haze ? (band.x + band.z * aloft * 0.52) : 1e9;
+            bool need_aerial = ap_w > 0.001 && dist_m > 60.0;
+            bool need_haze = has_haze && dist_m > haze_start;
 
-        if (need_aerial) {
-            float dist_km = dist_m * 0.001;
-            float aerial_fade = smoothstep(0.06, 0.25, dist_km);
-            if (aerial_fade > 0.001) {
-                float4 ap = sampleAerialLutTrilinear(pc.sky_aerial_slot, uv, dist_km);
-                float t_eff = lerp(1.0, ap.a, aerial_fade * ap_w);
-                lit = lit * t_eff + ap.rgb * (aerial_fade * ap_w);
+            if (need_aerial) {
+                float dist_km = dist_m * 0.001;
+                float aerial_fade = smoothstep(0.06, 0.25, dist_km);
+                if (aerial_fade > 0.001) {
+                    float4 ap = sampleAerialLutTrilinear(pc.sky_aerial_slot, uv, dist_km);
+                    float t_eff = lerp(1.0, ap.a, aerial_fade * ap_w);
+                    lit = lit * t_eff + ap.rgb * (aerial_fade * ap_w);
+                }
             }
-        }
-        if (need_haze) {
-            // `cam.view` is an orthonormal pure rotation (camera at origin).
-            float3 pos = mul(transpose((float3x3)cam.view), view_pos);
-            float range = length(pos.xz);
-            if (range > haze_start) {
-                float end = band.y + band.z * aloft;
-                float3 view_dir = normalize(pos);
-                // Opaque distant geometry blends to physical or stylized horizon mist seamlessly.
-                float3 backdrop = (stySkyW >= 0.999)
-                    ? sty.sky_horizon_haze.rgb
-                    : ((stySkyW > 0.001)
-                        ? lerp(sampleSkyViewDir(pc.sky_view_slot, view_dir), sty.sky_horizon_haze.rgb, stySkyW)
-                        : sampleSkyViewDir(pc.sky_view_slot, view_dir));
-                float attenuation = smoothstep(haze_start, end, range) * lerp(1.0, saturate(sty.sky_horizon_haze.w), stySkyW);
-                lit = lerp(lit, backdrop, attenuation);
+            if (need_haze) {
+                // `cam.view` is an orthonormal pure rotation (camera at origin).
+                float3 pos = mul(transpose((float3x3)cam.view), view_pos);
+                float range = length(pos.xz);
+                if (range > haze_start) {
+                    GpuStylizedParams sty = (pc.stylized_bda != 0) ? *(GpuStylizedParams*)pc.stylized_bda : (GpuStylizedParams)0;
+                    float stySkyW = saturate(sty.shadow_tint_sky.w);
+                    float end = band.y + band.z * aloft;
+                    float3 view_dir = normalize(pos);
+                    // Opaque distant geometry blends to physical or stylized horizon mist seamlessly.
+                    float3 backdrop = (stySkyW >= 0.999)
+                        ? sty.sky_horizon_haze.rgb
+                        : ((stySkyW > 0.001)
+                            ? lerp(sampleSkyViewDir(pc.sky_view_slot, view_dir), sty.sky_horizon_haze.rgb, stySkyW)
+                            : sampleSkyViewDir(pc.sky_view_slot, view_dir));
+                    float attenuation = smoothstep(haze_start, end, range) * lerp(1.0, saturate(sty.sky_horizon_haze.w), stySkyW);
+                    lit = lerp(lit, backdrop, attenuation);
+                }
             }
         }
     }

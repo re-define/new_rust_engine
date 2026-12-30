@@ -5,13 +5,15 @@ mod descriptors;
 pub use descriptors::{BuiltInTransient, HiZLayout};
 
 use crate::blackboard::{MAX_BLOOM_MIPS, RenderImageResource};
-use crate::gpu_scene::transient_pools::{TransientBufferPool, TransientTargetPool};
+use crate::gpu_scene::transient_pools::{
+    TransientBufferPool, TransientTargetPool, TransientTargetRepack,
+};
 use crate::rdg::transient::TransientLifetimePlan;
 use anyhow::Result;
 use descriptors::all_transient_descs;
 use engine_rhi::{
-    AccessFlags, BarrierPlan, BufferUsage, Extent2D, Format, ImageAspect, ImageBarrierDesc,
-    ImageLayout, ImageUsage, StageFlags, WHOLE_SIZE,
+    AccessFlags, BarrierPlan, BufferHandle, BufferUsage, Extent2D, Format, ImageAspect,
+    ImageBarrierDesc, ImageHandle, ImageLayout, ImageUsage, StageFlags, WHOLE_SIZE,
 };
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MemoryClass, MemoryLocation,
@@ -265,16 +267,16 @@ impl FrameRenderTargets {
         refined
             .pass_image_intervals
             .clone_from(&self.transient.observed_intervals);
-        self.transient.repack(
+        self.transient.repack(TransientTargetRepack {
             device,
             bindless,
             deletions,
-            [self.width, self.height],
-            [self.display_width, self.display_height],
-            &descs,
-            Some(&refined),
-            retire_timeline,
-        )
+            input_extent: [self.width, self.height],
+            display_extent: [self.display_width, self.display_height],
+            descs: &descs,
+            plan: Some(&refined),
+            retire_tl: retire_timeline,
+        })
     }
 
     pub fn new(
@@ -378,49 +380,15 @@ impl FrameRenderTargets {
             MemoryLocation::GpuToCpu,
         )?;
 
-        // Transition initial persistent targets (TAA histories) cleanly!
-        device.immediate_submit(|enc| {
-            let plan = BarrierPlan {
-                image_barriers: [taa0.handle, taa1.handle]
-                    .into_iter()
-                    .map(|img| {
-                        ImageBarrierDesc::full_range(
-                            img,
-                            ImageAspect::COLOR,
-                            StageFlags::TOP_OF_PIPE,
-                            AccessFlags::NONE,
-                            StageFlags::COMPUTE_SHADER,
-                            AccessFlags::SHADER_SAMPLED_READ,
-                            ImageLayout::Undefined,
-                            ImageLayout::ShaderReadOnlyOptimal,
-                        )
-                    })
-                    .collect(),
-                ..Default::default()
-            };
-            enc.pipeline_barrier(&plan);
-            enc.fill_buffer(hiz_pyramid_buf.handle, 0, WHOLE_SIZE, 0);
-            enc.fill_buffer(vis64_buf.handle, 0, WHOLE_SIZE, 0);
-        })?;
+        init_persistent_targets(
+            &device,
+            [taa0.handle, taa1.handle],
+            [hiz_pyramid_buf.handle, vis64_buf.handle],
+        )?;
 
         // Allocate guides before registering bindless slots so any `?` error leaks zero slots.
         let guides = crate::reconstruction::GuideImages::allocate(&device, bindless, resolve)?;
-
-        let ro = ImageLayout::ShaderReadOnlyOptimal;
-        let slots = TargetBindlessSlots {
-            gbuf_normal_s: bindless.register_sampled_image(gbuf_normal.view, ro),
-            gbuf_normal_u: bindless.register_storage_image(gbuf_normal.view),
-            motion_s: bindless.register_sampled_image(motion.view, ro),
-            motion_u: bindless.register_storage_image(motion.view),
-            taa_s: [
-                bindless.register_sampled_image(taa0.view, ro),
-                bindless.register_sampled_image(taa1.view, ro),
-            ],
-            taa_u: [
-                bindless.register_storage_image(taa0.view),
-                bindless.register_storage_image(taa1.view),
-            ],
-        };
+        let slots = register_target_slots(bindless, &gbuf_normal, &motion, &[&taa0, &taa1]);
 
         Ok(Self {
             width: w,
@@ -465,5 +433,59 @@ impl FrameRenderTargets {
             sampled_slot,
             storage_slot,
         }
+    }
+}
+
+fn init_persistent_targets(
+    device: &VulkanDevice,
+    history_images: [ImageHandle; 2],
+    zero_buffers: [BufferHandle; 2],
+) -> Result<()> {
+    device.immediate_submit(|enc| {
+        let plan = BarrierPlan {
+            image_barriers: history_images
+                .into_iter()
+                .map(|img| {
+                    ImageBarrierDesc::full_range(
+                        img,
+                        ImageAspect::COLOR,
+                        StageFlags::TOP_OF_PIPE,
+                        AccessFlags::NONE,
+                        StageFlags::COMPUTE_SHADER,
+                        AccessFlags::SHADER_SAMPLED_READ,
+                        ImageLayout::Undefined,
+                        ImageLayout::ShaderReadOnlyOptimal,
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        enc.pipeline_barrier(&plan);
+        for buf in zero_buffers {
+            enc.fill_buffer(buf, 0, WHOLE_SIZE, 0);
+        }
+    })
+}
+
+fn register_target_slots(
+    bindless: &BindlessHeap,
+    gbuf_normal: &GpuImage,
+    motion: &GpuImage,
+    taa: &[&GpuImage; 2],
+) -> TargetBindlessSlots {
+    let ro = ImageLayout::ShaderReadOnlyOptimal;
+    TargetBindlessSlots {
+        gbuf_normal_s: bindless.register_sampled_image(gbuf_normal.view, ro),
+        gbuf_normal_u: bindless.register_storage_image(gbuf_normal.view),
+        motion_s: bindless.register_sampled_image(motion.view, ro),
+        motion_u: bindless.register_storage_image(motion.view),
+        taa_s: [
+            bindless.register_sampled_image(taa[0].view, ro),
+            bindless.register_sampled_image(taa[1].view, ro),
+        ],
+        taa_u: [
+            bindless.register_storage_image(taa[0].view),
+            bindless.register_storage_image(taa[1].view),
+        ],
     }
 }

@@ -34,4 +34,5 @@ pub(super) fn dispatch() -> GpuCommand {
 mod async_queues;
 mod barriers;
 mod culling;
+mod render_pass_merge;
 mod transient;

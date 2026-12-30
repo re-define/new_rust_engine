@@ -53,9 +53,9 @@ crates/engine-render-core/
     ├── lighting_luts.rs & lighting_luts/ # STBN 8-帧分层模拟退火蓝噪声、Karis Split-Sum BRDF 与 Heitz 逆 LTC 表
     ├── tessellation/            # 560+120 规范三角形非等边欧氏嵌入重网格化与 snap_at_edges 无裂缝查表器 (mod.rs, table.rs, remesh.rs, tests.rs)
     ├── snapshot.rs & snapshot/  # GPU 侧材质编码 encode_material_gpu、ShadowView 阴影投影基、CameraPacket 与编译期 ABI 断言（重导出 engine-render-api::snapshot 数据模型）
-    ├── gpu_scene.rs & gpu_scene/ # 四层 GpuSceneCache (init.rs, upload.rs, device_ops.rs, targets.rs, targets/descriptors.rs, sync/{mod,batches,static_blocks,finalize}.rs, transient_pools/{mod,images,buffers}.rs)、双端 131,072 持久实例池 (instances/tests.rs)、增量空间哈希 (spatial_culling/tests.rs)、帧缓冲与瞬态堆池
-    ├── ray_scene.rs & ray_scene/ # 共享 PersistentRayPool (persistent/{mod,static_sync,gpu_ops,tests}.rs, PTLAS 128 m 空间分区 cs_ptlas_emit + KHR TLAS cs_compact_tlas 压紧)、mega_frame/{mod,collect,submit}.rs 单帧 MegaGeometry 编排、dag_blas/{mod,slab,record}.rs (3 档 CLOD Cluster-BLAS)、deformed_mega/{mod,buffers,record}.rs (统一蒙皮/风场 MegaGeometry) 与 KHR 静态/动态 BLAS 池 (khr_blas/{mod,frame,draws,dynamic,tests}.rs)
-    ├── geometry_streaming.rs & geometry_streaming/ # .ndag v13 固定偏移共享 64 KiB RootPage 子分配 (shared_root.rs)、Per-Page NV CLAS 与蒙皮模板紧缩池 (clas_pool/{mod,arena,record,compact}.rs)、体素树粗三角保底常驻切面 (assets/voxel_fallback.rs)、投射误差前瞻预取 (hints.rs)、资产注册管理 (assets.rs)、异步解码与原子 FixupChunk 水密割集更新
+    ├── gpu_scene.rs & gpu_scene/ # 四层 GpuSceneCache (init.rs, upload.rs, device_ops.rs, targets.rs, targets/descriptors.rs, frame_buffers.rs, frame_buffers/alloc.rs, sync/{mod,batches,static_blocks,finalize}.rs, transient_pools/{mod,images,buffers}.rs)、双端 131,072 持久实例池 (instances/tests.rs)、增量空间哈希 (spatial_culling/tests.rs)、帧缓冲与瞬态堆池
+    ├── ray_scene.rs & ray_scene/ # 共享 PersistentRayPool (persistent/{mod,buffers,static_sync,gpu_ops,ptlas,tests}.rs, PTLAS 128 m 空间分区 cs_ptlas_emit + KHR TLAS cs_compact_tlas 压紧)、共享装配展开 (assembly.rs)、mega_frame/{mod,collect,submit}.rs 单帧 MegaGeometry 编排、dag_blas/{mod,slab,prepare,record}.rs (3 档 CLOD Cluster-BLAS)、deformed_mega/{mod,buffers,record}.rs (统一蒙皮/风场 MegaGeometry) 与 KHR 静态/动态 BLAS 池 (khr_blas/{mod,frame,draws,dynamic,tests}.rs)
+    ├── geometry_streaming.rs & geometry_streaming/ # .ndag v13 固定偏移共享 64 KiB RootPage 子分配 (shared_root.rs)、Per-Page NV CLAS 与蒙皮模板紧缩池 (clas_pool/{mod,arena,record,compact}.rs)、资产注册与体素树粗三角保底切面 (assets.rs, assets/{types,voxel_fallback}.rs)、投射误差前瞻预取 (hints.rs)、异步解码与原子 FixupChunk 水密割集更新
     └── virtual_texture.rs & virtual_texture/ # SVT 8 步时间渐进页表编码 (registry.rs, upload.rs) + RVT 3 层地形虚拟纹理 8 帧脏页旋转与图章管理 (rvt_gpu.rs, rvt_gpu/resources.rs)
 ```
 
@@ -145,7 +145,8 @@ crates/engine-render-core/
 - **SVT 32-bit 页表项**：
   $$\text{Entry} = (\text{tx}\ \&\ \text{0xFF}) \mid ((\text{ty}\ \&\ \text{0xFF}) \ll 8) \mid ((\text{mip}\ \&\ \text{0xF}) \ll 16) \mid (1 \ll 20) \mid (\text{from\_mip} \ll 21) \mid (\text{fade\_left} \ll 25)$$
   新精细页装入时置 `fade_left = 7` 并在 8 帧内与祖先粗页做三线性时间淡入，根除纹理流式跳变。
-- **RVT 页面与图集**。完整的地表和高度卷包含两张 `RGBA8_UNORM` 图集，分别存储 sRGB 反照率与地表响应遮罩、八面体法线 XY 与粗糙度和金属度。第三张 `RGBA16F` 存储世界高度、位移、空腔遮蔽与有效位。局部印记使页面失效时，最近 8 帧内使用过的页保持映射直到原地重烘。遮罩编码见 [render-material](render-material.md)。
+- **RVT 页面与图集**。完整的地表和高度卷包含两张 `RGBA8_UNORM` 图集，分别存储 sRGB 反照率与地表响应遮罩、八面体法线 XY 与粗糙度和金属度。第三张 `RGBA16F` 存储世界高度、位移、空腔遮蔽与有效位。`RvtScratchTargets` 维护 `8×4` 网格临时烘焙图集（`1088×544`，容纳单批最多 32 个 `136×136` 脏页）与 `finalize_jobs_buf`，供 `render-material` 在单次图形 Pass + 单次计算 Pass 内批量完成全部脏页光栅与图章合成。局部印记使页面失效时，最近 8 帧内使用过的页保持映射直到原地重烘。遮罩编码见 [render-material](render-material.md)。
+- **着色器特化能力标志**：`RayScene` 分别追踪 `fixed_opaque_surfaces()`（无镂空且无解释材质）、`opaque_geometry()`（TLAS 全不透明无镂空，供纯追踪/阴影光线启用 `RAY_FLAG_FORCE_OPAQUE`）、`has_interpreted_cutout()`（仅当存在含 `visibility_offset != 0` 的 SSA 程序镂空材质时为真）与 `has_interpreted_materials()`，`GpuSceneCache` 同步暴露 `has_interpreted_cutout()` 与 `has_tessellation()`，供光追、阴影、反射与透射管线在场景未启用材质 VM 或透明镂空时选择零栈溢出特化变体。
 - **逐槽地表参数**。每个帧槽按 `size_of::<GpuWorldSurfaceParams>()` 分配 168 B。`gpu_scene/view.rs` 将本帧地表参数、SVT 驻留偏移与渲染步长写入对应槽的映射缓冲，沿用 `world_surface_bda`。支持实时覆层的 Toon 调色板材质在采样时依次调色和覆雪，权重变化不占用页面烘焙预算，也不修改材质注册表版本。
 
 ### 4.4 `TessellationTable` 非等边欧氏嵌入与无裂缝对称边吸附（`tessellation/remesh.rs`）

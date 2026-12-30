@@ -1,9 +1,9 @@
-//! Modern Vulkan 1.3 Render Hardware Interface implementing `engine-rhi` on `ash` + `gpu-allocator`.
+//! Modern Vulkan 1.4/1.3 Render Hardware Interface implementing `engine-rhi` on `ash` + `gpu-allocator`.
 //!
 //! Core architectural pillars:
 //! - Backend-agnostic public contract (`engine-rhi`): zero `ash::vk` or `gpu-allocator` re-exports!
-//! - Vulkan 1.3 Dynamic Rendering (`VK_KHR_dynamic_rendering`), Synchronization2,
-//!   Timeline Semaphores, Buffer Device Address (BDA), and Bindless Descriptor Indexing.
+//! - Vulkan 1.4/1.3 Dynamic Rendering, Synchronization2, Timeline Semaphores,
+//!   Buffer Device Address (BDA), Bindless Descriptor Indexing, and inline `maintenance5` shaders.
 //! - Lock-free `WorkerCommandPools` (`worker_slots × MAX_FRAMES_IN_FLIGHT`) enabling
 //!   Task Workers to record Secondary Command Buffers directly in parallel via `RenderEncoder`.
 //! - Dedicated Transfer Queue + persistent-mapped `StagingRingBuffer`.

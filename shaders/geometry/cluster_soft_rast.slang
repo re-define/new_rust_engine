@@ -51,7 +51,6 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     float4x4 model;
     float4x4 lod_model;
     resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
-    // Pre-multiply MVP ONCE per workgroup (eliminates 64-128x double mat4 multiply!).
     float4x4 mvp = mul(cam.view_proj, model);
     uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
     VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));

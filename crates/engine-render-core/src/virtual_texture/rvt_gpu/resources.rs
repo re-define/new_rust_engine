@@ -13,8 +13,8 @@ use engine_rhi_vulkan::{
 };
 use std::sync::Arc;
 
-/// Shared `136×136` scratch MRT used by `RvtBakeStage` when rasterizing RVT writer meshes
-/// top-down before `cs_rvt_finalize` composites dynamic stamps into persistent physical atlases.
+/// Shared `8×4` tile grid (`1088×544`) scratch MRT used by `RvtBakeStage` to batch up to
+/// 32 RVT tiles into a single Graphics render pass and a single Compute finalize dispatch.
 pub struct RvtScratchTargets {
     pub color: GpuImage,
     pub color_sampled_slot: u32,
@@ -23,18 +23,25 @@ pub struct RvtScratchTargets {
     pub height: GpuImage,
     pub height_sampled_slot: u32,
     pub depth: GpuImage,
+    pub finalize_jobs_buf: GpuBuffer,
 }
 
 impl RvtScratchTargets {
+    pub const GRID_COLS: u32 = 8;
+    pub const GRID_ROWS: u32 = 4;
+    pub const MAX_BATCH_TILES: usize = (Self::GRID_COLS * Self::GRID_ROWS) as usize;
+    pub const MAX_PENDING_JOBS: usize = 128;
+
     pub(super) fn new(device: &Arc<VulkanDevice>, bindless: &BindlessHeap) -> Result<Self> {
-        let dim = SVT_TILE_STRIDE;
+        let width = Self::GRID_COLS * SVT_TILE_STRIDE;
+        let height_px = Self::GRID_ROWS * SVT_TILE_STRIDE;
         let make = |name, format, usage, aspect| {
             GpuImage::new_2d(
                 Arc::clone(device),
                 MemoryClass::Target,
                 name,
-                dim,
-                dim,
+                width,
+                height_px,
                 format,
                 usage,
                 aspect,
@@ -66,6 +73,14 @@ impl RvtScratchTargets {
             ImageUsage::DEPTH_STENCIL_ATTACHMENT,
             ImageAspect::DEPTH,
         )?;
+        let finalize_jobs_buf = GpuBuffer::new(
+            Arc::clone(device),
+            MemoryClass::Target,
+            "RvtFinalizeJobs",
+            (Self::MAX_PENDING_JOBS * std::mem::size_of::<super::GpuRvtFinalizeJob>()) as u64,
+            BufferUsage::TRANSFER_DST | BufferUsage::STORAGE_BUFFER,
+            MemoryLocation::GpuOnly,
+        )?;
         let ro = ImageLayout::ShaderReadOnlyOptimal;
         let color_sampled_slot = bindless.register_sampled_image(color.view, ro);
         let normal_sampled_slot = bindless.register_sampled_image(normal_rough.view, ro);
@@ -78,6 +93,7 @@ impl RvtScratchTargets {
             height,
             height_sampled_slot,
             depth,
+            finalize_jobs_buf,
         })
     }
 

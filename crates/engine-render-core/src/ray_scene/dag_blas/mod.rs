@@ -3,10 +3,11 @@
 //! Assembles hardware Cluster-BLASes (`BUILD_CLUSTERS_BOTTOM_LEVEL`) directly from
 //! `ClasPagePool`'s compacted Per-Page CLASes with zero duplicate vertex/attribute buffers.
 
+mod prepare;
 mod record;
 mod slab;
 
-pub(in crate::ray_scene) use record::DagBlasSyncInput;
+pub(in crate::ray_scene) use prepare::DagBlasSyncInput;
 
 use bytemuck::{Pod, Zeroable};
 use engine_rhi::{BufferHandle, PipelineHandle, ResourceAuditFrame, ResourceSiteDesc};
@@ -97,6 +98,11 @@ impl DagBlasPool {
     #[inline]
     pub(crate) fn encode_indirect_blas(slot: u32) -> u64 {
         DAG_BLAS_TAG_BIT | u64::from(slot)
+    }
+
+    #[inline]
+    pub(crate) fn decode_indirect_blas(address: u64) -> Option<u32> {
+        ((address & DAG_BLAS_TAG_BIT) != 0).then_some((address & !DAG_BLAS_TAG_BIT) as u32)
     }
 
     #[inline]

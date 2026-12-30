@@ -1,7 +1,7 @@
 //! RDG pass recording for CLAS/Template table growth, eviction clears, and page synchronization.
 
 use super::compact::{CompactFrame, CompactTarget, build_and_compact_jobs};
-use super::{ClasClearPush, ClasClusterJob, ClasPagePool, ClasPipelines, PageClasEvent};
+use super::{ClasClearPush, ClasClusterJob, ClasPagePool, ClasPipelines, ClasTable, PageClasEvent};
 use crate::geometry_streaming::GeometryStreamingSystem;
 use crate::{GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgQueue};
 use anyhow::Result;
@@ -23,17 +23,25 @@ pub(crate) struct ClasSyncInput<'a> {
     pub deferred: &'a DeferredDeletionQueue,
 }
 
-impl ClasPagePool {
-    fn ensure_table(
+#[derive(Clone, Copy)]
+struct InstallEntry {
+    is_root: bool,
+    phys_slot: u32,
+    cluster_base: u32,
+    cluster_count: u32,
+    has_skin: bool,
+}
+
+impl ClasTable {
+    fn ensure(
+        &mut self,
         d: &Arc<VulkanDevice>,
         rdg: &mut GpuSystemGraph,
-        buf: &mut Option<GpuBuffer>,
-        cur_pages: &mut u32,
         needed_pages: u32,
         name: &str,
         slot_resources: &mut BuildResources,
     ) -> Result<()> {
-        if needed_pages == 0 || *cur_pages >= needed_pages {
+        if needed_pages == 0 || self.pages >= needed_pages {
             return Ok(());
         }
         let next_pages = needed_pages.max(512).next_power_of_two();
@@ -49,9 +57,9 @@ impl ClasPagePool {
                 | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
             MemoryLocation::GpuOnly,
         )?;
-        let old_bytes = u64::from(*cur_pages) * u64::from(MAX_CLUSTERS_PER_PAGE) * 8;
+        let old_bytes = u64::from(self.pages) * u64::from(MAX_CLUSTERS_PER_PAGE) * 8;
         let next_id = rdg.track_buffer(next.handle);
-        if let Some(old) = buf.replace(next) {
+        if let Some(old) = self.buf.replace(next) {
             if old_bytes > 0 {
                 let old_id = rdg.track_buffer(old.handle);
                 rdg.add_system(
@@ -84,8 +92,93 @@ impl ClasPagePool {
                 0,
             );
         }
-        *cur_pages = next_pages;
+        self.pages = next_pages;
         Ok(())
+    }
+}
+
+impl ClasPagePool {
+    fn ensure_tables_for_frame(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        rdg: &mut GpuSystemGraph,
+        geom: &mut GeometryStreamingSystem,
+        slot_resources: &mut BuildResources,
+    ) -> Result<Vec<PageClasEvent>> {
+        let root_cap = geom.root_pages_capacity();
+        let stream_cap = geom.stream_pages_capacity();
+        self.root_clas
+            .ensure(d, rdg, root_cap, "RootClasBdaTable", slot_resources)?;
+        self.stream_clas
+            .ensure(d, rdg, stream_cap, "StreamClasBdaTable", slot_resources)?;
+
+        let events = geom.drain_clas_events();
+        let any_new_skin = events.iter().any(|e| {
+            matches!(
+                e,
+                PageClasEvent::Installed {
+                    has_skin: true,
+                    cluster_count,
+                    ..
+                } if *cluster_count > 0
+            )
+        });
+        if any_new_skin {
+            self.has_any_skin_pages = true;
+        }
+        if self.has_any_skin_pages {
+            self.root_tpl
+                .ensure(d, rdg, root_cap, "RootTplBdaTable", slot_resources)?;
+            self.stream_tpl
+                .ensure(d, rdg, stream_cap, "StreamTplBdaTable", slot_resources)?;
+        }
+        Ok(events)
+    }
+
+    fn partition_events_and_retire(
+        &mut self,
+        geom: &GeometryStreamingSystem,
+        events: Vec<PageClasEvent>,
+        retire_tl: u64,
+        deferred: &DeferredDeletionQueue,
+    ) -> (Vec<u32>, Vec<InstallEntry>) {
+        let mut evictions = Vec::new();
+        let mut installs = Vec::new();
+        for ev in events {
+            match ev {
+                PageClasEvent::Evicted { is_root, phys_slot } => {
+                    evictions.push(
+                        (if is_root {
+                            engine_assets::PHYS_PAGE_ROOT_BIT
+                        } else {
+                            0
+                        }) | phys_slot,
+                    );
+                    self.clas_arena.on_evict((is_root, phys_slot));
+                    self.tpl_arena.on_evict((is_root, phys_slot));
+                }
+                PageClasEvent::Installed {
+                    is_root,
+                    phys_slot,
+                    cluster_base,
+                    cluster_count,
+                    has_skin,
+                } => {
+                    if cluster_count > 0 && geom.is_page_resident(is_root, phys_slot) {
+                        installs.push(InstallEntry {
+                            is_root,
+                            phys_slot,
+                            cluster_base,
+                            cluster_count,
+                            has_skin,
+                        });
+                    }
+                }
+            }
+        }
+        self.clas_arena.retire_empty(retire_tl, deferred);
+        self.tpl_arena.retire_empty(retire_tl, deferred);
+        (evictions, installs)
     }
 
     fn record_eviction_clears(
@@ -161,94 +254,13 @@ impl ClasPagePool {
         self.clas_arena.poll_completed(frame_slot);
         self.tpl_arena.poll_completed(frame_slot);
 
-        Self::ensure_table(
-            d,
-            rdg,
-            &mut self.root_clas_table,
-            &mut self.root_table_pages,
-            geom.root_pages_capacity(),
-            "RootClasBdaTable",
-            slot_resources,
-        )?;
-        Self::ensure_table(
-            d,
-            rdg,
-            &mut self.stream_clas_table,
-            &mut self.stream_table_pages,
-            geom.stream_pages_capacity(),
-            "StreamClasBdaTable",
-            slot_resources,
-        )?;
-
-        let events = geom.drain_clas_events();
-        let any_new_skin = events.iter().any(|e| {
-            matches!(
-                e,
-                PageClasEvent::Installed {
-                    has_skin: true,
-                    cluster_count,
-                    ..
-                } if *cluster_count > 0
-            )
-        });
-        if any_new_skin {
-            self.has_any_skin_pages = true;
-        }
-        if self.has_any_skin_pages {
-            Self::ensure_table(
-                d,
-                rdg,
-                &mut self.root_tpl_table,
-                &mut self.root_tpl_pages,
-                geom.root_pages_capacity(),
-                "RootTplBdaTable",
-                slot_resources,
-            )?;
-            Self::ensure_table(
-                d,
-                rdg,
-                &mut self.stream_tpl_table,
-                &mut self.stream_tpl_pages,
-                geom.stream_pages_capacity(),
-                "StreamTplBdaTable",
-                slot_resources,
-            )?;
-        }
-
+        let events = self.ensure_tables_for_frame(d, rdg, geom, slot_resources)?;
         if events.is_empty() {
             return Ok(());
         }
 
-        let mut evictions: Vec<u32> = Vec::new();
-        let mut installs: Vec<(bool, u32, u32, u32, bool)> = Vec::new();
-        for ev in events {
-            match ev {
-                PageClasEvent::Evicted { is_root, phys_slot } => {
-                    evictions.push(
-                        (if is_root {
-                            engine_assets::PHYS_PAGE_ROOT_BIT
-                        } else {
-                            0
-                        }) | phys_slot,
-                    );
-                    self.clas_arena.on_evict((is_root, phys_slot));
-                    self.tpl_arena.on_evict((is_root, phys_slot));
-                }
-                PageClasEvent::Installed {
-                    is_root,
-                    phys_slot,
-                    cluster_base,
-                    cluster_count,
-                    has_skin,
-                } => {
-                    if cluster_count > 0 && geom.is_page_resident(is_root, phys_slot) {
-                        installs.push((is_root, phys_slot, cluster_base, cluster_count, has_skin));
-                    }
-                }
-            }
-        }
-        self.clas_arena.retire_empty(retire_tl, deferred);
-        self.tpl_arena.retire_empty(retire_tl, deferred);
+        let (evictions, installs) =
+            self.partition_events_and_retire(geom, events, retire_tl, deferred);
 
         let root_table_id = self.root_clas_handle().map(|h| rdg.track_buffer(h));
         let stream_table_id = self.stream_clas_handle().map(|h| rdg.track_buffer(h));
@@ -324,30 +336,31 @@ impl ClasPagePool {
 
 fn collect_install_jobs(
     geom: &GeometryStreamingSystem,
-    installs: &[(bool, u32, u32, u32, bool)],
+    installs: &[InstallEntry],
 ) -> (Vec<ClasClusterJob>, Vec<ClasClusterJob>) {
     let mut clas_jobs = Vec::new();
     let mut tpl_jobs = Vec::new();
-    for &(is_root, phys_slot, cluster_base, cluster_count, has_skin) in installs {
-        let page_bda = if is_root {
-            geom.root_page_bda(phys_slot)
+    for entry in installs {
+        let page_bda = if entry.is_root {
+            geom.root_page_bda(entry.phys_slot)
         } else {
-            geom.stream_page_bda(phys_slot)
+            geom.stream_page_bda(entry.phys_slot)
         };
         let Some(page_bda) = page_bda else {
             continue;
         };
-        let end = cluster_base
-            .saturating_add(cluster_count)
+        let end = entry
+            .cluster_base
+            .saturating_add(entry.cluster_count)
             .min(MAX_CLUSTERS_PER_PAGE);
-        for local_c in cluster_base..end {
+        for local_c in entry.cluster_base..end {
             let job = ClasClusterJob {
                 page_bda,
-                packed_cluster: pack_page_cluster(is_root, phys_slot, local_c),
+                packed_cluster: pack_page_cluster(entry.is_root, entry.phys_slot, local_c),
                 _pad0: 0,
             };
             clas_jobs.push(job);
-            if has_skin {
+            if entry.has_skin {
                 tpl_jobs.push(job);
             }
         }

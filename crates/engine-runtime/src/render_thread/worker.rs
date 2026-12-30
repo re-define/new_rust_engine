@@ -1,4 +1,4 @@
-use super::{FrameOutput, FrameReply, RenderThreadMetrics, RtMsg, unpack_extent};
+use super::{FrameOutput, FrameReply, RenderFrameMsg, RenderThreadMetrics, RtMsg, unpack_extent};
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender};
 use engine_assets::AssetRegistry;
@@ -150,11 +150,12 @@ impl RenderWorker {
                         break;
                     }
                 }
-                RtMsg::RenderFrame {
-                    snapshot,
-                    config,
-                    readback_rgba,
-                } => {
+                RtMsg::RenderFrame(frame) => {
+                    let RenderFrameMsg {
+                        snapshot,
+                        config,
+                        readback_rgba,
+                    } = *frame;
                     let res = self
                         .apply_pending_changes(&config)
                         .and_then(|()| self.execute_frame(&snapshot, &config, readback_rgba));
@@ -256,7 +257,8 @@ impl RenderWorker {
             frame_slot,
             readback_rgba,
             has_swapchain: self.has_swapchain,
-            gpu_profiler_active: self.rhi.gpu_profiler.is_enabled(),
+            gpu_profiler_active: self.rhi.gpu_profiler.will_sample(snapshot.time.frame_id)
+                || tr.enabled(),
         })?;
         let rt_ms = t0.elapsed().as_secs_f32() * 1000.0;
 

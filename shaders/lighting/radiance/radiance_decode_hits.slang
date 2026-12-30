@@ -67,6 +67,22 @@ void cs_decode_hits(uint3 id : SV_DispatchThreadID) {
     } else {
         screen = false;
         direct = 0;
+        // Radiance cache discards all dynamic/deformed hits (`depthKey = 65535u`). Reject them
+        // BEFORE unpacking matrices or running `evaluateSurface` (skips full shading on NPCs/wind!).
+        if (pc.bindings == 0 || hit.instance >= *(uint*)pc.bindings) {
+            result = (RcRay)0;
+            result.depthKey = 65535u;
+            writeRcRaw(job, ray, fine, result);
+            return;
+        }
+        RayBinding earlyRow = ((RayBinding*)pc.bindings)[hit.instance + 1];
+        bool isDeformed = earlyRow.batch != 0ull && ((RayGeometry*)earlyRow.batch)->clusters > 0u;
+        if (isDeformed || rayMotionRows(pc.bindings, hit.instance) != 0u) {
+            result = (RcRay)0;
+            result.depthKey = 65535u;
+            writeRcRaw(job, ray, fine, result);
+            return;
+        }
         float2 bary = unpackUnorm16x2(h.baryPacked);
         hit.weights = float3(1.0 - bary.x - bary.y, bary);
         float2 o0 = unpackHalf2(h.obj0);

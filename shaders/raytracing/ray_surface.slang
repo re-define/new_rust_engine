@@ -58,7 +58,9 @@ bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origi
     float2 uv = q.CommittedTriangleBarycentrics();
     hit.weights = float3(1.0-uv.x-uv.y,uv);
     hit.objectToWorld = (float3x3)q.CommittedObjectToWorld3x4();
+#ifndef RAY_TRACE_ONLY
     hit.normalToWorld = transpose((float3x3)q.CommittedWorldToObject3x4());
+#endif
     return true;
 }
 

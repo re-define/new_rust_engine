@@ -211,3 +211,300 @@ fn sim_runtime_steps_physics_mover_and_extracts_snapshot_pure_cpu() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
+    use crate::scene::{CelestialFrame, SceneClock};
+    use engine_world::Phase;
+
+    struct Rest;
+    impl AgentBehavior for Rest {
+        fn update(&mut self, _: AgentUpdate<'_>) -> AgentMotion {
+            Default::default()
+        }
+    }
+
+    let mut sim = SimRuntime::new(SimConfig {
+        worker_threads: 2,
+        world_arena_mib: 8,
+        ..Default::default()
+    })?;
+    sim.synchronous_streaming = true;
+    let actor = sim.world.spawn(engine_world::EntitySpawnDesc {
+        tags: EntityTags::PERSISTENT | EntityTags::MOVABLE,
+        ..Default::default()
+    })?;
+    assert!(sim.add_agent(NpcAgent {
+        entity: actor,
+        mover: MoverComponent::new(actor, DVec3::ZERO, Quat::IDENTITY),
+        uaf: UafInstance::new(actor, 1, 0., false),
+        mesh_root_rot: Quat::IDENTITY,
+        behavior: Box::new(Rest),
+        warp_targets: Vec::new(),
+    }));
+    sim.world.insert_resource(Vec::<u64>::new());
+    let probe = sim.systems.add_resource_mut::<Vec<u64>>(|ids, ctx, _| {
+        assert_eq!(ctx.dt(), 1. / 60.);
+        let id = ctx.step_id.unwrap();
+        assert!(ctx.time.steps.ids().contains(&id));
+        ids.push(id);
+    });
+    sim.systems.set_phase(probe, Phase::FixedSimulation);
+
+    let mut sky = SceneClock {
+        hour: 20.65,
+        cycle_seconds: 2400.,
+        video_cycle_multiplier: 42.,
+        audit_shots: &[],
+        sky: |hour| CelestialFrame {
+            hour,
+            phase: "Night",
+            true_sun_dir: Vec3::NEG_Y,
+            true_moon_dir: Vec3::Y,
+            exposure_ev: -0.7,
+            wind_strength: 0.48,
+        },
+    };
+    let cam_from = |cel: &CelestialFrame| CameraSnapshot {
+        world_pos: DVec3::new(0., 2., 6.),
+        target: DVec3::ZERO,
+        fov_y_rad: 1.,
+        near: 0.1,
+        aspect: 16. / 9.,
+        width: 320,
+        height: 180,
+        hour_of_day: cel.hour,
+        sun_toward_sky: cel.true_sun_dir,
+        moon_toward_sky: cel.true_moon_dir,
+        wind_strength: cel.wind_strength,
+        exposure_ev: cel.exposure_ev,
+        jitter_ndc: [0.; 2],
+    };
+
+    let mut expected = 0u64;
+    let mut previous = None;
+    let inputs = [
+        (FrameInput::WARMUP, 0),
+        (FrameInput::BENCHMARK, 1),
+        (FrameInput::offline(120)?, 0),
+        (FrameInput::interactive(0.1, 1.), 3),
+        (FrameInput::offline(10)?, 6),
+        (FrameInput::interactive(1., 0.), 0),
+        (FrameInput::SINGLE_STEP, 1),
+        (FrameInput::interactive(1., 0.), 0),
+        (FrameInput::offline(120)?.with_camera_cut(), 1),
+        (FrameInput::offline(24)?, 2),
+        (FrameInput::offline(24)?, 3),
+        (FrameInput::WARMUP, 0),
+    ];
+    for (index, (input, steps)) in inputs.into_iter().enumerate() {
+        let before = sim.agent(actor).unwrap().mover.state.position;
+        let old_hour = sky.hour;
+        let cel = sky.publish_daylight(&mut sim.world, None, true, input);
+        let out = sim.step_cpu(cam_from(&cel), input)?;
+        sim.recycle_snapshot_buffers(out.snapshot.into_buffers());
+        let time = out.time;
+        expected += steps;
+        assert_eq!(time.frame_id, index as u64 + 1);
+        assert_eq!(time.steps.count, u32::try_from(steps)?);
+        assert_eq!(time.steps.last_step, expected);
+        if expected > 0 {
+            assert_eq!(
+                sim.agent(actor).unwrap().mover.last_step_id(),
+                Some(expected)
+            );
+        }
+        assert_eq!(time.resets_history(), index == 0 || index == 8);
+        assert_eq!(
+            sim.world.resource::<Vec<u64>>().unwrap().as_slice(),
+            (1..=expected).collect::<Vec<_>>()
+        );
+        let stamp = out.simulation_stamp.map(|s| (s.submission_frame, s.steps));
+        assert_eq!(
+            out.query_stamp.map(|s| (s.frame_id, s.steps)),
+            Some((time.frame_id, time.steps))
+        );
+        let current = Some((time.frame_id, time.steps));
+        let single = input.mode() == TimeMode::SingleStep;
+        assert_eq!(stamp, if single { current } else { previous });
+        previous = current;
+        if input.dt() == 0. {
+            assert_eq!(old_hour, sky.hour);
+            assert_eq!(before, sim.agent(actor).unwrap().mover.state.position);
+            if index > 0 {
+                assert_eq!(sim.evaluated_poses, 0);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Exercise both ECS selection paths (fixed-step and ordinary presentation) alongside
+/// sleeping distant actors in the same live simulation roster.
+#[test]
+fn mixed_graph_clocks_count_actual_work() -> Result<()> {
+    use engine_uaf::GraphDrive;
+
+    struct Patrol;
+    impl AgentBehavior for Patrol {
+        fn update(&mut self, _: AgentUpdate<'_>) -> AgentMotion {
+            AgentMotion {
+                input: engine_mover::MoverInputCmd {
+                    move_intent: Vec3::Z,
+                    look_dir: Vec3::Z,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let mut bytes = Vec::new();
+    for _ in 0..4 {
+        for v in [0.0f32; 28] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in Quat::IDENTITY.to_array() {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(dir.path().join("poses.bin"), bytes)?;
+    std::fs::write(
+        dir.path().join("bank.json"),
+        serde_json::json!({
+            "version": 1,
+            "fps": 30,
+            "bones": ["hips"],
+            "clips": [{"name": "idle_1", "frames": 4, "looped": true}]
+        })
+        .to_string(),
+    )?;
+    let bank = Arc::new(MotionBank::load_from_dir(dir.path())?);
+
+    let mut sim = SimRuntime::new(SimConfig {
+        worker_threads: 2,
+        world_arena_mib: 8,
+        ..Default::default()
+    })?;
+    sim.synchronous_streaming = true;
+    let skeleton = sim.assets.insert_named(
+        "test/skeleton",
+        SkeletonAsset {
+            name: "test".into(),
+            joint_names: vec!["hips".into()],
+            parents: vec![None],
+            inverse_bind_matrices: vec![Mat4::IDENTITY],
+            bind_local_transforms: vec![Mat4::IDENTITY],
+        },
+    );
+    sim.locomotion_sets
+        .insert(skeleton.id, (bank, TraitStack::default()));
+
+    // Spawn 3 active actors near origin interleaved with 2 distant sleeping actors.
+    let positions = [
+        DVec3::new(0., 0., 0.),
+        DVec3::new(400., 0., 0.),
+        DVec3::new(1., 0., 0.),
+        DVec3::new(-400., 0., 0.),
+        DVec3::new(2., 0., 0.),
+    ];
+    for pos in positions {
+        let id = sim.world.spawn(engine_world::EntitySpawnDesc {
+            world_position: pos,
+            tags: EntityTags::PERSISTENT | EntityTags::MOVABLE,
+            ..Default::default()
+        })?;
+        assert!(
+            sim.world
+                .insert_component(id, engine_world::SkeletonComponent(skeleton.id))
+        );
+        assert!(sim.add_agent(NpcAgent {
+            entity: id,
+            mover: MoverComponent::new(id, pos, Quat::IDENTITY),
+            uaf: UafInstance::new(id, 1, 0., false),
+            mesh_root_rot: Quat::IDENTITY,
+            behavior: Box::new(Patrol),
+            warp_targets: Vec::new(),
+        }));
+    }
+    let lead = sim.agent_ids()[0];
+    let cam = CameraSnapshot {
+        world_pos: DVec3::new(0.45, 1.43, 5.),
+        target: DVec3::Y * 0.74,
+        fov_y_rad: 1.,
+        near: 0.1,
+        aspect: 16. / 9.,
+        width: 448,
+        height: 252,
+        hour_of_day: 12.,
+        sun_toward_sky: Vec3::Y,
+        moon_toward_sky: Vec3::NEG_Y,
+        wind_strength: 0.,
+        exposure_ev: 0.,
+        jitter_ndc: [0.; 2],
+    };
+    let advance = |sim: &mut SimRuntime, input: FrameInput| -> Result<_> {
+        let before: u64 = sim.npcs().map(|a| a.uaf.last_evaluation.revision).sum();
+        let out = sim.step_cpu(cam.clone(), input)?;
+        sim.recycle_snapshot_buffers(out.snapshot.into_buffers());
+        let after: u64 = sim.npcs().map(|a| a.uaf.last_evaluation.revision).sum();
+        assert_eq!(after - before, sim.evaluated_poses as u64);
+        Ok(out.time.steps)
+    };
+    for _ in 0..4 {
+        advance(&mut sim, FrameInput::WARMUP)?;
+    }
+    let initial = advance(&mut sim, FrameInput::BENCHMARK)?;
+    let (ordinary, other) = {
+        let mut active = sim
+            .npcs()
+            .filter(|a| a.mover.last_step_id() == Some(initial.last_step))
+            .map(|a| a.entity);
+        assert_eq!(active.next(), Some(lead));
+        let ordinary = active.next().expect("active ordinary controller");
+        let other = active.next().expect("second active fixed-step controller");
+        assert_eq!(active.next(), None, "distant sleepers must stay inactive");
+        (ordinary, other)
+    };
+    for id in [lead, other] {
+        sim.world
+            .component_mut::<UafInstance>(id)
+            .unwrap()
+            .enable_simulation(GraphDrive::FollowMover);
+    }
+    for input in [
+        FrameInput::offline(30)?,
+        FrameInput::offline(120)?,
+        FrameInput::offline(120)?,
+        FrameInput::offline(10)?,
+        FrameInput::interactive(0.1, 0.),
+        FrameInput::SINGLE_STEP,
+    ] {
+        let plan = advance(&mut sim, input)?;
+        for id in [lead, other] {
+            let agent = sim.agent(id).unwrap();
+            let graph = agent.uaf.simulation().unwrap();
+            assert_eq!(graph.steps_this_frame(), plan.count as usize);
+            assert_eq!(graph.latest().unwrap().step_id, plan.last_step);
+            assert_eq!(agent.mover.last_step_id(), Some(plan.last_step));
+            assert!(agent.uaf.palette.iter().all(|p| p.is_finite()));
+        }
+        let actor = sim.agent(ordinary).unwrap();
+        assert!(actor.uaf.simulation().is_none());
+        assert_eq!(actor.mover.last_step_id(), Some(plan.last_step));
+    }
+    for id in [lead, other] {
+        sim.world
+            .component_mut::<UafInstance>(id)
+            .unwrap()
+            .disable_simulation();
+    }
+    let revision = sim.agent(lead).unwrap().uaf.last_evaluation.revision;
+    advance(&mut sim, FrameInput::offline(10)?)?;
+    assert_eq!(
+        sim.agent(lead).unwrap().uaf.last_evaluation.revision,
+        revision + 1
+    );
+    Ok(())
+}

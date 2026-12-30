@@ -1,9 +1,10 @@
 use super::*;
 use engine_assets::{
-    AssemblyPartPlacement, FOLIAGE_WIND_VARIANTS, MaterialAsset, NaniteAssemblyAsset,
-    NaniteAssemblyPart, primitives, skin_foliage_mesh,
+    AssemblyPartPlacement, FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, MaterialAsset,
+    NaniteAssemblyAsset, NaniteAssemblyPart, primitives, skin_foliage_mesh,
 };
-use engine_world::{EntitySpawnDesc, StreamingConfig, World};
+use engine_core::{AssetId, EntityTags};
+use engine_world::{EntitySpawnDesc, LightKind, StreamingConfig, World};
 use glam::Quat;
 
 pub(super) fn test_time(frame_id: u64) -> engine_core::time::FrameTime {

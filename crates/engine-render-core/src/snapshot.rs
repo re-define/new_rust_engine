@@ -75,24 +75,39 @@ fn coverage_payload(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn encode_material_gpu(
-    mat: &MaterialAsset,
-    albedo_slot: u32,
-    uv_lut_slot: u32,
-    normal_slot: u32,
-    orm_slot: u32,
-    detail_a_slot: u32,
-    detail_b_slot: u32,
-    detail_c_slot: u32,
-    displacement_slot: u32,
-) -> GpuMaterial {
+/// Bindless VT slots for a material's 8 texture channels (`u32::MAX` = unbound).
+#[derive(Clone, Copy, Debug)]
+pub struct MaterialTextureSlots {
+    pub albedo: u32,
+    pub uv_lut: u32,
+    pub normal: u32,
+    pub orm: u32,
+    pub detail_a: u32,
+    pub detail_b: u32,
+    pub detail_c: u32,
+    pub displacement: u32,
+}
+
+impl MaterialTextureSlots {
+    pub const UNBOUND: Self = Self {
+        albedo: u32::MAX,
+        uv_lut: u32::MAX,
+        normal: u32::MAX,
+        orm: u32::MAX,
+        detail_a: u32::MAX,
+        detail_b: u32::MAX,
+        detail_c: u32::MAX,
+        displacement: u32::MAX,
+    };
+}
+
+pub fn encode_material_gpu(mat: &MaterialAsset, slots: MaterialTextureSlots) -> GpuMaterial {
     let shading_code = f32::from(mat.shading.id());
     // These two bits describe the encoding of `parameter`, not authored flags.
     let mut mat_flags = mat.flags.0
         & !(engine_assets::MaterialFlags::BASE_SCALE.0
             | engine_assets::MaterialFlags::COVERAGE_PAIR.0);
-    if uv_lut_slot != u32::MAX {
+    if slots.uv_lut != u32::MAX {
         mat_flags |= engine_assets::MaterialFlags::UV_LUT.0;
     }
     let mut parameter = mat.parameter;
@@ -152,8 +167,8 @@ pub fn encode_material_gpu(
             mat.emissive[2],
             mat.coat_strength,
         ],
-        tex_slots: [albedo_slot, uv_lut_slot, normal_slot, orm_slot],
-        extra_slots: [detail_a_slot, detail_b_slot, detail_c_slot, mat_flags],
+        tex_slots: [slots.albedo, slots.uv_lut, slots.normal, slots.orm],
+        extra_slots: [slots.detail_a, slots.detail_b, slots.detail_c, mat_flags],
         custom_vec0,
         custom_vec1,
         displacement: [
@@ -175,7 +190,7 @@ pub fn encode_material_gpu(
             mat.tessellation_pn_strength.clamp(0.0, 1.0),
         ],
         tess_extra: [
-            displacement_slot,
+            slots.displacement,
             mat.displacement_uv_scale.max(1e-3).to_bits(),
             (1.0 / mat.tessellation_dice_rate.clamp(0.5, 16.0)).to_bits(),
             0,
@@ -215,13 +230,13 @@ mod tests {
             ..Default::default()
         };
         mat.water_wave_params[1] = 0.18;
-        let pack = |m| encode_material_gpu(m, 0, 0, 0, 0, 0, 0, 0, 0).displacement;
+        let pack = |m| encode_material_gpu(m, MaterialTextureSlots::UNBOUND).displacement;
         assert_eq!(pack(&mat), [0.18, 0.35, 0., 0.]);
         assert_eq!(pack(&MaterialAsset::default()), [0.; 4]);
     }
 
     #[test]
-    fn projection_sampling_respects_fixed_views_and_phase_boundaries() {
+    fn projection_jitter_respects_phases_and_matches_projected_pixels() {
         use crate::reconstruction::{Reconstruction, jitter};
         let mut cam = test_camera();
         let size = [cam.width, cam.height];
@@ -239,14 +254,11 @@ mod tests {
                 jitter(1 + u64::from(phases), size, phases)
             );
         }
-    }
 
-    #[test]
-    fn provider_jitter_matches_projected_vertex_in_input_pixels() {
         let mut camera = test_camera();
         [camera.width, camera.height] = [643, 362];
         for i in 0..32 {
-            camera.jitter_ndc = crate::reconstruction::jitter(i, [camera.width, camera.height], 32);
+            camera.jitter_ndc = jitter(i, [camera.width, camera.height], 32);
             let projected = glam::Vec2::from_array(camera.projected_jitter_pixels());
             let p = glam::Vec3::new(0.8, -2., -5.);
             let before = camera.proj_matrix_unjittered().project_point3(p);

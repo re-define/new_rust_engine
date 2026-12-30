@@ -169,12 +169,7 @@ uint2 indexedDraw(uint64_t groups, GpuDrawInstance inst) {
 }
 
 float4 unpackColorU8x4(uint packed) {
-    return float4(
-        float(packed & 0xFFu),
-        float((packed >> 8u) & 0xFFu),
-        float((packed >> 16u) & 0xFFu),
-        float((packed >> 24u) & 0xFFu)
-    ) * (1.0 / 255.0);
+    return spirv_asm { result:$$float4 = OpExtInst glsl450 UnpackUnorm4x8 $packed; };
 }
 
 float4 instTint(GpuDrawInstance inst) {
@@ -340,12 +335,7 @@ void unpackSkinVertex(uint64_t skin_verts_bda, uint v_idx, out uint4 out_joints,
         (sv.joints_u8x4 >> 16u) & 0xFFu,
         (sv.joints_u8x4 >> 24u) & 0xFFu
     );
-    out_weights = float4(
-        float(sv.weights_u8x4 & 0xFFu),
-        float((sv.weights_u8x4 >> 8u) & 0xFFu),
-        float((sv.weights_u8x4 >> 16u) & 0xFFu),
-        float((sv.weights_u8x4 >> 24u) & 0xFFu)
-    ) * (1.0 / 255.0);
+    out_weights = unpackColorU8x4(sv.weights_u8x4);
 }
 
 static const uint SHADING_PBR     = 0u;
@@ -380,7 +370,7 @@ float maxAxisScale(float4x4 m) {
     float3 c0 = float3(m[0][0], m[1][0], m[2][0]);
     float3 c1 = float3(m[0][1], m[1][1], m[2][1]);
     float3 c2 = float3(m[0][2], m[1][2], m[2][2]);
-    return max(length(c0), max(length(c1), length(c2)));
+    return sqrt(max(dot(c0, c0), max(dot(c1, c1), dot(c2, c2))));
 }
 
 float3 srgbToLinear(float3 c) {

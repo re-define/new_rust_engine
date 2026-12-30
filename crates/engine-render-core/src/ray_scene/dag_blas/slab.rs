@@ -8,7 +8,10 @@ use anyhow::{Context, Result};
 use engine_rhi::{BufferUsage, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{
     GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation, VulkanDevice,
-    mega::{Bottom, ClusterBuildLimits, ClusterOpMode, ClusterType, MoveObjectsInfo},
+    mega::{
+        CLUSTERS_BOTTOM_LEVEL_INFO_BYTES, ClusterBuildLimits, ClusterOpMode, ClusterType,
+        MOVE_OBJECTS_INFO_BYTES,
+    },
 };
 use std::sync::Arc;
 
@@ -159,7 +162,11 @@ impl BlasScratch {
             capacity: cap,
             max_refs,
             counters: gpu_buf("DagBlasCounters", 16, rw_as | BufferUsage::TRANSFER_DST)?,
-            blas_infos: gpu_buf("DagBlasInfos", (cap * size_of::<Bottom>()) as u64, rw_as)?,
+            blas_infos: gpu_buf(
+                "DagBlasInfos",
+                (cap * CLUSTERS_BOTTOM_LEVEL_INFO_BYTES) as u64,
+                rw_as,
+            )?,
             blas_slots: gpu_buf(
                 "DagBlasSlots",
                 (cap * 4) as u64,
@@ -170,7 +177,7 @@ impl BlasScratch {
             tmp_sizes: gpu_buf("DagBlasTmpSizes", (cap * 4) as u64, rw_as)?,
             move_srcs: gpu_buf(
                 "DagBlasMoveSrcs",
-                (cap * size_of::<MoveObjectsInfo>()) as u64,
+                (cap * MOVE_OBJECTS_INFO_BYTES) as u64,
                 rw_as,
             )?,
             move_dsts: gpu_buf("DagBlasMoveDsts", (cap * 8) as u64, rw_as)?,

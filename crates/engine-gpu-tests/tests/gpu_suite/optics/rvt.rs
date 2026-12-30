@@ -59,23 +59,16 @@ fn slab_chroma(frame: &[u8]) -> [i32; 2] {
     })
 }
 
-#[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn snow_changes_without_rebaking_and_local_print_survives_full_cover() -> Result<()> {
-    let (mut e, mut cam, phase) = fixture_at(
-        RenderOptions {
-            shadow: ShadowMode::Off,
-            rays: engine_render_core::SecondaryRays::Screen,
-            indirect: IndirectMode::Ibl,
-            reflections: SurfaceMode::Off,
-            ..Default::default()
-        },
-        12.,
-    )?;
+pub(super) fn check_snow_and_footprint(
+    e: &mut EngineRuntime,
+    base_cam: &CameraSnapshot,
+    phase: &str,
+) -> Result<()> {
+    let mut cam = base_cam.clone();
     cam.world_pos = DVec3::new(0., 348., -1.);
     cam.target = DVec3::new(0., 340., 0.);
     cam.fov_y_rad = 60_f32.to_radians();
-    install_slabs(&mut e)?;
+    install_slabs(e)?;
     let mut rvt = RvtWorld::new();
     let vol = rvt.register_volume(RvtVolumeDesc {
         config: RvtConfig {
@@ -101,7 +94,7 @@ fn snow_changes_without_rebaking_and_local_print_survives_full_cover() -> Result
         palette_b: [0.; 3],
         ..Default::default()
     });
-    let neutral = slab_chroma(&image(&mut e, &cam, phase, 32)?);
+    let neutral = slab_chroma(&image(e, &cam, phase, 32)?);
     e.world
         .resource_mut::<GpuWorldSurfaceParams>()
         .unwrap()
@@ -119,7 +112,7 @@ fn snow_changes_without_rebaking_and_local_print_survives_full_cover() -> Result
         "{neutral:?} -> {red:?}"
     );
     e.render_config.debug_view = DebugViewId::ROUGHNESS;
-    let dry = roughness(&image(&mut e, &cam, phase, 2)?);
+    let dry = roughness(&image(e, &cam, phase, 2)?);
     assert!(dry.iter().all(|v| (178..=190).contains(v)), "{dry:?}");
     let mut prev = dry[0];
     for step in 1..=6 {

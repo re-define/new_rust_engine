@@ -138,13 +138,17 @@ uint findWorldRow(uint64_t cache,SurfaceRecord s) {
 // The key wraps every 256 cells. The full signed address, material,
 // normal and plane test are necessary even on an exact key match.
 bool lookupSurface(GpuCamera cam,uint64_t cache,SurfaceRecord s,float3 p,
-                   float radius,out RadianceRecord l) {
+                   float radius,uint incident,out RadianceRecord l) {
     l=(RadianceRecord)0;
     uint row=findWorldRow(cache,s);
     if(row>=WC_CAPACITY)return false;
-    SurfaceRecord saved=surfaceRecords(cache)[row];
     RadianceRecord candidate=lightRecords(cache)[row];
-    if(candidate.samples==0 || candidate.lights!=structuralIncidentKey(cam,p) || !sameSurface(s,saved)){
+    if(candidate.samples==0 || candidate.lights!=incident){
+        incrementCounter(viewFeedback(cam),FB_WC_REJECTED);
+        return false;
+    }
+    SurfaceRecord saved=surfaceRecords(cache)[row];
+    if(!sameSurface(s,saved)){
         incrementCounter(viewFeedback(cam),FB_WC_REJECTED);
         return false;
     }
@@ -167,6 +171,7 @@ bool readFilteredCache(GpuCamera cam,uint64_t cache,SurfaceRecord s,out Radiance
     if(cache==0)return false;
     uint64_t feedback=viewFeedback(cam);
     float3 p=recordPosition(cam,s);
+    uint incident=structuralIncidentKey(cam,p);
     uint level=surfaceLevel(s);
     float radius=cellWidth(level);
     bool ok=false;
@@ -175,10 +180,10 @@ bool readFilteredCache(GpuCamera cam,uint64_t cache,SurfaceRecord s,out Radiance
     if(inBand) {
         // In a cascade transition band, query exact cell then parent consistently (2 probes)
         // instead of letting tangent jitter consume the probe budget and shimmer on 75% of pixels.
-        ok=lookupSurface(cam,cache,s,p,0,l);
+        ok=lookupSurface(cam,cache,s,p,0,incident,l);
         queries++;
         if(!ok) {
-            ok=lookupSurface(cam,cache,worldParent(s),p,radius,l);
+            ok=lookupSurface(cam,cache,worldParent(s),p,radius,incident,l);
             queries++;
             if(ok) {
                 l.samples=min(l.samples,3u);
@@ -190,12 +195,12 @@ bool readFilteredCache(GpuCamera cam,uint64_t cache,SurfaceRecord s,out Radiance
             float3 q=p+worldTangentOffset(unpackDirection16(s.normal),random)*radius;
             SurfaceRecord jitter=moveToLevel(cam,s,q,cacheLevel(q));
             if(any(jitter.cell!=s.cell) || surfaceLevel(jitter)!=level) {
-                ok=lookupSurface(cam,cache,jitter,p,radius,l);
+                ok=lookupSurface(cam,cache,jitter,p,radius,incident,l);
                 queries++;
             }
         }
         if(!ok) {
-            ok=lookupSurface(cam,cache,s,p,0,l);
+            ok=lookupSurface(cam,cache,s,p,0,incident,l);
             queries++;
         }
     }
@@ -209,7 +214,8 @@ bool readFilteredCache(GpuCamera cam,uint64_t cache,SurfaceRecord s,out Radiance
 bool readCache(GpuCamera cam,uint64_t cache,SurfaceRecord s,out RadianceRecord l) {
     l=(RadianceRecord)0;
     if(cache==0)return false;
-    bool ok=lookupSurface(cam,cache,s,recordPosition(cam,s),0,l);
+    float3 p=recordPosition(cam,s);
+    bool ok=lookupSurface(cam,cache,s,p,0,structuralIncidentKey(cam,p),l);
     uint64_t feedback=viewFeedback(cam);
     incrementCounter(feedback,FB_WC_QUERIES);
     incrementCounter(feedback,FB_WC_PROBES);

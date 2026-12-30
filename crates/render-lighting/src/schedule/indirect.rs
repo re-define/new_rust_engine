@@ -1,5 +1,6 @@
 //! Indirect lighting graph topology: WorldCache, directional/irradiance probe
 //! volumes, Gi12 screen gather and world-space irradiance field.
+use crate::radiance::pick;
 use crate::{Gi12, IrradianceField, LightingCache, ProbeUpdate};
 use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 
@@ -156,10 +157,6 @@ fn place_probes(g: &mut RenderSystemGraph) {
     );
 }
 
-const fn pick<const IRRADIANCE: bool>(r: &'static str, i: &'static str) -> &'static str {
-    if IRRADIANCE { i } else { r }
-}
-
 pub(crate) struct ProbeVolume<const IRRADIANCE: bool>;
 
 impl<const IRRADIANCE: bool> GraphProduct for ProbeVolume<IRRADIANCE> {
@@ -169,6 +166,13 @@ impl<const IRRADIANCE: bool> GraphProduct for ProbeVolume<IRRADIANCE> {
     } else {
         prod::RadianceVolume::ASYNC_COMPUTE
     };
+}
+
+pub(crate) struct ProbeHits<const IRRADIANCE: bool>;
+
+impl<const IRRADIANCE: bool> GraphProduct for ProbeHits<IRRADIANCE> {
+    const NAME: &str = pick::<IRRADIANCE>(prod::RadianceHits::NAME, prod::IrradianceHits::NAME);
+    const ASYNC_COMPUTE: bool = true;
 }
 
 fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
@@ -189,13 +193,14 @@ fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
             pick::<IRRADIANCE>(prod::RadianceBrdf::NAME, prod::FieldOffsets::NAME);
         const TILES: &str =
             pick::<IRRADIANCE>(prod::RadianceTiles::NAME, prod::IrradianceTiles::NAME);
+        const HITS: &str = ProbeHits::<IRRADIANCE>::NAME;
         const RAW: &str = pick::<IRRADIANCE>(prod::RadianceRaw::NAME, prod::IrradianceRaw::NAME);
         const FILTERED: &str =
             pick::<IRRADIANCE>(prod::RadianceFiltered::NAME, prod::IrradianceFiltered::NAME);
         const PUBLISHED: &str =
             pick::<IRRADIANCE>(prod::DirectionalCache::NAME, prod::FieldRays::NAME);
 
-        const ALL: [(S, ProbeUpdate<IRRADIANCE>); 9] = [
+        const ALL: [(S, ProbeUpdate<IRRADIANCE>); 10] = [
             (
                 S::new(pick::<IRRADIANCE>("RadianceBegin", "IrradianceBegin"))
                     .reads(&[prod::View::NAME])
@@ -278,9 +283,21 @@ fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
                 S::new(pick::<IRRADIANCE>("RadianceTrace", "IrradianceTrace"))
                     .reads(&[
                         prod::View::NAME,
-                        prod::WorldCache::NAME,
                         Self::QUEUE,
                         Self::TILES,
+                        prod::Materials::NAME,
+                        prod::TLAS::NAME,
+                    ])
+                    .writes(&[Self::HITS]),
+                ProbeUpdate::Trace,
+            ),
+            (
+                S::new(pick::<IRRADIANCE>("RadianceDecode", "IrradianceDecode"))
+                    .reads(&[
+                        prod::View::NAME,
+                        prod::WorldCache::NAME,
+                        Self::QUEUE,
+                        Self::HITS,
                         prod::Materials::NAME,
                         prod::LightBuffer::NAME,
                         prod::WorldLightGrid::NAME,
@@ -293,7 +310,7 @@ fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
                         prod::SkySH::NAME,
                     ])
                     .writes(&[Self::RAW]),
-                ProbeUpdate::Trace,
+                ProbeUpdate::Decode,
             ),
             (
                 S::new(pick::<IRRADIANCE>("RadianceFilter", "IrradianceFilter"))

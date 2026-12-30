@@ -174,9 +174,8 @@ dependencies = [
 
 [[package]]
 name = "ash"
-version = "0.38.0+1.3.281"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+version = "0.38.0+1.4.352"
+source = "git+https://github.com/ash-rs/ash?branch=master#262b731dca440eba411f2abd70cbfc3c7edec0d2"
 dependencies = [
  "libloading",
 ]
@@ -1356,7 +1355,7 @@ dependencies = [
  "engine-core",
  "engine-rhi",
  "engine-telemetry",
- "gpu-allocator",
+ "gpu-allocator 0.28.0 (git+https://github.com/Traverse-Research/gpu-allocator?branch=ash-next)",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -2018,6 +2017,17 @@ dependencies = [
  "presser",
  "thiserror 2.0.21",
  "windows 0.61.3",
+]
+
+[[package]]
+name = "gpu-allocator"
+version = "0.28.0"
+source = "git+https://github.com/Traverse-Research/gpu-allocator?branch=ash-next#6a68a5b4c233361c07dfa8865043a16ade7512db"
+dependencies = [
+ "ash",
+ "log",
+ "presser",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6047,7 +6057,7 @@ dependencies = [
  "cfg_aliases",
  "glow",
  "glutin_wgl_sys",
- "gpu-allocator",
+ "gpu-allocator 0.28.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "hashbrown 0.17.2",
  "js-sys",
  "khronos-egl",

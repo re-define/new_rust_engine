@@ -11,7 +11,8 @@ use RdgBufferUsage::*;
 use anyhow::Result;
 use engine_render_core::{
     BufferKey, BufferRef, ComputeBuffer, DispatchSize, GpuSceneCache, GpuSystemGraph, RdgBufferId,
-    RdgBufferUsage, RdgQueue, RenderContext, buf, cluster_args, gpu_scene::DynamicFrameBuffers,
+    RdgBufferUsage, RdgImageAccess, RdgQueue, RenderContext, buf, cluster_args,
+    gpu_scene::DynamicFrameBuffers,
 };
 use engine_rhi::PipelineHandle;
 use push::*;
@@ -121,6 +122,17 @@ impl Geometry<'_> {
         self.access(buffer, ComputeStorageRead)
     }
 
+    fn surface_reads(
+        &mut self,
+        images: &mut Vec<RdgImageAccess>,
+        buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
+        rvt_usage: RdgBufferUsage,
+    ) {
+        self.scene.material_reads(self.gpu, buffers);
+        self.scene
+            .rvt_read_accesses(self.env.frame_slot(), self.gpu, images, buffers, rvt_usage);
+    }
+
     fn transient<T: 'static>(&mut self, key: BufferKey<T>, count: u64) -> Result<ComputeBuffer> {
         self.env.transient_buffer_typed(self.gpu, key, count)
     }
@@ -157,7 +169,7 @@ impl Geometry<'_> {
         pipeline: PipelineHandle,
         pc: impl bytemuck::Pod,
         dispatch: Dispatch,
-        images: Vec<engine_render_core::RdgImageAccess>,
+        images: Vec<RdgImageAccess>,
         buffers: Vec<(RdgBufferId, RdgBufferUsage)>,
     ) {
         let size = match dispatch {

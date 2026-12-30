@@ -42,9 +42,24 @@ engine_render_core::assert_push_abi!(LightingPush =>
     crate::pipelines::shaders::MEGA_GENERATE_COMP_PUSH_BYTES,
     crate::pipelines::shaders::MEGA_VISIBILITY_COMP_PUSH_BYTES,
     crate::pipelines::shaders::MEGA_VISIBILITY_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::MEGA_VISIBILITY_FIXED_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::MEGA_VISIBILITY_NO_VM_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::MEGA_VISIBILITY_SCREEN_RT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::LIGHTING_DIRECT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::LIGHTING_RT_COMP_PUSH_BYTES,
 );
+
+/// True when any uploaded primary light is a local emitter (anything other than Directional/SkyAmbient).
+#[inline]
+pub(crate) fn has_local_lights(env: &RenderContext) -> bool {
+    let n = env.gpu_scene.world.active_light_count as usize;
+    env.snapshot
+        .scene
+        .lights
+        .iter()
+        .take(n)
+        .any(|l| !matches!((l.dir_and_type[3] + 0.5) as u32, 0 | 6))
+}
 
 #[derive(Clone, Copy)]
 pub enum DirectLighting {
@@ -89,7 +104,8 @@ impl LightProposals {
             )
         };
         let packets = env.transient_buffer_typed(rdg, packet_key, cells)?;
-        let queue = env.transient_queue_bytes(rdg, queue_key, 16 + cells * 4)?;
+        let ray_slots = cells * (env.config.options.light_samples as u64).max(1);
+        let queue = env.transient_queue_bytes(rdg, queue_key, 16 + ray_slots * 4)?;
         rdg.fill_buffer_range(
             "ResetMegaLightWork",
             RdgQueue::AsyncCompute,
@@ -105,7 +121,18 @@ impl LightProposals {
             engine_render_core::buf::LIGHT_VISIBILITY_VOTES,
             tiles,
         )?;
-        rdg.fill_buffer_on_queue("ResetLightVisibility", RdgQueue::AsyncCompute, votes.id, 0);
+        if has_local_lights(env) {
+            rdg.fill_buffer_on_queue("ResetLightVisibility", RdgQueue::AsyncCompute, votes.id, 0);
+        } else {
+            rdg.fill_buffer_range(
+                "ResetLightVisibility",
+                RdgQueue::AsyncCompute,
+                votes.id,
+                0,
+                16,
+                0,
+            );
+        }
         let hashes = env.compute_history_bytes(
             rdg,
             engine_render_core::HistorySignal::Direct,
@@ -137,7 +164,13 @@ impl LightProposals {
         pc.work = self.queue.address;
         match stage {
             Generate => {
-                buffers.extend([(self.packets.id, Write), (self.queue.id, Both)]);
+                buffers.extend([
+                    (self.packets.id, Write),
+                    (self.queue.id, Both),
+                    (self.votes.id, Both),
+                ]);
+                // Reuse unused `direct_samples` push slot to publish non-shadowing votes in `cs_generate`.
+                pc.direct_samples = self.votes.address;
                 if let Some(previous) = self.hashes.previous {
                     buffers.push((previous.id, Read));
                     pc.visibility_hash = previous.address;
@@ -227,14 +260,25 @@ fn bind_shade(
         None => direct_history(env, rdg)?,
     };
     if let Some(history) = history {
-        let samples =
-            env.transient_buffer_typed(rdg, engine_render_core::buf::STOCHASTIC_DIRECT, pixels)?;
-        io.buffers.push((samples.id, Write));
-        pc.direct_samples = samples.address;
+        let has_local = has_local_lights(env);
+        let samples = if has_local {
+            let buf = env.transient_buffer_typed(
+                rdg,
+                engine_render_core::buf::STOCHASTIC_DIRECT,
+                pixels,
+            )?;
+            io.buffers.push((buf.id, Write));
+            pc.direct_samples = buf.address;
+            Some(buf)
+        } else {
+            pc.direct_samples = 0;
+            None
+        };
         bb.insert_slot::<DirectSamples>(DirectSamples {
             samples,
             history,
             stride,
+            has_local,
         });
     }
     pc.shadow_ao = slots(shadow, rdg.image_info(gtao_filtered).sampled_slot);
@@ -363,6 +407,7 @@ impl RenderSystem for DirectLighting {
             None
         };
 
+        let has_local = has_local_lights(env);
         let mut pc = LightingPush {
             camera_bda: fb.camera_buf.device_address,
             light_grid_bda,
@@ -379,7 +424,8 @@ impl RenderSystem for DirectLighting {
                 | (u32::from(env.config.local_shadows_enabled()) << 1)
                 | (u32::from(screen_first) << 2)
                 | (u32::from(stride == 1) << 3)
-                | ((opts.light_samples as u32) << 4),
+                | ((opts.light_samples as u32) << 4)
+                | (u32::from(has_local) << 7),
             ..LightingPush::zeroed()
         };
         if let Some(cells) = resources {
@@ -395,21 +441,33 @@ impl RenderSystem for DirectLighting {
         let (label, pipeline, size) = match self {
             Generate => {
                 let pipes = crate::pipelines::DirectPipelines::get(env)?;
+                let groups = if has_local {
+                    [w.div_ceil(8 * stride), h.div_ceil(8 * stride), 1]
+                } else {
+                    [1, 1, 1]
+                };
                 (
                     "MegaLightsGenerate",
                     pipes.mega_generate,
-                    DispatchSize::Groups([w.div_ceil(8 * stride), h.div_ceil(8 * stride), 1]),
+                    DispatchSize::Groups(groups),
                 )
             }
             Visibility => {
                 let pipes = crate::pipelines::DirectPipelines::get(env)?;
+                let pipe = if tlas == 0 {
+                    pipes.mega_visibility
+                } else if screen_first {
+                    pipes.mega_visibility_screen_rt
+                } else if scene.world.rays.opaque_geometry() {
+                    pipes.mega_visibility_fixed_rt
+                } else if !scene.world.rays.has_interpreted_cutout() {
+                    pipes.mega_visibility_no_vm_rt
+                } else {
+                    pipes.mega_visibility_rt
+                };
                 (
                     "MegaLightsVisibility",
-                    if tlas != 0 {
-                        pipes.mega_visibility_rt
-                    } else {
-                        pipes.mega_visibility
-                    },
+                    pipe,
                     DispatchSize::indirect(
                         resources.context("missing visibility dispatch")?.queue.id,
                     ),
@@ -460,12 +518,18 @@ impl RenderSystem for FilterLightVisibility {
         let t = &env.gpu_scene.viewport.targets;
         let fb = env.frame_buffers();
         let camera = rdg.track_buffer(fb.camera_buf.handle);
+        let has_local = has_local_lights(env);
         let pc = FilterLightVisibilityPush {
             camera: fb.camera_buf.device_address,
-            votes: raw.address,
+            votes: if has_local { raw.address } else { 0 },
             history: history.current.address,
         };
         let pipes = crate::pipelines::DirectPipelines::get(env)?;
+        let groups = if has_local {
+            [t.width.div_ceil(64), t.height.div_ceil(64), 1]
+        } else {
+            [1, 1, 1]
+        };
         rdg.add_system(
             "FilterLightVisibility",
             RdgQueue::AsyncCompute,
@@ -475,11 +539,7 @@ impl RenderSystem for FilterLightVisibility {
                 (raw.id, RdgBufferUsage::ComputeStorageRead),
                 (history.current.id, RdgBufferUsage::ComputeStorageWrite),
             ],
-            GpuCommand::compute(
-                pipes.filter_light_visibility,
-                &pc,
-                [t.width.div_ceil(64), t.height.div_ceil(64), 1],
-            ),
+            GpuCommand::compute(pipes.filter_light_visibility, &pc, groups),
             false,
         );
         rdg.mark_external_buffer_output(history.current.id);

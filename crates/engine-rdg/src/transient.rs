@@ -128,20 +128,8 @@ impl TransientInterval {
     /// either the primary graphics timeline or any dual-pipe AsyncCompute execution window.
     #[inline]
     pub const fn conflicts_with(self, other: Self) -> bool {
-        let a_start = self.effective_first();
-        let a_end = self.effective_last();
-        let b_start = other.effective_first();
-        let b_end = other.effective_last();
-        if a_start <= b_end && b_start <= a_end {
-            return true;
-        }
-        if let (Some((af, al)), Some((bf, bl))) = (self.async_range, other.async_range)
-            && af <= bl
-            && bf <= al
-        {
-            return true;
-        }
-        false
+        self.effective_first() <= other.effective_last()
+            && other.effective_first() <= self.effective_last()
     }
 }
 

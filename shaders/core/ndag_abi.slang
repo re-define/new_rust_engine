@@ -104,13 +104,13 @@ bool preferBrickHit(GpuCamera cam, uint4* jobs, uint candidate, uint incumbent) 
     return (candidate & 63u) > (incumbent & 63u);
 }
 
-void writeBrickHit(GpuCamera cam, uint64_t* vis64, uint px, uint4* jobs, float depth, uint id) {
+void writeBrickHit(uint64_t camera_bda, uint64_t* vis64, uint px, uint4* jobs, float depth, uint id) {
     uint64_t hit = packVis64(depth, id);
     // Relaxed read avoids an unnecessary L2 write-allocate `InterlockedOr(..., 0)` on rejected hits.
     uint64_t old = vis64[px];
     for (;;) {
         if ((hit >> 28ull) == (old >> 28ull)) {
-            if (!preferBrickHit(cam, jobs, id, uint(old))) return;
+            if (!preferBrickHit(*(GpuCamera*)camera_bda, jobs, id, uint(old))) return;
         } else if (hit <= old) {
             return;
         }
@@ -139,7 +139,7 @@ void markGeomPageUsed(GpuCamera cam, uint packed) {
 
 // Independent feedback tables share this format. Slot zero counts failed
 // probes. Relaxed pre-checks skip global atomics on steady-state hits.
-void requestPage(uint64_t bda, uint mask, uint key, uint weight, bool accumulate) {
+void requestPageConst<let ACCUMULATE:bool>(uint64_t bda, uint mask, uint key, uint weight) {
     uint* table = (uint*)bda;
     uint hash = key * 2654435761u;
     hash ^= hash >> 16u;
@@ -147,7 +147,7 @@ void requestPage(uint64_t bda, uint mask, uint key, uint weight, bool accumulate
         uint offset = 2u + 2u * ((hash + p) & mask);
         uint existing = table[offset];
         if (existing == key) {
-            if (accumulate) InterlockedAdd(table[offset + 1u], weight);
+            if (ACCUMULATE) InterlockedAdd(table[offset + 1u], weight);
             else if (table[offset + 1u] < weight) InterlockedMax(table[offset + 1u], weight);
             return;
         }
@@ -155,12 +155,17 @@ void requestPage(uint64_t bda, uint mask, uint key, uint weight, bool accumulate
         uint prev;
         InterlockedCompareExchange(table[offset], 0u, key, prev);
         if (prev == key || prev == 0u) {
-            if (accumulate) InterlockedAdd(table[offset + 1u], weight);
+            if (ACCUMULATE) InterlockedAdd(table[offset + 1u], weight);
             else if (table[offset + 1u] < weight) InterlockedMax(table[offset + 1u], weight);
             return;
         }
     }
     InterlockedAdd(table[0], 1u);
+}
+
+void requestPage(uint64_t bda, uint mask, uint key, uint weight, bool accumulate) {
+    if (accumulate) requestPageConst<true>(bda, mask, key, weight);
+    else requestPageConst<false>(bda, mask, key, weight);
 }
 
 // Mirrors pack_svt_tile_key. Invalid coordinates never alias another texture or mip.

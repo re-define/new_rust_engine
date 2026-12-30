@@ -108,9 +108,8 @@ impl GeometryStreamingSystem {
             } else {
                 Self::MAX_PENDING_PAGES
             };
-            if self.streamer.in_flight_count() as u32 + (self.ready_stream_pages.len() as u32)
-                >= pending_limit.min(limit)
-            {
+            let pending = self.streamer.in_flight_count() + self.ready_stream_pages.len();
+            if pending as u32 >= pending_limit.min(limit) {
                 continue;
             }
             // A parent can hit backpressure even while its smaller child
@@ -149,7 +148,7 @@ impl GeometryStreamingSystem {
 
     fn prefetch_view(&mut self, cur_tl: u64, installs: usize) -> Result<()> {
         self.stats.prefetched_pages = 0;
-        let before = self.streamer.in_flight_count() as u32 + self.ready_stream_pages.len() as u32;
+        let before = self.pending_stream_count() as u32;
         let limit =
             (Self::MAX_PENDING_PAGES / 2).min(before.saturating_add(installs.min(32) as u32));
         if before >= limit {
@@ -202,7 +201,7 @@ impl GeometryStreamingSystem {
         requested
             .sort_unstable_by(|a, b| projected(b).total_cmp(&projected(a)).then_with(|| a.cmp(b)));
         for (index, aid) in requested {
-            if self.streamer.in_flight_count() + self.ready_stream_pages.len() < limit as usize {
+            if self.pending_stream_count() < limit as usize {
                 let page = self.assets[aid as usize].as_ref().unwrap().num_root_pages + index;
                 self.request_streaming_page_with_parents(
                     aid,
@@ -219,8 +218,7 @@ impl GeometryStreamingSystem {
                 a.hints.deferred.push(index);
             }
         }
-        self.stats.prefetched_pages =
-            self.streamer.in_flight_count() as u32 + self.ready_stream_pages.len() as u32 - before;
+        self.stats.prefetched_pages = (self.pending_stream_count() as u32).saturating_sub(before);
         Ok(())
     }
 
@@ -291,7 +289,7 @@ impl GeometryStreamingSystem {
 
         // Limit speculation to unclaimed pool space (free + growable banks). Never displace a
         // visible page just to look ahead while the pool is under pressure.
-        let reserved = self.streamer.in_flight_count() + self.ready_stream_pages.len();
+        let reserved = self.pending_stream_count();
         let total_free = self.free_stream_slots.len() + self.stream_unallocated_slots();
         let spare = total_free.saturating_sub(reserved);
         self.prefetch_view(cur_tl, budgets.geometry_installs.min(spare))

@@ -1,4 +1,5 @@
 mod parse;
+mod render;
 #[cfg(test)]
 mod tests;
 mod validate;

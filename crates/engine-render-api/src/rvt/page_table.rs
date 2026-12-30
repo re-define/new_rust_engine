@@ -6,14 +6,14 @@ use super::abi::{
 };
 use crate::paging::PageLru;
 use crate::vt::pack_svt_page_entry;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Clone, Copy, Debug)]
 struct ResidentRvtTile {
     physical_slot: u32,
-    dirty: bool,
-    /// Frame when this tile transitioned clean -> dirty (preserved across repeated invalidations
-    /// for starvation-free round-robin aging during continuous weather/season transitions).
+    /// Frame when this tile transitioned clean -> dirty (`None` = clean).
+    /// Preserved across repeated invalidations for starvation-free round-robin aging
+    /// during continuous weather/season transitions.
     dirty_frame: Option<u64>,
     last_frame: Option<u64>,
 }
@@ -32,7 +32,6 @@ pub struct RuntimeVirtualTexture {
     pinned_root: RvtPageKey,
     pub(super) lru: PageLru,
     pending_requests: HashMap<RvtPageKey, (u32, bool)>,
-    dirty_pages: HashSet<RvtPageKey>,
     stats: RvtStats,
 }
 
@@ -63,7 +62,6 @@ impl RuntimeVirtualTexture {
             pinned_root,
             lru: PageLru::default(),
             pending_requests: HashMap::new(),
-            dirty_pages: HashSet::new(),
             stats: RvtStats {
                 physical_capacity: capacity,
                 ..Default::default()
@@ -74,12 +72,10 @@ impl RuntimeVirtualTexture {
             pinned_root,
             ResidentRvtTile {
                 physical_slot: root_slot,
-                dirty: true,
                 dirty_frame: Some(0),
                 last_frame: None,
             },
         );
-        rvt.dirty_pages.insert(pinned_root);
         rvt.pending_requests.insert(pinned_root, (u32::MAX, true));
         rvt.rebuild_page_table();
         rvt.stats.pages_resident = 1;
@@ -178,8 +174,8 @@ impl RuntimeVirtualTexture {
         if key.rvt_id != self.rvt_id || self.page_index(key.mip, key.tx, key.ty).is_none() {
             return;
         }
-        if let Some(tile) = self.resident.get_mut(&key) {
-            let dirty = tile.dirty;
+        let is_dirty = if let Some(tile) = self.resident.get_mut(&key) {
+            let dirty = tile.dirty_frame.is_some();
             if key != self.pinned_root {
                 let prev = tile.last_frame;
                 tile.last_frame = Some(frame);
@@ -189,8 +185,10 @@ impl RuntimeVirtualTexture {
             if !dirty {
                 return;
             }
-        }
-        let is_dirty = self.dirty_pages.contains(&key);
+            true
+        } else {
+            false
+        };
         self.pending_requests
             .entry(key)
             .and_modify(|(w, d)| {
@@ -223,11 +221,7 @@ impl RuntimeVirtualTexture {
     /// rotate across all resident tiles without starving fine foreground mips.
     pub fn invalidate_all(&mut self, frame: u64) -> usize {
         for (&key, tile) in &mut self.resident {
-            if !tile.dirty {
-                tile.dirty = true;
-                tile.dirty_frame = Some(frame);
-            }
-            self.dirty_pages.insert(key);
+            tile.dirty_frame.get_or_insert(frame);
             let prio = if key == self.pinned_root {
                 u32::MAX
             } else {
@@ -237,7 +231,7 @@ impl RuntimeVirtualTexture {
         }
         let count = self.resident.len();
         self.stats.dirty_invalidations_total += count as u64;
-        self.stats.pages_dirty_pending = self.dirty_pages.len() as u32;
+        self.stats.pages_dirty_pending = count as u32;
         count
     }
 
@@ -280,11 +274,10 @@ impl RuntimeVirtualTexture {
                             frame.saturating_sub(lf) <= RVT_DIRTY_PAGES_KEPT_MAPPED_FRAMES
                         });
                     if keep_mapped {
-                        if !tile.dirty {
-                            tile.dirty = true;
+                        if tile.dirty_frame.is_none() {
                             tile.dirty_frame = Some(frame);
+                            self.stats.pages_dirty_pending += 1;
                         }
-                        self.dirty_pages.insert(key);
                         self.pending_requests.insert(key, (u32::MAX / 2, true));
                     } else {
                         let evicted = entry.remove();
@@ -292,7 +285,9 @@ impl RuntimeVirtualTexture {
                             let raw = self.pack_key_u32(key);
                             self.lru.remove(raw, u32::from(key.mip), lf);
                         }
-                        self.dirty_pages.remove(&key);
+                        if evicted.dirty_frame.is_some() {
+                            self.stats.pages_dirty_pending -= 1;
+                        }
                         self.pending_requests.remove(&key);
                         self.free_slots.push(evicted.physical_slot);
                         evicted_any = true;
@@ -306,7 +301,13 @@ impl RuntimeVirtualTexture {
             self.stats.pages_resident = self.resident.len() as u32;
         }
         self.stats.dirty_invalidations_total += invalidated as u64;
-        self.stats.pages_dirty_pending = self.dirty_pages.len() as u32;
+        debug_assert_eq!(
+            self.stats.pages_dirty_pending as usize,
+            self.resident
+                .values()
+                .filter(|t| t.dirty_frame.is_some())
+                .count()
+        );
         invalidated
     }
 
@@ -324,7 +325,9 @@ impl RuntimeVirtualTexture {
         let evict_raw = self.lru.take_oldest(completed_timeline, |_| true)?;
         let evict_key = self.unpack_key_u32(evict_raw)?;
         let evicted = self.resident.remove(&evict_key)?;
-        self.dirty_pages.remove(&evict_key);
+        if evicted.dirty_frame.is_some() {
+            self.stats.pages_dirty_pending -= 1;
+        }
         self.stats.pages_evicted_this_frame += 1;
         Some((evicted.physical_slot, None))
     }
@@ -360,7 +363,7 @@ impl RuntimeVirtualTexture {
         });
 
         let base_budget = self.config.max_bakes_per_frame.max(1);
-        let budget = if self.dirty_pages.len() > base_budget {
+        let budget = if self.stats.pages_dirty_pending as usize > base_budget {
             (base_budget * 2).min(32)
         } else {
             base_budget
@@ -375,16 +378,17 @@ impl RuntimeVirtualTexture {
             };
 
             self.pending_requests.remove(&key);
-            self.resident.insert(
+            if let Some(prev) = self.resident.insert(
                 key,
                 ResidentRvtTile {
                     physical_slot: slot,
-                    dirty: false,
                     dirty_frame: None,
                     last_frame: (key != self.pinned_root).then_some(frame),
                 },
-            );
-            self.dirty_pages.remove(&key);
+            ) && prev.dirty_frame.is_some()
+            {
+                self.stats.pages_dirty_pending -= 1;
+            }
             if key != self.pinned_root {
                 let raw = self.pack_key_u32(key);
                 self.lru.touch(raw, u32::from(key.mip), prev_frame, frame);
@@ -413,7 +417,13 @@ impl RuntimeVirtualTexture {
         }
         self.stats.pages_baked_this_frame = jobs.len() as u32;
         self.stats.pages_resident = self.resident.len() as u32;
-        self.stats.pages_dirty_pending = self.dirty_pages.len() as u32;
+        debug_assert_eq!(
+            self.stats.pages_dirty_pending as usize,
+            self.resident
+                .values()
+                .filter(|t| t.dirty_frame.is_some())
+                .count()
+        );
         jobs
     }
 

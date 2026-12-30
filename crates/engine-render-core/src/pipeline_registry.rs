@@ -120,7 +120,9 @@ impl PipelineRegistry {
                 &initial_bytes,
             );
             let refs: Vec<&PipelinePool> = groups.iter().map(|(p, _)| p).collect();
-            let _ = merged.merge_caches(&refs);
+            if let Err(err) = merged.merge_caches(&refs) {
+                eprintln!("[PipelineRegistry] failed to merge worker caches: {err:#}");
+            }
             // `PipelinePool::drop` persists the merged cache to disk once on scope exit.
         }
         let mut pipelines = vec![PipelineHandle::null(); programs.len()];
@@ -143,7 +145,9 @@ impl PipelineRegistry {
     ) -> Result<T> {
         let mut pool = self.make_pool(Some(cache_name));
         let result = build(&mut pool)?;
-        let _ = pool.save_cache();
+        if let Err(err) = pool.save_cache() {
+            eprintln!("[PipelineRegistry] failed to save graphics cache '{cache_name}': {err:#}");
+        }
         self.owners.lock().unwrap().push(pool);
         Ok(result)
     }

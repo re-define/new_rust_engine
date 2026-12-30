@@ -8,19 +8,20 @@
 
 ## 1. 模块职责与系统定位
 
-`render-lighting` 编译 **70 个 Compute 目标**。其中 56 个为常规目标，14 个管线受硬件光追能力控制。高层系统分为以下三组。
+`render-lighting` 编译 **98 个 Compute 目标**，通过 `FIXED_OPAQUE_SURFACES` 与 `NO_INTERPRETED_MATERIALS` 宏按场景材质需求选择零 VM 栈开销的特化变体。高层系统分为以下三组。
 
 1. **全异步环境与空间光源结构（`add_environment_systems`，全部运行于 `AsyncCompute`）**：
    - Bruneton / Hillaire 2020 物理天空 4 张 LUT + L2 球谐辐照度 + 4 段分帧八面体 GGX 预滤波环境图（太阳/大气未变时整组脏跳过）；
    - 半分辨率 HZB 视界积分环境光遮蔽（GTAO + Bent Normal + 精确 Vulkan Y-flip 与纹素中心对齐 + HZB mip 0/1 宽步深度读取 + `3×3` 深度与法线双边滤波）；
-   - 两级对数深度 Froxel 局部光源网格（`LightGrid`，含聚光锥/单面区域光剔除与 Wave8 归约）与世界空间发光/遮挡网格（`WorldLightGrid` `any(lo > hi)` 早退 / `WorldOccluders` `waveTotals[8]`）。
+   - 两级对数深度 Froxel 局部光源网格（`LightGrid`，含聚光锥/单面区域光剔除、空父格早退、Wave32 归约与零局部光 `[1,1,1]` 快路径）与世界空间发光/遮挡网格（`WorldLightGridReset` 仅在列表变脏时清全表否则只清 663 KiB 活跃前缀；`WorldOccluders` 的 `OccluderScanY/Z` 采用 X 方向内存合并的 32 线程列扫描与零值跳过）。
 2. **MegaLights 随机多光源直接照明（`add_direct_systems`）**：
-   - [逐灯参考路径](../../shaders/lighting/direct/mega_lights.slang)在 `Clustered` 开启直接光滤波时，对长度超过 8 倍直径的投影管灯取 4 对对称样点。8 个点在投影域的两个轴上各覆盖 8 个等宽区间，逐点按本帧几何查询可见性。该确定性贡献直接合成，避免与随机光照共用时域历史引起亮度跳变。其他面光源仍使用 4 次采样，关闭直接光滤波时仍使用 1 次采样。默认 MegaLights 的预算不变。
-   - 在 `AsyncCompute` 上结合历史可见性引导与预曝光 BRDF 重要性构建 4 层分层 CDF（`StratifiedCdf4`，修复 LTC CCW 绕序、`DiskArea` 面积常数、去除 Karis 双重能量归一化与镜面感知 `lightInRange`），合并重复光源抽样后发射屏幕 Hi-Z + 硬件 `RayQuery` 阴影光线，经 `AsyncCompute` `FilterLightVisibility` 解调 YCoCg 时间滤波与带法线一致性门控（`< 0.75`）的视空间圆盘空间滤波支持数百盏动态投影面光源。
+   - **灯带（`TubeArea`）逐采样点 BRDF 积分（[tube_light.slang](../../shaders/lighting/direct/tube_light.slang)）**：彻底移除 `direct_brdf.slang` 中按反射方向找单点高光的 Karis `ClosestPointLineToRay` 近似与“漫反射/高光共用同一标量可见度”的耦合。改为在裁剪至接收面地平线（`dot(N, q(s)) >= -r`）的脊线区间 $[s_{\min}, s_{\max}]$ 上，以无三角函数的双分支 Student-t $(1 + x^2)^{-3/2}$ 混合分布（50% 以垂直投影 $s_\perp$ 为中心的漫反射分支 + 50% 以反射射线最近点 $s_R$ 和局部半程导数 $\|d\mathbf{H}/ds\|$ 标定的高光分支）逐点采样并计算各自前柱面阴影终点与逐采样点 BRDF（漫反射与镜面高光均在采样方向 $\mathbf{L}_j$ 上按 $1/(L\cdot p(s_j)\cdot\max(\ell_j^2, r^2))$ 权重积分，横截面仅保留局部管径 $r$）。无投影灯带在 `Clustered` 采用 8 点确定性积分、在 `MegaLights` 提案与着色采用 4 点确定性积分。
+   - **MegaLights 与 Clustered 双路径统一**：`LightPacket` 在保持 40 B 步长（`STRIDE_LIGHT_PACKET = 40`）不变的前提下，复用 `ids` 每条 16-bit 通道的 14..15 位打包 8-bit 接收面粗糙度与地平线裁剪标志，使 `cs_visibility` 与 `cs_main` 无需额外读取 GBuffer 即可按同一分布复现每个投影灯带槽位的精确样点与混合 PDF（投影灯带置 `LIGHT_INDEPENDENT` 保持分层抽样不合并）。[逐灯参考路径](../../shaders/lighting/direct/mega_lights.slang)在 `Clustered` 开启直接光滤波时，对长度超过 8 倍直径的投影灯带取 8 个确定性分层样点（4 高光 + 4 漫反射）逐点测阴影并积分 BRDF，不进入随机光照历史；其他短灯带取 4 样点，关闭直接光滤波时取 1 个随机样点。
+   - 在 `AsyncCompute` 上结合历史可见性引导与预曝光 BRDF 重要性构建 4 层分层 CDF（`StratifiedCdf4`，修复 LTC CCW 绕序、`DiskArea` 面积常数、去除 Karis 双重能量归一化与镜面感知 `lightInRange`），将非投影灯投票在 `cs_generate` 中直接发布、仅将需要追踪的阴影射线压入 1-线程-1-射线紧致队列，由 `MegaLightsVisibility`（含 `fixed_rt`/`no_vm_rt`/`rt`/`screen_rt` 四变体与子群同瓦片去重 `publishGuide`）发射屏幕 Hi-Z + 硬件 `RayQuery` 阴影光线并与主阴影并发执行；经 `AsyncCompute` `FilterLightVisibility` 解调 YCoCg 时间滤波与带法线一致性门控（`< 0.75`）及 `sDisk8` 查表早退的视空间圆盘空间滤波支持数百盏动态投影面光源；当场景局部光数为零时，提案/时域/空域/可见性滤波均走 `[1,1,1]` 哨兵快路径并跳过 `STOCHASTIC_DIRECT` 分配。
 3. **三层协同全局光照架构（`add_indirect_systems`）**：
    - **世界层 `WorldCache`**：24 级联（$0.128\text{ m} \sim 1073\text{ km}$）毫米级整数锚点 XXHash32 空间哈希辐射缓存（含平面扇区 `worldTag` 防穿墙漏光、过渡带一致 `s -> worldParent` 查询、屏外 `WC_TERMINAL` 终态着色与尾部逆序碎片整理，去除无效 `WorldSum.outgoing.w` 全局原子，`!ray` 路径的 `LightingCache::Direct` 运行于 `AsyncCompute`）；
-   - **远场方向层 `ProbeUpdate`**：泛型三段式波前追踪（`Trace -> DecodeHits -> ShadeHits`，含单面背面剔除、`65535u` 溢出守卫与 `limitRadiance(sky)`）同时驱动 32×32 八面体自适应方向性 `RadianceCache`（`sRankHist[33]` LDS 直方图 + 波前聚合 `cs_mark`/`cs_scatter` + 4 子瓦片中心 `cs_tiles`、`ProbeUpdate::Filter` 运行于 `AsyncCompute`）与带 Chebyshev 矩和视无关重定位的 `IrradianceVolume`（`fieldVisibility` 零 `0.05` 漏光下限、64 线程 `radiance_filter`、`AsyncCompute` `IrradianceIntegrate`/`IrradianceOcclusion` 与 WorldCache 救援扣减重复天空 SH）；
-   - **近场屏幕层 `Gi12`** 用 $16\times 16$ 均匀屏幕探针和半数额外自适应探针覆盖几何突变。每个探针保持 64 条射线的总预算，按 PDF 将方向一拆四。`AsyncCompute` 执行 `Gi12::{Scatter, Filter1..3}`，`cs_scatter` 先钳制再乘倍率。硬件二次弹射通过 `GiPush.sky` 采样 `SkyPrefilter`，跳过零值续写。过滤与积分共享 `filterProbeBin`，以波内矩规约和寄存器内 L2 SH 卷积重建间接光，接收面保留电介质 Fresnel 权重 `(1 - F)`。
+   - **远场方向层 `ProbeUpdate`**：泛型三段式波前追踪（`Trace -> DecodeHits -> ShadeHits`，其中 `RadianceTrace` 拆入独立 `AsyncCompute` 节点与直接光并发执行，含单面背面剔除、`65535u` 溢出守卫与 `limitRadiance(sky)`）同时驱动 32×32 八面体自适应方向性 `RadianceCache`（`sRankHist[33]` LDS 直方图 + 波前聚合 `cs_mark`/`cs_scatter` + 4 子瓦片中心 `cs_tiles`、`ProbeUpdate::Filter` 运行于 `AsyncCompute`）与带 Chebyshev 矩和视无关重定位的 `IrradianceVolume`（`fieldVisibility` 零 `0.05` 漏光下限、64 线程 `radiance_filter`、`AsyncCompute` `IrradianceIntegrate`/`IrradianceOcclusion` 与 WorldCache 救援扣减重复天空 SH）；
+   - **近场屏幕层 `Gi12`** 用 $16\times 16$ 均匀屏幕探针和半数额外自适应探针覆盖几何突变。每个探针保持 64 条射线的总预算，按 PDF 将方向一拆四。硬件追踪阶段拆为 32 方向桶相干排序（`GiBinCount -> GiBinScatter`）+ 纯射线追踪（`Gi12TraceProbes` / `Gi12EvalFar` / `Gi12TraceResume`）+ 命中解码（`Gi12DecodeHits` / `GiBounceDecodeHits`）+ 命中着色（`Gi12ShadeHits` / `GiBounceShadeHits`）四段式波前流水线；`AsyncCompute` 执行 `Gi12::{Scatter, Filter1..3}`，`cs_scatter` 先钳制再乘倍率。硬件二次弹射通过 `GiPush.sky` 采样 `SkyPrefilter`，跳过零值续写。过滤与积分共享 `filterProbeBin`，以波内矩规约和寄存器内 L2 SH 卷积重建间接光，接收面保留电介质 Fresnel 权重 `(1 - F)`。
 
 - **跨特性零耦合激活**：全部照明生产系统（`LightGrid`、`WorldLightGrid`、`WorldOccluders`、`LightingCache`、`ProbeUpdate`、`Direct`、`Gi12`）均统一通过 `env.has_demand::<engine_render_core::demand::*>()` 响应开放式栈内联 `DemandSet` 需求，零封闭照明枚举依赖。
 
@@ -30,7 +31,7 @@
 
 ```text
 crates/render-lighting/
-├── build.rs                # 70 个 Slang Compute 目标，以 ShaderTarget::define 注入变体宏
+├── build.rs                # 98 个 Slang Compute 目标，以 ShaderTarget::define 注入特化与变体宏
 └── src/
     ├── lib.rs              # 天空大气 LUT (SkyLutDirtyKey 脏跳过) 与半分辨率 HZB GTAO 系统
     ├── pipelines.rs        # SkyGtao / Direct / WorldCache / Gi12 / Radiance / IrradianceField 六组按需创建的管线
@@ -42,7 +43,8 @@ crates/render-lighting/
     ├── radiance.rs         # 泛型 ProbeUpdate<IRRADIANCE> 16 桶年龄直方图预算器与异步调度/滤波
     │   └── trace.rs        # 三段式波前探针追踪 (Trace -> DecodeHits -> ShadeHits)
     ├── irradiance.rs       # 带探针重定位与 Chebyshev 方差遮挡矩的世界辐照度体积封装（IrradianceSamples 单帧瞬态池化）
-    ├── gi.rs               # Gi12 均匀+自适应屏幕探针、恒定 64 射线重分配、二次弹射与融合 SH 解析
+    ├── gi.rs               # Gi12 均匀+自适应屏幕探针、恒定 64 射线重分配与管线编排
+    │   └── resolve.rs & wavefront.rs # 方向散射/三遍滤波/解析与 32 桶相干排序三段式波前追踪
     ├── tests.rs            # SkyLutDirtyKey 和云场覆盖率的实际上传参数回归
     └── schedule.rs         # add_environment_systems / add_direct_systems 环境与直接光图编排
         └── indirect.rs     # add_indirect_systems 间接光图编排 (WorldCache / ProbeVolume / Gi12 / IrradianceField)
@@ -69,7 +71,7 @@ crates/render-lighting/
 | --- | --- | --- |
 | 世界缓存 | `TraceWorldCache` | 使用表面出射光，不采样 `RawDirect`。 |
 | 方向辐射缓存、辐照度场 | `RadianceDecodeHits`、`IrradianceDecodeHits` | [radiance/trace.rs](../../crates/render-lighting/src/radiance/trace.rs) 将高层追踪节点拆成 `Trace`、`DecodeHits` 和 `ShadeHits`。首段只查找命中，解码时才查表面光照。 |
-| 屏幕探针与二次弹射 | `Gi12TraceProbes`、`GiTraceBounces` | 在相关追踪任务中登记出射光缓冲，和上述两类方向探针区分。 |
+| 屏幕探针与二次弹射 | `Gi12DecodeHits`、`GiBounceDecodeHits`（及纯屏幕 `Gi12TraceProbes` / `GiTraceBounces`） | 硬件波前路径将命中解码拆至独立 Pass 再查询出射光缓冲，与方向探针区分。 |
 
 世界缓存、Gi12 和方向探针共用 [engine-render-core 的 dispatch.rs](../../crates/engine-render-core/src/dispatch.rs)。`dispatch_groups` 接收工作组数量，`dispatch_64` 接收任务数量。相应的 [Slang 队列辅助函数](../../shaders/sampling/dispatch_queue.slang) 按 `DISPATCH_ROW_GROUPS = 65535` 还原线性下标。
 

@@ -70,7 +70,7 @@ $$
 1. **DFS 依赖扫描（`collect_transitive_shader_watches` / `emit_transitive_shader_watches`）**：从目标列表的分类路径 `.slang` 文件出发（着色器按功能与用途划分为 `core/`、`sampling/`、`raytracing/`、`geometry/`、`material/`、`shadow/`、`lighting/{,direct,world_cache,radiance,gi}/`、`denoise/`、`effects/`、`post/`、`tests/` 共 11 个顶层目录，根目录零平铺文件），逐行解析 `#include "..."`（优先当前目录，回退至 `shaders/` 根目录）与 `import core.common;`（映射为 `shaders/core/common.slang`），**仅对物理存在的源码文件（`path.is_file()`）** 剥离 Windows `\\?\` Verbatim 前缀后输出 `cargo:rerun-if-changed=`，跳过生成于 `OUT_DIR` 的虚拟头文件 `engine_layout.slang`、`engine_structs.slang`、`vfx_structs.slang` 和 `hud_structs.slang`。单个 `BTreeSet` 按规范化路径去重并确定输出顺序。目标源码或已发现的依赖文件读取失败会报告文件路径和原因；同时 `ShaderTarget::output_stem` 严格按阶段输出 `.comp.spv`（Compute）与 `.spv`（Raster）。
 2. **并行编译**。调度前检查同一目标列表中的 SPIR-V 输出路径和 Rust 符号名分别唯一，避免并发覆盖或绑定重名。使用 `NUM_JOBS`，缺省时查询系统可用并行度，工作线程数限制在 1 和目标数量之间，在 `std::thread::scope` 内以共享 `AtomicUsize` 游标动态领取目标调用 `slangc`（消除重型光追着色器扎堆单线程的长尾失衡），并在工作线程内直接由内存中的 SPIR-V 字节完成 `reflect_push_constant_bytes` 反射：
    ```text
-   slangc [-fp-mode precise] [-DK=V ...] <src> -I shaders -I <OUT_DIR> -target spirv -profile spirv_1_6 \
+   slangc [-fp-mode precise] [-DK=V ...] <src> -I shaders -I <OUT_DIR> -O2 -target spirv -profile spirv_1_6 \
           -matrix-layout-column-major -fvk-use-scalar-layout -entry <entry> -stage <stage> -o <out.spv>
    ```
 

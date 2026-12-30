@@ -23,31 +23,26 @@ fn view_with(
     request: ReconstructionRequest,
     create: impl FnOnce(engine_runtime::EngineConfig) -> Result<EngineRuntime>,
 ) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
-    let scene = packages::afterlight()?;
-    let run = packages::StudioRun {
-        hour: Some(20.65),
-        validation: engine_runtime::ResourceValidation::capture(),
-        size: DISPLAY,
+    let cfg = EngineConfig {
         render: RenderOptions {
             reconstruction: request,
             exposure: CameraExposure::Fixed { gain_ev: 0. },
+            particles: ParticleMode::Off,
+            pcg: PcgMode::Off,
             ..Default::default()
         },
+        reconstruction_factory: Some(factory),
+        validation: engine_runtime::ResourceValidation::capture(),
+        width: DISPLAY[0],
+        height: DISPLAY[1],
         ..Default::default()
     };
-    let (mut engine, mut clock) = run.load_with(&scene, factory, create)?;
+    let mut engine = create(cfg)?;
     engine.synchronous_streaming = true;
     engine.render_config.capture_graph = true;
-    let cel = clock.publish_daylight(&mut engine.world, run.hour, false, FrameInput::WARMUP);
-    let center = DVec3::new(0., 340., 0.);
-    let mut cam = make_camera(
-        scene.camera(),
-        (center, center + DVec3::Z),
-        DISPLAY,
-        DISPLAY,
-        &cel,
-        [0.; 2],
-    );
+    let cel = install_afterlight_sky(&mut engine, 20.65)?;
+    let mut cam = optics_camera(DISPLAY, &cel);
+    let center = cam.world_pos;
     for (name, x, emissive) in [
         ("red", 0., [0.65, 0.025, 0.025]),
         ("blue", 48., [0.025, 0.025, 0.65]),

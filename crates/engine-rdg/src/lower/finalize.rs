@@ -201,6 +201,100 @@ fn can_hoist_barriers(
     true
 }
 
+#[derive(Default)]
+struct ActiveRenderPass {
+    accessed_images: Vec<ImageHandle>,
+    accessed_buffers: Vec<BufferHandle>,
+    pending_sets: u32,
+}
+
+impl ActiveRenderPass {
+    fn clear(&mut self) {
+        self.accessed_images.clear();
+        self.accessed_buffers.clear();
+        self.pending_sets = 0;
+    }
+}
+
+fn try_merge_render_pass(
+    prev: &mut CompiledPassSubmit,
+    lowered: &LoweredPass,
+    active: &mut ActiveRenderPass,
+    sets: u32,
+    metrics: &mut LowerMetrics,
+) -> bool {
+    let CompiledPassSubmit::GraphicsSecondary {
+        name: cur_name,
+        barriers: cur_bar,
+        rendering: cur_ren,
+        secondary_cmds: cur_cmds,
+    } = &lowered.cmd
+    else {
+        return false;
+    };
+    let CompiledPassSubmit::GraphicsSecondary {
+        name: prev_name,
+        barriers: prev_bar,
+        rendering: prev_ren,
+        secondary_cmds: prev_cmds,
+    } = prev
+    else {
+        return false;
+    };
+    if !can_merge_dynamic_rendering(prev_ren, cur_ren)
+        || (!cur_bar.is_empty()
+            && !can_hoist_barriers(&active.accessed_images, &active.accessed_buffers, cur_bar))
+    {
+        return false;
+    }
+
+    if !cur_bar.is_empty() {
+        let mut hoisted_any = false;
+        for ib in &cur_bar.image_barriers {
+            if active.accessed_images.contains(&ib.image) && is_rp_attachment_barrier(ib) {
+                metrics.generated_image_barriers =
+                    metrics.generated_image_barriers.saturating_sub(1);
+            } else {
+                prev_bar.image_barriers.push(*ib);
+                hoisted_any = true;
+            }
+        }
+        if !cur_bar.buffer_barriers.is_empty() {
+            prev_bar
+                .buffer_barriers
+                .extend_from_slice(&cur_bar.buffer_barriers);
+            hoisted_any = true;
+        }
+        if hoisted_any {
+            metrics.merged_render_passes_hoisted += 1;
+        }
+    }
+    for (dst_att, src_att) in prev_ren
+        .color_attachments
+        .iter_mut()
+        .zip(&cur_ren.color_attachments)
+    {
+        dst_att.store_op = src_att.store_op;
+    }
+    if let (Some(dst_dep), Some(src_dep)) =
+        (prev_ren.depth_attachment.as_mut(), cur_ren.depth_attachment)
+    {
+        dst_dep.store_op = src_dep.store_op;
+    }
+    prev_name.to_mut().push_str(" + ");
+    prev_name.to_mut().push_str(cur_name);
+    prev_cmds.extend_from_slice(cur_cmds);
+    active
+        .accessed_images
+        .extend_from_slice(&lowered.accessed_images);
+    active
+        .accessed_buffers
+        .extend_from_slice(&lowered.accessed_buffers);
+    active.pending_sets |= sets;
+    metrics.merged_render_passes += 1;
+    true
+}
+
 /// Splice Split Barrier `SetSplitEvent`/`WaitSplitEvent` passes, `ClobberResources` passes,
 /// and merge consecutive compatible `GraphicsSecondary` passes with Prologue Barrier Hoisting
 /// & Epilogue Split-Event Sinking (UE 5.10 `MergeRenderPasses`).
@@ -214,100 +308,38 @@ pub(super) fn splice_and_merge_passes(
     let mut batch_passes: Vec<CompiledPassSubmit> =
         Vec::with_capacity(local_compiled.len() + splits.len() * 2);
     // Track all accessed resources and deferred epilogue split-sets for the active merged RenderPass.
-    let mut prev_rp_accessed_images: Vec<ImageHandle> = Vec::new();
-    let mut prev_rp_accessed_buffers: Vec<BufferHandle> = Vec::new();
-    let mut pending_sets = 0;
+    let mut active = ActiveRenderPass::default();
 
     for (local_pos, lowered) in local_compiled.into_iter().enumerate() {
         let events = splits.pass(local_pos);
-
         let can_try_merge = enable_merge
             && queue == RhiQueueKind::Graphics
             && lowered.clobbers.is_empty()
             && events.waits == 0;
-
-        let mut merged = false;
-        if can_try_merge
-            && let CompiledPassSubmit::GraphicsSecondary {
-                name: ref cur_name,
-                barriers: ref cur_bar,
-                rendering: ref cur_ren,
-                secondary_cmds: ref cur_cmds,
-            } = lowered.cmd
-            && let Some(CompiledPassSubmit::GraphicsSecondary {
-                name: prev_name,
-                barriers: prev_bar,
-                rendering: prev_ren,
-                secondary_cmds: prev_cmds,
-            }) = batch_passes.last_mut()
-            && can_merge_dynamic_rendering(prev_ren, cur_ren)
-            && (cur_bar.is_empty()
-                || can_hoist_barriers(&prev_rp_accessed_images, &prev_rp_accessed_buffers, cur_bar))
-        {
-            if !cur_bar.is_empty() {
-                let mut hoisted_any = false;
-                for ib in &cur_bar.image_barriers {
-                    if prev_rp_accessed_images.contains(&ib.image) && is_rp_attachment_barrier(ib) {
-                        metrics.generated_image_barriers =
-                            metrics.generated_image_barriers.saturating_sub(1);
-                    } else {
-                        prev_bar.image_barriers.push(*ib);
-                        hoisted_any = true;
-                    }
-                }
-                if !cur_bar.buffer_barriers.is_empty() {
-                    prev_bar
-                        .buffer_barriers
-                        .extend_from_slice(&cur_bar.buffer_barriers);
-                    hoisted_any = true;
-                }
-                if hoisted_any {
-                    metrics.merged_render_passes_hoisted += 1;
-                }
-            }
-            for (dst_att, src_att) in prev_ren
-                .color_attachments
-                .iter_mut()
-                .zip(&cur_ren.color_attachments)
-            {
-                dst_att.store_op = src_att.store_op;
-            }
-            if let (Some(dst_dep), Some(src_dep)) =
-                (prev_ren.depth_attachment.as_mut(), cur_ren.depth_attachment)
-            {
-                dst_dep.store_op = src_dep.store_op;
-            }
-            prev_name.to_mut().push_str(" + ");
-            prev_name.to_mut().push_str(cur_name);
-            prev_cmds.extend_from_slice(cur_cmds);
-            prev_rp_accessed_images.extend_from_slice(&lowered.accessed_images);
-            prev_rp_accessed_buffers.extend_from_slice(&lowered.accessed_buffers);
-            pending_sets |= events.sets;
-            metrics.merged_render_passes += 1;
-            merged = true;
-        }
+        let merged = can_try_merge
+            && batch_passes.last_mut().is_some_and(|prev| {
+                try_merge_render_pass(prev, &lowered, &mut active, events.sets, metrics)
+            });
 
         if !merged {
             // Flush any sunk epilogue split-sets from the previous RenderPass before starting a new pass.
-            splits.emit_sets(pending_sets, &mut batch_passes);
+            splits.emit_sets(active.pending_sets, &mut batch_passes);
             splits.emit_waits(events.waits, &mut batch_passes);
             batch_passes.extend(lowered.clobbers);
             let is_gfx_rp = matches!(lowered.cmd, CompiledPassSubmit::GraphicsSecondary { .. });
             batch_passes.push(lowered.cmd);
             if is_gfx_rp {
-                prev_rp_accessed_images = lowered.accessed_images;
-                prev_rp_accessed_buffers = lowered.accessed_buffers;
-                pending_sets = events.sets;
+                active.accessed_images = lowered.accessed_images;
+                active.accessed_buffers = lowered.accessed_buffers;
+                active.pending_sets = events.sets;
             } else {
-                prev_rp_accessed_images.clear();
-                prev_rp_accessed_buffers.clear();
-                pending_sets = 0;
+                active.clear();
                 splits.emit_sets(events.sets, &mut batch_passes);
             }
         }
     }
 
-    splits.emit_sets(pending_sets, &mut batch_passes);
+    splits.emit_sets(active.pending_sets, &mut batch_passes);
     batch_passes
 }
 
