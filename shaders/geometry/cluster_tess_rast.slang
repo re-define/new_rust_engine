@@ -105,8 +105,8 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
     float4x4 lod_model;
     resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[eff_mat_idx];
-    float4x4 mvp = mul(cam.view_proj, model);
-    float4x4 mv = mul(cam.view, model);
+    float4x4 mvp = preciseMul4x4(cam.view_proj, model);
+    float4x4 mv = preciseMul4x4(cam.view, model);
     float inst_scale = extentScale(model);
     float low_tess_dist = calcDisplacementLowTessDistance(cam, mat, inst_scale);
     float inv_dice_rate = asfloat(mat.tess_extra.z);
@@ -127,7 +127,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
         float3 lp = v.pos;
         float3 ln = unpackVertexNormal(v.oct_normal);
         skinPositionNormal(inst, pc.skin_mats_bda, skin_bda, pvi, lp, ln);
-        float3 pv = mul(mv, float4(lp, 1.0)).xyz;
+        float3 pv = preciseMul4(mv, float4(lp, 1.0)).xyz;
         sLocalPos[i] = lp;
         sLocalNrm[i] = ln;
         sUv[i] = v.uv;

@@ -168,7 +168,7 @@ bool evaluatePatchBoundsAndCull(
     float3 avg_n = float3(0.0);
     float3 p_corner[3];
     float3 n_corner[3];
-    float4x4 mv = mul(cam.view, model);
+    float4x4 mv = preciseMul4x4(cam.view, model);
 
     [unroll]
     for (uint i = 0u; i < 3u; ++i) {
@@ -180,7 +180,7 @@ bool evaluatePatchBoundsAndCull(
         bmin = min(bmin, p_loc);
         bmax = max(bmax, p_loc);
         avg_n += n_loc;
-        float3 pv = mul(mv, float4(p_loc, 1.0)).xyz;
+        float3 pv = preciseMul4(mv, float4(p_loc, 1.0)).xyz;
         out_p_view[i] = float3(pv.x, pv.y, -pv.z);
     }
     avg_n = normalize(avg_n + float3(0.0, 1e-6, 0.0));

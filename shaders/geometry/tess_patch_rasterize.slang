@@ -117,7 +117,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
         uint hlod = hlodMask(inst);
 
         sModel = model;
-        sMvp = mul(cam.view_proj, model);
+        sMvp = preciseMul4x4(cam.view_proj, model);
         sMeta[0] = eff_mat_idx;
         sMeta[1] = tp.table_offset;
         sMeta[2] = tp.pattern_verts_tris;

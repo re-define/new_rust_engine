@@ -37,7 +37,7 @@
 
 ### 3.1 `ShaderTarget` 编译目标描述符
 
-- `ShaderTarget::cs(source)` / `ShaderTarget::cs_entry(name, source, entry)`：定义 Compute 着色器入口（`source` 为相对于 `shaders/` 的分类路径，如 `"geometry/hiz_build"`，`cs()` 自动提取末段文件名生成 `HIZ_BUILD_COMP` 与 `hiz_build.comp.spv`）；链式 `.precise()` 开启 `-fp-mode precise` 严格 IEEE-754 浮点模式（用于 24.8 定点软件光栅与 Nanite 细分拆分/光栅，杜绝跨阶段 FMA 收缩裂缝）；链式 `.define(key, value)` 直接透传 `-D KEY=VAL` 宏定义给 `slangc`（替代 10 个单行 `#define` 包装 `.slang` 文件）。
+- `ShaderTarget::cs(source)` / `ShaderTarget::cs_entry(name, source, entry)`：定义 Compute 着色器入口（`source` 为相对于 `shaders/` 的分类路径，如 `"geometry/hiz_build"`，`cs()` 自动提取末段文件名生成 `HIZ_BUILD_COMP` 与 `hiz_build.comp.spv`）；链式 `.precise()` 开启 `-fp-mode precise` 严格 IEEE-754 浮点模式（用于 24.8 定点软件光栅与 Nanite 细分拆分/光栅，配合 `shaders/core/common.slang` 的显式 FMA `preciseDot4`/`preciseMul4`/`preciseMul4x4` 锁死矩阵与向量乘法舍入，杜绝跨阶段与跨优化层级收缩裂缝）；链式 `.define(key, value)` 直接透传 `-D KEY=VAL` 宏定义给 `slangc`（替代 10 个单行 `#define` 包装 `.slang` 文件）。
 - `ShaderTarget::raster(symbol, source, entry, stage, output_stem, per_primitive)`：定义 `vertex` / `mesh` / `fragment` 阶段目标及需要打 `PerPrimitiveEXT` 修饰符的 `Location` 索引列表。
 
 ### 3.2 Vulkan Scalar Layout (`-fvk-use-scalar-layout`) 严格零填充规则

@@ -360,7 +360,7 @@ float4 evaluateTessDomain(
     }
 
     // Compute only `clip.w` via a single dot product (saves a full 4x4 `mul(mvp)` on every displaced vertex!).
-    float base_w = dot(mvp[3], float4(p_local, 1.0));
+    float base_w = preciseDot4(mvp[3], float4(p_local, 1.0));
     float view_z = max(base_w, max(cam.cull_limits.w, 0.05));
     float fade = (low_tess_dist > 0.0)
         ? (1.0 - saturate((view_z - low_tess_dist) / max(low_tess_dist, 1e-3)))
@@ -372,7 +372,7 @@ float4 evaluateTessDomain(
     if ((flags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
         == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
     {
-        float3 abs_wp = mul(model, float4(p_local, 1.0)).xyz + cam.camera_world_pos.xyz;
+        float3 abs_wp = preciseMul4(model, float4(p_local, 1.0)).xyz + cam.camera_world_pos.xyz;
         float rvt_dh = rvtSampleDisplacementDelta(cam, abs_wp.xz);
         dh += (rvt_dh * rcp(max(inst_scale, 1e-4))) * fade;
     }
@@ -398,7 +398,7 @@ float4 evaluateTessDomain(
     }
 
     p_local += n_linear * dh;
-    return mul(mvp, float4(p_local, 1.0));
+    return preciseMul4(mvp, float4(p_local, 1.0));
 }
 
 /// Finite-difference surface normal perturbation for `MAT_FLAG_TESSELLATE_HEIGHT_MAP` in `MaterialResolve`.

@@ -51,7 +51,7 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     float4x4 model;
     float4x4 lod_model;
     resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
-    float4x4 mvp = mul(cam.view_proj, model);
+    float4x4 mvp = preciseMul4x4(cam.view_proj, model);
     uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
     VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
 
@@ -62,7 +62,7 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
         VertexData v = page_verts[pvi];
         float3 lp = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
         if (has_trample) applyClusterRvtFoliageTrampleUnchecked(cam, model, v.uv.y, lp);
-        float4 clip = mul(mvp, float4(lp, 1.0));
+        float4 clip = preciseMul4(mvp, float4(lp, 1.0));
         if (clip.w <= 0.05) {
             sSubPx[i] = float2(0.0, 0.0);
             sDepth[i] = -1.0;

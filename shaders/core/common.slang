@@ -237,6 +237,36 @@ float3 instBoundsCenterRel(GpuDrawInstance inst, GpuCamera cam) {
     return inst.bounds_sphere.xyz - cam.scene_origin_delta.xyz;
 }
 
+// Slang `-fp-mode precise` does not decorate SPIR-V `OpMatrixTimesMatrix` /
+// `OpVectorTimesMatrix` / `OpDot` with `NoContraction`, allowing GPU drivers to switch
+// between FMUL+FADD and FFMA across pipeline variants or optimization tiers. Explicit
+// `fma` locks all precise visibility/tessellation transforms to a single IEEE rounding.
+float preciseDot4(float4 a, float4 b) {
+    return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w)));
+}
+
+float4 preciseMul4(float4x4 m, float4 v) {
+    return float4(
+        preciseDot4(m[0], v),
+        preciseDot4(m[1], v),
+        preciseDot4(m[2], v),
+        preciseDot4(m[3], v)
+    );
+}
+
+float4x4 preciseMul4x4(float4x4 a, float4x4 b) {
+    float4 c0 = float4(b[0][0], b[1][0], b[2][0], b[3][0]);
+    float4 c1 = float4(b[0][1], b[1][1], b[2][1], b[3][1]);
+    float4 c2 = float4(b[0][2], b[1][2], b[2][2], b[3][2]);
+    float4 c3 = float4(b[0][3], b[1][3], b[2][3], b[3][3]);
+    return float4x4(
+        float4(preciseDot4(a[0], c0), preciseDot4(a[0], c1), preciseDot4(a[0], c2), preciseDot4(a[0], c3)),
+        float4(preciseDot4(a[1], c0), preciseDot4(a[1], c1), preciseDot4(a[1], c2), preciseDot4(a[1], c3)),
+        float4(preciseDot4(a[2], c0), preciseDot4(a[2], c1), preciseDot4(a[2], c2), preciseDot4(a[2], c3)),
+        float4(preciseDot4(a[3], c0), preciseDot4(a[3], c1), preciseDot4(a[3], c2), preciseDot4(a[3], c3))
+    );
+}
+
 void resolveAssemblyEffective(
     GpuCamera cam,
     GpuDrawInstance inst,
@@ -259,13 +289,13 @@ void resolveAssemblyEffective(
     out_mesh = ((GpuMeshTableEntry*)cam.mesh_table_bda)[ap.part_mesh_idx];
     out_mat_idx = ap.part_material_idx;
     float4x4 part_local = assemblyPartMat4(ap);
-    out_lod_model = mul(base_model, part_local);
+    out_lod_model = preciseMul4x4(base_model, part_local);
 
     uint skin_cnt = instSkinCount(inst);
     if (ap.parent_bone_idx != 0xFFFFFFFFu && hasSkinPalette(inst, skin_mats_bda)) {
         uint b = min(ap.parent_bone_idx, skin_cnt - 1u);
         float4x4 cur_bone = ((float4x4*)skin_mats_bda)[inst.skin_offset + b];
-        out_model = mul(base_model, orthogonalizeMat4(mul(cur_bone, part_local)));
+        out_model = preciseMul4x4(base_model, orthogonalizeMat4(preciseMul4x4(cur_bone, part_local)));
     } else {
         out_model = out_lod_model;
     }

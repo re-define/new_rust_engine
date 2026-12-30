@@ -31,7 +31,7 @@ float3 skinnedPosition(GpuDrawInstance inst, uint64_t matrices, uint64_t vertice
     float4 w;
     if (!loadSkinWeights(inst, matrices, vertices, index, j, w)) return position;
     float4x4 sm = blendedSkinMatrix(matrices, inst.skin_offset, j, w);
-    return mul(sm, float4(position, 1.0)).xyz;
+    return preciseMul4(sm, float4(position, 1.0)).xyz;
 }
 
 void skinPositionNormal(GpuDrawInstance inst, uint64_t matrices, uint64_t vertices,
@@ -40,7 +40,7 @@ void skinPositionNormal(GpuDrawInstance inst, uint64_t matrices, uint64_t vertic
     float4 w;
     if (!loadSkinWeights(inst, matrices, vertices, index, j, w)) return;
     float4x4 sm = blendedSkinMatrix(matrices, inst.skin_offset, j, w);
-    position = mul(sm, float4(position, 1.0)).xyz;
+    position = preciseMul4(sm, float4(position, 1.0)).xyz;
     normal = normalize(mul((float3x3)sm, normal));
 }
 
