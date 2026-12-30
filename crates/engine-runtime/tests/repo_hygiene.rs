@@ -109,13 +109,44 @@ fn walk_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn all_rust_files(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for top in ["crates", "apps", "scenes", "games"] {
-        walk_ext(&root.join(top), "rs", &mut files)?;
+// All hygiene tests in this process inspect one deterministic source snapshot.
+struct Source {
+    rel: String,
+    text: String,
+}
+
+fn rust_sources() -> Result<&'static [Source]> {
+    static SOURCES: LazyLock<Result<Vec<Source>>> = LazyLock::new(|| {
+        let root = &*WORKSPACE_ROOT;
+        let mut files = Vec::new();
+        for top in ["crates", "apps", "scenes", "games"] {
+            walk_ext(&root.join(top), "rs", &mut files)?;
+        }
+        files.sort();
+        files
+            .into_iter()
+            .map(|path| {
+                Ok(Source {
+                    rel: rel_slash(root, &path),
+                    text: fs::read_to_string(&path)
+                        .with_context(|| format!("read {}", path.display()))?,
+                })
+            })
+            .collect()
+    });
+    SOURCES
+        .as_ref()
+        .map(Vec::as_slice)
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
+}
+
+fn check_rust_sources(check: impl Fn(&str, &str, &mut Vec<String>)) -> Result<()> {
+    let mut errors = Vec::new();
+    for source in rust_sources()? {
+        check(&source.rel, &source.text, &mut errors);
     }
-    files.sort();
-    Ok(files)
+    ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    Ok(())
 }
 
 fn is_test_file(rel: &str) -> bool {
@@ -196,28 +227,12 @@ fn check_non_gpu_ignore_source(rel: &str, src: &str, errors: &mut Vec<String>) {
 
 #[test]
 fn no_forbidden_allow_attributes() -> Result<()> {
-    let root = &*WORKSPACE_ROOT;
-    let mut errors = Vec::new();
-    for path in all_rust_files(root)? {
-        let rel = rel_slash(root, &path);
-        let src = fs::read_to_string(&path)?;
-        check_allow_source(&rel, &src, &mut errors);
-    }
-    ensure!(errors.is_empty(), "{}", errors.join("\n"));
-    Ok(())
+    check_rust_sources(check_allow_source)
 }
 
 #[test]
 fn env_vars_restricted_to_toolchain_allowlist() -> Result<()> {
-    let root = &*WORKSPACE_ROOT;
-    let mut errors = Vec::new();
-    for path in all_rust_files(root)? {
-        let rel = rel_slash(root, &path);
-        let src = fs::read_to_string(&path)?;
-        check_env_source(&rel, &src, &mut errors);
-    }
-    ensure!(errors.is_empty(), "{}", errors.join("\n"));
-    Ok(())
+    check_rust_sources(check_env_source)
 }
 
 #[test]
@@ -252,8 +267,8 @@ fn shader_directory_layout_and_no_orphans() -> Result<()> {
         corpus.push_str(&fs::read_to_string(path)?);
         corpus.push('\n');
     }
-    for path in all_rust_files(root)? {
-        corpus.push_str(&fs::read_to_string(&path)?);
+    for source in rust_sources()? {
+        corpus.push_str(&source.text);
         corpus.push('\n');
     }
     for path in &shaders {
@@ -274,12 +289,9 @@ fn shader_directory_layout_and_no_orphans() -> Result<()> {
 
 #[test]
 fn rust_source_file_size_ceiling() -> Result<()> {
-    let root = &*WORKSPACE_ROOT;
-    let mut errors = Vec::new();
-    for path in all_rust_files(root)? {
-        let rel = rel_slash(root, &path);
-        let lines = fs::read_to_string(&path)?.lines().count();
-        let limit = if is_test_file(&rel) {
+    check_rust_sources(|rel, src, errors| {
+        let lines = src.lines().count();
+        let limit = if is_test_file(rel) {
             MAX_TEST_RS_LINES
         } else {
             MAX_PROD_RS_LINES
@@ -289,52 +301,39 @@ fn rust_source_file_size_ceiling() -> Result<()> {
                 "{rel}: {lines} lines exceeds ceiling ({limit}); split along responsibility boundaries"
             ));
         }
-    }
-    ensure!(errors.is_empty(), "{}", errors.join("\n"));
-    Ok(())
+    })
 }
 
 #[test]
 fn test_ignore_and_vulkan_device_isolation() -> Result<()> {
-    let root = &*WORKSPACE_ROOT;
     let allowed_vk: BTreeSet<&str> = ALLOWED_UNIGNORED_VULKAN_TEST_FILES
         .iter()
         .copied()
         .collect();
-    let mut errors = Vec::new();
-    for path in all_rust_files(root)? {
-        let rel = rel_slash(root, &path);
-        let src = fs::read_to_string(&path)?;
+    check_rust_sources(|rel, src, errors| {
         if rel.starts_with("crates/engine-gpu-tests/tests/") {
-            check_gpu_tests_ignored_source(&rel, &src, &mut errors);
-            continue;
+            check_gpu_tests_ignored_source(rel, src, errors);
+            return;
         }
         if rel == "crates/engine-render-core/src/optics_tests.rs" {
-            continue;
+            return;
         }
-        check_non_gpu_ignore_source(&rel, &src, &mut errors);
-        if is_test_file(&rel) && !allowed_vk.contains(rel.as_str()) {
-            let stripped = lexer::strip_comments_and_strings(&src);
+        check_non_gpu_ignore_source(rel, src, errors);
+        if is_test_file(rel) && !allowed_vk.contains(rel) {
+            let stripped = lexer::strip_comments_and_strings(src);
             if stripped.contains("VulkanDevice::new(") {
                 errors.push(format!(
                     "{rel}: new un-ignored `VulkanDevice::new(` in workspace tests; merge into existing device tests or move to engine-gpu-tests"
                 ));
             }
         }
-    }
-    ensure!(errors.is_empty(), "{}", errors.join("\n"));
-    Ok(())
+    })
 }
 
 #[test]
 fn gate_scripts_pinned_tests_exist() -> Result<()> {
     let root = &*WORKSPACE_ROOT;
-    let mut rust_corpus = String::new();
-    for path in all_rust_files(root)? {
-        rust_corpus.push_str(&fs::read_to_string(&path)?);
-        rust_corpus.push('\n');
-    }
-
+    let sources = rust_sources()?;
     let pinned_in_scripts = [
         (
             "scripts/check.ps1",
@@ -399,7 +398,7 @@ fn gate_scripts_pinned_tests_exist() -> Result<()> {
             ));
         }
         let fn_decl = format!("fn {test_name}(");
-        if !rust_corpus.contains(&fn_decl) {
+        if !sources.iter().any(|src| src.text.contains(&fn_decl)) {
             errors.push(format!(
                 "{script}: pinned test `{test_name}` has no `{fn_decl}` definition in workspace"
             ));

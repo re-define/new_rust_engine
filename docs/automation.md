@@ -45,6 +45,8 @@ git rev-parse --git-path hooks/pre-push
 
 每轮输出写入独占目录 `target/tmp/checks/<时间>/`（`-ReportName` 可自定义新名，禁止复用旧目录）。窗口验证会短暂弹出 Studio 并自动关闭，期间保持桌面可用且勿手动提前关闭；脚本直接启动 Cargo JSON 返回的本次构建产物，校验时的 FPS 不作性能对照。
 
+[仓库卫生测试](../crates/engine-runtime/tests/repo_hygiene.rs)在同一进程内按路径排序读取一次 `crates`、`apps`、`scenes`、`games` 的 Rust 源码。各规则独立报告错误，读文件失败会带出路径。运行中改动源码后要重新执行检查。
+
 ## 根据失败日志定位责任包
 
 - **[架构边界](../crates/engine-runtime/tests/module_boundaries.rs)**：基于离线锁定 Cargo 元数据校验六层拓扑、直接与传递依赖、可选特性转发及后端泄漏，先查报错依赖链再对照[接口契约](contracts-and-interfaces.md)。
