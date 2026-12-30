@@ -73,7 +73,6 @@ void ms_main(
 
     float4x4 model;
     float4x4 grid_to_world = brickGridToWorld(cam, inst, pc.skin_mats_bda, job.w, br, model);
-    float s = br.origin_size.w;
     float4x4 clip = mul(cam.view_proj, grid_to_world);
 
     uint b_packed = brickBoundsPacked(br);
@@ -134,31 +133,14 @@ void ms_main(
             return;
         }
 
-        float3x3 m3 = float3x3(
-            model[0][0], model[0][1], model[0][2],
-            model[1][0], model[1][1], model[1][2],
-            model[2][0], model[2][1], model[2][2]
-        );
-        float3x3 to_local = invert3x3(m3);
-        float3 m_trans = float3(model[0][3], model[1][3], model[2][3]);
-        float3 grid_eye = (mul(to_local, -m_trans) - br.origin_size.xyz) / s;
-
-        float4 inv0 = float4(cam.inv_view_proj[0][0], cam.inv_view_proj[1][0], cam.inv_view_proj[2][0], cam.inv_view_proj[3][0]);
-        float4 inv1 = float4(cam.inv_view_proj[0][1], cam.inv_view_proj[1][1], cam.inv_view_proj[2][1], cam.inv_view_proj[3][1]);
-        float4 inv3 = float4(cam.inv_view_proj[0][3], cam.inv_view_proj[1][3], cam.inv_view_proj[2][3], cam.inv_view_proj[3][3]);
-        float3 rx = mul(to_local, inv0.xyz) / s;
-        float3 ry = mul(to_local, inv1.xyz) / s;
-        float3 rc = mul(to_local, inv3.xyz) / s;
-        float2 step_ndc = 2.0 / screen_sz;
-        float3 ray_x = rx * step_ndc.x;
-        float3 ray_y = ry * step_ndc.y;
-        float3 ray_center = rc + rx * (0.5 * step_ndc.x - 1.0) + ry * (0.5 * step_ndc.y - 1.0);
-
+        float3 inv0 = float3(cam.inv_view_proj[0][0], cam.inv_view_proj[1][0], cam.inv_view_proj[2][0]);
+        float3 inv1 = float3(cam.inv_view_proj[0][1], cam.inv_view_proj[1][1], cam.inv_view_proj[2][1]);
+        float3 inv3 = float3(cam.inv_view_proj[0][3], cam.inv_view_proj[1][3], cam.inv_view_proj[2][3]);
         BrickPrimOut po;
-        po.grid_eye = grid_eye;
-        po.ray_x = ray_x;
-        po.ray_y = ray_y;
-        po.ray_center = ray_center;
+        buildBrickScreenRays(
+            model, br.origin_size, inv0, inv1, inv3, 2.0 / screen_sz,
+            po.grid_eye, po.ray_x, po.ray_y, po.ray_center
+        );
         po.rev_occ_bounds_vis = uint4(
             br.rev_occ_lo,
             br.rev_occ_hi,

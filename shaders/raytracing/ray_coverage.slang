@@ -75,14 +75,10 @@ bool fetchRayTriangle(
         uint vc = meshletVertexCount(m);
         uint vbase = meshletVertexOffset(m);
         VertexData* verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
-        uint idx[3] = {
-            packed_tri & 0xFFu,
-            (packed_tri >> 8u) & 0xFFu,
-            (packed_tri >> 16u) & 0xFFu
-        };
-        [unroll] for (uint i = 0; i < 3; ++i) {
-            if (idx[i] >= vc) return false;
-            VertexData gv = verts[vbase + idx[i]];
+        [unroll] for (uint i = 0u; i < 3u; ++i) {
+            uint li = (packed_tri >> (i * 8u)) & 0xFFu;
+            if (li >= vc) return false;
+            VertexData gv = verts[vbase + li];
             pos[i] = gv.pos;
             normalOct[i] = gv.oct_normal;
             uv[i] = gv.uv;

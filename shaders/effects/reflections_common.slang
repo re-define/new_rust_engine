@@ -120,6 +120,29 @@ float reflExtent(float rough) {
     return lerp(94.0, 18.0, saturate(rough * rough * 4.0));
 }
 
+// Blend a traced/directional/on-screen ray hit into the accumulated SSR hit (`reflections_rt_trace` & `reflections_rt_shade`).
+void blendReflHit(
+    inout SpecularHit hit,
+    float3 value,
+    float rayT,
+    float fraction,
+    float extent,
+    float farWeight,
+    uint sourceKind
+) {
+    const float nearRange = 2.0;
+    float weight = lerp(1.0, farWeight, smoothstep(0.5 * nearRange, nearRange, rayT));
+    float wBlend = fraction * (1.0 - hit.confidence) * weight
+        * (1.0 - smoothstep(0.75 * extent, extent, rayT));
+    float total = wBlend + hit.confidence;
+    if (wBlend > hit.confidence) {
+        hit.source = sourceKind;
+        hit.distance = rayT;
+    }
+    hit.light = lerp(hit.light, value, wBlend / max(total, 1e-6));
+    hit.confidence = total;
+}
+
 float reflDepthAt(float2 uv) {
     uint w = reflWidth(), h = reflHeight();
     uint2 sz = uint2(w, h);

@@ -14,11 +14,6 @@ float distributionGGXAlpha2(float NdotH, float a2) {
     return a2 / max(3.14159265 * d * d, 1e-5);
 }
 
-float distributionGGX(float NdotH, float rough) {
-    float a = rough * rough;
-    return distributionGGXAlpha2(NdotH, a * a);
-}
-
 float geometrySmith(float NdotV, float NdotL, float rough) {
     float r = rough + 1.0;
     float k = (r * r) / 8.0;

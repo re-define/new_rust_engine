@@ -33,7 +33,7 @@ void cs_main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     int3 hi=min(int3(WORLD_GRID-1),int3(floor((p+reach)/float(WORLD_LIGHT_CELL))));
     if(any(lo>hi))return;
     uint3 dim=uint3(hi-lo+1);
-    float power=dot(l.color_and_power.rgb,float3(0.2126,0.7152,0.0722))*l.color_and_power.w;
+    float power=lightLuma(l.color_and_power.rgb)*l.color_and_power.w;
     if(power<=0) return;
     uint* grid=(uint*)cam.world_light_grid;
     bool movable=lightIsMovable(l);

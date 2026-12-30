@@ -11,6 +11,29 @@ float edgeBias24_8(float2 e) {
     return (e.y < 0.0 || (e.y == 0.0 && e.x > 0.0)) ? 0.0 : (-1.0 / 65536.0);
 }
 
+void writeSoftPixel24_8<let AUDIT : bool>(
+    uint64_t* vis64,
+    uint row_offset,
+    int px,
+    int py,
+    float3 c,
+    float z2,
+    float2 dz,
+    uint hlod,
+    uint vis_id,
+    inout uint covered,
+    inout uint lost
+) {
+    float depth = z2 + fma(c.x, dz.x, c.y * dz.y);
+    if (depth > 0.0 && depth <= 1.0 && hlodCovers(hlod, uint2(px, py))) {
+        bool rejected = submitVisibility<AUDIT>(vis64, row_offset + uint(px), packVis64(depth, vis_id));
+        if (AUDIT) {
+            ++covered;
+            lost += uint(rejected);
+        }
+    }
+}
+
 void rasterizeTri24_8<let AUDIT : bool>(
     uint64_t* vis64,
     uint scr_w,
@@ -68,14 +91,9 @@ void rasterizeTri24_8<let AUDIT : bool>(
         if (all(row >= 0.0)) {
             float inv_area = rcp(abs(area));
             float2 dz = (float2(z0, z1) - z2) * inv_area;
-            float depth = z2 + fma(row.x, dz.x, row.y * dz.y);
-            if (depth > 0.0 && depth <= 1.0 && hlodCovers(hlod, uint2(min_x, min_y))) {
-                bool rejected = submitVisibility<AUDIT>(vis64, uint(min_y) * scr_w + uint(min_x), packVis64(depth, vis_id));
-                if (AUDIT) {
-                    ++covered;
-                    lost += uint(rejected);
-                }
-            }
+            writeSoftPixel24_8<AUDIT>(
+                vis64, uint(min_y) * scr_w, min_x, min_y, row, z2, dz, hlod, vis_id, covered, lost
+            );
         }
         return;
     }
@@ -113,15 +131,9 @@ void rasterizeTri24_8<let AUDIT : bool>(
                 uint offset = uint(py) * scr_w;
                 for (int lx = x_lo; lx <= x_hi; ++lx) {
                     if (all(c >= 0.0)) {
-                        float depth = z2 + fma(c.x, dz.x, c.y * dz.y);
-                        int px = min_x + lx;
-                        if (depth > 0.0 && depth <= 1.0 && hlodCovers(hlod, uint2(px, py))) {
-                            bool rejected = submitVisibility<AUDIT>(vis64, offset + uint(px), packVis64(depth, vis_id));
-                            if (AUDIT) {
-                                ++covered;
-                                lost += uint(rejected);
-                            }
-                        }
+                        writeSoftPixel24_8<AUDIT>(
+                            vis64, offset, min_x + lx, py, c, z2, dz, hlod, vis_id, covered, lost
+                        );
                     }
                     c += dx;
                 }
@@ -135,14 +147,9 @@ void rasterizeTri24_8<let AUDIT : bool>(
             uint offset = uint(py) * scr_w;
             for (int px = min_x; px <= max_x; ++px) {
                 if (all(c >= 0.0)) {
-                    float depth = z2 + fma(c.x, dz.x, c.y * dz.y);
-                    if (depth > 0.0 && depth <= 1.0 && hlodCovers(hlod, uint2(px, py))) {
-                        bool rejected = submitVisibility<AUDIT>(vis64, offset + uint(px), packVis64(depth, vis_id));
-                        if (AUDIT) {
-                            ++covered;
-                            lost += uint(rejected);
-                        }
-                    }
+                    writeSoftPixel24_8<AUDIT>(
+                        vis64, offset, px, py, c, z2, dz, hlod, vis_id, covered, lost
+                    );
                 }
                 c += dx;
             }

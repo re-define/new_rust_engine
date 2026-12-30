@@ -116,12 +116,6 @@ void writeVsmDepthAt(VsmRaster raster, uint index, float reverseZ) {
     if (*dst < key) InterlockedMax(*dst, key);
 }
 
-void writeVsmDepth(VsmRaster raster, uint view, uint2 pixel, float reverseZ) {
-    uint index;
-    if (!vsmResolveDirtyTexel(raster, view, pixel, index)) return;
-    writeVsmDepthAt(raster, index, reverseZ);
-}
-
 // Compact 64-bit rectangle in the current clipmap. Both the culler and
 // cache invalidation use the same light-space axes and page origins.
 uint64_t vsmCoverage(GpuVsmFrame f, uint level, float2 xy, float2 radius) {

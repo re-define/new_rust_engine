@@ -49,35 +49,37 @@ float karisWeight(float3 c) {
 groupshared float3 sBloomOuter[100];
 groupshared float3 sBloomInner[81];
 
-// =============================================================================
-// 1. Mip 0: 13-Tap Karis-Average Prefilter + Downsample (Full HDR -> 1/2 Res)
-// =============================================================================
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void cs_prefilter_down(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+void bloomDownsample<let PREFILTER : bool>(uint3 tid, uint3 gid, uint3 gtid, uint lane) {
     float2 inv_dst = 1.0 / float2(pc.dst_w, pc.dst_h);
-    float inv_exp = 1.0;
-    if (pc.camera_bda != 0) {
-        GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-        float ev = resolvedExposureEv(cam, pc.exposure_bda);
-        inv_exp = 1.0 / max(exp2(clamp(ev, -12.0, 12.0)), 1e-4);
+    float thresh = 0.0;
+    float knee = 0.0;
+    float cap = 0.0;
+    if (PREFILTER) {
+        float inv_exp = 1.0;
+        if (pc.camera_bda != 0) {
+            GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+            float ev = resolvedExposureEv(cam, pc.exposure_bda);
+            inv_exp = 1.0 / max(exp2(clamp(ev, -12.0, 12.0)), 1e-4);
+        }
+        thresh = pc.threshold * inv_exp;
+        knee = pc.knee * inv_exp;
+        cap = pc.firefly_cap * inv_exp;
     }
-    float thresh = pc.threshold * inv_exp;
-    float knee = pc.knee * inv_exp;
-    float cap = pc.firefly_cap * inv_exp;
 
     float2 base_px = float2(gid.xy * 8u);
     for (uint i = lane; i < 100u; i += 64u) {
         uint ly = i / 10u;
         uint lx = i - ly * 10u;
         float2 uv = (base_px + float2(float(lx) - 0.5, float(ly) - 0.5)) * inv_dst;
-        sBloomOuter[i] = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb, thresh, knee, cap);
+        float3 s = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
+        sBloomOuter[i] = PREFILTER ? softThreshold(s, thresh, knee, cap) : s;
     }
     for (uint i = lane; i < 81u; i += 64u) {
         uint ly = i / 9u;
         uint lx = i - ly * 9u;
         float2 uv = (base_px + float2(float(lx), float(ly))) * inv_dst;
-        sBloomInner[i] = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb, thresh, knee, cap);
+        float3 s = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
+        sBloomInner[i] = PREFILTER ? softThreshold(s, thresh, knee, cap) : s;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -102,21 +104,38 @@ void cs_prefilter_down(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
     float3 i = sBloomInner[iRow0 + 9u];
     float3 j = sBloomInner[iRow0 + 10u];
 
-    // 5 sub-quads with Karis inverse-luminance weighting (suppresses single-pixel aliasing flicker!)
-    float3 g0 = (d + e + i + j) * 0.25;
-    float3 g1 = (a + b + f + g) * 0.25;
-    float3 g2 = (b + c + g + h) * 0.25;
-    float3 g3 = (f + g + k + l) * 0.25;
-    float3 g4 = (g + h + l + m) * 0.25;
+    float3 res;
+    if (PREFILTER) {
+        // 5 sub-quads with Karis inverse-luminance weighting (suppresses single-pixel aliasing flicker!)
+        float3 g0 = (d + e + i + j) * 0.25;
+        float3 g1 = (a + b + f + g) * 0.25;
+        float3 g2 = (b + c + g + h) * 0.25;
+        float3 g3 = (f + g + k + l) * 0.25;
+        float3 g4 = (g + h + l + m) * 0.25;
 
-    float w0 = karisWeight(g0) * 0.5;
-    float w1 = karisWeight(g1) * 0.125;
-    float w2 = karisWeight(g2) * 0.125;
-    float w3 = karisWeight(g3) * 0.125;
-    float w4 = karisWeight(g4) * 0.125;
-    float3 res = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-4);
+        float w0 = karisWeight(g0) * 0.5;
+        float w1 = karisWeight(g1) * 0.125;
+        float w2 = karisWeight(g2) * 0.125;
+        float w3 = karisWeight(g3) * 0.125;
+        float w4 = karisWeight(g4) * 0.125;
+        res = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-4);
+    } else {
+        res = g * 0.125
+            + (a + c + k + m) * 0.03125
+            + (b + f + h + l) * 0.0625
+            + (d + e + i + j) * 0.125;
+    }
 
     gStorageImages[pc.dst_slot][tid.xy] = float4(res, 1.0);
+}
+
+// =============================================================================
+// 1. Mip 0: 13-Tap Karis-Average Prefilter + Downsample (Full HDR -> 1/2 Res)
+// =============================================================================
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void cs_prefilter_down(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    bloomDownsample<true>(tid, gid, gtid, lane);
 }
 
 // =============================================================================
@@ -125,48 +144,7 @@ void cs_prefilter_down(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void cs_downsample(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
-    float2 inv_dst = 1.0 / float2(pc.dst_w, pc.dst_h);
-    float2 base_px = float2(gid.xy * 8u);
-    for (uint i = lane; i < 100u; i += 64u) {
-        uint ly = i / 10u;
-        uint lx = i - ly * 10u;
-        float2 uv = (base_px + float2(float(lx) - 0.5, float(ly) - 0.5)) * inv_dst;
-        sBloomOuter[i] = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
-    }
-    for (uint i = lane; i < 81u; i += 64u) {
-        uint ly = i / 9u;
-        uint lx = i - ly * 9u;
-        float2 uv = (base_px + float2(float(lx), float(ly))) * inv_dst;
-        sBloomInner[i] = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (tid.x >= pc.dst_w || tid.y >= pc.dst_h) return;
-
-    uint oRow0 = gtid.y * 10u + gtid.x;
-    uint oRow1 = oRow0 + 10u;
-    uint oRow2 = oRow0 + 20u;
-    float3 a = sBloomOuter[oRow0 + 0u];
-    float3 b = sBloomOuter[oRow0 + 1u];
-    float3 c = sBloomOuter[oRow0 + 2u];
-    float3 f = sBloomOuter[oRow1 + 0u];
-    float3 g = sBloomOuter[oRow1 + 1u];
-    float3 h = sBloomOuter[oRow1 + 2u];
-    float3 k = sBloomOuter[oRow2 + 0u];
-    float3 l = sBloomOuter[oRow2 + 1u];
-    float3 m = sBloomOuter[oRow2 + 2u];
-
-    uint iRow0 = gtid.y * 9u + gtid.x;
-    float3 d = sBloomInner[iRow0 + 0u];
-    float3 e = sBloomInner[iRow0 + 1u];
-    float3 i = sBloomInner[iRow0 + 9u];
-    float3 j = sBloomInner[iRow0 + 10u];
-
-    float3 res = g * 0.125
-               + (a + c + k + m) * 0.03125
-               + (b + f + h + l) * 0.0625
-               + (d + e + i + j) * 0.125;
-    gStorageImages[pc.dst_slot][tid.xy] = float4(res, 1.0);
+    bloomDownsample<false>(tid, gid, gtid, lane);
 }
 
 // =============================================================================

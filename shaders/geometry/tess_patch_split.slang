@@ -98,6 +98,208 @@ void cs_init_args(uint3 gtid : SV_GroupThreadID) {
 groupshared uint4 sParentEnc[32];
 groupshared uint2 sParentPatch[32];
 
+void loadPatchBaseTriangle(
+    GpuCamera cam,
+    SplitPatch sp,
+    out GpuDrawInstance out_inst,
+    out GpuMaterial out_mat,
+    out float4x4 out_model,
+    out float4x4 out_prev_model,
+    out float3 out_base_p[3],
+    out float3 out_base_n[3]
+) {
+    uint64_t jobs_bda = (sp.src_pass == 0u) ? pc.soft_tri_p1_bda : pc.soft_tri_p2_bda;
+    uint4 job = unpackTriangleJob(((uint2*)jobs_bda)[sp.cluster_slot]);
+    uint inst_idx = job.x;
+    uint meshlet_idx = job.y;
+
+    out_inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
+    GpuMeshTableEntry eff_mesh;
+    uint eff_mat_idx;
+    float4 tint_unused;
+    resolveAssemblyEffectiveDual(
+        cam, out_inst, pc.skin_mats_bda, job.w,
+        eff_mesh, eff_mat_idx, out_model, out_prev_model, tint_unused
+    );
+    out_mat = ((GpuMaterial*)pc.materials_bda)[eff_mat_idx];
+
+    uint64_t page_bda;
+    GpuGeomPageHeader hdr;
+    GpuMeshlet m;
+    fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
+
+    uint packed_tri = ((uint*)(page_bda + uint64_t(hdr.triangles_off)))[meshletTriangleOffset(m) + sp.tri_idx];
+    uint m_voff = meshletVertexOffset(m);
+    uint3 vi = uint3(
+        m_voff + (packed_tri & 0xFFu),
+        m_voff + ((packed_tri >> 8u) & 0xFFu),
+        m_voff + ((packed_tri >> 16u) & 0xFFu)
+    );
+    VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
+    uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
+
+    [unroll]
+    for (uint k = 0u; k < 3u; ++k) {
+        VertexData v = page_verts[vi[k]];
+        float3 lp = v.pos;
+        float3 ln = unpackVertexNormal(v.oct_normal);
+        skinPositionNormal(out_inst, pc.skin_mats_bda, skin_bda, vi[k], lp, ln);
+        out_base_p[k] = lp;
+        out_base_n[k] = ln;
+    }
+}
+
+bool evaluatePatchBoundsAndCull(
+    GpuCamera cam,
+    GpuDrawInstance inst,
+    GpuMaterial mat,
+    float4x4 model,
+    float4x4 prev_model,
+    SplitPatch sp,
+    float3 base_p[3],
+    float3 base_n[3],
+    uint pass_bit,
+    out float3 out_p_view[3],
+    out float out_inst_scale,
+    out bool out_occluded
+) {
+    float3 bmin = float3(1e30);
+    float3 bmax = float3(-1e30);
+    float3 avg_n = float3(0.0);
+    float3 p_corner[3];
+    float3 n_corner[3];
+    float4x4 mv = mul(cam.view, model);
+
+    [unroll]
+    for (uint i = 0u; i < 3u; ++i) {
+        float3 b = sp.bary[i];
+        float3 p_loc = base_p[0] * b.x + base_p[1] * b.y + base_p[2] * b.z;
+        float3 n_loc = normalize(base_n[0] * b.x + base_n[1] * b.y + base_n[2] * b.z + float3(0.0, 1e-6, 0.0));
+        p_corner[i] = p_loc;
+        n_corner[i] = n_loc;
+        bmin = min(bmin, p_loc);
+        bmax = max(bmax, p_loc);
+        avg_n += n_loc;
+        float3 pv = mul(mv, float4(p_loc, 1.0)).xyz;
+        out_p_view[i] = float3(pv.x, pv.y, -pv.z);
+    }
+    avg_n = normalize(avg_n + float3(0.0, 1e-6, 0.0));
+    float cone_cos = min(dot(avg_n, n_corner[0]), min(dot(avg_n, n_corner[1]), dot(avg_n, n_corner[2])));
+
+    out_inst_scale = extentScale(model);
+    float max_edge_len = max(
+        length(p_corner[1] - p_corner[0]),
+        max(length(p_corner[2] - p_corner[1]), length(p_corner[0] - p_corner[2]))
+    );
+    float disp_min, disp_max;
+    materialDisplacementRange(mat, out_inst_scale, max_edge_len, disp_min, disp_max);
+
+    // Exact UE6 Nießner & Loop (2021) Normal-Cone Displaced Bounds!
+    displaceBounds(avg_n, cone_cos, disp_min, disp_max, bmin, bmax);
+
+    float3 local_center = 0.5 * (bmin + bmax);
+    float3 local_extent = 0.5 * (bmax - bmin);
+    float3 world_center = mul(model, float4(local_center, 1.0)).xyz;
+    float world_radius = length(transformAabbExtent(model, local_extent));
+
+    // 1. Per-Patch 5-Plane Camera Frustum Culling
+    bool visible = sphereVisibleFrustum(cam, world_center, world_radius);
+
+    // 2. Per-Patch Two-Pass Hi-Z Occlusion Culling (mirrors UE6 `FBoxCull::FrustumHZB`
+    //    using `prev_model` in Pass 1 so moving tessellated meshes never false-cull!)
+    out_occluded = false;
+    if (visible && (cam.culling_flags & DAG_CULL_CLUSTER_HIZ) != 0u) {
+        bool main_pass = (pass_bit == 0u);
+        if (!main_pass || historyValid(cam, inst)) {
+            float3 hiz_center = main_pass
+                ? mul(prev_model, float4(local_center, 1.0)).xyz
+                : world_center;
+            float hiz_radius = main_pass
+                ? length(transformAabbExtent(prev_model, local_extent))
+                : world_radius;
+            out_occluded = sphereOccludedByHiZ(
+                cam,
+                pc.hiz_bda,
+                pc.hiz_width,
+                pc.hiz_height,
+                pc.hiz_footer_offset,
+                hiz_center,
+                hiz_radius,
+                main_pass
+            );
+        }
+    }
+    return visible;
+}
+
+void distributeChildPatches(
+    GpuCamera cam,
+    uint lane,
+    uint num_children,
+    uint* args,
+    uint state_word,
+    uint next_off,
+    uint4* split_queue
+) {
+    uint producers = 0u;
+    uint work_tail = prepareDistribution32(lane, num_children, producers);
+    if (work_tail == 0u) return;
+
+    uint src_head = 0u;
+    for (uint work_head = 0u; work_head < work_tail; work_head += 32u) {
+        uint src_lane, local_item, boundary_count;
+        bool active = beginWorkSlice32(
+            lane, work_head, work_tail, producers, src_head,
+            src_lane, local_item, boundary_count
+        );
+        if (active) {
+            uint4 parent_enc = sParentEnc[src_lane];
+            SplitPatch sp;
+            sp.decode(parent_enc);
+
+            TessellatedPatch tp;
+            uint2 raw_tp = sParentPatch[src_lane];
+            tp.table_offset = raw_tp.x;
+            tp.pattern_verts_tris = raw_tp.y;
+
+            uint4 child_enc = encodeChildPatch(cam, parent_enc.x, sp, tp, local_item);
+
+            bool valid_child = child_enc.y != child_enc.z
+                && child_enc.z != child_enc.w
+                && child_enc.w != child_enc.y
+                && !(child_enc.y == parent_enc.y
+                  && child_enc.z == parent_enc.z
+                  && child_enc.w == parent_enc.w);
+            if (valid_child) {
+                uint child_cnt = WaveActiveCountBits(true);
+                uint child_pref = WavePrefixCountBits(true);
+                uint child_base = 0u;
+                if (WaveIsFirstLane()) {
+                    InterlockedAdd(args[state_word], child_cnt, child_base);
+                    uint accepted = min(child_cnt, pc.max_split_patches - min(child_base, pc.max_split_patches));
+                    if (accepted > 0u) {
+                        uint next_base = 0u;
+                        InterlockedAdd(args[next_off + 3u], accepted, next_base);
+                        uint groups = (next_base + accepted + 31u) / 32u;
+                        InterlockedMax(args[next_off + 0u], groups);
+                    }
+                    if (accepted < child_cnt) {
+                        uint ovf = child_cnt - accepted;
+                        InterlockedAdd(args[CARGS_TESS_QUEUE_STATE + 3u], ovf);
+                        InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], ovf);
+                    }
+                }
+                uint write_off = WaveReadLaneFirst(child_base) + child_pref;
+                if (write_off < pc.max_split_patches) {
+                    split_queue[write_off] = child_enc;
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        src_head += boundary_count;
+    }
+}
+
 [shader("compute")]
 [numthreads(32, 1, 1)]
 void cs_patch_split(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
@@ -146,124 +348,20 @@ void cs_patch_split(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) 
         SplitPatch sp;
         sp.decode(encoded);
 
-        uint64_t jobs_bda = (sp.src_pass == 0u) ? pc.soft_tri_p1_bda : pc.soft_tri_p2_bda;
-        uint4 job = unpackTriangleJob(((uint2*)jobs_bda)[sp.cluster_slot]);
-        uint inst_idx = job.x;
-        uint meshlet_idx = job.y;
-
-        GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
-        GpuMeshTableEntry eff_mesh;
-        uint eff_mat_idx;
-        float4x4 model;
-        float4x4 prev_model;
-        float4 tint_unused;
-        resolveAssemblyEffectiveDual(
-            cam, inst, pc.skin_mats_bda, job.w,
-            eff_mesh, eff_mat_idx, model, prev_model, tint_unused
-        );
-        GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[eff_mat_idx];
-
-        uint64_t page_bda;
-        GpuGeomPageHeader hdr;
-        GpuMeshlet m;
-        fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
-
-        uint packed_tri = ((uint*)(page_bda + uint64_t(hdr.triangles_off)))[meshletTriangleOffset(m) + sp.tri_idx];
-        uint m_voff = meshletVertexOffset(m);
-        uint3 vi = uint3(
-            m_voff + (packed_tri & 0xFFu),
-            m_voff + ((packed_tri >> 8u) & 0xFFu),
-            m_voff + ((packed_tri >> 16u) & 0xFFu)
-        );
-        VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
-        uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
-
+        GpuDrawInstance inst;
+        GpuMaterial mat;
+        float4x4 model, prev_model;
         float3 base_p[3];
         float3 base_n[3];
-        [unroll]
-        for (uint k = 0u; k < 3u; ++k) {
-            VertexData v = page_verts[vi[k]];
-            float3 lp = v.pos;
-            float3 ln = unpackVertexNormal(v.oct_normal);
-            uint4 sj;
-            float4 sw;
-            if (loadSkinWeights(inst, pc.skin_mats_bda, skin_bda, vi[k], sj, sw)) {
-                float4x4 sm = blendedSkinMatrix(pc.skin_mats_bda, inst.skin_offset, sj, sw);
-                lp = mul(sm, float4(v.pos, 1.0)).xyz;
-                ln = normalize(mul((float3x3)sm, ln));
-            }
-            base_p[k] = lp;
-            base_n[k] = ln;
-        }
+        loadPatchBaseTriangle(cam, sp, inst, mat, model, prev_model, base_p, base_n);
 
-        // Compute sub-patch corners, local AABB, view positions, and normal cone!
-        float3 bmin = float3(1e30);
-        float3 bmax = float3(-1e30);
-        float3 avg_n = float3(0.0);
-        float3 p_corner[3];
-        float3 n_corner[3];
         float3 p_view[3];
-        float4x4 mv = mul(cam.view, model);
-
-        [unroll]
-        for (uint i = 0u; i < 3u; ++i) {
-            float3 b = sp.bary[i];
-            float3 p_loc = base_p[0] * b.x + base_p[1] * b.y + base_p[2] * b.z;
-            float3 n_loc = normalize(base_n[0] * b.x + base_n[1] * b.y + base_n[2] * b.z + float3(0.0, 1e-6, 0.0));
-            p_corner[i] = p_loc;
-            n_corner[i] = n_loc;
-            bmin = min(bmin, p_loc);
-            bmax = max(bmax, p_loc);
-            avg_n += n_loc;
-            float3 pv = mul(mv, float4(p_loc, 1.0)).xyz;
-            p_view[i] = float3(pv.x, pv.y, -pv.z);
-        }
-        avg_n = normalize(avg_n + float3(0.0, 1e-6, 0.0));
-        float cone_cos = min(dot(avg_n, n_corner[0]), min(dot(avg_n, n_corner[1]), dot(avg_n, n_corner[2])));
-
-        float inst_scale = extentScale(model);
-        float max_edge_len = max(
-            length(p_corner[1] - p_corner[0]),
-            max(length(p_corner[2] - p_corner[1]), length(p_corner[0] - p_corner[2]))
+        float inst_scale;
+        bool occluded;
+        bool visible = evaluatePatchBoundsAndCull(
+            cam, inst, mat, model, prev_model, sp, base_p, base_n, pass_bit,
+            p_view, inst_scale, occluded
         );
-        float disp_min, disp_max;
-        materialDisplacementRange(mat, inst_scale, max_edge_len, disp_min, disp_max);
-
-        // Exact UE6 Nießner & Loop (2021) Normal-Cone Displaced Bounds!
-        displaceBounds(avg_n, cone_cos, disp_min, disp_max, bmin, bmax);
-
-        float3 local_center = 0.5 * (bmin + bmax);
-        float3 local_extent = 0.5 * (bmax - bmin);
-        float3 world_center = mul(model, float4(local_center, 1.0)).xyz;
-        float world_radius = length(transformAabbExtent(model, local_extent));
-
-        // 1. Per-Patch 5-Plane Camera Frustum Culling
-        bool visible = sphereVisibleFrustum(cam, world_center, world_radius);
-
-        // 2. Per-Patch Two-Pass Hi-Z Occlusion Culling (mirrors UE6 `FBoxCull::FrustumHZB`
-        //    using `prev_model` in Pass 1 so moving tessellated meshes never false-cull!)
-        bool occluded = false;
-        if (visible && (cam.culling_flags & DAG_CULL_CLUSTER_HIZ) != 0u) {
-            bool main_pass = (pass_bit == 0u);
-            if (!main_pass || historyValid(cam, inst)) {
-                float3 hiz_center = main_pass
-                    ? mul(prev_model, float4(local_center, 1.0)).xyz
-                    : world_center;
-                float hiz_radius = main_pass
-                    ? length(transformAabbExtent(prev_model, local_extent))
-                    : world_radius;
-                occluded = sphereOccludedByHiZ(
-                    cam,
-                    pc.hiz_bda,
-                    pc.hiz_width,
-                    pc.hiz_height,
-                    pc.hiz_footer_offset,
-                    hiz_center,
-                    hiz_radius,
-                    main_pass
-                );
-            }
-        }
 
         if (visible && occluded) {
             if (pass_bit == 0u) {
@@ -355,62 +453,5 @@ void cs_patch_split(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) 
         }
     }
 
-    // Distribute recursive child patches into `SplitWorkQueue` for `Level + 1`!
-    uint producers = 0u;
-    uint work_tail = prepareDistribution32(lane, num_children, producers);
-    if (work_tail == 0u) return;
-
-    uint src_head = 0u;
-    for (uint work_head = 0u; work_head < work_tail; work_head += 32u) {
-        uint src_lane, local_item, boundary_count;
-        bool active = beginWorkSlice32(
-            lane, work_head, work_tail, producers, src_head,
-            src_lane, local_item, boundary_count
-        );
-        if (active) {
-            uint4 parent_enc = sParentEnc[src_lane];
-            SplitPatch sp;
-            sp.decode(parent_enc);
-
-            TessellatedPatch tp;
-            uint2 raw_tp = sParentPatch[src_lane];
-            tp.table_offset = raw_tp.x;
-            tp.pattern_verts_tris = raw_tp.y;
-
-            uint4 child_enc = encodeChildPatch(cam, parent_enc.x, sp, tp, local_item);
-
-            bool valid_child = child_enc.y != child_enc.z
-                && child_enc.z != child_enc.w
-                && child_enc.w != child_enc.y
-                && !(child_enc.y == parent_enc.y
-                  && child_enc.z == parent_enc.z
-                  && child_enc.w == parent_enc.w);
-            if (valid_child) {
-                uint child_cnt = WaveActiveCountBits(true);
-                uint child_pref = WavePrefixCountBits(true);
-                uint child_base = 0u;
-                if (WaveIsFirstLane()) {
-                    InterlockedAdd(args[state_word], child_cnt, child_base);
-                    uint accepted = min(child_cnt, pc.max_split_patches - min(child_base, pc.max_split_patches));
-                    if (accepted > 0u) {
-                        uint next_base = 0u;
-                        InterlockedAdd(args[next_off + 3u], accepted, next_base);
-                        uint groups = (next_base + accepted + 31u) / 32u;
-                        InterlockedMax(args[next_off + 0u], groups);
-                    }
-                    if (accepted < child_cnt) {
-                        uint ovf = child_cnt - accepted;
-                        InterlockedAdd(args[CARGS_TESS_QUEUE_STATE + 3u], ovf);
-                        InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], ovf);
-                    }
-                }
-                uint write_off = WaveReadLaneFirst(child_base) + child_pref;
-                if (write_off < pc.max_split_patches) {
-                    split_queue[write_off] = child_enc;
-                }
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
-        src_head += boundary_count;
-    }
+    distributeChildPatches(cam, lane, num_children, args, state_word, next_off, split_queue);
 }

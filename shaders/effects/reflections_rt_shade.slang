@@ -94,19 +94,10 @@ void cs_shade(uint3 id : SV_DispatchThreadID) {
         }
         if (!reused) value = outgoingRadiance(cam, pc.tlas, pc.skySh, reflSky(), traceDir, s, index);
 
-        const float nearRange = 2.0;
-        float extent = reflExtent(surf.width);
-        float farWeight = reflFarWeight(surf.width, surf.energy, originW);
-        float weight = lerp(1.0, farWeight, smoothstep(0.5 * nearRange, nearRange, ray.t));
-        float wBlend = (1.0 - hit.confidence) * weight
-            * (1.0 - smoothstep(0.75 * extent, extent, ray.t));
-        float total = wBlend + hit.confidence;
-        if (wBlend > hit.confidence) {
-            hit.source = 3;
-            hit.distance = ray.t;
-        }
-        hit.light = lerp(hit.light, value, wBlend / max(total, 1e-6));
-        hit.confidence = total;
+        blendReflHit(
+            hit, value, ray.t, 1.0,
+            reflExtent(surf.width), reflFarWeight(surf.width, surf.energy, originW), 3u
+        );
     }
 
     hit.confidence *= 1.0 - smoothstep(60.0, 95.0, originW);

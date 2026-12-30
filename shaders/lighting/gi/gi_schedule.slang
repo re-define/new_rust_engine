@@ -56,8 +56,7 @@ GuideCorner guideCornerFromRegion(GpuCamera cam,RcRegion r,uint index) {
     GuideCorner tap=(GuideCorner)0;
     int3 offset=rcCorner(index);
     int3 coord=r.cell+offset;
-    float3 w=1-abs(float3(offset)-r.fraction);
-    tap.weight=w.x*w.y*w.z;
+    tap.weight=probeTrilinear(r.fraction,offset);
     tap.origin=rcLocation(cam,coord,r.level);
     tap.physical=rcReady(pc.directional)[rcIndex(coord,r.level)];
     return tap;

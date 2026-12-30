@@ -2,6 +2,7 @@
 import core.common;
 #include "core/weather.slang"
 #include "core/camera_response.slang"
+#include "core/noise.slang"
 
 struct EffectsPush {
     uint64_t camera_bda;
@@ -73,8 +74,6 @@ float4 sampleAerialLutTrilinear(uint aerial_slot, float2 uv, float dist_km) {
     float4 a1 = gTextures[aerial_slot].SampleLevel(gSamplers[3], uv1, 0);
     return lerp(a0, a1, f);
 }
-
-#include "core/noise.slang"
 
 // Sculptural towering cumulus cloud SDF field on horizon panorama coordinates `(az, elev)`.
 // `earlyCull == true` skips 3D FBM noise octaves whenever the analytical upper bound proves `dens <= 0`.

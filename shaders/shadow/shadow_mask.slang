@@ -62,32 +62,22 @@ float samplePcf12(uint smap_slot, float2 uv, float receiver_z, float2x2 rot, flo
     return vis / 12.0;
 }
 
-/// Cross-page seamless Dual-Slice VSM occluder depth fetch (resolves neighbor physical pages automatically!).
-bool fetchVsmDepthCrossPage(GpuVsmFrame f, uint* mapping, float2 sun_xy, uint l, out float out_occ_z) {
-    out_occ_z = -1e9;
-    int2 lp;
-    float2 puv;
-    if (!vsmPageCoords(f, sun_xy, l, lp, puv)) return false;
-
-    uint n = f.limits.x;
-    uint vid = l * (n * n) + uint(lp.y) * n + uint(lp.x);
-    uint packed = mapping[vid];
-    uint slot = packed & 0xFFFFu;
-    if (slot == 0u) return false;
-
-    uint phys = slot - 1u;
+int2 vsmPoolTileOrigin(uint packed) {
+    uint phys = (packed & 0xFFFFu) - 1u;
     uint y_off = ((packed & 0x10000u) != 0u) ? 2048u : 0u;
-    int2 tile_origin = int2(
+    return int2(
         int((phys % VSM_POOL_TILES_X) * VSM_PAGE_TEXELS),
         int((phys / VSM_POOL_TILES_X) * VSM_PAGE_TEXELS + y_off)
     );
+}
+
+float loadVsmPoolDepth(int2 tile_origin, float2 gp) {
     int2 tc = clamp(
-        int2(floor(puv * float(VSM_PAGE_TEXELS))),
+        int2(floor(frac(gp) * float(VSM_PAGE_TEXELS))),
         int2(0, 0),
         int2(int(VSM_PAGE_TEXELS) - 1, int(VSM_PAGE_TEXELS) - 1)
     );
-    out_occ_z = gTextures[pc.vsm_pool_slot].Load(int3(tile_origin + tc, 0)).r;
-    return true;
+    return gTextures[pc.vsm_pool_slot].Load(int3(tile_origin + tc, 0)).r;
 }
 
 /// UE5 SMRT (Shadow Map Ray Tracing) contact-hardening soft shadows on Dual-Slice Cross-Page VSM!
@@ -109,21 +99,10 @@ bool sampleVsmLevelSmrt(
     uint n = f.limits.x;
     uint level_base = l * (n * n);
     uint center_packed = mapping[level_base + uint(center_lp.y) * n + uint(center_lp.x)];
-    uint center_slot = center_packed & 0xFFFFu;
-    if (center_slot == 0u) return false;
+    if ((center_packed & 0xFFFFu) == 0u) return false;
 
-    uint c_phys = center_slot - 1u;
-    uint c_yoff = ((center_packed & 0x10000u) != 0u) ? 2048u : 0u;
-    int2 center_tile = int2(
-        int((c_phys % VSM_POOL_TILES_X) * VSM_PAGE_TEXELS),
-        int((c_phys / VSM_POOL_TILES_X) * VSM_PAGE_TEXELS + c_yoff)
-    );
-    int2 center_tc = clamp(
-        int2(floor(frac(center_gp) * float(VSM_PAGE_TEXELS))),
-        int2(0, 0),
-        int2(int(VSM_PAGE_TEXELS) - 1, int(VSM_PAGE_TEXELS) - 1)
-    );
-    float center_occ = gTextures[pc.vsm_pool_slot].Load(int3(center_tile + center_tc, 0)).r;
+    int2 center_tile = vsmPoolTileOrigin(center_packed);
+    float center_occ = loadVsmPoolDepth(center_tile, center_gp);
 
     float texel_m = pw * (1.0 / float(VSM_PAGE_TEXELS));
     float bias = lerp(0.18, 0.70, 1.0 - ndotl) * max(texel_m * 1.35, 0.14);
@@ -146,28 +125,11 @@ bool sampleVsmLevelSmrt(
             int2 lp = int2(floor(sample_gp)) - level_origin;
             float occ_z = center_occ;
             if (all(lp == center_lp)) {
-                int2 tc = clamp(
-                    int2(floor(frac(sample_gp) * float(VSM_PAGE_TEXELS))),
-                    int2(0, 0),
-                    int2(int(VSM_PAGE_TEXELS) - 1, int(VSM_PAGE_TEXELS) - 1)
-                );
-                occ_z = gTextures[pc.vsm_pool_slot].Load(int3(center_tile + tc, 0)).r;
+                occ_z = loadVsmPoolDepth(center_tile, sample_gp);
             } else if (all(lp >= 0) && all(lp < n_i)) {
                 uint packed = mapping[level_base + uint(lp.y) * n + uint(lp.x)];
-                uint slot = packed & 0xFFFFu;
-                if (slot != 0u) {
-                    uint phys = slot - 1u;
-                    uint y_off = ((packed & 0x10000u) != 0u) ? 2048u : 0u;
-                    int2 tile_origin = int2(
-                        int((phys % VSM_POOL_TILES_X) * VSM_PAGE_TEXELS),
-                        int((phys / VSM_POOL_TILES_X) * VSM_PAGE_TEXELS + y_off)
-                    );
-                    int2 tc = clamp(
-                        int2(floor(frac(sample_gp) * float(VSM_PAGE_TEXELS))),
-                        int2(0, 0),
-                        int2(int(VSM_PAGE_TEXELS) - 1, int(VSM_PAGE_TEXELS) - 1)
-                    );
-                    occ_z = gTextures[pc.vsm_pool_slot].Load(int3(tile_origin + tc, 0)).r;
+                if ((packed & 0xFFFFu) != 0u) {
+                    occ_z = loadVsmPoolDepth(vsmPoolTileOrigin(packed), sample_gp);
                 }
             }
             if (occ_z > ray_z) {

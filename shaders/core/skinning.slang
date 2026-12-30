@@ -34,6 +34,16 @@ float3 skinnedPosition(GpuDrawInstance inst, uint64_t matrices, uint64_t vertice
     return mul(sm, float4(position, 1.0)).xyz;
 }
 
+void skinPositionNormal(GpuDrawInstance inst, uint64_t matrices, uint64_t vertices,
+                        uint index, inout float3 position, inout float3 normal) {
+    uint4 j;
+    float4 w;
+    if (!loadSkinWeights(inst, matrices, vertices, index, j, w)) return;
+    float4x4 sm = blendedSkinMatrix(matrices, inst.skin_offset, j, w);
+    position = mul(sm, float4(position, 1.0)).xyz;
+    normal = normalize(mul((float3x3)sm, normal));
+}
+
 // Each voxel brick is rigidly attached to a single joint within its assembly.
 float4x4 brickModel(GpuDrawInstance inst, uint64_t matrices, uint offset,
                     uint joint, float4x4 model) {
@@ -62,4 +72,34 @@ float4x4 brickGridToWorld(GpuCamera cam, GpuDrawInstance inst, uint64_t matrices
         0.0, 0.0, 0.0, 1.0
     );
     return mul(model, grid);
+}
+
+// Map perspective screen pixel rays `(px.x, px.y)` into local 4x4x4 voxel-brick grid coordinates.
+void buildBrickScreenRays(
+    float4x4 model,
+    float4 origin_size,
+    float3 inv0,
+    float3 inv1,
+    float3 inv3,
+    float2 step_ndc,
+    out float3 out_grid_eye,
+    out float3 out_ray_x,
+    out float3 out_ray_y,
+    out float3 out_ray_center
+) {
+    float3x3 m3 = float3x3(
+        model[0][0], model[0][1], model[0][2],
+        model[1][0], model[1][1], model[1][2],
+        model[2][0], model[2][1], model[2][2]
+    );
+    float3x3 to_local = invert3x3(m3);
+    float3 m_trans = float3(model[0][3], model[1][3], model[2][3]);
+    float s = origin_size.w;
+    float3 rx = mul(to_local, inv0) / s;
+    float3 ry = mul(to_local, inv1) / s;
+    float3 rc = mul(to_local, inv3) / s;
+    out_grid_eye = (mul(to_local, -m_trans) - origin_size.xyz) / s;
+    out_ray_x = rx * step_ndc.x;
+    out_ray_y = ry * step_ndc.y;
+    out_ray_center = rc + rx * (0.5 * step_ndc.x - 1.0) + ry * (0.5 * step_ndc.y - 1.0);
 }

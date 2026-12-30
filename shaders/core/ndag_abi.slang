@@ -36,6 +36,89 @@ uint4 loadVisTriangle(GpuVisFrameDesc vf, uint id) {
     return unpackTriangleJob(((uint2*)jobs)[raw & (VIS_DAG_SOFT_BIT - 1u)]);
 }
 
+// Decode `(inst_idx, meshlet_idx, brick_local_idx, part_slot)` from a `VIS_KIND_BRICK` vis_id.
+uint4 loadVisBrick(GpuVisFrameDesc vf, uint id) {
+    bool first = (id & (1u << 29u)) == 0u;
+    if ((id & (1u << 28u)) != 0u) {
+        uint soft_idx = (id >> 6u) & 0x3FFFFFu;
+        return first ? ((uint4*)vf.soft_brick_p1_bda)[soft_idx]
+                     : ((uint4*)vf.soft_brick_p2_bda)[soft_idx];
+    }
+    uint job_slot = (id >> 9u) & 0x7FFFFu;
+    uint b_idx = (id >> 6u) & 7u;
+    uint4 job = first ? ((uint4*)vf.vis_brick_p1_bda)[job_slot]
+                      : ((uint4*)vf.vis_brick_p2_bda)[job_slot];
+    job.z += b_idx;
+    return job;
+}
+
+// Shared UE 5.7+ `ReverseBrickBits` 4x4x4 sparse voxel brick DDA (`brick_frag` & `brick_soft_rast`).
+// `CLAMP_NEAR_ZERO` clamps entry `t >= 0` for perspective camera rays; orthographic shadow rays omit it.
+bool traceVoxelBrickDda<let CLAMP_NEAR_ZERO : bool>(
+    float3 origin,
+    float3 dir,
+    uint bounds,
+    uint64_t rev64,
+    out uint out_bit,
+    out float out_mid_t
+) {
+    out_bit = 0u;
+    out_mid_t = 0.0;
+    int3 lo = int3((uint3(bounds) >> uint3(0u, 2u, 4u)) & 3u);
+    int3 hi = int3((uint3(bounds) >> uint3(6u, 8u, 10u)) & 3u) + 1;
+
+    float3 inv = float3(0.0);
+    [unroll]
+    for (int a = 0; a < 3; ++a) {
+        if (abs(dir[a]) < 1e-8 && (origin[a] < float(lo[a]) || origin[a] >= float(hi[a]))) return false;
+        inv[a] = (dir[a] < 0.0 ? -1.0 : 1.0) / max(abs(dir[a]), 1e-8);
+    }
+
+    float3 t0 = (float3(lo) - origin) * inv;
+    float3 t1 = (float3(hi) - origin) * inv;
+    float3 enter = min(t0, t1);
+    float3 leave = max(t0, t1);
+    [unroll]
+    for (int a = 0; a < 3; ++a) {
+        if (abs(dir[a]) < 1e-8) {
+            enter[a] = -1e30;
+            leave[a] = 1e30;
+        }
+    }
+
+    int axis = minAxis3(-enter);
+    // Official UE `NaniteRasterizer.usf:1268` (`Ray.Time += float2(Bias, -Bias)`): inset grazing brick corners
+    // by 0.04 voxel units (`dir` is unit-length in voxel space) to eliminate entry/exit FP jitter.
+    float t = CLAMP_NEAR_ZERO ? max(enter[axis] + 0.04, 0.0) : (enter[axis] + 0.04);
+    float t_end = min(leave.x, min(leave.y, leave.z)) - 0.04;
+    if (t_end <= t) return false;
+
+    int3 step_dir = int3(sign(dir));
+    int3 cell = clamp(int3(floor(origin + dir * t)), lo, hi - 1);
+    float3 next_t = (float3(cell) + select(step_dir > int3(0, 0, 0), float3(1.0), float3(0.0)) - origin) * inv;
+    [unroll]
+    for (int a = 0; a < 3; ++a) {
+        if (abs(dir[a]) < 1e-8) next_t[a] = 1e30;
+    }
+
+    for (int step_i = 0; step_i < 12; ++step_i) {
+        uint bit = uint(cell.x + 4 * cell.y + 16 * cell.z);
+        int exit_axis = minAxis3(next_t);
+        float exit_t = next_t[exit_axis];
+        if (int64_t(rev64 << bit) < 0ll && exit_t >= t) {
+            out_bit = bit;
+            out_mid_t = 0.5 * (t + min(exit_t, t_end));
+            return true;
+        }
+        if (exit_t >= t_end) break;
+        cell[exit_axis] += step_dir[exit_axis];
+        if (cell[exit_axis] < lo[exit_axis] || cell[exit_axis] >= hi[exit_axis]) break;
+        next_t[exit_axis] += abs(inv[exit_axis]);
+        t = exit_t;
+    }
+    return false;
+}
+
 static const uint SHADOW_BRICKS_PER_JOB = 16u;
 static const uint MESH_ROW_GROUPS  = DAG_ROW_GROUPS;
 static const uint BVH_FANOUT       = DAG_FANOUT;
@@ -163,11 +246,6 @@ void requestPageConst<let ACCUMULATE:bool>(uint64_t bda, uint mask, uint key, ui
     InterlockedAdd(table[0], 1u);
 }
 
-void requestPage(uint64_t bda, uint mask, uint key, uint weight, bool accumulate) {
-    if (accumulate) requestPageConst<true>(bda, mask, key, weight);
-    else requestPageConst<false>(bda, mask, key, weight);
-}
-
 // Mirrors pack_svt_tile_key. Invalid coordinates never alias another texture or mip.
 uint svtTileKey(uint id,uint mip,uint x,uint y) {
     if (id >= (1u<<SVT_SLOT_BITS) || mip >= (1u<<SVT_MIP_BITS) ||
@@ -188,7 +266,7 @@ void emitGeomPageRequest(GpuCamera cam, uint asset, uint page, float score, bool
     if (cam.geom_feedback_bda == 0 || page == CHILD_PAGE_NONE || (shadow && cam.shadow_streaming == 0u)) return;
     uint key = ((asset << 16u) | page) + 1u;
     uint priority = uint(clamp(score * 64.0, 1.0, 32700.0)) + (shadow ? 0u : 32768u);
-    requestPage(cam.geom_feedback_bda, cam.feedback_mask, key, priority, false);
+    requestPageConst<false>(cam.geom_feedback_bda, cam.feedback_mask, key, priority);
 }
 
 // Official UE Nanite Skinning Culling Bounds (`NaniteClusterCulling.usf:155-221`)
@@ -392,28 +470,14 @@ void decodeVisInstanceAndPart(
     out uint out_part_slot
 ) {
     uint kind = vis_id >> 30u;
-    uint pass_bit = (vis_id >> 29u) & 1u;
     if (kind == VIS_KIND_DAG_TRI) {
         uint4 job = loadVisTriangle(vf, vis_id);
         out_inst_idx = job.x;
         out_part_slot = job.w;
     } else if (kind == VIS_KIND_BRICK) {
-        uint is_soft = (vis_id >> 28u) & 1u;
-        if (is_soft != 0u) {
-            uint soft_idx = (vis_id >> 6u) & 0x3FFFFFu;
-            uint4 job = (pass_bit == 0u)
-                ? ((uint4*)vf.soft_brick_p1_bda)[soft_idx]
-                : ((uint4*)vf.soft_brick_p2_bda)[soft_idx];
-            out_inst_idx = job.x;
-            out_part_slot = job.w;
-        } else {
-            uint job_slot = (vis_id >> 9u) & 0x7FFFFu;
-            uint4 job = (pass_bit == 0u)
-                ? ((uint4*)vf.vis_brick_p1_bda)[job_slot]
-                : ((uint4*)vf.vis_brick_p2_bda)[job_slot];
-            out_inst_idx = job.x;
-            out_part_slot = job.w;
-        }
+        uint4 job = loadVisBrick(vf, vis_id);
+        out_inst_idx = job.x;
+        out_part_slot = job.w;
     } else {
         uint prim_id;
         decodeTradTri(vf, vis_id, out_inst_idx, prim_id);

@@ -11,10 +11,8 @@ struct VisibilityQuery {
 };
 #include "sampling/emitter.slang"
 
-VisibilityQuery lightQuery(GpuLight light,float3 p,float3 n,float2 sampleUV){
+VisibilityQuery makeVisibilityQuery(float3 p,float3 n,float3 d,float radius) {
     VisibilityQuery q;
-    float radius;
-    float3 d=sampleEmitter(light,p,sampleUV,radius);
     q.origin=p+n*(dot(n,d)>=0?0.001:-0.001);
     float distance=length(d);
     q.distance=distance;
@@ -22,18 +20,17 @@ VisibilityQuery lightQuery(GpuLight light,float3 p,float3 n,float2 sampleUV){
     q.cone=radius/max(distance,0.001);
     return q;
 }
+VisibilityQuery lightQuery(GpuLight light,float3 p,float3 n,float2 sampleUV){
+    float radius;
+    float3 d=sampleEmitter(light,p,sampleUV,radius);
+    return makeVisibilityQuery(p,n,d,radius);
+}
 // Variant for callers that already handle non-degenerate TubeArea lights via `tubeVisibilityQuery`,
 // dead-stripping `capsuleVector` from the RT shader.
 VisibilityQuery lightQueryNonTube(GpuLight light,float3 p,float3 n,float2 sampleUV){
-    VisibilityQuery q;
     float radius;
     float3 d=sampleNonTubeEmitter(light,p,sampleUV,radius);
-    q.origin=p+n*(dot(n,d)>=0?0.001:-0.001);
-    float distance=length(d);
-    q.distance=distance;
-    q.direction=d/max(distance,1e-6);
-    q.cone=radius/max(distance,0.001);
-    return q;
+    return makeVisibilityQuery(p,n,d,radius);
 }
 float queryVisibility(GpuCamera cam,uint64_t tlas,uint64_t table,uint64_t vis,VisibilityQuery q) {
     if(q.distance<=0.01) return 1;
@@ -51,19 +48,5 @@ float localVisibility(GpuCamera cam,uint64_t tlas,uint64_t table,uint64_t vis,
                       bool enabled,GpuLight light,float3 p,float3 n,float2 sampleUV) {
     if(!requiresVisibility(light,enabled))return 1;
     return queryVisibility(cam,tlas,table,vis,lightQuery(light,p,n,sampleUV));
-}
-
-// Hardware-opaque shadow ray for secondary/indirect hit lighting (GI, RadianceCache,
-// WorldCache, Reflections). Primary direct lighting still uses alpha-tested `localVisibility`.
-float indirectLocalVisibility(GpuCamera cam,uint64_t tlas,bool enabled,GpuLight light,
-                              float3 p,float3 n,float2 sampleUV) {
-    if(!requiresVisibility(light,enabled))return 1;
-    VisibilityQuery q=lightQuery(light,p,n,sampleUV);
-    if(q.distance<=0.01) return 1;
-#ifdef USE_RAY_QUERY
-    return indirectShadowRay(cam,tlas,q.origin,q.direction,q.distance,0.01)?0:1;
-#else
-    return 1;
-#endif
 }
 #endif

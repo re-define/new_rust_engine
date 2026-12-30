@@ -4,7 +4,6 @@
 // Octahedral equal-area coordinates. Radius sets the spherical cap area,
 // the fractional travel along a quadrant sets longitude. Unlike normal
 // packing, each equal area of the square has equal solid angle on S².
-float2 octSigns(float2 v) { return float2(v.x<0?-1:1,v.y<0?-1:1); }
 float3 equalAreaDirection(float2 uv) {
     float2 p=uv*2-1;
     float2 a=abs(p);
@@ -14,7 +13,7 @@ float3 equalAreaDirection(float2 uv) {
     float s,c;
     sincos(phi,s,c);
     float xy=r*sqrt(max(0.0,2-r*r));
-    return float3(float2(c,s)*octSigns(p)*xy,(h<0?-1:1)*(1-r*r));
+    return float3(float2(c,s)*octSignNotZero(p)*xy,(h<0?-1:1)*(1-r*r));
 }
 float2 equalAreaUV(float3 d) {
     // Parallax-corrected vectors carry a distance, unlike unit normals.
@@ -24,7 +23,7 @@ float2 equalAreaUV(float3 d) {
     float y=r>0?r*(0.6366197723675813*atan2(abs(d.y),abs(d.x))):0;
     float2 a=float2(r-y,y);
     if(d.z<0)a=1-a.yx;
-    return saturate(0.5+0.5*a*octSigns(d.xy));
+    return saturate(0.5+0.5*a*octSignNotZero(d.xy));
 }
 uint equalAreaIndex(float3 direction,uint side) {
     uint2 cell=min(uint2(equalAreaUV(direction)*side),side-1u);

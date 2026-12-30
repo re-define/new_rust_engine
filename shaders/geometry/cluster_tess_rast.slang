@@ -126,13 +126,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
         VertexData v = page_verts[pvi];
         float3 lp = v.pos;
         float3 ln = unpackVertexNormal(v.oct_normal);
-        uint4 j;
-        float4 w;
-        if (loadSkinWeights(inst, pc.skin_mats_bda, skin_bda, pvi, j, w)) {
-            float4x4 sm = blendedSkinMatrix(pc.skin_mats_bda, inst.skin_offset, j, w);
-            lp = mul(sm, float4(v.pos, 1.0)).xyz;
-            ln = normalize(mul((float3x3)sm, ln));
-        }
+        skinPositionNormal(inst, pc.skin_mats_bda, skin_bda, pvi, lp, ln);
         float3 pv = mul(mv, float4(lp, 1.0)).xyz;
         sLocalPos[i] = lp;
         sLocalNrm[i] = ln;

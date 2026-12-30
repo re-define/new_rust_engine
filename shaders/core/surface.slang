@@ -8,7 +8,7 @@ struct SurfaceData {
     float2 uv;
     float3 base, emission;
     float rough, metal, opacity;
-    float transmission, coat, anisotropy, ior;
+    float transmission, anisotropy;
     uint material, shading;
 };
 
@@ -26,9 +26,7 @@ SurfaceData baseSurface(GpuMaterial m, uint slot, float4 tint) {
     s.rough = clamp(m.pbr_params.y,0.08,0.98);
     s.metal = saturate(m.pbr_params.x);
     s.opacity = saturate(m.base_color.w * tint.w);
-    s.coat = m.coat.x;
     s.anisotropy = m.coat.z;
-    s.ior = m.coat.w;
     s.transmission = m.medium.x;
     return s;
 }

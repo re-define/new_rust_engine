@@ -117,7 +117,7 @@ uint resolveVertex(WorldVertex v) {
 // Read only entries from the previous generation. A material vertex
 // with no history contributes current direct. A terminal ray never
 // inserts a new surface or contributes a fabricated black observation.
-float3 continuationRadiance(GpuCamera cam,WorldVertex next,uint row) {
+float3 continuationRadiance(WorldVertex next,uint row) {
     if((next.info&WC_VERTEX_VALID)==0)return unpackRadiance(next.outgoingDirect);
     uint other=resolveVertex(next);
     if((next.info&WC_TERMINAL)!=0 && vertexSlot(next)!=WC_SLOT_MASK)
@@ -158,7 +158,7 @@ void cs_propagate(uint3 id:SV_DispatchThreadID) {
     RadianceRecord priorLight=lightRecords(pc.cache)[row];
     if(!sameSurface(cell,v.surface) || priorLight.lights!=v.lights)return;
     float pre=asfloat(allocator()[WORLD_EXPOSURE]);
-    float3 incoming=clampWorldRay(continuationRadiance(cam,vertices[i+1],row)*pre);
+    float3 incoming=clampWorldRay(continuationRadiance(vertices[i+1],row)*pre);
     float3 direct=clampWorldRay(unpackRadiance(v.outgoingDirect)*pre);
     float3 outgoing=direct+saturate(unpackRadiance(v.surface.albedo))*incoming;
     WorldSum* sums=observations();

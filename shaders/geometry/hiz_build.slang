@@ -27,6 +27,57 @@ groupshared float sNear0[256];
 groupshared float sFar1[64];
 groupshared float sNear1[64];
 
+// Reduce one 2x2 LDS pyramid level into global Hi-Z (and optionally ping-pong LDS for the next mip).
+void reduceHiZLevel<let SRC_STRIDE : uint, let FROM_ZERO : bool, let WRITE_LDS : bool>(
+    float* hiz,
+    uint2 gid,
+    uint2 gtid,
+    uint2 src_sz,
+    uint2 dst_sz,
+    uint dst_offset,
+    bool track_near
+) {
+    uint dst_stride = SRC_STRIDE >> 1u;
+    if (gtid.x >= dst_stride || gtid.y >= dst_stride) return;
+    uint2 p = gid * dst_stride + gtid;
+    if (p.x >= dst_sz.x || p.y >= dst_sz.y) return;
+
+    uint2 lim = min(uint2(SRC_STRIDE - 1u), src_sz - 1u - gid * SRC_STRIDE);
+    uint2 c00 = min(gtid * 2u, lim);
+    uint2 c10 = min(gtid * 2u + uint2(1u, 0u), lim);
+    uint2 c01 = min(gtid * 2u + uint2(0u, 1u), lim);
+    uint2 c11 = min(gtid * 2u + uint2(1u, 1u), lim);
+    uint i00 = c00.y * SRC_STRIDE + c00.x;
+    uint i10 = c10.y * SRC_STRIDE + c10.x;
+    uint i01 = c01.y * SRC_STRIDE + c01.x;
+    uint i11 = c11.y * SRC_STRIDE + c11.x;
+
+    float farthest = FROM_ZERO
+        ? min(min(sFar0[i00], sFar0[i10]), min(sFar0[i01], sFar0[i11]))
+        : min(min(sFar1[i00], sFar1[i10]), min(sFar1[i01], sFar1[i11]));
+    float closest = 0.0;
+    if (track_near) {
+        closest = FROM_ZERO
+            ? max(max(sNear0[i00], sNear0[i10]), max(sNear0[i01], sNear0[i11]))
+            : max(max(sNear1[i00], sNear1[i10]), max(sNear1[i01], sNear1[i11]));
+    }
+
+    uint out_idx = dst_offset + p.y * dst_sz.x + p.x;
+    hiz[out_idx] = farthest;
+    if (track_near) hiz[pc.nearest_offset + out_idx] = closest;
+
+    if (WRITE_LDS) {
+        uint dst_l = gtid.y * dst_stride + gtid.x;
+        if (FROM_ZERO) {
+            sFar1[dst_l] = farthest;
+            if (track_near) sNear1[dst_l] = closest;
+        } else {
+            sFar0[dst_l] = farthest;
+            if (track_near) sNear0[dst_l] = closest;
+        }
+    }
+}
+
 [shader("compute")]
 [numthreads(16, 16, 1)]
 void cs_main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
@@ -66,103 +117,29 @@ void cs_main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         if (track_near) sNear0[l0] = closest;
     }
 
-    // --- Level 1 (8x8 threads/WG) ---
+    // --- Levels 1..4 (8x8 -> 4x4 -> 2x2 -> 1x1 ping-pong LDS reductions) ---
     uint2 sz1 = max((sz0 + 1u) / 2u, uint2(1u, 1u));
     if (pc.mip_count >= 2u) {
         GroupMemoryBarrierWithGroupSync();
-        if (gtid.x < 8u && gtid.y < 8u) {
-            uint2 p1 = gid.xy * 8u + gtid.xy;
-            if (p1.x < sz1.x && p1.y < sz1.y) {
-                uint2 lim = min(uint2(15u, 15u), sz0 - 1u - gid.xy * 16u);
-                uint2 c00 = min(gtid.xy * 2u, lim);
-                uint2 c10 = min(gtid.xy * 2u + uint2(1u, 0u), lim);
-                uint2 c01 = min(gtid.xy * 2u + uint2(0u, 1u), lim);
-                uint2 c11 = min(gtid.xy * 2u + uint2(1u, 1u), lim);
-                uint i00 = c00.y * 16u + c00.x, i10 = c10.y * 16u + c10.x;
-                uint i01 = c01.y * 16u + c01.x, i11 = c11.y * 16u + c11.x;
-                float farthest = min(min(sFar0[i00], sFar0[i10]), min(sFar0[i01], sFar0[i11]));
-                float closest = track_near ? max(max(sNear0[i00], sNear0[i10]), max(sNear0[i01], sNear0[i11])) : 0.0;
-                uint out_idx = pc.dst_offsets[1] + p1.y * sz1.x + p1.x;
-                hiz[out_idx] = farthest;
-                if (track_near) hiz[pc.nearest_offset + out_idx] = closest;
-                uint l1 = gtid.y * 8u + gtid.x;
-                sFar1[l1] = farthest;
-                if (track_near) sNear1[l1] = closest;
-            }
-        }
+        reduceHiZLevel<16u, true, true>(hiz, gid.xy, gtid.xy, sz0, sz1, pc.dst_offsets[1], track_near);
     }
 
-    // --- Level 2 (4x4 threads/WG) ---
     uint2 sz2 = max((sz1 + 1u) / 2u, uint2(1u, 1u));
     if (pc.mip_count >= 3u) {
         GroupMemoryBarrierWithGroupSync();
-        if (gtid.x < 4u && gtid.y < 4u) {
-            uint2 p2 = gid.xy * 4u + gtid.xy;
-            if (p2.x < sz2.x && p2.y < sz2.y) {
-                uint2 lim = min(uint2(7u, 7u), sz1 - 1u - gid.xy * 8u);
-                uint2 c00 = min(gtid.xy * 2u, lim);
-                uint2 c10 = min(gtid.xy * 2u + uint2(1u, 0u), lim);
-                uint2 c01 = min(gtid.xy * 2u + uint2(0u, 1u), lim);
-                uint2 c11 = min(gtid.xy * 2u + uint2(1u, 1u), lim);
-                uint i00 = c00.y * 8u + c00.x, i10 = c10.y * 8u + c10.x;
-                uint i01 = c01.y * 8u + c01.x, i11 = c11.y * 8u + c11.x;
-                float farthest = min(min(sFar1[i00], sFar1[i10]), min(sFar1[i01], sFar1[i11]));
-                float closest = track_near ? max(max(sNear1[i00], sNear1[i10]), max(sNear1[i01], sNear1[i11])) : 0.0;
-                uint out_idx = pc.dst_offsets[2] + p2.y * sz2.x + p2.x;
-                hiz[out_idx] = farthest;
-                if (track_near) hiz[pc.nearest_offset + out_idx] = closest;
-                uint l2 = gtid.y * 4u + gtid.x;
-                sFar0[l2] = farthest;
-                if (track_near) sNear0[l2] = closest;
-            }
-        }
+        reduceHiZLevel<8u, false, true>(hiz, gid.xy, gtid.xy, sz1, sz2, pc.dst_offsets[2], track_near);
     }
 
-    // --- Level 3 (2x2 threads/WG) ---
     uint2 sz3 = max((sz2 + 1u) / 2u, uint2(1u, 1u));
     if (pc.mip_count >= 4u) {
         GroupMemoryBarrierWithGroupSync();
-        if (gtid.x < 2u && gtid.y < 2u) {
-            uint2 p3 = gid.xy * 2u + gtid.xy;
-            if (p3.x < sz3.x && p3.y < sz3.y) {
-                uint2 lim = min(uint2(3u, 3u), sz2 - 1u - gid.xy * 4u);
-                uint2 c00 = min(gtid.xy * 2u, lim);
-                uint2 c10 = min(gtid.xy * 2u + uint2(1u, 0u), lim);
-                uint2 c01 = min(gtid.xy * 2u + uint2(0u, 1u), lim);
-                uint2 c11 = min(gtid.xy * 2u + uint2(1u, 1u), lim);
-                uint i00 = c00.y * 4u + c00.x, i10 = c10.y * 4u + c10.x;
-                uint i01 = c01.y * 4u + c01.x, i11 = c11.y * 4u + c11.x;
-                float farthest = min(min(sFar0[i00], sFar0[i10]), min(sFar0[i01], sFar0[i11]));
-                float closest = track_near ? max(max(sNear0[i00], sNear0[i10]), max(sNear0[i01], sNear0[i11])) : 0.0;
-                uint out_idx = pc.dst_offsets[3] + p3.y * sz3.x + p3.x;
-                hiz[out_idx] = farthest;
-                if (track_near) hiz[pc.nearest_offset + out_idx] = closest;
-                uint l3 = gtid.y * 2u + gtid.x;
-                sFar1[l3] = farthest;
-                if (track_near) sNear1[l3] = closest;
-            }
-        }
+        reduceHiZLevel<4u, true, true>(hiz, gid.xy, gtid.xy, sz2, sz3, pc.dst_offsets[3], track_near);
     }
 
-    // --- Level 4 (1x1 thread/WG) ---
     uint2 sz4 = max((sz3 + 1u) / 2u, uint2(1u, 1u));
     if (pc.mip_count >= 5u) {
         GroupMemoryBarrierWithGroupSync();
-        if (gtid.x == 0u && gtid.y == 0u) {
-            uint2 p4 = gid.xy;
-            if (p4.x < sz4.x && p4.y < sz4.y) {
-                uint2 lim = min(uint2(1u, 1u), sz3 - 1u - gid.xy * 2u);
-                uint i00 = 0u;
-                uint i10 = lim.x;
-                uint i01 = lim.y * 2u;
-                uint i11 = lim.y * 2u + lim.x;
-                float farthest = min(min(sFar1[i00], sFar1[i10]), min(sFar1[i01], sFar1[i11]));
-                float closest = track_near ? max(max(sNear1[i00], sNear1[i10]), max(sNear1[i01], sNear1[i11])) : 0.0;
-                uint out_idx = pc.dst_offsets[4] + p4.y * sz4.x + p4.x;
-                hiz[out_idx] = farthest;
-                if (track_near) hiz[pc.nearest_offset + out_idx] = closest;
-            }
-        }
+        reduceHiZLevel<2u, false, false>(hiz, gid.xy, gtid.xy, sz3, sz4, pc.dst_offsets[4], track_near);
     }
 
     // Final chunk stamps exact camera view_proj + world_pos + valid flag into footer.

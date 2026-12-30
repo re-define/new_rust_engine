@@ -35,6 +35,18 @@ float atmosphereGroundAltKm() {
     return 0.18;
 }
 
+float cameraAltitudeKm(GpuCamera cam) {
+    return clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
+}
+
+float3 fibonacciSphereDir(uint index, uint count) {
+    const float GOLDEN = 2.39996323;
+    float y = 1.0 - (float(index) + 0.5) * (2.0 / float(count));
+    float rad = sqrt(max(1.0 - y * y, 0.0));
+    float phi = float(index) * GOLDEN;
+    return float3(cos(phi) * rad, y, sin(phi) * rad);
+}
+
 float raySphereIntersectNearest(float3 ro, float3 rd, float r) {
     float b = dot(ro, rd);
     float c = dot(ro, ro) - r * r;
@@ -139,17 +151,13 @@ void cs_multiscatter(uint3 tid : SV_DispatchThreadID) {
     float3 sun_dir = float3(sqrt(max(1.0 - mu_sun * mu_sun, 0.0)), mu_sun, 0.0);
 
     // 16 uniform Fibonacci sphere directions × 16 march steps -> smooth isotropic f_ms & L_2nd
-    const int DIRS = 16;
+    const uint DIRS = 16u;
     const int STEPS = 16;
-    const float GOLDEN = 2.39996323;
     float3 lum_total = float3(0.0);
     float3 fms_total = float3(0.0);
 
-    for (int d_i = 0; d_i < DIRS; ++d_i) {
-        float y = 1.0 - (float(d_i) + 0.5) * (2.0 / float(DIRS));
-        float rad = sqrt(max(1.0 - y * y, 0.0));
-        float phi = float(d_i) * GOLDEN;
-        float3 rd = float3(cos(phi) * rad, y, sin(phi) * rad);
+    for (uint d_i = 0u; d_i < DIRS; ++d_i) {
+        float3 rd = fibonacciSphereDir(d_i, DIRS);
 
         float t_ground = raySphereIntersectNearest(ro, rd, ATMO_R_BOTTOM);
         float t_top = raySphereIntersectNearest(ro, rd, ATMO_R_TOP);
@@ -293,8 +301,7 @@ void cs_skyview(uint3 tid : SV_DispatchThreadID) {
         :  pow(2.0 * uv.y - 1.0, 2.0);
     float elev = v_signed * 1.5707963;
     float2 az = float2(cos(azimuth), sin(azimuth));
-    float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
-    float3 ro = float3(0.0, ATMO_R_BOTTOM + cam_h_km, 0.0);
+    float3 ro = float3(0.0, ATMO_R_BOTTOM + cameraAltitudeKm(cam), 0.0);
 
     // At grazing incidence the endpoint can jump from a few kilometres of
     // lower air to the entire atmosphere. Resolve a smooth optical transition
@@ -342,8 +349,7 @@ void cs_aerial(uint3 tid : SV_DispatchThreadID) {
     float z_norm = (float(slice_z) + 0.5) / 32.0;
     float dist_km = z_norm * z_norm * 32.0; // Quadratic depth distribution: 30m precision near camera up to 32km!
 
-    float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
-    float3 ro = float3(0.0, ATMO_R_BOTTOM + cam_h_km, 0.0);
+    float3 ro = float3(0.0, ATMO_R_BOTTOM + cameraAltitudeKm(cam), 0.0);
 
     float3 scatter, trans;
     integrateAtmosphereSegment(cam,ro,rd,dist_km,12,false,scatter,trans);
@@ -361,11 +367,7 @@ groupshared float3 sSh[9][64];
 [numthreads(64, 1, 1)]
 void cs_ibl_sh(uint lane : SV_GroupIndex) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    const float GOLDEN = 2.39996323;
-    float y = 1.0 - (float(lane) + 0.5) * (2.0 / 64.0);
-    float rad = sqrt(max(1.0 - y * y, 0.0));
-    float phi = float(lane) * GOLDEN;
-    float3 d = float3(cos(phi) * rad, y, sin(phi) * rad);
+    float3 d = fibonacciSphereDir(lane, 64u);
 
     float3 rad_col=sampleSkyViewDir(pc.skyview_s,d);
     float w = 4.0 * 3.14159265 / 64.0;
@@ -389,8 +391,7 @@ void cs_ibl_sh(uint lane : SV_GroupIndex) {
         }
         ((float4*)pc.sky_sh_bda)[lane] = float4(sum, 1.0);
     } else if (lane == 9u) {
-        float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
-        float3 t=sampleTransmittance(pc.transmittance_s,ATMO_R_BOTTOM+cam_h_km,cam.shadow_direction_radius.y);
+        float3 t=sampleTransmittance(pc.transmittance_s,ATMO_R_BOTTOM+cameraAltitudeKm(cam),cam.shadow_direction_radius.y);
         // Incident irradiance through molecular air. Test the advected cloud
         // field at the actual receiver.
         ((float4*)pc.sky_sh_bda)[9]=float4(celestialSource(cam)*t,1);

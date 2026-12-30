@@ -6,7 +6,7 @@
 static const uint WORLD_SEED_LOBE=0;
 static const uint WORLD_SELECT_LIGHT=1;
 static const uint WORLD_AREA_SAMPLE=2;
-static const uint WORLD_CONTINUE=3;
+// Slot 3 is reserved so WORLD_DIRECTION stays at 4 within the 5-dimension stride.
 static const uint WORLD_DIRECTION=4;
 
 uint3 worldDimension(uint2 path,uint frame,uint vertex,uint dimension) {

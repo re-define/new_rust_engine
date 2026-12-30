@@ -95,6 +95,28 @@ uint parentOffset(uint3 index) {
     return LG_GLOBAL_OFFSET+LG_GLOBAL_WORDS+cell*(LG_MAX_LIGHTS/32u);
 }
 
+void writeGlobalLights(GpuLight* lights, uint total, uint* grid) {
+    // Extraction puts all directional lights in a sorted prefix.
+    uint count = 0u;
+    [loop] while (count < min(total, LG_GLOBAL_WORDS - 1u)) {
+        if (!globalLight(uint(lights[count].dir_and_type.w + 0.5))) break;
+        grid[LG_GLOBAL_OFFSET + 1u + count] = count;
+        ++count;
+    }
+    grid[LG_GLOBAL_OFFSET] = count;
+}
+
+uint popLightIndex(uint base, inout uint w0, inout uint w1) {
+    if (w0 != 0u) {
+        uint idx = (base << 5u) | uint(firstbitlow(w0));
+        w0 &= w0 - 1u;
+        return idx;
+    }
+    uint idx = ((base + 1u) << 5u) | uint(firstbitlow(w1));
+    w1 &= w1 - 1u;
+    return idx;
+}
+
 [shader("compute")]
 [numthreads(32, 1, 1)]
 void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
@@ -104,15 +126,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
     uint* grid=(uint*)pc.light_grid_bda;
     // Fast path for global-only scenes (`build_parent == 2`): write only the 16-word global header.
     if (pc.build_parent == 2u) {
-        if (lane == 0u) {
-            uint count = 0u;
-            [loop] while (count < min(total, LG_GLOBAL_WORDS - 1u)) {
-                if (!globalLight(uint(lights[count].dir_and_type.w + 0.5))) break;
-                grid[LG_GLOBAL_OFFSET + 1u + count] = count;
-                ++count;
-            }
-            grid[LG_GLOBAL_OFFSET] = count;
-        }
+        if (lane == 0u) writeGlobalLights(lights, total, grid);
         return;
     }
     // Lane i owns light i, i+32, ... throughout the coarse and fine passes.
@@ -137,16 +151,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
     }
     uint cluster_idx = (groupID.z * LG_DIM_Y + groupID.y) * LG_DIM_X + groupID.x;
     uint base_off = cluster_idx * LG_STRIDE;
-    if(cluster_idx==0 && lane==0) {
-        // Extraction puts all directional lights in a sorted prefix.
-        uint count=0;
-        [loop]while(count<min(total,LG_GLOBAL_WORDS-1u)) {
-            if(!globalLight(uint(lights[count].dir_and_type.w+0.5)))break;
-            grid[LG_GLOBAL_OFFSET+1u+count]=count;
-            ++count;
-        }
-        grid[LG_GLOBAL_OFFSET]=count;
-    }
+    if (cluster_idx == 0u && lane == 0u) writeGlobalLights(lights, total, grid);
     uint waveSize = WaveGetLaneCount();
     uint source=parentOffset(groupID/pc.parent_width);
     uint p0 = (pc.parent_width > 1u)
@@ -238,19 +243,13 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
     uint w1 = m1;
     // Pop indices in strictly ascending order: w0 first, then w1.
     if ((rank & 1u) != 0u) {
-        uint idx0;
-        if (w0 != 0u) { idx0 = (base << 5u) | uint(firstbitlow(w0)); w0 &= w0 - 1u; }
-        else          { idx0 = ((base + 1u) << 5u) | uint(firstbitlow(w1)); w1 &= w1 - 1u; }
+        uint idx0 = popLightIndex(base, w0, w1);
         grid[base_off + 1u + (rank >> 1u)] = prevTail | (idx0 << LG_INDEX_BITS);
         rank += 1u;
     }
     while (rank + 1u < end) {
-        uint idx0;
-        if (w0 != 0u) { idx0 = (base << 5u) | uint(firstbitlow(w0)); w0 &= w0 - 1u; }
-        else          { idx0 = ((base + 1u) << 5u) | uint(firstbitlow(w1)); w1 &= w1 - 1u; }
-        uint idx1;
-        if (w0 != 0u) { idx1 = (base << 5u) | uint(firstbitlow(w0)); w0 &= w0 - 1u; }
-        else          { idx1 = ((base + 1u) << 5u) | uint(firstbitlow(w1)); w1 &= w1 - 1u; }
+        uint idx0 = popLightIndex(base, w0, w1);
+        uint idx1 = popLightIndex(base, w0, w1);
         grid[base_off + 1u + (rank >> 1u)] = idx0 | (idx1 << LG_INDEX_BITS);
         rank += 2u;
     }

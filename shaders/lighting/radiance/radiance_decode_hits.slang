@@ -16,6 +16,7 @@ import core.common;
 #include "raytracing/ray_coverage.slang"
 #include "material/material_eval.slang"
 #include "raytracing/ray_surface.slang"
+#define GI_DECODE_ONLY 1
 #include "lighting/gi/gi_surface.slang"
 #include "lighting/radiance/radiance_wavefront.slang"
 

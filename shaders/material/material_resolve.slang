@@ -158,6 +158,245 @@ float4 surfaceMotion(GpuCamera cam, GpuDrawInstance inst, float2 ndc, float3 pre
     return float4(delta,p.w,tag);
 }
 
+struct ResolvedGeometry {
+    float3 wn;
+    float2 uv;
+    float2 ddx_uv;
+    float2 ddy_uv;
+    float3 ddx_wp;
+    float3 ddy_wp;
+    float3 ddx_n;
+    float3 ddy_n;
+    float3 previous_position;
+    float3 pal_albedo;
+    float2 pal_rm;
+    float  vox_ao;
+    float  vox_cls;
+    float  vox_ndf_alpha;
+    GpuVoxelCell cell;
+};
+
+void resolveVoxelBrick(
+    GpuCamera cam,
+    GpuVisFrameDesc vf,
+    GpuDrawInstance inst,
+    float4x4 inst_model,
+    float4x4 inst_prev_model,
+    uint meshlet_idx,
+    uint brick_local_idx,
+    uint brick_cell_bit,
+    uint part_slot,
+    float3 world_pos,
+    inout ResolvedGeometry g
+) {
+    uint64_t page_bda;
+    GpuGeomPageHeader hdr;
+    GpuMeshlet m;
+    fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
+    GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + brick_local_idx];
+
+    uint occ_lo = reversebits(br.rev_occ_hi);
+    uint occ_hi = reversebits(br.rev_occ_lo);
+    uint word = (brick_cell_bit < 32u) ? occ_lo : occ_hi;
+    uint flag = 1u << (brick_cell_bit & 31u);
+    uint rank = countbits(word & (flag - 1u)) + ((brick_cell_bit >= 32u) ? countbits(occ_lo) : 0u);
+    GpuVoxelCell vc = ((GpuVoxelCell*)(page_bda + uint64_t(hdr.cells_off)))[br.cell_offset + rank];
+
+    uint br_joint = brickJointIdx(br);
+    float4x4 curr_model = (part_slot == ASSEMBLY_PART_NONE)
+        ? brickModel(inst, vf.skin_mats_bda, inst.skin_offset, br_joint, inst_model)
+        : inst_model;
+    float4x4 prev_model = (part_slot == ASSEMBLY_PART_NONE)
+        ? brickModel(inst, vf.skin_mats_bda, previousSkinOffset(inst), br_joint, inst_prev_model)
+        : inst_prev_model;
+
+    float3 local_n;
+    unpackNormalAndSggx(vc.packed_normal, local_n, g.vox_ndf_alpha);
+    // Preserve world-space SGGX symmetry axis without view-flipping `wn.y` upside-down
+    // (keeps altitude frost dusting & SkyLight SH irradiance seamless with Triangle meshlets!).
+    float3x3 world_to_local = invert3x3((float3x3)curr_model);
+    float3 transformed_n = mul(local_n, world_to_local);
+    g.wn = dot(transformed_n, transformed_n) > 0.0 ? normalize(transformed_n) : local_n;
+    g.cell = vc;
+    g.vox_ao = clamp(float(vc.properties & 255u) / 255.0, 0.22, 1.0);
+    g.vox_cls = float((vc.properties >> 8) & 255u) / 255.0;
+    g.uv = unpackVoxelUv(vc.exposed_mask);
+
+    float inst_scale = maxAxisScale(curr_model);
+    float dist = max(length(world_pos), 1.0);
+    float px_per_cell = (br.origin_size.w * inst_scale * 0.5 * float(pc.height) * abs(cam.proj[1][1])) / dist;
+    // Match voxel texture mip gradient closely to Triangle meshlet `ddx_uv` across the LOD seam,
+    // and reconstruct approximate world-space screen derivatives so triplanar/RVT bricks pick proper mips!
+    float g_step = clamp(0.014 / max(px_per_cell, 0.35), 0.0015, 0.035);
+    g.ddx_uv = float2(g_step, 0.0);
+    g.ddy_uv = float2(0.0, g_step);
+    float world_per_px = dist / max(0.5 * float(pc.height) * abs(cam.proj[1][1]), 1.0);
+    float3x3 tb = buildTangentBasis(g.wn);
+    g.ddx_wp = tb[0] * world_per_px;
+    g.ddy_wp = tb[1] * world_per_px;
+
+    bool static_brick = !instHasPrevModel(inst) && inst.skin_offset == 0xffffffffu && part_slot == ASSEMBLY_PART_NONE;
+    if (static_brick) {
+        g.previous_position = world_pos;
+    } else {
+        float3 c_trans = float3(curr_model[0][3], curr_model[1][3], curr_model[2][3]);
+        float3 unskinned_local = mul(world_to_local, world_pos - c_trans);
+        g.previous_position = mul(prev_model, float4(unskinned_local, 1.0)).xyz;
+    }
+}
+
+void resolveTriangleSurface<let BIN : uint>(
+    GpuCamera cam,
+    GpuVisFrameDesc vf,
+    GpuDrawInstance inst,
+    GpuMeshTableEntry mesh,
+    GpuMaterial mat,
+    float4x4 inst_model,
+    float4x4 inst_prev_model,
+    uint kind,
+    uint meshlet_idx,
+    uint tri_idx,
+    uint part_slot,
+    uint2 px,
+    float2 pixel_ndc,
+    float2 inv_screen,
+    float4 hit,
+    float3 world_pos,
+    inout ResolvedGeometry g
+) {
+    VertexData* raw_verts;
+    uint64_t skin_verts_bda;
+    uint i0 = 0u, i1 = 0u, i2 = 0u;
+    if (kind == VIS_KIND_DAG_TRI) {
+        uint64_t page_bda;
+        GpuGeomPageHeader hdr;
+        GpuMeshlet m;
+        fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
+        raw_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
+        skin_verts_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
+        uint packed = ((uint*)(page_bda + uint64_t(hdr.triangles_off)))[meshletTriangleOffset(m) + tri_idx];
+        uint m_voff = meshletVertexOffset(m);
+        i0 = m_voff + (packed & 0xFFu);
+        i1 = m_voff + ((packed >> 8u) & 0xFFu);
+        i2 = m_voff + ((packed >> 16u) & 0xFFu);
+    } else {
+        raw_verts = (VertexData*)mesh.vertex_bda;
+        skin_verts_bda = mesh.skin_verts_bda;
+        i0 = loadMeshIndex(mesh, tri_idx * 3u + 0u);
+        i1 = loadMeshIndex(mesh, tri_idx * 3u + 1u);
+        i2 = loadMeshIndex(mesh, tri_idx * 3u + 2u);
+    }
+
+    VertexData v0 = raw_verts[i0];
+    VertexData v1 = raw_verts[i1];
+    VertexData v2 = raw_verts[i2];
+
+    bool is_dag_tri = (kind == VIS_KIND_DAG_TRI);
+    bool is_tess_dag = (BIN != SHADING_PBR) && is_dag_tri && materialWantsTessellation(mat);
+    float dt_s = (BIN == SHADING_WATER && vf.world_surface_bda != 0)
+        ? ((GpuWorldSurfaceParams*)vf.world_surface_bda)->weather_and_globals.w
+        : 0.0;
+
+    float3 lp0, plp0, ln0, lp1, plp1, ln1, lp2, plp2, ln2;
+    skinVertexDual<BIN>(vf, inst, skin_verts_bda, mat, cam, inst_model, dt_s, i0, v0, is_dag_tri, is_tess_dag, lp0, plp0, ln0);
+    skinVertexDual<BIN>(vf, inst, skin_verts_bda, mat, cam, inst_model, dt_s, i1, v1, is_dag_tri, is_tess_dag, lp1, plp1, ln1);
+    skinVertexDual<BIN>(vf, inst, skin_verts_bda, mat, cam, inst_model, dt_s, i2, v2, is_dag_tri, is_tess_dag, lp2, plp2, ln2);
+
+    float3 wp0 = mul(inst_model, float4(lp0, 1.0)).xyz;
+    float3 wp1 = mul(inst_model, float4(lp1, 1.0)).xyz;
+    float3 wp2 = mul(inst_model, float4(lp2, 1.0)).xyz;
+    // The static HLOD baker transforms each authored normal by M^-T.
+    // Both indexed and DAG triangles must agree before interpolation.
+    float3x3 normal_matrix = normalMatrix((float3x3)inst_model);
+    float3 wn0 = normalize(mul(normal_matrix, ln0));
+    float3 wn1 = normalize(mul(normal_matrix, ln1));
+    float3 wn2 = normalize(mul(normal_matrix, ln2));
+
+    AnalyticBary b;
+    float3 tess_local_hit = float3(0.0);
+    if (is_tess_dag) {
+        // Exact UE6 `NaniteVertexFactory.ush:1084-1112` + `Barycentrics.ush:126-186`!
+        // Reconstruct displaced 3D surface point in object-local space and run 2-iteration
+        // normal-projection inverse solver -> zero extra bits in `VisBuffer64`!
+        float3x3 inv_m = invert3x3((float3x3)inst_model);
+        float3 t_rel = float3(inst_model[0][3], inst_model[1][3], inst_model[2][3]);
+        float3 cam_local = mul(inv_m, -t_rel);
+        tess_local_hit = mul(inv_m, world_pos - t_rel);
+
+        // `hit_x` and `hit_y` differ from `hit` only by one NDC column step (2 FMA adds vs 2 4x4 matmuls!).
+        float4 ivp_col0 = float4(cam.inv_view_proj[0][0], cam.inv_view_proj[1][0], cam.inv_view_proj[2][0], cam.inv_view_proj[3][0]);
+        float4 ivp_col1 = float4(cam.inv_view_proj[0][1], cam.inv_view_proj[1][1], cam.inv_view_proj[2][1], cam.inv_view_proj[3][1]);
+        float4 hit_x = hit + ivp_col0 * (2.0 * inv_screen.x);
+        float4 hit_y = hit + ivp_col1 * (2.0 * inv_screen.y);
+        float3 pos_local_x = mul(inv_m, hit_x.xyz / max(abs(hit_x.w), 1e-6) - t_rel);
+        float3 pos_local_y = mul(inv_m, hit_y.xyz / max(abs(hit_y.w), 1e-6) - t_rel);
+
+        DisplacedBary db = computeDisplacedBary(
+            cam_local, tess_local_hit, pos_local_x, pos_local_y,
+            lp0, lp1, lp2, ln0, ln1, ln2
+        );
+        b.lambda = db.lambda;
+        b.ddx = db.ddx;
+        b.ddy = db.ddy;
+    } else {
+        float4 c0 = mul(cam.view_proj, float4(wp0, 1.0));
+        float4 c1 = mul(cam.view_proj, float4(wp1, 1.0));
+        float4 c2 = mul(cam.view_proj, float4(wp2, 1.0));
+        b = computeAnalyticBary(c0, c1, c2, pixel_ndc, inv_screen);
+    }
+
+    g.wn = normalize(wn0 * b.lambda.x + wn1 * b.lambda.y + wn2 * b.lambda.z + float3(0.0, 1e-5, 0.0));
+    g.uv = v0.uv * b.lambda.x + v1.uv * b.lambda.y + v2.uv * b.lambda.z;
+
+    g.ddx_uv = clamp(v0.uv * b.ddx.x + v1.uv * b.ddx.y + v2.uv * b.ddx.z, float2(-0.5), float2(0.5));
+    g.ddy_uv = clamp(v0.uv * b.ddy.x + v1.uv * b.ddy.y + v2.uv * b.ddy.z, float2(-0.5), float2(0.5));
+    g.ddx_wp = wp0 * b.ddx.x + wp1 * b.ddx.y + wp2 * b.ddx.z;
+    g.ddy_wp = wp0 * b.ddy.x + wp1 * b.ddy.y + wp2 * b.ddy.z;
+    g.ddx_n  = wn0 * b.ddx.x + wn1 * b.ddx.y + wn2 * b.ddx.z;
+    g.ddy_n  = wn0 * b.ddy.x + wn1 * b.ddy.y + wn2 * b.ddy.z;
+
+    if (is_tess_dag && (mat.extra_slots.w & MAT_FLAG_TESSELLATE_HEIGHT_MAP) != 0u) {
+        float inst_scale = maxAxisScale(inst_model);
+        g.wn = perturbDisplacedHeightNormal(
+            cam, vf, mat, tess_local_hit, g.wn, (float3x3)inst_model,
+            g.ddx_wp, g.ddy_wp, g.uv, g.ddx_uv, g.ddy_uv, px, inst_scale
+        );
+    }
+
+    // Static world geometry (`!prev_model && !skinned && !assembly && !animated_water`)
+    // has zero local displacement -> `previous_position == world_pos` directly (skips 2 mat4 muls!).
+    bool is_static_tri = !instHasPrevModel(inst)
+        && inst.skin_offset == 0xffffffffu
+        && part_slot == ASSEMBLY_PART_NONE
+        && !(BIN == SHADING_WATER && !is_dag_tri && mat.custom_vec1.w > 0.0);
+    if (is_static_tri) {
+        g.previous_position = world_pos;
+    } else {
+        float3 cur_local = lp0 * b.lambda.x + lp1 * b.lambda.y + lp2 * b.lambda.z;
+        float3 prev_local = plp0 * b.lambda.x + plp1 * b.lambda.y + plp2 * b.lambda.z;
+        if (is_tess_dag) {
+            float3 skin_delta = prev_local - cur_local;
+            g.previous_position = mul(inst_prev_model, float4(tess_local_hit + skin_delta, 1.0)).xyz;
+        } else {
+            float3 displacement = mul(inst_prev_model, float4(prev_local, 1.0)).xyz
+                                - mul(inst_model, float4(cur_local, 1.0)).xyz;
+            g.previous_position = world_pos + displacement;
+        }
+    }
+
+    if ((BIN == MATERIAL_PBR_EXTENDED || BIN == SHADING_TOON)
+        && (mat.extra_slots.w & MAT_FLAG_UV_LUT) != 0u
+        && mat.tex_slots.y != 0xFFFFFFFFu) {
+        float3 pa0, pa1, pa2;
+        float2 pr0, pr1, pr2;
+        vtLoadPalette(vf.vt_table_bda, mat.tex_slots.y, int(round(v0.uv.x)), pa0, pr0);
+        vtLoadPalette(vf.vt_table_bda, mat.tex_slots.y, int(round(v1.uv.x)), pa1, pr1);
+        vtLoadPalette(vf.vt_table_bda, mat.tex_slots.y, int(round(v2.uv.x)), pa2, pr2);
+        g.pal_albedo = pa0 * b.lambda.x + pa1 * b.lambda.y + pa2 * b.lambda.z;
+        g.pal_rm     = pr0 * b.lambda.x + pr1 * b.lambda.y + pr2 * b.lambda.z;
+    }
+}
+
 // Compile the common PBR dispatch without the graph interpreter or
 // extended material payload. The deferred model remains SHADING_PBR.
 void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
@@ -179,7 +418,6 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
     float rev_z_depth = asfloat(uint(v64 >> 32ull));
     uint vis_id = uint(v64 & 0xFFFFFFFFull);
     uint kind = vis_id >> 30u;
-    uint pass_bit = (vis_id >> 29u) & 1u;
 
     GpuCamera cam = *(GpuCamera*)vf.camera_bda;
 
@@ -201,28 +439,12 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         meshlet_idx = job.y;
         part_slot = job.w;
     } else if (kind == VIS_KIND_BRICK) {
-        uint is_soft = (vis_id >> 28u) & 1u;
         brick_cell_bit = vis_id & 63u;
-        if (is_soft != 0u) {
-            uint soft_idx = (vis_id >> 6u) & 0x3FFFFFu;
-            uint4 job = (pass_bit == 0u)
-                ? ((uint4*)vf.soft_brick_p1_bda)[soft_idx]
-                : ((uint4*)vf.soft_brick_p2_bda)[soft_idx];
-            inst_idx = job.x;
-            meshlet_idx = job.y;
-            brick_local_idx = job.z;
-            part_slot = job.w;
-        } else {
-            uint job_slot = (vis_id >> 9u) & 0x7FFFFu;
-            uint b_idx = (vis_id >> 6u) & 7u;
-            uint4 job = (pass_bit == 0u)
-                ? ((uint4*)vf.vis_brick_p1_bda)[job_slot]
-                : ((uint4*)vf.vis_brick_p2_bda)[job_slot];
-            inst_idx = job.x;
-            meshlet_idx = job.y;
-            brick_local_idx = job.z + b_idx;
-            part_slot = job.w;
-        }
+        uint4 job = loadVisBrick(vf, vis_id);
+        inst_idx = job.x;
+        meshlet_idx = job.y;
+        brick_local_idx = job.z;
+        part_slot = job.w;
     } else {
         decodeTradTri(vf, vis_id, inst_idx, tri_idx);
     }
@@ -245,269 +467,86 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
     // even when the object and camera were both completely stationary.
     float4 hit = mul(cam.inv_view_proj, float4(pixel_ndc, rev_z_depth, 1.0));
     float3 world_pos = hit.xyz / max(abs(hit.w), 1e-6);
-    float3 wn = float3(0.0, 1.0, 0.0);
-    float2 uv = float2(0.0);
-    float2 ddx_uv = float2(0.0);
-    float2 ddy_uv = float2(0.0);
-    float3 ddx_wp = float3(0.0);
-    float3 ddy_wp = float3(0.0);
-    float3 ddx_n  = float3(0.0);
-    float3 ddy_n  = float3(0.0);
-    float3 previous_position;
-    float3 pal_albedo = float3(1.0);
-    float2 pal_rm = float2(mat.pbr_params.y, mat.pbr_params.x);
+
+    ResolvedGeometry g = (ResolvedGeometry)0;
+    g.wn = float3(0.0, 1.0, 0.0);
+    g.pal_albedo = float3(1.0);
+    g.pal_rm = float2(mat.pbr_params.y, mat.pbr_params.x);
+    g.vox_ao = 1.0;
+    g.vox_cls = 0.5;
     bool is_voxel_brick = (kind == VIS_KIND_BRICK);
-    float vox_ao = 1.0;
-    float vox_cls = 0.5;
-    float vox_ndf_alpha = 0.0;
-    GpuVoxelCell cell=(GpuVoxelCell)0;
 
     if (is_voxel_brick) {
-        uint64_t page_bda;
-        GpuGeomPageHeader hdr;
-        GpuMeshlet m;
-        fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
-        GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + brick_local_idx];
-
-        uint occ_lo = reversebits(br.rev_occ_hi);
-        uint occ_hi = reversebits(br.rev_occ_lo);
-        uint word = (brick_cell_bit < 32u) ? occ_lo : occ_hi;
-        uint flag = 1u << (brick_cell_bit & 31u);
-        uint rank = countbits(word & (flag - 1u)) + ((brick_cell_bit >= 32u) ? countbits(occ_lo) : 0u);
-        GpuVoxelCell vc = ((GpuVoxelCell*)(page_bda + uint64_t(hdr.cells_off)))[br.cell_offset + rank];
-
-        uint br_joint = brickJointIdx(br);
-        float4x4 curr_model = (part_slot == ASSEMBLY_PART_NONE)
-            ? brickModel(inst, vf.skin_mats_bda, inst.skin_offset, br_joint, inst_model)
-            : inst_model;
-        float4x4 prev_model = (part_slot == ASSEMBLY_PART_NONE)
-            ? brickModel(inst, vf.skin_mats_bda, previousSkinOffset(inst), br_joint, inst_prev_model)
-            : inst_prev_model;
-
-        float3 local_n;
-        unpackNormalAndSggx(vc.packed_normal, local_n, vox_ndf_alpha);
-        // Preserve world-space SGGX symmetry axis without view-flipping `wn.y` upside-down
-        // (keeps altitude frost dusting & SkyLight SH irradiance seamless with Triangle meshlets!).
-        float3x3 world_to_local = invert3x3((float3x3)curr_model);
-        float3 transformed_n = mul(local_n, world_to_local);
-        wn = dot(transformed_n, transformed_n) > 0.0 ? normalize(transformed_n) : local_n;
-        cell=vc;
-        vox_ao = clamp(float(vc.properties & 255u)/255.0, 0.22, 1.0);
-        vox_cls = float((vc.properties>>8)&255u)/255.0;
-        uv = unpackVoxelUv(vc.exposed_mask);
-
-        float inst_scale = maxAxisScale(curr_model);
-        float dist = max(length(world_pos), 1.0);
-        float px_per_cell = (br.origin_size.w * inst_scale * 0.5 * float(pc.height) * abs(cam.proj[1][1])) / dist;
-        // Match voxel texture mip gradient closely to Triangle meshlet `ddx_uv` across the LOD seam,
-        // and reconstruct approximate world-space screen derivatives so triplanar/RVT bricks pick proper mips!
-        float g_step = clamp(0.014 / max(px_per_cell, 0.35), 0.0015, 0.035);
-        ddx_uv = float2(g_step, 0.0);
-        ddy_uv = float2(0.0, g_step);
-        float world_per_px = dist / max(0.5 * float(pc.height) * abs(cam.proj[1][1]), 1.0);
-        float3x3 tb = buildTangentBasis(wn);
-        ddx_wp = tb[0] * world_per_px;
-        ddy_wp = tb[1] * world_per_px;
-
-        bool static_brick = !instHasPrevModel(inst) && inst.skin_offset == 0xffffffffu && part_slot == ASSEMBLY_PART_NONE;
-        if (static_brick) {
-            previous_position = world_pos;
-        } else {
-            float3 c_trans = float3(curr_model[0][3], curr_model[1][3], curr_model[2][3]);
-            float3 unskinned_local = mul(world_to_local, world_pos - c_trans);
-            previous_position = mul(prev_model, float4(unskinned_local, 1.0)).xyz;
-        }
+        resolveVoxelBrick(
+            cam, vf, inst, inst_model, inst_prev_model,
+            meshlet_idx, brick_local_idx, brick_cell_bit, part_slot, world_pos, g
+        );
     } else {
-        VertexData* raw_verts;
-        uint64_t skin_verts_bda;
-        uint i0 = 0u, i1 = 0u, i2 = 0u;
-        if (kind == VIS_KIND_DAG_TRI) {
-            uint64_t page_bda;
-            GpuGeomPageHeader hdr;
-            GpuMeshlet m;
-            fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
-            raw_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
-            skin_verts_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
-            uint packed = ((uint*)(page_bda + uint64_t(hdr.triangles_off)))[meshletTriangleOffset(m) + tri_idx];
-            uint m_voff = meshletVertexOffset(m);
-            i0 = m_voff + (packed & 0xFFu);
-            i1 = m_voff + ((packed >> 8u) & 0xFFu);
-            i2 = m_voff + ((packed >> 16u) & 0xFFu);
-        } else {
-            raw_verts = (VertexData*)mesh.vertex_bda;
-            skin_verts_bda = mesh.skin_verts_bda;
-            i0 = loadMeshIndex(mesh, tri_idx * 3u + 0u);
-            i1 = loadMeshIndex(mesh, tri_idx * 3u + 1u);
-            i2 = loadMeshIndex(mesh, tri_idx * 3u + 2u);
-        }
-
-        VertexData v0 = raw_verts[i0];
-        VertexData v1 = raw_verts[i1];
-        VertexData v2 = raw_verts[i2];
-
-        bool is_dag_tri = (kind == VIS_KIND_DAG_TRI);
-        bool is_tess_dag = (BIN != SHADING_PBR) && is_dag_tri && materialWantsTessellation(mat);
-        float dt_s = (BIN == SHADING_WATER && vf.world_surface_bda != 0)
-            ? ((GpuWorldSurfaceParams*)vf.world_surface_bda)->weather_and_globals.w
-            : 0.0;
-
-        float3 lp0, plp0, ln0, lp1, plp1, ln1, lp2, plp2, ln2;
-        skinVertexDual<BIN>(vf, inst, skin_verts_bda, mat, cam, inst_model, dt_s, i0, v0, is_dag_tri, is_tess_dag, lp0, plp0, ln0);
-        skinVertexDual<BIN>(vf, inst, skin_verts_bda, mat, cam, inst_model, dt_s, i1, v1, is_dag_tri, is_tess_dag, lp1, plp1, ln1);
-        skinVertexDual<BIN>(vf, inst, skin_verts_bda, mat, cam, inst_model, dt_s, i2, v2, is_dag_tri, is_tess_dag, lp2, plp2, ln2);
-
-        float3 wp0 = mul(inst_model, float4(lp0, 1.0)).xyz;
-        float3 wp1 = mul(inst_model, float4(lp1, 1.0)).xyz;
-        float3 wp2 = mul(inst_model, float4(lp2, 1.0)).xyz;
-        // The static HLOD baker transforms each authored normal by M^-T.
-        // Both indexed and DAG triangles must agree before interpolation.
-        float3x3 normal_matrix = normalMatrix((float3x3)inst_model);
-        float3 wn0 = normalize(mul(normal_matrix, ln0));
-        float3 wn1 = normalize(mul(normal_matrix, ln1));
-        float3 wn2 = normalize(mul(normal_matrix, ln2));
-
-        AnalyticBary b;
-        float3 tess_local_hit = float3(0.0);
-        if (is_tess_dag) {
-            // Exact UE6 `NaniteVertexFactory.ush:1084-1112` + `Barycentrics.ush:126-186`!
-            // Reconstruct displaced 3D surface point in object-local space and run 2-iteration
-            // normal-projection inverse solver -> zero extra bits in `VisBuffer64`!
-            float3x3 inv_m = invert3x3((float3x3)inst_model);
-            float3 t_rel = float3(inst_model[0][3], inst_model[1][3], inst_model[2][3]);
-            float3 cam_local = mul(inv_m, -t_rel);
-            tess_local_hit = mul(inv_m, world_pos - t_rel);
-
-            // `hit_x` and `hit_y` differ from `hit` only by one NDC column step (2 FMA adds vs 2 4x4 matmuls!).
-            float4 ivp_col0 = float4(cam.inv_view_proj[0][0], cam.inv_view_proj[1][0], cam.inv_view_proj[2][0], cam.inv_view_proj[3][0]);
-            float4 ivp_col1 = float4(cam.inv_view_proj[0][1], cam.inv_view_proj[1][1], cam.inv_view_proj[2][1], cam.inv_view_proj[3][1]);
-            float4 hit_x = hit + ivp_col0 * (2.0 * inv_screen.x);
-            float4 hit_y = hit + ivp_col1 * (2.0 * inv_screen.y);
-            float3 pos_local_x = mul(inv_m, hit_x.xyz / max(abs(hit_x.w), 1e-6) - t_rel);
-            float3 pos_local_y = mul(inv_m, hit_y.xyz / max(abs(hit_y.w), 1e-6) - t_rel);
-
-            DisplacedBary db = computeDisplacedBary(
-                cam_local, tess_local_hit, pos_local_x, pos_local_y,
-                lp0, lp1, lp2, ln0, ln1, ln2
-            );
-            b.lambda = db.lambda;
-            b.ddx = db.ddx;
-            b.ddy = db.ddy;
-        } else {
-            float4 c0 = mul(cam.view_proj, float4(wp0, 1.0));
-            float4 c1 = mul(cam.view_proj, float4(wp1, 1.0));
-            float4 c2 = mul(cam.view_proj, float4(wp2, 1.0));
-            b = computeAnalyticBary(c0, c1, c2, pixel_ndc, inv_screen);
-        }
-
-        wn = normalize(wn0 * b.lambda.x + wn1 * b.lambda.y + wn2 * b.lambda.z + float3(0.0, 1e-5, 0.0));
-        uv = v0.uv * b.lambda.x + v1.uv * b.lambda.y + v2.uv * b.lambda.z;
-
-        ddx_uv = clamp(v0.uv * b.ddx.x + v1.uv * b.ddx.y + v2.uv * b.ddx.z, float2(-0.5), float2(0.5));
-        ddy_uv = clamp(v0.uv * b.ddy.x + v1.uv * b.ddy.y + v2.uv * b.ddy.z, float2(-0.5), float2(0.5));
-        ddx_wp = wp0 * b.ddx.x + wp1 * b.ddx.y + wp2 * b.ddx.z;
-        ddy_wp = wp0 * b.ddy.x + wp1 * b.ddy.y + wp2 * b.ddy.z;
-        ddx_n  = wn0 * b.ddx.x + wn1 * b.ddx.y + wn2 * b.ddx.z;
-        ddy_n  = wn0 * b.ddy.x + wn1 * b.ddy.y + wn2 * b.ddy.z;
-
-        if (is_tess_dag && (mat.extra_slots.w & MAT_FLAG_TESSELLATE_HEIGHT_MAP) != 0u) {
-            float inst_scale = maxAxisScale(inst_model);
-            wn = perturbDisplacedHeightNormal(
-                cam, vf, mat, tess_local_hit, wn, (float3x3)inst_model,
-                ddx_wp, ddy_wp, uv, ddx_uv, ddy_uv, px, inst_scale
-            );
-        }
-
-        // Static world geometry (`!prev_model && !skinned && !assembly && !animated_water`)
-        // has zero local displacement -> `previous_position == world_pos` directly (skips 2 mat4 muls!).
-        bool is_static_tri = !instHasPrevModel(inst)
-            && inst.skin_offset == 0xffffffffu
-            && part_slot == ASSEMBLY_PART_NONE
-            && !(BIN == SHADING_WATER && !is_dag_tri && mat.custom_vec1.w > 0.0);
-        if (is_static_tri) {
-            previous_position = world_pos;
-        } else {
-            float3 cur_local = lp0 * b.lambda.x + lp1 * b.lambda.y + lp2 * b.lambda.z;
-            float3 prev_local = plp0 * b.lambda.x + plp1 * b.lambda.y + plp2 * b.lambda.z;
-            if (is_tess_dag) {
-                float3 skin_delta = prev_local - cur_local;
-                previous_position = mul(inst_prev_model, float4(tess_local_hit + skin_delta, 1.0)).xyz;
-            } else {
-                float3 displacement = mul(inst_prev_model, float4(prev_local, 1.0)).xyz
-                                    - mul(inst_model, float4(cur_local, 1.0)).xyz;
-                previous_position = world_pos + displacement;
-            }
-        }
-
-        if ((BIN == MATERIAL_PBR_EXTENDED || BIN == SHADING_TOON)
-            && (mat.extra_slots.w & MAT_FLAG_UV_LUT) != 0u
-            && mat.tex_slots.y != 0xFFFFFFFFu) {
-            float3 pa0, pa1, pa2;
-            float2 pr0, pr1, pr2;
-            vtLoadPalette(vf.vt_table_bda, mat.tex_slots.y, int(round(v0.uv.x)), pa0, pr0);
-            vtLoadPalette(vf.vt_table_bda, mat.tex_slots.y, int(round(v1.uv.x)), pa1, pr1);
-            vtLoadPalette(vf.vt_table_bda, mat.tex_slots.y, int(round(v2.uv.x)), pa2, pr2);
-            pal_albedo = pa0 * b.lambda.x + pa1 * b.lambda.y + pa2 * b.lambda.z;
-            pal_rm     = pr0 * b.lambda.x + pr1 * b.lambda.y + pr2 * b.lambda.z;
-        }
+        resolveTriangleSurface<BIN>(
+            cam, vf, inst, mesh, mat, inst_model, inst_prev_model,
+            kind, meshlet_idx, tri_idx, part_slot, px, pixel_ndc, inv_screen, hit, world_pos, g
+        );
     }
 
-    SurfaceData s = baseSurface(mat,eff_mat_idx,tint);
+    SurfaceData s = baseSurface(mat, eff_mat_idx, tint);
     s.p = world_pos;
-    s.n = wn;
-    s.uv = uv;
-    uint tag=uint(mat.displacement.z)|(uint(mat.displacement.w)<<16);
-    bool palette=(mat.extra_slots.w&MAT_FLAG_VERTEX_PALETTE)!=0;
-    bool tinted=any(abs(tint-1)>0.0001);
+    s.n = g.wn;
+    s.uv = g.uv;
+    uint tag = uint(mat.displacement.z) | (uint(mat.displacement.w) << 16);
+    bool palette = (mat.extra_slots.w & MAT_FLAG_VERTEX_PALETTE) != 0;
+    bool tinted = any(abs(tint - 1) > 0.0001);
     // A graph may transform its tint nonlinearly, and a palette tints
     // only the primary color. Edits and variants always have a live path.
-    bool baked=is_voxel_brick && tag!=0 && cell.material==tag &&
-        !(tinted && (mat.program!=0 || palette || (mat.extra_slots.w&MAT_FLAG_BASE_SCALE)!=0));
-    float normalSlope=0;
+    bool baked = is_voxel_brick && tag != 0 && g.cell.material == tag &&
+        !(tinted && (mat.program != 0 || palette || (mat.extra_slots.w & MAT_FLAG_BASE_SCALE) != 0));
+    float normalSlope = 0;
     if (baked) {
-        float3 rgb=float3(uint3(cell.color_rough,cell.color_rough>>8,cell.color_rough>>16)&255u)/255.0;
-        s.base=rgb*rgb*tint.rgb;
-        s.rough=float(cell.color_rough>>24)/255.0;
-        s.metal=float((cell.properties>>16)&255u)/255.0;
-        s.emission=unpackRadiance(cell.emission);
-        normalSlope=float(cell.properties>>24)/255.0;
-        if(palette && SHADING_BIN==SHADING_FOLIAGE) {
-            float v=saturate(mat.custom_vec1.w);
-            s.base*=1.0+v*(vnoise2((world_pos+cam.camera_world_pos.xyz).xz*0.045)-0.5);
+        float3 rgb = float3(uint3(g.cell.color_rough, g.cell.color_rough >> 8, g.cell.color_rough >> 16) & 255u) / 255.0;
+        s.base = rgb * rgb * tint.rgb;
+        s.rough = float(g.cell.color_rough >> 24) / 255.0;
+        s.metal = float((g.cell.properties >> 16) & 255u) / 255.0;
+        s.emission = unpackRadiance(g.cell.emission);
+        normalSlope = float(g.cell.properties >> 24) / 255.0;
+        if (palette && SHADING_BIN == SHADING_FOLIAGE) {
+            float v = saturate(mat.custom_vec1.w);
+            s.base *= 1.0 + v * (vnoise2((world_pos + cam.camera_world_pos.xyz).xz * 0.045) - 0.5);
         }
-        finishSurface(s,saturate(((GpuWorldSurfaceParams*)vf.world_surface_bda)->weather_and_globals.x));
-        if (s.anisotropy!=0) s.tangent=uvTangent(s.n,ddx_wp,ddy_wp,ddx_uv,ddy_uv);
+        finishSurface(s, saturate(((GpuWorldSurfaceParams*)vf.world_surface_bda)->weather_and_globals.x));
+        if (s.anisotropy != 0) s.tangent = uvTangent(s.n, g.ddx_wp, g.ddy_wp, g.ddx_uv, g.ddy_uv);
     } else {
         // Adjust only texture derivatives. Preserve the true coverage,
         // geometric normal variance and independent secondary-ray cones.
-        float2 scale=pc.gradientScale;
-        evaluateSurface<BIN>(cam,vf,mat,SHADING_BIN,-world_pos,
-            ddx_wp*scale.x,ddy_wp*scale.y,ddx_uv*scale.x,ddy_uv*scale.y,
-            px,is_voxel_brick,vox_ao,vox_cls,pal_albedo,pal_rm,s);
+        float2 scale = pc.gradientScale;
+        evaluateSurface<BIN>(
+            cam, vf, mat, SHADING_BIN, -world_pos,
+            g.ddx_wp * scale.x, g.ddy_wp * scale.y, g.ddx_uv * scale.x, g.ddy_uv * scale.y,
+            px, is_voxel_brick, g.vox_ao, g.vox_cls, g.pal_albedo, g.pal_rm, s
+        );
     }
     uint encoded = eff_mat_idx;
-    if ((BIN==MATERIAL_PBR_EXTENDED || BIN==SHADING_EMITTER) && (mat.extra_slots.w&MAT_FLAG_COVERAGE_PAIR)!=0) {
-        float z=abs(mul(cam.view,float4(world_pos,1)).z);
-        float footprint=2.0*z/max(abs(cam.proj[1][1])*float(pc.height),1e-5);
-        float le=filterCoverage(mat,invert3x3((float3x3)inst_model),-world_pos,footprint,s);
-        encoded|=uint(round(saturate(le)*65535.0))<<10;
-    } else if (s.anisotropy!=0) {
-        uint2 oct = uint2(round(saturate(octEncode(s.tangent)*0.5+0.5)*2047.0));
-        encoded |= (oct.x<<10)|(oct.y<<21);
+    if ((BIN == MATERIAL_PBR_EXTENDED || BIN == SHADING_EMITTER) && (mat.extra_slots.w & MAT_FLAG_COVERAGE_PAIR) != 0) {
+        float z = abs(mul(cam.view, float4(world_pos, 1)).z);
+        float footprint = 2.0 * z / max(abs(cam.proj[1][1]) * float(pc.height), 1e-5);
+        float le = filterCoverage(mat, invert3x3((float3x3)inst_model), -world_pos, footprint, s);
+        encoded |= uint(round(saturate(le) * 65535.0)) << 10;
+    } else if (s.anisotropy != 0) {
+        uint2 oct = uint2(round(saturate(octEncode(s.tangent) * 0.5 + 0.5) * 2047.0));
+        encoded |= (oct.x << 10) | (oct.y << 21);
     }
     float3 albedo = s.shading == SHADING_EMITTER ? s.emission : s.base;
     float roughness = s.rough;
-    ((uint*)cam.surface_bda)[px.y*pc.width+px.x] = encoded;
-    float normVar = 0.25 * (dot(ddx_n, ddx_n) + dot(ddy_n, ddy_n));
+    ((uint*)cam.surface_bda)[px.y * pc.width + px.x] = encoded;
+    float normVar = 0.25 * (dot(g.ddx_n, g.ddx_n) + dot(g.ddy_n, g.ddy_n));
     // Foliage lighting already convolves the SGGX normal distribution.
     // Other bins need its variance once when reducing to a single normal.
-    float geoSlope=(is_voxel_brick && SHADING_BIN!=SHADING_FOLIAGE)?vox_ndf_alpha*vox_ndf_alpha:0.0;
-    float specAaR2 = min(2.0 * normVar+normalSlope+geoSlope, 0.18);
+    float geoSlope = (is_voxel_brick && SHADING_BIN != SHADING_FOLIAGE) ? g.vox_ndf_alpha * g.vox_ndf_alpha : 0.0;
+    float specAaR2 = min(2.0 * normVar + normalSlope + geoSlope, 0.18);
     float filteredRough = sqrt(saturate(roughness * roughness + specAaR2));
 
     // Write Slim 16 B/px GBuffer (`GBuf_Albedo` + `GBuf_Normal` with Octahedral N & exact SGGX alpha)!
     gStorageImages[pc.out_albedo_u][px] = packGbufAlbedo(albedo, s.shading, s.metal);
-    gStorageImages[pc.out_normal_u][px] = packGbufNormal(s.n, filteredRough, is_voxel_brick, vox_ndf_alpha);
-    gStorageImages[pc.out_motion_u][px] = surfaceMotion(cam, inst, pixel_ndc, previous_position, part_slot, eff_mat_idx);
+    gStorageImages[pc.out_normal_u][px] = packGbufNormal(s.n, filteredRough, is_voxel_brick, g.vox_ndf_alpha);
+    gStorageImages[pc.out_motion_u][px] = surfaceMotion(cam, inst, pixel_ndc, g.previous_position, part_slot, eff_mat_idx);
 }
 
 [shader("compute")] [numthreads(64, 1, 1)]

@@ -46,9 +46,6 @@ bool rcBlockedKey(uint depthKey,float3 point) {
 bool rcBlockedLocal(float3 point) {
     return rcBlockedKey(localDepth[rcLayout.directionIndex(point)],point);
 }
-bool rcBlocked(RcRay* rays,float3 point) {
-    return rcBlockedKey(rays[rcLayout.directionIndex(point)].depthKey,point);
-}
 float neighborWeight(float3 d,float3 toHit) {
     float cosine=dot(toHit,d)*rsqrt(max(dot(toHit,toHit),1.e-8));
     // Chord length is a stable small-angle approximation in the 0.2 rad cone.

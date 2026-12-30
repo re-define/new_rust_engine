@@ -8,14 +8,6 @@
 // -----------------------------------------------------------------------------
 // 1. Integer-grid 2D hash / value noise / FBM (world-space materials & foliage)
 // -----------------------------------------------------------------------------
-float hash21i(int2 p) {
-    uint2 q = uint2(p) * uint2(1597334677u, 3812015801u);
-    uint n = (q.x ^ q.y) * 1597334677u;
-    n = (n ^ (n >> 16u)) * 0x45d9f3bu;
-    n ^= (n >> 16u);
-    return float(n & 0x00FFFFFFu) * (1.0 / 16777216.0);
-}
-
 float hash21iMixed(uint qx, uint qy) {
     uint n = (qx ^ qy) * 1597334677u;
     n = (n ^ (n >> 16u)) * 0x45d9f3bu;
@@ -85,7 +77,7 @@ float fbm2(float2 p) {
 }
 
 // -----------------------------------------------------------------------------
-// 3. 3D hash, value noise, and finite-difference Curl Noise (VFX & Tessellation)
+// 3. 3D hash, value noise, and analytical Curl Noise (VFX & Tessellation)
 // -----------------------------------------------------------------------------
 float hash31(float3 p) {
     p = frac(p * 0.1031);

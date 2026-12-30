@@ -6,7 +6,7 @@ static const uint DEBUG_VIEW_LIT      = 0u;
 static const uint DEBUG_VIEW_CLUSTERS = 1u;
 static const uint DEBUG_VIEW_CLOD     = 2u;
 static const uint DEBUG_VIEW_VOXELS   = 3u;
-static const uint DEBUG_VIEW_VISBUF   = 4u;
+// Mode 4 = VisBuf (per-primitive/cell hash, handled by default else branch below).
 static const uint DEBUG_VIEW_NORMALS  = 5u;
 static const uint DEBUG_VIEW_ROUGH    = 6u;
 static const uint DEBUG_VIEW_MOTION   = 7u;
@@ -130,7 +130,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     uint vis_id = uint(v64 & 0xFFFFFFFFull);
     uint kind = vis_id >> 30u;
-    uint pass_bit = (vis_id >> 29u) & 1u;
 
     float3 color = float3(0.25, 0.25, 0.25);
 
@@ -163,22 +162,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     } else if (kind == VIS_KIND_BRICK) {
         uint isSoft = (vis_id >> 28u) & 1u;
         uint cellBit = vis_id & 63u;
-        uint4 job;
-        uint brickInCluster;
-        if (isSoft != 0u) {
-            uint softIdx = (vis_id >> 6u) & 0x3FFFFFu;
-            job = (pass_bit == 0u)
-                ? ((uint4*)vf.soft_brick_p1_bda)[softIdx]
-                : ((uint4*)vf.soft_brick_p2_bda)[softIdx];
-            brickInCluster = job.z;
-        } else {
-            uint jobSlot = (vis_id >> 9u) & 0x7FFFFu;
-            uint bIdx = (vis_id >> 6u) & 7u;
-            job = (pass_bit == 0u)
-                ? ((uint4*)vf.vis_brick_p1_bda)[jobSlot]
-                : ((uint4*)vf.vis_brick_p2_bda)[jobSlot];
-            brickInCluster = job.z + bIdx;
-        }
+        uint4 job = loadVisBrick(vf, vis_id);
+        uint brickInCluster = job.z;
         uint64_t pageBda;
         GpuGeomPageHeader hdr;
         GpuMeshlet m;

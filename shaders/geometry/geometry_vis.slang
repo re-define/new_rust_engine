@@ -39,14 +39,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
 
     float3 local_pos = v.pos;
     float3 local_nrm = unpackVertexNormal(v.oct_normal);
-
-    uint4 j;
-    float4 w;
-    if (loadSkinWeights(inst, pc.skin_mats_bda, mesh.skin_verts_bda, vertex_id, j, w)) {
-        float4x4 sm = blendedSkinMatrix(pc.skin_mats_bda, inst.skin_offset, j, w);
-        local_pos = mul(sm, float4(v.pos, 1.0)).xyz;
-        local_nrm = normalize(mul((float3x3)sm, local_nrm));
-    }
+    skinPositionNormal(inst, pc.skin_mats_bda, mesh.skin_verts_bda, vertex_id, local_pos, local_nrm);
 
     // Generic data-driven UV-flow surface displacement (enabled solely by `SHADING_WATER` + `custom_vec1.w > 0`)
     if (uint(round(mat.pbr_params.w)) == SHADING_WATER && mat.custom_vec1.w > 0.0) {

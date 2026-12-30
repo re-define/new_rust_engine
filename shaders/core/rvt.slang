@@ -15,7 +15,6 @@ struct RvtSurfaceSample {
 struct RvtHeightSample {
     float world_height;
     float disp_delta;
-    float cavity_ao;
     bool  valid;
 };
 
@@ -190,6 +189,47 @@ RvtSurfaceSample rvtSampleSurface<let EMIT_FEEDBACK:bool, let COLOR_ONLY:bool = 
     return o;
 }
 
+bool rvtResolveHeightTile<let EMIT_FEEDBACK:bool>(
+    GpuCamera cam,
+    GpuVisFrameDesc vf,
+    float2 world_xz,
+    float2 ddx_xz,
+    float2 ddy_xz,
+    uint2 px,
+    out GpuRvtVolume out_vol,
+    out float2 out_phys_uv,
+    out float out_res_dim,
+    out float out_inv_atlas
+) {
+    out_vol = (GpuRvtVolume)0;
+    out_phys_uv = float2(0.0);
+    out_res_dim = 128.0;
+    out_inv_atlas = 1.0;
+    float2 uv;
+    if (!rvtLookupVolume(cam, false, world_xz, out_vol, uv)) return false;
+
+    float res_f = float(max(out_vol.dims_and_id.x, 128u));
+    float2 sx = ddx_xz * out_vol.world_bounds.z * res_f;
+    float2 sy = ddy_xz * out_vol.world_bounds.z * res_f;
+    float lod = max(0.5 * log2(max(1.0, max(dot(sx, sx), dot(sy, sy)))) - 0.5, 0.0);
+    uint max_mip = max(out_vol.dims_and_id.y, 1u) - 1u;
+    uint req_mip = min(uint(floor(lod)), max_mip);
+
+    uint2 tile;
+    if (!rvtResolvePhysicalUv(out_vol, uv, req_mip, out_phys_uv, out_res_dim, out_inv_atlas, tile)) {
+        return false;
+    }
+
+    if (EMIT_FEEDBACK && vf.svt_feedback_bda != 0) {
+        emitSvtFeedbackKey(
+            out_vol.dims_and_id.w, req_mip, tile.x, tile.y,
+            vf.svt_feedback_bda, cam.feedback_mask,
+            px, cam.screen_and_counts.w, 13u
+        );
+    }
+    return true;
+}
+
 RvtHeightSample rvtSampleHeight<let EMIT_FEEDBACK:bool>(
     GpuCamera cam,
     GpuVisFrameDesc vf,
@@ -200,31 +240,13 @@ RvtHeightSample rvtSampleHeight<let EMIT_FEEDBACK:bool>(
     out float out_blend_height_m
 ) {
     RvtHeightSample o = (RvtHeightSample)0;
-    o.cavity_ao = 1.0;
     out_blend_height_m = 0.0;
     GpuRvtVolume vol;
-    float2 uv;
-    if (!rvtLookupVolume(cam, false, world_xz, vol, uv)) return o;
-
-    float res_f = float(max(vol.dims_and_id.x, 128u));
-    float2 sx = ddx_xz * vol.world_bounds.z * res_f;
-    float2 sy = ddy_xz * vol.world_bounds.z * res_f;
-    float lod = max(0.5 * log2(max(1.0, max(dot(sx, sx), dot(sy, sy)))) - 0.5, 0.0);
-    uint max_mip = max(vol.dims_and_id.y, 1u) - 1u;
-    uint req_mip = min(uint(floor(lod)), max_mip);
-
     float2 phys_uv;
     float res_dim;
     float inv_atlas;
-    uint2 tile;
-    if (!rvtResolvePhysicalUv(vol, uv, req_mip, phys_uv, res_dim, inv_atlas, tile)) return o;
-
-    if (EMIT_FEEDBACK && vf.svt_feedback_bda != 0) {
-        emitSvtFeedbackKey(
-            vol.dims_and_id.w, req_mip, tile.x, tile.y,
-            vf.svt_feedback_bda, cam.feedback_mask,
-            px, cam.screen_and_counts.w, 13u
-        );
+    if (!rvtResolveHeightTile<EMIT_FEEDBACK>(cam, vf, world_xz, ddx_xz, ddy_xz, px, vol, phys_uv, res_dim, inv_atlas)) {
+        return o;
     }
 
     float4 h = gTextures[vol.atlas_slots_flags.z].SampleLevel(
@@ -233,7 +255,6 @@ RvtHeightSample rvtSampleHeight<let EMIT_FEEDBACK:bool>(
     if (h.w < 0.25) return o;
     o.world_height = h.x;
     o.disp_delta = h.y;
-    o.cavity_ao = saturate(h.z);
     o.valid = true;
     out_blend_height_m = vol.height_and_blend.z;
     return o;
@@ -311,48 +332,27 @@ void applyClusterRvtFoliageTrampleUnchecked(GpuCamera cam, float4x4 model_rel, f
     }
 }
 
-// Per-pixel 4-tap finite-difference normal perturbation & cavity AO from paged RVT HeightDisp layer!
-void rvtApplyHeightDetail(
+// Per-pixel 4-tap finite-difference normal perturbation from paged RVT HeightDisp layer, returning cavity AO.
+float rvtApplyHeightDetail(
     GpuCamera cam,
     GpuVisFrameDesc vf,
     float2 world_xz,
     float2 ddx_xz,
     float2 ddy_xz,
     uint2 px,
-    inout float3 wn,
-    out float out_depth,
-    out float out_ao
+    inout float3 wn
 ) {
-    out_depth = 0.0;
-    out_ao = 1.0;
     GpuRvtVolume vol;
-    float2 uv;
-    if (!rvtLookupVolume(cam, false, world_xz, vol, uv)) return;
-
-    float res_f = float(max(vol.dims_and_id.x, 128u));
-    float2 sx = ddx_xz * vol.world_bounds.z * res_f;
-    float2 sy = ddy_xz * vol.world_bounds.z * res_f;
-    float lod = max(0.5 * log2(max(1.0, max(dot(sx, sx), dot(sy, sy)))) - 0.5, 0.0);
-    uint max_mip = max(vol.dims_and_id.y, 1u) - 1u;
-    uint req_mip = min(uint(floor(lod)), max_mip);
-
     float2 phys_uv;
     float res_dim;
     float inv_atlas;
-    uint2 tile;
-    if (!rvtResolvePhysicalUv(vol, uv, req_mip, phys_uv, res_dim, inv_atlas, tile)) return;
-
-    if (vf.svt_feedback_bda != 0) {
-        emitSvtFeedbackKey(
-            vol.dims_and_id.w, req_mip, tile.x, tile.y,
-            vf.svt_feedback_bda, cam.feedback_mask,
-            px, cam.screen_and_counts.w, 13u
-        );
+    if (!rvtResolveHeightTile<true>(cam, vf, world_xz, ddx_xz, ddy_xz, px, vol, phys_uv, res_dim, inv_atlas)) {
+        return 1.0;
     }
 
     uint slot = vol.atlas_slots_flags.z;
     float4 c = gTextures[slot].SampleLevel(gSamplers[3], phys_uv, 0);
-    if (c.w < 0.25) return;
+    if (c.w < 0.25) return 1.0;
 
     float step_uv = 1.5 * inv_atlas;
     float2 tile_min, tile_max;
@@ -372,6 +372,5 @@ void rvtApplyHeightDetail(
     if (abs(dhdx) + abs(dhdz) > 1e-4) {
         wn = normalize(wn + float3(-dhdx * 1.45, 0.0, -dhdz * 1.45));
     }
-    out_depth = c.y;
-    out_ao = saturate(c.z);
+    return saturate(c.z);
 }

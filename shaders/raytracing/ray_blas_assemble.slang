@@ -106,12 +106,8 @@ void cs_blas_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         s_out_idx = 0xFFFFFFFFu;
         s_ref_base = 0u;
         uint wcnt = max(job.write_count, 1u);
-        if (total == 0u) {
-            uint64_t* tbl = (uint64_t*)pc_sel.asset_blas_table_bda;
-            for (uint w = 0u; w < wcnt; ++w) {
-                tbl[job.asset_slot + w] = 0ull;
-            }
-        } else {
+        bool reserved = false;
+        if (total > 0u) {
             uint* counters = (uint*)pc_sel.counters_bda;
             uint ref_base;
             InterlockedAdd(counters[1], total, ref_base);
@@ -127,12 +123,14 @@ void cs_blas_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 ((NvClusterBottomInfo*)pc_sel.blas_infos_bda)[out_idx] = b;
                 ((uint*)pc_sel.blas_slots_bda)[out_idx] =
                     (job.asset_slot & 0x0FFFFFFFu) | ((wcnt & 0xFu) << 28u);
-            } else {
-                // Zero stale BLAS slots on cluster-ref overflow so PTLAS never points to retired memory.
-                uint64_t* tbl = (uint64_t*)pc_sel.asset_blas_table_bda;
-                for (uint w = 0u; w < wcnt; ++w) {
-                    tbl[job.asset_slot + w] = 0ull;
-                }
+                reserved = true;
+            }
+        }
+        if (!reserved) {
+            // Zero stale BLAS slots when empty or on cluster-ref overflow so PTLAS never points to retired memory.
+            uint64_t* tbl = (uint64_t*)pc_sel.asset_blas_table_bda;
+            for (uint w = 0u; w < wcnt; ++w) {
+                tbl[job.asset_slot + w] = 0ull;
             }
         }
     }

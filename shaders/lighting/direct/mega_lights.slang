@@ -15,22 +15,6 @@ bool anyArea(GpuLight light) {
     return light.shape_params.x>0 || (kind==5 && light.shape_params.y>0);
 }
 
-// An inexpensive bound rejects sources before evaluating the complete
-// split BRDF. Radii and intensities here are in metres and candela.
-bool lightInRange(GpuLight light,DirectReceiver s,float exposure) {
-    if(!reaches(light,s))return false;
-    uint kind=uint(light.dir_and_type.w+0.5);
-    float3 d=localLightVector(light,kind,s.p);
-    float d2=max(0.01,dot(d,d));
-    float power=lightLuma(light.color_and_power.rgb)*light.color_and_power.w;
-    if(kind==3u)power*=light.shape_params.x*light.shape_params.y;
-    if(kind==4u)power*=3.14159265*light.shape_params.x*light.shape_params.x;
-    float estimate=power*lightRangeWindow(d2,light.pos_and_range.w)/(3.14159265*d2);
-    float a2=max(s.rough*s.rough,0.01);
-    float responseBound=max(max(s.albedo.r,max(s.albedo.g,s.albedo.b)),0.25/a2);
-    return estimate*exposure*responseBound>=MEGA_QUALITY.minSampleWeight;
-}
-
 struct LightHistory {
     uint previousIndex;
     float powerRatio;
@@ -270,7 +254,7 @@ void resolveSelected(GpuCamera cam,DirectReceiver s,LightPacket packet,uint2 pac
                     // Only run the deterministic 4-point threshold fade when luminance is near the culling floor.
                     float mask=(sampleY>MEGA_QUALITY.minSampleWeight*16.0)
                         ?1.0
-                        :MEGA_QUALITY.falloff(lightLuma(combined(localImportanceResponse(l,s)))*exposure);
+                        :MEGA_QUALITY.falloff(lightLuma(combined(localResponse(l,s)))*exposure);
                     addResponse(sum.noisy,tubeSum,mask);
                 }
             }

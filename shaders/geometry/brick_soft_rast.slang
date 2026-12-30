@@ -99,76 +99,154 @@ void traceQueuedBatch32(
     uint flat_px = pixel.y * scr_w + pixel.x;
 
     BrickTraceParams bp = sBrick[b_lane];
-    uint3 lo_u = (uint3(bp.bounds_packed) >> uint3(0u, 2u, 4u)) & 3u;
-    uint3 hi_u = ((uint3(bp.bounds_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
-    int3 lo = int3(lo_u);
-    int3 hi = int3(hi_u);
-
     float3 origin = bp.origin;
     float3 dir = normalize(bp.ray_center + float(pixel.x) * bp.ray_x + float(pixel.y) * bp.ray_y);
-    float3 inv_d = float3(0.0);
-    bool miss = false;
-    [unroll]
-    for (int a = 0; a < 3; ++a) {
-        if (abs(dir[a]) < 1e-8 && (origin[a] < float(lo[a]) || origin[a] >= float(hi[a]))) {
-            miss = true;
-        }
-        inv_d[a] = (dir[a] < 0.0 ? -1.0 : 1.0) / max(abs(dir[a]), 1e-8);
-    }
-    if (miss) return;
-
-    float3 t0 = (float3(lo) - origin) * inv_d;
-    float3 t1 = (float3(hi) - origin) * inv_d;
-    float3 enter = min(t0, t1);
-    float3 leave = max(t0, t1);
-    [unroll]
-    for (int a = 0; a < 3; ++a) {
-        if (abs(dir[a]) < 1e-8) {
-            enter[a] = -1e30;
-            leave[a] = 1e30;
-        }
-    }
-    int axis = minAxis3(-enter);
-    // Official UE `NaniteRasterizer.usf:1268` (`Ray.Time += float2(Bias, -Bias)`): 0.04 voxel-unit grazing inset!
-    float t = max(enter[axis] + 0.04, 0.0);
-    float t_end = min(leave.x, min(leave.y, leave.z)) - 0.04;
-    if (t_end <= t) return;
-
-    int3 step_dir = int3(sign(dir));
-    int3 cell = clamp(int3(floor(origin + dir * t)), lo, hi - 1);
-    float3 next_t = (float3(cell) + select(step_dir > int3(0, 0, 0), float3(1.0), float3(0.0)) - origin) * inv_d;
-    [unroll]
-    for (int a = 0; a < 3; ++a) {
-        if (abs(dir[a]) < 1e-8) next_t[a] = 1e30;
-    }
-
     uint64_t rev64 = uint64_t(bp.rev_occ_lo) | (uint64_t(bp.rev_occ_hi) << 32ull);
 
-    for (int step_i = 0; step_i < 12; ++step_i) {
-        uint bit = uint(cell.x + 4 * cell.y + 16 * cell.z);
-        int exit_axis = minAxis3(next_t);
-        float exit_t = next_t[exit_axis];
-        // Official UE `ReverseBrickBits` 1-shift sign test (solid CoverageHeap micro-voxel)
-        if (int64_t(rev64 << bit) < 0ll && exit_t >= t) {
-            // Official UE `NaniteRasterizer.usf:1294` midpoint voxel depth!
-            float mid_t = 0.5 * (t + min(exit_t, t_end));
-            float4 hit_grid = float4(origin + dir * mid_t, 1.0);
-            float hit_w = dot(bp.w_row, hit_grid);
-            if (hit_w > 0.05) {
-                float hit_depth = dot(bp.depth_row, hit_grid) / hit_w;
-                if (hit_depth > 0.0 && hit_depth <= 1.0) {
-                    writeBrickHit(pc.camera_bda, vis64, flat_px, (uint4*)pc.soft_bricks_bda,
-                                  hit_depth, bp.vis_base | (bit & 63u));
+    uint hit_bit;
+    float mid_t;
+    if (!traceVoxelBrickDda<true>(origin, dir, bp.bounds_packed, rev64, hit_bit, mid_t)) return;
+
+    float4 hit_grid = float4(origin + dir * mid_t, 1.0);
+    float hit_w = dot(bp.w_row, hit_grid);
+    if (hit_w > 0.05) {
+        float hit_depth = dot(bp.depth_row, hit_grid) / hit_w;
+        if (hit_depth > 0.0 && hit_depth <= 1.0) {
+            writeBrickHit(pc.camera_bda, vis64, flat_px, (uint4*)pc.soft_bricks_bda,
+                          hit_depth, bp.vis_base | (hit_bit & 63u));
+        }
+    }
+}
+
+// Per-brick projection, fast Early-Z pre-cull on tiny <= 4 px bricks (before `invert3x3`),
+// and LDS ray-basis setup for one lane in the current 32-brick half.
+uint prepareBrickTile(
+    GpuCamera cam,
+    uint lane,
+    uint idx,
+    uint scr_w,
+    uint scr_h,
+    float2 screen_sz,
+    float3 inv0,
+    float3 inv1,
+    float3 inv3,
+    float2 step_ndc,
+    uint64_t* vis64,
+    inout uint local_early_z_rej,
+    out uint4 out_rect
+) {
+    uint num_pixels = 0u;
+    uint packed_min = 0u;
+    uint packed_rw = 1u | (32768u << 16u);
+    float nearest_z = 0.0;
+
+    uint4 job = ((uint4*)pc.soft_bricks_bda)[idx];
+    uint inst_idx = job.x;
+    uint meshlet_idx = job.y;
+    uint brick_local = job.z;
+
+    GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
+    uint coverage = hlodMask(inst);
+    uint64_t page_bda;
+    GpuGeomPageHeader hdr;
+    GpuMeshlet m;
+    fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
+
+    if (brick_local < meshletVertexCount(m)) {
+        GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + brick_local];
+
+        float4x4 model;
+        float4x4 grid_to_world = brickGridToWorld(cam, inst, pc.skin_mats_bda, job.w, br, model);
+        float4x4 clip = mul(cam.view_proj, grid_to_world);
+
+        uint b_packed = brickBoundsPacked(br);
+        uint3 lo_u = (uint3(b_packed) >> uint3(0u, 2u, 4u)) & 3u;
+        uint3 hi_u = ((uint3(b_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
+
+        float2 px_lo = screen_sz;
+        float2 px_hi = float2(0.0, 0.0);
+        bool behind = true;
+        // 1 matmul + 7 additions for the 8 brick AABB corners (replaces 8 full mat4 muls!).
+        float3 lo_f = float3(lo_u);
+        float3 span_f = float3(hi_u - lo_u);
+        float4 c000 = mul(clip, float4(lo_f, 1.0));
+        float4 dx_c = float4(clip[0][0], clip[1][0], clip[2][0], clip[3][0]) * span_f.x;
+        float4 dy_c = float4(clip[0][1], clip[1][1], clip[2][1], clip[3][1]) * span_f.y;
+        float4 dz_c = float4(clip[0][2], clip[1][2], clip[2][2], clip[3][2]) * span_f.z;
+        [unroll]
+        for (uint k = 0u; k < 8u; ++k) {
+            float4 c = c000
+                + ((k & 1u) != 0u ? dx_c : float4(0.0))
+                + ((k & 2u) != 0u ? dy_c : float4(0.0))
+                + ((k & 4u) != 0u ? dz_c : float4(0.0));
+            if (c.w > 0.05) {
+                behind = false;
+                float inv_w = rcp(c.w);
+                float2 px = (c.xy * (0.5 * inv_w) + 0.5) * screen_sz;
+                px_lo = min(px_lo, px);
+                px_hi = max(px_hi, px);
+                nearest_z = max(nearest_z, saturate(c.z * inv_w));
+            }
+        }
+
+        if (!behind && nearest_z > 0.0) {
+            // Official UE 5.7 `NaniteRasterizer.usf:1646-1647` exact pixel-center brick bounds
+            // (pixel `i` casts its ray at center `i + 0.5`, eliminating the 1-px wasted apron!).
+            int x0 = max(int(floor(px_lo.x + 0.5)), 0);
+            int y0 = max(int(floor(px_lo.y + 0.5)), 0);
+            int x1 = min(int(floor(px_hi.x - 0.5)), int(scr_w) - 1);
+            int y1 = min(int(floor(px_hi.y - 0.5)), int(scr_h) - 1);
+            if (x1 >= x0 && y1 >= y0) {
+                // Official UE `BRICK_TRACE_APPROXIMATE_DIVIDE` cap (`MinPixels + 30` -> `rw, rh <= 31`)
+                x1 = min(x1, x0 + 30);
+                y1 = min(y1, y0 + 30);
+                uint rw = uint(x1 - x0 + 1);
+                uint rh = uint(y1 - y0 + 1);
+                uint np = rw * rh;
+
+                // Fast Early-Z pre-cull for tiny <= 4 px distant bricks BEFORE computing `invert3x3`!
+                bool any_vis = true;
+                if (np <= 4u) {
+                    uint64_t nkey = uint64_t(asuint(nearest_z)) << 32ull;
+                    any_vis = false;
+                    for (int py = y0; py <= y1 && !any_vis; ++py) {
+                        for (int px = x0; px <= x1; ++px) {
+                            if (vis64[uint(py) * scr_w + uint(px)] < nkey) {
+                                any_vis = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!any_vis) {
+                        local_early_z_rej += np;
+                    }
+                }
+
+                if (any_vis) {
+                    num_pixels = np;
+                    uint inv_rw = (32768u + rw - 1u) / rw;
+                    packed_rw = rw | (inv_rw << 16u);
+                    packed_min = uint(x0) | (uint(y0) << 16u);
+
+                    BrickTraceParams bp;
+                    buildBrickScreenRays(
+                        model, br.origin_size, inv0, inv1, inv3, step_ndc,
+                        bp.origin, bp.ray_x, bp.ray_y, bp.ray_center
+                    );
+                    bp.bounds_packed = b_packed;
+                    bp.rev_occ_lo    = br.rev_occ_lo;
+                    bp.rev_occ_hi    = br.rev_occ_hi;
+                    bp.vis_base      = packVisBrick(pc.pass_bit, 1u, idx >> 3u, idx & 7u, 0u);
+                    bp.depth_row     = clip[2];
+                    bp.w_row         = clip[3];
+                    sBrick[lane]     = bp;
                 }
             }
-            break;
         }
-        if (exit_t >= t_end) break;
-        cell[exit_axis] += step_dir[exit_axis];
-        if (cell[exit_axis] < lo[exit_axis] || cell[exit_axis] >= hi[exit_axis]) break;
-        next_t[exit_axis] += abs(inv_d[exit_axis]);
-        t = exit_t;
     }
+
+    out_rect = uint4(packed_min, packed_rw, asuint(nearest_z), coverage);
+    return num_pixels;
 }
 
 [shader("compute")]
@@ -186,9 +264,9 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float2 screen_sz = float2(scr_w, scr_h);
     uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
 
-    float4 inv0 = float4(cam.inv_view_proj[0][0], cam.inv_view_proj[1][0], cam.inv_view_proj[2][0], cam.inv_view_proj[3][0]);
-    float4 inv1 = float4(cam.inv_view_proj[0][1], cam.inv_view_proj[1][1], cam.inv_view_proj[2][1], cam.inv_view_proj[3][1]);
-    float4 inv3 = float4(cam.inv_view_proj[0][3], cam.inv_view_proj[1][3], cam.inv_view_proj[2][3], cam.inv_view_proj[3][3]);
+    float3 inv0 = float3(cam.inv_view_proj[0][0], cam.inv_view_proj[1][0], cam.inv_view_proj[2][0]);
+    float3 inv1 = float3(cam.inv_view_proj[0][1], cam.inv_view_proj[1][1], cam.inv_view_proj[2][1]);
+    float3 inv3 = float3(cam.inv_view_proj[0][3], cam.inv_view_proj[1][3], cam.inv_view_proj[2][3]);
     float2 step_ndc = 2.0 / screen_sz;
 
     uint local_early_z_rej = 0u;
@@ -201,132 +279,15 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         uint idx = batch_base + lane;
 
         uint num_pixels = 0u;
-        uint packed_min = 0u;
-        uint coverage = 0u;
-        uint packed_rw = 1u | (32768u << 16u);
-        float nearest_z = 0.0;
-
-        // 1. Per-Brick Projection + Fast Early-Z Pre-Cull on Tiny <= 4 px Bricks (skips `invert3x3`!)
+        uint4 brick_rect = uint4(0u, 1u | (32768u << 16u), 0u, 0u);
         if (idx < total) {
-            uint4 job = ((uint4*)pc.soft_bricks_bda)[idx];
-            uint inst_idx = job.x;
-            uint meshlet_idx = job.y;
-            uint brick_local = job.z;
-
-            GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
-            coverage = hlodMask(inst);
-            uint64_t page_bda;
-            GpuGeomPageHeader hdr;
-            GpuMeshlet m;
-            fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
-
-            if (brick_local < meshletVertexCount(m)) {
-                GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + brick_local];
-
-                float4x4 model;
-                float4x4 grid_to_world = brickGridToWorld(cam, inst, pc.skin_mats_bda, job.w, br, model);
-                float s = br.origin_size.w;
-                float4x4 clip = mul(cam.view_proj, grid_to_world);
-
-                uint b_packed = brickBoundsPacked(br);
-                uint3 lo_u = (uint3(b_packed) >> uint3(0u, 2u, 4u)) & 3u;
-                uint3 hi_u = ((uint3(b_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
-
-                float2 px_lo = screen_sz;
-                float2 px_hi = float2(0.0, 0.0);
-                bool behind = true;
-                // 1 matmul + 7 additions for the 8 brick AABB corners (replaces 8 full mat4 muls!).
-                float3 lo_f = float3(lo_u);
-                float3 span_f = float3(hi_u - lo_u);
-                float4 c000 = mul(clip, float4(lo_f, 1.0));
-                float4 dx_c = float4(clip[0][0], clip[1][0], clip[2][0], clip[3][0]) * span_f.x;
-                float4 dy_c = float4(clip[0][1], clip[1][1], clip[2][1], clip[3][1]) * span_f.y;
-                float4 dz_c = float4(clip[0][2], clip[1][2], clip[2][2], clip[3][2]) * span_f.z;
-                [unroll]
-                for (uint k = 0u; k < 8u; ++k) {
-                    float4 c = c000
-                        + ((k & 1u) != 0u ? dx_c : float4(0.0))
-                        + ((k & 2u) != 0u ? dy_c : float4(0.0))
-                        + ((k & 4u) != 0u ? dz_c : float4(0.0));
-                    if (c.w > 0.05) {
-                        behind = false;
-                        float inv_w = rcp(c.w);
-                        float2 px = (c.xy * (0.5 * inv_w) + 0.5) * screen_sz;
-                        px_lo = min(px_lo, px);
-                        px_hi = max(px_hi, px);
-                        nearest_z = max(nearest_z, saturate(c.z * inv_w));
-                    }
-                }
-
-                if (!behind && nearest_z > 0.0) {
-                    // Official UE 5.7 `NaniteRasterizer.usf:1646-1647` exact pixel-center brick bounds
-                    // (pixel `i` casts its ray at center `i + 0.5`, eliminating the 1-px wasted apron!).
-                    int x0 = max(int(floor(px_lo.x + 0.5)), 0);
-                    int y0 = max(int(floor(px_lo.y + 0.5)), 0);
-                    int x1 = min(int(floor(px_hi.x - 0.5)), int(scr_w) - 1);
-                    int y1 = min(int(floor(px_hi.y - 0.5)), int(scr_h) - 1);
-                    if (x1 >= x0 && y1 >= y0) {
-                        // Official UE `BRICK_TRACE_APPROXIMATE_DIVIDE` cap (`MinPixels + 30` -> `rw, rh <= 31`)
-                        x1 = min(x1, x0 + 30);
-                        y1 = min(y1, y0 + 30);
-                        uint rw = uint(x1 - x0 + 1);
-                        uint rh = uint(y1 - y0 + 1);
-                        uint np = rw * rh;
-
-                        // Fast Early-Z pre-cull for tiny <= 4 px distant bricks BEFORE computing `invert3x3`!
-                        bool any_vis = true;
-                        if (np <= 4u) {
-                            uint64_t nkey = uint64_t(asuint(nearest_z)) << 32ull;
-                            any_vis = false;
-                            for (int py = y0; py <= y1 && !any_vis; ++py) {
-                                for (int px = x0; px <= x1; ++px) {
-                                    if (vis64[uint(py) * scr_w + uint(px)] < nkey) {
-                                        any_vis = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (!any_vis) {
-                                local_early_z_rej += np;
-                            }
-                        }
-
-                        if (any_vis) {
-                            num_pixels = np;
-                            uint inv_rw = (32768u + rw - 1u) / rw;
-                            packed_rw = rw | (inv_rw << 16u);
-                            packed_min = uint(x0) | (uint(y0) << 16u);
-
-                            float3x3 m3 = float3x3(
-                                model[0][0], model[0][1], model[0][2],
-                                model[1][0], model[1][1], model[1][2],
-                                model[2][0], model[2][1], model[2][2]
-                            );
-                            float3x3 to_local = invert3x3(m3);
-                            float3 m_trans = float3(model[0][3], model[1][3], model[2][3]);
-                            float3 rx = mul(to_local, inv0.xyz) / s;
-                            float3 ry = mul(to_local, inv1.xyz) / s;
-                            float3 rc = mul(to_local, inv3.xyz) / s;
-
-                            BrickTraceParams bp;
-                            bp.origin        = (mul(to_local, -m_trans) - br.origin_size.xyz) / s;
-                            bp.bounds_packed = b_packed;
-                            bp.ray_x         = rx * step_ndc.x;
-                            bp.rev_occ_lo    = br.rev_occ_lo;
-                            bp.ray_y         = ry * step_ndc.y;
-                            bp.rev_occ_hi    = br.rev_occ_hi;
-                            bp.ray_center    = rc + rx * (0.5 * step_ndc.x - 1.0) + ry * (0.5 * step_ndc.y - 1.0);
-                            bp.vis_base      = packVisBrick(pc.pass_bit, 1u, idx >> 3u, idx & 7u, 0u);
-                            bp.depth_row     = clip[2];
-                            bp.w_row         = clip[3];
-                            sBrick[lane]     = bp;
-                        }
-                    }
-                }
-            }
+            num_pixels = prepareBrickTile(
+                cam, lane, idx, scr_w, scr_h, screen_sz,
+                inv0, inv1, inv3, step_ndc, vis64,
+                local_early_z_rej, brick_rect
+            );
         }
-
-        sBrickRect[lane] = uint4(packed_min, packed_rw, asuint(nearest_z), coverage);
+        sBrickRect[lane] = brick_rect;
 
         // 2. Workgroup-Uniform Prefix Sum over Surviving Brick Pixel Counts!
         uint pixel_start = 0u;

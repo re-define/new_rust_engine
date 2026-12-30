@@ -61,13 +61,7 @@ void cs_main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
                     if (shouldTrace && reconstructWorldPosFromVis64(cam, pc.vis64, px, size, p)) {
                         float radius = cam.shadow_direction_radius.w;
                         uint seed = mixBits(px.x + size.x * px.y) ^ cam.screen_and_counts.w;
-                        float3 sunT = normalize(cross(sun, abs(sun.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0)));
-                        float3 sunB = cross(sun, sunT);
-                        float u0 = unitSample(seed);
-                        float u1 = unitSample(seed ^ 0x2858a12du);
-                        float phi = 6.2831853 * u0;
-                        float r = sqrt(u1);
-                        dir = normalize(sun + radius * (r * (sunT * cos(phi) + sunB * sin(phi))));
+                        dir = normalize(sun + radius * sampleDisk(sun, seed));
                         ray_orig = offsetSurface(p, n, dir);
                         // Skip 240 B `GpuMaterial` + `surface_buf` fetch on scenes without Nanite displacement!
                         if ((pc.flags & 1u) != 0u) {

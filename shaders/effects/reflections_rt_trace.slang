@@ -132,16 +132,7 @@ void traceCompacted<let reuse:bool>(uint3 id) {
                 reflPendingHits()[appendJob64((uint*)pc.hits)] = pending;
                 return;
             }
-            float weight = lerp(1.0, farWeight, smoothstep(0.5 * nearRange, nearRange, ray.t));
-            float wBlend = fraction * (1 - hit.confidence) * weight
-                * (1 - smoothstep(0.75 * extent, extent, ray.t));
-            float total = wBlend + hit.confidence;
-            if (wBlend > hit.confidence) {
-                hit.source = onScreen ? 2 : 3;
-                hit.distance = ray.t;
-            }
-            hit.light = lerp(hit.light, value, wBlend / max(total, 1e-6));
-            hit.confidence = total;
+            blendReflHit(hit, value, ray.t, fraction, extent, farWeight, onScreen ? 2u : 3u);
         }
     }
 

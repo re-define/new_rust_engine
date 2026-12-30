@@ -43,7 +43,6 @@ bool screenRay(GpuCamera cam,float3 origin,float3 dir,float extent,out Surface s
     float unusedFree;
     return screenRay(cam,origin,dir,extent,s,light,unusedFree);
 }
-#endif
 
 #ifdef USE_RAY_QUERY
 bool decodeHit(GpuCamera cam,RayHit hit,float3 origin,float3 dir,
@@ -67,4 +66,5 @@ bool decodeHit(GpuCamera cam,RayHit hit,float3 origin,float3 dir,
     s.revision=((GpuMaterial*)cam.cull_materials_bda)[surface.material].revision;
     return true;
 }
+#endif
 #endif

@@ -179,14 +179,7 @@ TubeSample sampleTube(TubeDistribution dist, float2 uv) {
 
 #ifdef LIGHT_VISIBILITY_INCLUDED
 VisibilityQuery tubeVisibilityQuery(TubeSample ts, float radius, float3 p, float3 n) {
-    VisibilityQuery q;
-    float3 d = ts.surfacePt;
-    q.origin = p + n * (dot(n, d) >= 0.0 ? 0.001 : -0.001);
-    float dist = length(d);
-    q.distance = dist;
-    q.direction = d / max(dist, 1e-6);
-    q.cone = radius / max(dist, 0.001);
-    return q;
+    return makeVisibilityQuery(p, n, ts.surfacePt, radius);
 }
 #endif
 #endif

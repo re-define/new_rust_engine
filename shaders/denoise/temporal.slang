@@ -12,15 +12,15 @@ struct TemporalPush {
 
 struct Receiver {
     float3 p,n;
-    float depth,roughness;
+    float depth;
     float4 motion;
     uint lighting;
 };
 bool receiverShadow(uint2 px, float depth, out Receiver s) {
     s = (Receiver)0;
-    float a;
+    float rough, a;
     bool sggx;
-    if (!unpackGbufNormal(gTextures[pc.normal].Load(int3(px, 0)), s.n, s.roughness, sggx, a)) return false;
+    if (!unpackGbufNormal(gTextures[pc.normal].Load(int3(px, 0)), s.n, rough, sggx, a)) return false;
     s.depth = depth;
     s.motion = gTextures[pc.motion].Load(int3(px, 0));
     return s.motion.w > 0;
@@ -29,9 +29,9 @@ bool receiver(GpuCamera cam, uint2 px, out Receiver s) {
     s = (Receiver)0;
     uint64_t v64 = ((uint64_t*)pc.vis)[px.y * cam.screen_and_counts.x + px.x];
     if (v64 == 0ull) return false;
-    float a;
+    float rough, a;
     bool sggx;
-    if (!unpackGbufNormal(gTextures[pc.normal].Load(int3(px, 0)), s.n, s.roughness, sggx, a)) return false;
+    if (!unpackGbufNormal(gTextures[pc.normal].Load(int3(px, 0)), s.n, rough, sggx, a)) return false;
     float rev_z = asfloat(uint(v64 >> 32ull));
     s.depth = cam.cull_limits.w / max(rev_z, 1e-7);
     float2 uv = (float2(px) + 0.5) / float2(cam.screen_and_counts.xy);

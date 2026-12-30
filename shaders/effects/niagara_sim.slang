@@ -47,6 +47,25 @@ float3 sampleConeDir(float3 axis, float maxAngle, inout uint s) {
     return normalize(u * (cos(phi) * sinTheta) + v * (sin(phi) * sinTheta) + w * cosTheta);
 }
 
+void resetVfxFrameIndirect(VfxStateHeader* hdr) {
+    hdr->draw_alpha.vertex_count = 6u;
+    hdr->draw_alpha.instance_count = 0u;
+    hdr->draw_alpha.first_vertex = 0u;
+    hdr->draw_alpha.first_instance = 0u;
+    hdr->draw_additive.vertex_count = 6u;
+    hdr->draw_additive.instance_count = 0u;
+    hdr->draw_additive.first_vertex = 0u;
+    hdr->draw_additive.first_instance = 0u;
+    hdr->alpha_scatter_dispatch[0] = 0u;
+    hdr->alpha_scatter_dispatch[1] = 1u;
+    hdr->alpha_scatter_dispatch[2] = 1u;
+    hdr->alpha_scatter_dispatch[3] = 0u;
+    hdr->sim_dispatch[0] = 0u;
+    hdr->sim_dispatch[1] = 1u;
+    hdr->sim_dispatch[2] = 1u;
+    hdr->sim_dispatch[3] = 0u;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_reset(uint3 id : SV_DispatchThreadID) {
@@ -56,22 +75,7 @@ void cs_reset(uint3 id : SV_DispatchThreadID) {
         hdr->alive_in_count = 0u;
         hdr->alive_out_count = 0u;
         hdr->pad0 = 0u;
-        hdr->draw_alpha.vertex_count = 6u;
-        hdr->draw_alpha.instance_count = 0u;
-        hdr->draw_alpha.first_vertex = 0u;
-        hdr->draw_alpha.first_instance = 0u;
-        hdr->draw_additive.vertex_count = 6u;
-        hdr->draw_additive.instance_count = 0u;
-        hdr->draw_additive.first_vertex = 0u;
-        hdr->draw_additive.first_instance = 0u;
-        hdr->alpha_scatter_dispatch[0] = 0u;
-        hdr->alpha_scatter_dispatch[1] = 1u;
-        hdr->alpha_scatter_dispatch[2] = 1u;
-        hdr->alpha_scatter_dispatch[3] = 0u;
-        hdr->sim_dispatch[0] = 0u;
-        hdr->sim_dispatch[1] = 1u;
-        hdr->sim_dispatch[2] = 1u;
-        hdr->sim_dispatch[3] = 0u;
+        resetVfxFrameIndirect(hdr);
     }
     if (id.x < VFX_PERSISTENT_EMITTERS) {
         GpuVfxEmitterDesc zeroEm = (GpuVfxEmitterDesc)0;
@@ -93,22 +97,7 @@ void cs_clear_indirect(uint tid : SV_GroupIndex) {
         VfxStateHeader* hdr = (VfxStateHeader*)pc.state_bda;
         hdr->alive_in_count = min(hdr->alive_out_count, VFX_MAX_PARTICLES);
         hdr->alive_out_count = 0u;
-        hdr->draw_alpha.vertex_count = 6u;
-        hdr->draw_alpha.instance_count = 0u;
-        hdr->draw_alpha.first_vertex = 0u;
-        hdr->draw_alpha.first_instance = 0u;
-        hdr->draw_additive.vertex_count = 6u;
-        hdr->draw_additive.instance_count = 0u;
-        hdr->draw_additive.first_vertex = 0u;
-        hdr->draw_additive.first_instance = 0u;
-        hdr->alpha_scatter_dispatch[0] = 0u;
-        hdr->alpha_scatter_dispatch[1] = 1u;
-        hdr->alpha_scatter_dispatch[2] = 1u;
-        hdr->alpha_scatter_dispatch[3] = 0u;
-        hdr->sim_dispatch[0] = 0u;
-        hdr->sim_dispatch[1] = 1u;
-        hdr->sim_dispatch[2] = 1u;
-        hdr->sim_dispatch[3] = 0u;
+        resetVfxFrameIndirect(hdr);
     }
 
     VfxAlphaBuckets* buckets = (VfxAlphaBuckets*)pc.alpha_buckets_bda;

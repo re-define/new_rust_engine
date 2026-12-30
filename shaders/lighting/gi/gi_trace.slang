@@ -138,7 +138,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
     if(cached) {
         float3 outgoing=screen?direct+target.diffuse*unpackRadiance(l.incoming)
                               :unpackRadiance(l.outgoing);
-        incrementCounter(viewFeedback(cam),FB_GI_REUSE);
+        incrementCounter(feedback,FB_GI_REUSE);
         return outgoing;
     }
     // Atomic compaction can reorder workgroups. Use the packed probe,

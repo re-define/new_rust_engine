@@ -86,11 +86,6 @@ LightResponse localImportanceResponseKnownVec(GpuLight l, uint ltype, float3 toL
     return evalLocalLightKnownVec(l, ltype, toL, dist2, s.p, s.n, s.v, s.reflection, s.albedo, s.metal, s.rough, s.shading, s.alpha, s.layers);
 }
 
-LightResponse localImportanceResponse(GpuLight l, DirectReceiver s) {
-    if (isTubeLight(l)) return evalTubeQuad(l, s, 4u);
-    return evalLocalLight(l, s.p, s.n, s.v, s.reflection, s.albedo, s.metal, s.rough, s.shading, s.alpha, s.layers);
-}
-
 LightResponse localResponse(GpuLight l, DirectReceiver s) {
     if (isTubeLight(l)) return evalTubeQuad(l, s, 4u);
     return evalLocalLight(l, s.p, s.n, s.v, s.reflection, s.albedo, s.metal, s.rough, s.shading, s.alpha, s.layers);

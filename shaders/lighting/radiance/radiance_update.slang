@@ -219,6 +219,14 @@ void cs_compact(uint3 id:SV_DispatchThreadID) {
 }
 
 #ifndef IRRADIANCE_FIELD
+void addBrdfFixed(uint* dst,int3 a,int3 b,int3 c,uint w) {
+    [unroll]for(uint j=0;j<3;j++) {
+        InterlockedAdd(dst[j],asuint(a[j]));
+        InterlockedAdd(dst[j+3],asuint(b[j]));
+        InterlockedAdd(dst[j+6],asuint(c[j]));
+    }
+    InterlockedAdd(dst[9],w);
+}
 // Scatter normalized three-band transfer into the eight scheduled
 // neighbors. Fixed-point sums are invariant to append order. The scale
 // includes a worst case in which every seed maps to the same world cell.
@@ -248,21 +256,9 @@ void cs_scatter(uint3 id:SV_DispatchThreadID) {
             int3 sb=WaveActiveSum(b);
             int3 sc=WaveActiveSum(c);
             uint sw=WaveActiveSum(uint(scale));
-            if(WaveIsFirstLane()) {
-                [unroll]for(uint j=0;j<3;j++) {
-                    InterlockedAdd(dst[j],asuint(sa[j]));
-                    InterlockedAdd(dst[j+3],asuint(sb[j]));
-                    InterlockedAdd(dst[j+6],asuint(sc[j]));
-                }
-                InterlockedAdd(dst[9],sw);
-            }
+            if(WaveIsFirstLane())addBrdfFixed(dst,sa,sb,sc,sw);
         } else {
-            [unroll]for(uint j=0;j<3;j++) {
-                InterlockedAdd(dst[j],asuint(a[j]));
-                InterlockedAdd(dst[j+3],asuint(b[j]));
-                InterlockedAdd(dst[j+6],asuint(c[j]));
-            }
-            InterlockedAdd(dst[9],uint(scale));
+            addBrdfFixed(dst,a,b,c,uint(scale));
         }
     }
 }

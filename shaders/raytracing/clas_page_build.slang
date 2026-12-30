@@ -129,6 +129,37 @@ void packClusterTrianglesToU8(uint* src_tris, uint* dst_words, uint tri_off, uin
     }
 }
 
+bool reserveClasScratch(
+    GpuMeshlet m,
+    uint max_vc,
+    uint max_tc,
+    out uint out_idx,
+    out uint idx_off,
+    out uint vc,
+    out uint tc
+) {
+    out_idx = 0xFFFFFFFFu;
+    idx_off = 0u;
+    vc = meshletVertexCount(m);
+    tc = meshletTriangleCount(m);
+    if ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) != 0u || vc == 0u || tc == 0u || vc > max_vc || tc > max_tc) {
+        return false;
+    }
+    uint quads = (tc + 3u) >> 2u;
+    uint bytes = quads * 12u;
+    uint* counters = (uint*)pc_prep.counters_bda;
+    InterlockedAdd(counters[1], bytes, idx_off);
+    if (idx_off + bytes > pc_prep.max_scratch_idx_bytes) {
+        return false;
+    }
+    InterlockedAdd(counters[0], 1u, out_idx);
+    s_out_idx = out_idx;
+    s_idx_off = idx_off;
+    s_tri_cnt = tc;
+    s_tri_off = meshletTriangleOffset(m);
+    return true;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_clas_prepare(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
@@ -146,38 +177,23 @@ void cs_clas_prepare(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         s_tri_off = 0u;
         if (local_c < hdr.cluster_count && hdr.vertices_off != 0u && hdr.triangles_off != 0u) {
             GpuMeshlet m = ((GpuMeshlet*)(page_bda + uint64_t(hdr.meshlets_off)))[local_c];
-            uint vc = meshletVertexCount(m);
-            uint tc = meshletTriangleCount(m);
-            if ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) == 0u && vc > 0u && tc > 0u && vc <= DAG_MAX_VERTICES && tc <= DAG_MAX_TRIANGLES) {
-                uint quads = (tc + 3u) >> 2u;
-                uint bytes = quads * 12u;
-                uint* counters = (uint*)pc_prep.counters_bda;
-                uint idx_off;
-                InterlockedAdd(counters[1], bytes, idx_off);
-                if (idx_off + bytes <= pc_prep.max_scratch_idx_bytes) {
-                    uint out_idx;
-                    InterlockedAdd(counters[0], 1u, out_idx);
-                    s_out_idx = out_idx;
-                    s_idx_off = idx_off;
-                    s_tri_cnt = tc;
-                    s_tri_off = meshletTriangleOffset(m);
+            uint out_idx, idx_off, vc, tc;
+            if (reserveClasScratch(m, DAG_MAX_VERTICES, DAG_MAX_TRIANGLES, out_idx, idx_off, vc, tc)) {
+                NvTriangleClusterInfo info;
+                info.id = job.packed_cluster;
+                info.flags = 0u;
+                info.counts = tc | (vc << 9u) | (1u << 24u) | (1u << 28u);
+                info.geometry = 4u << 29u; // VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV
+                info.strides0 = 1u | (24u << 16u); // 1B u8 index stride, 24B GpuVertex stride
+                info.strides1 = 0u;
+                info.indices = pc_prep.scratch_idx_bda + uint64_t(idx_off);
+                info.vertices = page_bda + uint64_t(hdr.vertices_off) + uint64_t(meshletVertexOffset(m)) * 24ull;
+                info.geometry_buffer = 0ull;
+                info.micromap = 0ull;
+                info.micro_indices = 0ull;
 
-                    NvTriangleClusterInfo info;
-                    info.id = job.packed_cluster;
-                    info.flags = 0u;
-                    info.counts = tc | (vc << 9u) | (1u << 24u) | (1u << 28u);
-                    info.geometry = 4u << 29u; // VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV
-                    info.strides0 = 1u | (24u << 16u); // 1B u8 index stride, 24B GpuVertex stride
-                    info.strides1 = 0u;
-                    info.indices = pc_prep.scratch_idx_bda + uint64_t(idx_off);
-                    info.vertices = page_bda + uint64_t(hdr.vertices_off) + uint64_t(meshletVertexOffset(m)) * 24ull;
-                    info.geometry_buffer = 0ull;
-                    info.micromap = 0ull;
-                    info.micro_indices = 0ull;
-
-                    ((NvTriangleClusterInfo*)pc_prep.tri_infos_bda)[out_idx] = info;
-                    ((uint*)pc_prep.target_slots_bda)[out_idx] = job.packed_cluster;
-                }
+                ((NvTriangleClusterInfo*)pc_prep.tri_infos_bda)[out_idx] = info;
+                ((uint*)pc_prep.target_slots_bda)[out_idx] = job.packed_cluster;
             }
         }
     }
@@ -215,41 +231,26 @@ void cs_clas_prepare_templates(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThre
             && hdr.triangles_off != 0u)
         {
             GpuMeshlet m = ((GpuMeshlet*)(page_bda + uint64_t(hdr.meshlets_off)))[local_c];
-            uint vc = meshletVertexCount(m);
-            uint tc = meshletTriangleCount(m);
-            if ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) == 0u && vc > 0u && tc > 0u && vc <= 128u && tc <= 128u) {
-                uint quads = (tc + 3u) >> 2u;
-                uint bytes = quads * 12u;
-                uint* counters = (uint*)pc_prep.counters_bda;
-                uint idx_off;
-                InterlockedAdd(counters[1], bytes, idx_off);
-                if (idx_off + bytes <= pc_prep.max_scratch_idx_bytes) {
-                    uint out_idx;
-                    InterlockedAdd(counters[0], 1u, out_idx);
-                    s_out_idx = out_idx;
-                    s_idx_off = idx_off;
-                    s_tri_cnt = tc;
-                    s_tri_off = meshletTriangleOffset(m);
+            uint out_idx, idx_off, vc, tc;
+            if (reserveClasScratch(m, 128u, 128u, out_idx, idx_off, vc, tc)) {
+                NvTriangleClusterTemplateInfo info;
+                // `VkClusterAccelerationStructureInstantiateClusterInfoNV::clusterIdOffset` adds to
+                // `template.clusterID`; keep template ID 0 so instantiated ID equals `ii.id` (`c_local`).
+                info.id = 0u;
+                info.flags = 0u;
+                info.counts = tc | (vc << 9u) | (1u << 24u) | (1u << 28u);
+                info.geometry = 4u << 29u; // VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV
+                info.strides0 = 1u | (24u << 16u);
+                info.strides1 = 0u;
+                info.indices = pc_prep.scratch_idx_bda + uint64_t(idx_off);
+                info.vertices = page_bda + uint64_t(hdr.vertices_off) + uint64_t(meshletVertexOffset(m)) * 24ull;
+                info.geometry_buffer = 0ull;
+                info.micromap = 0ull;
+                info.micro_indices = 0ull;
+                info.bounds = 0ull; // Unconstrained bounds for arbitrary runtime skin/wind deformation
 
-                    NvTriangleClusterTemplateInfo info;
-                    // `VkClusterAccelerationStructureInstantiateClusterInfoNV::clusterIdOffset` adds to
-                    // `template.clusterID`; keep template ID 0 so instantiated ID equals `ii.id` (`c_local`).
-                    info.id = 0u;
-                    info.flags = 0u;
-                    info.counts = tc | (vc << 9u) | (1u << 24u) | (1u << 28u);
-                    info.geometry = 4u << 29u; // VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV
-                    info.strides0 = 1u | (24u << 16u);
-                    info.strides1 = 0u;
-                    info.indices = pc_prep.scratch_idx_bda + uint64_t(idx_off);
-                    info.vertices = page_bda + uint64_t(hdr.vertices_off) + uint64_t(meshletVertexOffset(m)) * 24ull;
-                    info.geometry_buffer = 0ull;
-                    info.micromap = 0ull;
-                    info.micro_indices = 0ull;
-                    info.bounds = 0ull; // Unconstrained bounds for arbitrary runtime skin/wind deformation
-
-                    ((NvTriangleClusterTemplateInfo*)pc_prep.tri_infos_bda)[out_idx] = info;
-                    ((uint*)pc_prep.target_slots_bda)[out_idx] = job.packed_cluster;
-                }
+                ((NvTriangleClusterTemplateInfo*)pc_prep.tri_infos_bda)[out_idx] = info;
+                ((uint*)pc_prep.target_slots_bda)[out_idx] = job.packed_cluster;
             }
         }
     }

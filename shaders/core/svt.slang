@@ -1,5 +1,5 @@
 // Real Unified Compressed Streaming Virtual Texture (SVT) & Direct Bindless Subsystem.
-// Matches `GpuVtDescriptor` & `SvtPhysicalPool` in `crates/engine-render-core/src/virtual_texture.rs`.
+// Matches `GpuVtDescriptor` (`crates/engine-assets/src/vt.rs`) & `SvtPhysicalPool` (`crates/engine-render-core/src/virtual_texture/`).
 
 static const uint VT_FLAG_NORMAL_MAP = 1u << 1;
 static const uint VT_FLAG_RESIDENT   = 1u << 3;

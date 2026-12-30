@@ -26,8 +26,7 @@ bool gatherProbeFootprint(GpuCamera cam,uint2 px,Surface s,float depth,
     slots=uint4(0);
     float4 primary,fallback;
     [unroll]for(uint k=0;k<4;k++) {
-        uint2 tc=min(q.base+quadrant(k),grid-1u);
-        uint tile=tc.y*grid.x+tc.x;
+        uint tile=q.tile(k,grid);
         Probe baseProbe=probes[tile];
         uint slot=tile;
         float2 guide=baseProbe.guide;
