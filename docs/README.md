@@ -1,8 +1,8 @@
 # NewRustEngine 技术文档中心（Documentation Index）
 
-工作区含 **36 个 Crate** 和 **182 个 Slang 源文件**，后者包括头文件与契约测试。源文件数与实际编译的着色器目标数分开统计。
+工作区含 **36 个 Crate** 和 **187 个 Slang 源文件**，后者包括头文件与契约测试。源文件数与实际编译的着色器目标数分开统计。
 
-- [工程与交付规范](../AGENTS.md) 汇总模块边界、扩展入口、回归定位方法、验证要求和交付清单。
+- [工程与交付规范](../AGENTS.md) 汇总模块边界、扩展入口、测试规范、回归定位、验证要求与交付清单。
 
 ---
 
@@ -55,8 +55,8 @@
 ### Layer 2 — 渲染硬件接口与图编译层（5 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
-| [`modules/engine-rhi.md`](modules/engine-rhi.md) | 100% 零后端依赖的 `RhiDevice`/`RhiBuffer`/`RhiImage`、64-bit 透明句柄、128B 栈内联 `PushConstants`、`RenderEncoder`/`ImmediateEncoder`、`RhiFramePacket` 因果校验与无头 `MockRhiDevice` |
-| [`modules/engine-rhi-vulkan.md`](modules/engine-rhi-vulkan.md) | Vulkan 1.3 Dynamic Rendering、生产端 `VulkanRhiDevice`、3 队列 + 4 Timeline `RhiThread`、单全局 Bindless Set 0 + 64-bit BDA、Sync2 全局单屏障折叠、`ResourceValidation`、NV CLAS rev 4 全原语与 PTLAS rev 1 空间分区 |
+| [`modules/engine-rhi.md`](modules/engine-rhi.md) | 100% 零后端依赖的 `RhiDevice`/`RhiBuffer`/`RhiImage`、64-bit 透明句柄、128B 栈内联 `PushConstants`、`RenderEncoder`/`ImmediateEncoder`、`RhiFramePacket` 因果校验与无头 `MockResourceAudit` |
+| [`modules/engine-rhi-vulkan.md`](modules/engine-rhi-vulkan.md) | Vulkan 1.4/1.3 协商、`maintenance5` 内联着色器、`VulkanRhiDevice`、3 队列 + 4 Timeline `RhiThread`、`swapchain_maintenance1`/`present_wait2`、硬件校准时间戳、零分配 Sync2 折叠与原生 `ash::nv` CLAS/PTLAS |
 | [`modules/engine-rdg.md`](modules/engine-rdg.md) | 零 Vulkan 导入的四阶段多队列图编译器：子资源覆盖死 Pass 剔除、EDF 单调多波次 Fork/Join + 3D 向量时钟证明、双轨 1D 瞬态别名装箱与 `MergeRenderPasses` |
 | [`modules/engine-render-api.md`](modules/engine-render-api.md) | 零 Vulkan/零 World 渲染公共契约：`RenderSnapshot`/`RenderColumns`/`FrameColumn`、渲染开关配置、物理曝光、大气/SVT/RVT、`BlackboardSlot`、`SnapshotExtensions`/`DynamicLightPacket` 与重建接口 |
 | [`modules/engine-render-core.md`](modules/engine-render-core.md) | 零 `engine-world`/零 `engine-vfx` 去中心化 `RenderSystemGraph`、全 9 信号 `BlackboardSlot` 写审计、1024m LWC 持久 `GPUScene`、全统一 `.ndag` MegaGeometry + PTLAS `RayScene`、共享 `RootPage` `.ndag` 流式、SVT/RVT 与 560+120 细分表 |
