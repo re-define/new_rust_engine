@@ -265,6 +265,7 @@ impl<S> ScenePackage<S> {
         }
         std::fs::create_dir(out)
             .with_context(|| format!("create new package {}", out.display()))?;
+        self.manifest.audio.copy_files(&self.directory, out)?;
         self.manifest.chunks.clear();
         let catalog = PathBuf::from("static.rpack");
         self.manifest.render_blocks =
@@ -354,6 +355,9 @@ impl<S> ScenePackage<S> {
         npcs: usize,
         trace: Option<&crate::Trace>,
     ) -> Result<S> {
+        let timeline = engine_audio::AudioTimeline::load(&self.directory, &self.manifest.audio)
+            .with_context(|| format!("load scene audio for {}", self.label()))?;
+        host.world().insert_resource(timeline);
         let mut builder = SceneBuilder {
             host,
             cells: self

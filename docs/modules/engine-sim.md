@@ -2,9 +2,11 @@
 
 - **所属层级**：Layer 4（纯 CPU 仿真与场景构建层）
 - **Crate 路径**：`crates/engine-sim`
-- **工作区依赖**：`engine-core`、`engine-input`、`engine-hud`、`engine-jobs`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-telemetry`（`catalog`）、`engine-render-api`（依赖隔离边界见 [契约与接口](../contracts-and-interfaces.md)）。
+- **工作区依赖**：`engine-core`、`engine-input`、`engine-audio`、`engine-hud`、`engine-jobs`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-telemetry`（`catalog`）、`engine-render-api`（依赖隔离边界见 [契约与接口](../contracts-and-interfaces.md)）。
 
 ---
+
+`ScenePackage::load_into` 在执行构建器前注入 `AudioTimeline`，`SimRuntime::step_frame` 在推进游戏时间的帧末发布 `AudioEvent`。场景通过 `engine_sim::authoring` 取得两者。纯 CPU 执行不实例化混音器。 详见[音频手册](engine-audio.md)。
 
 ## 1. 模块职责与核心能力
 

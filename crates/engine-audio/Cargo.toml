@@ -1,0 +1,22 @@
+[package]
+name = "engine-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+native = ["dep:kira"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+kira = { version = "0.12.6", optional = true, default-features = false, features = ["cpal", "wav", "pcm", "mp3", "ogg", "vorbis", "flac"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[[example]]
+name = "audio_probe"
+required-features = ["native"]

@@ -1,6 +1,6 @@
 # 逐模块审查与后续验证
 
-本页汇总工作区 36 个包的当前状态、核心不变量与后续验证或优化条件；点击包名可跳转对应模块手册，实测基线与复现命令见[真机验证](validation.md)。
+本页汇总工作区 37 个包的当前状态、核心不变量与后续验证或优化条件；点击包名可跳转对应模块手册，实测基线与复现命令见[真机验证](validation.md)。
 
 **架构约束**：全仓维持六层单向依赖。场景包通过 `engine-sim` 与 `engine-render-api` 描述内容，仿真输出不可变快照，`engine-runtime` 负责渲染总装；工作台通过命令和遥测与运行时通信。扩展业务优先使用快照扩展、命令和面板注册点，禁止在世界存储中引入渲染器或编辑器依赖。完整边界由[依赖边界测试](../crates/engine-runtime/tests/module_boundaries.rs)强制检查。
 
@@ -13,6 +13,7 @@
 | [engine-jobs](modules/engine-jobs.md) | `IoTicket` 单次交付配额，严格刷新等待在途任务，禁止 I/O 工作线程阻塞等待同池票据。 | 高速折返时分别统计排队取消、在途取消、实际读取字节和最长等待。 |
 | [engine-telemetry](modules/engine-telemetry.md) | `catalog` 与 `bridge` 按特性解耦；桥接层仅承载命令、预览和遥测，不含主视口输入通道。 | 添加面板时检查关闭后的数据复制量及消费者落后一帧时的行为。 |
 | [engine-shader-build](modules/engine-shader-build.md) | `compile_crate_shaders` 统一生成核心 25 项、VFX 4 项、HUD 2 项结构、Push Constant 反射常量与字段偏移断言。 | 修改共享结构后核对受影响的构建脚本、Slang 引用和 Rust 断言消费者。 |
+| [engine-audio](modules/engine-audio.md) | 场景时间线按序派发，播放工作线程随场景退出。无界面不打开设备。 | 同时核对跨帧事件、磁盘拷贝、真实混音采样和默认设备的停止回收。 |
 | [engine-input](modules/engine-input.md) | 主视口接收 Win32 键鼠事件，游戏线程轮询 XInput 并控制震动；失焦、断连和切场景清除持续输入。 | 用实体手柄验证热插拔、双设备同时按键、控制台抢焦和震动停止；其他平台需补齐原生后端。 |
 | [engine-hud](modules/engine-hud.md) | `HudFrame` 按绘制顺序记录矩形、位图文字、进度条和准星；`HudBatch` 仅索引被覆盖的 16×16 输出瓦片。 | 按重叠图元数和覆盖面积测量上传量；需要中文时再引入字形图集与排版。 |
 

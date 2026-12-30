@@ -228,6 +228,22 @@ pub mod commands {
     pub struct Step;
     #[derive(Clone, Copy, Debug)]
     pub struct TestRumble;
+
+    /// User intent only. The Studio host validates IDs against its live scene.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Audio {
+        List,
+        Status,
+        Play(String),
+        At { seconds: f64, clip: String },
+        Pause(String),
+        Resume(String),
+        Stop(String),
+        StopAll,
+        Volume { clip: String, gain_db: f32 },
+        Master(f32),
+        Seek { clip: String, seconds: f64 },
+    }
     #[derive(Clone, Copy, Debug)]
     pub struct ReloadShaders;
     #[derive(Clone, Debug)]
@@ -377,7 +393,7 @@ pub struct TelemetrySnapshot {
     pub ready_bytes: u64,
     pub deferred_transitions: u32,
     pub active_agents: u32,
-    pub controller_reply: Option<(u64, &'static str)>,
+    pub console_reply: Option<(u64, Arc<str>)>,
     pub total_agents: u32,
     pub hlod_horizon_m: f32,
     pub fast_geo_pages: u32,

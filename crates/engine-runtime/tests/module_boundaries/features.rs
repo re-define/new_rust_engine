@@ -45,7 +45,7 @@ pub(super) fn requested<'a>(
         .collect()
 }
 
-pub(super) fn gated_by_ui(host: &Package, dep: &Dependency) -> bool {
+pub(super) fn gated_by(host: &Package, dep: &Dependency, gate: &str) -> bool {
     let activates = |member: &&str| {
         member.strip_prefix("dep:") == Some(dep.key())
             || member
@@ -54,9 +54,9 @@ pub(super) fn gated_by_ui(host: &Package, dep: &Dependency) -> bool {
     };
     // A weak forward cannot switch on an optional dependency by itself.
     dep.optional
-        && expand(host, "ui").iter().any(activates)
+        && expand(host, gate).iter().any(activates)
         && host.features.keys().all(|name| {
             let members = expand(host, name);
-            members.contains("ui") || !members.iter().any(activates)
+            members.contains(gate) || !members.iter().any(activates)
         })
 }

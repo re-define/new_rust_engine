@@ -30,7 +30,7 @@ git rev-parse --git-path hooks/pre-push
 | 套件 | 执行内容 |
 | --- | --- |
 | `Contracts` | 依赖边界（`module_boundaries`）、文档一致性（`documentation`）与仓库卫生（`repo_hygiene`），不创建 GPU 设备。 |
-| `Workspace`（默认） | `cargo fmt --check`、全工作区 Clippy 零警告、`Contracts`、无界面 `citadel-studio`（`--no-default-features`）Clippy/单测、`engine-input --features native` 及全工作区单测（含少量低层 Vulkan 单测）。 |
+| `Workspace`（默认） | `cargo fmt --check`、全工作区 Clippy 零警告、`Contracts`、无界面 `citadel-studio`（`--no-default-features`）Clippy/单测、`engine-input --features native`、`engine-audio --features native`（采样验证使用内存输出）及全工作区单测（含少量低层 Vulkan 单测）。 |
 | `Gpu` | 串行执行 `optical_shader_contracts`、`engine-gpu-tests`、Release 宿主构建、双场景基准与画质门禁、日间 VSM 及两项 GPUI 窗口开关验收。 |
 | `All`（推送默认） | 依次执行 `Workspace` 与 `Gpu`；检测到 `NGX_SDK_ROOT` 或 `target/ngx-sdk` 时，钩子自动附加 `-Dlss`（追加 `dlss` 特性 Clippy 与全套 GPU 测试）。 |
 

@@ -245,7 +245,12 @@ impl StudioView {
     fn poll_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let snapshot = self.bridge.telemetry_rx.latest();
         let mut dirty = snapshot.time.frame_id != self.last_notified_frame;
-        let mut console_dirty = self.console.controller_reply(snapshot.controller_reply);
+        let mut console_dirty = self.console.console_reply(
+            snapshot
+                .console_reply
+                .as_ref()
+                .map(|(n, msg)| (*n, msg.as_ref())),
+        );
         let mut scene_changed = false;
         if let Some(project) = snapshot.sections.get::<SceneProjectSnapshot>()
             && project.revision != self.last_scene_revision

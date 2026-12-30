@@ -124,7 +124,7 @@ impl EngineRuntime {
             deferred_transitions: stream_stats.deferred_transitions,
             total_agents: self.sim.agent_ids().len() as u32,
             active_agents: self.sim.agent_counts().active as u32,
-            controller_reply: self.studio.controller_reply,
+            console_reply: self.studio.console_reply.clone(),
             hlod_horizon_m: stream_stats.hlod_horizon_m,
             fast_geo_pages: stream_stats.fast_geo_pages,
             fast_geo_clusters: stream_stats.fast_geo_clusters,

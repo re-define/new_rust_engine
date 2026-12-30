@@ -46,6 +46,33 @@ fn native_input_rejects_renamed_weak_forwards_and_local_aliases() {
 }
 
 #[test]
+fn native_audio_rejects_simulation_features_and_direct_decoder_imports() {
+    let mut graph = WORKSPACE.clone();
+    let sim = graph.get_mut("engine-sim").unwrap();
+    sim.features
+        .insert("sound".into(), vec!["engine-audio/native".into()]);
+    add_edge(&mut graph, "engine-world", "kira");
+    graph
+        .get_mut("engine-audio")
+        .unwrap()
+        .features
+        .insert("bypass".into(), vec!["dep:kira".into()]);
+    let errors = violations(&graph);
+    expect_error(
+        &errors,
+        "audio device must be gated by native: engine-audio -> kira",
+    );
+    expect_error(
+        &errors,
+        "engine-audio/native requires an optional Studio dependency: engine-sim -> engine-audio",
+    );
+    expect_error(
+        &errors,
+        "native audio backends belong to optional engine-audio dependencies",
+    );
+}
+
+#[test]
 fn simulation_checks_every_path_to_telemetry_and_respects_default_features_false() {
     let mut graph = WORKSPACE.clone();
     let telemetry = graph.get_mut("engine-telemetry").unwrap();

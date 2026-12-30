@@ -1,6 +1,6 @@
 # NewRustEngine
 
-基于 **Rust 2024、Vulkan 1.4/1.3 与 Slang** 的实时渲染和大世界模拟引擎。工作区按六层无环架构组织，共 **36 个 Crate**。
+基于 **Rust 2024、Vulkan 1.4/1.3 与 Slang** 的实时渲染和大世界模拟引擎。工作区按六层无环架构组织，共 **37 个 Crate**。
 
 ## 核心能力
 
@@ -11,11 +11,11 @@
 
 ---
 
-## 架构分层总览（6 Layers · 36 Crates）
+## 架构分层总览（6 Layers · 37 Crates）
 
 | 层级 | 模块（Crates） | 说明 |
 | :--- | :--- | :--- |
-| **Layer 0 · 基础底座 (7)** | `engine-core` · `engine-gpu-abi` · `engine-jobs` · `engine-telemetry` · `engine-shader-build` · `engine-input` · `engine-hud` | 内存与代次句柄、GPU 布局常量、任务与 I/O 池、遥测协议、Slang 编译与布局校验、原生视口输入和 HUD 绘制列表 |
+| **Layer 0 · 基础底座 (8)** | `engine-core` · `engine-gpu-abi` · `engine-jobs` · `engine-telemetry` · `engine-shader-build` · `engine-input` · `engine-audio` · `engine-hud` | 内存与代次句柄、GPU 布局常量、任务与 I/O 池、遥测协议、Slang 编译与布局校验、视口输入、音频事件和 HUD 绘制列表 |
 | **Layer 1 · 资产与模拟 (7)** | `engine-assets` · `engine-procgen` · `engine-world` · `engine-physics` · `engine-mover` · `engine-uaf` · `engine-vfx` | 资产注册表与 `.ndag`/`.vtex` 烘焙、多尺度 `HiGen` 散布、三态流式世界 + `StaticScene`/`FastGeo` + 并行 ECS、双轨物理、Mover 2.0、UAF 动画 VM 与 Niagara 特效编译 |
 | **Layer 2 · RHI 与渲染核心 (5)** | `engine-rhi` · `engine-rhi-vulkan` · `engine-rdg` · `engine-render-api` · `engine-render-core` | 后端无关 RHI 契约、Vulkan 1.4/1.3 Bindless + BDA + CLAS/PTLAS 后端、四阶段多队列 RDG 编译器、渲染公共快照/黑板契约、1024 m LWC `GPUScene`/MegaGeometry `RayScene` 与特性宿主 |
 | **Layer 3 · 渲染特性包 (8)** | `render-geometry` · `render-material` · `render-shadow` · `render-lighting` · `render-denoise` · `render-effects` · `render-post` · `render-ngx` | 互不依赖的自治 `RenderSystem` 特性插件（7 个核心包无 Vulkan 后端依赖，`render-ngx` 承载原生 NGX C++17 桥接） |
@@ -37,6 +37,8 @@
 | 控制内置叠加与分项开关 | `hud on`、`hud off`、`hud stats on`、`hud ecs on`、`hud stream on`、`hud crosshair off` |
 | 单次查询帧、实体和流送统计 | `stats`、`ecs.stats`、`stream.stats` |
 | 切换巡游、暂停、单步、视图与手柄试振 | `tour`、`pause`、`step`、`view lit`、`rumble` |
+
+在场景清单的 `audio` 字段中注册文件和触发时刻，或用 `audio at 2.5 bell` 在游戏时间 2.5 秒播放已登记的 `bell`。参见[音频接入](docs/modules/engine-audio.md)。
 
 Windows 视口的鼠标、键盘和 XInput 手柄由 [engine-input](docs/modules/engine-input.md) 处理，GPUI 负责控制台、工具面板及窗口布局。场景可通过 `engine_sim::HudFrame` 添加自定义叠加内容，见 [HUD 接入](docs/modules/engine-hud.md)。
 
@@ -87,7 +89,7 @@ cargo run --release -p citadel-studio -- --scene afterlight-combat --record-vide
 ## 文档导航
 
 - [**工程与交付规范**](AGENTS.md)：扩展入口、迁移流程、测试约束、按风险验证与交付约定。
-- [**技术文档总目录**](docs/README.md)：索引全部 36 个 Crate 的模块手册与顶层文档。
+- [**技术文档总目录**](docs/README.md)：索引全部 37 个 Crate 的模块手册与顶层文档。
 - [**系统架构全景**](docs/architecture.md)：六层依赖拓扑、五线程 + 双池并发模型与单帧数据流。
 - [**数据结构与 GPU ABI**](docs/data-structures-and-abi.md)：内存池布局、三种磁盘归档格式与 31 个跨语言 GPU 结构体字节字典。
 - [**跨模块契约与边界**](docs/contracts-and-interfaces.md)：核心 Trait、开放式扩展注册表与 `module_boundaries` 依赖规则。

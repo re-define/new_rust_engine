@@ -10,6 +10,8 @@
 
 ---
 
+`commands::Audio` 描述操作意图，不携带文件名或设备句柄。`console_reply` 为手柄和音频共用的最近回复，同一份遥测只保留最新回复，UI 按序号去重。 详见[音频手册](engine-audio.md)。
+
 ## 1. 源码布局
 
 | 源码文件 | 核心公开类型 | 职责说明 |
@@ -43,7 +45,7 @@
 - **连接态与关闭顺序**：`UiBridge::is_connected` 通过 `Weak<()>` 观测游戏线程持有的 `EngineBridgeEnd` 生命周期（首帧发布前即可识别断开）。三缓冲仅保留最新已发布状态，需保序的操作走 `cmd_tx` / `cmd_rx`（Studio 关窗同步约定见[接口契约](../contracts-and-interfaces.md)）。
 - **工程会话隔离**：`SceneProjectSnapshot.session: ProjectSessionId` 标识一次场景与资产注册表生命周期；工程加载、资产引用管理与目录切换命令由 `session.*` 构造，宿主按 `UiCommand::project_session()` 拒绝过期命令。`AddAssetReference { path, copy_into_project }` 只登记资产不新增场景实例，预览相机操作只作用于预览窗口。`pending_switch` 存在时，`commands::ResolveSceneSwitch { revision, choice }` 仅对同代次同版本生效（`SwitchChoice::{Save, Discard, Cancel}`）。
 - **按需面板订阅与常驻摘要**：`commands::SetPanel(Option<&'static str>)` 默认 `None`（仅保留视口与控制台），`chunks`、`controls`、`environment`、`gpu`、`timeline` 按需填充对应数据；`SceneProjectSnapshot` 与区块摘要 `Arc<[ChunkSummaryItem]>` 跨快照共享 `Arc`。未订阅检视器时，`TelemetrySnapshot` 仍维护 `total_entities`、`active_agents`、`total_agents`、三态区块计数、`pending_reads`、`pending_bytes`、`ready_bytes` 与 `deferred_transitions` 供控制台查询（渲染器 HUD 直接读取当帧仿真结果，不依赖桥接通道）。
-- **HUD 与手柄命令**：`commands::SetHud` 的五个 `Option<bool>`（`visible`、`stats`、`crosshair`、`ecs`、`streaming`）独立生效，`None` 保留原值；试振反馈 `controller_reply: Option<(u64, &'static str)>` 带序号防重复输出。
+- **HUD 与手柄命令**：`commands::SetHud` 的五个 `Option<bool>`（`visible`、`stats`、`crosshair`、`ecs`、`streaming`）独立生效，`None` 保留原值；试振反馈 `console_reply: Option<(u64, Arc<str>)>` 带序号防重复输出。
 
 ### 3.2 GPU 与显存
 

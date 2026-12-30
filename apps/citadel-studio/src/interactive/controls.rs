@@ -98,8 +98,7 @@ impl ViewportControls {
             } else {
                 "No connected controller or viewport window is inactive"
             };
-            let sequence = engine.studio.controller_reply.map_or(1, |(n, _)| n + 1);
-            engine.studio.controller_reply = Some((sequence, status));
+            engine.studio.reply(status);
         }
         Ok(if single_step {
             FrameInput::SINGLE_STEP

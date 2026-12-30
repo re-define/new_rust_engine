@@ -1,6 +1,6 @@
 # NewRustEngine 技术文档中心（Documentation Index）
 
-工作区含 **36 个 Crate** 和 **187 个 Slang 源文件**，后者包括头文件与契约测试。源文件数与实际编译的着色器目标数分开统计。
+工作区含 **37 个 Crate** 和 **187 个 Slang 源文件**，后者包括头文件与契约测试。源文件数与实际编译的着色器目标数分开统计。
 
 - [工程与交付规范](../AGENTS.md) 汇总模块边界、扩展入口、测试规范、回归定位、验证要求与交付清单。
 
@@ -26,12 +26,13 @@
 
 ## 二、工作区模块手册
 
-### Layer 0 — 基础原语、输入、HUD、任务调度与构建底座（7 Crates）
+### Layer 0 — 基础原语、输入、音频、HUD、任务调度与构建底座（8 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
 | [`modules/engine-core.md`](modules/engine-core.md) | 64 KiB 对齐 `WorldMemoryArena`（位图防重释与安全载荷视图）、代际句柄、确定性哈希、定点步长 `StepPlan`、拓扑 `SystemGraph` 与 `TraversalMotion`/`MotionProgram` 桥接原语 |
 | [`modules/engine-gpu-abi.md`](modules/engine-gpu-abi.md) | 零依赖的跨 CPU/GPU 布局常量与 Cluster DAG 硬限制（`dag_limits`）单一真相源 |
 | [`modules/engine-jobs.md`](modules/engine-jobs.md) | 绑核 Chase-Lev 工作窃取计算池 `WorkerPool`、原子计数器 DAG `ScopedJobGraph` 与 4 级优先级异步 `IoPool` |
+| [`modules/engine-audio.md`](modules/engine-audio.md) | 游戏时间事件、场景音频清单、短音效缓存与 Kira 流式播放 |
 | [`modules/engine-input.md`](modules/engine-input.md) | 视口输入协议、原生 Win32 键鼠事件采集、XInput 手柄轮询与双马达震动输出 |
 | [`modules/engine-hud.md`](modules/engine-hud.md) | 输出像素坐标的文字、条形图、准星与矩形绘制列表，按需生成 16×16 分块索引 |
 | [`modules/engine-telemetry.md`](modules/engine-telemetry.md) | 资产目录、三缓冲遥测快照、类型化 `UiCommand` 与按需订阅的 `TelemetrySections` |

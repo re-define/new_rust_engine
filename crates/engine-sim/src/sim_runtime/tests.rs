@@ -286,6 +286,12 @@ fn shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
 
     let mut expected = 0u64;
     let mut previous = None;
+    use engine_audio::{AudioEvent, AudioPlan, AudioTimeline};
+    let mut audio = AudioTimeline::load(std::path::Path::new("."), &AudioPlan::default())?;
+    audio.schedule(0., AudioEvent::Master { gain_db: -6. })?;
+    audio.schedule(0.18, AudioEvent::StopAll)?;
+    sim.world.insert_resource(audio);
+    let mut cursor = engine_world::MessageCursor::<AudioEvent>::default();
     let inputs = [
         (FrameInput::WARMUP, 0),
         (FrameInput::BENCHMARK, 1),
@@ -305,6 +311,16 @@ fn shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
         let old_hour = sky.hour;
         let cel = sky.publish_daylight(&mut sim.world, None, true, input);
         let out = sim.step_cpu(cam_from(&cel), input)?;
+        let events = sim
+            .world
+            .read_messages(&mut cursor)
+            .cloned()
+            .collect::<Vec<_>>();
+        match index {
+            1 => assert_eq!(events, [AudioEvent::Master { gain_db: -6. }]),
+            6 => assert_eq!(events, [AudioEvent::StopAll]),
+            _ => assert!(events.is_empty(), "unexpected audio at frame {index}"),
+        }
         sim.recycle_snapshot_buffers(out.snapshot.into_buffers());
         let time = out.time;
         expected += steps;

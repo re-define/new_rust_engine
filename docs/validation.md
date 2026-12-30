@@ -87,6 +87,12 @@ cargo run --release -p engine-world --example partition_bench -- 100000 4 json m
 cargo run --release -p engine-world --example partition_bench -- 100000 4 wcell spatial
 ```
 
+## 场景音频验收
+
+在上述 Windows 机器上，以 `f41e0150` 为起点接入 `engine-audio`。内存后端捕获 Kira 的非零 PCM 混音采样，核对降低音量、暂停、恢复、定位静音段、循环、64 声部上限和停止后复用。原生探针用本地生成的 48 kHz 单声道 0.4 秒静音样本，分别封装为 WAV PCM、MP3、Ogg Vorbis、FLAC。每种格式各测缓存和流式播放，在 0.25 秒触发，均启动一次、自然结束、错误数为零。静音样本仅验证设备通路与资源回收，未评价主观音质。
+
+另以 [Afterlight](modules/scene-afterlight.md) 的场景清单派生临时包，两段静音在 0 和 0.04 游戏秒启动，之后调整增益、暂停、恢复并停止循环流。Release 交互窗口请求 160 帧，最终回报第 161 引擎帧，1440×799，168 个 RDG Pass，`starts=2 active=0 errors=0`。Vulkan 资源创建和销毁各 5,550 项，`live=0`、`faults=0`，162 次提交。原场景未新增自动播放资产。复跑方式见[音频手册](modules/engine-audio.md)。
+
 ## 画质门禁、光影不变量与资源验收标准
 
 ### 闪烁审计与舍入/抖动/运动区分

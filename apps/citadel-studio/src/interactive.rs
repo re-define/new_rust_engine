@@ -10,7 +10,9 @@ use engine_runtime::{
     scene::SceneClock,
     telemetry::{EngineBridgeEnd, create_ui_bridge},
 };
+mod audio;
 mod controls;
+use audio::SceneAudio;
 use controls::ViewportControls;
 use std::{
     path::{Path, PathBuf},
@@ -19,6 +21,7 @@ use std::{
 };
 
 struct LiveScene {
+    audio: SceneAudio,
     engine: EngineRuntime,
     clock: SceneClock,
     controller: CameraController,
@@ -63,6 +66,7 @@ impl LiveScene {
         let controller = CameraController::new((init_eye, init_target), scene.camera().fly_speed);
 
         Ok(Self {
+            audio: SceneAudio::open(&engine.world),
             engine,
             clock,
             controller,
@@ -93,7 +97,8 @@ impl LiveScene {
         let size = self.extent(run);
         let panel = self.engine.studio.panel;
         let hud = self.engine.studio.hud;
-        let controller_reply = self.engine.studio.controller_reply;
+        let console_reply = self.engine.studio.console_reply.clone();
+        drop(self.audio);
         let surface = self
             .engine
             .into_prepared_surface()
@@ -138,7 +143,7 @@ impl LiveScene {
         }?;
         live.engine.studio.panel = panel;
         live.engine.studio.hud = hud;
-        live.engine.studio.controller_reply = controller_reply;
+        live.engine.studio.console_reply = console_reply;
         Ok(live)
     }
 
@@ -188,6 +193,7 @@ impl LiveScene {
         let cam = make_camera(scene_ref.camera(), view, live_size, live_size, &cel, offset);
 
         engine.step_frame(cam, input, false, Some(bridge), cel.phase)?;
+        self.audio.publish(&engine.world, *paused);
         Ok(())
     }
 }
@@ -235,10 +241,15 @@ fn game_loop(
         }
         let mut pending = None;
         let keep_running = live.engine.drain_ui_commands_with(bridge, |engine, cmd| {
-            if let Err(cmd) = controls.enqueue(cmd)
-                && let Some(scene) = session.handle_command(cmd, engine)
-            {
-                pending = Some(scene);
+            match cmd.downcast::<engine_runtime::telemetry::commands::Audio>() {
+                Ok(command) => live.audio.command(engine, command),
+                Err(cmd) => {
+                    if let Err(cmd) = controls.enqueue(cmd)
+                        && let Some(scene) = session.handle_command(cmd, engine)
+                    {
+                        pending = Some(scene);
+                    }
+                }
             }
         });
         if !keep_running {

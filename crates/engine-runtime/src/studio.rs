@@ -15,7 +15,7 @@ pub struct StudioState {
     /// Active inspector subscription. None leaves only the viewport and console.
     pub panel: Option<&'static str>,
     pub hud: crate::HudSettings,
-    pub controller_reply: Option<(u64, &'static str)>,
+    pub console_reply: Option<(u64, Arc<str>)>,
     pub selected_entity: Option<EntityId>,
     /// Currently inspected chunk in the `gpui` World Partition Visualizer
     /// (`None` = closed, `Some(None)` = Persistent Layer, `Some(Some([gx,gy,gz]))` = spatial chunk).
@@ -43,7 +43,7 @@ impl StudioState {
         Self {
             panel: None,
             hud: crate::HudSettings::default(),
-            controller_reply: None,
+            console_reply: None,
             selected_entity: None,
             inspected_chunk_target: None,
             cached_chunk_summary: Arc::default(),
@@ -60,6 +60,15 @@ impl StudioState {
             last_frame_instant: None,
             smoothed_wall_ms: 16.6,
         }
+    }
+
+    /// Latest console response travels with the immutable telemetry snapshot.
+    pub fn reply(&mut self, message: impl Into<Arc<str>>) {
+        let sequence = self
+            .console_reply
+            .as_ref()
+            .map_or(1, |(n, _)| n.wrapping_add(1));
+        self.console_reply = Some((sequence, message.into()));
     }
 
     pub(crate) fn subscribe(&mut self, panel: Option<&'static str>) {

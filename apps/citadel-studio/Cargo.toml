@@ -5,12 +5,13 @@ edition.workspace = true
 
 [features]
 default = ["ui"]
-ui = ["dep:engine-input", "dep:engine-ui", "dep:crossbeam-channel"]
+ui = ["dep:engine-audio", "dep:engine-input", "dep:engine-ui", "dep:crossbeam-channel"]
 dlss = ["render-ngx/sdk"]
 
 [dependencies]
 anyhow.workspace = true
 crossbeam-channel = { workspace = true, optional = true }
+engine-audio = { workspace = true, optional = true, features = ["native"] }
 engine-baker.workspace = true
 engine-harness.workspace = true
 engine-input = { workspace = true, optional = true, features = ["native"] }

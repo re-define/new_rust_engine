@@ -8,6 +8,7 @@ pub(crate) fn layer(name: &str) -> Option<u8> {
         | "engine-jobs"
         | "engine-telemetry"
         | "engine-input"
+        | "engine-audio"
         | "engine-hud"
         | "engine-shader-build" => Some(0),
         "engine-assets" | "engine-procgen" | "engine-world" | "engine-physics" | "engine-mover"

@@ -44,6 +44,10 @@ Offset 65344  [ Tail Padding        (   192 B) — 对齐补齐至 65,536 B     
 
 ---
 
+### 场景清单中的音频
+
+场景 JSON v1 新增可选 `audio` 字段，空配置保存时省略。旧资产可继续加载。使用 `deny_unknown_fields` 的旧引擎会明确拒绝带新字段的清单。烘焙时音频文件按相对路径原样复制，最后发布清单，保持 `.wcell` 与 GPU ABI 不变。字段、单位和容量见[音频手册](modules/engine-audio.md)。
+
 ## 2. 三大磁盘流式二进制归档格式
 
 ### 2.1 `.wcell` v3 世界分区区块格式（`engine-world/src/streaming/cell.rs`）

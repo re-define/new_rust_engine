@@ -98,10 +98,11 @@ pub trait RenderSystem: Send + Sync {
 - `engine-sim` 承载纯 CPU 仿真与提取运行时 `SimRuntime`（`SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`step_frame`、`step_cpu`、`load_scene`、`ExtractionCache` 与 `WorldSystemGraph` 16 阶段 `BuiltinStep` 分发），以及宿主无关的 `SceneHost`（由 `CpuSceneContext`、`SimRuntime`、`EngineRuntime` 共同实现）与 `SceneBuilder<'a>`；场景包仅依赖 `engine-sim` + `engine-render-api`，CPU 构建与 GPU 加载复用同一装配闭包。
 - `EngineRuntime` 组合 `SimRuntime`、`RenderThread`、`Reconstruction` 与 `StudioState`；`EnginePlugin` 覆盖全生命周期：`build_render(&mut RenderSystemGraph)` 经 `EngineConfig::with_plugin` 在 `RenderThread` 校验与瞬态装箱前注入自定义 `RenderSystem` 与 `declare_transient_image`，`build(&mut PluginApp)` 在游戏线程注册 ECS、`WorldExtractor` 与 `UiCommand`。
 - `engine-procgen` 定义共享 `TerrainSurface` trait（`engine-sim` 重导出为 `HiGenSurface`），`HiGenCellKey::fast_geo_page_tag()` 采用无碰撞位打包编码；`engine-baker` 的 `OfflineBaker` 跨场景共享 `.ndag` 与 `.vtex` 去重集；`FrameTimelineHistory` 直接内嵌 `pub rdg: RdgTelemetrySummary`。
-- `engine-harness` 经 `engine-runtime` 与 `engine-render-api` 执行无头评测、系统图、截图、视频、帧间稳定性与队列检查；`citadel-studio` 的 `ui` 特性统一启用 `engine-ui` 与 `engine-input/native`，`--no-default-features` 保留输入协议与无头 HUD 合成并剥离 GPUI 与原生设备挂接。`--quality-gate` 与 `BenchmarkOptions::check_queues` 契约见[评测手册](modules/engine-harness.md)。
+- `engine-harness` 经 `engine-runtime` 与 `engine-render-api` 执行无头评测、系统图、截图、视频、帧间稳定性与队列检查；`citadel-studio` 的 `ui` 特性统一启用 `engine-ui`、`engine-input/native` 与 `engine-audio/native`，`--no-default-features` 保留输入协议与无头 HUD 合成并剥离 GPUI 与原生设备挂接。`--quality-gate` 与 `BenchmarkOptions::check_queues` 契约见[评测手册](modules/engine-harness.md)。
 
 ### 3.4 视口输入、工作台、项目会话与 HUD
 - `launch_gpui_studio_with_options` 启动回调接收 `Result<Rc<dyn ViewportSurface>>`，GPUI 开窗与 Win32 视口创建错误均交由宿主处理。游戏线程借用 `StudioChannels` 运行，关停时先排空并销毁交换链，再结束 `EngineBridgeEnd`；主线程收到关闭请求发送 `UiCommand::shutdown()` 并维持消息泵直至桥断开。预览异步开窗须同时校验所有者、会话代次与最后一次选择。
+- [`engine-audio`](modules/engine-audio.md) 提供 `AudioTimeline` 和 `AudioEvent`。`ScenePackage` 负责解析及复制引用文件，`SimRuntime` 在推进游戏时钟后派发到世界消息。`SceneAudio` 独立读取并向设备提交有界批次，切换和回滚各建新时间线。Kira、CPAL 与 Symphonia 只能作为音频包的可选依赖。
 - `engine-input` 负责 Win32 键鼠事件、游戏线程 XInput 采样与双马达震动；宿主提供原生视口句柄与 `Arc<AtomicBool>` 控制台焦点标志。失焦、输入溢出与场景重载清空持续动作；`InputReceiver::drain` 在锁外合并键盘与手柄键位，鼠标拖拽按窗口 DPI 换算。
 - `UiCommand` 仅承载工具指令：`SetPanel(Option<&'static str>)` 控制遥测订阅（`None` 无侧栏），`SetHud` 各字段独立生效，`TestRumble` 由宿主执行并回报控制台，查询命令直接读取最近快照，命令行无系统 Shell 调用。
 - 场景经 `SceneBuilder::add_extractor` 在 `WorldExtractor::extract` 发布 `engine_sim::HudFrame`，`EngineRuntime` 在其后追加可选诊断，`render-post` 消费同类型 `SnapshotExtensions`。关闭诊断保留自定义图元，无图元时不上传也不合成；合成位于 `DebugViewPass` 后、`FrameOutput` 前。
@@ -154,14 +155,14 @@ pub trait RenderSystem: Send + Sync {
 | 世界与动画 | `engine-world` 的依赖路径不得通向物理、移动、UAF 或渲染执行器。`engine-uaf` 不直接依赖 `engine-mover`、`engine-physics`（两者可作为开发依赖用于集成测试）。 |
 | 抽象契约 | `engine-rhi` 不依赖其他工作区包、Vulkan 或窗口平台库。`engine-rdg` 的工作区直接依赖仅限 `engine-core`、`engine-rhi`。三者（含 `engine-render-api`）的传递依赖均排除世界、渲染执行器、Vulkan 后端与 UI。 |
 | 渲染内核与特性 | `engine-render-core` 与 `render-*` 的传递依赖排除 `engine-world` 及其他渲染特性，内核另排除 `engine-vfx`，由 `engine-runtime` 统一组装。仅 `render-ngx` 可为原生桥接声明可选 Vulkan 直接依赖，其余特性经内核与 RHI 使用后端。 |
-| 基础包与工作台 | `engine-gpu-abi` 无生产依赖；`engine-input` 无工作区依赖；`engine-hud` 仅可直接引用 `engine-gpu-abi`；`engine-ui` 仅经 `engine-telemetry` 接入工作区，遥测仅可直接依赖 `engine-core`、`engine-jobs`。GPUI 系列包（含 `gpui_platform`）仅允许工作台与宿主直接引入。 |
+| 基础包与工作台 | `engine-gpu-abi` 无生产依赖；`engine-input` 和 `engine-audio` 无工作区依赖；`engine-hud` 仅可直接引用 `engine-gpu-abi`；`engine-ui` 仅经 `engine-telemetry` 接入工作区，遥测仅可直接依赖 `engine-core`、`engine-jobs`。GPUI 系列包（含 `gpui_platform`）仅允许工作台与宿主直接引入。 |
 | 工具 | `engine-baker` 依赖路径排除 GPU 执行器、UI、MP4 和 OpenH264；`engine-harness` 经运行时与渲染接口采集，排除 UI 并禁止直连 UAF、资产、渲染内核、渲染特性与 Vulkan 后端；`engine-shader-build` 用作构建依赖。 |
 
 构建依赖与开发依赖不参与上述生产路径遍历。`engine-gpu-tests` 仅允许开发依赖并沿后续生产路径排除 UI，其他包在任何依赖类型中均不得引用测试包。
 
 ### 5.2 特性与源码检查
 
-[特性检查](../crates/engine-runtime/tests/module_boundaries/features.rs)按依赖本地键识别转发，展开默认特性、别名及 `alias/feature`、`alias?/feature`。仅宿主可选依赖可请求 `engine-input/native`，宿主经 `ui` 统一开启工作台与原生输入，其他特性不得绕过。`engine-sim` 仅使用 `engine-telemetry/catalog`，场景与模拟不得直接或间接请求 `bridge`。
+[特性检查](../crates/engine-runtime/tests/module_boundaries/features.rs)按依赖本地键识别转发，展开默认特性、别名及 `alias/feature`、`alias?/feature`。仅宿主可选依赖可请求 `engine-input/native` 与 `engine-audio/native`，宿主经 `ui` 统一开启工作台与原生输入，其他特性不得绕过。`engine-sim` 仅使用 `engine-telemetry/catalog`，场景与模拟不得直接或间接请求 `bridge`。
 
 源码扫描按清单递归检查 `src` 中的 Rust 文件（忽略独占一行的 `//` 注释并折叠空白，覆盖跨行写法；不解析宏展开或类型别名）：
 

@@ -6,6 +6,8 @@
 
 ---
 
+`StudioState::reply` 将音频或手柄的控制台回复写入带序号的遥测快照。运行时保持音频设备无关，原生播放交给交互宿主。 详见[音频手册](engine-audio.md)。
+
 ## 1. 模块职责与并发拓扑
 
 `engine-runtime` 是引擎所有领域层与去中心化渲染特性包的唯一组装根（Composition Root）：

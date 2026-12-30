@@ -7,6 +7,7 @@ pub use engine_assets::{
     bake_coverage_pair, foliage::skin_foliage_mesh, gltf_loader::load_image_texture,
     load_gltf_scene, skin_foliage_mesh_in_bounds,
 };
+pub use engine_audio::{AudioEvent, AudioTicket, AudioTimeline};
 pub use engine_core::{
     AssetHandle, AssetId, EntityId, EntityTags, smoothstep, smoothstep_range, time::EngineClock,
     time::FrameInput, time::FrameTime,

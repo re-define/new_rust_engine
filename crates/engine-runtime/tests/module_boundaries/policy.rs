@@ -25,6 +25,9 @@ fn direct(from: &str, dep: &Dependency, internal: bool) -> Option<&'static str> 
     if ui(to) && !matches!(from, STUDIO | "engine-ui") {
         return Some("only Studio and its workbench may import UI packages");
     }
+    if matches!(to, "kira" | "cpal" | "symphonia") && (from != "engine-audio" || !dep.optional) {
+        return Some("native audio backends belong to optional engine-audio dependencies");
+    }
     if to == "engine-shader-build" {
         return Some("shader compilation belongs in build-dependencies");
     }
@@ -41,7 +44,7 @@ fn direct(from: &str, dep: &Dependency, internal: bool) -> Option<&'static str> 
     }
     let forbidden = match from {
         "engine-gpu-abi" => true,
-        "engine-input" => internal,
+        "engine-input" | "engine-audio" => internal,
         "engine-hud" => internal && to != "engine-gpu-abi",
         "engine-ui" => internal && to != "engine-telemetry",
         "engine-telemetry" => internal && !matches!(to, "engine-core" | "engine-jobs"),
@@ -69,7 +72,7 @@ fn transitive(root: &str, to: &str) -> bool {
         "engine-render-api" | "engine-rdg" | "engine-rhi" => gpu || ui(to) || to == "engine-world",
         "engine-render-core" => renderer || matches!(to, "engine-world" | "engine-vfx"),
         _ if root.starts_with("render-") => renderer || to == "engine-world",
-        "engine-hud" | "engine-input" | "engine-telemetry" => gpu || ui(to),
+        "engine-hud" | "engine-input" | "engine-audio" | "engine-telemetry" => gpu || ui(to),
         "engine-harness" | GPU_TESTS => ui(to),
         _ => false,
     }
@@ -109,12 +112,12 @@ fn check_closure(packages: &Packages, root: &Package, errors: &mut Vec<String>) 
                     ));
                 }
                 if parent.name == root.name
-                    && to == "engine-input"
+                    && matches!(to, "engine-input" | "engine-audio")
                     && requests.contains("native")
-                    && (root.name != STUDIO || !features::gated_by_ui(root, dep))
+                    && (root.name != STUDIO || !features::gated_by(root, dep, "ui"))
                 {
                     errors.push(format!(
-                        "engine-input/native requires an optional Studio dependency: {next}"
+                        "{to}/native requires an optional Studio dependency: {next}"
                     ));
                 }
                 pending.push_back((target, next, requests));
@@ -152,7 +155,13 @@ pub(super) fn violations(packages: &Packages) -> Vec<String> {
             if let Some(reason) = direct(name, dep, internal) {
                 errors.push(format!("{reason}: {edge}"));
             }
-            if name == STUDIO && ui(&dep.name) && !features::gated_by_ui(package, dep) {
+            if name == "engine-audio"
+                && matches!(dep.name.as_str(), "kira" | "cpal" | "symphonia")
+                && !features::gated_by(package, dep, "native")
+            {
+                errors.push(format!("audio device must be gated by native: {edge}"));
+            }
+            if name == STUDIO && ui(&dep.name) && !features::gated_by(package, dep, "ui") {
                 errors.push(format!(
                     "Studio must gate its optional dependency behind ui: {edge}"
                 ));

@@ -138,13 +138,22 @@ fn build_cpu_and_cook_cells_run_without_vulkan() -> Result<()> {
             {"t": 1, "eye": [1, 0, 1], "target": [1, 0, 0]}
         ]}
     });
-    let pkg = r.parse(&spec.to_string(), Path::new("cpu_demo/scene.json"))?;
+    // Empty manifests still load without an audio directory.
+    let legacy = r.parse(&spec.to_string(), Path::new("cpu_demo/scene.json"))?;
+    assert!(legacy.manifest.audio.is_empty());
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(tmp.path().join("bell.wav"), b"copy verbatim")?;
+    let mut spec = spec;
+    spec["audio"] = serde_json::json!({
+        "clips": [{"id":"bell","file":"bell.wav"},{"id":"echo","file":"bell.wav"}],
+        "cues": [{"at_s": 2.5, "event":{"op":"play","clip":"bell"}}]
+    });
+    let pkg = r.parse(&spec.to_string(), &tmp.path().join("scene.json"))?;
     let (ctx, count) = pkg.build_cpu(Path::new("."), 3, None)?;
     assert_eq!(count, 3);
     assert_eq!(ctx.world.blueprints().len(), 1);
     assert!(ctx.assets.type_revision::<engine_assets::MeshAsset>() >= 1);
 
-    let tmp = tempfile::tempdir()?;
     let dir = tmp.path().join("cooked");
     let cooked = pkg.cook_cells(&ctx.world, &ctx.assets, &dir, 3)?;
     assert_eq!(cooked, 1);
@@ -154,7 +163,18 @@ fn build_cpu_and_cook_cells_run_without_vulkan() -> Result<()> {
         info.file_bytes,
         dir.join("cell_0_0.wcell").metadata()?.len()
     );
+    std::fs::remove_file(tmp.path().join("bell.wav"))?;
+    assert_eq!(std::fs::read(dir.join("bell.wav"))?, b"copy verbatim");
     let (mut loaded, _) = cooked.build_cpu(tmp.path(), 3, None)?;
+    let timeline = loaded
+        .world
+        .resource_mut::<engine_audio::AudioTimeline>()
+        .unwrap();
+    assert!(timeline.drain_due(2.)?.is_empty());
+    assert_eq!(
+        timeline.drain_due(2.5)?,
+        [engine_audio::AudioEvent::play("bell")]
+    );
     assert_eq!(
         loaded.world.blueprints()[&glam::IVec3::ZERO].content_bounds(),
         ctx.world.blueprints()[&glam::IVec3::ZERO].content_bounds()

@@ -50,6 +50,10 @@ function Invoke-WorkspaceChecks {
     Invoke-CargoCheck 'native-input' @('test', '--locked', '-p', 'engine-input', '--features', 'native') @(
         'destroying_hidden_popup_removes_both_hooks_and_releases_shared_state'
     )
+    Invoke-CargoCheck 'native-audio' @('test', '--locked', '-p', 'engine-audio', '--features', 'native') @(
+        'decoded_samples_obey_transport_pause_volume_seek_and_retirement'
+        'stream_decodes_off_thread_and_stops_while_game_is_paused'
+    )
     Invoke-CargoCheck 'workspace' @('test', '--locked', '--workspace', '--quiet')
 }
 

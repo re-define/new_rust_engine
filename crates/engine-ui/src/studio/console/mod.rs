@@ -28,7 +28,7 @@ pub(super) struct Console {
     scroll: ScrollHandle,
     focus: Arc<AtomicBool>,
     painted_focus: bool,
-    last_controller_reply: Option<u64>,
+    last_console_reply: Option<u64>,
 }
 
 impl Console {
@@ -39,7 +39,7 @@ impl Console {
             scroll: ScrollHandle::new(),
             focus,
             painted_focus: false,
-            last_controller_reply: None,
+            last_console_reply: None,
         };
         console.write(OUTPUT, "Type help for commands or ui list for panels.");
         console.write(
@@ -57,15 +57,15 @@ impl Console {
         self.painted_focus != self.focused()
     }
 
-    pub(super) fn controller_reply(&mut self, reply: Option<(u64, &'static str)>) -> bool {
+    pub(super) fn console_reply(&mut self, reply: Option<(u64, &str)>) -> bool {
         let Some((seq, message)) = reply else {
             return false;
         };
-        if self.last_controller_reply == Some(seq) {
+        if self.last_console_reply == Some(seq) {
             return false;
         }
-        self.last_controller_reply = Some(seq);
-        self.write(OUTPUT, message);
+        self.last_console_reply = Some(seq);
+        self.write(OUTPUT, message.to_owned());
         true
     }
 
@@ -297,11 +297,11 @@ mod tests {
     #[test]
     fn repeated_telemetry_does_not_reprint_the_same_reply_after_clear() {
         let mut console = Console::new(Arc::default());
-        assert!(console.controller_reply(Some((0, "No gamepad"))));
+        assert!(console.console_reply(Some((0, "No gamepad"))));
         console.output.clear();
-        assert!(!console.controller_reply(Some((0, "No gamepad"))));
-        assert!(!console.controller_reply(None));
-        assert!(console.controller_reply(Some((1, "Gamepad connected"))));
+        assert!(!console.console_reply(Some((0, "No gamepad"))));
+        assert!(!console.console_reply(None));
+        assert!(console.console_reply(Some((1, "Gamepad connected"))));
         assert_eq!(console.output.len(), 1);
         assert_eq!(console.output[0].1, "Gamepad connected");
     }

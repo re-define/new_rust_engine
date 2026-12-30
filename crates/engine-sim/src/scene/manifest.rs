@@ -69,6 +69,8 @@ pub(super) struct Manifest {
     pub(super) chunks: Vec<ExternalChunk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) render_blocks: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "engine_audio::AudioPlan::is_empty")]
+    pub(super) audio: engine_audio::AudioPlan,
     pub(super) camera: CameraPath,
 }
 
@@ -80,6 +82,7 @@ impl Manifest {
             self.version
         );
         ensure!(!self.title.trim().is_empty(), "scene title is empty");
+        self.audio.validate()?;
         let mut asset_ids = std::collections::HashSet::new();
         for asset in &self.assets {
             ensure!(

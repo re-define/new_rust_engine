@@ -2,10 +2,12 @@
 
 - **所属层级**：Layer 5（宿主应用与 CLI 入口）
 - **Crate 路径**：`apps/citadel-studio`
-- **编译特性**：`default = ["ui"]`、`ui = ["dep:engine-input", "dep:engine-ui", "dep:crossbeam-channel"]`（`--no-default-features` 编译无界面纯 CLI 宿主）、`dlss = ["render-ngx/sdk"]`
-- **工作区依赖**：组装 `engine-world`、`engine-render-api`、`engine-runtime`、`engine-input`（可选，`native`）、`engine-ui`（可选）、`engine-baker`、`engine-harness`、`render-ngx` 及内置场景包 `scene-afterlight`、`scene-meadow`；`[dev-dependencies]` 为空，端到端 GPU 集成测试由 [`engine-gpu-tests`](engine-gpu-tests.md) 承载。
+- **编译特性**：`default = ["ui"]`、`ui = ["dep:engine-audio", "dep:engine-input", "dep:engine-ui", "dep:crossbeam-channel"]`（`--no-default-features` 编译无界面纯 CLI 宿主）、`dlss = ["render-ngx/sdk"]`
+- **工作区依赖**：组装 `engine-world`、`engine-render-api`、`engine-runtime`、`engine-input` 与 `engine-audio`（可选，`native`）、`engine-ui`（可选）、`engine-baker`、`engine-harness`、`render-ngx` 及内置场景包 `scene-afterlight`、`scene-meadow`；`[dev-dependencies]` 为空，端到端 GPU 集成测试由 [`engine-gpu-tests`](engine-gpu-tests.md) 承载。
 
 ---
+
+在 [`interactive/audio.rs`](../../apps/citadel-studio/src/interactive/audio.rs) 按场景建立独立消息游标，切换时先销毁旧输出，回滚也会重建时间线。`audio status` 可查游戏秒、声部数、启动数与错误。 详见[音频手册](engine-audio.md)。
 
 ## 1. 模块职责与双线程交互架构
 
@@ -32,6 +34,7 @@ apps/citadel-studio/
     │   └── validate.rs      # 跨模式约束、输出路径防冲突与重构组合校验
     ├── packages.rs          # 内置场景包注册 (project, afterlight, afterlight-combat, meadow)、UiLaunchConfig 与 StudioRun
     ├── interactive.rs       # #[cfg(feature = "ui")] GPUI 主线程 <-> engine-game-thread 启动器与活体交换链热切换循环
+    ├── interactive/audio.rs    # 世界消息消费、音频控制与场景切换回收
     ├── interactive/controls.rs # 原生设备与控制台动作帧边界、相机与手柄振动
     ├── preview_worker.rs    # #[cfg(feature = "ui")] 非阻塞 studio-asset-preview 线程、请求合并与过期回执过滤
     ├── studio_session.rs    # #[cfg(feature = "ui")] StudioSession 工程管理、本地/外部资产引用与清单写回
@@ -64,7 +67,7 @@ apps/citadel-studio/
 
 ## 4. 视口输入、覆写优先级与无界面构建
 
-- **原生输入与动作汇合**：`run_interactive_studio` 共享控制台焦点标志并将 `InputReceiver` 交予游戏线程；`EngineRuntime::drain_ui_commands_with` 优先分派运行时命令，`ViewportControls` 消费 `tour`、`pause`、`step`、`rumble`，其余转交 `StudioSession`。每帧先执行排队控制台动作再采样原生设备并沿同一路径分派（暂停时仍可移动自由相机）。手柄试振向低频/高频马达分别发送 `0.36` 与 `0.18`（持续 `180 ms`），经 `controller_reply` 回报控制台。
+- **原生输入与动作汇合**：`run_interactive_studio` 共享控制台焦点标志并将 `InputReceiver` 交予游戏线程；`EngineRuntime::drain_ui_commands_with` 优先分派运行时命令，`ViewportControls` 消费 `tour`、`pause`、`step`、`rumble`，其余转交 `StudioSession`。每帧先执行排队控制台动作再采样原生设备并沿同一路径分派（暂停时仍可移动自由相机）。手柄试振向低频/高频马达分别发送 `0.36` 与 `0.18`（持续 `180 ms`），经 `console_reply` 回报控制台。
 - **场景覆写与 HUD**：`StudioRun::set_clock` 在场景加载后应用 `--hour`、`--debug-view`、`--hud` 及显式指定的 `--clouds`、`--particles`、`--pcg`（省略后三项时保留场景作者默认值）。诊断 HUD 默认关闭；`--hud` 可在交互或离屏模式启用并进入抓帧/录屏，视觉对比与吞吐基准应固定 HUD 状态。
 - **纯无头裁剪**：`cargo build -p citadel-studio --no-default-features` 移除 `engine-ui` 与原生输入依赖，保留全部离线烘焙、评测、录制与无头 HUD 合成能力。
 

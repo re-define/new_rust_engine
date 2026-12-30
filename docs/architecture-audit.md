@@ -1,6 +1,6 @@
 # 全工作区架构审计摘要（Architecture Audit）
 
-工作区包含 **36 个 Crate**（六层无环依赖拓扑）与 **187 个 Slang 源文件**（按 11 个功能子目录组织，根目录零散落）。本页汇总当前架构的关键不变量、可重复验证入口与已知演进权衡。
+工作区包含 **37 个 Crate**（六层无环依赖拓扑）与 **187 个 Slang 源文件**（按 11 个功能子目录组织，根目录零散落）。本页汇总当前架构的关键不变量、可重复验证入口与已知演进权衡。
 
 - 全局拓扑、数据布局与跨模块契约见[系统架构](architecture.md)、[数据结构与 ABI](data-structures-and-abi.md)和[接口契约](contracts-and-interfaces.md)。
 - 逐包状态与后续验证条件见[逐模块审查](module-review.md)，真机性能与画质基线见[真机验证](validation.md)。
@@ -21,6 +21,7 @@
 | 光追持久池与 KHR 回退 | 静态页（131,072 槽）与动态实例（65,536 槽）预算分离，预检拒绝超限时保持既有映射；几何页、CLAS 与 TLAS 绑定同一加速后端，近场风动按 22 m 筛选且远景保留静态几何；PTLAS、KHR-TLAS 与标准 KHR 均复用 `PersistentRayPool`，动态蒙皮按精确矩阵去重并对齐已退休上传槽。 | 三后端 240 帧资源审计、131,072 静态槽边界与碎片复用测试 |
 | 光照与混合反射 | GI12 世界缓存救援扣除直达天光；反射分类与追踪共用 BRDF 查找表，默认屏幕优先、硬件补查并按 GGX 宽度 `r²` 混合；细长店招灯管采用确定性采样避免随机闪烁。 | `engine-gpu-tests` 光学/湿路/屏外反射与多视角连续性测试 |
 | 时域、地表与 HUD | 原生 TAA 对齐风格化半影与反照率，区分天空粒子与几何轮廓亚像素换面，外部重构按输入法线判天；RVT 保留静态覆雪遮罩，换季按当帧矩阵与雪量实时着色；`HudComposite` 合并诊断与自定义图元且置于调试视图之后，不进入时域历史。 | `--quality-gate`、`--flicker-audit`、三季过渡与 HUD 真机像素读回 |
+| 交互音频 | 设备仅随 Studio 的 `ui` 特性启用。游戏时钟驱动有界队列，切场景时先释放旧混音器。 | `engine-audio` 原生混音测试、`engine-sim` 时钟与场景烘焙测试、`audio_probe` 真机验证 |
 | 视口、窗口与工程管理 | 主视口键鼠与 XInput 振动归 `engine-input`，GPUI 负责控制台与按需订阅面板；资产预览绑定独立相机且不改动场景实例；项目切换按代次隔离异步回执并事务化移交活体交换链，停机先停帧、释放交换链再销毁原生窗口。 | `engine-input` 原生窗口测试、`engine-ui` 与 `citadel-studio` 开关窗及热切回归 |
 | 自动化门禁与代码卫生 | `-Suite Contracts` 锁死依赖边界、文档路径与代码卫生（禁用 `#[allow(dead_code/too_many_arguments/warnings)]`、环境变量白名单、着色器目录规范、生产/测试文件行数上限 700/800 与 GPU 测试隔离）；`-Suite Gpu` 串行验收光学、GPU 套件、双场景画质门禁、日间 VSM 与 GPUI 窗口。 | `scripts/check.ps1`、`.githooks/pre-push`、`crates/engine-runtime/tests/repo_hygiene.rs` |
 

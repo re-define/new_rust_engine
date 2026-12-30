@@ -4,6 +4,8 @@
 
 ---
 
+控制台支持 `audio list` 和 `audio status` 查询当前场景，`audio at 2.5 bell` 按绝对游戏时间请求播放。界面只构造 `commands::Audio`，除数值校验外，资源和设备检查由 Studio 完成。 详见[音频手册](engine-audio.md)。
+
 ## 1. 工作台布局与控制台命令
 
 启动时 Vulkan 视口占据控制台上方全部可用区域，`StudioLaunchOptions::default()` 将 `initial_tab` 设为 `None`（默认无固定工具栏、状态栏或侧栏）。窗口标题初始为 `Citadel Studio`，收到场景工程快照后附加场景名并随切换更新。传入 `--ui-tab <panel>` 可在启动时打开指定检视器；`ui hide` 或面板右上角 **Hide** 恢复默认布局。
@@ -38,7 +40,7 @@ HUD 合成路径见 [engine-hud](engine-hud.md) 与 [render-post](render-post.md
 - **异步开窗与原生视口**：GPUI 经 `gpui_platform::application()` 创建平台实例，`App::open_window` 先建隐藏外壳，待原生视口创建成功再安装 `StudioView` 并显示主窗口，`launch_gpui_studio_with_options` 将 `Result<Rc<dyn ViewportSurface>>` 交回宿主（图形版 PerMonitorV2 与 Common Controls 清单由 `gpui_platform` 提供）。
 - **像素对齐的原生子窗口**：`ViewportSurface` 暴露原生窗口/显示句柄、像素尺寸与布局元素。Windows 下使用主窗口持有的 `WS_POPUP`（`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`）供 Vulkan 交换链直接呈现。布局与缩放时将 GPUI 逻辑四边乘缩放率后分别舍入再算宽高，避免非整数 DPI 与相邻控件出现缝隙；最小化或布局为空时隐藏视口。
 - **输入直连与焦点互斥**：宿主将原生句柄交予 [engine-input](engine-input.md)，主视口键鼠、滚轮、捕获与手柄均由原生后端直连处理，不经 GPUI 或 `UiBridge` 转发。宿主与 `StudioLaunchOptions.console_focus` 共享 `Arc<AtomicBool>`：为 `true` 时控制台独占文本编辑、原生后端暂停游戏输入。浮动预览窗口交互仅控制预览相机。
-- **桥接通道与按需轮询**：`UiBridge.cmd_tx` 发送 `SetPanel(Option<&'static str>)`、`SetHud` 等类型化 `UiCommand`；`GPU` 面板仅在可见且未冻结时每 12 帧请求一次硬件时间戳采样。主线程前景异步任务约每 16 ms 轮询连接、`telemetry_rx`（三缓冲快照）与 `preview_rx`（BGRA8 预览帧），不依赖绘制回调（最小化时仍可收帧与退出）且不限制 Vulkan 帧率；关闭检视器时帧号递增不触发静态控制台重绘。操作反馈按 `SceneProjectSnapshot.revision`、手柄回复按 `controller_reply` 序号去重。
+- **桥接通道与按需轮询**：`UiBridge.cmd_tx` 发送 `SetPanel(Option<&'static str>)`、`SetHud` 等类型化 `UiCommand`；`GPU` 面板仅在可见且未冻结时每 12 帧请求一次硬件时间戳采样。主线程前景异步任务约每 16 ms 轮询连接、`telemetry_rx`（三缓冲快照）与 `preview_rx`（BGRA8 预览帧），不依赖绘制回调（最小化时仍可收帧与退出）且不限制 Vulkan 帧率；关闭检视器时帧号递增不触发静态控制台重绘。操作反馈按 `SceneProjectSnapshot.revision`、手柄回复按 `console_reply` 序号去重。
 - **无损关闭握手与自动验收**：关闭主窗口或达到 `auto_close_after_frames`（需引擎帧号达标且 GPUI 至少绘制 4 帧，无面板时输出 `tab=none`）时，主窗口仅发送一次 `UiCommand::shutdown()`、关闭预览并保持消息泵运行；待游戏线程排空并释放交换链后丢弃 `EngineBridgeEnd`，主窗口检测到断开再销毁原生视口，防止末帧 `ERROR_SURFACE_LOST_KHR`。
 
 ---

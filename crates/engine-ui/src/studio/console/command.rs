@@ -16,9 +16,11 @@ pub(super) enum Action {
 }
 
 const HUD_USAGE: &str = "Use hud on|off or hud stats|ecs|stream|crosshair on|off";
-pub(super) const HELP: [&str; 3] = [
+pub(super) const HELP: [&str; 5] = [
     "ui <panel>  ·  ui list  ·  ui hide  ·  hud on|off  ·  hud stats|ecs|stream|crosshair on|off",
     "stats  ·  ecs.stats  ·  stream.stats  ·  tour  ·  pause  ·  step  ·  rumble  ·  view <name>  ·  reload",
+    "audio list  ·  audio status  ·  audio play|pause|resume|stop <clip>  ·  audio stop-all",
+    "audio at <game_s> <clip>  ·  audio seek <clip> <s>  ·  audio volume <clip> <dB>  ·  audio master <dB>",
     "Up / Down  History     Ctrl+U  Erase line     clear  Clear output     Esc  Return to viewport",
 ];
 
@@ -72,10 +74,50 @@ pub(super) fn parse(
         ["pause"] => UiCommand::new(cmd::TogglePause),
         ["step"] => UiCommand::new(cmd::Step),
         ["tour"] => UiCommand::new(cmd::ToggleTour),
+        ["audio", args @ ..] => UiCommand::new(audio_command(args)?),
         ["rumble"] => UiCommand::new(cmd::TestRumble),
         _ => return Err("Unknown command or arguments. Type help for the command list."),
     };
     Ok(Send(command))
+}
+
+fn audio_command(args: &[&str]) -> Result<cmd::Audio, &'static str> {
+    use cmd::Audio::*;
+    let time = |s: &str| {
+        let t = s.parse::<f64>().map_err(|_| "Expected seconds")?;
+        std::time::Duration::try_from_secs_f64(t).map_err(|_| "Expected non-negative seconds")?;
+        Ok::<_, &'static str>(t)
+    };
+    let db = |s: &str| {
+        let value = s.parse::<f32>().map_err(|_| "Expected gain in dB")?;
+        if !(-60.0..=0.0).contains(&value) {
+            return Err("Expected a gain from -60 to 0 dB");
+        }
+        Ok(value)
+    };
+    Ok(match args {
+        ["list"] => List,
+        ["status"] => Status,
+        ["play", clip] => Play((*clip).into()),
+        ["at", seconds, clip] => At {
+            seconds: time(seconds)?,
+            clip: (*clip).into(),
+        },
+        ["pause", clip] => Pause((*clip).into()),
+        ["resume", clip] => Resume((*clip).into()),
+        ["stop", clip] => Stop((*clip).into()),
+        ["stop-all"] => StopAll,
+        ["volume", clip, gain] => Volume {
+            clip: (*clip).into(),
+            gain_db: db(gain)?,
+        },
+        ["master", gain] => Master(db(gain)?),
+        ["seek", clip, seconds] => Seek {
+            clip: (*clip).into(),
+            seconds: time(seconds)?,
+        },
+        _ => return Err("Unknown audio command. Type help for playback controls."),
+    })
 }
 
 pub(super) fn stats(t: &TelemetrySnapshot) -> String {
@@ -145,6 +187,32 @@ mod tests {
         assert!(matches!(request("ui hide"), Ok(Action::Panel(None))));
         assert!(request("ui unregistered").is_err());
         assert!(request("ui assets more").is_err());
+    }
+
+    #[test]
+    fn audio_console_preserves_absolute_game_time_and_rejects_invalid_values() {
+        let request = |line| parse(line, std::iter::empty());
+        let Action::Send(command) = request("Audio AT 2.125 Bell").unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            command.downcast::<cmd::Audio>().unwrap(),
+            cmd::Audio::At {
+                seconds: 2.125,
+                clip: "bell".into()
+            }
+        );
+        for invalid in [
+            "audio",
+            "audio at -1 a",
+            "audio at NaN a",
+            "audio seek a inf",
+            "audio master 1",
+            "audio volume a -61",
+            "audio stop-all xyz",
+        ] {
+            assert!(request(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

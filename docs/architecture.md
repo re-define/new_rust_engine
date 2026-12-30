@@ -1,6 +1,6 @@
 # NewRustEngine 系统架构全景（System Architecture）
 
-本文描述 NewRustEngine（Rust 2024 工作区，36 个 Crate）的六层单向依赖拓扑、跨线程并发流水线与单帧端到端数据流。
+本文描述 NewRustEngine（Rust 2024 工作区，37 个 Crate）的六层单向依赖拓扑、跨线程并发流水线与单帧端到端数据流。
 
 ---
 
@@ -17,7 +17,7 @@ flowchart TD
     L2B["Layer 2B — 渲染内核与 Vulkan 后端 (3 Crates)<br/>engine-render-core · engine-rdg · engine-rhi-vulkan"]
     L2A["Layer 2A — 渲染与 RHI 抽象契约 (2 Crates)<br/>engine-render-api · engine-rhi"]
     L1["Layer 1 — 资产与模拟领域层 (7 Crates)<br/>engine-assets · engine-procgen · engine-world<br/>engine-physics · engine-mover · engine-uaf · engine-vfx"]
-    L0["Layer 0 — 基础原语、输入、HUD 与构建底座 (7 Crates)<br/>engine-core · engine-gpu-abi · engine-jobs · engine-telemetry<br/>engine-input · engine-hud · engine-shader-build"]
+    L0["Layer 0 — 基础原语、输入、音频、HUD 与构建底座 (8 Crates)<br/>engine-core · engine-gpu-abi · engine-jobs · engine-telemetry<br/>engine-input · engine-audio · engine-hud · engine-shader-build"]
     L5 --> L0
     L4A --> L0
     L4B --> L0
@@ -42,7 +42,7 @@ flowchart TD
 
 | 层级 | Crate 数量 | 包含模块 | 核心职责与关键边界 |
 | :--- | :---: | :--- | :--- |
-| **Layer 0** | **7** | `engine-core`, `engine-gpu-abi`, `engine-jobs`, `engine-telemetry`, `engine-shader-build`, `engine-input`, `engine-hud` | 内存池与代次句柄、GPU 常量单一真相源、任务/I/O 池、遥测协议、Slang 编译与布局断言、原生视口输入和 HUD 绘制列表。 |
+| **Layer 0** | **8** | `engine-core`, `engine-gpu-abi`, `engine-jobs`, `engine-telemetry`, `engine-shader-build`, `engine-input`, `engine-audio`, `engine-hud` | 内存池与代次句柄、GPU 常量单一真相源、任务/I/O 池、遥测协议、Slang 编译与布局断言、视口输入、音频事件和 HUD 绘制列表。 |
 | **Layer 1** | **7** | `engine-assets`, `engine-procgen`, `engine-world`, `engine-physics`, `engine-mover`, `engine-uaf`, `engine-vfx` | 资产注册表与 `.ndag`/`.vtex` 烘焙、纯数据 `HiGen`、三态 World Partition + `StaticScene`/`FastGeo` + 分页并行 ECS、双轨物理、Mover 2.0、UAF 动画 VM 与 Niagara 特效编译。无渲染器/Vulkan 依赖；`engine-uaf` 不直接依赖 `engine-mover`/`engine-physics`。 |
 | **Layer 2** | **5** | `engine-rhi`, `engine-render-api`, `engine-rhi-vulkan`, `engine-rdg`, `engine-render-core` | 后端无关 `engine-rhi`、渲染公共契约 `engine-render-api`、四阶段多队列图编译器 `engine-rdg`、Vulkan 1.4/1.3 Bindless/BDA/CLAS/PTLAS 后端 `engine-rhi-vulkan`，以及无 `engine-world`/`engine-vfx` 依赖的 `engine-render-core`（持久 `GPUScene`、MegaGeometry `RayScene`、NDAG/SVT/RVT 流式与特性宿主）。 |
 | **Layer 3** | **8** | `render-geometry`, `render-material`, `render-shadow`, `render-lighting`, `render-denoise`, `render-effects`, `render-post`, `render-ngx` | 互不依赖的自治 `RenderSystem` 插件，各自管理私有管线与 `FeatureStorage`，仅经 `RenderBlackboard` 与 `prod::*` 令牌协作。全部 8 包无 `engine-world` 依赖；除原生 SDK 桥接器 `render-ngx` 外均无 `engine-rhi-vulkan`/`ash` 依赖。 |
@@ -50,6 +50,8 @@ flowchart TD
 | **Layer 5** | **3** | `scene-afterlight`, `scene-meadow`, `citadel-studio` | 声明式场景包仅依赖 `engine-sim` 与 `engine-render-api`，禁止引入运行时、渲染内核、Vulkan 或 UI；`citadel-studio` 为唯一顶层宿主，`ui` 为可选特性（`--no-default-features` 可无 `gpui` 编译）。 |
 
 ---
+
+[场景音频](modules/engine-audio.md)沿独立路径输出。`engine-sim` 将游戏时间命中的事件写入世界消息。交互宿主在帧末读取，已登记音频的场景独占一个播放控制线程，Kira 管理设备回调及长音频解码。关停时先断开该场景的命令通道并等待控制线程退出。
 
 ## 2. 跨线程并发与双线程池执行模型
 
@@ -140,4 +142,4 @@ sequenceDiagram
 
 - [核心、VFX 与 HUD 的跨语言布局与磁盘格式](data-structures-and-abi.md)
 - [跨模块 Trait、开放注册表与本地边界检查](contracts-and-interfaces.md)
-- [36 个模块手册](README.md) · [逐模块审查](module-review.md) · [验证数据](validation.md) · [架构审计记录](architecture-audit.md)
+- [37 个模块手册](README.md) · [逐模块审查](module-review.md) · [验证数据](validation.md) · [架构审计记录](architecture-audit.md)
