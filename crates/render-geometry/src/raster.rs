@@ -93,6 +93,17 @@ impl Geometry<'_> {
             pad: 0,
         };
         let pipes = &self.pipes;
+        let has_cutout_vm = scene.has_interpreted_cutout();
+        let vis_none = if has_cutout_vm {
+            pipes.geometry_vis
+        } else {
+            pipes.geometry_vis_no_vm
+        };
+        let vis_cull = if has_cutout_vm {
+            pipes.geometry_vis_cull
+        } else {
+            pipes.geometry_vis_cull_no_vm
+        };
         self.env.record_depth_batches_with_pipeline(
             &scene.world.draw_batches,
             Format::D32Sfloat,
@@ -100,8 +111,8 @@ impl Geometry<'_> {
             |b| match (b.has_discard, b.two_sided) {
                 (false, false) => pipes.geometry_vis_opaque_cull,
                 (false, true) => pipes.geometry_vis_opaque,
-                (true, false) => pipes.geometry_vis_cull,
-                (true, true) => pipes.geometry_vis,
+                (true, false) => vis_cull,
+                (true, true) => vis_none,
             },
             |rec, b| {
                 let pc = GeometryPush {
@@ -158,10 +169,11 @@ impl Geometry<'_> {
         } else {
             self.pipes.cluster
         };
+        let coverage_pipe = cluster.select_coverage(self.audit || scene.has_interpreted_cutout());
         for (word, pipeline) in [
             (lists.hw_tri_word, cluster.opaque),
             (twosided_word, cluster.opaque_twosided),
-            (coverage_word, cluster.coverage),
+            (coverage_word, coverage_pipe),
         ] {
             tri_pc.count_word_idx = word + 3;
             rec.bind_graphics_pipeline(pipeline);

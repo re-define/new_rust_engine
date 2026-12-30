@@ -22,7 +22,10 @@ pub(in crate::geometry_streaming) struct PendingDagMetadata {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DagAssetRayInfo {
     pub(crate) asset_desc_bda: u64,
-    pub(crate) revision: u32,
+    pub(crate) tier_revisions: [u32; 3],
+    pub(crate) tier_eff_err: [f32; 3],
+    pub(crate) tier_cut_clusters: [u32; 3],
+    pub(crate) tier_split_mask: u8,
     pub(crate) min_voxel_error: f32,
     pub(crate) bounds_radius: f32,
     pub(crate) root_uploaded: bool,
@@ -52,6 +55,21 @@ pub(in crate::geometry_streaming) struct RegisteredDagAsset {
     pub(in crate::geometry_streaming) min_voxel_error: f32,
     pub(in crate::geometry_streaming) bounds_radius: f32,
     pub(in crate::geometry_streaming) multi_tier: bool,
+    /// Per-tier monotonic revision counters (`[Near, Mid, Far]`): fine streaming page installs
+    /// and evictions invalidate only tiers with `eff_err < page_max_parent_err`.
+    pub(in crate::geometry_streaming) tier_revisions: [u32; 3],
+    /// Exact voxel-clamped CLOD thresholds passed directly to `cs_blas_select` (zero FMA drift).
+    pub(in crate::geometry_streaming) tier_eff_err: [f32; 3],
+    /// Pre-propagation max `g.parent_error` per streaming page (`0..num_streaming_pages`, `+INF` if non-finite).
+    pub(in crate::geometry_streaming) page_max_parent_err: Vec<f32>,
+    /// Per-page 2-bit tier divergence mask across `0..num_root_pages + num_streaming_pages`.
+    pub(in crate::geometry_streaming) page_splits_tiers: Vec<u8>,
+    /// Resident page refcounts for tier boundaries `(0|1, 1|2)`; `0` proves bit-identical cuts.
+    pub(in crate::geometry_streaming) resident_split_counts: [u32; 2],
+    /// Per-page cluster counts satisfying `g.parent_error > tier_eff_err[t]`.
+    pub(in crate::geometry_streaming) page_tier_clusters: Vec<[u32; 3]>,
+    /// Tight per-tier upper bound on resident cut clusters.
+    pub(in crate::geometry_streaming) resident_tier_clusters: [u32; 3],
     /// Streaming page indices (`0..num_streaming_pages`) pinned in VRAM to guarantee a 100%
     /// watertight triangle cut beneath every voxel branch for 360-degree MegaGeometry ray tracing.
     pub(in crate::geometry_streaming) pinned_ray_pages: Vec<bool>,
@@ -109,6 +127,62 @@ impl RegisteredDagAsset {
         page: u32,
     ) -> impl Iterator<Item = Option<u32>> + '_ {
         self.streaming_parents(page).map(|p| self.stream_slot(p))
+    }
+
+    pub(in crate::geometry_streaming) fn bump_all_tier_revisions(&mut self) {
+        for rev in &mut self.tier_revisions {
+            *rev = rev.wrapping_add(1);
+        }
+    }
+
+    pub(in crate::geometry_streaming) fn on_stream_page_installed(&mut self, page: u32) {
+        let p = page as usize;
+        let s_idx = p - self.num_root_pages as usize;
+        let max_pe = self.page_max_parent_err[s_idx];
+        let page_clusters = self.page_tier_clusters[p];
+        for ((rev, &err), (res_c, &add_c)) in self
+            .tier_revisions
+            .iter_mut()
+            .zip(&self.tier_eff_err)
+            .zip(self.resident_tier_clusters.iter_mut().zip(&page_clusters))
+        {
+            if max_pe > err {
+                *rev = rev.wrapping_add(1);
+            }
+            *res_c = res_c.saturating_add(add_c);
+        }
+        let split = self.page_splits_tiers[p];
+        if (split & 1) != 0 {
+            self.resident_split_counts[0] += 1;
+        }
+        if (split & 2) != 0 {
+            self.resident_split_counts[1] += 1;
+        }
+    }
+
+    pub(in crate::geometry_streaming) fn on_stream_page_evicted(&mut self, page: u32) {
+        let p = page as usize;
+        let s_idx = p - self.num_root_pages as usize;
+        let max_pe = self.page_max_parent_err[s_idx];
+        let page_clusters = self.page_tier_clusters[p];
+        for ((rev, &err), (res_c, &sub_c)) in self
+            .tier_revisions
+            .iter_mut()
+            .zip(&self.tier_eff_err)
+            .zip(self.resident_tier_clusters.iter_mut().zip(&page_clusters))
+        {
+            if max_pe > err {
+                *rev = rev.wrapping_add(1);
+            }
+            *res_c = res_c.saturating_sub(sub_c);
+        }
+        let split = self.page_splits_tiers[p];
+        if (split & 1) != 0 {
+            self.resident_split_counts[0] = self.resident_split_counts[0].saturating_sub(1);
+        }
+        if (split & 2) != 0 {
+            self.resident_split_counts[1] = self.resident_split_counts[1].saturating_sub(1);
+        }
     }
 }
 

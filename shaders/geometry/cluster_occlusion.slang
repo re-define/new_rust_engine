@@ -62,12 +62,54 @@ bool admitUpperHalf(uint* args, bool active, bool main) {
     return active && first + offset < half_limit;
 }
 
+// Dispatch-uniform Hi-Z footer and NPOT mip table hoisted once per 64-thread workgroup.
+groupshared HiZUniformHeader sHiZ;
+groupshared uint2            sHiZMip[16];
+
+bool occludedByHiZFast(GpuCamera cam, float4 sphere) {
+    if (sHiZ.valid == 0u || sphere.w > 92.0 || length(sphere.xyz) < (sphere.w + 4.5)) return false;
+    uint2 a, b;
+    float nearest_z;
+    if (!projectHiZSphereRect(
+        sHiZ.vp, sphere.xyz + sHiZ.rebase_delta, sphere.w,
+        uint2(pc.hiz_width, pc.hiz_height),
+        0.5 * float2(cam.screen_and_counts.xy),
+        a, b, nearest_z
+    )) {
+        return false;
+    }
+    uint mip = hizMipForRect(a, b, sHiZ.max_mip);
+    a >>= mip;
+    b >>= mip;
+    uint2 mi = sHiZMip[mip];
+    float farthest = hizFetch4Tap((float*)pc.hiz_bda, mi.x, mi.y, a, b);
+    return (nearest_z + 0.000012) < farthest;
+}
+
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     uint pass_mode = pc.pass_and_soft_cap & 1u;
     uint max_soft_brick = pc.pass_and_soft_cap >> 1u;
     bool main = pass_mode == 0u;
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+    if (ordinal == 0u) {
+        sHiZ = loadHiZUniformHeader(
+            cam, pc.hiz_bda, pc.hiz_width, pc.hiz_height, pc.hiz_footer_offset, main
+        );
+        if (sHiZ.valid != 0u) {
+            uint2 sz = uint2(pc.hiz_width, pc.hiz_height);
+            uint off = 0u;
+            for (uint m = 0u; m < 16u; ++m) {
+                sHiZMip[m] = uint2(off, sz.x);
+                off += sz.x * sz.y;
+                if (sz.x == 1u && sz.y == 1u) break;
+                sz = (sz + 1u) >> 1u;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     uint* args = (uint*)pc.cluster_args_bda;
     uint count = min(args[(main ? CARGS_CAND_PASS1 : CARGS_CAND_PASS2)+3u],pc.max_ranges);
     uint4 record;
@@ -75,10 +117,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     uint inst_idx = record.x;
     uint meshlet_idx = record.y;
     uint part_slot = record.w;
-    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
     DagPart d;
-    if (!openPart(cam,inst,pc.skin_mats_bda,part_slot,(record.z & DAG_PART_SIMPLE)!=0u,d)) return;
+    uint eff_mesh_idx;
+    openClusterPart(cam,inst,pc.skin_mats_bda,part_slot,(record.z & DAG_PART_SIMPLE)!=0u,d,eff_mesh_idx);
     uint64_t page_bda;
     GpuGeomPageHeader hdr;
     GpuMeshlet m;
@@ -98,14 +140,13 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
 
     if ((cam.culling_flags & DAG_CULL_CLUSTER_HIZ)!=0u && (!main || historyValid(cam,inst))) {
         float4 tested = bounds;
-        if (main && !d.simple) {
+        if (main && !d.simple && (instHasPrevModel(inst) || inst.skin_offset != 0xffffffffu)) {
             DagPart old = d;
             GpuDrawInstance prior = inst;
             previousPart(cam,prior,pc.skin_mats_bda,part_slot,old);
             tested = clusterBounds(old,prior,pc.skin_mats_bda,page_bda,hdr,m);
         }
-        DagHiZ hiz = {pc.hiz_bda,pc.hiz_width,pc.hiz_height,pc.hiz_footer_offset};
-        if (dagOccluded(cam,hiz,tested,main)) {
+        if (occludedByHiZFast(cam, tested)) {
             if (main) {
                 uint slot = reserveDag(args,CARGS_CAND_PASS2,1u,pc.max_ranges,0u,false);
                 if (slot < pc.max_ranges) {
@@ -131,7 +172,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
         float scale = cameraFocalPixels(cam) / max(centerDepth,cam.cull_limits.w);
         priority = visiblePageScore(m.cluster_error*d.lodScale,bounds.w,scale);
     }
-    visibleClusterPage(cam,d.asset.runtime_asset_id,meshlet_idx,m,finer,priority,false);
+    visibleClusterPage(cam,hdr.runtime_asset_id,meshlet_idx,m,finer,priority,false);
     uint requested = WaveActiveCountBits(finer);
     if (WaveIsFirstLane() && requested > 0u) InterlockedAdd(args[CARGS_STAT_STREAM_REQUESTS],requested);
     uint eff_mat_idx = d.material;
@@ -150,24 +191,29 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     //  3) Masked / HLOD fade  -> `cluster_mesh` (Late-Z `coverage()` + `hlodCovers()`, slots [limit-1 .. down))
     bool has_alpha_cutout = false;
     bool wants_tess = false;
-    bool two_sided = (d.meshFlags & MESH_FLAG_BACKFACE_CULLABLE) == 0u;
-    if (is_tri && pc.materials_bda != 0) {
-        GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[eff_mat_idx];
-        has_alpha_cutout = (mat.pbr_params.z > 0.0);
-        two_sided = two_sided || (mat.extra_slots.w & MAT_FLAG_DOUBLE_SIDED) != 0u;
-        uint tflags = mat.extra_slots.w;
-        if ((tflags & (MAT_FLAG_TESSELLATE_DISPLACE | MAT_FLAG_TESSELLATE_PN)) != 0u
-            && !has_alpha_cutout
-            && pc.out_soft_tri_bda != 0
-            && cam.tess_offsets_bda != 0)
-        {
-            wants_tess = true;
-            // Pure displacement without PN smoothing fades smoothly to zero beyond 2*LowTessDistance.
-            if ((tflags & MAT_FLAG_TESSELLATE_PN) == 0u && mat.tess_params.z > 0.0 && all_in_front) {
-                float max_disp = max(mat.displacement.x + mat.displacement.y * d.scale, 0.02);
-                float low_tess_dist = (max_disp * cameraFocalPixels(cam)) / mat.tess_params.z;
-                if ((centerDepth - bounds.w) > low_tess_dist * 2.0) {
-                    wants_tess = false;
+    bool two_sided = false;
+    if (is_tri) {
+        uint mesh_flags = ((GpuMeshTableEntry*)cam.mesh_table_bda)[eff_mesh_idx].mesh_flags;
+        two_sided = (mesh_flags & MESH_FLAG_BACKFACE_CULLABLE) == 0u;
+        if (pc.materials_bda != 0) {
+            GpuMaterial* mat = &((GpuMaterial*)pc.materials_bda)[eff_mat_idx];
+            has_alpha_cutout = (mat->pbr_params.z > 0.0);
+            uint tflags = mat->extra_slots.w;
+            two_sided = two_sided || (tflags & MAT_FLAG_DOUBLE_SIDED) != 0u;
+            if ((tflags & (MAT_FLAG_TESSELLATE_DISPLACE | MAT_FLAG_TESSELLATE_PN)) != 0u
+                && !has_alpha_cutout
+                && pc.out_soft_tri_bda != 0
+                && cam.tess_offsets_bda != 0)
+            {
+                wants_tess = true;
+                // Pure displacement without PN smoothing fades smoothly to zero beyond 2*LowTessDistance.
+                float fade_px = mat->tess_params.z;
+                if ((tflags & MAT_FLAG_TESSELLATE_PN) == 0u && fade_px > 0.0 && all_in_front) {
+                    float max_disp = max(d.inflate, 0.02);
+                    float low_tess_dist = (max_disp * cameraFocalPixels(cam)) / fade_px;
+                    if ((centerDepth - bounds.w) > low_tess_dist * 2.0) {
+                        wants_tess = false;
+                    }
                 }
             }
         }
@@ -258,15 +304,16 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
                 sw_out[sbase + bi] = uint4(inst_idx, meshlet_idx, bi | (depth_bucket << 24u), part_slot);
             }
             if (emitted > 0u) {
-                if (WaveActiveAllEqual(depth_bucket)) {
-                    uint bsum = WaveActiveSum(emitted);
-                    if (WaveIsFirstLane()) {
-                        uint dummy;
-                        InterlockedAdd(depth_buckets[sw_block + depth_bucket], bsum, dummy);
+                for (;;) {
+                    uint b = WaveReadLaneFirst(depth_bucket);
+                    if (depth_bucket == b) {
+                        uint bsum = WaveActiveSum(emitted);
+                        if (WaveIsFirstLane()) {
+                            uint dummy;
+                            InterlockedAdd(depth_buckets[sw_block + b], bsum, dummy);
+                        }
+                        break;
                     }
-                } else {
-                    uint dummy;
-                    InterlockedAdd(depth_buckets[sw_block + depth_bucket], emitted, dummy);
                 }
             }
         }
@@ -302,15 +349,16 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
                 brick_out[bslot + g] = uint4(inst_idx, meshlet_idx, (g * 8u) | (depth_bucket << 24u), part_slot);
             }
             if (emitted_wg > 0u) {
-                if (WaveActiveAllEqual(depth_bucket)) {
-                    uint bsum = WaveActiveSum(emitted_wg);
-                    if (WaveIsFirstLane()) {
-                        uint dummy;
-                        InterlockedAdd(depth_buckets[hw_block + depth_bucket], bsum, dummy);
+                for (;;) {
+                    uint b = WaveReadLaneFirst(depth_bucket);
+                    if (depth_bucket == b) {
+                        uint bsum = WaveActiveSum(emitted_wg);
+                        if (WaveIsFirstLane()) {
+                            uint dummy;
+                            InterlockedAdd(depth_buckets[hw_block + b], bsum, dummy);
+                        }
+                        break;
                     }
-                } else {
-                    uint dummy;
-                    InterlockedAdd(depth_buckets[hw_block + depth_bucket], emitted_wg, dummy);
                 }
             }
         }

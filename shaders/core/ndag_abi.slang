@@ -214,7 +214,13 @@ void markGeomPageUsed(GpuCamera cam, uint packed) {
     uint word_idx = phys_slot >> 5u;
     uint bit_mask = 1u << (phys_slot & 31u);
     uint* bits = (uint*)cam.geom_page_used_bits_bda;
-    if ((bits[word_idx] & bit_mask) == 0u) {
+    if (WaveActiveAllEqual(word_idx)) {
+        uint combined = WaveActiveBitOr(bit_mask);
+        if (WaveIsFirstLane() && (bits[word_idx] & combined) != combined) {
+            uint dummy;
+            InterlockedOr(bits[word_idx], combined, dummy);
+        }
+    } else if ((bits[word_idx] & bit_mask) == 0u) {
         uint dummy;
         InterlockedOr(bits[word_idx], bit_mask, dummy);
     }
@@ -355,6 +361,131 @@ ClusterProjection projectCluster(GpuCamera cam, float4 bounds, bool rigid,
     return result;
 }
 
+struct HiZUniformHeader {
+    float4x4 vp;
+    float3   rebase_delta;
+    uint     max_mip;
+    uint     valid;
+};
+
+HiZUniformHeader loadHiZUniformHeader(
+    GpuCamera cam,
+    uint64_t hiz_bda,
+    uint hiz_width,
+    uint hiz_height,
+    uint hiz_footer_offset,
+    bool use_prev_rebase
+) {
+    HiZUniformHeader h = (HiZUniformHeader)0;
+    h.valid = 0u;
+    if (hiz_bda == 0 || hiz_width == 0u || hiz_height == 0u) return h;
+    if (use_prev_rebase && (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0u) return h;
+
+    float* hiz = (float*)hiz_bda;
+    if (hiz[hiz_footer_offset + 19u] < 0.5) return h;
+
+    float4 c0 = float4(hiz[hiz_footer_offset +  0u], hiz[hiz_footer_offset +  1u], hiz[hiz_footer_offset +  2u], hiz[hiz_footer_offset +  3u]);
+    float4 c1 = float4(hiz[hiz_footer_offset +  4u], hiz[hiz_footer_offset +  5u], hiz[hiz_footer_offset +  6u], hiz[hiz_footer_offset +  7u]);
+    float4 c2 = float4(hiz[hiz_footer_offset +  8u], hiz[hiz_footer_offset +  9u], hiz[hiz_footer_offset + 10u], hiz[hiz_footer_offset + 11u]);
+    float4 c3 = float4(hiz[hiz_footer_offset + 12u], hiz[hiz_footer_offset + 13u], hiz[hiz_footer_offset + 14u], hiz[hiz_footer_offset + 15u]);
+    h.vp = float4x4(
+        float4(c0.x, c1.x, c2.x, c3.x),
+        float4(c0.y, c1.y, c2.y, c3.y),
+        float4(c0.z, c1.z, c2.z, c3.z),
+        float4(c0.w, c1.w, c2.w, c3.w)
+    );
+    if (use_prev_rebase) {
+        float3 prev_cam = float3(
+            hiz[hiz_footer_offset + 16u],
+            hiz[hiz_footer_offset + 17u],
+            hiz[hiz_footer_offset + 18u]
+        );
+        h.rebase_delta = cam.camera_world_pos.xyz - prev_cam;
+    } else {
+        h.rebase_delta = float3(0.0);
+    }
+    uint max_dim = max(hiz_width, hiz_height);
+    h.max_mip = (max_dim > 1u) ? min(uint(firstbithigh(max_dim - 1u)) + 1u, 15u) : 0u;
+    h.valid = 1u;
+    return h;
+}
+
+bool projectHiZSphereRect(
+    float4x4 vp,
+    float3 c,
+    float radius,
+    uint2 sz0,
+    float2 halfViewport,
+    out uint2 out_a,
+    out uint2 out_b,
+    out float out_nearest_z
+) {
+    out_a = uint2(0u);
+    out_b = uint2(0u);
+    out_nearest_z = 0.0;
+
+    float2 ndc_lo = float2(1.0, 1.0);
+    float2 ndc_hi = float2(-1.0, -1.0);
+    float nearest_z = 0.0;
+
+    // 1 matmul + 7 additions in a binary tree (exact corner sums, minimal live VGPRs).
+    float4 p00 = mul(vp, float4(c - float3(radius), 1.0));
+    float span = 2.0 * radius;
+    float4 dx_c = float4(vp[0][0], vp[1][0], vp[2][0], vp[3][0]) * span;
+    float4 dy_c = float4(vp[0][1], vp[1][1], vp[2][1], vp[3][1]) * span;
+    float4 dz_c = float4(vp[0][2], vp[1][2], vp[2][2], vp[3][2]) * span;
+    float4 p10 = p00 + dx_c;
+    float4 p01 = p00 + dy_c;
+    float4 p11 = p10 + dy_c;
+    float4 base4[4] = { p00, p10, p01, p11 };
+    [unroll]
+    for (uint i = 0u; i < 4u; ++i) {
+        float4 a = base4[i];
+        float4 b = a + dz_c;
+        if (min(a.w, b.w) <= 0.05 || max(a.z - a.w, b.z - b.w) >= 0.0) return false;
+        float inv_wa = rcp(a.w);
+        float inv_wb = rcp(b.w);
+        float2 ndc_a = a.xy * inv_wa;
+        float2 ndc_b = b.xy * inv_wb;
+        ndc_lo = min(ndc_lo, min(ndc_a, ndc_b));
+        ndc_hi = max(ndc_hi, max(ndc_a, ndc_b));
+        nearest_z = max(nearest_z, max(a.z * inv_wa, b.z * inv_wb));
+    }
+
+    float2 uv_lo = saturate(ndc_lo * 0.5 + 0.5);
+    float2 uv_hi = saturate(ndc_hi * 0.5 + 0.5);
+    if (ndc_hi.x < -1.0 || ndc_lo.x > 1.0 || ndc_hi.y < -1.0 || ndc_lo.y > 1.0
+        || uv_lo.x > uv_hi.x || uv_lo.y > uv_hi.y) {
+        return false;
+    }
+
+    out_a = min(uint2(floor(uv_lo * halfViewport)), sz0 - 1u);
+    out_b = min(uint2(ceil(uv_hi * halfViewport)), sz0 - 1u);
+    out_nearest_z = nearest_z;
+    return true;
+}
+
+// UE5 `MipLevelForRect`: O(1) `firstbithigh` exact mip selection for arbitrary NPOT pyramids.
+uint hizMipForRect(uint2 a, uint2 b, uint max_mip) {
+    uint dmax = max(b.x - a.x, b.y - a.y);
+    uint mip = (dmax > 1u) ? uint(firstbithigh(dmax)) : 0u;
+    if (((b.x >> mip) - (a.x >> mip)) > 1u || ((b.y >> mip) - (a.y >> mip)) > 1u) {
+        mip += 1u;
+    }
+    return min(mip, max_mip);
+}
+
+// Branchless 4-tap parallel Hi-Z furthest-depth fetch (exact for `(b - a) <= (1, 1)`).
+float hizFetch4Tap(float* hiz, uint offset, uint stride_x, uint2 a, uint2 b) {
+    uint r0 = offset + a.y * stride_x;
+    uint r1 = offset + b.y * stride_x;
+    float z00 = hiz[r0 + a.x];
+    float z10 = hiz[r0 + b.x];
+    float z01 = hiz[r1 + a.x];
+    float z11 = hiz[r1 + b.x];
+    return min(1.0, min(min(z00, z10), min(z01, z11)));
+}
+
 // The first pass reprojects the previous-pose bounds, the second
 // compares the current bounds with the intermediate reverse-Z pyramid.
 bool sphereOccludedByHiZ(
@@ -367,83 +498,31 @@ bool sphereOccludedByHiZ(
     float radius,
     bool use_prev_rebase
 ) {
-    if (hiz_bda == 0 || hiz_width == 0u || hiz_height == 0u) return false;
-    if (use_prev_rebase && (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0u) return false;
     if (radius > 92.0 || length(center_rel) < (radius + 4.5)) return false;
+    HiZUniformHeader hdr = loadHiZUniformHeader(
+        cam, hiz_bda, hiz_width, hiz_height, hiz_footer_offset, use_prev_rebase
+    );
+    if (hdr.valid == 0u) return false;
 
-    float* hiz = (float*)hiz_bda;
-    if (hiz[hiz_footer_offset + 19u] < 0.5) return false;
-
-    float4x4 vp;
-    [unroll]
-    for (uint col = 0u; col < 4u; ++col) {
-        vp[0][col] = hiz[hiz_footer_offset + col * 4u + 0u];
-        vp[1][col] = hiz[hiz_footer_offset + col * 4u + 1u];
-        vp[2][col] = hiz[hiz_footer_offset + col * 4u + 2u];
-        vp[3][col] = hiz[hiz_footer_offset + col * 4u + 3u];
-    }
-
-    float3 c = center_rel;
-    if (use_prev_rebase) {
-        float3 prev_cam = float3(
-            hiz[hiz_footer_offset + 16u],
-            hiz[hiz_footer_offset + 17u],
-            hiz[hiz_footer_offset + 18u]
-        );
-        c += (cam.camera_world_pos.xyz - prev_cam);
-    }
-
-    float2 ndc_lo = float2(1.0, 1.0);
-    float2 ndc_hi = float2(-1.0, -1.0);
-    float nearest_z = 0.0;
-
-    // 1 matmul + 7 additions for the 8 bounding-cube corners (replaces 8 full mat4 muls!).
-    float4 c_base = mul(vp, float4(c - float3(radius), 1.0));
-    float span = 2.0 * radius;
-    float4 dx_c = float4(vp[0][0], vp[1][0], vp[2][0], vp[3][0]) * span;
-    float4 dy_c = float4(vp[0][1], vp[1][1], vp[2][1], vp[3][1]) * span;
-    float4 dz_c = float4(vp[0][2], vp[1][2], vp[2][2], vp[3][2]) * span;
-    [unroll]
-    for (uint k = 0u; k < 8u; ++k) {
-        float4 clip = c_base
-            + ((k & 1u) != 0u ? dx_c : float4(0.0))
-            + ((k & 2u) != 0u ? dy_c : float4(0.0))
-            + ((k & 4u) != 0u ? dz_c : float4(0.0));
-        if (clip.w <= 0.05 || clip.z >= clip.w) return false;
-        float inv_w = rcp(clip.w);
-        float2 ndc_xy = clip.xy * inv_w;
-        ndc_lo = min(ndc_lo, ndc_xy);
-        ndc_hi = max(ndc_hi, ndc_xy);
-        nearest_z = max(nearest_z, clip.z * inv_w);
-    }
-
-    float2 uv_lo = saturate(ndc_lo * 0.5 + 0.5);
-    float2 uv_hi = saturate(ndc_hi * 0.5 + 0.5);
-    if (ndc_hi.x < -1.0 || ndc_lo.x > 1.0 || ndc_hi.y < -1.0 || ndc_lo.y > 1.0
-        || uv_lo.x > uv_hi.x || uv_lo.y > uv_hi.y) {
+    uint2 sz = uint2(hiz_width, hiz_height);
+    uint2 a, b;
+    float nearest_z;
+    if (!projectHiZSphereRect(
+        hdr.vp, center_rel + hdr.rebase_delta, radius, sz,
+        0.5 * float2(cam.screen_and_counts.xy), a, b, nearest_z
+    )) {
         return false;
     }
 
-    uint2 sz = uint2(hiz_width, hiz_height);
-    float2 halfViewport = 0.5 * float2(cam.screen_and_counts.xy);
-    uint2 a = min(uint2(floor(uv_lo * halfViewport)), sz - 1u);
-    uint2 b = min(uint2(ceil(uv_hi * halfViewport)), sz - 1u);
-
+    uint mip = hizMipForRect(a, b, hdr.max_mip);
+    a >>= mip;
+    b >>= mip;
     uint offset = 0u;
-    while ((b.x - a.x) > 1u || (b.y - a.y) > 1u) {
+    for (uint k = 0u; k < mip; ++k) {
         offset += sz.x * sz.y;
-        sz = max((sz + 1u) / 2u, uint2(1u, 1u));
-        a /= 2u;
-        b /= 2u;
-        if (sz.x == 1u && sz.y == 1u) break;
+        sz = (sz + 1u) >> 1u;
     }
-
-    float farthest = 1.0;
-    for (uint y = a.y; y <= b.y; ++y) {
-        for (uint x = a.x; x <= b.x; ++x) {
-            farthest = min(farthest, hiz[offset + y * sz.x + x]);
-        }
-    }
+    float farthest = hizFetch4Tap((float*)hiz_bda, offset, sz.x, a, b);
     return (nearest_z + 0.000012) < farthest;
 }
 
@@ -486,7 +565,8 @@ void decodeVisInstanceAndPart(
 }
 
 // Mesh and compute consumers map padded 2D groups back to the same linear queue.
-// Coalesces to one atomic per wave when all active lanes target the same args buffer.
+// Coalesces to one atomic per wave when all active lanes target the same args buffer,
+// with monotone relaxed pre-checks skipping redundant L2 InterlockedMax traffic.
 void publishGridIndirect(uint* args, uint slot) {
     uint64_t ptr = uint64_t(args);
     bool uniformArgs = WaveActiveAllEqual(uint(ptr)) && WaveActiveAllEqual(uint(ptr >> 32ull));
@@ -498,9 +578,9 @@ void publishGridIndirect(uint* args, uint slot) {
     uint gx = min(total, MESH_ROW_GROUPS);
     uint gy = (total + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
     uint dummy;
-    InterlockedMax(args[0], gx, dummy);
-    InterlockedMax(args[1], gy, dummy);
-    InterlockedMax(args[2], 1u, dummy);
+    if (args[0] < gx) InterlockedMax(args[0], gx, dummy);
+    if (args[1] < gy) InterlockedMax(args[1], gy, dummy);
+    if (args[2] == 0u) InterlockedMax(args[2], 1u, dummy);
 }
 
 // Publish indirect compute dispatch X dimension (`ceil((slot + 1) / group_size)`).
@@ -513,7 +593,7 @@ void publishComputeIndirect(uint* args, uint slot, uint group_size) {
     }
     uint groups = (slot + 1u + group_size - 1u) / group_size;
     uint dummy;
-    InterlockedMax(args[0], groups, dummy);
-    InterlockedMax(args[1], 1u, dummy);
-    InterlockedMax(args[2], 1u, dummy);
+    if (args[0] < groups) InterlockedMax(args[0], groups, dummy);
+    if (args[1] == 0u) InterlockedMax(args[1], 1u, dummy);
+    if (args[2] == 0u) InterlockedMax(args[2], 1u, dummy);
 }

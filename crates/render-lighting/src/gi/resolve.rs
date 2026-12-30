@@ -151,7 +151,7 @@ pub(super) fn record_screen_resolve(
     pixels.declare(rdg, &mut buffers);
     pc.history_src = pixels.previous_address();
     pc.history_dst = pixels.current.address;
-    let cmd = Groups([t.width.div_ceil(8), t.height.div_ceil(8), 1]).command(
+    let cmd = Groups([t.width.div_ceil(16), t.height.div_ceil(16), 1]).command(
         pipes.gi_resolve,
         &pc,
         false,

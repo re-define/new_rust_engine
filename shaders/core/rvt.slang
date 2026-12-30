@@ -2,6 +2,15 @@
 // Systematic UE6-Modeled Runtime Virtual Texture (RVT) Sampling & Unified Feedback
 // =============================================================================
 
+// Page-table entry bit 21: set iff the resident physical tile was baked with a height/AO stamp.
+static const uint RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL = 1u << 21u;
+
+struct RvtTrampleContext {
+    GpuRvtVolume vol;
+    float3x3     inv_model;
+    bool         active;
+};
+
 struct RvtSurfaceSample {
     float3 albedo;
     float3 normal;
@@ -65,19 +74,21 @@ void rvtTileClampBounds(float2 phys_uv, float inv_atlas, out float2 out_min, out
     out_max = out_min + (SVT_TILE_STRIDE_F - 1.0) * inv_atlas;
 }
 
-bool rvtResolvePhysicalUv(
+bool rvtResolvePhysicalUvEntry(
     GpuRvtVolume vol,
     float2 uv,
     uint req_mip,
     out float2 out_phys_uv,
     out float  out_res_mip_dim,
     out float  out_inv_atlas,
-    out uint2  out_tile
+    out uint2  out_tile,
+    out uint   out_entry
 ) {
     out_phys_uv = float2(0.0);
     out_res_mip_dim = 128.0;
     out_inv_atlas = 1.0;
     out_tile = uint2(0u);
+    out_entry = 0u;
     if (vol.page_table_bda == 0 || (vol.atlas_slots_flags.w & RVT_VOL_FLAG_ACTIVE) == 0u) return false;
 
     uint res = max(vol.dims_and_id.x, 128u);
@@ -92,6 +103,7 @@ bool rvtResolvePhysicalUv(
     uint pt_idx = vtMipTableOffset(res, res, req_mip) + ty * gx + tx;
     uint entry = ((uint*)vol.page_table_bda)[pt_idx];
     if ((entry & (1u << 20u)) == 0u) return false;
+    out_entry = entry;
 
     uint phys_tx = entry & 0xFFu;
     uint phys_ty = (entry >> 8u) & 0xFFu;
@@ -115,6 +127,21 @@ bool rvtResolvePhysicalUv(
     out_res_mip_dim = res_dim;
     out_inv_atlas = inv_atlas;
     return true;
+}
+
+bool rvtResolvePhysicalUv(
+    GpuRvtVolume vol,
+    float2 uv,
+    uint req_mip,
+    out float2 out_phys_uv,
+    out float  out_res_mip_dim,
+    out float  out_inv_atlas,
+    out uint2  out_tile
+) {
+    uint unused_entry;
+    return rvtResolvePhysicalUvEntry(
+        vol, uv, req_mip, out_phys_uv, out_res_mip_dim, out_inv_atlas, out_tile, unused_entry
+    );
 }
 
 RvtSurfaceSample rvtSampleSurface<let EMIT_FEEDBACK:bool, let COLOR_ONLY:bool = false>(
@@ -280,18 +307,19 @@ float rvtSampleDisplacementDelta(GpuCamera cam, float2 world_xz) {
     return (h.w > 0.25) ? (h.y * edge) : 0.0;
 }
 
-// Vertex-stage RVT foliage trampling field (`1 - HeightDisp.z` cavity AO + 4-tap outward bend direction).
-float rvtSampleFoliageTrample(GpuCamera cam, float2 world_xz, out float2 out_push_xz) {
+// Pre-resolved RVT volume foliage trampling sample (skips 96 B volume lookup & returns 0 on unstamped tiles).
+float rvtSampleFoliageTrampleVol(GpuRvtVolume vol, float2 world_xz, out float2 out_push_xz) {
     out_push_xz = float2(0.0, 0.0);
-    GpuRvtVolume vol;
-    float2 uv;
-    if (!rvtLookupVolume(cam, false, world_xz, vol, uv)) return 0.0;
+    float2 uv = (world_xz - vol.world_bounds.xy) * vol.world_bounds.z;
+    if (any(uv <= 0.002) || any(uv >= 0.998)) return 0.0;
 
     float2 phys_uv;
     float res_dim;
     float inv_atlas;
     uint2 tile;
-    if (!rvtResolvePhysicalUv(vol, uv, 0u, phys_uv, res_dim, inv_atlas, tile)) return 0.0;
+    uint entry;
+    if (!rvtResolvePhysicalUvEntry(vol, uv, 0u, phys_uv, res_dim, inv_atlas, tile, entry)) return 0.0;
+    if ((entry & RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL) == 0u) return 0.0;
 
     uint slot = vol.atlas_slots_flags.z;
     float4 c = gTextures[slot].SampleLevel(gSamplers[3], phys_uv, 0);
@@ -312,11 +340,59 @@ float rvtSampleFoliageTrample(GpuCamera cam, float2 world_xz, out float2 out_pus
     return trample;
 }
 
+// Vertex-stage RVT foliage trampling field (`1 - HeightDisp.z` cavity AO + 4-tap outward bend direction).
+float rvtSampleFoliageTrample(GpuCamera cam, float2 world_xz, out float2 out_push_xz) {
+    out_push_xz = float2(0.0, 0.0);
+    GpuRvtVolume vol;
+    float2 uv;
+    if (!rvtLookupVolume(cam, false, world_xz, vol, uv)) return 0.0;
+    return rvtSampleFoliageTrampleVol(vol, world_xz, out_push_xz);
+}
+
 bool hasClusterRvtFoliageTrample(GpuCamera cam, uint mat_idx) {
     if (cam.rvt_table_bda == 0 || cam.cull_materials_bda == 0) return false;
     uint mflags = ((GpuMaterial*)cam.cull_materials_bda)[mat_idx].extra_slots.w;
     return (mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE | MAT_FLAG_RVT_WRITER))
         == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE);
+}
+
+RvtTrampleContext initRvtTrampleContext(GpuCamera cam, float4x4 model_rel, bool want_trample) {
+    RvtTrampleContext ctx = (RvtTrampleContext)0;
+    ctx.active = false;
+    if (!want_trample || cam.rvt_table_bda == 0) return ctx;
+    GpuRvtVolumeTable* tbl = (GpuRvtVolumeTable*)cam.rvt_table_bda;
+    uint vol_idx = tbl->active_height_vol;
+    if (vol_idx >= tbl->volume_count || vol_idx >= RVT_MAX_VOLUMES) return ctx;
+    GpuRvtVolume vol = tbl->volumes[vol_idx];
+    if ((vol.atlas_slots_flags.w & (RVT_VOL_FLAG_HAS_HEIGHT | RVT_VOL_FLAG_ACTIVE))
+            != (RVT_VOL_FLAG_HAS_HEIGHT | RVT_VOL_FLAG_ACTIVE)
+        || vol.page_table_bda == 0)
+    {
+        return ctx;
+    }
+    ctx.vol = vol;
+    ctx.inv_model = invert3x3((float3x3)model_rel);
+    ctx.active = true;
+    return ctx;
+}
+
+void applyClusterRvtFoliageTrampleCtx(
+    RvtTrampleContext ctx,
+    float3 cam_world_pos,
+    float4x4 model_rel,
+    float uv_y,
+    inout float3 local_pos
+) {
+    if (!ctx.active || uv_y <= 0.05) return;
+    float3 abs_wp = mul(model_rel, float4(local_pos, 1.0)).xyz + cam_world_pos;
+    float2 push_xz;
+    float trample = rvtSampleFoliageTrampleVol(ctx.vol, abs_wp.xz, push_xz);
+    if (trample > 0.01) {
+        float bend = trample * uv_y;
+        local_pos.y *= (1.0 - 0.72 * bend);
+        float3 push_local = mul(ctx.inv_model, float3(push_xz.x, 0.0, push_xz.y));
+        local_pos += push_local * (0.28 * bend);
+    }
 }
 
 void applyClusterRvtFoliageTrampleUnchecked(GpuCamera cam, float4x4 model_rel, float uv_y, inout float3 local_pos) {

@@ -65,6 +65,7 @@ impl Push {
             visibility: targets.vis64_buf.device_address,
             gbuf: bb.gbuffer_slots(rdg),
             luts: engine_render_core::pack_u16_pair(scene.shared.lighting_luts.brdf, sky_slot),
+            temporal: u32::from(scene.has_clearcoat()) << 1,
             width_height: engine_render_core::pack_u16_pair(targets.width, targets.height),
             ..Self::zeroed()
         }
@@ -146,6 +147,8 @@ fn classify(
         signal: signal.address,
         work: work.address,
         hits: hits.address,
+        temporal: u32::from(env.config.options.reflection_resampling)
+            | (u32::from(scene.has_clearcoat()) << 1),
         ..Push::surface(env, rdg, bb, 0)
     };
     env.reset_indirect_queues(

@@ -264,20 +264,17 @@ float proceduralMicroRelief3D(float3 p, float freq) {
     return saturate(n1 * n1 * 0.56 + n2 * n2 * 0.28 + n3 * 0.16);
 }
 
-/// Explicit-mip heightmap sampler supporting BOTH direct bindless textures AND tiled SVT atlases.
-/// Uses uniform `mip_lod` (never triangle-varying gradients) so shared edges evaluate bit-identically!
-float sampleDisplacementTextureUniform(
-    GpuCamera cam,
-    uint64_t vt_table_bda,
-    uint disp_vt_id,
+/// Explicit-mip heightmap sampler using an already-loaded `GpuVtDescriptor` (eliminates duplicate
+/// 64 B descriptor loads and `NonUniformResourceIndex` waterfalls on uniform waves).
+float sampleDisplacementTextureDesc(
+    uint64_t svt_page_table_bda,
+    GpuVtDescriptor d,
     float2 uv,
     float uniform_lod
 ) {
-    if (disp_vt_id == 0xFFFFFFFFu || vt_table_bda == 0) return 0.5;
-    GpuVtDescriptor d = ((GpuVtDescriptor*)vt_table_bda)[disp_vt_id];
     if (d.physical_slot == 0xFFFFFFFFu) return 0.5;
 
-    if ((d.flags & VT_FLAG_TILED_SVT) != 0u && cam.svt_page_table_bda != 0) {
+    if ((d.flags & VT_FLAG_TILED_SVT) != 0u && svt_page_table_bda != 0) {
         uint atlas_tpr = (d.flags >> 8u) & 0xFFu;
         float inv_atlas = 1.0 / (float(max(atlas_tpr, 1u)) * SVT_TILE_STRIDE_F);
         uint max_mip = max(d.mip_levels, 1u) - 1u;
@@ -287,18 +284,16 @@ float sampleDisplacementTextureUniform(
         uint mip_w = max(d.width >> req_mip, 1u);
         uint mip_h = max(d.height >> req_mip, 1u);
         float2 uv_wrap = saturate(uv - floor(uv));
-        // Snap wrapped UV seam `1.0 - eps -> 0.0` so both sides of a tiled seam read the
-        // exact same physical tile & BC7 border block (zero displacement cracks across UV seams!).
         if (uv_wrap.x >= 1.0 - 1e-5) uv_wrap.x = 0.0;
         if (uv_wrap.y >= 1.0 - 1e-5) uv_wrap.y = 0.0;
         uint tx = min(uint(floor(uv_wrap.x * float(mip_w) * (1.0 / SVT_TILE_INNER_F))), gx - 1u);
         uint ty = min(uint(floor(uv_wrap.y * float(mip_h) * (1.0 / SVT_TILE_INNER_F))), gy - 1u);
 
         uint pt_idx = d.vt_page_base + vtMipTableOffset(d.width, d.height, req_mip) + ty * gx + tx;
-        uint entry = ((uint*)cam.svt_page_table_bda)[pt_idx];
+        uint entry = ((uint*)svt_page_table_bda)[pt_idx];
         if ((entry & (1u << 20u)) == 0u) {
             uint root_idx = d.vt_page_base + vtMipTableOffset(d.width, d.height, max_mip);
-            entry = ((uint*)cam.svt_page_table_bda)[root_idx];
+            entry = ((uint*)svt_page_table_bda)[root_idx];
             req_mip = max_mip;
             tx = 0u;
             ty = 0u;
@@ -320,16 +315,270 @@ float sampleDisplacementTextureUniform(
         );
         float2 phys_uv = (float2(float(phys_tx), float(phys_ty)) * SVT_TILE_STRIDE_F
                         + SVT_TILE_BORDER_F + in_tile) * inv_atlas;
-        return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[3], phys_uv, 0).r;
+        return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[3], phys_uv, 0.0).r;
     }
-    return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(
-        gSamplers[0], uv, max(uniform_lod, 0.0)
-    ).r;
+    return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[0], uv, max(uniform_lod, 0.0)).r;
+}
+
+/// Explicit-mip heightmap sampler supporting BOTH direct bindless textures AND tiled SVT atlases.
+/// Uses uniform `mip_lod` (never triangle-varying gradients) so shared edges evaluate bit-identically!
+float sampleDisplacementTextureUniform(
+    GpuCamera cam,
+    uint64_t vt_table_bda,
+    uint disp_vt_id,
+    float2 uv,
+    float uniform_lod
+) {
+    if (disp_vt_id == 0xFFFFFFFFu || vt_table_bda == 0) return 0.5;
+    GpuVtDescriptor d = ((GpuVtDescriptor*)vt_table_bda)[disp_vt_id];
+    return sampleDisplacementTextureDesc(cam.svt_page_table_bda, d, uv, uniform_lod);
 }
 
 // =============================================================================
-// 7. UE6 `EvaluateDomain` (`NaniteRasterizationCommon.ush:600-695`)
+// 7. WG-Uniform `TessDomainState` & UE6 `EvaluateDomain` (`NaniteRasterizationCommon.ush:600-695`)
+// Shared identically by `cluster_tess_rast.slang` and `tess_patch_rasterize.slang` so
+// Immediate-Diced and Patch-Split shared edges stay 100% crack-free and bit-exact!
 // =============================================================================
+struct TessDomainState {
+    float4   rvt_world_bounds;
+    uint64_t rvt_page_table_bda;
+    uint     rvt_res;
+    uint     rvt_gx;
+    uint     rvt_height_slot;
+    float    rvt_inv_atlas;
+    float2   cam_world_xz;
+    float    inv_inst_scale;
+    uint     rvt_active;
+
+    uint64_t svt_page_table_bda;
+    uint     disp_mode;       // 0=none, 1=procedural, 2=invalid_slot(0.5), 3=direct, 4=tiled_svt
+    uint     disp_phys_slot;
+    uint     disp_w;
+    uint     disp_h;
+    uint     disp_max_mip;
+    uint     disp_page_base;
+    float    disp_inv_atlas;
+    float    disp_lod_scale;
+    float    disp_denom;
+    float    disp_mag;
+    float    disp_center;
+    float    uv_scale;
+
+    float    pn_strength;
+    float    near_z;
+    float    low_tess_dist;
+    float    low_tess_denom;
+    uint     has_pn;
+};
+
+TessDomainState initTessDomainState(
+    GpuCamera cam,
+    uint64_t vt_table_bda,
+    GpuMaterial mat,
+    float inst_scale,
+    float low_tess_dist,
+    float inv_dice_rate
+) {
+    TessDomainState s = (TessDomainState)0;
+    uint flags = mat.extra_slots.w;
+    s.has_pn = ((flags & MAT_FLAG_TESSELLATE_PN) != 0u && mat.tess_params.w > 0.0) ? 1u : 0u;
+    s.pn_strength = mat.tess_params.w;
+    s.near_z = max(cam.cull_limits.w, 0.05);
+    s.low_tess_dist = low_tess_dist;
+    s.low_tess_denom = max(low_tess_dist, 1e-3);
+
+    // 1. Pre-resolve frame-uniform active RVT height volume once per cluster/patch.
+    if ((flags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
+            == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER)
+        && cam.rvt_table_bda != 0)
+    {
+        GpuRvtVolumeTable* tbl = (GpuRvtVolumeTable*)cam.rvt_table_bda;
+        uint vol_idx = tbl->active_height_vol;
+        if (vol_idx < tbl->volume_count && vol_idx < RVT_MAX_VOLUMES) {
+            GpuRvtVolume vol = tbl->volumes[vol_idx];
+            if ((vol.atlas_slots_flags.w & (RVT_VOL_FLAG_HAS_HEIGHT | RVT_VOL_FLAG_ACTIVE))
+                    == (RVT_VOL_FLAG_HAS_HEIGHT | RVT_VOL_FLAG_ACTIVE)
+                && vol.page_table_bda != 0)
+            {
+                s.rvt_world_bounds = vol.world_bounds;
+                s.rvt_page_table_bda = vol.page_table_bda;
+                s.rvt_res = max(vol.dims_and_id.x, 128u);
+                s.rvt_gx = vtTilesDim(s.rvt_res, 0u);
+                s.rvt_height_slot = WaveReadLaneFirst(vol.atlas_slots_flags.z);
+                s.rvt_inv_atlas = 1.0 / (float(max(vol.dims_and_id.z, 1u)) * SVT_TILE_STRIDE_F);
+                s.cam_world_xz = cam.camera_world_pos.xz;
+                s.inv_inst_scale = rcp(max(inst_scale, 1e-4));
+                s.rvt_active = 1u;
+            }
+        }
+    }
+
+    // 2. Pre-resolve WG-uniform heightmap `GpuVtDescriptor` once per cluster/patch.
+    if ((flags & MAT_FLAG_TESSELLATE_HEIGHT_MAP) != 0u && mat.tess_params.x > 0.0) {
+        s.disp_mag = mat.tess_params.x;
+        s.disp_center = mat.tess_params.y;
+        s.uv_scale = asfloat(mat.tess_extra.y);
+        uint disp_slot = mat.tess_extra.x;
+        if (disp_slot == 0xFFFFFFFFu || vt_table_bda == 0) {
+            s.disp_mode = 1u;
+        } else {
+            GpuVtDescriptor d = ((GpuVtDescriptor*)vt_table_bda)[disp_slot];
+            if (d.physical_slot == 0xFFFFFFFFu) {
+                s.disp_mode = 2u;
+            } else {
+                s.svt_page_table_bda = cam.svt_page_table_bda;
+                s.disp_phys_slot = WaveReadLaneFirst(d.physical_slot);
+                s.disp_w = d.width;
+                s.disp_h = d.height;
+                s.disp_max_mip = max(d.mip_levels, 1u) - 1u;
+                s.disp_page_base = d.vt_page_base;
+                uint atlas_tpr = (d.flags >> 8u) & 0xFFu;
+                s.disp_inv_atlas = 1.0 / (float(max(atlas_tpr, 1u)) * SVT_TILE_STRIDE_F);
+                s.disp_lod_scale = s.uv_scale * float(max(d.width, 64u)) * 0.25;
+                s.disp_denom = max(cameraFocalPixels(cam) * inv_dice_rate, 1.0);
+                s.disp_mode = ((d.flags & VT_FLAG_TILED_SVT) != 0u && cam.svt_page_table_bda != 0) ? 4u : 3u;
+            }
+        }
+    }
+    return s;
+}
+
+float sampleDisplacementFromState(TessDomainState s, float2 uv, float uniform_lod) {
+    uint phys_slot = WaveReadLaneFirst(s.disp_phys_slot);
+    if (s.disp_mode == 4u) {
+        uint req_mip = min(uint(max(floor(uniform_lod), 0.0)), s.disp_max_mip);
+        uint gx = vtTilesDim(s.disp_w, req_mip);
+        uint gy = vtTilesDim(s.disp_h, req_mip);
+        uint mip_w = max(s.disp_w >> req_mip, 1u);
+        uint mip_h = max(s.disp_h >> req_mip, 1u);
+        float2 uv_wrap = saturate(uv - floor(uv));
+        if (uv_wrap.x >= 1.0 - 1e-5) uv_wrap.x = 0.0;
+        if (uv_wrap.y >= 1.0 - 1e-5) uv_wrap.y = 0.0;
+        uint tx = min(uint(floor(uv_wrap.x * float(mip_w) * (1.0 / SVT_TILE_INNER_F))), gx - 1u);
+        uint ty = min(uint(floor(uv_wrap.y * float(mip_h) * (1.0 / SVT_TILE_INNER_F))), gy - 1u);
+
+        uint pt_idx = s.disp_page_base + vtMipTableOffset(s.disp_w, s.disp_h, req_mip) + ty * gx + tx;
+        uint entry = ((uint*)s.svt_page_table_bda)[pt_idx];
+        if ((entry & (1u << 20u)) == 0u) {
+            uint root_idx = s.disp_page_base + vtMipTableOffset(s.disp_w, s.disp_h, s.disp_max_mip);
+            entry = ((uint*)s.svt_page_table_bda)[root_idx];
+            req_mip = s.disp_max_mip;
+            tx = 0u;
+            ty = 0u;
+        }
+        uint phys_tx = entry & 0xFFu;
+        uint phys_ty = (entry >> 8u) & 0xFFu;
+        uint res_mip = (entry >> 16u) & 0xFu;
+        float res_mw = float(max(s.disp_w >> res_mip, 1u));
+        float res_mh = float(max(s.disp_h >> res_mip, 1u));
+        uint res_gx = vtTilesDim(s.disp_w, res_mip);
+        uint res_gy = vtTilesDim(s.disp_h, res_mip);
+        uint mip_shift = (res_mip >= req_mip) ? (res_mip - req_mip) : 0u;
+        uint res_tx = min(tx >> mip_shift, res_gx - 1u);
+        uint res_ty = min(ty >> mip_shift, res_gy - 1u);
+        float2 in_tile = clamp(
+            uv_wrap * float2(res_mw, res_mh) - float2(float(res_tx), float(res_ty)) * SVT_TILE_INNER_F,
+            float2(-SVT_TILE_BORDER_F + 0.5),
+            float2(SVT_TILE_INNER_F + SVT_TILE_BORDER_F - 0.5)
+        );
+        float2 phys_uv = (float2(float(phys_tx), float(phys_ty)) * SVT_TILE_STRIDE_F
+                        + SVT_TILE_BORDER_F + in_tile) * s.disp_inv_atlas;
+        return gTextures[phys_slot].SampleLevel(gSamplers[3], phys_uv, 0.0).r;
+    }
+    return gTextures[phys_slot].SampleLevel(gSamplers[0], uv, max(uniform_lod, 0.0)).r;
+}
+
+float4 evaluateTessDomainState(
+    TessDomainState s,
+    float4x4 model,
+    float4x4 mvp,
+    float3 lp0, float3 lp1, float3 lp2,
+    float3 ln0, float3 ln1, float3 ln2,
+    float2 uv0, float2 uv1, float2 uv2,
+    float3 bary
+) {
+    float3 p_local = lp0 * bary.x + lp1 * bary.y + lp2 * bary.z;
+    // Linear normal matches UE6 `NANITE_TESSELLATION_NORMALIZE == 0` AND `Barycentrics.ush` inverse solver!
+    float3 n_linear = ln0 * bary.x + ln1 * bary.y + ln2 * bary.z;
+
+    // 1. Optional crack-free Phong / PN-Triangles curved surface smoothing
+    if (s.has_pn != 0u) {
+        float3 p0_proj = p_local - dot(p_local - lp0, ln0) * ln0;
+        float3 p1_proj = p_local - dot(p_local - lp1, ln1) * ln1;
+        float3 p2_proj = p_local - dot(p_local - lp2, ln2) * ln2;
+        float3 p_phong = p0_proj * bary.x + p1_proj * bary.y + p2_proj * bary.z;
+        p_local = lerp(p_local, p_phong, s.pn_strength);
+    }
+
+    // Exact explicit FMA `clip.w` dot product (bit-identical across immediate dice & patch rasterize).
+    float4 p_loc4 = float4(p_local, 1.0);
+    float base_w = preciseDot4(mvp[3], p_loc4);
+    float view_z = max(base_w, s.near_z);
+    float fade = (s.low_tess_dist > 0.0)
+        ? (1.0 - saturate((view_z - s.low_tess_dist) / s.low_tess_denom))
+        : 1.0;
+
+    float dh = 0.0;
+
+    // 2. Systematic RVT Height/Displacement (`HeightDisp.g`, meters) with `fade > 0` & bit-21 fast skip.
+    if (s.rvt_active != 0u && fade > 0.0) {
+        float2 abs_xz = float2(
+            preciseDot4(model[0], p_loc4),
+            preciseDot4(model[2], p_loc4)
+        ) + s.cam_world_xz;
+        float2 ruv = (abs_xz - s.rvt_world_bounds.xy) * s.rvt_world_bounds.z;
+        if (all(ruv > 0.002) && all(ruv < 0.998)) {
+            uint tx = min(uint(floor(ruv.x * float(s.rvt_res) * (1.0 / SVT_TILE_INNER_F))), s.rvt_gx - 1u);
+            uint ty = min(uint(floor(ruv.y * float(s.rvt_res) * (1.0 / SVT_TILE_INNER_F))), s.rvt_gx - 1u);
+            uint entry = ((uint*)s.rvt_page_table_bda)[ty * s.rvt_gx + tx];
+            // Mip-0 lookup requires valid bit (20) AND `RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL` (21).
+            if ((entry & ((1u << 20u) | RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL))
+                == ((1u << 20u) | RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL))
+            {
+                uint phys_tx = entry & 0xFFu;
+                uint phys_ty = (entry >> 8u) & 0xFFu;
+                uint res_mip = (entry >> 16u) & 0xFu;
+                uint res_gx = vtTilesDim(s.rvt_res, res_mip);
+                float res_dim = float(max(s.rvt_res >> res_mip, 1u));
+                uint res_tx = min(tx >> res_mip, res_gx - 1u);
+                uint res_ty = min(ty >> res_mip, res_gx - 1u);
+                float2 in_tile = clamp(
+                    ruv * res_dim - float2(float(res_tx), float(res_ty)) * SVT_TILE_INNER_F,
+                    float2(-SVT_TILE_BORDER_F + 0.5),
+                    float2(SVT_TILE_INNER_F + SVT_TILE_BORDER_F - 0.5)
+                );
+                float2 phys_uv = (float2(float(phys_tx), float(phys_ty)) * SVT_TILE_STRIDE_F
+                                + SVT_TILE_BORDER_F + in_tile) * s.rvt_inv_atlas;
+                float edge = smoothstep(0.002, 0.02, ruv.x) * smoothstep(0.998, 0.98, ruv.x)
+                           * smoothstep(0.002, 0.02, ruv.y) * smoothstep(0.998, 0.98, ruv.y);
+                float4 h = gTextures[WaveReadLaneFirst(s.rvt_height_slot)].SampleLevel(
+                    gSamplers[3], phys_uv, 0.0
+                );
+                if (h.w > 0.25) {
+                    dh += ((h.y * edge) * s.inv_inst_scale) * fade;
+                }
+            }
+        }
+    }
+
+    // 3. Heightmap Texture OR Seamless 3D Procedural Micro-Relief
+    if (s.disp_mode != 0u && fade > 1e-4) {
+        float h = 0.5;
+        if (s.disp_mode >= 3u) {
+            float2 uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+            float tri_world_len = max(view_z / s.disp_denom, 1e-4);
+            float uniform_lod = max(log2(max(tri_world_len * s.disp_lod_scale, 1.0)), 0.0);
+            h = sampleDisplacementFromState(s, uv * s.uv_scale, uniform_lod);
+        } else if (s.disp_mode == 1u) {
+            h = proceduralMicroRelief3D(p_local, max(s.uv_scale, 0.5));
+        }
+        dh += (h - s.disp_center) * s.disp_mag * fade;
+    }
+
+    p_local += n_linear * dh;
+    return preciseMul4(mvp, float4(p_local, 1.0));
+}
+
 float4 evaluateTessDomain(
     GpuCamera cam,
     uint64_t vt_table_bda,
@@ -344,61 +593,12 @@ float4 evaluateTessDomain(
     float2 uv0, float2 uv1, float2 uv2,
     float3 bary
 ) {
-    uint flags = mat.extra_slots.w;
-    float3 p_local = lp0 * bary.x + lp1 * bary.y + lp2 * bary.z;
-    // Linear normal matches UE6 `NANITE_TESSELLATION_NORMALIZE == 0` AND `Barycentrics.ush` inverse solver!
-    float3 n_linear = ln0 * bary.x + ln1 * bary.y + ln2 * bary.z;
-    float2 uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
-
-    // 1. Optional crack-free Phong / PN-Triangles curved surface smoothing
-    if ((flags & MAT_FLAG_TESSELLATE_PN) != 0u && mat.tess_params.w > 0.0) {
-        float3 p0_proj = p_local - dot(p_local - lp0, ln0) * ln0;
-        float3 p1_proj = p_local - dot(p_local - lp1, ln1) * ln1;
-        float3 p2_proj = p_local - dot(p_local - lp2, ln2) * ln2;
-        float3 p_phong = p0_proj * bary.x + p1_proj * bary.y + p2_proj * bary.z;
-        p_local = lerp(p_local, p_phong, mat.tess_params.w);
-    }
-
-    // Compute only `clip.w` via a single dot product (saves a full 4x4 `mul(mvp)` on every displaced vertex!).
-    float base_w = preciseDot4(mvp[3], float4(p_local, 1.0));
-    float view_z = max(base_w, max(cam.cull_limits.w, 0.05));
-    float fade = (low_tess_dist > 0.0)
-        ? (1.0 - saturate((view_z - low_tess_dist) / max(low_tess_dist, 1e-3)))
-        : 1.0;
-
-    float dh = 0.0;
-
-    // 2. Systematic RVT Height/Displacement (`HeightDisp.g`, meters)
-    if ((flags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
-        == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
-    {
-        float3 abs_wp = preciseMul4(model, float4(p_local, 1.0)).xyz + cam.camera_world_pos.xyz;
-        float rvt_dh = rvtSampleDisplacementDelta(cam, abs_wp.xz);
-        dh += (rvt_dh * rcp(max(inst_scale, 1e-4))) * fade;
-    }
-
-    // 3. Heightmap Texture OR Seamless 3D Procedural Micro-Relief
-    if ((flags & MAT_FLAG_TESSELLATE_HEIGHT_MAP) != 0u && mat.tess_params.x > 0.0 && fade > 1e-4) {
-        float uv_scale = asfloat(mat.tess_extra.y);
-        uint disp_slot = mat.tess_extra.x;
-        float h = 0.5;
-        if (disp_slot != 0xFFFFFFFFu && vt_table_bda != 0) {
-            // UE6 uniform mip selection from camera depth & UV density -> zero cracks across edges!
-            float focal = cameraFocalPixels(cam);
-            float tri_world_len = max(view_z / max(focal * inv_dice_rate, 1.0), 1e-4);
-            GpuVtDescriptor d = ((GpuVtDescriptor*)vt_table_bda)[disp_slot];
-            float tex_dim = float(max(d.width, 64u));
-            float uniform_lod = max(log2(max(tri_world_len * uv_scale * tex_dim * 0.25, 1.0)), 0.0);
-            h = sampleDisplacementTextureUniform(cam, vt_table_bda, disp_slot, uv * uv_scale, uniform_lod);
-        } else {
-            // Seamless 3D local-space rocky ridge relief (crack-free across any UV layout!)
-            h = proceduralMicroRelief3D(p_local, max(uv_scale, 0.5));
-        }
-        dh += (h - mat.tess_params.y) * mat.tess_params.x * fade;
-    }
-
-    p_local += n_linear * dh;
-    return preciseMul4(mvp, float4(p_local, 1.0));
+    TessDomainState s = initTessDomainState(
+        cam, vt_table_bda, mat, inst_scale, low_tess_dist, inv_dice_rate
+    );
+    return evaluateTessDomainState(
+        s, model, mvp, lp0, lp1, lp2, ln0, ln1, ln2, uv0, uv1, uv2, bary
+    );
 }
 
 /// Finite-difference surface normal perturbation for `MAT_FLAG_TESSELLATE_HEIGHT_MAP` in `MaterialResolve`.
@@ -449,10 +649,10 @@ float3 perturbDisplacedHeightNormal(
         }
         float mip_scale = exp2(min(lod, 4.0));
         float step_uv = (1.5 * mip_scale) / float(max(d.width, 64u));
-        float hL = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv - float2(step_uv, 0.0), lod);
-        float hR = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv + float2(step_uv, 0.0), lod);
-        float hD = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv - float2(0.0, step_uv), lod);
-        float hU = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv + float2(0.0, step_uv), lod);
+        float hL = sampleDisplacementTextureDesc(cam.svt_page_table_bda, d, suv - float2(step_uv, 0.0), lod);
+        float hR = sampleDisplacementTextureDesc(cam.svt_page_table_bda, d, suv + float2(step_uv, 0.0), lod);
+        float hD = sampleDisplacementTextureDesc(cam.svt_page_table_bda, d, suv - float2(0.0, step_uv), lod);
+        float hU = sampleDisplacementTextureDesc(cam.svt_page_table_bda, d, suv + float2(0.0, step_uv), lod);
 
         // Exact signed surface gradient: `grad_S(u) = T / det_area`, `grad_S(v) = B / det_area`
         // (distance-invariant units `[UV / m]` with exact sign under Vulkan Y-down `det_area < 0`).
@@ -520,11 +720,24 @@ float3 closestPointBary(float3 p, float3 v0, float3 v1, float3 v2) {
     return rayTriIntersectBary(p, tri_normal, v0, v1, v2);
 }
 
-DisplacedBary computeDisplacedBary(
+float3 rayTriIntersectPrecomputed(float3 rd, float3 N_tri, float3 A_y, float3 A_z) {
+    float det = dot(rd, N_tri);
+    if (abs(det) < 1e-12) {
+        return float3(1.0 / 3.0);
+    }
+    float inv_det = 1.0 / det;
+    float3 uvw;
+    uvw.y = inv_det * dot(rd, A_y);
+    uvw.z = inv_det * dot(rd, A_z);
+    uvw.x = 1.0 - uvw.y - uvw.z;
+    return uvw;
+}
+
+DisplacedBary computeDisplacedBaryRays(
     float3 camera_local,
     float3 pos_pixel,
-    float3 pos_pixel_x,
-    float3 pos_pixel_y,
+    float3 rd_x,
+    float3 rd_y,
     float3 p0, float3 p1, float3 p2,
     float3 n0, float3 n1, float3 n2
 ) {
@@ -546,12 +759,34 @@ DisplacedBary computeDisplacedBary(
         p2 += n2 * disp;
     }
 
+    float3 e01 = p1 - p0;
+    float3 e02 = p2 - p0;
+    float3 N_tri = cross(e02, e01);
+    float3 p0_to_px = pos_pixel - p0;
     DisplacedBary out_b;
-    out_b.lambda = closestPointBary(pos_pixel, p0, p1, p2);
-    // Project neighbor pixel rays onto the converged displaced triangle plane for exact derivatives!
-    out_b.ddx = rayTriIntersectBary(camera_local, pos_pixel_x - camera_local, p0, p1, p2) - out_b.lambda;
-    out_b.ddy = rayTriIntersectBary(camera_local, pos_pixel_y - camera_local, p0, p1, p2) - out_b.lambda;
+    out_b.lambda = rayTriIntersectPrecomputed(N_tri, N_tri, cross(e02, p0_to_px), cross(p0_to_px, e01));
+
+    // Precompute scalar-triple-product vectors once for both neighbor rays (saves 4 cross products!).
+    float3 o0 = camera_local - p0;
+    float3 A_y = cross(e02, o0);
+    float3 A_z = cross(o0, e01);
+    out_b.ddx = rayTriIntersectPrecomputed(rd_x, N_tri, A_y, A_z) - out_b.lambda;
+    out_b.ddy = rayTriIntersectPrecomputed(rd_y, N_tri, A_y, A_z) - out_b.lambda;
     return out_b;
+}
+
+DisplacedBary computeDisplacedBary(
+    float3 camera_local,
+    float3 pos_pixel,
+    float3 pos_pixel_x,
+    float3 pos_pixel_y,
+    float3 p0, float3 p1, float3 p2,
+    float3 n0, float3 n1, float3 n2
+) {
+    return computeDisplacedBaryRays(
+        camera_local, pos_pixel, pos_pixel_x - camera_local, pos_pixel_y - camera_local,
+        p0, p1, p2, n0, n1, n2
+    );
 }
 
 uint4 encodeChildPatch(GpuCamera cam, uint header, SplitPatch sp, TessellatedPatch tp, uint local_item) {

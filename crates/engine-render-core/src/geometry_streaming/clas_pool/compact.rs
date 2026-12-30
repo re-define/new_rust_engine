@@ -1,6 +1,6 @@
 //! 4-stage AsyncCompute CLAS / Template build & compaction pass recording.
 
-use super::arena::{ClasSlab, CompactArena, ScratchBuffers};
+use super::arena::{ClasSlab, CompactArena, ScratchBuffers, SlabCursorReadbackPool};
 use super::{
     CLAS_FIRST_SLAB_BYTES, CLAS_SLAB_BYTES, ClasClusterJob, ClasKindSpec, ClasPlanMovePush,
     ClasPreparePush, MAX_IDX_BYTES_PER_CLUSTER, TPL_FIRST_SLAB_BYTES, TPL_SLAB_BYTES,
@@ -83,6 +83,7 @@ pub(super) struct CompactFrame<'a> {
     pub device: &'a Arc<VulkanDevice>,
     pub bank_ids: &'a [RdgBufferId],
     pub slot_resources: &'a mut BuildResources,
+    pub cursor_rb: &'a mut SlabCursorReadbackPool,
     pub frame_slot: usize,
     pub retire_tl: u64,
     pub deferred: &'a DeferredDeletionQueue,
@@ -113,6 +114,7 @@ impl ChunkIds {
         jobs_base_bda: u64,
         sc: &ScratchBuffers,
         slab: &ClasSlab,
+        cursor_rb: &SlabCursorReadbackPool,
         flight_slot: usize,
     ) -> Self {
         Self {
@@ -130,7 +132,7 @@ impl ChunkIds {
             scratch_id: rdg.track_buffer(sc.build_scratch.handle),
             slab_buf_id: rdg.track_buffer(slab.storage.handle),
             cursor_id: rdg.track_buffer(slab.cursor_gpu.handle),
-            rb_id: rdg.track_buffer(slab.cursor_readback[flight_slot].handle),
+            rb_id: rdg.track_buffer(cursor_rb.handle(flight_slot)),
         }
     }
 }
@@ -147,7 +149,7 @@ struct ChunkRequest {
 struct ChunkDispatch {
     offset: usize,
     chunk_len: usize,
-    flight_slot: usize,
+    readback_cursor_bda: u64,
     build_limits: ClusterBuildLimits,
     as_size: u64,
     scratch_align: u64,
@@ -226,7 +228,7 @@ fn record_chunk(
     arena: &mut CompactArena,
     kind: &KindParams,
     target: &CompactTarget<'_>,
-    frame: &CompactFrame<'_>,
+    frame: &mut CompactFrame<'_>,
     req: ChunkRequest,
 ) -> Result<()> {
     let build_limits = triangle_cluster_limits(kind.spec.op, req.chunk_len as u32);
@@ -236,10 +238,10 @@ fn record_chunk(
         .div_ceil(kind.spec.align) as u32;
     let slab_idx = arena.ensure_slab(
         frame.device,
+        frame.cursor_rb,
         kind.spec.align,
         upper_blocks,
-        kind.first_slab_bytes,
-        kind.next_slab_bytes,
+        [kind.first_slab_bytes, kind.next_slab_bytes],
         kind.arena_tag,
     )?;
     let slab_id = arena.slabs[slab_idx].id;
@@ -261,6 +263,7 @@ fn record_chunk(
         req.jobs_base_bda,
         sc,
         slab,
+        frame.cursor_rb,
         req.flight_slot,
     );
     if slab.needs_init {
@@ -286,7 +289,7 @@ fn record_chunk(
     let dispatch = ChunkDispatch {
         offset: req.offset,
         chunk_len: req.chunk_len,
-        flight_slot: req.flight_slot,
+        readback_cursor_bda: frame.cursor_rb.slot_bda(req.flight_slot, slab.cursor_slot),
         build_limits,
         as_size: build_sizes.acceleration_structure_size,
         scratch_align: req.scratch_align,
@@ -442,7 +445,7 @@ fn record_plan_and_move(
         root_clas_bda: target.root_table_bda,
         stream_clas_bda: target.stream_table_bda,
         slab_cursor_bda: slab.cursor_gpu.device_address,
-        readback_cursor_bda: slab.cursor_readback[dispatch.flight_slot].device_address,
+        readback_cursor_bda: dispatch.readback_cursor_bda,
         slab_base_bda: slab.base_bda,
         slab_capacity_blocks: slab.capacity_blocks,
         align_bytes: kind.spec.align as u32,

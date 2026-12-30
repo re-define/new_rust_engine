@@ -111,6 +111,7 @@ impl ClasPagePool {
             .ensure(d, rdg, root_cap, "RootClasBdaTable", slot_resources)?;
         self.stream_clas
             .ensure(d, rdg, stream_cap, "StreamClasBdaTable", slot_resources)?;
+        self.cursor_rb.ensure(d, "ClasCursorRb")?;
 
         let events = geom.drain_clas_events();
         let any_new_skin = events.iter().any(|e| {
@@ -176,8 +177,10 @@ impl ClasPagePool {
                 }
             }
         }
-        self.clas_arena.retire_empty(retire_tl, deferred);
-        self.tpl_arena.retire_empty(retire_tl, deferred);
+        self.clas_arena
+            .retire_empty(retire_tl, &mut self.cursor_rb, deferred);
+        self.tpl_arena
+            .retire_empty(retire_tl, &mut self.cursor_rb, deferred);
         (evictions, installs)
     }
 
@@ -251,8 +254,9 @@ impl ClasPagePool {
         } = input;
         let retire_tl = cur_tl + MAX_FRAMES_IN_FLIGHT as u64;
 
-        self.clas_arena.poll_completed(frame_slot);
-        self.tpl_arena.poll_completed(frame_slot);
+        self.cursor_rb.reclaim(cur_tl);
+        self.clas_arena.poll_completed(frame_slot, &self.cursor_rb);
+        self.tpl_arena.poll_completed(frame_slot, &self.cursor_rb);
 
         let events = self.ensure_tables_for_frame(d, rdg, geom, slot_resources)?;
         if events.is_empty() {
@@ -297,6 +301,7 @@ impl ClasPagePool {
             device: d,
             bank_ids: &bank_ids,
             slot_resources,
+            cursor_rb: &mut self.cursor_rb,
             frame_slot,
             retire_tl,
             deferred,

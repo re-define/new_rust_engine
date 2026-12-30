@@ -60,6 +60,41 @@ bool openPart(GpuCamera cam, GpuDrawInstance inst, uint64_t skins, uint part,
     return d.asset.bvh_node_count > 0u;
 }
 
+// Lightweight cluster-part opener for `cluster_occlusion.slang`:
+// skips the dead 64 B `GpuClusterAsset` pointer chase and defers the 40 B `GpuMeshTableEntry`
+// load (`mesh_flags`) past frustum/sample/Hi-Z culling (all candidates already passed `openPart`).
+void openClusterPart(GpuCamera cam, GpuDrawInstance inst, uint64_t skins, uint part,
+                     bool simple, out DagPart d, out uint out_mesh_idx) {
+    d = (DagPart)0;
+    d.simple = simple;
+    float4x4 base_model = instModelRel(inst, cam);
+    if (simple || part == ASSEMBLY_PART_NONE || cam.assembly_transforms_bda == 0) {
+        d.model = base_model;
+        d.lod = base_model;
+        d.material = instMaterialIdx(inst);
+        out_mesh_idx = instMeshIdx(inst);
+        d.scale = extentScale(d.model);
+        d.lodScale = d.scale;
+    } else {
+        GpuAssemblyPart ap = ((GpuAssemblyPart*)cam.assembly_transforms_bda)[part];
+        out_mesh_idx = ap.part_mesh_idx;
+        d.material = ap.part_material_idx;
+        float4x4 part_local = assemblyPartMat4(ap);
+        d.lod = preciseMul4x4(base_model, part_local);
+        uint skin_cnt = instSkinCount(inst);
+        if (ap.parent_bone_idx != 0xFFFFFFFFu && hasSkinPalette(inst, skins)) {
+            uint b = min(ap.parent_bone_idx, skin_cnt - 1u);
+            float4x4 cur_bone = ((float4x4*)skins)[inst.skin_offset + b];
+            d.model = preciseMul4x4(base_model, orthogonalizeMat4(preciseMul4x4(cur_bone, part_local)));
+        } else {
+            d.model = d.lod;
+        }
+        d.scale = extentScale(d.model);
+        d.lodScale = extentScale(d.lod);
+    }
+    d.inflate = materialEnvelope(cam, d.material, d.scale);
+}
+
 void previousPart(GpuCamera cam, inout GpuDrawInstance inst, uint64_t skins,
                   uint part, inout DagPart d) {
     if (d.simple) return;
@@ -314,8 +349,18 @@ float4 clusterBounds(DagPart d, GpuDrawInstance inst, uint64_t matrices,
     return clusterBounds(d,inst,matrices,page,hdr,m,unused);
 }
 
-// Wave-coalesced queue publication. All active lanes at a call site target
-// one record type and counter. An extra Y row covers a full 524288-node queue.
+uint dagGroupCount(uint n, uint expansion, bool nodes) {
+    if (n == 0u) return 0u;
+    if (nodes) {
+        uint wide = (n + BVH_NODES_PER_WG - 1u) / BVH_NODES_PER_WG;
+        return clamp(expansion, wide, n);
+    }
+    const uint records = 64u / DAG_RANGE_WIDTH;
+    return (n + records - 1u) / records;
+}
+
+// Wave-coalesced queue publication with delta-gated indirect-arg updates (eliminates redundant
+// per-wave `InterlockedMax` writes on `args[word+0..2]` whenever grid dimensions do not grow).
 uint reserveDag(uint* args, uint word, uint count, uint limit, uint expansion, bool nodes) {
     uint total = WaveActiveSum(count);
     uint prefix = WavePrefixSum(count);
@@ -324,15 +369,16 @@ uint reserveDag(uint* args, uint word, uint count, uint limit, uint expansion, b
         InterlockedAdd(args[word+3u],total,base);
         uint accepted = min(limit,base+total);
         if (base < accepted) {
-            uint groups;
-            if (nodes) {
-                uint wide = (accepted+BVH_NODES_PER_WG-1u)/BVH_NODES_PER_WG;
-                groups = clamp(expansion,wide,accepted);
-            } else {
-                const uint records = 64u / DAG_RANGE_WIDTH;
-                groups = (accepted+records-1u)/records;
-            }
-            publishGridIndirect(args+word,groups-1u);
+            uint old_groups = dagGroupCount(base, expansion, nodes);
+            uint new_groups = dagGroupCount(accepted, expansion, nodes);
+            uint old_gx = min(old_groups, MESH_ROW_GROUPS);
+            uint new_gx = min(new_groups, MESH_ROW_GROUPS);
+            uint old_gy = (old_groups + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
+            uint new_gy = (new_groups + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
+            uint dummy;
+            if (new_gx > old_gx) InterlockedMax(args[word + 0u], new_gx, dummy);
+            if (new_gy > old_gy) InterlockedMax(args[word + 1u], new_gy, dummy);
+            if (old_groups == 0u) InterlockedMax(args[word + 2u], 1u, dummy);
         }
         if (base+total > limit) {
             uint stat = word >= CARGS_DAG_SHADOW_NODES ? CARGS_STAT_SHADOW_SPILL : CARGS_STAT_QUEUE_OVERFLOW;
@@ -367,17 +413,52 @@ void queueRange(uint* args, uint word, uint64_t dst, uint limit,
 void queueRoot(uint* args, uint word, uint64_t dst, uint limit,
                uint instance, uint part, DagPart d) {
     uint end = min(d.asset.root_group_start+d.asset.root_group_count,d.asset.group_count);
-    uint total = 0u;
-    for (uint i=d.asset.root_group_start; i<end; ++i) {
+    uint flags = DAG_RANGE_ROOT | (d.simple ? DAG_PART_SIMPLE : 0u);
+    uint packed_buf[4];
+    uint count_buf[4];
+    uint cached = 0u;
+    uint batch_slots = 0u;
+    uint batch_clusters = 0u;
+    uint i = d.asset.root_group_start;
+    for (; i < end && cached < 4u; ++i) {
         GpuClusterGroup group;
-        if (!residentGroup(d,i,group)) continue;
-        uint count = group.count_and_page & 0xffffu;
-        queueRange(args,word,dst,limit,instance,part,group.resident_page_cluster,count,
-                   DAG_RANGE_ROOT | (d.simple ? DAG_PART_SIMPLE : 0u));
-        total += count;
+        if (!residentGroup(d, i, group)) continue;
+        uint cnt = group.count_and_page & 0xffffu;
+        packed_buf[cached] = group.resident_page_cluster;
+        count_buf[cached] = cnt;
+        batch_slots += (cnt + DAG_RANGE_WIDTH - 1u) / DAG_RANGE_WIDTH;
+        batch_clusters += cnt;
+        ++cached;
+    }
+    uint base = reserveDag(args, word, batch_slots, limit, 0u, false);
+    uint cursor = base;
+    for (uint k = 0u; k < cached; ++k) {
+        uint cnt = count_buf[k];
+        uint slots = (cnt + DAG_RANGE_WIDTH - 1u) / DAG_RANGE_WIDTH;
+        uint p = packed_buf[k];
+        for (uint s = 0u; s < slots && cursor < limit; ++s) {
+            uint start = s * DAG_RANGE_WIDTH;
+            ((uint4*)dst)[cursor++] = uint4(instance, p + start, flags | min(cnt - start, DAG_RANGE_WIDTH), part);
+        }
+    }
+    if (word != CARGS_DAG_SHADOW_RANGES) {
+        uint w_clusters = WaveActiveSum(batch_clusters);
+        uint w_groups = WaveActiveSum(cached);
+        if (WaveIsFirstLane()) {
+            if (w_clusters > 0u) InterlockedAdd(args[CARGS_STAT_RANGE_CLUSTERS], w_clusters);
+            if (w_groups > 0u) InterlockedAdd(args[CARGS_STAT_GROUPS_SELECTED], w_groups);
+        }
+    }
+    uint total = batch_clusters;
+    for (; i < end; ++i) {
+        GpuClusterGroup group;
+        if (!residentGroup(d, i, group)) continue;
+        uint cnt = group.count_and_page & 0xffffu;
+        queueRange(args, word, dst, limit, instance, part, group.resident_page_cluster, cnt, flags);
+        total += cnt;
     }
     uint n = WaveActiveSum(total);
-    if (WaveIsFirstLane()) InterlockedAdd(args[CARGS_STAT_ROOT_EARLY_TERM_CLUSTERS],n);
+    if (WaveIsFirstLane() && n > 0u) InterlockedAdd(args[CARGS_STAT_ROOT_EARLY_TERM_CLUSTERS], n);
 }
 
 // Reduce actual deformed root bounds. Cells are rebuilt with the current slots

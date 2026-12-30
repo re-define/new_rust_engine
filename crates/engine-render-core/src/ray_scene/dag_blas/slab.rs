@@ -4,6 +4,7 @@ use super::{
     BLAS_FIRST_SLAB_BYTES, BLAS_SLAB_BYTES, MAX_BLAS_BATCH, MAX_CLUSTER_REFS_PER_BATCH,
     MAX_CLUSTERS_PER_SINGLE_BLAS,
 };
+use crate::geometry_streaming::clas_pool::SlabCursorReadbackPool;
 use anyhow::{Context, Result};
 use engine_rhi::{BufferUsage, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{
@@ -21,7 +22,7 @@ pub(super) struct BlasSlab {
     pub(super) base_bda: u64,
     pub(super) capacity_blocks: u32,
     pub(super) cursor_gpu: GpuBuffer,
-    pub(super) cursor_readback: [GpuBuffer; MAX_FRAMES_IN_FLIGHT],
+    pub(super) cursor_slot: u32,
     confirmed_blocks: u32,
     pub(super) in_flight_upper_blocks: [u32; MAX_FRAMES_IN_FLIGHT],
     pub(super) live_slots: u32,
@@ -29,7 +30,13 @@ pub(super) struct BlasSlab {
 }
 
 impl BlasSlab {
-    pub(super) fn new(d: &Arc<VulkanDevice>, id: u32, align: u64, min_bytes: u64) -> Result<Self> {
+    pub(super) fn new(
+        d: &Arc<VulkanDevice>,
+        id: u32,
+        cursor_slot: u32,
+        align: u64,
+        min_bytes: u64,
+    ) -> Result<Self> {
         let base_size = if id == 0 {
             BLAS_FIRST_SLAB_BYTES
         } else {
@@ -54,26 +61,13 @@ impl BlasSlab {
             BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
-        let mut cursor_readback = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
-        for slot in 0..MAX_FRAMES_IN_FLIGHT {
-            let mut rb = GpuBuffer::new(
-                Arc::clone(d),
-                MemoryClass::Readback,
-                &format!("BlasSlabCursorRb_{id}_{slot}"),
-                16,
-                BufferUsage::STORAGE_BUFFER,
-                MemoryLocation::GpuToCpu,
-            )?;
-            rb.write_mapped(0, &0u32.to_le_bytes())?;
-            cursor_readback.push(rb);
-        }
         Ok(Self {
             id,
             storage,
             base_bda,
             capacity_blocks,
             cursor_gpu,
-            cursor_readback: cursor_readback.try_into().ok().unwrap(),
+            cursor_slot,
             confirmed_blocks: 0,
             in_flight_upper_blocks: [0; MAX_FRAMES_IN_FLIGHT],
             live_slots: 0,
@@ -81,14 +75,14 @@ impl BlasSlab {
         })
     }
 
-    pub(super) fn poll_completed_slot(&mut self, frame_slot: usize) {
+    pub(super) fn poll_completed_slot(
+        &mut self,
+        frame_slot: usize,
+        cursor_rb: &SlabCursorReadbackPool,
+    ) {
         let s = frame_slot % MAX_FRAMES_IN_FLIGHT;
-        if let Ok(bytes) = self.cursor_readback[s].read_mapped()
-            && bytes.len() >= 4
-        {
-            let v = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-            self.confirmed_blocks = self.confirmed_blocks.max(v);
-        }
+        let v = cursor_rb.read_slot(s, self.cursor_slot);
+        self.confirmed_blocks = self.confirmed_blocks.max(v);
         self.in_flight_upper_blocks[s] = 0;
     }
 

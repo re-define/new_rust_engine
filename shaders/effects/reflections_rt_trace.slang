@@ -54,16 +54,19 @@ void traceCompacted<let reuse:bool>(uint3 id) {
         float2 ssrUv;
         float ssrCone;
         hit = evalSsrGeometry(cam, pixel, start, origin, traceDir, s.width, ssrUv, ssrCone);
-        // A depth crossing can be a silhouette or a back face. Require the same
-        // visible surface and distance budget as a projected hardware hit before 5-tap shading.
+        // Scale by farWeight before visibleProjection & 5-tap reflScreenLight so
+        // zero-confidence far hits (farWeight == 0, distance >= nearRange) skip all fetches.
         if (hit.confidence > 0) {
-            uint2 px;
-            float2 uv;
-            if (!visibleProjection(cam, pc.visibility, reflNormal(), start + hit.distance * traceDir, traceDir, px, uv))
+            hit.confidence *= lerp(1.0, farWeight, smoothstep(0.5 * nearRange, nearRange, hit.distance));
+            if (hit.confidence <= 0) {
                 hit = (SpecularHit)0;
-            else {
-                hit.light = reflScreenLight(ssrUv, ssrCone);
-                hit.confidence *= lerp(1.0, farWeight, smoothstep(0.5 * nearRange, nearRange, hit.distance));
+            } else {
+                uint2 px;
+                float2 uv;
+                if (!visibleProjection(cam, pc.visibility, reflNormal(), start + hit.distance * traceDir, traceDir, px, uv))
+                    hit = (SpecularHit)0;
+                else
+                    hit.light = reflScreenLight(ssrUv, ssrCone);
             }
         }
     }

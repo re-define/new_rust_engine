@@ -13,6 +13,11 @@ pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
 }
 
+const _: () = assert!(
+    shaders::GEOMETRY_VIS_NO_VM_FRAG_PUSH_BYTES == shaders::GEOMETRY_VIS_FRAG_PUSH_BYTES
+        && shaders::VIS_TRI_NO_VM_FRAG_PUSH_BYTES == shaders::VIS_TRI_FRAG_PUSH_BYTES
+);
+
 fn depth_pipeline(
     builder: &mut dyn RhiPipelineBuilder,
     source: RasterSource<'_>,
@@ -28,10 +33,11 @@ fn depth_pipeline(
         .context(label)
 }
 
-/// Three-bin mesh-shader visibility pipelines (coverage, culled opaque, two-sided opaque).
+/// Three-bin mesh-shader visibility pipelines (coverage + no-VM coverage, culled opaque, two-sided opaque).
 #[derive(Clone, Copy)]
 pub(crate) struct ClusterMeshPipelines {
     pub coverage: PipelineHandle,
+    pub coverage_no_vm: PipelineHandle,
     pub opaque: PipelineHandle,
     pub opaque_twosided: PipelineHandle,
 }
@@ -40,38 +46,61 @@ impl ClusterMeshPipelines {
     fn null() -> Self {
         Self {
             coverage: PipelineHandle::null(),
+            coverage_no_vm: PipelineHandle::null(),
             opaque: PipelineHandle::null(),
             opaque_twosided: PipelineHandle::null(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn select_coverage(&self, has_interpreted_cutout: bool) -> PipelineHandle {
+        if has_interpreted_cutout {
+            self.coverage
+        } else {
+            self.coverage_no_vm
         }
     }
 
     fn compile(
         builder: &mut dyn RhiPipelineBuilder,
         coverage_frag: &[u8],
+        coverage_no_vm_frag: Option<&[u8]>,
         opaque_frag: &[u8],
-        labels: [&'static str; 3],
+        labels: [&'static str; 4],
     ) -> Result<Self> {
-        Ok(Self {
-            coverage: depth_pipeline(
+        let coverage = depth_pipeline(
+            builder,
+            Mesh(shaders::CLUSTER_MESH_MESH),
+            coverage_frag,
+            CullMode::None,
+            labels[0],
+        )?;
+        let coverage_no_vm = match coverage_no_vm_frag {
+            Some(frag) => depth_pipeline(
                 builder,
                 Mesh(shaders::CLUSTER_MESH_MESH),
-                coverage_frag,
+                frag,
                 CullMode::None,
-                labels[0],
+                labels[1],
             )?,
+            None => coverage,
+        };
+        Ok(Self {
+            coverage,
+            coverage_no_vm,
             opaque: depth_pipeline(
                 builder,
                 Mesh(shaders::CLUSTER_OPAQUE_MESH),
                 opaque_frag,
                 CullMode::Back,
-                labels[1],
+                labels[2],
             )?,
             opaque_twosided: depth_pipeline(
                 builder,
                 Mesh(shaders::CLUSTER_OPAQUE_MESH),
                 opaque_frag,
                 CullMode::None,
-                labels[2],
+                labels[3],
             )?,
         })
     }
@@ -87,7 +116,9 @@ pub(crate) struct GeometryPipelines {
     pub cluster_occlusion: PipelineHandle,
     pub cluster_soft_rast: PipelineHandle,
     pub geometry_vis: PipelineHandle,
+    pub geometry_vis_no_vm: PipelineHandle,
     pub geometry_vis_cull: PipelineHandle,
+    pub geometry_vis_cull_no_vm: PipelineHandle,
     pub geometry_vis_opaque: PipelineHandle,
     pub geometry_vis_opaque_cull: PipelineHandle,
     pub cluster: ClusterMeshPipelines,
@@ -127,12 +158,26 @@ impl GeometryPipelines {
                         CullMode::None,
                         "geometry_vis",
                     )?,
+                    geometry_vis_no_vm: depth_pipeline(
+                        builder,
+                        vert,
+                        shaders::GEOMETRY_VIS_NO_VM_FRAG,
+                        CullMode::None,
+                        "geometry_vis_no_vm",
+                    )?,
                     geometry_vis_cull: depth_pipeline(
                         builder,
                         vert,
                         shaders::GEOMETRY_VIS_FRAG,
                         CullMode::Back,
                         "geometry_vis_cull",
+                    )?,
+                    geometry_vis_cull_no_vm: depth_pipeline(
+                        builder,
+                        vert,
+                        shaders::GEOMETRY_VIS_NO_VM_FRAG,
+                        CullMode::Back,
+                        "geometry_vis_cull_no_vm",
                     )?,
                     geometry_vis_opaque: depth_pipeline(
                         builder,
@@ -152,8 +197,14 @@ impl GeometryPipelines {
                         ClusterMeshPipelines::compile(
                             builder,
                             shaders::VIS_TRI_FRAG,
+                            Some(shaders::VIS_TRI_NO_VM_FRAG),
                             shaders::VIS_OPAQUE_FRAG,
-                            ["cluster_mesh", "cluster_opaque", "cluster_opaque_twosided"],
+                            [
+                                "cluster_mesh",
+                                "cluster_mesh_no_vm",
+                                "cluster_opaque",
+                                "cluster_opaque_twosided",
+                            ],
                         )?
                     } else {
                         ClusterMeshPipelines::null()
@@ -242,8 +293,10 @@ impl AuditPipelines {
                     ClusterMeshPipelines::compile(
                         builder,
                         shaders::VIS_TRI_AUDIT_FRAG,
+                        None,
                         shaders::VIS_OPAQUE_AUDIT_FRAG,
                         [
+                            "cluster_mesh_audit",
                             "cluster_mesh_audit",
                             "cluster_opaque_audit",
                             "cluster_opaque_twosided_audit",

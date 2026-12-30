@@ -14,6 +14,7 @@ mod arena;
 mod compact;
 mod record;
 
+pub(crate) use arena::SlabCursorReadbackPool;
 pub(crate) use record::ClasSyncInput;
 
 use arena::CompactArena;
@@ -191,6 +192,7 @@ pub(crate) struct ClasPagePool {
     pub(super) root_tpl: ClasTable,
     pub(super) stream_tpl: ClasTable,
     pub(super) tpl_arena: CompactArena,
+    pub(super) cursor_rb: SlabCursorReadbackPool,
     pub(super) has_any_skin_pages: bool,
 }
 
@@ -260,6 +262,7 @@ impl ClasPagePool {
             frame.audit_buffer(b.handle, site, false)?;
         }
         self.clas_arena.declare(frame, site)?;
-        self.tpl_arena.declare(frame, site)
+        self.tpl_arena.declare(frame, site)?;
+        self.cursor_rb.declare(frame, site)
     }
 }

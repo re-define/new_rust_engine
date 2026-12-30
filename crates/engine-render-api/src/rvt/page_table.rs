@@ -8,6 +8,12 @@ use crate::paging::PageLru;
 use crate::vt::pack_svt_page_entry;
 use std::collections::{HashMap, hash_map::Entry};
 
+/// Page-table entry flag (bit 21, unused by RVT which never performs SVT refinement fade):
+/// set iff the resident physical tile was baked with at least one overlapping height/AO-modifying
+/// stamp (`SnowFootprint`, `TrackGroove`, or `HeightSculpt`), enabling unstamped tiles (~90–95%)
+/// to fast-return on height detail, displacement delta, and foliage trample queries.
+pub const RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL: u32 = 1 << 21;
+
 #[derive(Clone, Copy, Debug)]
 struct ResidentRvtTile {
     physical_slot: u32,
@@ -16,6 +22,8 @@ struct ResidentRvtTile {
     /// during continuous weather/season transitions.
     dirty_frame: Option<u64>,
     last_frame: Option<u64>,
+    /// True iff this tile's physical `HeightDisp` atlas contents include a height/AO stamp.
+    has_height_detail: bool,
 }
 
 /// Runtime Virtual Texture page table, physical tile allocator, dirty-rect invalidator, and baker queue.
@@ -74,6 +82,7 @@ impl RuntimeVirtualTexture {
                 physical_slot: root_slot,
                 dirty_frame: Some(0),
                 last_frame: None,
+                has_height_detail: false,
             },
         );
         rvt.pending_requests.insert(pinned_root, (u32::MAX, true));
@@ -378,12 +387,14 @@ impl RuntimeVirtualTexture {
             };
 
             self.pending_requests.remove(&key);
+            let prev_height_detail = self.resident.get(&key).is_some_and(|t| t.has_height_detail);
             if let Some(prev) = self.resident.insert(
                 key,
                 ResidentRvtTile {
                     physical_slot: slot,
                     dirty_frame: None,
                     last_frame: (key != self.pinned_root).then_some(frame),
+                    has_height_detail: prev_height_detail,
                 },
             ) && prev.dirty_frame.is_some()
             {
@@ -427,6 +438,23 @@ impl RuntimeVirtualTexture {
         jobs
     }
 
+    /// Update `has_height_detail` strictly for tiles actually scheduled for GPU bake/rebake
+    /// this frame, rebuilding the dense page table once if any tile's bit-21 flag changed.
+    pub fn update_baked_height_details(&mut self, updates: &[(RvtPageKey, bool)]) {
+        let mut changed = false;
+        for &(key, has_height_detail) in updates {
+            if let Some(tile) = self.resident.get_mut(&key)
+                && tile.has_height_detail != has_height_detail
+            {
+                tile.has_height_detail = has_height_detail;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_page_table();
+        }
+    }
+
     /// Rebuild the dense mip-chain page table with exact ancestor fallback propagation
     /// so every unbaked high-res page resolves seamlessly to its finest resident ancestor.
     fn rebuild_page_table(&mut self) {
@@ -448,7 +476,11 @@ impl RuntimeVirtualTexture {
                     let entry = if let Some(tile) = self.resident.get(&key) {
                         let ptx = tile.physical_slot % tpr;
                         let pty = tile.physical_slot / tpr;
-                        pack_svt_page_entry(ptx, pty, u32::from(mip))
+                        let mut packed = pack_svt_page_entry(ptx, pty, u32::from(mip));
+                        if tile.has_height_detail {
+                            packed |= RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL;
+                        }
+                        packed
                     } else if let Some((pbase, pdim)) = parent_base {
                         self.page_table[pbase + ((ty as usize) >> 1) * pdim + ((tx as usize) >> 1)]
                     } else {

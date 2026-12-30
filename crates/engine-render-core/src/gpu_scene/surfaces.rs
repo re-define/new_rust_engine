@@ -15,6 +15,7 @@ struct Entry {
     cutout_interpreted: bool,
     transmissive: bool,
     tessellated: bool,
+    clearcoat: bool,
     textures: [TextureKey; 8],
     touched: u64,
     assemblies: u32,
@@ -132,6 +133,7 @@ impl SurfacePool {
                 cutout_interpreted: false,
                 transmissive: false,
                 tessellated: false,
+                clearcoat: false,
                 touched: self.epoch,
                 textures: EMPTY,
                 assemblies: 0,
@@ -217,6 +219,14 @@ impl GpuSceneCache {
     pub fn has_interpreted_cutout(&self) -> bool {
         self.world.surfaces.entries.values().any(|entry| {
             entry.cutout_interpreted
+                && (entry.assemblies != 0
+                    || self.world.surfaces.effective_touched(entry) == self.world.surfaces.epoch)
+        })
+    }
+    /// True when any live/warm material carries a non-zero clearcoat lobe (`coat.x > 0`).
+    pub fn has_clearcoat(&self) -> bool {
+        self.world.surfaces.entries.values().any(|entry| {
+            entry.clearcoat
                 && (entry.assemblies != 0
                     || self.world.surfaces.effective_touched(entry) == self.world.surfaces.epoch)
         })
@@ -397,6 +407,7 @@ impl GpuSceneCache {
             && m.program
                 .as_ref()
                 .is_some_and(|p| p.visibility_offset() != 0);
+        entry.clearcoat = encoded.coat[0] > 0.0;
         entry.transmissive = m.shading == engine_assets::ShadingModel::PBR
             && m.layers.transmission > 0.
             && m.layers.subsurface == 0.;

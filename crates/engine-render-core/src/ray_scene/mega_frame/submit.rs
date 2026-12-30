@@ -102,7 +102,7 @@ impl RayScene {
             engine_rhi_vulkan::mega::PtlasBuildInput {
                 cfg: prepared.config,
                 src_infos_bda: prepared.cmds_bda,
-                src_infos_bytes: PTLAS_INDIRECT_COMMAND_BYTES as u64,
+                src_infos_bytes: (2 * PTLAS_INDIRECT_COMMAND_BYTES) as u64,
                 src_infos_count_bda: prepared.count_bda,
                 prev_src: None,
                 force_rebuild: prepared.force_rebuild,
@@ -120,6 +120,12 @@ impl RayScene {
                 RdgBufferUsage::AccelerationInput,
             ),
         ];
+        if let Some(updates_handle) = prepared.updates_handle {
+            ptlas_deps.push((
+                rdg.track_buffer(updates_handle),
+                RdgBufferUsage::AccelerationInput,
+            ));
+        }
         self.publish_mega_bindings_and_deps(
             rdg,
             input.geom_streaming,

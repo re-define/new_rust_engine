@@ -25,7 +25,11 @@ pub const PTLAS_INDIRECT_COMMAND_BYTES: usize =
 pub const PTLAS_WRITE_INSTANCE_BYTES: usize =
     size_of::<vk::PartitionedAccelerationStructureWriteInstanceDataNV>();
 
-const _: () = assert!(PTLAS_INDIRECT_COMMAND_BYTES == 24 && PTLAS_WRITE_INSTANCE_BYTES == 104);
+const _: () = assert!(
+    PTLAS_INDIRECT_COMMAND_BYTES == 24
+        && PTLAS_WRITE_INSTANCE_BYTES == 104
+        && size_of::<vk::PartitionedAccelerationStructureUpdateInstanceDataNV>() == 16
+);
 
 pub(crate) fn probe_partitioned_acceleration(
     instance: &ash::Instance,
@@ -215,7 +219,7 @@ impl PtlasTopLevel {
         let fits = slot.as_ref().is_some_and(|s| {
             s.config.instance_count >= cfg.instance_count
                 && s.config.max_instance_per_partition >= cfg.max_instance_per_partition
-                && s.config.partition_count >= cfg.partition_count
+                && s.config.partition_count == cfg.partition_count
                 && s.config.max_instance_in_global_partition >= cfg.max_instance_in_global_partition
                 && s.config.fast_build == cfg.fast_build
         });

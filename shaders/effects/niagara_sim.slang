@@ -93,6 +93,9 @@ void cs_reset(uint3 id : SV_DispatchThreadID) {
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void cs_clear_indirect(uint tid : SV_GroupIndex) {
+    static_assert(sizeof(GpuVfxEmitterDesc) == 256u, "GpuVfxEmitterDesc must be 16 x uint4");
+    static_assert((VFX_ALPHA_DEPTH_BUCKETS & 3u) == 0u, "VFX_ALPHA_DEPTH_BUCKETS must be a multiple of 4");
+
     if (tid == 0u) {
         VfxStateHeader* hdr = (VfxStateHeader*)pc.state_bda;
         hdr->alive_in_count = min(hdr->alive_out_count, VFX_MAX_PARTICLES);
@@ -100,31 +103,57 @@ void cs_clear_indirect(uint tid : SV_GroupIndex) {
         resetVfxFrameIndirect(hdr);
     }
 
-    VfxAlphaBuckets* buckets = (VfxAlphaBuckets*)pc.alpha_buckets_bda;
-    buckets->counts[tid] = 0u;
-    buckets->offsets[tid] = 0u;
+    // Vectorized 128-bit clear of `counts[0..256]` (64 x uint4); `offsets[0..256]` is
+    // unconditionally overwritten by `cs_alpha_prefix` before any reader accesses it.
+    if (tid < (VFX_ALPHA_DEPTH_BUCKETS / 4u)) {
+        ((uint4*)pc.alpha_buckets_bda)[tid] = uint4(0u);
+    }
 
     GpuVfxEmitterDesc* table = (GpuVfxEmitterDesc*)pc.emitter_table_bda;
     if (any(pc.cam_shift != 0.0)) {
-        [unroll] for (uint k = 0u; k < 4u; ++k) {
+        // In-place field-only LWC shift (touches only modified fields, zero 256B struct RMW/spills).
+        for (uint k = 0u; k < 4u; ++k) {
             uint slot = tid + k * 256u;
-            GpuVfxEmitterDesc em = table[slot];
-            bool isLocal = (em.render_flags.w & 2u) != 0u;
-            em.origin_scale.xyz += pc.cam_shift;
-            if (!isLocal) {
-                em.attractor_pos_strength.xyz += pc.cam_shift;
+            float4 originScale = table[slot].origin_scale;
+            originScale.xyz += pc.cam_shift;
+            table[slot].origin_scale = originScale;
+
+            table[slot].curl_ground.w = table[slot].curl_ground.w + pc.cam_shift.y;
+
+            if ((table[slot].render_flags.w & 2u) == 0u) {
+                float4 attrPos = table[slot].attractor_pos_strength;
+                attrPos.xyz += pc.cam_shift;
+                table[slot].attractor_pos_strength = attrPos;
             }
-            em.curl_ground.w += pc.cam_shift.y;
-            table[slot] = em;
+        }
+        // Only synchronize when LWC shift actually wrote `table` and `frame_emitters` will overwrite slots.
+        if (pc.emitter_count > 0u) {
+            AllMemoryBarrierWithGroupSync();
         }
     }
 
-    AllMemoryBarrierWithGroupSync();
-
-    if (tid < pc.emitter_count) {
-        GpuVfxEmitterDesc fresh = ((GpuVfxEmitterDesc*)pc.frame_emitters_bda)[tid];
-        uint dstSlot = asuint(fresh.pad0.x) & VFX_EMITTER_SLOT_MASK;
-        table[dstSlot] = fresh;
+    if (pc.emitter_count > 0u) {
+        if (WaveGetLaneCount() >= 16u) {
+            // Cooperative 16-lane-per-emitter uint4 scatter: 100% coalesced 128-bit reads & writes.
+            // `pad0` lives at byte offset 224 (`vecIdx == 14`) in `GpuVfxEmitterDesc`.
+            uint4* srcVecs = (uint4*)pc.frame_emitters_bda;
+            uint4* dstVecs = (uint4*)pc.emitter_table_bda;
+            uint emSub = tid >> 4u;
+            uint vecIdx = tid & 15u;
+            uint slotLane = (WaveGetLaneIndex() & ~15u) + 14u;
+            for (uint baseEm = 0u; baseEm < pc.emitter_count; baseEm += 16u) {
+                uint emIdx = baseEm + emSub;
+                if (emIdx < pc.emitter_count) {
+                    uint4 v = srcVecs[emIdx * 16u + vecIdx];
+                    uint dstSlot = WaveReadLaneAt(v.x, slotLane) & VFX_EMITTER_SLOT_MASK;
+                    dstVecs[dstSlot * 16u + vecIdx] = v;
+                }
+            }
+        } else if (tid < pc.emitter_count) {
+            GpuVfxEmitterDesc fresh = ((GpuVfxEmitterDesc*)pc.frame_emitters_bda)[tid];
+            uint dstSlot = asuint(fresh.pad0.x) & VFX_EMITTER_SLOT_MASK;
+            table[dstSlot] = fresh;
+        }
     }
 }
 

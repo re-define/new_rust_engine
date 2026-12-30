@@ -9,7 +9,7 @@ mod resources;
 pub use resources::RvtScratchTargets;
 
 use super::rvt::{
-    GpuRvtStamp, GpuRvtVolumeTable, RvtBakeJob, RvtFramePacket, RvtPageKey, RvtStats,
+    GpuRvtStamp, GpuRvtVolumeTable, RvtBakeJob, RvtFramePacket, RvtPageKey, RvtStampKind, RvtStats,
 };
 use crate::layout::rvt::{FEEDBACK_SLOT_BASE, MAX_STAMPS, MAX_VOLUMES};
 use crate::{
@@ -435,13 +435,17 @@ impl RvtGpuRuntime {
         for (idx, vol) in self.volumes.iter_mut().enumerate() {
             let jobs = vol.cpu.begin_frame_bakes(frame_id, completed_tl);
             let vol_bit = 1u32 << idx;
+            let mut height_updates = Vec::with_capacity(jobs.len());
             for job in jobs {
                 if self.pending_bakes.len() >= RvtScratchTargets::MAX_PENDING_JOBS {
                     break;
                 }
                 // CPU per-tile stamp AABB cull: ~90% of terrain tiles overlap zero stamps,
-                // letting `cs_rvt_finalize` skip the stamp loop & sRGB round-trip completely!
-                let tile_has_stamp = tile_overlaps_any_stamp(stamps, vol_bit, &job);
+                // letting `cs_rvt_finalize` skip the stamp loop & sRGB round-trip completely,
+                // and setting bit 21 (`RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL`) only on height-stamped tiles.
+                let (tile_has_stamp, tile_has_height_detail) =
+                    tile_stamp_overlap(stamps, vol_bit, &job);
+                height_updates.push((job.key, tile_has_height_detail));
                 self.pending_bakes.push(RvtScheduledBake {
                     volume_idx: idx,
                     job,
@@ -451,6 +455,9 @@ impl RvtGpuRuntime {
                     height_storage_slot: vol.height_storage_slot,
                     stamp_count: if tile_has_stamp { active_stamps } else { 0 },
                 });
+            }
+            if !height_updates.is_empty() {
+                vol.cpu.update_baked_height_details(&height_updates);
             }
             if vol.cpu.take_page_table_dirty()
                 && !stage_buffer_copy(
@@ -526,20 +533,32 @@ impl RvtGpuRuntime {
     }
 }
 
-fn tile_overlaps_any_stamp(stamps: &[GpuRvtStamp], vol_bit: u32, job: &RvtBakeJob) -> bool {
-    stamps.iter().any(|st| {
+fn tile_stamp_overlap(stamps: &[GpuRvtStamp], vol_bit: u32, job: &RvtBakeJob) -> (bool, bool) {
+    let mut any_stamp = false;
+    let mut any_height = false;
+    for st in stamps {
         let mask = (st.meta[1] + 0.5) as u32;
         if (mask & vol_bit) == 0 {
-            return false;
+            continue;
         }
-        let max_r = f64::from(st.center_extents[2].max(st.center_extents[3]) * 2.0);
+        let max_r = f64::from(st.center_extents[2].max(st.center_extents[3]) * 2.0) + 1e-3;
         let cx = f64::from(st.center_extents[0]);
         let cz = f64::from(st.center_extents[1]);
-        cx + max_r >= job.bordered_min_xz[0]
+        if cx + max_r >= job.bordered_min_xz[0]
             && cx - max_r <= job.bordered_max_xz[0]
             && cz + max_r >= job.bordered_min_xz[1]
             && cz - max_r <= job.bordered_max_xz[1]
-    })
+        {
+            any_stamp = true;
+            let kind = (st.meta[0] + 0.5) as u32;
+            // `ColorDecal` only modifies albedo/roughness, never `disp_y` or `cav_ao`.
+            if kind != RvtStampKind::ColorDecal as u32 {
+                any_height = true;
+                break;
+            }
+        }
+    }
+    (any_stamp, any_height)
 }
 
 fn stage_buffer_copy(

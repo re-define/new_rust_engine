@@ -34,7 +34,9 @@ pub(in crate::ray_scene) struct DagBlasSyncInput<'a> {
 #[derive(Clone, Copy)]
 struct BlasJobMeta {
     aid: u32,
-    revision: u32,
+    tier_start: u8,
+    tier_count: u8,
+    tier_revisions: [u32; 3],
     est_clusters: u32,
 }
 
@@ -70,7 +72,8 @@ impl DagBlasPool {
             0,
         );
         self.asset_blas_table = Some(buf);
-        self.built_revisions.resize(max_assets, u32::MAX);
+        self.cursor_rb.ensure(d, "DagBlasCursorRb")?;
+        self.built_revisions.resize(total_slots, u32::MAX);
         self.slot_slab.resize(total_slots, None);
         Ok(())
     }
@@ -100,8 +103,10 @@ impl DagBlasPool {
         }
         let id = self.next_slab_id;
         self.next_slab_id += 1;
+        let cursor_slot = self.cursor_rb.alloc_slot(d, "DagBlasCursorRb")?;
         let min_bytes = u64::from(upper_blocks) * align;
-        self.slabs.push(BlasSlab::new(d, id, align, min_bytes)?);
+        self.slabs
+            .push(BlasSlab::new(d, id, cursor_slot, align, min_bytes)?);
         let idx = self.slabs.len() - 1;
         self.active_slab = Some(idx);
         Ok(idx)
@@ -113,6 +118,7 @@ impl DagBlasPool {
         while i < self.slabs.len() {
             if self.slabs[i].live_slots == 0 && Some(self.slabs[i].id) != active_id {
                 let dead = self.slabs.swap_remove(i);
+                self.cursor_rb.retire_slot(dead.cursor_slot, retire);
                 deferred.push(retire, dead);
                 if let Some(aid) = active_id {
                     self.active_slab = self.slabs.iter().position(|s| s.id == aid);
@@ -132,13 +138,13 @@ impl DagBlasPool {
         deferred: &DeferredDeletionQueue,
     ) {
         let idx = aid as usize;
-        // Meshes can stream out before a ray consumer first allocates the table.
-        let Some(revision) = self.built_revisions.get_mut(idx) else {
-            return;
-        };
-        *revision = u32::MAX;
         let base_slot = idx * DAG_CLOD_TIERS as usize;
         let end_slot = base_slot + DAG_CLOD_TIERS as usize;
+        // Meshes can stream out before a ray consumer first allocates the table.
+        if end_slot > self.built_revisions.len() {
+            return;
+        }
+        self.built_revisions[base_slot..end_slot].fill(u32::MAX);
         let mut freed = false;
         for slot in &mut self.slot_slab[base_slot..end_slot] {
             if let Some(slab_id) = slot.take()
@@ -162,52 +168,76 @@ impl DagBlasPool {
         let mut meta = Vec::new();
         let mut total_refs_est: usize = 0;
         for &aid in active_aids {
-            let idx = aid as usize;
-            if idx >= self.built_revisions.len() {
+            let base_slot_idx = aid as usize * DAG_CLOD_TIERS as usize;
+            if base_slot_idx + DAG_CLOD_TIERS as usize > self.built_revisions.len() {
                 continue;
             }
             let Some(info) = geom.asset_ray_info(aid) else {
                 continue;
             };
-            if !info.root_uploaded || self.built_revisions[idx] == info.revision {
+            if !info.root_uploaded {
                 continue;
             }
-            let est_clusters = info
-                .resident_clusters
-                .clamp(1, MAX_CLUSTERS_PER_SINGLE_BLAS);
             let base_slot = aid * DAG_CLOD_TIERS;
-            let job_meta = BlasJobMeta {
-                aid,
-                revision: info.revision,
-                est_clusters,
-            };
             if !info.multi_tier {
+                if self.built_revisions[base_slot_idx] == info.tier_revisions[0] {
+                    continue;
+                }
+                let est_clusters = info.tier_cut_clusters[0].clamp(1, MAX_CLUSTERS_PER_SINGLE_BLAS);
                 total_refs_est = total_refs_est.saturating_add(est_clusters as usize);
                 raw.push(BlasSelectJob {
                     asset_desc_bda: info.asset_desc_bda,
                     asset_slot: base_slot,
-                    error_threshold: 0.0,
-                    min_voxel_error: info.min_voxel_error,
+                    error_threshold: info.tier_eff_err[0],
+                    min_voxel_error: f32::INFINITY,
                     write_count: DAG_CLOD_TIERS,
                 });
-                meta.push(job_meta);
-            } else {
-                let tier_errors = [
-                    0.0_f32,
-                    (info.bounds_radius * 0.012).max(0.02),
-                    (info.bounds_radius * 0.045).max(0.08),
-                ];
-                for (tier, &err) in tier_errors.iter().enumerate() {
-                    total_refs_est = total_refs_est.saturating_add(est_clusters as usize);
-                    raw.push(BlasSelectJob {
-                        asset_desc_bda: info.asset_desc_bda,
-                        asset_slot: base_slot + tier as u32,
-                        error_threshold: err,
-                        min_voxel_error: info.min_voxel_error,
-                        write_count: 1,
-                    });
-                    meta.push(job_meta);
+                meta.push(BlasJobMeta {
+                    aid,
+                    tier_start: 0,
+                    tier_count: DAG_CLOD_TIERS as u8,
+                    tier_revisions: info.tier_revisions,
+                    est_clusters,
+                });
+                continue;
+            }
+
+            let dirty = [
+                self.built_revisions[base_slot_idx] != info.tier_revisions[0],
+                self.built_revisions[base_slot_idx + 1] != info.tier_revisions[1],
+                self.built_revisions[base_slot_idx + 2] != info.tier_revisions[2],
+            ];
+            let mut t = 0usize;
+            while t < DAG_CLOD_TIERS as usize {
+                if !dirty[t] {
+                    t += 1;
+                    continue;
                 }
+                // Coalesce adjacent dirty tiers whose cut is proven bit-identical (`split_count == 0`).
+                let mut wcnt = 1usize;
+                while t + wcnt < DAG_CLOD_TIERS as usize
+                    && dirty[t + wcnt]
+                    && (info.tier_split_mask & (1u8 << (t + wcnt - 1))) == 0
+                {
+                    wcnt += 1;
+                }
+                let est_clusters = info.tier_cut_clusters[t].clamp(1, MAX_CLUSTERS_PER_SINGLE_BLAS);
+                total_refs_est = total_refs_est.saturating_add(est_clusters as usize);
+                raw.push(BlasSelectJob {
+                    asset_desc_bda: info.asset_desc_bda,
+                    asset_slot: base_slot + t as u32,
+                    error_threshold: info.tier_eff_err[t],
+                    min_voxel_error: f32::INFINITY,
+                    write_count: wcnt as u32,
+                });
+                meta.push(BlasJobMeta {
+                    aid,
+                    tier_start: t as u8,
+                    tier_count: wcnt as u8,
+                    tier_revisions: info.tier_revisions,
+                    est_clusters,
+                });
+                t += wcnt;
             }
         }
         DirtyBlasJobs {
@@ -309,7 +339,11 @@ impl DagBlasPool {
                 }
                 self.slabs[slab_idx].live_slots += 1;
             }
-            self.built_revisions[meta.aid as usize] = meta.revision;
+            let base = meta.aid as usize * DAG_CLOD_TIERS as usize;
+            for w in 0..usize::from(meta.tier_count) {
+                let tier = usize::from(meta.tier_start) + w;
+                self.built_revisions[base + tier] = meta.tier_revisions[tier];
+            }
         }
     }
 
@@ -341,8 +375,9 @@ impl DagBlasPool {
         let align = ext.blas_alignment;
         let retire_tl = cur_tl + MAX_FRAMES_IN_FLIGHT as u64;
 
+        self.cursor_rb.reclaim(cur_tl);
         for slab in &mut self.slabs {
-            slab.poll_completed_slot(frame_slot);
+            slab.poll_completed_slot(frame_slot, &self.cursor_rb);
         }
 
         let jobs = self.collect_dirty_jobs(geom, active_aids);
@@ -394,7 +429,8 @@ impl DagBlasPool {
             pipes,
             align,
             scratch_align: ext.scratch_alignment,
-            flight_slot,
+            readback_id: rdg.track_buffer(self.cursor_rb.handle(flight_slot)),
+            readback_base_bda: self.cursor_rb.base_bda(flight_slot),
         };
 
         let scratch_max_refs = self.scratch.as_ref().unwrap().max_refs as u32;

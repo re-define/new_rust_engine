@@ -231,26 +231,29 @@ impl PersistentRayPool {
         &mut self,
         asset_blas_table: Option<(u64, BufferHandle, u32)>,
         cam_in_origin: glam::Vec3,
-    ) -> (glam::Vec3, bool) {
+    ) -> (glam::Vec3, glam::Vec3, bool) {
         if asset_blas_table.is_some_and(|(_, _, t)| t >= 3) {
             const CELL_M: f32 = 16.0;
+            let cell_center = |c: [i32; 3]| {
+                glam::Vec3::new(
+                    (c[0] as f32 + 0.5) * CELL_M,
+                    (c[1] as f32 + 0.5) * CELL_M,
+                    (c[2] as f32 + 0.5) * CELL_M,
+                )
+            };
             let cell = [
                 (cam_in_origin.x / CELL_M).floor() as i32,
                 (cam_in_origin.y / CELL_M).floor() as i32,
                 (cam_in_origin.z / CELL_M).floor() as i32,
             ];
-            let shifted = self.last_clod_anchor != Some(cell);
+            let prev_cell = self.last_clod_anchor;
+            let cur_pos = cell_center(cell);
+            let prev_pos = prev_cell.map_or(cur_pos, cell_center);
+            let shifted = prev_cell.is_some() && prev_cell != Some(cell);
             self.last_clod_anchor = Some(cell);
-            (
-                glam::Vec3::new(
-                    (cell[0] as f32 + 0.5) * CELL_M,
-                    (cell[1] as f32 + 0.5) * CELL_M,
-                    (cell[2] as f32 + 0.5) * CELL_M,
-                ),
-                shifted,
-            )
+            (prev_pos, cur_pos, shifted)
         } else {
-            (cam_in_origin, false)
+            (cam_in_origin, cam_in_origin, false)
         }
     }
 
@@ -329,7 +332,7 @@ impl PersistentRayPool {
         self.prev_dyn_count = self.dyn_count;
         self.prev_dyn_blas_hash = self.dyn_blas_hash;
 
-        let (clod_anchor_pos, clod_tier_shifted) =
+        let (_prev_clod_pos, clod_anchor_pos, clod_tier_shifted) =
             self.resolve_clod_anchor(input.asset_blas_table, input.cam_in_origin);
 
         let static_count = (self.static_high_water - RAY_DYN_RESERVED) as u32;

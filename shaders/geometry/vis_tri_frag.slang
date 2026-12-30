@@ -36,21 +36,34 @@ void drawClusterMasked<let AUDIT : bool>(ClusterVisFragIn inp) {
     float2 duv_dy = ddy(inp.uv);
     uint2 px = uint2(inp.clip_pos.xy);
     if (!hlodCovers(inp.vis_meta.z, px)) discard;
-    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.y];
+
+    GpuCamera* cam = (GpuCamera*)pc.camera_bda;
+    uint2 scr = cam->screen_and_counts.xy;
+    bool in_bounds = px.x < scr.x && px.y < scr.y;
+    uint flat_px = px.y * scr.x + px.x;
+    uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
+    uint64_t key = packVis64(inp.clip_pos.z, inp.vis_meta.x);
+    // Relaxed VisBuffer64 Early-Z pre-test before GpuMaterial/SVT fetch: skips alpha-test on
+    // occluded fragments (including Pass-2 hits behind Pass-1 SW micro-triangles or tessellation).
+    if (!AUDIT) {
+        if (!in_bounds) discard;
+        if (vis64[flat_px] >= key) discard;
+    }
+
+    GpuMaterial* mat = &((GpuMaterial*)pc.materials_bda)[inp.vis_meta.y];
     uint64_t fb = 0;
-    if (AUDIT) fb = ((GpuVisFrameDesc*)cam.vis_frame_bda)->feedback_bda;
-    if (mat.pbr_params.z > 0.0) {
-        bool reject = coverage(cam, pc.vt_table_bda, mat, inp.uv, duv_dx, duv_dy) < mat.pbr_params.z;
+    if (AUDIT) fb = ((GpuVisFrameDesc*)cam->vis_frame_bda)->feedback_bda;
+    float cutoff = mat->pbr_params.z;
+    if (cutoff > 0.0) {
+        bool reject = coveragePtr(cam->svt_page_table_bda, pc.vt_table_bda, mat, inp.uv, duv_dx, duv_dy) < cutoff;
         if (AUDIT) {
             auditSum(fb, FB_AUDIT_HW_MASK, 1);
             auditSum(fb, FB_AUDIT_HW_MASK_REJECT, uint(reject));
         }
         if (reject) discard;
     }
-    if (px.x < cam.screen_and_counts.x && px.y < cam.screen_and_counts.y) {
-        bool lost = submitVisibility<AUDIT>((uint64_t*)pc.vis64_bda, px.y * cam.screen_and_counts.x + px.x,
-                                            packVis64(inp.clip_pos.z, inp.vis_meta.x));
+    if (in_bounds) {
+        bool lost = submitVisibility<AUDIT>(vis64, flat_px, key);
         if (AUDIT) {
             auditSum(fb, FB_AUDIT_HW_COVERED, 1);
             auditSum(fb, FB_AUDIT_HW_LOST, uint(lost));

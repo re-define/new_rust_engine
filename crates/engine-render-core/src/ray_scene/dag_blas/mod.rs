@@ -9,6 +9,7 @@ mod slab;
 
 pub(in crate::ray_scene) use prepare::DagBlasSyncInput;
 
+use crate::geometry_streaming::clas_pool::SlabCursorReadbackPool;
 use bytemuck::{Pod, Zeroable};
 use engine_rhi::{BufferHandle, PipelineHandle, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT};
@@ -89,6 +90,7 @@ pub(crate) struct DagBlasPool {
     slabs: Vec<BlasSlab>,
     active_slab: Option<usize>,
     next_slab_id: u32,
+    cursor_rb: SlabCursorReadbackPool,
     scratch: Option<BlasScratch>,
     /// Grow-only per-flight-slot upload buffers avoiding per-rebuild `GpuBuffer` allocations.
     jobs_upload: [Option<GpuBuffer>; MAX_FRAMES_IN_FLIGHT],
@@ -132,10 +134,8 @@ impl DagBlasPool {
         for s in &self.slabs {
             frame.audit_buffer(s.storage.handle, site, false)?;
             frame.audit_buffer(s.cursor_gpu.handle, site, false)?;
-            for rb in &s.cursor_readback {
-                frame.audit_buffer(rb.handle, site, false)?;
-            }
         }
+        self.cursor_rb.declare(frame, site)?;
         if let Some(sc) = &self.scratch {
             sc.declare(frame, site)?;
         }

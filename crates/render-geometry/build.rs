@@ -53,6 +53,15 @@ fn main() {
             &[],
         ),
         ShaderTarget::raster(
+            "GEOMETRY_VIS_NO_VM_FRAG",
+            "geometry/geometry_vis",
+            "fs_main",
+            "fragment",
+            "geometry_vis_no_vm.frag",
+            &[],
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1"),
+        ShaderTarget::raster(
             "GEOMETRY_VIS_OPAQUE_FRAG",
             "geometry/geometry_vis",
             "fs_opaque",
@@ -84,6 +93,15 @@ fn main() {
             "vis_tri.frag",
             &[1],
         ),
+        ShaderTarget::raster(
+            "VIS_TRI_NO_VM_FRAG",
+            "geometry/vis_tri_frag",
+            "fs_main",
+            "fragment",
+            "vis_tri_no_vm.frag",
+            &[1],
+        )
+        .define("NO_INTERPRETED_MATERIALS", "1"),
         ShaderTarget::raster(
             "VIS_TRI_AUDIT_FRAG",
             "geometry/vis_tri_frag",

@@ -118,10 +118,22 @@ float noise3WithGrad(float3 x, out float3 out_grad) {
          + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
 }
 
-/// Smooth 3D value noise in `[0, 1]`.
+/// Smooth 3D value noise in `[0, 1]` via direct nested 7x trilinear lerp.
 float noise3_01(float3 x) {
-    float3 _g;
-    return noise3WithGrad(x, _g);
+    float3 i = floor(x);
+    float3 f = frac(x);
+    float3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + float3(0, 0, 0));
+    float n100 = hash31(i + float3(1, 0, 0));
+    float n010 = hash31(i + float3(0, 1, 0));
+    float n110 = hash31(i + float3(1, 1, 0));
+    float nxy0 = lerp(lerp(n000, n100, u.x), lerp(n010, n110, u.x), u.y);
+    float n001 = hash31(i + float3(0, 0, 1));
+    float n101 = hash31(i + float3(1, 0, 1));
+    float n011 = hash31(i + float3(0, 1, 1));
+    float n111 = hash31(i + float3(1, 1, 1));
+    float nxy1 = lerp(lerp(n001, n101, u.x), lerp(n011, n111, u.x), u.y);
+    return lerp(nxy0, nxy1, u.z);
 }
 
 /// 4-octave 3D FBM in `[0, 1]` (seamless on cylindrical/spherical coordinates!).

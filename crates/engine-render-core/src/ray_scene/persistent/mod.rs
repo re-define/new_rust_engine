@@ -236,11 +236,20 @@ pub(super) struct PersistentRayPool {
     /// Last 16m quantized camera anchor used for GPU-driven CLOD tier selection (prevents refit
     /// instability and forces a clean TLAS `BUILD` only when crossing a 16m cell boundary).
     last_clod_anchor: Option<[i32; 3]>,
-    /// Monotonic adaptive PTLAS dynamic & static capacity bounds.
+    /// Monotonic adaptive PTLAS dynamic, static, and per-partition capacity bounds.
     ptlas_dyn_cap: u32,
     ptlas_static_cap: u32,
+    ptlas_max_per_part: u32,
+    ptlas_partition_count: u32,
     ptlas_initialized: bool,
+    /// O(1) CPU spatial partition occupancy histogram matching GPU 32 m wrapped cell assignment.
+    partition_counts: Vec<u32>,
+    /// Last GPU-written `(transform[3], transform[11])` per static slot `0..`.
+    static_slot_xz: Vec<[f32; 2]>,
+    /// Current partition bucket per static slot `0..` (valid when `ptlas_partition_count > 0`).
+    static_slot_part: Vec<u16>,
     ptlas_dirty_static_scratch: Vec<u32>,
+    ptlas_update_static_scratch: Vec<u32>,
     /// Reusable per-frame staging scratch (zero steady-state heap allocations).
     patches: Vec<RayPatch>,
     clear_slots: Vec<u32>,
@@ -289,8 +298,14 @@ impl Default for PersistentRayPool {
             last_clod_anchor: None,
             ptlas_dyn_cap: 0,
             ptlas_static_cap: 0,
+            ptlas_max_per_part: 0,
+            ptlas_partition_count: 0,
             ptlas_initialized: false,
+            partition_counts: Vec::new(),
+            static_slot_xz: Vec::new(),
+            static_slot_part: Vec::new(),
             ptlas_dirty_static_scratch: Vec::new(),
+            ptlas_update_static_scratch: Vec::new(),
             patches: Vec::new(),
             clear_slots: Vec::new(),
             slot_stamp: Vec::new(),
@@ -326,6 +341,7 @@ pub(super) struct PreparedGpuPtlas {
     pub(super) count_bda: u64,
     pub(super) cmds_handle: BufferHandle,
     pub(super) writes_handle: BufferHandle,
+    pub(super) updates_handle: Option<BufferHandle>,
     pub(super) bindings_bda: u64,
     pub(super) bindings_handle: BufferHandle,
     pub(super) flags: RaySurfaceFlags,
@@ -423,7 +439,8 @@ impl PersistentRayPool {
     }
 
     /// Filter out any cleared slots that were subsequently overwritten by a live patch in the same
-    /// frame so `patches` and `clear_slots` are strictly disjoint and duplicate-free.
+    /// frame so `patches` and `clear_slots` are strictly disjoint and duplicate-free, then update
+    /// the O(1) CPU spatial partition occupancy histogram for all patched static slots.
     fn finalize_slot_ops(&mut self) {
         let pidx = &self.slot_patch_idx;
         let epoch = self.patch_epoch;
@@ -433,6 +450,7 @@ impl PersistentRayPool {
             debug_assert!(idx < stamp.len() && stamp[idx] == epoch);
             pidx[idx] == ABSENT
         });
+        self.sync_static_partition_tracking();
     }
 
     /// `[emitted_dyn, capacity, dropped_dyn]` for the current frame.

@@ -1,6 +1,8 @@
 import core.common;
 #include "core/weather.slang"
 #include "core/bsdf.slang"
+#include "sampling/metrics.slang"
+#ifndef NO_LOCAL_LIGHTS
 #include "sampling/sequence.slang"
 #ifdef USE_RAY_QUERY
 #include "raytracing/ray_query.slang"
@@ -14,6 +16,7 @@ import core.common;
 #include "core/lighting_exposure.slang"
 #include "lighting/world_cache/world_lights.slang"
 #include "lighting/direct/direct_history.slang"
+#endif
 
 // visibilityHash is the previous filtered guide on input to Generate and
 // the fresh vote buffer on output from Visibility. Colors have their own lifetime.
@@ -27,6 +30,7 @@ struct LightingPush {
 [[vk::push_constant]] ConstantBuffer<LightingPush> pc;
 #include "lighting/direct/direct_receiver.slang"
 
+#ifndef NO_LOCAL_LIGHTS
 bool castsLocalShadow(GpuLight l) {
     return requiresVisibility(l,(pc.flags&2u)!=0);
 }
@@ -49,6 +53,7 @@ uint lightBudget() { return (pc.flags>>4)&7u; }
 uint sampleStride() { return (pc.flags&8u)!=0?1u:2u; }
 
 #include "lighting/direct/mega_lights.slang"
+#endif
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -62,7 +67,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     bool valid=loadReceiver(cam,vis,tid.xy,s);
     if(!valid || s.shading==SHADING_EMITTER) {
         ((uint*)pc.environment)[index]=0;
+#ifndef NO_LOCAL_LIGHTS
         if(pc.directSamples!=0)((DirectSignal*)pc.directSamples)[index]=(DirectSignal)0;
+#endif
         if(pc.work!=0)((uint*)pc.work)[index]=valid?packRadiance(s.albedo):0;
         gStorageImages[pc.outputs&65535u][tid.xy]=float4(s.albedo,valid?1:0);
         gStorageImages[pc.outputs>>16][tid.xy]=float4(0,0,0,valid?1:0);
@@ -109,6 +116,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
+#ifdef NO_LOCAL_LIGHTS
+    if (all(tid.xy==min((tid.xy/8)*8+4,size-1))) {
+        incrementCounter(viewFeedback(cam),FB_LIGHT_TILES);
+    }
+#else
     LocalLighting local=(LocalLighting)0;
     local.supported=true;
     if (hasLocalLights()) {
@@ -130,6 +142,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         direct.diffuse+=local.noisy.diffuse;
         direct.specular+=local.noisy.specular;
     }
+#endif
     if(pc.work!=0)((uint*)pc.work)[index]=packRadiance(direct.diffuse);
 
     float4 gtao_sample = gTextures[pc.shadowAO>>16].SampleLevel(gSamplers[3], uv, 0);

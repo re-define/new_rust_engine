@@ -44,6 +44,7 @@ engine_render_core::assert_push_abi!(LightingPush =>
     crate::pipelines::shaders::MEGA_VISIBILITY_FIXED_RT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::MEGA_VISIBILITY_NO_VM_RT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::MEGA_VISIBILITY_SCREEN_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::LIGHTING_GLOBAL_COMP_PUSH_BYTES,
     crate::pipelines::shaders::LIGHTING_DIRECT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::LIGHTING_RT_COMP_PUSH_BYTES,
 );
@@ -298,17 +299,20 @@ impl StagePass<'_> {
             rdg.image_info(bb.raw_direct).storage_slot,
             rdg.image_info(bb.raw_indirect).storage_slot,
         );
+        let pipeline = if !self.has_local {
+            self.pipes.lighting_global
+        } else if self.pc.tlas != 0 {
+            self.pipes.lighting_rt
+        } else {
+            self.pipes.lighting_direct
+        };
         Ok((
             if sampled {
                 "MegaLightsDirect"
             } else {
                 "ClusteredDirect"
             },
-            if self.pc.tlas != 0 {
-                self.pipes.lighting_rt
-            } else {
-                self.pipes.lighting_direct
-            },
+            pipeline,
             DispatchSize::Groups([w.div_ceil(8), h.div_ceil(8), 1]),
         ))
     }
@@ -417,14 +421,15 @@ impl RenderSystem for DirectLighting {
         let sampled = opts.direct.sampled();
         let stride = opts.direct.sample_stride();
         let (w, h) = (t.width, t.height);
-        let tlas = if matches!(self, Visibility) || (matches!(self, Shade) && !sampled) {
+        let has_local = has_local_lights(env);
+        let tlas = if matches!(self, Visibility) || (matches!(self, Shade) && !sampled && has_local)
+        {
             scene.world.rays.local()
         } else {
             0
         };
         let screen_first = matches!(self, Visibility) && tlas != 0 && opts.rays.screen_first(true);
         let mut io = self.prepare_io(env, rdg, bb, tlas, screen_first)?;
-        let has_local = has_local_lights(env);
         let resources = if matches!(self, Generate) {
             let cells = LightProposals::allocate(env, rdg, has_local)?;
             bb.insert_slot::<LightProposals>(cells);

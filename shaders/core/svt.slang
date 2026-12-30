@@ -282,6 +282,95 @@ float4 vtSampleGradEx<let MASK:bool,let SINGLE_MIP:bool=false,let EMIT_FEEDBACK:
     return value;
 }
 
+// Exact interval-bound trilinear alpha sampler: skips coarse mip page-table & texture fetch
+// whenever fine alpha alone proves the result lies strictly above or below `alpha_thresh`.
+float vtSampleAlphaBound(
+    uint64_t svt_page_table_bda,
+    uint64_t vt_table_bda,
+    uint id,
+    float2 uv,
+    float2 dx,
+    float2 dy,
+    float alpha_thresh
+) {
+    if (id == 0xFFFFFFFFu || vt_table_bda == 0) return 1.0;
+    GpuVtDescriptor d = ((GpuVtDescriptor*)vt_table_bda)[id];
+    if (d.physical_slot == 0xFFFFFFFFu) return 1.0;
+
+    if ((d.flags & VT_FLAG_TILED_SVT) != 0u && svt_page_table_bda != 0) {
+        uint atlas_tpr = (d.flags >> 8u) & 0xFFu;
+        float inv_atlas = 1.0 / (float(max(atlas_tpr, 1u)) * SVT_TILE_STRIDE_F);
+
+        float lod = max(vtLod(d, dx, dy) - 0.75, 0.0);
+        uint max_vt_mip = max(d.mip_levels, 1u) - 1u;
+        uint req_mip = min(uint(floor(lod)), max_vt_mip);
+        float blend = (req_mip < max_vt_mip) ? saturate(frac(lod) * 2.0) : 0.0;
+        if (blend >= 1.0) {
+            ++req_mip;
+            blend = 0.0;
+        }
+
+        uint gx = vtTilesDim(d.width, req_mip);
+        uint gy = vtTilesDim(d.height, req_mip);
+        uint mip_w = max(d.width >> req_mip, 1u);
+        uint mip_h = max(d.height >> req_mip, 1u);
+        float2 uv_wrap = saturate(uv - floor(uv));
+        uint tx = min(uint(floor(uv_wrap.x * float(mip_w) * (1.0 / SVT_TILE_INNER_F))), gx - 1u);
+        uint ty = min(uint(floor(uv_wrap.y * float(mip_h) * (1.0 / SVT_TILE_INNER_F))), gy - 1u);
+
+        uint pt_idx = d.vt_page_base + vtMipTableOffset(d.width, d.height, req_mip) + ty * gx + tx;
+        uint entry = ((uint*)svt_page_table_bda)[pt_idx];
+        if ((entry & (1u << 20u)) == 0u) {
+            return ((d.flags & VT_FLAG_NORMAL_MAP) != 0u) ? 0.0 : 1.0;
+        }
+        float fine_a = vtReadPage<true>(
+            svt_page_table_bda, d, entry, req_mip, uint2(tx, ty), uv_wrap, dx, dy, inv_atlas
+        ).a;
+        if (blend > 0.0 && ((entry >> 16u) & 15u) == req_mip) {
+            if (alpha_thresh >= 0.0) {
+                float lo_a = fine_a * (1.0 - blend);
+                if (lo_a >= alpha_thresh + 1e-6) return lo_a;
+                float hi_a = lo_a + blend;
+                if (hi_a < alpha_thresh - 1e-6) return hi_a;
+            }
+            uint parent = req_mip + 1u;
+            uint2 dims = uint2(vtTilesDim(d.width, parent), vtTilesDim(d.height, parent));
+            uint2 par = min(uint2(tx, ty) >> 1u, dims - 1u);
+            uint next = pt_idx - ty * gx - tx + gx * gy + par.y * dims.x + par.x;
+            uint coarse = ((uint*)svt_page_table_bda)[next];
+            if ((coarse & (1u << 20u)) != 0u) {
+                float coarse_a = vtReadPage<true>(
+                    svt_page_table_bda, d, coarse, parent, par, uv_wrap, dx, dy, inv_atlas
+                ).a;
+                return lerp(fine_a, coarse_a, blend);
+            }
+        }
+        return fine_a;
+    }
+
+    uint slot = d.physical_slot;
+    float lod = min(vtLod(d, dx, dy), float(d.mip_levels - 1u));
+    uint lo = uint(lod);
+    uint hi = min(lo + 1u, d.mip_levels - 1u);
+    if (d.cutoff != 0 && (d.flags & VT_FLAG_RESIDENT) != 0) {
+        float fine_a = vtFilterMip(d, lo, uv, gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[0], uv, float(lo))).a;
+        float f = frac(lod);
+        if (f == 0.0) return fine_a;
+        if (alpha_thresh >= 0.0) {
+            float lo_a = fine_a * (1.0 - f);
+            if (lo_a >= alpha_thresh + 1e-6) return lo_a;
+            float hi_a = lo_a + f;
+            if (hi_a < alpha_thresh - 1e-6) return hi_a;
+        }
+        float coarse_a = vtFilterMip(d, hi, uv, gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[0], uv, float(hi))).a;
+        return lerp(fine_a, coarse_a, f);
+    }
+    float4 value = gTextures[NonUniformResourceIndex(slot)].SampleGrad(gSamplers[0], uv, dx, dy);
+    if ((d.flags & VT_FLAG_NORMAL_MAP) != 0)
+        value.a = lerp(float(vtResponse(d, lo)), float(vtResponse(d, hi)), frac(lod)) / 65535.0;
+    return value.a;
+}
+
 float vtSampleAlpha(GpuCamera cam,uint64_t table,uint id,float2 uv,float2 dx,float2 dy) {
     GpuVisFrameDesc vf=(GpuVisFrameDesc)0;
     vf.vt_table_bda=table;
@@ -416,6 +505,40 @@ float coverage(GpuCamera cam, uint64_t textures, GpuMaterial m, float2 uv,float2
     inputs.coverage = m.base_color.w*a;
     inputs.uv = uv;
     if (m.visibility_offset!=0) runMaterial(m.program+16*m.visibility_offset,m.parameter,inputs);
+    return saturate(inputs.coverage);
+#endif
+}
+
+float coveragePtr(uint64_t svt_page_table_bda, uint64_t textures, GpuMaterial* m, float2 uv, float2 dx, float2 dy) {
+    uint albedo_id = m->tex_slots.x;
+    float base_a = m->base_color.w;
+#if defined(FIXED_OPAQUE_SURFACES) || defined(NO_INTERPRETED_MATERIALS)
+    float cutoff = m->pbr_params.z;
+    float thresh = -1.0;
+    if (cutoff > 0.0) {
+        if (base_a <= 0.0) return 0.0;
+        thresh = cutoff / base_a;
+        if (thresh > 1.0) return saturate(base_a);
+    }
+    float a = (albedo_id == 0xffffffffu) ? 1.0
+        : vtSampleAlphaBound(svt_page_table_bda, textures, albedo_id, uv, dx, dy, thresh);
+    return saturate(base_a * a);
+#else
+    uint vis_off = m->visibility_offset;
+    float cutoff = m->pbr_params.z;
+    float thresh = -1.0;
+    if (vis_off == 0u && cutoff > 0.0) {
+        if (base_a <= 0.0) return 0.0;
+        thresh = cutoff / base_a;
+        if (thresh > 1.0) return saturate(base_a);
+    }
+    float a = (albedo_id == 0xffffffffu) ? 1.0
+        : vtSampleAlphaBound(svt_page_table_bda, textures, albedo_id, uv, dx, dy, thresh);
+    if (vis_off == 0u) return saturate(base_a * a);
+    MaterialValues inputs = (MaterialValues)0;
+    inputs.coverage = base_a * a;
+    inputs.uv = uv;
+    runMaterial(m->program + 16 * vis_off, m->parameter, inputs);
     return saturate(inputs.coverage);
 #endif
 }

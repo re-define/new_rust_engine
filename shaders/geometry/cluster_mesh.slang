@@ -41,7 +41,7 @@ struct ClusterOpaquePrimOut {
 
 [shader("mesh")]
 [outputtopology("triangle")]
-[numthreads(64, 1, 1)]
+[numthreads(32, 1, 1)]
 void ms_main(
     uint3 groupID : SV_GroupID,
     uint3 gtid : SV_GroupThreadID,
@@ -89,13 +89,16 @@ void ms_main(
     uint m_voff = meshletVertexOffset(m);
     uint m_toff = meshletTriangleOffset(m);
 
-    // Hoist RVT trample material flag check once per workgroup (99% of clusters skip per-vertex material loads!).
+    // Hoist RVT volume lookup and `invert3x3(model)` once per cluster when trample is active!
     bool has_trample = hasClusterRvtFoliageTrample(cam, eff_mat_idx);
-    for (uint i = gtid.x; i < vcnt; i += 64u) {
+    RvtTrampleContext trample_ctx = initRvtTrampleContext(cam, model, has_trample);
+    for (uint i = gtid.x; i < vcnt; i += 32u) {
         uint pvi = m_voff + i;
         VertexData v = page_verts[pvi];
         float3 local_pos = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
-        if (has_trample) applyClusterRvtFoliageTrampleUnchecked(cam, model, v.uv.y, local_pos);
+        if (trample_ctx.active) {
+            applyClusterRvtFoliageTrampleCtx(trample_ctx, cam.camera_world_pos.xyz, model, v.uv.y, local_pos);
+        }
 
         ClusterVertOut o;
         o.clip_pos = mul(mvp, float4(local_pos, 1.0));
@@ -107,7 +110,7 @@ void ms_main(
     // hardware `CullMode::Back` always culls true geometric backfaces.
     bool reverse_winding = determinant((float3x3)model) < 0.0;
     uint hlod = hlodMask(inst);
-    for (uint t = gtid.x; t < tcnt; t += 64u) {
+    for (uint t = gtid.x; t < tcnt; t += 32u) {
         uint packed = page_tris[m_toff + t];
         uint i0 = packed & 0xFFu;
         uint i1 = (packed >> 8u) & 0xFFu;
@@ -121,7 +124,7 @@ void ms_main(
 
 [shader("mesh")]
 [outputtopology("triangle")]
-[numthreads(64, 1, 1)]
+[numthreads(32, 1, 1)]
 void ms_opaque(
     uint3 groupID : SV_GroupID,
     uint3 gtid : SV_GroupThreadID,
@@ -170,18 +173,21 @@ void ms_opaque(
     uint m_toff = meshletTriangleOffset(m);
 
     bool has_trample = hasClusterRvtFoliageTrample(cam, eff_mat_idx);
-    for (uint i = gtid.x; i < vcnt; i += 64u) {
+    RvtTrampleContext trample_ctx = initRvtTrampleContext(cam, model, has_trample);
+    for (uint i = gtid.x; i < vcnt; i += 32u) {
         uint pvi = m_voff + i;
         VertexData v = page_verts[pvi];
         float3 local_pos = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
-        if (has_trample) applyClusterRvtFoliageTrampleUnchecked(cam, model, v.uv.y, local_pos);
+        if (trample_ctx.active) {
+            applyClusterRvtFoliageTrampleCtx(trample_ctx, cam.camera_world_pos.xyz, model, v.uv.y, local_pos);
+        }
         ClusterOpaqueVertOut o;
         o.clip_pos = mul(mvp, float4(local_pos, 1.0));
         verts[i] = o;
     }
 
     bool reverse_winding = determinant((float3x3)model) < 0.0;
-    for (uint t = gtid.x; t < tcnt; t += 64u) {
+    for (uint t = gtid.x; t < tcnt; t += 32u) {
         uint packed = page_tris[m_toff + t];
         uint i0 = packed & 0xFFu;
         uint i1 = (packed >> 8u) & 0xFFu;

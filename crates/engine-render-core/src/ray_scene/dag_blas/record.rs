@@ -2,6 +2,7 @@
 
 use super::slab::{BlasScratch, BlasSlab};
 use super::{BlasPipelines, BlasPlanMovePush, BlasSelectJob, BlasSelectPush};
+use crate::geometry_streaming::clas_pool::SlabCursorReadbackPool;
 use crate::ray_scene::RayPageTables;
 use crate::{GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgQueue};
 use engine_rhi_vulkan::mega::{
@@ -24,7 +25,8 @@ pub(super) struct ChunkSharedCtx<'a> {
     pub(super) pipes: BlasPipelines,
     pub(super) align: u64,
     pub(super) scratch_align: u64,
-    pub(super) flight_slot: usize,
+    pub(super) readback_id: RdgBufferId,
+    pub(super) readback_base_bda: u64,
 }
 
 pub(super) struct ChunkDispatchSpec {
@@ -55,7 +57,7 @@ impl ChunkIds {
         rdg: &mut GpuSystemGraph,
         sc: &BlasScratch,
         slab: &BlasSlab,
-        flight_slot: usize,
+        readback: RdgBufferId,
     ) -> Self {
         Self {
             counters: rdg.track_buffer(sc.counters.handle),
@@ -70,7 +72,7 @@ impl ChunkIds {
             scratch: rdg.track_buffer(sc.build_scratch.handle),
             slab_buf: rdg.track_buffer(slab.storage.handle),
             cursor: rdg.track_buffer(slab.cursor_gpu.handle),
-            readback: rdg.track_buffer(slab.cursor_readback[flight_slot].handle),
+            readback,
         }
     }
 }
@@ -82,7 +84,7 @@ pub(super) fn record_blas_chunk(
     slab: &mut BlasSlab,
     spec: ChunkDispatchSpec,
 ) {
-    let ids = ChunkIds::track(rdg, sc, slab, ctx.flight_slot);
+    let ids = ChunkIds::track(rdg, sc, slab, ctx.readback_id);
     record_select_clusters(rdg, ctx, sc, &ids, slab, &spec);
     record_build_implicit(rdg, ctx, sc, &ids, &spec);
     record_plan_and_move(rdg, ctx, sc, &ids, slab, &spec);
@@ -226,7 +228,8 @@ fn record_plan_and_move(
         move_dsts_bda: sc.move_dsts.device_address,
         asset_blas_table_bda: ctx.table_bda,
         slab_cursor_bda: slab.cursor_gpu.device_address,
-        readback_cursor_bda: slab.cursor_readback[ctx.flight_slot].device_address,
+        readback_cursor_bda: ctx.readback_base_bda
+            + u64::from(slab.cursor_slot) * SlabCursorReadbackPool::STRIDE_BYTES,
         slab_base_bda: slab.base_bda,
         slab_capacity_blocks: slab.capacity_blocks,
         align_bytes: ctx.align as u32,

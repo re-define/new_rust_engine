@@ -15,8 +15,10 @@ pub(super) struct SlotUpload {
     pub(super) clears: Option<GpuBuffer>,
     pub(super) motion: Option<GpuBuffer>,
     pub(super) ptlas_writes: Option<GpuBuffer>,
+    pub(super) ptlas_updates: Option<GpuBuffer>,
     pub(super) ptlas_cmds: Option<GpuBuffer>,
     pub(super) ptlas_dirty_static: Option<GpuBuffer>,
+    pub(super) ptlas_update_slots: Option<GpuBuffer>,
 }
 
 pub(super) struct RayGpuBuffers {

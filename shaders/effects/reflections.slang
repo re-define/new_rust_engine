@@ -51,7 +51,16 @@ void cs_classify(uint3 id:SV_DispatchThreadID) {
     uint i=id.y*w+id.x;
     GpuCamera cam=*(GpuCamera*)pc.camera;
     ReflSurface s;
-    if (!loadReflSurface(cam,id.xy,s)) {
+    bool active = false;
+    if (loadReflSurface(cam, id.xy, s)) {
+        active = true;
+        if ((pc.temporal & 1u) == 0u || s.width <= 0.20) {
+            float3 start = offsetSurface(s.p, s.n, s.dir);
+            float originW = mul(cam.view_proj, float4(start, 1.0)).w;
+            if (originW < 0.12 || originW > 95.0) active = false;
+        }
+    }
+    if (!active) {
         ((uint2*)pc.signal)[i]=0;
         return;
     }
@@ -73,7 +82,7 @@ void cs_composite(uint3 id:SV_DispatchThreadID) {
     uint w=reflWidth(), h=reflHeight();
     if (id.x>=w || id.y>=h) return;
     uint i=id.y*w+id.x;
-    uint2 data=((uint2*)pc.signal)[i*(1u+pc.temporal)];
+    uint2 data=((uint2*)pc.signal)[i*(1u+(pc.temporal&1u))];
     // Non-reflective pixels with no disappeared-reflection tag already carry `spec_occ <= 1.0`,
     // which `AtmosphereComposite` (`max(1.0, surface.a)`) and `Transmission` clamp identically.
     if (data.y == 0u) return;

@@ -55,30 +55,55 @@ struct ReflSurface {
 
 bool loadReflSurface(GpuCamera cam, uint2 pixel, out ReflSurface s) {
     s = (ReflSurface)0;
+    float4 rawN = gTextures[reflNormal()].Load(int3(pixel, 0));
+    if (rawN.w < -0.5 || rawN.w > 0.005) return false;
+    s.rough = clamp(rawN.z, 0.08, 0.99);
+    float4 coatParam = float4(0.0);
+    bool hasCoatParam = false;
+    if (s.rough >= TRACE_ROUGHNESS_LIMIT) {
+        if ((pc.temporal & 2u) == 0u) return false;
+        // Matte base when scene has clearcoat: check coat before GBuf_Albedo, Vis64, and octDecode.
+        coatParam = ((GpuMaterial*)cam.cull_materials_bda)[surfaceKey(cam, pixel) & 1023u].coat;
+        hasCoatParam = true;
+        float coatRough = max(coatParam.y, 0.06);
+        if (coatParam.x <= 0.0 || coatRough >= TRACE_ROUGHNESS_LIMIT) return false;
+    }
+
     float3 color;
-    float alpha, metal;
+    float metal;
     uint shading;
-    bool sggx;
-    if (!unpackGbufNormal(gTextures[reflNormal()].Load(int3(pixel, 0)), s.n, s.rough, sggx, alpha) || sggx)
-        return false;
     unpackGbufAlbedo(gTextures[reflAlbedo()].Load(int3(pixel, 0)), color, shading, metal);
     if (shading != SHADING_PBR && shading != SHADING_WATER && shading != SHADING_TERRAIN) return false;
-    Lobes l = pixelLobes(cam, pixel);
-    s.width = l.coat > 0 ? min(s.rough, l.coatRough) : s.rough;
-    if (s.width >= TRACE_ROUGHNESS_LIMIT) return false;
     if (!reconstructWorldPosFromVis64(cam, pc.visibility, pixel, cam.screen_and_counts.xy, s.p)) return false;
+    s.n = octDecode(rawN.xy);
     float3 view = normalize(-s.p);
     float nv = dot(s.n, view);
     if (nv < 0.015) return false;
     s.dir = reflect(-view, s.n);
+
+    if (!hasCoatParam) {
+        coatParam = ((GpuMaterial*)cam.cull_materials_bda)[surfaceKey(cam, pixel) & 1023u].coat;
+    }
+    Lobes l = (Lobes)0;
+    float r = (coatParam.w - 1.0) / (coatParam.w + 1.0);
+    l.f0 = r * r;
+    l.coat = coatParam.x;
+    l.coatRough = max(coatParam.y, 0.06);
+    s.width = l.coat > 0.0 ? min(s.rough, l.coatRough) : s.rough;
     float t = coatTransmission(l, nv);
     uint brdfSlot = reflBrdf();
-    s.base = layerSpecular(l, color, metal, nv, s.rough, brdfSlot) * (t * t * traceWeight(s.rough));
-    s.coat = 0;
+    float baseW = traceWeight(s.rough);
+    s.base = baseW > 0.0
+        ? layerSpecular(l, color, metal, nv, s.rough, brdfSlot) * (t * t * baseW)
+        : float3(0.0);
+    s.coat = 0.0;
     s.coatRough = l.coatRough;
-    if (l.coat > 0) {
-        float2 f = gTextures[brdfSlot].SampleLevel(gSamplers[3], float2(nv, l.coatRough), 0).rg;
-        s.coat = (0.04 * f.x + f.y) * l.coat * traceWeight(l.coatRough);
+    if (l.coat > 0.0) {
+        float coatW = traceWeight(l.coatRough);
+        if (coatW > 0.0) {
+            float2 f = gTextures[brdfSlot].SampleLevel(gSamplers[3], float2(nv, l.coatRough), 0).rg;
+            s.coat = (0.04 * f.x + f.y) * l.coat * coatW;
+        }
     }
     s.energy = s.coat + max(s.base.r, max(s.base.g, s.base.b));
     return s.energy >= 0.001;
@@ -178,38 +203,66 @@ float3 traceSsr(float4 origin, float4 step, float rough, float2 size, float jitt
     float previous = 0;
     bool inFront = false;
     uint count = clamp(uint(pixels * 0.52), 6u, 36u);
+    float invCount = 1.0 / float(count);
+    float thickness = 0.032 + 0.07 / max(origin.w, 0.5);
     [loop]
-    for (uint i = 1; i <= count; ++i) {
-        float f = (float(i) - 0.5 + jitter) / float(count);
-        float s = saturate(f) * (0.22 + 0.78 * saturate(f));
-        float3 samplePos = p + ray * s;
-        float surface = reflDepthAt(samplePos.xy);
-        if (surface <= samplePos.z) {
-            previous = s;
+    for (uint base = 1u; base <= count; base += 4u) {
+        uint idx0 = base;
+        uint idx1 = min(base + 1u, count);
+        uint idx2 = min(base + 2u, count);
+        uint idx3 = min(base + 3u, count);
+        float4 f4 = saturate((float4(float(idx0), float(idx1), float(idx2), float(idx3)) - 0.5 + jitter) * invCount);
+        float4 s4 = f4 * (0.22 + 0.78 * f4);
+        float2 uv0 = p.xy + ray.xy * s4.x;
+        float2 uv1 = p.xy + ray.xy * s4.y;
+        float2 uv2 = p.xy + ray.xy * s4.z;
+        float2 uv3 = p.xy + ray.xy * s4.w;
+        float4 z4 = p.z + ray.z * s4;
+        // Issue 4 independent 32-bit vis64 depth loads back-to-back for 4x MLP (UE5 SSRT_SAMPLE_BATCH_SIZE 4).
+        float4 surf4 = float4(
+            reflDepthAt(uv0),
+            reflDepthAt(uv1),
+            reflDepthAt(uv2),
+            reflDepthAt(uv3)
+        );
+        uint batchEnd = min(4u, count - base + 1u);
+        if (batchEnd == 4u && all(surf4 <= z4)) {
+            previous = s4.w;
             inFront = true;
             continue;
         }
-        if (!inFront) continue;
-        float low = previous, high = s;
-        float hitDepth = surface;
-        [unroll]
-        for (uint j = 0; j < 5; ++j) {
-            float mid = (low + high) * 0.5;
-            float3 at = p + ray * mid;
-            float d = reflDepthAt(at.xy);
-            if (d <= at.z) low = mid;
-            else { high = mid; hitDepth = d; }
+        if (!inFront && all(surf4 > z4)) continue;
+        [loop]
+        for (uint k = 0u; k < batchEnd; ++k) {
+            float s = (k == 0u) ? s4.x : ((k == 1u) ? s4.y : ((k == 2u) ? s4.z : s4.w));
+            float z = (k == 0u) ? z4.x : ((k == 1u) ? z4.y : ((k == 2u) ? z4.z : z4.w));
+            float surface = (k == 0u) ? surf4.x : ((k == 1u) ? surf4.y : ((k == 2u) ? surf4.z : surf4.w));
+            if (surface <= z) {
+                previous = s;
+                inFront = true;
+                continue;
+            }
+            if (!inFront) continue;
+            float low = previous, high = s;
+            float hitDepth = surface;
+            [unroll]
+            for (uint j = 0; j < 5; ++j) {
+                float mid = (low + high) * 0.5;
+                float3 at = p + ray * mid;
+                float d = reflDepthAt(at.xy);
+                if (d <= at.z) low = mid;
+                else { high = mid; hitDepth = d; }
+            }
+            float3 hit = p + ray * high;
+            float relativeError = (hitDepth - hit.z) / max(hitDepth, 1e-7);
+            inFront = false;
+            if (relativeError > thickness || high * pixels < 1.8) continue;
+            float2 border = min(hit.xy, 1.0 - hit.xy);
+            float fade = smoothstep(0.002, 0.072, min(border.x, border.y));
+            float confidence = fade * (1.0 - smoothstep(thickness * 0.35, thickness, relativeError));
+            cone = reflConeRadius(high * pixels, rough);
+            return float3(hit.xy, confidence);
         }
-        float3 hit = p + ray * high;
-        float relativeError = (hitDepth - hit.z) / max(hitDepth, 1e-7);
-        float thickness = 0.032 + 0.07 / max(origin.w, 0.5);
-        inFront = false;
-        if (relativeError > thickness || high * pixels < 1.8) continue;
-        float2 border = min(hit.xy, 1.0 - hit.xy);
-        float fade = smoothstep(0.002, 0.072, min(border.x, border.y));
-        float confidence = fade * (1.0 - smoothstep(thickness * 0.35, thickness, relativeError));
-        cone = reflConeRadius(high * pixels, rough);
-        return float3(hit.xy, confidence);
     }
     return 0;
 }

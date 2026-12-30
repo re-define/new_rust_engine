@@ -48,6 +48,7 @@ engine_render_core::define_compute_pipelines! {
             spatial_direct => shaders::SPATIAL_DIRECT_COMP,
             mega_generate => shaders::MEGA_GENERATE_COMP,
             mega_visibility => shaders::MEGA_VISIBILITY_COMP,
+            lighting_global => shaders::LIGHTING_GLOBAL_COMP,
             lighting_direct => shaders::LIGHTING_DIRECT_COMP,
         }
         rays {

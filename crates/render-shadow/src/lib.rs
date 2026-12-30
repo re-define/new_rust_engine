@@ -318,7 +318,7 @@ impl VsmContext {
             GpuCommand::compute(
                 self.pipes.vsm_mark,
                 &mark_pc,
-                [targets.width.div_ceil(8), targets.height.div_ceil(8), 1],
+                [targets.width.div_ceil(16), targets.height.div_ceil(8), 1],
             ),
             false,
         );

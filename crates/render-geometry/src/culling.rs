@@ -140,7 +140,7 @@ impl Geometry<'_> {
             pc,
             Direct([
                 pc.instance_count
-                    .div_ceil(engine_render_core::layout::DAG_CELL_WIDTH),
+                    .div_ceil(engine_render_core::layout::DAG_CELL_WIDTH * 4),
                 1,
                 1,
             ]),

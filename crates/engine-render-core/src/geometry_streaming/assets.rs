@@ -83,12 +83,35 @@ fn unpack_khr_root_triangles(
     (!unpacked.indices.is_empty()).then_some(unpacked)
 }
 
+fn compute_tier_eff_errors(bounds_radius: f32, min_voxel_error: f32, multi_tier: bool) -> [f32; 3] {
+    let raw = if multi_tier {
+        [
+            0.0_f32,
+            (bounds_radius * 0.012).max(0.02),
+            (bounds_radius * 0.045).max(0.08),
+        ]
+    } else {
+        [0.0_f32; 3]
+    };
+    if min_voxel_error.is_finite() {
+        let cap = (min_voxel_error * 0.9999 - 1e-6).max(0.0);
+        [raw[0].min(cap), raw[1].min(cap), raw[2].min(cap)]
+    } else {
+        raw
+    }
+}
+
 impl GeometryStreamingSystem {
     pub(crate) fn asset_ray_info(&self, aid: u32) -> Option<DagAssetRayInfo> {
         let asset = self.assets.get(aid as usize)?.as_ref()?;
+        let tier_split_mask = u8::from(asset.resident_split_counts[0] > 0)
+            | (u8::from(asset.resident_split_counts[1] > 0) << 1);
         Some(DagAssetRayInfo {
             asset_desc_bda: asset.asset_desc_buf.device_address,
-            revision: self.revisions[aid as usize],
+            tier_revisions: asset.tier_revisions,
+            tier_eff_err: asset.tier_eff_err,
+            tier_cut_clusters: asset.resident_tier_clusters,
+            tier_split_mask,
             min_voxel_error: asset.min_voxel_error,
             bounds_radius: asset.bounds_radius,
             root_uploaded: asset.root_pages_uploaded >= asset.num_root_pages,
@@ -315,6 +338,52 @@ impl GeometryStreamingSystem {
             .first()
             .map_or(1.0, |n| n.lod_sphere[3].max(0.25));
         let multi_tier = meta.num_streaming_pages > 0 || meta.lod_level_count > 1;
+        let tier_eff_err = compute_tier_eff_errors(bounds_radius, min_voxel_error, multi_tier);
+        let mut page_max_parent_err = vec![0.0_f32; ns];
+        let mut page_splits_tiers = vec![0u8; nr + ns];
+        let mut page_tier_clusters = vec![[0u32; 3]; nr + ns];
+        for g in &meta.groups {
+            let page = (g.count_and_page >> 16) as usize;
+            let cnt = g.count_and_page & 0xFFFF;
+            let pe = g.parent_error;
+            if let Some(s_idx) = page.checked_sub(nr)
+                && let Some(slot) = page_max_parent_err.get_mut(s_idx)
+            {
+                if !pe.is_finite() {
+                    *slot = f32::INFINITY;
+                } else {
+                    *slot = slot.max(pe);
+                }
+            }
+            if let Some(split) = page_splits_tiers.get_mut(page) {
+                if pe > tier_eff_err[0] && pe <= tier_eff_err[1] {
+                    *split |= 1;
+                }
+                if pe > tier_eff_err[1] && pe <= tier_eff_err[2] {
+                    *split |= 2;
+                }
+            }
+            if let Some(tc) = page_tier_clusters.get_mut(page) {
+                for (dst, &err) in tc.iter_mut().zip(&tier_eff_err) {
+                    if pe > err {
+                        *dst = dst.saturating_add(cnt);
+                    }
+                }
+            }
+        }
+        let mut resident_split_counts = [0u32; 2];
+        let mut resident_tier_clusters = [0u32; 3];
+        for (&split, clusters) in page_splits_tiers[..nr]
+            .iter()
+            .zip(&page_tier_clusters[..nr])
+        {
+            resident_split_counts[0] += u32::from((split & 1) != 0);
+            resident_split_counts[1] += u32::from((split & 2) != 0);
+            for (dst, &c) in resident_tier_clusters.iter_mut().zip(clusters) {
+                *dst = dst.saturating_add(c);
+            }
+        }
+        let base_rev = self.revisions[runtime_asset_id as usize];
         let asset_bda = asset_desc_buf.device_address;
         self.generation += 1;
         let asset = RegisteredDagAsset {
@@ -341,6 +410,13 @@ impl GeometryStreamingSystem {
             min_voxel_error,
             bounds_radius,
             multi_tier,
+            tier_revisions: [base_rev; 3],
+            tier_eff_err,
+            page_max_parent_err,
+            page_splits_tiers,
+            resident_split_counts,
+            page_tier_clusters,
+            resident_tier_clusters,
             pinned_ray_pages,
             khr_root_triangles,
             file_path: meta.file_path,
