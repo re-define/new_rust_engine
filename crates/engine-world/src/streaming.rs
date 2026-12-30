@@ -432,6 +432,15 @@ impl CellRows {
 }
 
 impl EntitySpawnDesc {
+    pub(crate) fn valid_for_streaming(&self) -> bool {
+        self.world_position.is_finite()
+            && self.rotation.is_normalized()
+            && self.scale.is_finite()
+            && self.bounds_radius.is_finite()
+            && !self.tags.contains(engine_core::EntityTags::PERSISTENT)
+            && !self.light.as_ref().is_some_and(|l| l.kind.is_infinite())
+    }
+
     /// Static visual/collider rows eligible for `FastGeo` zero-entity packing or shared cell layers.
     pub fn can_share_visual(&self) -> bool {
         use engine_core::EntityTags as T;
@@ -474,12 +483,7 @@ fn validate_rows(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
     );
     for row in rows {
         ensure!(
-            row.world_position.is_finite()
-                && row.rotation.is_normalized()
-                && row.scale.is_finite()
-                && row.bounds_radius.is_finite()
-                && !row.tags.contains(engine_core::EntityTags::PERSISTENT)
-                && !row.light.as_ref().is_some_and(|l| l.kind.is_infinite()),
+            row.valid_for_streaming(),
             "invalid spatial entity in {coord:?}"
         );
     }

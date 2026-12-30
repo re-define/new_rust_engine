@@ -359,3 +359,68 @@ fn residency_queries_skip_staged_pages_without_filtering_simulation_inactive_lig
     assert_eq!(world.query_activated::<u32>().count(), 1);
     Ok(())
 }
+
+#[test]
+fn a_bad_saved_row_never_leaves_a_partial_cell_or_a_persistent_orphan() -> Result<()> {
+    for staged in [false, true] {
+        for (coord, bad) in [
+            (
+                IVec3::ZERO,
+                EntitySpawnDesc {
+                    world_position: DVec3::NAN,
+                    ..Default::default()
+                },
+            ),
+            (
+                IVec3::ZERO,
+                EntitySpawnDesc {
+                    tags: engine_core::EntityTags::PERSISTENT,
+                    ..Default::default()
+                },
+            ),
+            (IVec3::X * 32768, EntitySpawnDesc::default()),
+        ] {
+            let mut world = crate::World::new(
+                StreamingConfig {
+                    max_spawns_per_frame: 1,
+                    ..Default::default()
+                },
+                1,
+            )?;
+            world.register_chunk_blueprint(ChunkBlueprint {
+                coord,
+                ..Default::default()
+            });
+            for desc in [EntitySpawnDesc::default(), bad] {
+                world
+                    .persistence_mut()
+                    .add_runtime_entity(coord, desc, vec![]);
+            }
+            let near = StreamSources::camera(world.chunk_origin(coord) + DVec3::ONE);
+            let error = if staged {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let stats = match world.stream_frame(near) {
+                        Err(err) => break err,
+                        Ok(stats) => stats,
+                    };
+                    assert_eq!(stats.total_entities, 0);
+                    assert!(stats.deferred_transitions > 0 && std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+            } else {
+                world.stream_sync(near).unwrap_err()
+            };
+            assert!(error.to_string().contains("saved"), "{error:#}");
+            assert_eq!(world.arena().used_blocks_count(), 0);
+            assert_eq!(world.chunk_residency(coord), ChunkResidency::Unloaded);
+            world.persistence_mut().clear_chunk(coord);
+            let s = world.stream_sync(near)?;
+            assert_eq!(
+                (s.total_entities, s.pending_builds, s.ready_bytes),
+                (0, 0, 0)
+            );
+        }
+    }
+    Ok(())
+}

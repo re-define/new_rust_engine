@@ -78,7 +78,15 @@
 | [scene-meadow](modules/scene-meadow.md) | 共享季节时钟，权重稳定时跳过遍历，渐显终点恢复基础缩放；地表按当帧线性矩阵与雪量实时着色，换季不触发重烘跳变。 | 多次跨季后检查道具尺寸、衣物挂点、地形颜色和雪地印记连续性。 |
 | [citadel-studio](modules/citadel-studio.md) | 连接原生视口与输入模块，重建场景前后重置输入；项目切换校验代次并事务化处理未保存清单；导入只建资产引用不增 `placements`，启动与停机均传播错误。 | 覆盖损坏场景回滚、同名导入、预览回执过期和无界面构建，核实场景清单未产生额外实例。 |
 
-## ECS 与流送收益判断方法
+## ECS 在哪些路径上已有收益
+
+[灯光提取](../crates/engine-sim/src/extract/lights.rs)与[物理激活](../crates/engine-sim/src/simulation/bodies/activity.rs)调用 `query_activated<T>`。稠密组件进入[按页查询](../crates/engine-world/src/ecs/archetype/world_ops.rs)，同一来源的相邻页共享驻留判定，未激活的整页可以跳过。[相同输入的对照](validation.md)显示，部分区块激活时加速最明显。稀疏组件仍按实体检查，逐行遍历在本次对照中没有改善。
+
+[流送阶段](../crates/engine-world/src/world/partition/stream.rs)先处理已有移动，[仿真帧](../crates/engine-sim/src/sim_runtime/frame.rs)再处理移动和物理产生的新位置。一次屏障只处理每个脏槽的最后位置。运行时实体可以改变空间行，同时保留组件页地址、稀疏附件和父子关系。新增系统若持有物理行下标，即使实体仍存活，也会在尾行回填后读错对象。
+
+[私有列页](../crates/engine-world/src/world/partition/build.rs)分摊构建工作，取消无需先发布实体。[卸载](../crates/engine-world/src/world/partition.rs)仍要维护关系边、通知和代次，不能仅用清空整页的时间估算。优先分别观察共享父级的最慢退场时间、存档预检和整批发布时长，再决定是否拆小区块。低密度运行时区块各有独立尾块，不能从总空闲行数推断某个目标一定有可用行。
+
+### ECS 与流送收益判断方法
 
 跨区时用[迁移基准](../crates/engine-world/examples/migration_bench.rs)将变换写入与迁移屏障拆开测。检查代次、位置、组件行址和屏障后的占用块峰值。流送预算以载荷计，内存还需分别看页目录、缓存和稀疏叶。
 

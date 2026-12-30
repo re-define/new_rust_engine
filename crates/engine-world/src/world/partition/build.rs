@@ -40,6 +40,8 @@ impl Build {
         receipt: engine_jobs::io::IoReceipt,
     ) -> Result<Self> {
         let fast_geo = rows.fast_geo.take();
+        let total = rows.counts();
+        let rows = SourceRows::new(rows, change.coord, w.persistence.chunk_delta(change.coord))?;
         let pages = count.blocks();
         let direct = pages.min(w.spatial.arena.free_blocks_count() as usize);
         let mut extra = if direct < pages {
@@ -54,7 +56,6 @@ impl Build {
         let blocks = (0..direct)
             .map(|_| allocate(&mut w.spatial.arena))
             .collect();
-        let total = rows.counts();
         Ok(Self {
             receipt,
             payload_bytes,
@@ -62,7 +63,7 @@ impl Build {
             total,
             count,
             delta: w.persistence.watch_delta(change.coord),
-            rows: SourceRows::new(rows, w.persistence.chunk_delta(change.coord)),
+            rows,
             blocks,
             extra,
             extra_blocks,
@@ -103,6 +104,7 @@ impl Build {
     ) -> bool {
         let origin = w.chunk_origin(self.change.coord);
         let cfg = w.config;
+        let delta = w.persistence.chunk_delta(self.change.coord);
         while self.rows.remaining() > 0 {
             if let Some(start) = budget
                 && (stats.committed_entities as usize >= cfg.max_spawns_per_frame
@@ -112,8 +114,8 @@ impl Build {
             {
                 return false;
             }
-            let (slot, mut desc) = self.rows.next().unwrap();
-            if !w.prepare_row(self.change.coord, slot, &mut desc) {
+            let (slot, mut desc) = self.rows.next(delta).unwrap();
+            if !w.prepare_row(self.change.coord, slot, delta, &mut desc) {
                 continue;
             }
             if desc.light.is_some() {

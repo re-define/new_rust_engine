@@ -77,9 +77,12 @@ impl World {
     ) -> Result<()> {
         let Transition { coord, desired, .. } = change;
         let fast_geo = rows.fast_geo.take();
+        let snapshot = self.persistence.snapshot_delta(coord);
+        let delta = snapshot.as_deref();
+        let mut source = SourceRows::new(rows, coord, delta)?;
         self.begin_cell_publish(coord, desired, fast_geo);
-        for (slot, mut d) in SourceRows::new(rows, self.persistence.chunk_delta(coord)) {
-            if !self.prepare_row(coord, slot, &mut d) {
+        while let Some((slot, mut d)) = source.next(delta) {
+            if !self.prepare_row(coord, slot, delta, &mut d) {
                 continue;
             }
             let id = self.spawn_inner(d, Some((coord, slot.0)))?;

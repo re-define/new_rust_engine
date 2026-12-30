@@ -60,7 +60,7 @@ ECS 存储策略、关系、钩子与多消费者消息的跨模块协议总览�
 - **静态聚合网格绕序（[`src/static_scene/aggregate.rs`](../../crates/engine-world/src/static_scene/aggregate.rs)）**　按完整三角形读取索引并统一加目标顶点基址，镜像变换按行列式符号反转绕序。每个源网格独立处理，尾部不足三项的索引不与其他网格拼接成面。
 - **差分持久化与暂存续建**
   - 同步发布与分帧构建共用 `SourceRows` 和 `prepare_row`。原始明细、共享行和运行时存档行使用独立槽号空间（`2`、`3`、`4`），`Layer::Runtime` 复用明细空间块。晋升实体保留原区块与槽位，原区块重载时跳过仍在场的晋升实体；`persisted_custom_state` 按原槽读取，`record_authored_state` 从当前可见性、阴影与几何模式组件还原存档标签。
-  - `WorldPersistenceStore` 按坐标保存 `Arc<ChunkDelta>`，`Build` 仅持弱引用。`Arc::make_mut` 修改、删除或新增存档均使弱引用失效，即使剩余行数相同也会取消隐藏构建并重读（其他区块的变更不中断本次加载）。
+  - `WorldPersistenceStore` 按坐标保存 `Arc<ChunkDelta>`。同步发布期间只共享当前区块的存档。分帧 `Build` 在帧间仅保留弱引用和运行时行号范围，实际消费时才复制单行描述，避免全量复制名称。每批新构建校验一次[存档差分](../../crates/engine-world/src/persistence.rs)，无效坐标、姿态、常驻标签或无限光源在分配目标块和替换旧层前被拒绝。`Arc::make_mut` 修改、删除或新增存档均使弱引用失效，即使剩余行数相同也会取消隐藏构建并重读（其他区块的变更不中断本次加载）。
 - **静止视图早退与 HLOD 索引**　`StreamPlan::quantized_hash` 包含视口高、宽高比、视场角焦距、相机方向与其他流式源（关闭方向量化时用归一化方向三轴位值）。HLOD 直接查询按 `(z, x, y)` 排序的 `StreamIndex`，对小范围逐行二分定位。
 - **组件注册、只读延迟钩子与逆向索引**
   - 声明 `require` 时检查直接和传递环；生成描述符的内置列固定使用表存储，首次写表或分配稀疏池后禁止更换存储策略（`insert_sparse` / `register_sparse` 同步选用稀疏存储）。`query_filtered` 按最小必选稀疏池切片遍历，无必选列时从已发布空间块枚举。

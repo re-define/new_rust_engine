@@ -130,6 +130,24 @@ fn changing_saved_slots_restarts_only_the_affected_staged_cell() -> Result<()> {
         .find(|(_, n)| n.0 == "B")
         .unwrap();
     assert_eq!(w.world_position(id), Some(pos));
+
+    // A bad overlay arriving during construction must invalidate the hidden
+    // rows before the replacement has any chance to publish.
+    w.unload_chunk(coord);
+    wait(&mut w, near, |s| s.staged_entities == 1)?;
+    let mut state = w
+        .persistence()
+        .mutated_state(coord, key(1))
+        .unwrap()
+        .clone();
+    state.tags = Some(EntityTags::PERSISTENT);
+    w.persistence_mut().record_mutation(coord, key(1), state);
+    let err = w.stream_sync(near).unwrap_err();
+    assert!(err.to_string().contains("invalid saved transform or tags"));
+    assert_eq!(w.arena().used_blocks_count(), 0);
+    assert_eq!(w.query::<crate::NameComponent>().count(), 0);
+    w.persistence_mut().clear_chunk(coord);
+    assert_eq!(w.stream_sync(near)?.total_entities, 3);
     Ok(())
 }
 

@@ -15,37 +15,43 @@ type LayerRows = std::iter::Enumerate<std::vec::IntoIter<EntitySpawnDesc>>;
 // synchronous and staged publishers. Runtime rows share detail blocks.
 struct SourceRows {
     detail: LayerRows,
-    runtime: LayerRows,
+    runtime: std::ops::Range<usize>,
     shared: LayerRows,
 }
 
 impl SourceRows {
-    fn new(rows: CellRows, delta: Option<&crate::ChunkDelta>) -> Self {
-        let runtime: Vec<_> = delta
-            .into_iter()
-            .flat_map(|d| &d.runtime_entities)
-            .map(|rt| rt.desc.clone())
-            .collect();
-        Self {
-            detail: rows.detail.into_iter().enumerate(),
-            runtime: runtime.into_iter().enumerate(),
-            shared: rows.shared.into_iter().enumerate(),
+    fn new(rows: CellRows, coord: IVec3, delta: Option<&crate::ChunkDelta>) -> Result<Self> {
+        // Validate the overlay before acquiring blocks or retiring a published
+        // layer. Neither publisher may leak a persistent row into a spatial cell.
+        if let Some(delta) = delta {
+            delta.validate_for_streaming(coord)?;
         }
+        Ok(Self {
+            detail: rows.detail.into_iter().enumerate(),
+            runtime: 0..delta.map_or(0, |d| d.runtime_entities.len()),
+            shared: rows.shared.into_iter().enumerate(),
+        })
     }
 
     fn remaining(&self) -> usize {
         self.detail.len() + self.runtime.len() + self.shared.len()
     }
-}
 
-impl Iterator for SourceRows {
-    type Item = ((Layer, usize), EntitySpawnDesc);
-
-    fn next(&mut self) -> Option<Self::Item> {
+    // Clone just the descriptor consumed by this step. The save owns the
+    // remaining names and gameplay state even across a multi-frame build.
+    fn next(
+        &mut self,
+        delta: Option<&crate::ChunkDelta>,
+    ) -> Option<((Layer, usize), EntitySpawnDesc)> {
         self.detail
             .next()
             .map(|(i, d)| ((Layer::Detail, i), d))
-            .or_else(|| self.runtime.next().map(|(i, d)| ((Layer::Runtime, i), d)))
+            .or_else(|| {
+                self.runtime.next().map(|i| {
+                    let row = &delta.expect("validated runtime range").runtime_entities[i];
+                    ((Layer::Runtime, i), row.desc.clone())
+                })
+            })
             .or_else(|| self.shared.next().map(|(i, d)| ((Layer::Shared, i), d)))
     }
 }
@@ -429,7 +435,13 @@ impl World {
         }
     }
 
-    fn prepare_row(&self, coord: IVec3, slot: (Layer, usize), d: &mut EntitySpawnDesc) -> bool {
+    fn prepare_row(
+        &self,
+        coord: IVec3,
+        slot: (Layer, usize),
+        delta: Option<&crate::ChunkDelta>,
+        d: &mut EntitySpawnDesc,
+    ) -> bool {
         if self
             .partition
             .promoted
@@ -439,17 +451,17 @@ impl World {
         {
             return false;
         }
-        if !self.persistence.is_empty()
+        if let Some(delta) = delta
             && let Some(layer) = crate::AuthoredLayerKind::from_u8(slot.0 as u8)
         {
             let key = crate::AuthoredSlotKey {
                 layer,
                 index: slot.1 as u32,
             };
-            if self.persistence.is_destroyed(coord, key) {
+            if delta.destroyed_slots.contains(&key) {
                 return false;
             }
-            if let Some(saved) = self.persistence.mutated_state(coord, key) {
+            if let Some(saved) = delta.mutated_slots.get(&key) {
                 d.world_position = saved.world_position;
                 d.rotation = saved.rotation;
                 d.scale = saved.scale;

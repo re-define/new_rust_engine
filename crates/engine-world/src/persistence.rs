@@ -78,6 +78,33 @@ pub struct ChunkDelta {
 }
 
 impl ChunkDelta {
+    /// Validate once before either the synchronous or the staged publisher
+    /// acquires spatial rows. A save must not change a row's lifetime.
+    pub(crate) fn validate_for_streaming(&self, coord: IVec3) -> Result<()> {
+        anyhow::ensure!(
+            self.runtime_entities.is_empty() || crate::EntityLocation::supports_chunk(coord),
+            "saved entity chunk outside 16-bit range: {coord:?}"
+        );
+        for (i, row) in self.runtime_entities.iter().enumerate() {
+            anyhow::ensure!(
+                row.desc.valid_for_streaming(),
+                "invalid saved runtime row {i} in {coord:?}"
+            );
+        }
+        for (slot, state) in &self.mutated_slots {
+            anyhow::ensure!(
+                state.world_position.is_finite()
+                    && state.rotation.is_normalized()
+                    && state.scale.is_finite()
+                    && state
+                        .tags
+                        .is_none_or(|t| !t.contains(EntityTags::PERSISTENT)),
+                "invalid saved transform or tags at {slot:?} in {coord:?}"
+            );
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.destroyed_slots.is_empty()
             && self.mutated_slots.is_empty()
@@ -107,6 +134,12 @@ impl WorldPersistenceStore {
 
     pub fn chunk_delta(&self, coord: IVec3) -> Option<&ChunkDelta> {
         self.chunks.get(&coord).map(Arc::as_ref)
+    }
+
+    /// Hold a consistent view only during synchronous publication. Across
+    /// frames a staged build must not force copy-on-write of the saved rows.
+    pub(crate) fn snapshot_delta(&self, coord: IVec3) -> Option<Arc<ChunkDelta>> {
+        self.chunks.get(&coord).cloned()
     }
 
     pub(crate) fn watch_delta(&self, coord: IVec3) -> Option<Weak<ChunkDelta>> {
