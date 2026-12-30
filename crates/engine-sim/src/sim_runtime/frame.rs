@@ -194,12 +194,15 @@ impl SimRuntime {
         );
         self.run_world(&mut frame)?;
         if time.input.game_s() > 0.0
-            && let Some(timeline) = self.world.resource_mut::<engine_audio::AudioTimeline>()
+            && let Some(timeline) = self.world.resource::<engine_audio::AudioTimeline>()
+            && timeline.has_due(time.game_end_s)?
         {
-            let due = timeline.drain_due(time.game_end_s)?;
-            if !due.is_empty() {
-                self.world.send_messages(due);
-            }
+            let due = self
+                .world
+                .resource_mut::<engine_audio::AudioTimeline>()
+                .expect("timeline checked above")
+                .drain_due(time.game_end_s)?;
+            self.world.send_messages(due);
         }
         if let Some(controls) = self.world.resource_mut::<crate::SceneControls>() {
             controls.finish_frame(time.input.dt() > 0.);

@@ -24,11 +24,14 @@ fn crossed_cues_are_stable_cancelable_and_isolated_across_reload() -> Result<()>
     assert!(!timeline.cancel(old));
     assert!(timeline.cancel(removed));
     assert!(!timeline.cancel(removed));
+    assert!(timeline.has_due(0.)?);
     assert_eq!(
         timeline.drain_due(0.3)?,
         [AudioEvent::Master { gain_db: -3. }, AudioEvent::StopAll]
     );
     assert!(!timeline.cancel(ticket));
+    assert!(!timeline.has_due(1.499999999)?);
+    assert!(timeline.has_due(1.5)?);
     timeline.schedule(0., AudioEvent::StopAll)?;
     assert_eq!(
         timeline.drain_due(2.)?,

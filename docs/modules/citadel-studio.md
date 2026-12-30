@@ -36,7 +36,7 @@
 
 交互模式建立窗口和表面后装载场景。游戏线程消费命令与输入，推进一帧，再提交对应的音频事件。热切先结束旧场景的音频和输入状态，再移交表面。加载失败时使用回收的表面重建原场景。
 
-在 [`interactive/audio.rs`](../../apps/citadel-studio/src/interactive/audio.rs) 按场景建立独立消息游标，切换时先销毁旧输出，回滚也会重建时间线。`audio status` 可查游戏秒、声部数、启动数与错误。 详见[音频手册](engine-audio.md)。
+在 [`interactive/audio.rs`](../../apps/citadel-studio/src/interactive/audio.rs) 按场景建立独立消息游标，切换时先销毁旧输出，回滚也会重建时间线。`audio status` 可查游戏秒、工作线程的游戏暂停状态、声部数、启动数与错误。详见[音频手册](engine-audio.md)。
 
 ### 视口输入、覆写优先级与无界面构建
 

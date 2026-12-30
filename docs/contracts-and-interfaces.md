@@ -110,7 +110,7 @@ pub trait RenderSystem: Send + Sync {
 
 ### 3.4 视口输入、工作台、项目会话与 HUD
 - `launch_gpui_studio_with_options` 启动回调接收 `Result<Rc<dyn ViewportSurface>>`，GPUI 开窗与 Win32 视口创建错误均交由宿主处理。游戏线程借用 `StudioChannels` 运行，关停时先排空并销毁交换链，再结束 `EngineBridgeEnd`；主线程收到关闭请求发送 `UiCommand::shutdown()` 并维持消息泵直至桥断开。预览异步开窗须同时校验所有者、会话代次与最后一次选择。
-- [`engine-audio`](modules/engine-audio.md) 提供 `AudioTimeline` 和 `AudioEvent`。`ScenePackage` 负责解析及复制引用文件，`SimRuntime` 在推进游戏时钟后派发到世界消息。`SceneAudio` 独立读取并向设备提交有界批次，切换和回滚各建新时间线。Kira、CPAL 与 Symphonia 只能作为音频包的可选依赖。
+- [`engine-audio`](modules/engine-audio.md) 提供 `AudioTimeline` 和 `AudioEvent`。`ScenePackage` 负责解析及复制引用文件，`SimRuntime` 在推进游戏时钟后只读检查到期时间。有到期事件时才写时间线并发布世界消息。`SceneAudio` 独立读取并向设备提交有界批次，切换和回滚各建新时间线。Kira、CPAL 与 Symphonia 只能作为音频包的可选依赖。
 - `engine-input` 负责 Win32 键鼠事件、游戏线程 XInput 采样与双马达震动；宿主提供原生视口句柄与 `Arc<AtomicBool>` 控制台焦点标志。失焦、输入溢出与场景重载清空持续动作；`InputReceiver::drain` 在锁外合并键盘与手柄键位，鼠标拖拽按窗口 DPI 换算。
 - `UiCommand` 仅承载工具指令：`SetPanel(Option<&'static str>)` 控制遥测订阅（`None` 无侧栏），`SetHud` 各字段独立生效，`TestRumble` 由宿主执行并回报控制台，查询命令直接读取最近快照，命令行无系统 Shell 调用。
 - 场景经 `SceneBuilder::add_extractor` 在 `WorldExtractor::extract` 发布 `engine_sim::HudFrame`，`EngineRuntime` 在其后追加可选诊断，`render-post` 消费同类型 `SnapshotExtensions`。关闭诊断保留自定义图元，无图元时不上传也不合成；合成位于 `DebugViewPass` 后、`FrameOutput` 前。

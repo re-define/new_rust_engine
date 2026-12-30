@@ -90,6 +90,15 @@ impl AudioTimeline {
         self.owner == ticket.owner && self.pending.remove(&ticket.key).is_some()
     }
 
+    /// Inspect the earliest cue without taking a mutable ECS resource borrow.
+    /// Use the same rounding as schedule and drain_due at frame boundaries.
+    pub fn has_due(&self, game_end_s: f64) -> Result<bool> {
+        let Some(((next, _), _)) = self.pending.first_key_value() else {
+            return Ok(false);
+        };
+        Ok(*next <= timestamp(game_end_s)?)
+    }
+
     /// Call only for frames advancing game time. Drain all crossed instants
     /// once, with stable insertion order for ties, including time zero.
     pub fn drain_due(&mut self, game_end_s: f64) -> Result<Vec<AudioEvent>> {

@@ -76,6 +76,12 @@ fn manifest_validates_chunk_coords_and_rejects_invalid_specs() -> Result<()> {
             {"t":1,"eye":[1,0,1],"target":[1,0,0]}]}
     });
     let parse = |v: &serde_json::Value| r.parse(&v.to_string(), Path::new("test/scene.json"));
+    let local = r.parse(&spec.to_string(), Path::new("scene.json"))?;
+    // A bare file name still has a canonical scene root for relative audio.
+    assert_eq!(
+        local.directory().canonicalize()?,
+        Path::new(".").canonicalize()?
+    );
     let mut p = parse(&spec)?;
     assert_eq!(p.directory(), Path::new("test"));
     assert_eq!(p.manifest.streaming.loading_range_m, 50.0);

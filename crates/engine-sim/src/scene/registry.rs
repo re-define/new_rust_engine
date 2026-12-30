@@ -71,7 +71,11 @@ impl<S> SceneRegistry<S> {
             .get(manifest.builder.as_str())
             .with_context(|| format!("unregistered scene builder {:?}", manifest.builder))?;
         Ok(ScenePackage {
-            directory: file.parent().unwrap_or(Path::new(".")).to_owned(),
+            directory: file
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_owned(),
             manifest_path: file.to_owned(),
             manifest,
             build: factory.build,

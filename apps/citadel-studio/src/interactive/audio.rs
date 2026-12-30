@@ -55,7 +55,8 @@ impl SceneAudio {
         if cmd == Audio::Status {
             let s = output.status();
             return Ok(format!(
-                "Game {now:.3}s · voices {} · starts {} · errors {}{}",
+                "Game {now:.3}s · {} · voices {} · starts {} · errors {}{}",
+                if s.game_paused { "paused" } else { "running" },
                 s.playing_or_paused,
                 s.starts,
                 s.errors,
@@ -81,12 +82,12 @@ impl SceneAudio {
 }
 
 fn enqueue(world: &mut World, cmd: Audio) -> Result<String> {
-    let t = world
-        .resource_mut::<AudioTimeline>()
-        .context("no scene timeline")?;
     let event = match cmd {
         Audio::At { seconds, clip } => {
-            t.schedule(seconds, AudioEvent::play(&clip))?;
+            world
+                .resource_mut::<AudioTimeline>()
+                .context("no scene timeline")?
+                .schedule(seconds, AudioEvent::play(&clip))?;
             return Ok(format!("Scheduled {clip} at game time {seconds:.3}s"));
         }
         Audio::Play(clip) => AudioEvent::play(clip),
@@ -99,7 +100,11 @@ fn enqueue(world: &mut World, cmd: Audio) -> Result<String> {
         Audio::Master(gain_db) => AudioEvent::Master { gain_db },
         Audio::List | Audio::Status => anyhow::bail!("expected playback command"),
     };
-    t.bank().validate(&event)?;
+    world
+        .resource::<AudioTimeline>()
+        .context("no scene timeline")?
+        .bank()
+        .validate(&event)?;
     world.send_message(event);
     Ok("Audio command queued".into())
 }

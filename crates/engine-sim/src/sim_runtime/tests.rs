@@ -310,6 +310,7 @@ fn shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
         let before = sim.agent(actor).unwrap().mover.state.position;
         let old_hour = sky.hour;
         let cel = sky.publish_daylight(&mut sim.world, None, true, input);
+        let audio_tick = sim.world.resource_ticks::<AudioTimeline>().unwrap().changed;
         let out = sim.step_cpu(cam_from(&cel), input)?;
         let events = sim
             .world
@@ -321,6 +322,11 @@ fn shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
             6 => assert_eq!(events, [AudioEvent::StopAll]),
             _ => assert!(events.is_empty(), "unexpected audio at frame {index}"),
         }
+        assert_eq!(
+            sim.world.is_resource_changed::<AudioTimeline>(audio_tick),
+            !events.is_empty(),
+            "idle audio invalidated the timeline at frame {index}"
+        );
         sim.recycle_snapshot_buffers(out.snapshot.into_buffers());
         let time = out.time;
         expected += steps;

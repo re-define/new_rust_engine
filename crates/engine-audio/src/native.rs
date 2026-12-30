@@ -19,6 +19,7 @@ use std::{
 
 #[derive(Clone, Debug, Default)]
 pub struct AudioStatus {
+    pub game_paused: bool,
     pub playing_or_paused: usize,
     pub starts: u64,
     pub errors: u64,
@@ -152,6 +153,7 @@ fn run(
         mixer.prune(|e| stats.report(e));
         if let Some(batch) = batch {
             mixer.sync_game(batch.paused);
+            stats.game_paused = batch.paused;
             for event in batch.events {
                 if stop.load(Ordering::Acquire) {
                     return;
