@@ -1,10 +1,28 @@
 # NewRustEngine
 
-NewRustEngine 是一个用 Rust 2024、Vulkan 与 Slang 构建的实时大世界引擎。可以在 Studio 中游览城区和草甸，或用同一套场景在无界面模式下烘焙资源、采样帧时间和检查画质。
+NewRustEngine 用 Rust 2024、Vulkan 和 Slang 构建实时大世界。可以开发独立游戏，在 Studio 检查场景，或用无界面工具烘焙资源和测量画质。
 
-## 启动一个场景
+[开发与导出](docs/game-projects.md) · [架构与单帧交接](docs/architecture.md) · [模块与契约](docs/README.md) · [游戏验收](docs/game-validation.md) · [本地检查与运维](docs/automation.md)
+
+## 开发环境
 
 在 Windows x64 的 PowerShell 7 中进入仓库根目录。需要 MSVC、[指定的 Rust 工具链](rust-toolchain.toml)、Vulkan SDK、兼容驱动和可执行的 `slangc`。设备能力见 [Vulkan 后端](docs/modules/engine-rhi-vulkan.md)。DLSS 的 SDK 是可选项，见 [NGX 接入](docs/modules/render-ngx.md)。
+
+## 开发和导出游戏
+
+[Skyway Relay](games/skyway/game.json) 是一个第三人称平台跳跃项目。跟随路径前进，在橙色边缘前跳过缺口，到最远门架自动折返，回到起点通关。用 WASD 或左摇杆移动，空格或 A 跳跃，拖动鼠标或右摇杆观察，P 或 Start 暂停。
+
+```powershell
+cargo run --release --locked -p player-skyway -- --project games/skyway/game.json --assets assets
+```
+
+以下命令将游戏发布到仓库外的新目录。发布后双击 `SkywayRelay.exe` 即可运行。整个目录一起移动，运行机需要兼容的 Vulkan 驱动。
+
+```powershell
+pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -Assets assets -Destination ../SkywayRelay
+```
+
+## 使用 Studio 查看场景
 
 ```powershell
 cargo run --release --locked -p citadel-studio -- --scene afterlight
@@ -51,7 +69,7 @@ cargo run --release --locked -p engine-world --example migration_bench
 
 ## 架构分层
 
-工作区共有 **37 个 Crate**。游戏线程把已发布的 ECS 数据提取成只读快照，渲染系统通过 RDG 组织几何、材质、阴影、光照、反射、降噪和后处理。默认[反射](docs/modules/render-effects.md)优先查屏幕空间。可用的硬件射线负责补查。设备、队列和历史的交接见[系统架构](docs/architecture.md)。
+工作区共有 **40 个 Crate**。游戏线程把已发布的 ECS 数据提取成只读快照，渲染系统通过 RDG 组织几何、材质、阴影、光照、反射、降噪和后处理。默认[反射](docs/modules/render-effects.md)优先查屏幕空间。可用的硬件射线负责补查。设备、队列和历史的交接见[系统架构](docs/architecture.md)。
 
 | 层级 | 模块（Crates） | 说明 |
 | :--- | :--- | :--- |
@@ -59,8 +77,8 @@ cargo run --release --locked -p engine-world --example migration_bench
 | **Layer 1 · 资产与模拟 (7)** | `engine-assets` · `engine-procgen` · `engine-world` · `engine-physics` · `engine-mover` · `engine-uaf` · `engine-vfx` | 资产注册表与 `.ndag`/`.vtex` 烘焙、多尺度 `HiGen` 散布、三态流式世界 + `StaticScene`/`FastGeo` + 并行 ECS、双轨物理、Mover 2.0、UAF 动画 VM 与 Niagara 特效编译 |
 | **Layer 2 · RHI 与渲染核心 (5)** | `engine-rhi` · `engine-rhi-vulkan` · `engine-rdg` · `engine-render-api` · `engine-render-core` | 后端无关 RHI 契约、Vulkan 1.4/1.3 Bindless + BDA + CLAS/PTLAS 后端、四阶段多队列 RDG 编译器、渲染公共快照/黑板契约、1024 m LWC `GPUScene`/MegaGeometry `RayScene` 与特性宿主 |
 | **Layer 3 · 渲染特性包 (8)** | `render-geometry` · `render-material` · `render-shadow` · `render-lighting` · `render-denoise` · `render-effects` · `render-post` · `render-ngx` | 互不依赖的自治 `RenderSystem` 特性插件（7 个核心包无 Vulkan 后端依赖，`render-ngx` 承载原生 NGX C++17 桥接） |
-| **Layer 4 · 仿真、运行时与工具 (6)** | `engine-sim` · `engine-baker` · `engine-harness` · `engine-ui` · `engine-runtime` · `engine-gpu-tests` | 纯 CPU 仿真与快照提取运行时、离线烘焙器、无头评测/录屏工具、遥测驱动 GPUI 工作台、四线程 GPU 总装运行时与真机 GPU 回归测试包 |
-| **Layer 5 · 场景与应用 (3)** | `scene-afterlight` · `scene-meadow` · `citadel-studio` | 仅依赖 `engine-sim` 与 `engine-render-api` 的声明式场景包（都市/武术舞台、四季草甸）与 11 模式 CLI/Studio 宿主应用 |
+| **Layer 4 · 仿真、运行时与工具 (7)** | `engine-sim` · `engine-baker` · `engine-harness` · `engine-ui` · `engine-runtime` · `engine-gpu-tests` · `engine-player` | CPU 仿真、烘焙、评测、工作台、渲染运行时、真机测试和独立游戏宿主 |
+| **Layer 5 · 场景与应用 (5)** | `scene-afterlight` · `scene-meadow` · `citadel-studio` · `game-skyway` · `player-skyway` | 两个场景包、Studio、独立游戏逻辑库和可执行入口 |
 
 ## 修改与验证
 

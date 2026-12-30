@@ -1,4 +1,4 @@
-//! Both HWNDs live on the same UI thread. A thread-local registry owns the subclasses,
+//! A standalone HWND or an owner/popup pair live on the UI thread. Its registry owns the subclasses,
 //! so neither a native callback nor the game thread stores a borrowed Rust pointer.
 use super::Shared;
 use crate::{InputEvent, input_keys::*, state::Inbox};
@@ -39,18 +39,21 @@ struct Binding {
     detached: Cell<bool>,
 }
 
+fn viewports(owner: HWND, popup: HWND) -> impl Iterator<Item = HWND> {
+    std::iter::once(owner).chain((popup != owner).then_some(popup))
+}
+
 pub(super) fn attach(window: RawWindowHandle, shared: Arc<Shared>) -> Result<()> {
     let RawWindowHandle::Win32(handle) = window else {
-        bail!("expected a Win32 viewport popup");
+        bail!("expected a Win32 viewport");
     };
     let popup = handle.hwnd.get() as HWND;
     // SAFETY: Win32 validates the handles. Only HWNDs on this thread may be subclassed.
     let owner = unsafe { GetWindow(popup, GW_OWNER) };
-    ensure!(
-        !owner.is_null(),
-        "viewport input requires an owned Win32 popup"
-    );
-    for hwnd in [owner, popup] {
+    // A standalone foreground window receives pointer and keyboard input
+    // itself. Owned non-activating viewports still use the two distinct HWNDs.
+    let owner = if owner.is_null() { popup } else { owner };
+    for hwnd in viewports(owner, popup) {
         ensure!(
             unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) == GetCurrentThreadId() },
             "attach viewport input on the window's UI thread"
@@ -73,7 +76,7 @@ pub(super) fn attach(window: RawWindowHandle, shared: Arc<Shared>) -> Result<()>
             SetWindowSubclass(owner, Some(subclass), SUBCLASS_ID, 0) != 0,
             "failed to subclass viewport owner"
         );
-        if SetWindowSubclass(popup, Some(subclass), SUBCLASS_ID, 0) == 0 {
+        if owner != popup && SetWindowSubclass(popup, Some(subclass), SUBCLASS_ID, 0) == 0 {
             ensure!(
                 RemoveWindowSubclass(owner, Some(subclass), SUBCLASS_ID) != 0,
                 "failed to subclass popup and roll back owner input hook"
@@ -83,8 +86,9 @@ pub(super) fn attach(window: RawWindowHandle, shared: Arc<Shared>) -> Result<()>
     }
     WINDOWS.with(|registry| {
         let mut registry = registry.borrow_mut();
-        registry.insert(owner, Rc::clone(&binding));
-        registry.insert(popup, Rc::clone(&binding));
+        for hwnd in viewports(owner, popup) {
+            registry.insert(hwnd, Rc::clone(&binding));
+        }
     });
     binding.refresh();
     Ok(())
@@ -133,10 +137,11 @@ impl Binding {
         self.detached.set(true);
         WINDOWS.with(|registry| {
             let mut registry = registry.borrow_mut();
-            registry.remove(&self.owner);
-            registry.remove(&self.popup);
+            for hwnd in viewports(self.owner, self.popup) {
+                registry.remove(&hwnd);
+            }
         });
-        for hwnd in [self.owner, self.popup] {
+        for hwnd in viewports(self.owner, self.popup) {
             // SAFETY: teardown on the UI thread. Any in-flight nested invocation
             // still owns its Rc, and the registry no longer dispatches new events.
             if unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) } == 0 {
@@ -155,7 +160,7 @@ impl Binding {
     }
 
     fn refresh(&self) -> bool {
-        // SAFETY: focus is queried on the owning UI thread. The popup never takes focus.
+        // SAFETY: focus is queried on the owning UI thread. The owner is also the viewport for standalone games.
         let focused = !self.detached.get()
             && unsafe {
                 GetForegroundWindow() == self.owner

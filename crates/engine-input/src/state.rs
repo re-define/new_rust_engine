@@ -1,20 +1,21 @@
 //! Only the bounded inbox is shared. The game thread performs device merging after
 //! releasing the inbox lock, including dispatch to application-provided callbacks.
-use crate::{InputEvent, gamepad::Pad, input_keys::*};
+use crate::{ButtonLayout, InputEvent, gamepad::Pad, input_keys::*};
 
 pub(crate) const CAPACITY: usize = 128;
-pub(crate) const CYCLE_VIEW: u32 = KEY_STEP + 1;
 
 pub(crate) struct Inbox {
     pub enabled: bool,
+    layout: ButtonLayout,
     // A logical key can have more than one physical source (W and Up, for example).
     sources: [u8; KEY_STEP as usize + 1],
     events: Vec<InputEvent>,
 }
 
 impl Inbox {
-    pub fn new() -> Self {
+    pub fn new(layout: ButtonLayout) -> Self {
         Self {
+            layout,
             enabled: false,
             sources: [0; KEY_STEP as usize + 1],
             events: Vec::with_capacity(CAPACITY),
@@ -64,12 +65,16 @@ impl Inbox {
             // movement only, never replay an old pause, step or tour action.
             self.events.clear();
             self.events.push(InputEvent::Reset);
-            for code in KEY_W..=KEY_CTRL {
-                if self.sources[code as usize] != 0 {
-                    self.events.push(InputEvent::KeyState {
-                        code,
-                        pressed: true,
-                    });
+            // Project bindings can map any key to a one-shot action. A
+            // synthetic press could restart a game, so wait for fresh input.
+            if self.layout == ButtonLayout::Viewport {
+                for code in KEY_W..=KEY_CTRL {
+                    if self.sources[code as usize] != 0 {
+                        self.events.push(InputEvent::KeyState {
+                            code,
+                            pressed: true,
+                        });
+                    }
                 }
             }
         }
@@ -84,13 +89,39 @@ impl Inbox {
 
 #[derive(Default)]
 pub(crate) struct Mixer {
+    layout: ButtonLayout,
     keyboard: u32,
     pad: Pad,
     // Buttons held while focus changed must be released before they can act again.
     suppressed: u32,
 }
 
+fn viewport_buttons(raw: u32) -> u32 {
+    // X cycles the debug view directly. Other viewport shortcuts alias keys.
+    let mut keys = raw & (1 << PAD_X);
+    for (button, key) in [
+        (PAD_A, KEY_SPACE),
+        (PAD_B, KEY_CTRL),
+        (PAD_Y, KEY_TOGGLE_TOUR),
+        (PAD_START, KEY_PAUSE),
+        (PAD_BACK, KEY_STEP),
+        (PAD_LB, KEY_SHIFT),
+    ] {
+        if raw & (1 << button) != 0 {
+            keys |= 1 << key;
+        }
+    }
+    keys
+}
+
 impl Mixer {
+    pub fn new(layout: ButtonLayout) -> Self {
+        Self {
+            layout,
+            ..Self::default()
+        }
+    }
+
     pub fn submit(
         &mut self,
         events: impl IntoIterator<Item = InputEvent>,
@@ -115,19 +146,22 @@ impl Mixer {
                         self.keyboard &= !mask;
                     }
                     if previous != self.keyboard && self.pad.keys & mask == 0 {
-                        emit_key(code, pressed, &mut emit);
+                        emit_key(self.layout, code, pressed, &mut emit);
                     }
                 }
                 _ => emit(event),
             }
         }
         let Some(mut pad) = pad else { return };
+        if self.layout == ButtonLayout::Viewport {
+            pad.keys = viewport_buttons(pad.keys);
+        }
         self.suppressed &= pad.keys;
         pad.keys &= !self.suppressed;
         let mut changed = (self.pad.keys ^ pad.keys) & !self.keyboard;
         while changed != 0 {
             let code = changed.trailing_zeros();
-            emit_key(code, pad.keys & (1 << code) != 0, &mut emit);
+            emit_key(self.layout, code, pad.keys & (1 << code) != 0, &mut emit);
             changed &= changed - 1;
         }
         pad.emit_motion(&self.pad, dt, &mut emit);
@@ -135,11 +169,14 @@ impl Mixer {
     }
 }
 
-fn emit_key(code: u32, pressed: bool, emit: &mut impl FnMut(InputEvent)) {
+fn emit_key(layout: ButtonLayout, code: u32, pressed: bool, emit: &mut impl FnMut(InputEvent)) {
+    if layout == ButtonLayout::Game {
+        return emit(InputEvent::KeyState { code, pressed });
+    }
     match code {
         KEY_TOGGLE_TOUR if pressed => emit(InputEvent::ToggleTour),
-        CYCLE_VIEW if pressed => emit(InputEvent::DebugView(u8::MAX)),
-        KEY_TOGGLE_TOUR | CYCLE_VIEW => {}
+        PAD_X if pressed => emit(InputEvent::DebugView(u8::MAX)),
+        KEY_TOGGLE_TOUR | PAD_X => {}
         _ => emit(InputEvent::KeyState { code, pressed }),
     }
 }

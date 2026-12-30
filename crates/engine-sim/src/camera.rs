@@ -1,9 +1,11 @@
 //! Camera paths and interactive navigation independent of windowing and rendering.
+mod view;
 use crate::{InputEvent, input_keys::*};
 use anyhow::{Result, ensure};
 use glam::{DVec3, Vec3};
 use serde::Deserialize;
 use std::f64::consts::{PI, TAU};
+pub use view::{jitter, make_camera, prime_view, scene_view};
 
 #[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

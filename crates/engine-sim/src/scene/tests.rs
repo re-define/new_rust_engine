@@ -354,13 +354,44 @@ fn import_isolates_sibling_files_and_rejects_incomplete_models() -> Result<()> {
             }
         );
     }
-    fs::write(&src, r#"{"buffers":[{"uri":"%2e%2e/nested.bin"}]}"#)?;
-    assert!(
-        copy_asset_into_project(&src, &project)
-            .unwrap_err()
-            .root_cause()
-            .to_string()
-            .contains("invalid relative")
+    for uri in [
+        "%2e%2e/nested.bin",
+        "/asset.bin",
+        "file:///x.bin",
+        "https://example.invalid/a.bin",
+    ] {
+        let json = serde_json::json!({"buffers":[{"uri":uri}]});
+        fs::write(&src, json.to_string())?;
+        assert!(
+            copy_asset_into_project(&src, &project)
+                .unwrap_err()
+                .root_cause()
+                .to_string()
+                .contains("invalid relative")
+        );
+    }
+
+    // A GLB can still reference files beside it. Preserve its original
+    // bytes, resolve percent-encoded UTF-8, and skip inline data.
+    let binary = tmp.path().join("ship.glb");
+    let mut json = br#"{"asset":{"version":"2.0"},"images":[{"uri":"textures/%E8%89%B2.png"},{"uri":"data:image/png;base64,YQ=="}]}"#.to_vec();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut glb = b"glTF".to_vec();
+    for word in [2u32, 20 + json.len() as u32, json.len() as u32] {
+        glb.extend(word.to_le_bytes());
+    }
+    glb.extend(b"JSON");
+    glb.extend(json);
+    fs::write(&binary, &glb)?;
+    assert!(copy_asset_into_project(&binary, &project).is_err());
+    let path = tmp.path().join("textures/色.png");
+    fs::create_dir(path.parent().unwrap())?;
+    fs::write(&path, b"texture")?;
+    let file = project.join(copy_asset_into_project(&binary, &project)?);
+    assert_eq!(fs::read(&file)?, glb);
+    assert_eq!(
+        fs::read(file.parent().unwrap().join("textures/色.png"))?,
+        b"texture"
     );
     Ok(())
 }

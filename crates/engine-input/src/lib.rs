@@ -14,6 +14,15 @@ mod native;
 #[cfg(feature = "native")]
 pub use native::{InputHost, InputReceiver, channel};
 
+/// Viewports merge controller buttons with camera shortcuts. Games receive
+/// separate button identities and perform action mapping in the simulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ButtonLayout {
+    #[default]
+    Viewport,
+    Game,
+}
+
 /// Logical key codes shared by simulation, camera and scene controllers.
 pub mod input_keys {
     pub const KEY_W: u32 = 1;
@@ -28,6 +37,20 @@ pub mod input_keys {
     pub const KEY_TOGGLE_TOUR: u32 = 10;
     pub const KEY_PAUSE: u32 = 11;
     pub const KEY_STEP: u32 = 12;
+    pub const PAD_A: u32 = 13;
+    pub const PAD_B: u32 = 14;
+    pub const PAD_X: u32 = 15;
+    pub const PAD_Y: u32 = 16;
+    pub const PAD_START: u32 = 17;
+    pub const PAD_BACK: u32 = 18;
+    pub const PAD_LB: u32 = 19;
+    pub const PAD_RB: u32 = 20;
+    pub const PAD_LS: u32 = 21;
+    pub const PAD_RS: u32 = 22;
+    pub const PAD_UP: u32 = 23;
+    pub const PAD_DOWN: u32 = 24;
+    pub const PAD_LEFT: u32 = 25;
+    pub const PAD_RIGHT: u32 = 26;
 }
 
 /// Events are delivered in order. Reset clears held keys and axes on every consumer.

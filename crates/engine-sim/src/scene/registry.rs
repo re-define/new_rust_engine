@@ -173,6 +173,15 @@ impl<S> ScenePackage<S> {
     pub fn declared_assets(&self) -> &[SceneAssetEntry] {
         &self.manifest.assets
     }
+    /// Scene-relative disk payloads other than the separately resolved asset library.
+    pub fn package_files(&self) -> impl Iterator<Item = &Path> {
+        self.manifest
+            .chunks
+            .iter()
+            .map(|c| c.file.as_path())
+            .chain(self.manifest.render_blocks.as_deref())
+            .chain(self.manifest.audio.clips.iter().map(|c| Path::new(&c.file)))
+    }
     pub fn placements(&self) -> &[ScenePlacement] {
         &self.manifest.placements
     }

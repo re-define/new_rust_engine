@@ -1,0 +1,25 @@
+[package]
+name = "engine-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+engine-baker.workspace = true
+engine-sim.workspace = true
+engine-runtime.workspace = true
+engine-render-api.workspace = true
+engine-world.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+engine-assets.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+engine-input = { workspace = true, features = ["native"] }
+engine-audio = { workspace = true, features = ["native"] }
+raw-window-handle.workspace = true
+windows-sys = { workspace = true, features = ["Win32_UI_HiDpi", "Win32_System_Com", "Win32_Storage_FileSystem"] }

@@ -2,7 +2,7 @@
 
 - **所属层级**　Layer 4
 - **Crate 路径**　`crates/engine-harness`
-- **实现入口**　[benchmark.rs](../../crates/engine-harness/src/benchmark.rs) · [camera.rs](../../crates/engine-harness/src/camera.rs) · [capture.rs](../../crates/engine-harness/src/capture.rs) · [gpu_report.rs](../../crates/engine-harness/src/gpu_report.rs) · [video.rs](../../crates/engine-harness/src/video.rs)
+- **实现入口**　[benchmark.rs](../../crates/engine-harness/src/benchmark.rs) · [capture.rs](../../crates/engine-harness/src/capture.rs) · [gpu_report.rs](../../crates/engine-harness/src/gpu_report.rs) · [video.rs](../../crates/engine-harness/src/video.rs)
 
 ## 职责与边界
 
@@ -31,7 +31,7 @@
 
 #### 原生 TAA 画质门禁（`--quality-gate`）
 
-门禁针对默认 `afterlight` / `meadow` 资产与 1280×720 原生 TAA（完整自动化调用见 [自动化手册](../automation.md)）；自定义相机、时钟、HUD 或渲染路径的对照实验使用 `--flicker-audit <dir>`（只报告指标，不按门禁阈值报错）。
+[Studio 装配层](../../apps/citadel-studio/src/packages.rs)传入独立的 `QualityProfile` 数组，校验器拒绝未知、重复、空白或顺序改变的机位。门禁针对默认 `afterlight` / `meadow` 资产与 1280×720 原生 TAA（完整自动化调用见 [自动化手册](../automation.md)）；自定义相机、时钟、HUD 或渲染路径的对照实验使用 `--flicker-audit <dir>`（只报告指标，不按门禁阈值报错）。
 
 两种模式均先按作者顺序遍历场景机位（每机位预热 8 帧、采 16 帧），随后回到首机位依次执行 4 组对照（各预热 32 帧、采 16 帧）。切镜重置显示历史，模拟时间沿路线累积；冻结组时间步长为 0，运动组按 30 FPS 推进。门禁校验场景构建器、机位序列、同步回读帧号、历史起点、相机与样本数：
 
@@ -89,7 +89,7 @@ $$
 | 源码文件 | 核心公开类型与函数 | 职责说明 |
 | :--- | :--- | :--- |
 | [`src/lib.rs`](../../crates/engine-harness/src/lib.rs) | `ensure_parent_dir`、`mib`、`p95_index` | 顶层导出、字节转 MiB 与分位数下标 |
-| [`src/camera.rs`](../../crates/engine-harness/src/camera.rs) | `scene_view`、`prime_view`、`jitter`、`make_camera` | 相机投影、TAA 抖动与初始流送预热 |
+| [共享取景入口](../../crates/engine-sim/src/camera/view.rs) | `scene_view`、`prime_view`、`jitter`、`make_camera` | 相机投影、TAA 抖动与初始流送预热 |
 | [`src/benchmark.rs`](../../crates/engine-harness/src/benchmark.rs) + [`benchmark/stats.rs`](../../crates/engine-harness/src/benchmark/stats.rs)（[`sim.rs`](../../crates/engine-harness/src/benchmark/stats/sim.rs)）+ [`benchmark/report.rs`](../../crates/engine-harness/src/benchmark/report.rs)（[`geometry.rs`](../../crates/engine-harness/src/benchmark/report/geometry.rs)、[`lighting.rs`](../../crates/engine-harness/src/benchmark/report/lighting.rs)） | `WARMUP_FRAMES`、`BenchmarkOptions`、`run_benchmark` | 预热 10 帧后汇总 GPU、仿真与区块队列指标，按工作量、世界、耗时、几何、光照与驻留输出报表 |
 | [`src/benchmark/queues.rs`](../../crates/engine-harness/src/benchmark/queues.rs) | `QueueCheck` | 校验完整测量窗口退休帧的丢弃、溢出与 VSM 实际工作量 |
 | [`src/capture.rs`](../../crates/engine-harness/src/capture.rs) | `VideoTiming`、`settle_view`、`run_shots`、`run_video_capture` | 收敛静帧（`settle_view`）与 22 Mbps 离线 H.264 MP4 录制 |

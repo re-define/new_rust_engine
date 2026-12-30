@@ -13,6 +13,7 @@ engine-gpu-abi.workspace = true
 engine-telemetry.workspace = true
 glam.workspace = true
 gltf.workspace = true
+urlencoding.workspace = true
 image.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

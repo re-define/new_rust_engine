@@ -49,7 +49,7 @@ function Invoke-WorkspaceChecks {
     Invoke-CargoCheck 'headless-clippy' (@('clippy') + $headless + @('--all-targets', '--', '-D', 'warnings'))
     Invoke-CargoCheck 'headless-tests' (@('test') + $headless) @('reference_tours_reject_overrides_in_either_order')
     Invoke-CargoCheck 'native-input' @('test', '--locked', '-p', 'engine-input', '--features', 'native') @(
-        'destroying_hidden_popup_removes_both_hooks_and_releases_shared_state'
+        'owned_and_standalone_windows_release_hooks_and_route_keyboard_and_mouse'
     )
     Invoke-CargoCheck 'native-audio' @('test', '--locked', '-p', 'engine-audio', '--features', 'native') @(
         'decoded_samples_obey_transport_pause_volume_seek_and_retirement'

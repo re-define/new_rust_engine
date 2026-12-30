@@ -13,6 +13,18 @@
 
 变更共享类型时，核对默认值、容量、空结果、重复注册、取消和错误路径。新增能力的注册点见本页扩展表。具体模块入口见[文档索引](README.md)。
 
+## 独立应用与场景如何交接
+
+| 交接 | 写入者 | 约束与失效 |
+| --- | --- | --- |
+| 注册逻辑 | [GameProject](../crates/engine-sim/src/game.rs) | 项目库在新的注册表中绑定构建器。`logic` 选择编译时实现，`entry` 选择场景，重复注册、缺动作或目标不匹配均拒绝 |
+| 项目动作 | [Player](../crates/engine-player/src/session.rs) → `GameInput` | 每帧交换一次。保留按住状态、模拟轴和短按边缘。拖动按逻辑像素，滚轮按格。`Reset` 清轴、按键和旧边缘。回放只发输入事件，不能直接写实体 |
+| 玩法状态 | 调度系统 → `GameFlow` | 暂停影响下一帧计划，暂停期间仍处理输入和流送。`camera_cut` 在本帧提取前消费一次，时钟、快照与回复使用同一历史代次。退出在提交本帧后生效 |
+| 区块行为 | 构建器 → 区块提交 → 系统 | 自定义玩法组件须随新行恢复，卸载后不得保留旧平台 ID。当玩家跨区时，更新物理位置和空间行，不替换玩家身份 |
+| 发布与检查 | [包发布器](../crates/engine-player/src/package.rs) → 安装目录 | 暂存区烘焙和校验全部成功才发布。用户缓存按内容修复。哈希覆盖程序与数据，不包含索引自身。格式见[版本表](data-structures-and-abi.md) |
+
+[开发与发布手册](game-projects.md)维护构建命令和输入例子。[游戏验收](game-validation.md)区分自动回放、真实键鼠和实体手柄。
+
 ## 1. ECS 组件、关系、钩子与多消费者消息契约（`engine-world`）
 
 ### 1.1 组件元数据与传递依赖（`ComponentRegistry`）
@@ -112,7 +124,7 @@ pub trait RenderSystem: Send + Sync {
 ### 3.4 视口输入、工作台、项目会话与 HUD
 - `launch_gpui_studio_with_options` 启动回调接收 `Result<Rc<dyn ViewportSurface>>`，GPUI 开窗与 Win32 视口创建错误均交由宿主处理。游戏线程借用 `StudioChannels` 运行，关停时先排空并销毁交换链，再结束 `EngineBridgeEnd`；主线程收到关闭请求发送 `UiCommand::shutdown()` 并维持消息泵直至桥断开。预览异步开窗须同时校验所有者、会话代次与最后一次选择。
 - [`engine-audio`](modules/engine-audio.md) 提供 `AudioTimeline` 和 `AudioEvent`。`ScenePackage` 负责解析及复制引用文件，`SimRuntime` 在推进游戏时钟后只读检查到期时间。有到期事件时才写时间线并发布世界消息。`SceneAudio` 独立读取并向设备提交有界批次，切换和回滚各建新时间线。Kira、CPAL 与 Symphonia 只能作为音频包的可选依赖。
-- `engine-input` 负责 Win32 键鼠事件、游戏线程 XInput 采样与双马达震动；宿主提供原生视口句柄与 `Arc<AtomicBool>` 控制台焦点标志。失焦、输入溢出与场景重载清空持续动作；`InputReceiver::drain` 在锁外合并键盘与手柄键位，鼠标拖拽按窗口 DPI 换算。
+- `engine-input` 负责 Win32 键鼠事件、游戏线程 XInput 采样与双马达震动；宿主提供原生视口句柄与 `Arc<AtomicBool>` 控制台焦点标志。失焦、输入溢出与场景重载清空持续动作；`InputReceiver::drain` 在锁外交付事件。`ButtonLayout::Viewport` 把手柄映射到视口快捷键，`ButtonLayout::Game` 保留手柄按钮供项目独立映射。鼠标拖拽按窗口 DPI 换算。
 - `UiCommand` 仅承载工具指令：`SetPanel(Option<&'static str>)` 控制遥测订阅（`None` 无侧栏），`SetHud` 各字段独立生效，`TestRumble` 由宿主执行并回报控制台，查询命令直接读取最近快照，命令行无系统 Shell 调用。
 - 场景经 `SceneBuilder::add_extractor` 在 `WorldExtractor::extract` 发布 `engine_sim::HudFrame`，`EngineRuntime` 在其后追加可选诊断，`render-post` 消费同类型 `SnapshotExtensions`。关闭诊断保留自定义图元，无图元时不上传也不合成；合成位于 `DebugViewPass` 后、`FrameOutput` 前。
 - `RenderConfig.capture_timeline` 可独立收集瞬态资源名而无需同步回读（工作台订阅时间线时临时开启）；`capture_graph` 同样包含名称并等待当前帧；无订阅时仍保留聚合字节与执行计数。
@@ -156,25 +168,27 @@ pub trait RenderSystem: Send + Sync {
 
 ### 5.1 生产依赖方向
 
-[分层表](../crates/engine-runtime/tests/module_boundaries/layers.rs)与文档检查共用。低层包不得依赖高层包；`scene-*` 与 `render-*` 自动套用对应规则，其他新成员须在表中明确层级。以下策略由[依赖规则](../crates/engine-runtime/tests/module_boundaries/policy.rs)执行：
+[分层表](../crates/engine-runtime/tests/module_boundaries/layers.rs)与文档检查共用。低层包不得依赖高层包；`scene-*`、`game-*`、`player-*` 与 `render-*` 自动套用对应规则，其他新成员须在表中明确层级。以下策略由[依赖规则](../crates/engine-runtime/tests/module_boundaries/policy.rs)执行：
 
 | 范围 | 检查内容 |
 | --- | --- |
 | 场景与模拟 | 场景直接使用的工作区包限于 `engine-sim` 和 `engine-render-api`，作者经 `engine_sim::authoring` 访问底层类型。场景与模拟可经渲染 API 使用抽象 RDG，传递依赖排除运行时、渲染内核、渲染特性、Vulkan 后端和 UI。 |
+| 游戏项目 | `game-*` 允许使用纯 CPU 领域包与场景包。传递依赖排除渲染执行器、窗口宿主和 UI。不能直接引入原生窗口库或别的游戏。`player-*` 的工作区生产依赖限 `engine-player` 和游戏库。两类独立宿主均排除 Studio、GPUI、评测库与录屏依赖。 |
 | 世界与动画 | `engine-world` 的依赖路径不得通向物理、移动、UAF 或渲染执行器。`engine-uaf` 不直接依赖 `engine-mover`、`engine-physics`（两者可作为开发依赖用于集成测试）。 |
 | 抽象契约 | `engine-rhi` 不依赖其他工作区包、Vulkan 或窗口平台库。`engine-rdg` 的工作区直接依赖仅限 `engine-core`、`engine-rhi`。三者（含 `engine-render-api`）的传递依赖均排除世界、渲染执行器、Vulkan 后端与 UI。 |
 | 渲染内核与特性 | `engine-render-core` 与 `render-*` 的传递依赖排除 `engine-world` 及其他渲染特性，内核另排除 `engine-vfx`，由 `engine-runtime` 统一组装。仅 `render-ngx` 可为原生桥接声明可选 Vulkan 直接依赖，其余特性经内核与 RHI 使用后端。 |
-| 基础包与工作台 | `engine-gpu-abi` 无生产依赖；`engine-input` 和 `engine-audio` 无工作区依赖；`engine-hud` 仅可直接引用 `engine-gpu-abi`；`engine-ui` 仅经 `engine-telemetry` 接入工作区，遥测仅可直接依赖 `engine-core`、`engine-jobs`。GPUI 系列包（含 `gpui_platform`）仅允许工作台与宿主直接引入。 |
+| 基础包与工作台 | `engine-gpu-abi` 无生产依赖；`engine-input` 和 `engine-audio` 无工作区依赖；`engine-hud` 仅可直接引用 `engine-gpu-abi`；`engine-ui` 仅经 `engine-telemetry` 接入工作区，遥测仅可直接依赖 `engine-core`、`engine-jobs`。GPUI 系列包（含 `gpui_platform`）仅允许工作台与 Studio 直接引入。 |
 | 工具 | `engine-baker` 依赖路径排除 GPU 执行器、UI、MP4 和 OpenH264；`engine-harness` 经运行时与渲染接口采集，排除 UI 并禁止直连 UAF、资产、渲染内核、渲染特性与 Vulkan 后端；`engine-shader-build` 用作构建依赖。 |
 
 构建依赖与开发依赖不参与上述生产路径遍历。`engine-gpu-tests` 仅允许开发依赖并沿后续生产路径排除 UI，其他包在任何依赖类型中均不得引用测试包。
 
 ### 5.2 特性与源码检查
 
-[特性检查](../crates/engine-runtime/tests/module_boundaries/features.rs)按依赖本地键识别转发，展开默认特性、别名及 `alias/feature`、`alias?/feature`。仅宿主可选依赖可请求 `engine-input/native` 与 `engine-audio/native`，宿主经 `ui` 统一开启工作台与原生输入，其他特性不得绕过。`engine-sim` 仅使用 `engine-telemetry/catalog`，场景与模拟不得直接或间接请求 `bridge`。
+[特性检查](../crates/engine-runtime/tests/module_boundaries/features.rs)按依赖本地键识别转发，展开默认特性、别名及 `alias/feature`、`alias?/feature`。`engine-input/native` 与 `engine-audio/native` 只允许两种生产入口。Studio 经 `ui` 开启可选依赖，`engine-player` 限 `cfg(windows)` 目标。`engine-sim` 仅使用 `engine-telemetry/catalog`，场景、游戏库与模拟不得直接或间接请求 `bridge`。
 
 源码扫描按清单递归检查 `src` 中的 Rust 文件（忽略独占一行的 `//` 注释并折叠空白，覆盖跨行写法；不解析宏展开或类型别名）：
 
+- 游戏库及其二进制之外的源码禁止直接引用游戏库路径或游戏目录。检查从 Cargo 成员生成项目名。
 - RHI、RDG、渲染 API、除 NGX 外的渲染特性，以及渲染内核的 `resources.rs`、`signals.rs`、`blackboard.rs`、`reconstruction.rs` 禁止出现 `engine_rhi_vulkan`、`ash::vk` 与 `VulkanDevice`。
 - 普通渲染特性禁止访问 `.gpu_scene.device`、`.gpu_scene.shared.device`、`.shared.device` 或使用 `GpuBuffer`、`GpuImage`、`cmd_pools`、`WorkerCommandPools`、`PipelinePool`、`SecondaryRecorder`。
 - 内核 `lib.rs` 禁止公开重导出 Vulkan 后端；资源审计统一使用 `ResourceAuditFrame`，内核禁止向下转型至具体 `ResourceFrame`。

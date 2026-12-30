@@ -94,8 +94,7 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
         .0;
     let (base, focus) = package.sample_camera(0.);
     let cel = clock.publish_daylight(&mut engine.world, None, false, FrameInput::WARMUP);
-    let low =
-        crate::camera::prime_view(&mut engine.world, package.camera(), (base, focus), run.size)?;
+    let low = prime_view(&mut engine.world, package.camera(), (base, focus), run.size)?;
     let cfg = engine.world.config();
     let mut layers = Vec::new();
     let mut counts = Vec::new();

@@ -1241,6 +1241,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "urlencoding",
 ]
 
 [[package]]
@@ -1373,6 +1374,28 @@ dependencies = [
  "glam 0.29.3",
  "rapier3d",
  "serde",
+]
+
+[[package]]
+name = "engine-player"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-audio",
+ "engine-baker",
+ "engine-input",
+ "engine-render-api",
+ "engine-runtime",
+ "engine-sim",
+ "engine-world",
+ "image",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1518,7 +1541,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "urlencoding",
 ]
 
 [[package]]
@@ -1961,6 +1983,20 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "game-skyway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-physics",
+ "engine-sim",
+ "engine-world",
+ "glam 0.29.3",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -4324,6 +4360,14 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "player-skyway"
+version = "0.1.0"
+dependencies = [
+ "engine-player",
+ "game-skyway",
+]
 
 [[package]]
 name = "png"

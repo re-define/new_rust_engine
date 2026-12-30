@@ -165,6 +165,15 @@ impl EngineClock {
         self.current
     }
 
+    /// Commit a presentation discontinuity discovered after simulation (for
+    /// example, a late follow camera). Preserve this frame's id, elapsed time
+    /// and admitted step plan, and carry the new epoch into future frames.
+    pub fn cut_camera_now(&mut self) -> FrameTime {
+        self.current.input = self.current.input.with_camera_cut();
+        self.current.history_epoch = self.current.frame_id;
+        self.current
+    }
+
     pub fn advance(&mut self, input: FrameInput) -> FrameTime {
         // Accumulate fractions of a step in f64. Snap just below integer boundaries
         // so, for example, 144 samples at 144 Hz complete exactly 60 steps.

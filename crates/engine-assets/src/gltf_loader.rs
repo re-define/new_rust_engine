@@ -13,6 +13,55 @@ use engine_core::AssetHandle;
 use glam::{Mat4, Vec3};
 use std::path::Path;
 
+/// Relative external files used by JSON glTF or GLB. Import and export
+/// share the same URI policy. The caller also checks canonical containment
+/// to prevent a relative name traversing a symlink outside its source root.
+pub fn gltf_dependencies(bytes: &[u8]) -> Result<std::collections::BTreeSet<std::path::PathBuf>> {
+    use std::path::{Component, PathBuf};
+    let document: serde_json::Value = if bytes.starts_with(b"glTF") {
+        serde_json::from_slice(&gltf::binary::Glb::from_slice(bytes)?.json)?
+    } else {
+        serde_json::from_slice(bytes)?
+    };
+    let mut files = std::collections::BTreeSet::new();
+    for section in ["buffers", "images"] {
+        let Some(items) = document.get(section) else {
+            continue;
+        };
+        for item in items
+            .as_array()
+            .context("expected an array of glTF assets")?
+        {
+            let Some(value) = item.get("uri") else {
+                continue;
+            };
+            let uri = value.as_str().context("glTF URI must be a string")?;
+            if uri.starts_with("data:") {
+                continue;
+            }
+            let decoded = urlencoding::decode(uri)?;
+            let relative = Path::new(decoded.as_ref());
+            anyhow::ensure!(
+                !decoded.contains(':')
+                    && !decoded.starts_with(['/', '\\'])
+                    && !decoded.split(['/', '\\']).any(|p| p == "..")
+                    && relative.file_name().is_some()
+                    && relative
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+                "invalid relative glTF dependency {uri:?}"
+            );
+            files.insert(
+                relative
+                    .components()
+                    .filter(|c| matches!(c, Component::Normal(_)))
+                    .collect::<PathBuf>(),
+            );
+        }
+    }
+    Ok(files)
+}
+
 pub struct GltfInstanceSpec {
     pub name: String,
     pub transform: Mat4,

@@ -2,7 +2,7 @@ use super::{
     InputEvent::{self, *},
     gamepad::{Pad, lift, stick},
     input_keys::*,
-    state::{CAPACITY, CYCLE_VIEW, Inbox, Mixer},
+    state::{CAPACITY, Inbox, Mixer},
 };
 
 fn frame(inbox: &mut Inbox) -> Vec<InputEvent> {
@@ -13,12 +13,12 @@ fn frame(inbox: &mut Inbox) -> Vec<InputEvent> {
 
 #[test]
 fn held_aliases_and_gamepad_share_a_single_release_edge() {
-    let mut inbox = Inbox::new();
+    let mut inbox = Inbox::new(crate::ButtonLayout::Viewport);
     inbox.set_enabled(true);
     let mut mixer = Mixer::default();
     let mut output = Vec::new();
     let pressed = Pad {
-        keys: 1 << KEY_SPACE,
+        keys: 1 << PAD_A,
         ..Default::default()
     };
     inbox.key(KEY_SPACE, 1, true);
@@ -45,12 +45,58 @@ fn held_aliases_and_gamepad_share_a_single_release_edge() {
 }
 
 #[test]
+fn project_buttons_keep_independent_sources_and_never_fire_viewport_shortcuts() {
+    let mut inbox = Inbox::new(crate::ButtonLayout::Game);
+    inbox.set_enabled(true);
+    let mut mixer = Mixer::new(crate::ButtonLayout::Game);
+    let pad = Pad {
+        keys: (1 << PAD_A) | (1 << PAD_X) | (1 << PAD_Y),
+        ..Default::default()
+    };
+    let mut events = Vec::new();
+    let mut pump = |inbox: &mut Inbox, sample| {
+        mixer.submit(frame(inbox), sample, 0., |e| events.push(e));
+    };
+    inbox.key(KEY_SPACE, 1, true);
+    inbox.key(KEY_TOGGLE_TOUR, 1, true);
+    pump(&mut inbox, Some(pad));
+    // Disconnect releases A and Y independently of their keyboard aliases.
+    pump(&mut inbox, Some(Pad::default()));
+    inbox.key(KEY_SPACE, 1, false);
+    inbox.key(KEY_TOGGLE_TOUR, 1, false);
+    pump(&mut inbox, Some(pad));
+    inbox.set_enabled(false);
+    pump(&mut inbox, None);
+    inbox.set_enabled(true);
+    pump(&mut inbox, Some(pad));
+    inbox.key(KEY_CTRL, 1, true);
+    for _ in 1..CAPACITY {
+        inbox.push(Scroll { delta: 1. });
+        inbox.push(Pan { dx: 1., dy: 0. });
+    }
+    pump(&mut inbox, Some(pad));
+    let mut expected = Vec::new();
+    for (keys, pressed) in [
+        (&[KEY_SPACE, KEY_TOGGLE_TOUR][..], true),
+        (&[PAD_A, PAD_X, PAD_Y][..], true),
+        (&[PAD_A, PAD_X, PAD_Y][..], false),
+        (&[KEY_SPACE, KEY_TOGGLE_TOUR][..], false),
+        (&[PAD_A, PAD_X, PAD_Y][..], true),
+    ] {
+        expected.extend(keys.iter().map(|&code| KeyState { code, pressed }));
+    }
+    expected.extend([Reset, Reset]);
+    events.retain(|e| !matches!(e, Scroll { .. } | Pan { .. }));
+    assert_eq!(events, expected);
+}
+
+#[test]
 fn focus_loss_flushes_pending_motion_and_disarms_held_buttons() {
-    let mut inbox = Inbox::new();
+    let mut inbox = Inbox::new(crate::ButtonLayout::Viewport);
     inbox.set_enabled(true);
     let mut mixer = Mixer::default();
     let pad = Pad {
-        keys: (1 << KEY_TOGGLE_TOUR) | (1 << CYCLE_VIEW),
+        keys: (1 << PAD_Y) | (1 << PAD_X),
         ..Default::default()
     };
     let mut output = Vec::new();
@@ -83,7 +129,7 @@ fn focus_loss_flushes_pending_motion_and_disarms_held_buttons() {
 
 #[test]
 fn motion_bursts_cannot_evict_key_up_or_cross_a_camera_switch() {
-    let mut inbox = Inbox::new();
+    let mut inbox = Inbox::new(crate::ButtonLayout::Viewport);
     inbox.set_enabled(true);
     inbox.key(KEY_W, 1, true);
     for _ in 0..4096 {
@@ -115,7 +161,7 @@ fn motion_bursts_cannot_evict_key_up_or_cross_a_camera_switch() {
 
 #[test]
 fn stalled_consumer_recovers_held_motion_without_replaying_actions() {
-    let mut inbox = Inbox::new();
+    let mut inbox = Inbox::new(crate::ButtonLayout::Viewport);
     inbox.set_enabled(true);
     inbox.key(KEY_W, 1, true);
     inbox.key(KEY_STEP, 1, true);

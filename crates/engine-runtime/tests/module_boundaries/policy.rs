@@ -34,6 +34,17 @@ fn direct(from: &str, dep: &Dependency, internal: bool) -> Option<&'static str> 
     if from.starts_with("scene-") && internal && !matches!(to, "engine-sim" | "engine-render-api") {
         return Some("scenes use engine_sim::authoring and the render API");
     }
+    if from.starts_with("game-")
+        && (matches!(to, "windows-sys" | "raw-window-handle" | "winit")
+            || (internal && layer(to) == Some(5) && !to.starts_with("scene-")))
+    {
+        return Some("game logic registers CPU scenes and cannot import hosts or other games");
+    }
+    if from.starts_with("player-")
+        && (internal && to != "engine-player" && !to.starts_with("game-"))
+    {
+        return Some("a game binary links only the project and the player");
+    }
     if backend(to)
         && !matches!(
             from,
@@ -66,7 +77,16 @@ fn transitive(root: &str, to: &str) -> bool {
     let gpu = renderer || backend(to) || matches!(to, "engine-runtime" | "engine-render-core");
     match root {
         "engine-sim" => gpu || ui(to),
-        _ if root.starts_with("scene-") => gpu || ui(to),
+        _ if root.starts_with("scene-") || root.starts_with("game-") => {
+            gpu || ui(to) || to == "engine-player"
+        }
+        _ if root == "engine-player" || root.starts_with("player-") => {
+            ui(to)
+                || matches!(
+                    to,
+                    "citadel-studio" | "engine-harness" | "mp4" | "openh264" | "openh264-sys"
+                )
+        }
         "engine-baker" => gpu || ui(to) || matches!(to, "mp4" | "openh264" | "openh264-sys"),
         "engine-world" => gpu || matches!(to, "engine-physics" | "engine-uaf" | "engine-mover"),
         "engine-render-api" | "engine-rdg" | "engine-rhi" => gpu || ui(to) || to == "engine-world",
@@ -103,7 +123,9 @@ fn check_closure(packages: &Packages, root: &Package, errors: &mut Vec<String>) 
             }
             if let Some(target) = packages.get(to) {
                 let requests = features::requested(&active, dep, target);
-                if (root.name == "engine-sim" || root.name.starts_with("scene-"))
+                if (root.name == "engine-sim"
+                    || root.name.starts_with("scene-")
+                    || root.name.starts_with("game-"))
                     && to == "engine-telemetry"
                     && requests.contains("bridge")
                 {
@@ -114,10 +136,12 @@ fn check_closure(packages: &Packages, root: &Package, errors: &mut Vec<String>) 
                 if parent.name == root.name
                     && matches!(to, "engine-input" | "engine-audio")
                     && requests.contains("native")
+                    && !(root.name == "engine-player"
+                        && dep.target.as_deref() == Some("cfg(windows)"))
                     && (root.name != STUDIO || !features::gated_by(root, dep, "ui"))
                 {
                     errors.push(format!(
-                        "{to}/native requires an optional Studio dependency: {next}"
+                        "{to}/native requires Studio/ui or Windows engine-player: {next}"
                     ));
                 }
                 pending.push_back((target, next, requests));

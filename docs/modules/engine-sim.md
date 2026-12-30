@@ -12,6 +12,8 @@
 
 ## 数据流与生命周期
 
+[项目接口](../../crates/engine-sim/src/game.rs)在 CPU 侧定义动作映射、运行请求与[回放事件](../../crates/engine-sim/src/game/replay.rs)。场景系统可以在提取前请求本帧切镜。[投影、抖动和流送预热](../../crates/engine-sim/src/camera/view.rs)由 Studio、采集工具和独立宿主共用。注册与消费时序见[接口契约](../contracts-and-interfaces.md)。
+
 载入场景后建立世界资源与系统图。帧时钟先确定本次游戏增量和固定步，再运行流送、激活、模拟与提取。快照、消息和物理回执各有独立的消费时机。已提交的帧数据不能由下一帧直接覆盖。
 
 `ScenePackage::load_into` 在执行构建器前注入 `AudioTimeline`，`SimRuntime::step_frame` 在推进游戏时间的帧末只读检查到期事件。有事件到期才取得时间线写权限并批量发布 `AudioEvent`，空闲帧不改变该资源的变更刻度。场景通过 `engine_sim::authoring` 取得两者。纯 CPU 执行不实例化混音器。 详见[音频手册](engine-audio.md)。

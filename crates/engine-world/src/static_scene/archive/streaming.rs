@@ -91,6 +91,30 @@ pub fn prepare(world: &mut World, assets: &AssetRegistry, frame: u64, sync: bool
             }
         }
     }
+    publish(world, assets, frame, sync, demand)
+}
+
+/// Offline verification and baking must also visit distant aggregate meshes.
+/// Keep the real-time path demand driven. This operation intentionally
+/// materializes the entire cooked archive into the caller's CPU registry.
+pub fn prepare_for_bake(world: &mut World, assets: &AssetRegistry) -> Result<()> {
+    let Some(archive) = world
+        .resource::<StaticScene>()
+        .and_then(|s| s.archive.as_ref())
+    else {
+        return Ok(());
+    };
+    let demand = archive.cold.keys().map(|&id| (id, true)).collect();
+    publish(world, assets, 0, true, demand)
+}
+
+fn publish(
+    world: &mut World,
+    assets: &AssetRegistry,
+    frame: u64,
+    sync: bool,
+    demand: BTreeMap<AssetId, bool>,
+) -> Result<()> {
     world
         .resource_mut::<StaticScene>()
         .unwrap()

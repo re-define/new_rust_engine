@@ -37,6 +37,9 @@ members = [
     "crates/engine-gpu-tests",
     "scenes/afterlight",
     "scenes/meadow",
+    "crates/engine-player",
+    "games/skyway",
+    "games/skyway/player",
     "apps/citadel-studio",
 ]
 
@@ -81,6 +84,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
+engine-player = { path = "crates/engine-player" }
 engine-core = { path = "crates/engine-core" }
 engine-input = { path = "crates/engine-input" }
 engine-audio = { path = "crates/engine-audio" }

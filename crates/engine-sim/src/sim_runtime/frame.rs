@@ -217,7 +217,7 @@ impl SimRuntime {
         let gt_ms = gt_start.elapsed().as_secs_f32() * 1000.0;
         Ok(SimFrameOutcome {
             snapshot,
-            time,
+            time: frame.ctx.time,
             stream: frame.stream,
             timings: frame.timings,
             query_stamp: frame.query_stamp,
@@ -315,6 +315,19 @@ impl SimRuntime {
             && let Some(controls) = self.world.resource::<crate::SceneControls>()
         {
             (camera.world_pos, camera.target) = controls.view;
+        }
+        // A late follow camera can cut after the clock plan was issued
+        // (for example on respawn). Invalidate this image, not the next one.
+        if self
+            .world
+            .resource::<crate::game::GameFlow>()
+            .is_some_and(|flow| flow.camera_cut)
+        {
+            self.world
+                .resource_mut::<crate::game::GameFlow>()
+                .unwrap()
+                .camera_cut = false;
+            frame.ctx.time = self.clock.cut_camera_now();
         }
         let mut extensions = engine_render_api::SnapshotExtensions::new();
         {

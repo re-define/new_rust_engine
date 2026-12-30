@@ -18,8 +18,8 @@
 
 ```mermaid
 flowchart TD
-    L5["Layer 5 — 场景包与宿主应用 (3 Crates)<br/>citadel-studio · scene-afterlight · scene-meadow"]
-    L4B["Layer 4B — GPU 总装、编辑器与工具 (5 Crates)<br/>engine-runtime · engine-ui · engine-harness · engine-baker · engine-gpu-tests"]
+    L5["Layer 5 — 场景包与宿主应用 (5 Crates)<br/>citadel-studio · scene-afterlight · scene-meadow<br/>game-skyway · player-skyway"]
+    L4B["Layer 4B — GPU 总装、编辑器与工具 (6 Crates)<br/>engine-runtime · engine-ui · engine-harness<br/>engine-baker · engine-gpu-tests · engine-player"]
     L4A["Layer 4A — 纯 CPU 仿真与场景契约 (1 Crate)<br/>engine-sim"]
     L3["Layer 3 — 去中心化渲染特性层 (8 Crates)<br/>render-geometry · render-material · render-shadow · render-lighting<br/>render-denoise · render-effects · render-post · render-ngx"]
     L2B["Layer 2B — 渲染内核与 Vulkan 后端 (3 Crates)<br/>engine-render-core · engine-rdg · engine-rhi-vulkan"]
@@ -54,10 +54,16 @@ flowchart TD
 | **Layer 1** | **7** | `engine-assets`, `engine-procgen`, `engine-world`, `engine-physics`, `engine-mover`, `engine-uaf`, `engine-vfx` | 资产注册表与 `.ndag`/`.vtex` 烘焙、纯数据 `HiGen`、三态 World Partition + `StaticScene`/`FastGeo` + 分页并行 ECS、双轨物理、Mover 2.0、UAF 动画 VM 与 Niagara 特效编译。无渲染器/Vulkan 依赖；`engine-uaf` 不直接依赖 `engine-mover`/`engine-physics`。 |
 | **Layer 2** | **5** | `engine-rhi`, `engine-render-api`, `engine-rhi-vulkan`, `engine-rdg`, `engine-render-core` | 后端无关 `engine-rhi`、渲染公共契约 `engine-render-api`、四阶段多队列图编译器 `engine-rdg`、Vulkan 1.4/1.3 Bindless/BDA/CLAS/PTLAS 后端 `engine-rhi-vulkan`，以及无 `engine-world`/`engine-vfx` 依赖的 `engine-render-core`（持久 `GPUScene`、MegaGeometry `RayScene`、NDAG/SVT/RVT 流式与特性宿主）。 |
 | **Layer 3** | **8** | `render-geometry`, `render-material`, `render-shadow`, `render-lighting`, `render-denoise`, `render-effects`, `render-post`, `render-ngx` | 互不依赖的自治 `RenderSystem` 插件，各自管理私有管线与 `FeatureStorage`，仅经 `RenderBlackboard` 与 `prod::*` 令牌协作。全部 8 包无 `engine-world` 依赖；除原生 SDK 桥接器 `render-ngx` 外均无 `engine-rhi-vulkan`/`ash` 依赖。 |
-| **Layer 4** | **6** | `engine-sim`, `engine-baker`, `engine-harness`, `engine-ui`, `engine-runtime`, `engine-gpu-tests` | 纯 CPU 仿真与提取运行时 `engine-sim`、离线烘焙器 `engine-baker`、无头评测/录屏包 `engine-harness`、仅经 `engine-telemetry` 接入的 GPUI 工作台 `engine-ui`、组合式四线程 GPU 总装根 `engine-runtime`，以及独立开发依赖测试包 `engine-gpu-tests`。 |
-| **Layer 5** | **3** | `scene-afterlight`, `scene-meadow`, `citadel-studio` | 声明式场景包仅依赖 `engine-sim` 与 `engine-render-api`，禁止引入运行时、渲染内核、Vulkan 或 UI；`citadel-studio` 为唯一顶层宿主，`ui` 为可选特性（`--no-default-features` 可无 `gpui` 编译）。 |
+| **Layer 4** | **7** | `engine-sim`, `engine-baker`, `engine-harness`, `engine-ui`, `engine-runtime`, `engine-gpu-tests`, `engine-player` | 仿真、烘焙、评测、工作台、渲染总装、真机测试与独立窗口宿主。宿主共用运行时，独立游戏不需要编辑器或视频编码器。 |
+| **Layer 5** | **5** | `scene-afterlight`, `scene-meadow`, `citadel-studio`, `game-skyway`, `player-skyway` | 场景包和游戏库只编排 CPU 内容。Studio 装配内置场景，游戏二进制只链接项目和通用宿主。 |
 
----
+## 两种交互宿主
+
+[Studio](modules/citadel-studio.md)装配 GPUI、工具面板和内置场景注册表，也可以禁用 `ui` 只运行离线工具。[独立宿主](modules/engine-player.md)只创建一个 Win32 窗口。二者都把 HWND 交给输入模块，让渲染运行时管理交换链。关闭时先停止游戏循环并等待设备收尾，窗口线程最后销毁窗口。
+
+独立应用的游戏库实现 [GameProject](../crates/engine-sim/src/game.rs)。入口把泛型参数传给 `engine_player::run`。清单选择匹配的逻辑和场景，注册表创建世界，系统与提取器由项目安装。流送改变行位置和激活集合，玩法只保存有代次的实体标识。时钟、资产闭包和版本责任见[跨模块契约](contracts-and-interfaces.md)。
+
+开发时从项目和源资产目录加载。发布时从同一个 CPU 世界生成区块、静态渲染目录和几何纹理归档，重新打开暂存目录验证后一次性发布。运行时仅按 EXE 所在目录定位数据，派生缓存写到用户目录。操作命令集中在[开发与导出](game-projects.md)。
 
 [场景音频](modules/engine-audio.md)沿独立路径输出。`engine-sim` 将游戏时间命中的事件写入世界消息。交互宿主在帧末读取，已登记音频的场景独占一个播放控制线程，Kira 管理设备回调及长音频解码。关停时先断开该场景的命令通道并等待控制线程退出。
 
@@ -161,4 +167,4 @@ sequenceDiagram
 
 - [核心、VFX 与 HUD 的跨语言布局与磁盘格式](data-structures-and-abi.md)
 - [跨模块 Trait、开放注册表与本地边界检查](contracts-and-interfaces.md)
-- [37 个模块手册](README.md) · [逐模块审查](module-review.md) · [验证数据](validation.md) · [架构审计记录](architecture-audit.md)
+- [模块手册](README.md) · [逐模块审查](module-review.md) · [验证数据](validation.md) · [架构审计记录](architecture-audit.md)

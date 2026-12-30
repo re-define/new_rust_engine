@@ -5,11 +5,11 @@ mod flicker;
 mod quality;
 pub use audit::oscillation;
 pub use flicker::run_flicker_audit;
-pub use quality::run_quality_gate;
+pub use quality::{QualityProfile, run_quality_gate};
 
-use crate::camera::{jitter, make_camera, prime_view, scene_view};
 use crate::{mib, stream_report, video};
 use anyhow::Result;
+use engine_runtime::camera::{jitter, make_camera, prime_view, scene_view};
 use engine_runtime::{
     EngineRuntime, FrameInput, FrameOutcome,
     scene::{SceneClock, ScenePackage},

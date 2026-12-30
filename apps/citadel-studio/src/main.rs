@@ -143,12 +143,24 @@ fn dispatch_mode(
         }
         Mode::Audit(ref dir) | Mode::QualityGate(ref dir) => {
             let (mut engine, mut clock) = packages::load_offscreen(&scene, &assets, &run)?;
-            let audit = if matches!(args.mode, Mode::QualityGate(_)) {
-                engine_harness::capture::run_quality_gate
+            if matches!(args.mode, Mode::QualityGate(_)) {
+                engine_harness::capture::run_quality_gate(
+                    &mut engine,
+                    &mut clock,
+                    &scene,
+                    run.size,
+                    dir,
+                    packages::QUALITY_PROFILES,
+                )
             } else {
-                engine_harness::capture::run_flicker_audit
-            };
-            audit(&mut engine, &mut clock, &scene, run.size, dir)
+                engine_harness::capture::run_flicker_audit(
+                    &mut engine,
+                    &mut clock,
+                    &scene,
+                    run.size,
+                    dir,
+                )
+            }
         }
         Mode::Record(out) => {
             let t_boot = Instant::now();

@@ -17,9 +17,14 @@ pub(crate) fn layer(name: &str) -> Option<u8> {
         | "engine-render-core" => Some(2),
         _ if name.starts_with("render-") => Some(3),
         "engine-sim" | "engine-baker" | "engine-harness" | "engine-runtime" | "engine-ui"
-        | "engine-gpu-tests" => Some(4),
+        | "engine-gpu-tests" | "engine-player" => Some(4),
         "citadel-studio" => Some(5),
-        _ if name.starts_with("scene-") => Some(5),
+        _ if name.starts_with("scene-")
+            || name.starts_with("game-")
+            || name.starts_with("player-") =>
+        {
+            Some(5)
+        }
         _ => None,
     }
 }

@@ -1,7 +1,6 @@
 //! Compare the same HLOD cuts with and without sampled local shadows.
 //! Both runs keep directional VSM, the viewpoint and all gameplay fixed.
 use super::*;
-use crate::camera::prime_view;
 use engine_render_core::{
     DirectMode, IndirectMode, LocalShadows, RenderOptions, ShadowMode, SurfaceMode,
 };

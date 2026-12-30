@@ -63,7 +63,7 @@ fn afterlight_delivery_motion() -> Result<()> {
         start + DVec3::new(0.45, 1.43, 9.),
         start + DVec3::new(0., 0.74, 3.1),
     );
-    crate::camera::prime_view(&mut engine.world, scene.camera(), view, run.size)?;
+    prime_view(&mut engine.world, scene.camera(), view, run.size)?;
     let (joint_count, feet) = find_foot_joints(&engine.assets);
     let mut last = start;
     let mut walk = 0.;

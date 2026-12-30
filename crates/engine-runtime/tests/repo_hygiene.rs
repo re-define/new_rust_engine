@@ -111,7 +111,7 @@ fn walk_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result<()> {
 
 fn all_rust_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    for top in ["crates", "apps", "scenes"] {
+    for top in ["crates", "apps", "scenes", "games"] {
         walk_ext(&root.join(top), "rs", &mut files)?;
     }
     files.sort();
@@ -365,7 +365,7 @@ fn gate_scripts_pinned_tests_exist() -> Result<()> {
         ),
         (
             "scripts/check.ps1",
-            "destroying_hidden_popup_removes_both_hooks_and_releases_shared_state",
+            "owned_and_standalone_windows_release_hooks_and_route_keyboard_and_mouse",
         ),
         ("scripts/check-gpu.ps1", "optical_shader_contracts"),
         (

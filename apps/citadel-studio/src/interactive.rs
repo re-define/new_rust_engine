@@ -3,7 +3,7 @@ use crate::{
     studio_session::StudioSession,
 };
 use anyhow::{Context, Result};
-use engine_harness::camera::{jitter, make_camera, prime_view, scene_view};
+use engine_runtime::camera::{jitter, make_camera, prime_view, scene_view};
 use engine_runtime::{
     EngineRuntime, FrameInput, PreparedSurface, SceneSwitchError, SwapchainConfig,
     camera::CameraController,
@@ -283,7 +283,10 @@ pub(super) fn run_interactive_studio(
     run: packages::StudioRun,
 ) -> Result<()> {
     let console_focus = Arc::new(AtomicBool::new(false));
-    let (host, receiver) = engine_input::channel(Arc::clone(&console_focus));
+    let (host, receiver) = engine_input::channel(
+        Arc::clone(&console_focus),
+        engine_input::ButtonLayout::Viewport,
+    );
     let initial_tab = run
         .ui
         .initial_tab

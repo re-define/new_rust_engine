@@ -50,7 +50,7 @@
 
 ### 启动与任务分派
 
-`citadel-studio` 是全工作区唯一的可执行二进制入口，将无头评测/录屏委托给 `engine-harness`，将离线资产烘焙委托给 `engine-baker`，并提供可选交互式工作台：
+`citadel-studio` 装配内置场景和画质基准，将无头评测与录屏委托给 `engine-harness`，将离线资产烘焙委托给 `engine-baker`。独立游戏走[另一条装配路径](engine-player.md)。
 
 - **纯 CPU 离线模式（`--bake-dags` / `--cook-cells`）**　经 `ScenePackage::build_cpu` 构建 `CpuSceneContext`，无需 Vulkan 设备或渲染线程即可完成 `.ndag`/`.vtex` 烘焙与 `.wcell`/`static.rpack` 打包。
 - **双线程交互架构与安全关闭**　主线程创建 GPUI 窗口、Win32 原生视口并安装 `InputHost`，通过单槽通道将 `PreparedSurface`（或开窗错误）送交 `engine-game-thread`。`game_loop` 借用通道运行 `LiveScene::frame`（计时、相机、昼夜、帧提交），正常退出或帧出错均调用 `flush_gpu` 并在返回前释放引擎与交换链。主窗口观察到 `EngineBridgeEnd` 断开后再销毁原生视口。

@@ -1,8 +1,8 @@
-//! Acceptance criteria for the two native-TAA reference tours. Dynamic shots
+//! Acceptance criteria for registered native-TAA reference tours. Dynamic shots
 //! establish the authored scene state and remain separate from frozen controls.
 use super::audit::DEPTH_ROUNDING_ULPS;
 use super::flicker::{Case, Measurement, SAMPLES, collect};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use engine_render_api::TAA_JITTER_PHASES;
 use engine_runtime::{
     EngineRuntime,
@@ -24,44 +24,37 @@ const MIN_MOTION_DELTA: f64 = 0.25;
 const MIN_MOTION_TO_JITTER: f64 = 2.;
 const MAX_JITTER_CHANGES: usize = 4;
 
-struct Profile {
-    mean: [f64; 2],
-    contrast: [f64; 2],
+/// Supplied by the application, independently of the authored camera track.
+/// Keep the shot sequence pinned so changing a tour cannot silently redefine its baseline.
+#[derive(Clone, Copy)]
+pub struct QualityProfile {
+    pub builder: &'static str,
+    pub shots: &'static [AuditShot],
+    pub mean: [f64; 2],
+    pub contrast: [f64; 2],
 }
 
-impl Profile {
-    fn for_tour(builder: &str, shots: &[AuditShot]) -> Result<Self> {
-        // The authored shots precede the controls, so dropping or reordering
-        // one changes the simulation, sunlight and streaming at the first view.
-        match (builder, shots) {
-            (
-                "afterlight",
-                [
-                    ("market", 0., false),
-                    ("bar", 0.145, false),
-                    ("rooftops", 0.435, true),
-                    ("koi", 0.767, false),
-                    ("garden", 0.89, false),
-                ],
-            ) => Ok(Self {
-                mean: [48., 72.],
-                contrast: [45., 70.],
-            }),
-            (
-                "meadow",
-                [
-                    ("summer_hero", 0.06, false),
-                    ("autumn_hero", 0.45, false),
-                    ("winter_hero", 0.76, false),
-                ],
-            ) => Ok(Self {
-                mean: [148., 172.],
-                contrast: [55., 78.],
-            }),
-            _ => bail!(
-                "quality gate requires the default afterlight or meadow audit tour, got {builder} with {shots:?}"
-            ),
+impl QualityProfile {
+    fn for_tour(profiles: &[Self], builder: &str, shots: &[AuditShot]) -> Result<Self> {
+        let mut options = profiles.iter().filter(|p| p.builder == builder);
+        let profile = options
+            .next()
+            .with_context(|| format!("no quality reference for {builder}"))?;
+        ensure!(
+            options.next().is_none(),
+            "duplicate quality reference for {builder}"
+        );
+        ensure!(
+            !shots.is_empty() && profile.shots == shots,
+            "unexpected audit tour for {builder}: {shots:?}"
+        );
+        for [min, max] in [profile.mean, profile.contrast] {
+            ensure!(
+                min.is_finite() && max.is_finite() && 0. <= min && min < max && max <= 255.,
+                "invalid quality limits for {builder}"
+            );
         }
+        Ok(*profile)
     }
 
     fn check(&self, m: &Measurement) -> Result<()> {
@@ -220,11 +213,11 @@ fn validate_run(engine: &EngineRuntime, size: [u32; 2]) -> Result<()> {
 }
 
 fn check_sequence(
-    profile: &Profile,
-    shots: &[AuditShot],
+    profile: &QualityProfile,
     measurements: &[Measurement],
     failures: &mut Vec<String>,
 ) {
+    let shots = profile.shots;
     let expected = shots
         .iter()
         .map(|s| (Case::Authored(s.0), s.1))
@@ -259,6 +252,7 @@ pub fn run_quality_gate(
     scene: &ScenePackage<SceneClock>,
     size: [u32; 2],
     out_dir: &Path,
+    profiles: &[QualityProfile],
 ) -> Result<()> {
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     let path = out_dir.join("quality.json");
@@ -268,7 +262,7 @@ pub fn run_quality_gate(
     let mut measurements = Vec::new();
     let mut failures = Vec::new();
     let mut limits = Value::Null;
-    match Profile::for_tour(builder, clock.audit_shots) {
+    match QualityProfile::for_tour(profiles, builder, clock.audit_shots) {
         Ok(profile) => {
             limits = json!({
                 "samples": SAMPLES, "jitter_phases": TAA_JITTER_PHASES,
@@ -287,7 +281,7 @@ pub fn run_quality_gate(
             if let Err(err) = result {
                 failures.push(format!("{err:#}"));
             }
-            check_sequence(&profile, clock.audit_shots, &measurements, &mut failures);
+            check_sequence(&profile, &measurements, &mut failures);
         }
         Err(err) => failures.push(format!("{err:#}")),
     }

@@ -9,6 +9,34 @@ use std::path::{Path, PathBuf};
 
 pub type StudioScene = ScenePackage<SceneClock>;
 
+// Reference shots are deliberately independent of each package's live tour.
+// The quality gate rejects edits to the route until the baseline is reviewed.
+use engine_harness::capture::QualityProfile;
+pub const QUALITY_PROFILES: &[QualityProfile] = &[
+    QualityProfile {
+        builder: "afterlight",
+        shots: &[
+            ("market", 0., false),
+            ("bar", 0.145, false),
+            ("rooftops", 0.435, true),
+            ("koi", 0.767, false),
+            ("garden", 0.89, false),
+        ],
+        mean: [48., 72.],
+        contrast: [45., 70.],
+    },
+    QualityProfile {
+        builder: "meadow",
+        shots: &[
+            ("summer_hero", 0.06, false),
+            ("autumn_hero", 0.45, false),
+            ("winter_hero", 0.76, false),
+        ],
+        mean: [148., 172.],
+        contrast: [55., 78.],
+    },
+];
+
 pub fn catalog() -> Result<SceneRegistry<SceneClock>> {
     let mut registry = SceneRegistry::default();
     engine_runtime::scene::register_project_builder(&mut registry)?;

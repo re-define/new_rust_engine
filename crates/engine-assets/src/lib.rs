@@ -55,7 +55,7 @@ pub use foliage::{
     evaluate_foliage_wind_palettes_dual, foliage_wind_variant, merge_foliage_wood_canopy,
     skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
-pub use gltf_loader::{GltfSceneData, load_gltf_scene};
+pub use gltf_loader::{GltfSceneData, gltf_dependencies, load_gltf_scene};
 pub use registry::{Asset, AssetCursor, AssetRecord, AssetRegistry, MeshSnapshot, TypedAssetDelta};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use static_page::{

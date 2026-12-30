@@ -115,7 +115,7 @@ fn check_source(path: &Path, forbidden: &[&str]) {
     for token in forbidden {
         assert!(
             !source.contains(token),
-            "forbidden backend access `{token}` in {}",
+            "forbidden source reference `{token}` in {}",
             path.display()
         );
     }
@@ -178,4 +178,22 @@ fn render_features_and_reconstruction_have_zero_vulkan_leaks() {
             "downcast_mut::<ResourceFrame>",
         ],
     );
+}
+
+#[test]
+fn games_are_composed_only_in_application_packages() {
+    let mut patterns = Vec::new();
+    for name in WORKSPACE.keys() {
+        if let Some(game) = name.strip_prefix("game-") {
+            patterns.push(format!("{}::", name.replace('-', "_")));
+            patterns.push(format!("games/{game}/"));
+            patterns.push(format!(r"games\{game}\"));
+        }
+    }
+    let forbidden: Vec<_> = patterns.iter().map(String::as_str).collect();
+    for (name, package) in WORKSPACE.iter() {
+        if !name.starts_with("game-") && !name.starts_with("player-") {
+            scan_sources(&package.src(), &forbidden);
+        }
+    }
 }

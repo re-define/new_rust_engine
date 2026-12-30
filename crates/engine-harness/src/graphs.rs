@@ -1,8 +1,8 @@
 //! Self-contained HTML generator and live frame capturer for the engine's
 //! World + Render + GPU + RHI system graph viewer.
 
-use crate::camera::{jitter, make_camera, prime_view};
 use anyhow::{Context, Result, ensure};
+use engine_runtime::camera::{jitter, make_camera, prime_view};
 use engine_runtime::{
     EngineRuntime, FrameInput, FrameOutcome, GpuBatch, GpuFrame, GpuProfileMode, GpuProfiler,
     scene::{SceneClock, ScenePackage},

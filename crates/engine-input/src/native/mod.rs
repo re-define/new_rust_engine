@@ -39,7 +39,7 @@ impl Shared {
     }
 }
 
-/// Installs exactly one pair of window subclasses on the UI thread.
+/// Installs the viewport input hooks on the owning UI thread.
 pub struct InputHost(Arc<Shared>);
 
 /// Single consumer owned by the game thread.
@@ -51,17 +51,20 @@ pub struct InputReceiver {
 }
 
 /// The UI writes true while editing a command. A viewport click returns control to the scene.
-pub fn channel(console_focus: Arc<AtomicBool>) -> (InputHost, InputReceiver) {
+pub fn channel(
+    console_focus: Arc<AtomicBool>,
+    layout: crate::ButtonLayout,
+) -> (InputHost, InputReceiver) {
     let shared = Arc::new(Shared {
         console_focus,
         session: Mutex::new(Session {
             focused: false,
-            inbox: Inbox::new(),
+            inbox: Inbox::new(layout),
         }),
     });
     let receiver = InputReceiver {
         shared: Arc::clone(&shared),
-        mixer: Mixer::default(),
+        mixer: Mixer::new(layout),
         frame: Vec::with_capacity(CAPACITY),
         controller: xinput::Controller::new(),
     };
@@ -69,7 +72,7 @@ pub fn channel(console_focus: Arc<AtomicBool>) -> (InputHost, InputReceiver) {
 }
 
 impl InputHost {
-    /// Attach to the owned, non-activating viewport popup on its creating thread.
+    /// Attach to a standalone window or an owned non-activating viewport popup on its creating thread.
     pub fn attach(self, window: RawWindowHandle) -> Result<()> {
         window::attach(window, self.0)
     }
@@ -106,6 +109,15 @@ impl InputReceiver {
         };
         self.mixer.submit(self.frame.drain(..), pad, dt, emit);
         Ok(())
+    }
+
+    /// Whether the foreground viewport currently owns input, and the last
+    /// connected XInput slot if known. Reading telemetry never polls a device.
+    pub fn device_status(&self) -> (bool, Option<u32>) {
+        (
+            self.shared.session.lock().inbox.enabled,
+            self.controller.active_slot(),
+        )
     }
 
     /// Drive low/high-frequency motors in 0..=1. A zero duration stops both motors.

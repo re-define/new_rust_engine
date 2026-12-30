@@ -57,11 +57,7 @@ impl Cut {
         self.slots[id as usize] != NONE
     }
     fn uncovered(&self, page: &StaticPage) -> bool {
-        if page.is_aggregate() {
-            page.sources.iter().all(|&id| self.owner(id) == NONE)
-        } else {
-            self.owner(page.id) == NONE
-        }
+        page.source_ids().iter().all(|&id| self.owner(id) == NONE)
     }
     fn owner(&self, leaf: u32) -> u32 {
         if self.contains(leaf) {

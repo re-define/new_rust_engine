@@ -4,10 +4,10 @@ mod queues;
 mod report;
 mod stats;
 
-use crate::camera::{jitter, make_camera, prime_view, scene_view};
 use crate::{gpu_report, memory_report, stream_report};
 use anyhow::Result;
 use engine_render_api::GeometryTuning;
+use engine_runtime::camera::{jitter, make_camera, prime_view, scene_view};
 use engine_runtime::{
     EngineRuntime, FrameInput, GpuProfileMode, Trace,
     scene::{SceneClock, ScenePackage},

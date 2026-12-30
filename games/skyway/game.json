@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "id": "skyway",
+  "title": "Skyway Relay",
+  "logic": "relay-v1",
+  "entry": "route/scene.json",
+  "assets": [
+    "afterlight/dispatch.glb",
+    "afterlight/dispatch/bank.json",
+    "afterlight/dispatch/character-profile.json",
+    "afterlight/dispatch/poses.bin"
+  ],
+  "actions": {
+    "forward": ["w", "stick_up"],
+    "back": ["s", "stick_down"],
+    "left": ["a", "stick_left"],
+    "right": ["d", "stick_right"],
+    "jump": ["space", "pad_a"],
+    "pause": ["p", "pad_start"],
+    "restart": ["ctrl", "pad_b"],
+    "home": ["q", "n", "pad_back"],
+    "quit": ["e", "f", "pad_y"]
+  },
+  "runtime": { "width": 1280, "height": 720, "profile": "hybrid", "look_scale": 0.004 },
+  "export": { "package": "player-skyway", "target": "windows-x86_64", "executable": "SkywayRelay.exe" }
+}

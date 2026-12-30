@@ -1,0 +1,336 @@
+use super::*;
+use engine_sim::{
+    FrameInput, HudFrame, InputEvent, SceneControls, SimConfig, SimRuntime, SimStepOptions,
+    authoring::MoverComponent,
+    game::{ActionMap, GameFlow, GameInput},
+    input_keys::*,
+};
+use glam::DVec3;
+
+fn tap(code: u32) -> [InputEvent; 2] {
+    [true, false].map(|pressed| InputEvent::KeyState { code, pressed })
+}
+
+struct Game {
+    sim: SimRuntime,
+    clock: SceneClock,
+    scene: engine_sim::ScenePackage<SceneClock>,
+    hz: u32,
+    _files: tempfile::TempDir,
+}
+
+impl Game {
+    fn load(hz: u32) -> Result<Self> {
+        let files = tempfile::tempdir()?;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../game.json"))?;
+        let actions: ActionMap = serde_json::from_value(manifest["actions"].clone())?;
+        let input = GameInput::new::<Skyway>(
+            &actions,
+            manifest["runtime"]["look_scale"].as_f64().unwrap() as f32,
+        )?;
+        let mut registry = SceneRegistry::default();
+        Skyway::register(&mut registry)?;
+        // Detached projects can keep their declared assets with game.json.
+        let assets = if root.join("assets").is_dir() {
+            root.join("assets")
+        } else {
+            root.join("../../assets")
+        };
+        let package = registry.open(root.join(manifest["entry"].as_str().unwrap()))?;
+        let cooked = files.path().join("cooked");
+        {
+            let (scene, _) = package.build_cpu(&assets, 0, None)?;
+            let count = package.cook_cells(&scene.world, &scene.assets, &cooked, 0)?;
+            assert!(count >= 9 && cooked.join("static.rpack").is_file());
+        }
+        let package = registry.open(cooked)?;
+        let mut sim = SimRuntime::new(SimConfig {
+            worker_threads: 3,
+            streaming: package.streaming_config(),
+            simulation: package.simulation_config(),
+            ..Default::default()
+        })?;
+        let io = sim.io.clone();
+        let clock = package.load_into(&mut sim, &io, &assets, 0, None)?;
+        sim.world.insert_resource(input);
+        Ok(Self {
+            sim,
+            clock,
+            scene: package,
+            hz,
+            _files: files,
+        })
+    }
+
+    fn tick(&mut self, events: impl IntoIterator<Item = InputEvent>) -> Result<serde_json::Value> {
+        let world = &mut self.sim.world;
+        world.resource_mut::<GameInput>().unwrap().update(events);
+        let paused = world.resource::<GameFlow>().unwrap().paused;
+        let input = if paused {
+            FrameInput::interactive(1. / f64::from(self.hz), 0.)
+        } else {
+            FrameInput::offline(self.hz)?
+        };
+        let sky = self.clock.publish_daylight(world, None, true, input);
+        let view = world.resource::<SceneControls>().unwrap().view;
+        let camera = engine_sim::camera::make_camera(
+            self.scene.camera(),
+            view,
+            [960, 540],
+            [960, 540],
+            &sky,
+            [0.; 2],
+        );
+        let frame = self.sim.step_frame(
+            camera,
+            input,
+            SimStepOptions {
+                use_scene_camera: true,
+                ..Default::default()
+            },
+            |_, _| {},
+        )?;
+        // The rendering snapshot, frame reply and next clock plan must
+        // agree on cuts requested from inside LateTransform.
+        assert_eq!(frame.time.history_epoch, frame.snapshot.time.history_epoch);
+        assert_eq!(
+            frame.time.history_epoch,
+            self.sim.frame_time().history_epoch
+        );
+        let world = &mut self.sim.world;
+        world.advance_message_epoch();
+        assert_eq!(
+            frame.snapshot.camera.world_pos,
+            world.resource::<SceneControls>().unwrap().view.0
+        );
+        assert!(
+            !frame
+                .snapshot
+                .extensions
+                .get::<HudFrame>()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(frame.stream.committed_entities <= world.config().max_spawns_per_frame as u32);
+        let state = Skyway::inspect(world);
+        let cut = &frame.snapshot.scene.static_frame;
+        let actual = course::deck_mask(cut.pages.iter().flat_map(|p| cut.sources(p)));
+        assert_eq!(
+            state["visual_mask"], actual,
+            "reported and extracted deck selection differ"
+        );
+        if let Some(i) = state["support"].as_u64() {
+            assert_ne!(
+                actual & (1 << i),
+                0,
+                "missing deck in the render snapshot: {state}"
+            );
+        }
+        Ok(state)
+    }
+
+    fn ready(&mut self) -> Result<serde_json::Value> {
+        for _ in 0..90 {
+            let state = self.tick([])?;
+            if state["waiting"] == false {
+                assert_eq!(state["support"], 0, "{state}");
+                return Ok(state);
+            }
+        }
+        anyhow::bail!("start cell did not activate")
+    }
+
+    fn feet(&self) -> DVec3 {
+        let world = &self.sim.world;
+        let actor = world.resource::<SceneControls>().unwrap().actor;
+        world
+            .component::<MoverComponent>(actor)
+            .unwrap()
+            .state
+            .position
+    }
+}
+
+#[test]
+fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction() -> Result<()> {
+    let mut game = Game::load(30)?;
+    let mut state = game.ready()?;
+    let player = state["player"].clone();
+    let orbit = game.tick([InputEvent::MouseDelta { dx: 392.7, dy: 0. }])?;
+    assert_eq!(orbit["blocked"], true, "{orbit}");
+    assert!(orbit["arm"].as_f64().unwrap() < 3.);
+    game.tick([InputEvent::MouseDelta { dx: -392.7, dy: 0. }])?;
+    game.tick(tap(KEY_PAUSE))?;
+    let frozen = game.feet();
+    let forward = InputEvent::Axes {
+        movement: [0., 1.],
+        lift: 0.,
+    };
+    game.tick([forward])?;
+    game.tick(tap(KEY_SPACE))?;
+    assert_eq!(game.feet(), frozen);
+    game.tick(tap(KEY_PAUSE))?;
+    let mut evicted = false;
+    let mut returned = false;
+    let mut recovered = false;
+    let mut visited = std::collections::BTreeSet::new();
+    let mut samples = std::collections::BTreeSet::new();
+    let mut jump_at = 15.5;
+    let mut returning = false;
+    for _ in 0..2400 {
+        let progress = state["meters"].as_f64().unwrap();
+        // Intentionally miss the second gap, respawn on the previous deck,
+        // and finish via the same input path with no world mutation.
+        let first_miss = jump_at == 39.5 && !recovered;
+        let mut events = vec![];
+        if progress >= jump_at && !first_miss {
+            events.extend(tap(KEY_SPACE));
+            jump_at += 24.;
+        }
+        state = game.tick(events)?;
+        assert_eq!(player, state["player"]);
+        assert_eq!(state["active"], true, "{state}");
+        let cell = state["chunk"][2].as_i64().unwrap();
+        visited.insert(cell);
+        samples.insert(state["sample"].as_u64().unwrap());
+        if state["grounded"] == true && state["waiting"] == false && state["support"].is_null() {
+            // The capsule can touch a lip even when the center ray is over a gap.
+            let gap = (game.feet().z + 12.).rem_euclid(24.);
+            assert!(!(1.5..22.5).contains(&gap), "missing floor {state}");
+        }
+        if state["falls"] == 1 && !recovered {
+            assert_eq!(state["checkpoint"], 2, "{state}");
+            assert!(game.feet().distance(course::center(2)) < 0.5, "{state}");
+            assert!(game.sim.frame_time().resets_history(), "respawn history");
+            recovered = true;
+        }
+        assert!(state["falls"].as_u64().unwrap() <= 1, "{state}");
+        evicted |= state["start_residency"] == 0;
+        returned |= evicted && state["start_residency"] == 2 && state["support"] == 0;
+        if state["returning"] == true && !returning {
+            assert!(game.sim.frame_time().resets_history(), "turn history");
+            returning = true;
+            jump_at = 99.5;
+        }
+        if state["finished"] == true {
+            break;
+        }
+    }
+    assert!(recovered && returned && returning, "{state}");
+    assert!(
+        visited.len() >= 9 && samples.len() > 5,
+        "{visited:?} {samples:?}"
+    );
+    assert_eq!(state["finished"], true, "{state}");
+    assert_eq!(state["jumps"], 8);
+    assert!(state["landings"].as_u64().unwrap() >= 8);
+    game.tick([InputEvent::Reset])?;
+    let reset = game.tick(tap(KEY_CTRL))?;
+    assert!(game.sim.frame_time().resets_history(), "restart history");
+    assert_eq!(reset["finished"], false);
+    assert_eq!(reset["checkpoint"], 0);
+    assert_eq!(reset["player"], player);
+    assert!(game.feet().distance(course::center(0)) < 0.01);
+    Ok(())
+}
+
+#[test]
+fn rapid_reversals_and_restart_to_a_cold_cell_keep_the_player_and_controls_live() -> Result<()> {
+    let mut game = Game::load(144)?;
+    let mut state = game.ready()?;
+    let actor = state["player"].clone();
+    // Look down while leaving the first gate. The camera arm crosses its
+    // horizontal beam even though the player capsule fits below it.
+    game.tick([InputEvent::MouseDelta { dx: 0., dy: 180. }])?;
+    let (eye, target) = game.sim.world.resource::<SceneControls>().unwrap().view;
+    assert!(eye.y - target.y > 5., "failed to tilt: {eye} to {target}");
+    let mut retracted = false;
+    let mut direction = 1.;
+    let mut crosses = 0;
+    let mut previous = 0;
+    for _ in 0..1500 {
+        if game.feet().z < -0.95 {
+            direction = -1.;
+        }
+        if game.feet().z > 0.95 {
+            direction = 1.;
+        }
+        state = game.tick([InputEvent::Axes {
+            movement: [0., direction],
+            lift: 0.,
+        }])?;
+        if crosses == 0 && state["blocked"] == true {
+            retracted = true;
+            assert!(state["arm"].as_f64().unwrap() < 4.4, "{state}");
+        }
+        let chunk = state["chunk"][2].as_i64().unwrap();
+        if previous != chunk {
+            crosses += 1;
+            previous = chunk;
+        }
+        assert_eq!(state["player"], actor);
+        assert_eq!(state["active"], true);
+        assert_eq!(state["falls"], 0);
+        if crosses == 12 {
+            break;
+        }
+    }
+    assert_eq!(crosses, 12, "{state}");
+    assert!(retracted, "camera clipped the overhead gate");
+    assert_eq!(state["blocked"], false);
+    assert!(state["arm"].as_f64().unwrap() > 5.);
+    // A short tap between simulation ticks must survive to exactly one fixed step.
+    game.tick([InputEvent::Reset])?;
+    for _ in 0..40 {
+        game.tick([])?;
+    }
+    game.tick(tap(KEY_SPACE))?;
+    for _ in 0..145 {
+        state = game.tick([])?;
+    }
+    assert_eq!(state["jumps"], 1, "{state}");
+    assert_eq!(state["landings"], 1, "{state}");
+    // Go far enough to evict the start. A restart must wait for real
+    // collider publication and then accept input without rebuilding the actor.
+    let mut gap = 15.5;
+    game.tick([InputEvent::KeyState {
+        code: KEY_W,
+        pressed: true,
+    }])?;
+    for _ in 0..1600 {
+        let jump = state["meters"].as_f64().unwrap() >= gap;
+        if jump {
+            gap += 24.;
+        }
+        state = game.tick(jump.then(|| tap(KEY_SPACE)).into_iter().flatten())?;
+        if state["start_residency"] == 0 {
+            break;
+        }
+    }
+    assert_eq!(state["start_residency"], 0, "{state}");
+    assert_eq!(state["falls"], 0);
+    state = game.tick([InputEvent::Reset].into_iter().chain(tap(KEY_CTRL)))?;
+    assert!(game.sim.frame_time().resets_history());
+    for _ in 0..240 {
+        assert_eq!(state["player"], actor);
+        assert!(game.feet().distance(course::center(0)) < 0.04, "{state}");
+        if state["waiting"] == false && state["support"] == 0 && state["active"] == true {
+            break;
+        }
+        state = game.tick([])?;
+    }
+    assert_eq!(state["waiting"], false, "{state}");
+    assert_eq!(state["support"], 0);
+    assert_eq!(state["restarts"], 1);
+    game.tick([InputEvent::KeyState {
+        code: KEY_W,
+        pressed: true,
+    }])?;
+    for _ in 0..60 {
+        state = game.tick([])?;
+    }
+    assert!(state["meters"].as_f64().unwrap() > 1., "{state}");
+    assert_eq!(state["falls"], 0);
+    Ok(())
+}

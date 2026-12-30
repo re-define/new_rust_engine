@@ -1,12 +1,12 @@
 //! Shared camera projection, TAA jitter, and initial streaming priming helpers
-//! used by both headless harness runners and interactive Studio.
+//! used by interactive games, Studio and headless harness runners.
 
-use engine_render_api::CameraSnapshot;
-use engine_runtime::{
-    EngineRuntime,
+use crate::{
+    SimRuntime,
     camera::CameraPath,
     scene::{CelestialFrame, SceneClock, ScenePackage},
 };
+use engine_render_api::CameraSnapshot;
 use glam::DVec3;
 
 fn aspect([width, height]: [u32; 2]) -> f32 {
@@ -17,12 +17,12 @@ fn aspect([width, height]: [u32; 2]) -> f32 {
 /// (falling back to the manifest tour track when no `SceneControls` follow camera is active).
 pub fn scene_view(
     scene: &ScenePackage<SceneClock>,
-    engine: &EngineRuntime,
+    engine: &SimRuntime,
     progress: f32,
 ) -> (DVec3, DVec3) {
     engine
         .world
-        .resource::<engine_runtime::SceneControls>()
+        .resource::<crate::SceneControls>()
         .map_or_else(|| scene.sample_camera(progress), |c| c.view)
 }
 

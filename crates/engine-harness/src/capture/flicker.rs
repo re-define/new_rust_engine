@@ -1,8 +1,8 @@
 //! Both the diagnostic command and the regression gate run this exact sequence.
 //! Authored shots advance simulation before the four controls at the first view.
 use super::audit::{Audit, Flicker, FrameStats};
-use crate::camera::{jitter, make_camera, prime_view};
 use anyhow::{Context, Result, ensure};
+use engine_runtime::camera::{jitter, make_camera, prime_view};
 use engine_runtime::{
     EngineRuntime, FrameInput,
     scene::{SceneClock, ScenePackage},

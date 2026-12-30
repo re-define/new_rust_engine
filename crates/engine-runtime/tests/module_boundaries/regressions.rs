@@ -41,7 +41,7 @@ fn native_input_rejects_renamed_weak_forwards_and_local_aliases() {
         .insert("interactive".into(), vec!["pad?/devices".into()]);
     expect_error(
         &violations(&graph),
-        "engine-input/native requires an optional Studio dependency: engine-runtime -> engine-input as pad [cfg(windows)] (optional)",
+        "engine-input/native requires Studio/ui or Windows engine-player: engine-runtime -> engine-input as pad [cfg(windows)] (optional)",
     );
 }
 
@@ -64,7 +64,7 @@ fn native_audio_rejects_simulation_features_and_direct_decoder_imports() {
     );
     expect_error(
         &errors,
-        "engine-audio/native requires an optional Studio dependency: engine-sim -> engine-audio",
+        "engine-audio/native requires Studio/ui or Windows engine-player: engine-sim -> engine-audio",
     );
     expect_error(
         &errors,
@@ -180,4 +180,41 @@ fn multiline_device_access_is_detected_without_matching_doc_comments() {
     let source = compact_source(text);
     assert!(source.contains(".gpu_scene.shared.device"));
     assert!(!source.contains("VulkanDevice"));
+}
+
+#[test]
+fn games_keep_gameplay_on_cpu_and_the_executable_free_of_editor_and_video() {
+    let mut graph = WORKSPACE.clone();
+    let game = graph
+        .keys()
+        .find(|name| name.starts_with("game-"))
+        .unwrap()
+        .clone();
+    let player = graph
+        .keys()
+        .find(|name| name.starts_with("player-"))
+        .unwrap()
+        .clone();
+    add_edge(&mut graph, &game, "engine-runtime").rename = Some("rt".into());
+    add_edge(&mut graph, &game, "windows-sys");
+    add_edge(&mut graph, &player, "engine-world");
+    add_edge(&mut graph, "engine-player", "engine-harness");
+    add_edge(&mut graph, "engine-player", "engine-input")
+        .features
+        .push("native".into());
+    let errors = violations(&graph);
+    expect_error(
+        &errors,
+        &format!("forbidden dependency path: {game} -> engine-runtime as rt"),
+    );
+    expect_error(&errors, "game logic registers CPU scenes");
+    expect_error(&errors, "a game binary links only the project");
+    expect_error(
+        &errors,
+        "forbidden dependency path: engine-player -> engine-harness",
+    );
+    expect_error(
+        &errors,
+        "native requires Studio/ui or Windows engine-player: engine-player -> engine-input",
+    );
 }

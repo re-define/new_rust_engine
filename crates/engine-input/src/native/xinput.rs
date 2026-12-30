@@ -2,7 +2,6 @@
 use crate::{
     gamepad::{Pad, lift, stick},
     input_keys::*,
-    state::CYCLE_VIEW,
 };
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
@@ -14,13 +13,20 @@ use windows_sys::Win32::{
 fn sample(raw: XINPUT_GAMEPAD) -> Pad {
     let mut keys = 0;
     for (button, code) in [
-        (XINPUT_GAMEPAD_A, KEY_SPACE),
-        (XINPUT_GAMEPAD_B, KEY_CTRL),
-        (XINPUT_GAMEPAD_LEFT_SHOULDER, KEY_SHIFT),
-        (XINPUT_GAMEPAD_Y, KEY_TOGGLE_TOUR),
-        (XINPUT_GAMEPAD_START, KEY_PAUSE),
-        (XINPUT_GAMEPAD_BACK, KEY_STEP),
-        (XINPUT_GAMEPAD_X, CYCLE_VIEW),
+        (XINPUT_GAMEPAD_A, PAD_A),
+        (XINPUT_GAMEPAD_B, PAD_B),
+        (XINPUT_GAMEPAD_X, PAD_X),
+        (XINPUT_GAMEPAD_Y, PAD_Y),
+        (XINPUT_GAMEPAD_START, PAD_START),
+        (XINPUT_GAMEPAD_BACK, PAD_BACK),
+        (XINPUT_GAMEPAD_LEFT_SHOULDER, PAD_LB),
+        (XINPUT_GAMEPAD_RIGHT_SHOULDER, PAD_RB),
+        (XINPUT_GAMEPAD_LEFT_THUMB, PAD_LS),
+        (XINPUT_GAMEPAD_RIGHT_THUMB, PAD_RS),
+        (XINPUT_GAMEPAD_DPAD_UP, PAD_UP),
+        (XINPUT_GAMEPAD_DPAD_DOWN, PAD_DOWN),
+        (XINPUT_GAMEPAD_DPAD_LEFT, PAD_LEFT),
+        (XINPUT_GAMEPAD_DPAD_RIGHT, PAD_RIGHT),
     ] {
         if raw.wButtons & button != 0 {
             keys |= 1 << code;
@@ -109,6 +115,10 @@ impl<D: Driver> Controller<D> {
         }
         self.probe_at = now + Duration::from_millis(750);
         Ok(Pad::default())
+    }
+
+    pub(super) fn active_slot(&self) -> Option<u32> {
+        self.slot
     }
 
     pub fn poll(&mut self, now: Instant) -> Result<Pad> {
@@ -256,7 +266,7 @@ mod tests {
         };
         controller.driver.pads[3] = Some(pressed);
         let frame = controller.poll(now)?;
-        assert_eq!(frame.keys, (1 << KEY_SPACE) | (1 << KEY_TOGGLE_TOUR));
+        assert_eq!(frame.keys, (1 << PAD_A) | (1 << PAD_Y));
         controller.driver.pads[3] = None;
         let neutral = controller.poll(now)?;
         assert_eq!(neutral.keys, 0);

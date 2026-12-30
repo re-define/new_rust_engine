@@ -86,7 +86,9 @@ fn source_path(repo: &Workspace, package: Option<&Path>, code: &str) -> Result<(
     }
     let root = Path::new("");
     let (base, path) = match prefix.to_ascii_lowercase().as_str() {
-        "crates" | "apps" | "scenes" | "shaders" | "docs" | "scripts" | ".github" => (root, code),
+        "crates" | "apps" | "scenes" | "games" | "shaders" | "docs" | "scripts" | ".github" => {
+            (root, code)
+        }
         "assets" if code.ends_with(".json") => (root, code),
         "src" | "tests" if !tail.is_empty() => {
             let Some(dir) = package else { return Ok(()) };
@@ -244,6 +246,7 @@ fn markdown_checks_local_links_images_and_case_but_skips_examples() {
         "![x](missing.png)",
         "[x](../../outside.md)",
         "`shaders/missing.slang`",
+        "`games/missing/game.json`",
     ] {
         assert_eq!(check(repo, doc, bad).len(), 1, "missed {bad}");
     }

@@ -1,16 +1,14 @@
 //! Integrated Vulkan/GPU regression test suite (detached from `citadel-studio` & `gpui`).
 
-pub(crate) use engine_harness::camera;
-
 mod gpu_suite {
     pub(crate) mod packages;
 
     pub(crate) use anyhow::Result;
-    pub(crate) use engine_harness::camera::{jitter, make_camera};
     pub(crate) use engine_harness::capture::{
         MAX_WARMUP, QUIET, oscillation, settle_view, settled,
     };
     pub(crate) use engine_runtime::FrameInput;
+    pub(crate) use engine_runtime::camera::{jitter, make_camera, prime_view};
     pub(crate) use packages::StudioScene;
 
     /// Keep simulation and skinning probes independent of the active art package.

@@ -16,7 +16,7 @@ use std::{
 mod streaming;
 #[cfg(test)]
 mod tests;
-pub use streaming::prepare;
+pub use streaming::{prepare, prepare_for_bake};
 const MAGIC: [u8; 8] = *b"NREHLOD\0";
 const VERSION: u32 = 5;
 const HEADER: u64 = 24;

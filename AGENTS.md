@@ -29,6 +29,7 @@ description: NewRustEngine 的人工工程判断、扩展入口、迁移、测�
 | 实体分类、玩法语义、材质分桶 | `TagRegistry`、`GameplayTagRegistry`、`MaterialPassRegistry` |
 | 场景或插件提供新帧数据 | `WorldExtractor` → `SnapshotExtensions`（缓存归 `engine-sim`，快照归 `engine-render-api`，静态页归 `engine-assets::static_page`） |
 | 新渲染阶段或外部重构 | `RenderSystem` + `BlackboardSlot`；外部重构接入 `ReconstructionProvider` 并明确回退与退役责任 |
+| 独立游戏与发布 | [GameProject](docs/game-projects.md) 注册场景和系统，项目库拥有玩法。`engine-player` 只装配窗口、设备、时钟与发布目录，发布包入口不写样例分支 |
 | 场景 HUD 与视口输入 | 提取器按序组合 `HudFrame` 由 `render-post` 叠加；主视口输入/振动归 `engine-input`，GPUI 管控制台与面板 |
 | 工作台与插件 | `EnginePlugin`、`UiCommandRegistry`、`TelemetrySections`、`StudioPanel`（默认只开画面与控制台，资产预览只动预览相机） |
 
@@ -56,6 +57,7 @@ Windows 上统一用 PowerShell 7 调用 [check.ps1](scripts/check.ps1)（如 `p
 
 | 改动范围 | 追加验证与通过条件 |
 | --- | --- |
+| 项目、游戏宿主、资产闭包和导出 | 在仓库外的新目录发布 Release，从该目录执行 `--verify` 和[窗口路线](docs/game-validation.md)。核对脱离开发路径、缺失和改写拒绝、缓存分离、重访与退出。分别记录逻辑回放和真实设备输入 |
 | 宿主、窗口、输入 | 覆盖失焦、控制台切换、场景热切/重载与手柄断连；区分模拟事件、真实窗口与物理手柄。 |
 | ECS、区块、流送 | 对照全量查询实体/顺序/结果，查预算、卸载、收敛、重访与取消；用 `partition_bench` 分开报告收敛/P95/卸载/查询，不把局部加速换算为整帧收益。 |
 | RHI、RDG、GPUScene、流送或着色器 | 核对 `live = 0`、`faults = 0`，正常负载 `overflow = 0`、`overflow_frames = 0`、实例丢弃为 0；超限实验另验隔离、重试与恢复。 |

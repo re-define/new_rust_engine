@@ -157,6 +157,16 @@ pub struct StaticPage {
 }
 
 impl StaticPage {
+    /// Leaves represented by this page in its immutable static directory.
+    /// An original covers itself, an aggregate covers each source once.
+    pub fn source_ids(&self) -> &[u32] {
+        if self.is_aggregate() {
+            &self.sources
+        } else {
+            std::slice::from_ref(&self.id)
+        }
+    }
+
     pub fn is_aggregate(&self) -> bool {
         !self.sources.is_empty()
     }
@@ -237,11 +247,7 @@ impl StaticFrame {
     /// Iterate just one side of each cut. Prewarm pages only prepare mesh
     /// templates and the optional screen-door overlap never enters the TLAS.
     pub fn sources<'a>(&'a self, page: &'a StaticPage) -> impl Iterator<Item = &'a StaticPage> {
-        let ids = if page.is_aggregate() {
-            page.sources.as_ref()
-        } else {
-            std::slice::from_ref(&page.id)
-        };
+        let ids = page.source_ids();
         ids.iter().map(|&id| self.directory[id as usize].as_ref())
     }
 }

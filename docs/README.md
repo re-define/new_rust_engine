@@ -1,6 +1,13 @@
 # NewRustEngine 维护手册
 
-工作区含 **37 个 Crate** 和 **187 个 Slang 源文件**。Slang 统计包含公共头与契约测试，编译目标另按各包构建脚本登记。
+工作区含 **40 个 Crate** 和 **187 个 Slang 源文件**。Slang 统计包含公共头与契约测试，编译目标另按各包构建脚本登记。
+
+## 先选工作流程
+
+1. **开发和发布**　从[创建游戏项目](game-projects.md)开始，查[玩法示例](modules/game-skyway.md)和[可执行入口](modules/player-skyway.md)。场景检查和导入使用 [Studio](modules/citadel-studio.md)。
+2. **理解架构**　沿[单帧交接](architecture.md)追踪输入到画面，按[接口契约](contracts-and-interfaces.md)确认谁能写数据，按[数据布局](data-structures-and-abi.md)维护格式版本。
+3. **修改模块**　在下面的目录查入口，用[模块审查表](module-review.md)选回归，用[文档规范](writing-guide.md)维护本批改动。
+4. **验证和运维**　先查[游戏验收与缺口](game-validation.md)、[引擎实测](validation.md)和[架构风险](architecture-audit.md)。构建环境、检查、报告与缓存维护见[本地自动化](automation.md)。
 
 ## 按改动查入口
 
@@ -14,7 +21,7 @@
 | 排查画质或性能回归 | [评测工具](modules/engine-harness.md) · [验收数据](validation.md) | [真机夹具](modules/engine-gpu-tests.md) · [自动化](automation.md) |
 | 拆包、重构或交接维护 | [架构与线程](architecture.md) · [跨包契约](contracts-and-interfaces.md) | [逐包审查](module-review.md) · [架构审计](architecture-audit.md) |
 
-[文档规范](writing-guide.md)给出手册结构、信息归属和示例维护方法。[工程约定](../AGENTS.md)说明基线、测试、提交与交付要求。在仓库根目录执行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts` 可复查索引、分层、源码引用和全部手册。
+[工程约定](../AGENTS.md)说明基线、测试、提交与交付要求。在仓库根目录执行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts` 可复查索引、分层、源码引用和全部手册。
 
 ## 六层模块目录
 
@@ -62,7 +69,7 @@
 | [`modules/render-post.md`](modules/render-post.md) | 重构引导、64 桶自动曝光、六层 Bloom、GCS TAA、ACES 色调映射、调试视图与最终 `HudComposite` 合成 |
 | [`modules/render-ngx.md`](modules/render-ngx.md) | NVIDIA NGX C++17 原生 FFI 桥接（DLAA / DLSS-SR / DLSS-RR Preset E），支持启动前 Vulkan 扩展注入与无 SDK 自动回退原生 TAA |
 
-### Layer 4 — 纯 CPU 仿真、运行时组装与工具链层（6 Crates）
+### Layer 4 — 纯 CPU 仿真、运行时组装与工具链层（7 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
 | [`modules/engine-sim.md`](modules/engine-sim.md) | 纯 CPU 仿真与提取运行时：`SimRuntime`、`ExtractionCache`/`RenderWorld`、`SceneHost`/`SceneBuilder`/`CpuSceneContext`、`WorldSystemGraph`、`WorldExtractor` 与 `HiGenRuntime` |
@@ -70,11 +77,14 @@
 | [`modules/engine-harness.md`](modules/engine-harness.md) | 无头基准遥测、`.ndag` 流式误差审计、固定路线画质与队列门禁、交互式甘特 `systems.html` 与 22 Mbps OpenH264 MP4 录制 |
 | [`modules/engine-runtime.md`](modules/engine-runtime.md) | 四线程 GPU 总装运行时（`SimRuntime` + `RenderThread` + `StudioState`）、全生命周期 `EnginePlugin` 与边界/文档/卫生契约测试 |
 | [`modules/engine-ui.md`](modules/engine-ui.md) | 纯遥测驱动的 GPUI 桌面工作台：默认视口 + 控制台、按命令订阅的 6 项面板、独立资产预览窗口与有序停机 |
+| [`modules/engine-player.md`](modules/engine-player.md) | 读取游戏清单、解析资源闭包、导出 Windows x64 目录，驱动独立窗口、时钟、输入、音频和帧报告 |
 | [`modules/engine-gpu-tests.md`](modules/engine-gpu-tests.md) | 开发依赖隔离的真机 GPU 回归套件，覆盖物理光学、日照阴影开关对照、几何/流送、HUD、显存与可选 NGX |
 
-### Layer 5 — 场景包与宿主应用层（3 Crates）
+### Layer 5 — 场景包与宿主应用层（5 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
 | [`modules/scene-afterlight.md`](modules/scene-afterlight.md) | 赛博朋克海滨都市（投影店招灯带、320 辆 `NaniteAssembly` IDM 车流 + 260 名 UAF 避障行人）与 12 秒四幕 Niagara 武术对决舞台 |
 | [`modules/scene-meadow.md`](modules/scene-meadow.md) | 18 秒夏秋冬三季流转、外包球面法线传递落叶、草丛风浪踩踏恢复与 `3.125 cm/texel` RVT + Nanite 曲面细分 3D 雪地足迹 |
-| [`modules/citadel-studio.md`](modules/citadel-studio.md) | 唯一下游可执行程序与 11 模式 CLI 入口（交互 Studio、离线烘焙、`.wcell` 打包、基准/画质门禁、系统图导出、静帧、闪烁审计与离线录屏） |
+| [`modules/citadel-studio.md`](modules/citadel-studio.md) | 工作台与 11 模式 CLI 入口（交互 Studio、离线烘焙、`.wcell` 打包、基准/画质门禁、系统图导出、静帧、闪烁审计与离线录屏） |
+| [`modules/game-skyway.md`](modules/game-skyway.md) | 第三人称平台跳跃项目的关卡、角色、玩法系统、HUD 和跨区折返验收 |
+| [`modules/player-skyway.md`](modules/player-skyway.md) | 将游戏逻辑静态链接到独立宿主的可执行入口 |

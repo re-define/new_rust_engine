@@ -10,7 +10,10 @@ use std::{
 pub struct InputHost;
 pub struct InputReceiver;
 
-pub fn channel(_console_focus: Arc<AtomicBool>) -> (InputHost, InputReceiver) {
+pub fn channel(
+    _console_focus: Arc<AtomicBool>,
+    _layout: crate::ButtonLayout,
+) -> (InputHost, InputReceiver) {
     (InputHost, InputReceiver)
 }
 
@@ -27,6 +30,10 @@ impl InputReceiver {
 
     pub fn drain(&mut self, _dt: f32, _emit: impl FnMut(InputEvent)) -> Result<()> {
         Ok(())
+    }
+
+    pub fn device_status(&self) -> (bool, Option<u32>) {
+        (false, None)
     }
 
     pub fn rumble(&mut self, _low: f32, _high: f32, _duration: Duration) -> Result<bool> {

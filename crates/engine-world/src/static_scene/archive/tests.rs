@@ -68,7 +68,19 @@ fn cold_aggregate_falls_back_without_a_gap_and_cancels_on_retreat() -> Result<()
     assert_eq!(archive.cold.len(), 1);
     let copy = dir.path().join("copy");
     assert!(cook(&w, &assets, &copy)?);
-    assert_eq!(std::fs::read(&path)?, std::fs::read(copy)?);
+    assert_eq!(std::fs::read(&path)?, std::fs::read(&copy)?);
+    // No active cut or view selection in an offline baker.
+    let mut offline = world()?;
+    let offline_assets = registry();
+    install(&mut offline, &offline_assets, &io, copy)?;
+    prepare_for_bake(&mut offline, &offline_assets)?;
+    let cut = view(&mut offline, -100.)?;
+    assert_eq!((cut.row_count, cut.fallback_pages), (1, 0));
+    assert!(
+        offline_assets
+            .get(AssetHandle::<MeshAsset>::new(cut.pages[0].mesh))
+            .is_some()
+    );
 
     let original = view(&mut w, -50.)?;
     assert!(original.prewarm.is_empty());
@@ -112,6 +124,7 @@ fn corrupt_directory_or_geometry_cannot_publish_and_changed_sources_rebuild() ->
     std::fs::write(&path, &bytes)?;
     install(&mut w, &assets, &io, path.clone())?;
     assert_eq!(view(&mut w, -200.)?.row_count, 6);
+    assert!(prepare_for_bake(&mut w, &assets).is_err());
     assert!(prepare(&mut w, &assets, 0, true).is_err());
     assert_eq!(view(&mut w, -200.)?.row_count, 6);
 

@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | 文档、依赖或目录 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts` | 查看包名、层级、链接和手册结构。改示例还需运行对应包测试 |
 | 流送与跨区 | `cargo test --locked -p engine-world -p engine-sim` | 核对取消、重访、顺序和容量，再按[实测方法](validation.md)运行两种基准 |
+| 独立游戏与发布 | `cargo test --locked -p engine-player -p game-skyway --lib` | 完成[发布](game-projects.md)后从游戏目录执行[窗口路线验收](game-validation.md)。工作区单测不包含此独立步骤 |
 | 场景音频 | `cargo test --locked -p engine-audio --features native` | 采样验证使用内存后端。真实设备用[播放探针](modules/engine-audio.md)单独验证 |
 | 图形与窗口 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu` | 读取每个场景的资源、队列、画质和窗口日志，缺设备时记录未覆盖项 |
 | 准备交付 | `pwsh -NoProfile -File scripts/check.ps1 -Suite All` | 确认真机套件实际运行，带 SDK 时加 `-Dlss` |

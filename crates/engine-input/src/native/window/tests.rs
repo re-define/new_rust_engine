@@ -5,7 +5,7 @@ use std::{num::NonZeroIsize, ptr::null_mut, sync::atomic::AtomicBool};
 
 #[test]
 fn debug_repeat_and_system_key_release_preserve_console_shortcuts() {
-    let mut inbox = Inbox::new();
+    let mut inbox = Inbox::new(crate::ButtonLayout::Viewport);
     inbox.set_enabled(true);
     for vk in [VK_OEM_3, VK_ESCAPE, VK_RETURN] {
         assert!(!key(&mut inbox, WM_KEYDOWN, vk, 0));
@@ -65,7 +65,10 @@ fn captured_coordinates_remain_signed_and_scale_with_dpi() {
 
 #[test]
 fn scene_reload_discards_keys_received_while_the_game_thread_is_blocked() -> Result<()> {
-    let (host, mut receiver) = channel(Arc::new(AtomicBool::new(false)));
+    let (host, mut receiver) = channel(
+        Arc::new(AtomicBool::new(false)),
+        crate::ButtonLayout::Viewport,
+    );
     let press = |vk| key(&mut host.0.update(Some(true)).inbox, WM_KEYDOWN, vk, 0);
     assert!(press(VK_W));
     receiver.reset()?;
@@ -90,7 +93,7 @@ fn scene_reload_discards_keys_received_while_the_game_thread_is_blocked() -> Res
 }
 
 #[test]
-fn destroying_hidden_popup_removes_both_hooks_and_releases_shared_state() -> Result<()> {
+fn owned_and_standalone_windows_release_hooks_and_route_keyboard_and_mouse() -> Result<()> {
     fn hidden(owner: HWND) -> HWND {
         // Built-in STATIC windows require no registered test class or visible desktop.
         let hwnd = unsafe {
@@ -118,10 +121,15 @@ fn destroying_hidden_popup_removes_both_hooks_and_releases_shared_state() -> Res
         NonZeroIsize::new(popup as isize).unwrap(),
     ));
     let console = Arc::new(AtomicBool::new(false));
-    let (host, mut receiver) = channel(Arc::clone(&console));
+    let (host, mut receiver) = channel(Arc::clone(&console), crate::ButtonLayout::Viewport);
     let weak = Arc::downgrade(&host.0);
     host.attach(raw)?;
-    assert!(channel(Arc::clone(&console)).0.attach(raw).is_err());
+    assert!(
+        channel(Arc::clone(&console), crate::ButtonLayout::Viewport)
+            .0
+            .attach(raw)
+            .is_err()
+    );
     // Hidden windows cannot have foreground focus. Exercise both real subclass
     // procedures without activating a test window or touching physical devices.
     assert!(receiver.shared.update(Some(true)).inbox.enabled);
@@ -169,8 +177,49 @@ fn destroying_hidden_popup_removes_both_hooks_and_releases_shared_state() -> Res
     unsafe {
         assert_ne!(DestroyWindow(popup), 0);
         assert_eq!(RemoveWindowSubclass(owner, Some(subclass), SUBCLASS_ID), 0);
+    }
+    assert!(weak.upgrade().is_none());
+    let standalone = RawWindowHandle::Win32(Win32WindowHandle::new(
+        NonZeroIsize::new(owner as isize).unwrap(),
+    ));
+    let (host, mut receiver) = channel(Arc::clone(&console), crate::ButtonLayout::Game);
+    let weak = Arc::downgrade(&host.0);
+    host.attach(standalone)?;
+    assert!(
+        channel(console, crate::ButtonLayout::Game)
+            .0
+            .attach(standalone)
+            .is_err()
+    );
+    assert!(receiver.shared.update(Some(true)).inbox.enabled);
+    events.clear();
+    unsafe {
+        SendMessageW(owner, WM_KEYDOWN, VK_SPACE as usize, 0);
+        SendMessageW(owner, WM_MOUSEWHEEL, 120 << 16, 0);
+        SendMessageW(owner, WM_KEYUP, VK_SPACE as usize, 0);
+    }
+    receiver.shared.update(None).inbox.take(&mut events);
+    assert_eq!(
+        events,
+        [
+            InputEvent::KeyState {
+                code: KEY_SPACE,
+                pressed: true
+            },
+            InputEvent::Scroll { delta: 1. },
+            InputEvent::KeyState {
+                code: KEY_SPACE,
+                pressed: false
+            },
+        ]
+    );
+    unsafe {
         assert_ne!(DestroyWindow(owner), 0);
     }
+    events.clear();
+    receiver.drain(0., |event| events.push(event))?;
+    assert_eq!(events, [InputEvent::Reset]);
+    drop(receiver);
     assert!(weak.upgrade().is_none());
     Ok(())
 }

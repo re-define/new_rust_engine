@@ -3,7 +3,6 @@
 //! decoupled from interactive Studio UI (`engine-ui` / `gpui`).
 
 pub mod benchmark;
-pub mod camera;
 pub mod capture;
 pub mod gpu_report;
 pub mod graphs;

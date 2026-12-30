@@ -1,0 +1,356 @@
+use crate::course::{self, LAST, TILE};
+use engine_physics::PhysicsSceneQuery;
+use engine_sim::{
+    InputEvent, SceneBuilder, SceneControls, SceneQueries,
+    authoring::*,
+    game::{GameFlow, GameInput},
+};
+use engine_world::{Commands, MessageCursor, NameComponent, SystemContext};
+use glam::{DVec3, IVec3, Vec2, Vec3};
+use std::f32::consts::PI;
+
+struct Platform(i32);
+struct Checkpoint;
+struct Touch(i32);
+
+/// The orbit belongs to this actor. Only the scheduled input system writes
+/// intent. Migration therefore requires no global registry or handle fixups.
+struct Player {
+    yaw: f32,
+    pitch: f32,
+    arm: f32,
+    distance: f32,
+    blocked: bool,
+}
+
+impl Player {
+    fn new(returning: bool) -> Self {
+        Self {
+            yaw: if returning { PI } else { 0. },
+            pitch: 0.42,
+            arm: 5.7,
+            distance: 5.7,
+            blocked: false,
+        }
+    }
+    fn forward(&self) -> Vec3 {
+        Vec3::new(self.yaw.sin(), 0., -self.yaw.cos())
+    }
+}
+
+pub(super) struct Run {
+    actor: EntityId,
+    pub(super) checkpoint: i32,
+    pub(super) returning: bool,
+    pub(super) finished: bool,
+    pub(super) paused: bool,
+    pub(super) waiting: bool,
+    pub(super) falls: u32,
+    pub(super) meters: f32,
+    pub(super) elapsed: f64,
+    jumps: u32,
+    landings: u32,
+    restart_count: u32,
+}
+
+impl Run {
+    fn new(actor: EntityId) -> Self {
+        Self {
+            actor,
+            checkpoint: 0,
+            returning: false,
+            finished: false,
+            paused: false,
+            waiting: true,
+            falls: 0,
+            meters: 0.,
+            elapsed: 0.,
+            jumps: 0,
+            landings: 0,
+            restart_count: 0,
+        }
+    }
+    fn frozen(&self) -> bool {
+        self.paused || self.finished || self.waiting
+    }
+}
+
+pub fn register(builder: &mut SceneBuilder<'_>, actor: EntityId) {
+    builder.world().insert_component(actor, Player::new(false));
+    builder.world().insert_resource(Run::new(actor));
+    builder.world().insert_resource(GameFlow {
+        paused: true,
+        camera_cut: true,
+        exit: false,
+    });
+
+    let schedule = builder.systems();
+    let control = schedule.add(control);
+    schedule.set_name(control, "RunControl");
+    schedule.set_phase(control, Phase::PreStreaming);
+
+    // Cooked cell rows already carry names and physical proxies. Install
+    // transient gameplay components on publication, including new generations.
+    let mut last = 0;
+    let restore = schedule.add(move |world, _, commands| {
+        for (entity, name) in world.query_added::<NameComponent>(last) {
+            if let Some(n) = name.0.strip_prefix(course::DECK)
+                && let Ok(i @ 0..=LAST) = n.parse::<i32>()
+            {
+                commands.insert(entity, Platform(i));
+                if i % 2 == 0 {
+                    commands.insert(entity, Checkpoint);
+                }
+            }
+        }
+        last = world.change_tick();
+    });
+    schedule.set_name(restore, "BindStreamedPlatforms");
+    schedule.set_phase(restore, Phase::StreamingCommit);
+
+    let input = schedule.add(intent);
+    schedule.set_name(input, "MoveAndJump");
+    schedule.set_phase(input, Phase::PreMovement);
+    let contact = schedule.add(collision);
+    schedule.set_name(contact, "PlatformContact");
+    schedule.set_phase(contact, Phase::LateTransform);
+    let mut cursor = MessageCursor::default();
+    let score = schedule.add(move |world, _, _| advance(world, &mut cursor));
+    schedule.set_name(score, "CheckpointAndGoal");
+    schedule.set_phase(score, Phase::LateTransform);
+    schedule.after(score, contact);
+    let camera = schedule.add(camera);
+    schedule.set_name(camera, "FollowCamera");
+    schedule.set_phase(camera, Phase::LateTransform);
+    schedule.after(camera, score);
+}
+
+fn control(world: &mut World, _: SystemContext, _: &mut Commands) {
+    let input = world.resource::<GameInput>().expect("game input");
+    if input.pressed("quit")
+        && world
+            .resource::<Run>()
+            .is_some_and(|r| r.paused || r.finished)
+    {
+        world.resource_mut::<GameFlow>().unwrap().exit = true;
+        return;
+    }
+    let restart = input.pressed("restart");
+    let home = input.pressed("home");
+    let pause = input.pressed("pause");
+    let actor = world.resource::<Run>().unwrap().actor;
+    let fell = world
+        .component::<MoverComponent>(actor)
+        .unwrap()
+        .state
+        .position
+        .y
+        < -4.;
+    let run = world.resource_mut::<Run>().unwrap();
+    if pause && !run.finished {
+        run.paused = !run.paused;
+    }
+    if restart {
+        let next = run.restart_count + 1;
+        *run = Run::new(actor);
+        run.restart_count = next;
+    } else if (!home && !fell) || run.finished {
+        return;
+    } else if fell {
+        run.falls += 1;
+    }
+    run.waiting = true;
+    let feet = course::center(run.checkpoint);
+    let returning = run.returning;
+    world
+        .component_mut::<MoverComponent>(actor)
+        .unwrap()
+        .teleport(feet);
+    *world.component_mut::<Player>(actor).unwrap() = Player::new(returning);
+    world
+        .resource_mut::<SceneControls>()
+        .unwrap()
+        .event(InputEvent::Reset);
+    world.resource_mut::<GameFlow>().unwrap().camera_cut = true;
+}
+
+fn platform_below(world: &World, actor: EntityId, pos: DVec3) -> Option<EntityId> {
+    let queries = world.resource::<SceneQueries>()?;
+    let hit =
+        queries
+            .spatial
+            .view()
+            .raycast(pos + DVec3::Y * 0.4, Vec3::NEG_Y, 0.55, Some(actor))?;
+    hit.hit_entity
+        .filter(|&e| world.is_entity_activated(e) && world.has_component::<Platform>(e))
+}
+
+fn intent(world: &mut World, ctx: SystemContext, _: &mut Commands) {
+    let run = world.resource::<Run>().unwrap();
+    let actor = run.actor;
+    let mut motion = Vec2::ZERO;
+    let mut jump = false;
+    if run.waiting {
+        let spawn = course::center(run.checkpoint);
+        if platform_below(world, actor, spawn).is_some() {
+            world.resource_mut::<Run>().unwrap().waiting = false;
+        }
+    } else if !run.frozen() && ctx.dt() > 0. {
+        let input = world.resource::<GameInput>().unwrap();
+        let drag = input.look;
+        let wheel = input.wheel;
+        motion = Vec2::new(
+            input.value("right") - input.value("left"),
+            input.value("forward") - input.value("back"),
+        )
+        .clamp_length_max(1.);
+        jump = input.pressed("jump")
+            && world
+                .component::<MoverComponent>(actor)
+                .unwrap()
+                .state
+                .grounded;
+        let orbit = world.component_mut::<Player>(actor).unwrap();
+        orbit.yaw = (orbit.yaw + drag.x).rem_euclid(2. * PI);
+        orbit.pitch = (orbit.pitch + drag.y).clamp(-0.08, 1.10);
+        orbit.arm = (orbit.arm - wheel * 0.4).clamp(2.4, 8.);
+    }
+    let forward = world.component::<Player>(actor).unwrap().forward();
+    let controls = world.resource_mut::<SceneControls>().unwrap();
+    controls.input.forward = forward;
+    controls.input.movement = motion;
+    if jump {
+        controls.input.pulse(crate::runner::JUMP);
+    }
+}
+
+fn collision(world: &mut World, ctx: SystemContext, _: &mut Commands) {
+    let run = world.resource::<Run>().unwrap();
+    let actor = run.actor;
+    if run.frozen() || ctx.dt() <= 0. {
+        return;
+    }
+    let mover = world.component::<MoverComponent>(actor).unwrap();
+    let feet = mover.state.position;
+    let jumped = mover.events.jump != 0;
+    let landed = mover.events.landed;
+    let contact = mover
+        .state
+        .grounded
+        .then(|| {
+            mover
+                .state
+                .support
+                .or_else(|| platform_below(world, actor, feet))
+        })
+        .flatten();
+    let run = world.resource_mut::<Run>().unwrap();
+    run.elapsed += ctx.time.input.game_s();
+    run.jumps += u32::from(jumped);
+    run.landings += u32::from(landed);
+    let leg = TILE * f64::from(LAST);
+    let outbound = (course::center(0).z - feet.z).clamp(0., leg);
+    run.meters = if run.returning {
+        2. * leg - outbound
+    } else {
+        outbound
+    } as f32;
+    if let Some(id) = contact
+        && let Some(&Platform(index)) = world.component::<Platform>(id)
+        && world.has_component::<Checkpoint>(id)
+        && world.is_entity_activated(id)
+        && (feet.z - course::center(index).z).abs() < 1.3
+    {
+        world.send_message(Touch(index));
+    }
+}
+
+fn advance(world: &mut World, cursor: &mut MessageCursor<Touch>) {
+    let reached = world.read_messages(cursor).last().map(|v| v.0);
+    let run = world.resource_mut::<Run>().unwrap();
+    let mut turn = false;
+    if let Some(index) = reached {
+        if run.returning {
+            run.checkpoint = run.checkpoint.min(index);
+            if index == 0 {
+                run.finished = true;
+                run.meters = (2. * TILE * f64::from(LAST)) as f32;
+            }
+        } else {
+            run.checkpoint = run.checkpoint.max(index);
+            if index == LAST {
+                run.returning = true;
+                turn = true;
+            }
+        }
+    }
+    let paused = run.frozen();
+    let actor = run.actor;
+    if turn {
+        *world.component_mut::<Player>(actor).unwrap() = Player::new(true);
+    }
+    let flow = world.resource_mut::<GameFlow>().unwrap();
+    flow.camera_cut |= turn;
+    flow.paused = paused;
+}
+
+fn camera(world: &mut World, ctx: SystemContext, _: &mut Commands) {
+    let actor = world.resource::<Run>().unwrap().actor;
+    let mover = world.component::<MoverComponent>(actor).unwrap();
+    let pivot = mover
+        .display_pose(ctx.time.steps.alpha)
+        .map_or(mover.state.position, |p| p.0)
+        + DVec3::Y * 1.24;
+    let orbit = world.component::<Player>(actor).unwrap();
+    let back = -orbit.forward() * orbit.pitch.cos() + Vec3::Y * orbit.pitch.sin();
+    let hit = world
+        .resource::<SceneQueries>()
+        .unwrap()
+        .spatial
+        .view()
+        .sweep_sphere(pivot, 0.19, back * orbit.arm, Some(actor));
+    let orbit = world.component_mut::<Player>(actor).unwrap();
+    let desired = hit.map_or(orbit.arm, |h| (h.toi * orbit.arm - 0.08).max(0.12));
+    orbit.blocked = hit.is_some();
+    // Retract immediately. Ease out only in free space.
+    orbit.distance = desired.min(orbit.distance + ctx.dt() * 8.);
+    let eye = pivot + (back * orbit.distance).as_dvec3();
+    world.resource_mut::<SceneControls>().unwrap().view = (eye, pivot);
+}
+
+pub fn inspect(world: &World) -> serde_json::Value {
+    let run = world.resource::<Run>().unwrap();
+    let id = run.actor;
+    let orbit = world.component::<Player>(id).unwrap();
+    let m = &world.component::<MoverComponent>(id).unwrap().state;
+    let sample = world.component::<UafInstance>(id).unwrap().current_sample;
+    let active = world
+        .query_activated::<Platform>()
+        .map(|(_, p)| 1u32 << p.0)
+        .fold(0, |a, b| a | b);
+    let at = world.location(id).unwrap().chunk_coord();
+    let support_id = platform_below(world, id, m.position);
+    let support = support_id
+        .and_then(|e| world.component::<Platform>(e))
+        .map(|p| p.0);
+    let under = world.chunk_coord_for_pos(m.position);
+    let active_parts = world
+        .query_activated::<engine_sim::AgentPart>()
+        .filter(|(part, binding)| {
+            binding.0 == id && world.location(*part).is_some_and(|l| l.chunk_coord() == at)
+        })
+        .count();
+    serde_json::json!({
+        "player": [id.index,id.generation], "position": m.position.to_array(),
+        "chunk": at.to_array(), "active": world.is_entity_activated(id), "sample": sample,
+        "start_residency": world.chunk_residency(IVec3::ZERO) as u8,
+        "local_residency": world.chunk_residency(under) as u8, "platform_mask": active, "support": support,
+        "visual_mask":course::visible_decks(world),"active_parts":active_parts,
+        "support_entity": support_id.map(|e| [e.index,e.generation]),
+        "arm": orbit.distance, "blocked": orbit.blocked, "yaw": orbit.yaw,
+        "grounded": m.grounded, "jumps": run.jumps, "landings": run.landings,
+        "falls": run.falls, "returning": run.returning, "finished": run.finished,
+        "waiting": run.waiting, "paused": run.paused, "checkpoint": run.checkpoint,
+        "restarts": run.restart_count, "meters": run.meters, "elapsed": run.elapsed,
+    })
+}

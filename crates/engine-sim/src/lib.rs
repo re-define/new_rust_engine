@@ -13,6 +13,7 @@ pub mod camera;
 pub mod controls;
 pub mod extract;
 pub mod extractor;
+pub mod game;
 pub mod graph;
 pub mod higen;
 pub mod inventory;

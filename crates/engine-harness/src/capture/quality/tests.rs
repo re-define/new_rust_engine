@@ -1,11 +1,18 @@
 use super::*;
 use crate::capture::audit::Audit;
 
-const MEADOW: &[AuditShot] = &[
-    ("summer_hero", 0.06, false),
-    ("autumn_hero", 0.45, false),
-    ("winter_hero", 0.76, false),
+const SHOTS: &[AuditShot] = &[
+    ("front", 0.06, false),
+    ("side", 0.45, false),
+    ("overlook", 0.76, false),
 ];
+
+const REFERENCE: QualityProfile = QualityProfile {
+    builder: "test",
+    shots: SHOTS,
+    mean: [148., 172.],
+    contrast: [55., 78.],
+};
 
 /// Small two-tone image with real RGBA/visibility words. The draw slot churns
 /// even on a fixed projection. Only the depth bits encode a changing sample.
@@ -38,8 +45,8 @@ fn capture(case: Case, mut edit: impl FnMut(u32, &mut [u8], &mut [u64])) -> Meas
     Measurement {
         case,
         progress: match case {
-            Case::Authored("autumn_hero") => 0.45,
-            Case::Authored("winter_hero") => 0.76,
+            Case::Authored("side") => 0.45,
+            Case::Authored("overlook") => 0.76,
             _ => 0.06,
         },
         first_frame: 33,
@@ -58,7 +65,7 @@ fn pulse(frame: u32, rgba: &mut [u8], _: &mut [u64]) {
 
 #[test]
 fn one_frozen_flash_fails_with_triplet_location_but_movement_is_separate() {
-    let profile = Profile::for_tour("meadow", MEADOW).unwrap();
+    let profile = REFERENCE;
     let flash = capture(Case::SteadyJitter, pulse);
     let failure = profile.check(&flash).unwrap_err().to_string();
     assert!(failure.contains("1 >22") && failure.contains("[1, 0]"));
@@ -71,7 +78,7 @@ fn one_frozen_flash_fails_with_triplet_location_but_movement_is_separate() {
 
 #[test]
 fn repeated_colors_and_jitter_alone_do_not_prove_live_motion() {
-    let profile = Profile::for_tour("meadow", MEADOW).unwrap();
+    let profile = REFERENCE;
     for case in [Case::HeldJitter, Case::SteadyJitter] {
         let mut previous = Vec::new();
         let repeated = capture(case, |f, pixels, _| match f {
@@ -95,7 +102,7 @@ fn repeated_colors_and_jitter_alone_do_not_prove_live_motion() {
 
 #[test]
 fn startup_and_fixed_budgets_detect_moderate_reversals_without_severe_pixels() {
-    let profile = Profile::for_tour("meadow", MEADOW).unwrap();
+    let profile = REFERENCE;
     let moderate = |case, n| {
         capture(case, |f, pixels, _| {
             if f == 4 {
@@ -116,7 +123,7 @@ fn startup_and_fixed_budgets_detect_moderate_reversals_without_severe_pixels() {
 
 #[test]
 fn black_flat_or_sky_only_readbacks_cannot_pass_as_stable() {
-    let profile = Profile::for_tour("meadow", MEADOW).unwrap();
+    let profile = REFERENCE;
     for (level, reason) in [(0, "mean luma"), (160, "standard deviation")] {
         let blank = capture(Case::SteadyJitter, |f, pixels, _| {
             if f == 15 {
@@ -139,7 +146,7 @@ fn black_flat_or_sky_only_readbacks_cannot_pass_as_stable() {
 
 #[test]
 fn depth_noise_and_jitter_phases_require_real_reverse_z_change() {
-    let profile = Profile::for_tour("meadow", MEADOW).unwrap();
+    let profile = REFERENCE;
     let alternate = |case, step| {
         capture(case, |frame, _, vis| {
             let z = 0.25f32.to_bits() + (frame % 2) * step;
@@ -184,10 +191,14 @@ fn depth_noise_and_jitter_phases_require_real_reverse_z_change() {
 
 #[test]
 fn wrong_tour_missing_controls_and_partial_readbacks_are_rejected() {
-    assert!(Profile::for_tour("afterlight", MEADOW).is_err());
-    assert!(Profile::for_tour("meadow", &[]).is_err());
-    let profile = Profile::for_tour("meadow", MEADOW).unwrap();
-    let mut route: Vec<_> = MEADOW
+    assert!(QualityProfile::for_tour(&[REFERENCE], "unknown", SHOTS).is_err());
+    assert!(QualityProfile::for_tour(&[REFERENCE], "test", &[]).is_err());
+    assert!(QualityProfile::for_tour(&[REFERENCE; 2], "test", SHOTS).is_err());
+    let mut reordered = SHOTS.to_vec();
+    reordered.swap(0, 1);
+    assert!(QualityProfile::for_tour(&[REFERENCE], "test", &reordered).is_err());
+    let profile = QualityProfile::for_tour(&[REFERENCE], "test", SHOTS).unwrap();
+    let mut route: Vec<_> = SHOTS
         .iter()
         .map(|s| Case::Authored(s.0))
         .chain(Case::CONTROLS)
@@ -200,11 +211,11 @@ fn wrong_tour_missing_controls_and_partial_readbacks_are_rejected() {
         })
         .collect();
     let mut failures = Vec::new();
-    check_sequence(&profile, MEADOW, &route, &mut failures);
+    check_sequence(&profile, &route, &mut failures);
     assert!(failures.is_empty(), "{failures:?}");
     route.truncate(route.len() - 1);
     route.last_mut().unwrap().frames.truncate(15);
-    check_sequence(&profile, MEADOW, &route, &mut failures);
+    check_sequence(&profile, &route, &mut failures);
     assert!(failures.iter().any(|error| error.contains("incomplete")));
     assert!(
         failures
