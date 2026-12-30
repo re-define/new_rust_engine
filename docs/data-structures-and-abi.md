@@ -22,7 +22,7 @@
 | `AssetHandle<T>` | **8 B** | `{ id: AssetId, _marker: PhantomData<fn() -> T> }` | 零运行时开销强类型句柄，编译期自动具备 `Copy + Send + Sync`（不要求 `T: Copy`）。 |
 | `EntityTags` | **16 B** | `#[repr(transparent)] pub struct EntityTags(pub u128)` | 低位存空间/移动性/可见性标志，高位存仿真域活跃位。 |
 | `Transform` | **40 B** | `pos:[f32;3] (12B) + rot:[f32;4] (16B) + scale:[f32;3] (12B)` | 相对所属 128 m 区块原点的局部单精度刚体/缩放变换（紧凑无填充，单 64 KiB 块容纳 816 行）。 |
-| `EntityLocation` | **32 B** | `generation` + `block_id` + `page` + `source_packed(28b row\|4b layer)` + `chunk_xyz:[i16;3]` + `row_index:u16` + `table:u16` + `table_row:u16` + `flags:u8` + `activity_bits:u8` + `_reserved:u16` | 精确半个 64 B 缓存行、无跨行分裂（`#[repr(C)]`，`±4,194 km @ 128 m`）。 |
+| `EntityLocation` | **32 B** | `generation` + `block_id` + `page` + `source_packed(28b row\|4b layer)` + `chunk_xyz:[i16;3]` + `row_index:u16` + `table:u16` + `table_row:u16` + `flags:u8` + `activity_bits:u8` + `_reserved:u16` | `#[repr(C)]`，数组起始地址不保证缓存行对齐。每轴区块索引为 −32,768 到 32,767，128 m 时约 ±4,194 km。直接创建、带实体的流送层与迁移在写行前检查范围。 |
 
 ### 1.2 64 KiB `SpatialBlock` 缓存行对齐 SoA 布局（`engine-world/src/block_soa.rs`）
 

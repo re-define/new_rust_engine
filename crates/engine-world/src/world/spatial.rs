@@ -82,6 +82,22 @@ impl SpatialStore {
     }
 }
 
+impl SpatialChunk {
+    fn runtime_tail(&self, arena: &WorldMemoryArena) -> Option<BlockId> {
+        self.blocks
+            .iter()
+            .rev()
+            .copied()
+            .find(|&bid| arena.header(bid).archetype_id == 0)
+    }
+}
+
+impl MigrationRequest {
+    fn valid_destination(&self) -> bool {
+        EntityLocation::supports_chunk(self.to_chunk) && self.new_local_pos.is_finite()
+    }
+}
+
 impl World {
     pub(super) fn insert_into_chunk_blocks(
         arena: &mut WorldMemoryArena,
@@ -92,12 +108,10 @@ impl World {
         // Runtime rows fill from the tail on removal. Only the final block
         // of that owner can have spare capacity, even during heavy churn.
         let open = if owner == 0 {
-            chunk
-                .blocks
-                .iter()
-                .rev()
-                .copied()
-                .find(|&bid| arena.header(bid).archetype_id == 0)
+            chunk.runtime_tail(arena).filter(|&bid| {
+                let header = arena.header(bid);
+                header.count < header.capacity
+            })
         } else {
             chunk.blocks.iter().copied().find(|&bid| {
                 let header = arena.header(bid);
@@ -177,11 +191,7 @@ impl World {
                 .expect("persistent block")
         } else {
             self.spatial.chunks[&loc.chunk_coord()]
-                .blocks
-                .iter()
-                .rev()
-                .copied()
-                .find(|&bid| arena.header(bid).archetype_id == 0)
+                .runtime_tail(arena)
                 .expect("runtime block")
         };
         if src == tail {
@@ -323,7 +333,7 @@ impl World {
         requests: &[MigrationRequest],
     ) -> Result<u32> {
         self.last_streaming_stats.migrations_this_frame = 0;
-        let mut reverse = exchange::ReturnTrips::default();
+        let mut routes = None;
         for req in requests {
             let Some(&src_loc) = self.registry.location(req.entity) else {
                 continue;
@@ -335,11 +345,7 @@ impl World {
                 continue;
             }
             anyhow::ensure!(
-                req.to_chunk
-                    .to_array()
-                    .into_iter()
-                    .all(|v| i16::try_from(v).is_ok())
-                    && req.new_local_pos.is_finite(),
+                req.valid_destination(),
                 "migration outside representable cell range: {:?}",
                 req.to_chunk
             );
@@ -348,12 +354,12 @@ impl World {
                 self.last_streaming_stats.migrations_this_frame += 1;
                 continue;
             }
-            if self.spatial.arena.free_blocks_count() == 0
-                && !src_loc.is_authored()
-                && reverse.exchange(self, requests, req, src_loc)
-            {
-                self.last_streaming_stats.migrations_this_frame += 2;
-                continue;
+            if self.spatial.arena.free_blocks_count() == 0 && !src_loc.is_authored() {
+                let moved = exchange::Routes::exchange(&mut routes, self, requests, req, src_loc);
+                if moved != 0 {
+                    self.last_streaming_stats.migrations_this_frame += moved;
+                    continue;
+                }
             }
             let mut row = block_soa::read_row(
                 self.spatial.arena.block_bytes(src_loc.block_id),

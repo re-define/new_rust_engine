@@ -10,8 +10,8 @@ const SOURCE_LAYER_SHIFT: u32 = 28;
 
 /// Global O(1) indirection table entry mapping `EntityId.index -> (chunk, 64 KiB block, row)`.
 ///
-/// Tightly packed into exact **32 bytes** (half a 64 B CPU cache line, zero cache-line splits):
-/// - `chunk_xyz: [i16; 3]` spans `±32,767` chunks (`±4,194 km` horizontally at 128 m cells).
+/// Exactly **32 bytes** per entry. A Vec does not guarantee cache-line alignment:
+/// - `chunk_xyz: [i16; 3]` spans `-32,768..=32,767` chunks (`±4,194 km` horizontally at 128 m cells).
 /// - `source_packed: u32` packs `source_row` (`28 bits`, up to 268M rows) and `source_layer` (`4 bits`).
 /// - `table: u16` supports up to 65,535 distinct ECS archetypes; `page: u32` supports 4B pages.
 /// - `flags: u8` packs `(alive, persistent, authored)` and `activity_bits: u8` packs `SystemActivity`.
@@ -86,18 +86,20 @@ impl EntityLocation {
     }
 
     #[inline]
+    pub(crate) fn supports_chunk(coord: IVec3) -> bool {
+        coord
+            .to_array()
+            .into_iter()
+            .all(|v| i16::try_from(v).is_ok())
+    }
+
+    #[inline]
     pub(crate) fn set_chunk_coord(&mut self, coord: IVec3) {
         debug_assert!(
-            i16::try_from(coord.x).is_ok()
-                && i16::try_from(coord.y).is_ok()
-                && i16::try_from(coord.z).is_ok(),
-            "chunk coordinate {coord:?} exceeds 16-bit chunk index range (±32,767 cells)"
+            Self::supports_chunk(coord),
+            "chunk coordinate {coord:?} exceeds 16-bit chunk index range"
         );
-        self.chunk_xyz = [
-            coord.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            coord.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            coord.z.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        ];
+        self.chunk_xyz = coord.to_array().map(|v| v as i16);
     }
 
     #[inline]

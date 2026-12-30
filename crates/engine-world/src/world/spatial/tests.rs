@@ -207,3 +207,116 @@ fn full_runtime_blocks_exchange_rows_without_allocating_another_block() -> Resul
     assert_eq!(w.world_position(b), Some(DVec3::X * 33.));
     Ok(())
 }
+
+#[test]
+fn saturated_three_way_rotation_and_chain_to_a_vacancy_preserve_rows() -> Result<()> {
+    let mut w = World::new(Default::default(), 1)?;
+    let at = |cell: usize, n: usize| DVec3::new(128. * cell as f64 + 6., n as f64, 1.);
+    let mut actors = Vec::new();
+    for cell in 0..3 {
+        for n in 0..BLOCK_ENTITY_CAPACITY {
+            let id = mobile(&mut w, at(cell, n))?;
+            actors.push((id, w.location(id).unwrap().archetype_row()));
+        }
+    }
+    for cell in 3..16 {
+        mobile(&mut w, at(cell, 0))?;
+    }
+    let capacity = BLOCK_ENTITY_CAPACITY;
+    assert_eq!(w.arena().free_blocks_count(), 0);
+    for step in 1..=6 {
+        for (index, &(id, _)) in actors.iter().enumerate().rev() {
+            w.set_world_transform(
+                id,
+                at((index / capacity + step) % 3, index % capacity),
+                Quat::IDENTITY,
+                None,
+            );
+        }
+        assert_eq!(w.migrate_dirty()? as usize, actors.len());
+        for (index, &(id, addr)) in actors.iter().enumerate() {
+            let coord = (index / capacity + step) % 3;
+            let location = w.location(id).unwrap();
+            assert_eq!(location.chunk_coord(), IVec3::X * coord as i32);
+            assert_eq!(location.archetype_row(), addr);
+            assert_eq!(w.world_position(id), Some(at(coord, index % capacity)));
+            assert_eq!(
+                block_soa::read_row(
+                    w.arena().block_bytes(location.block_id),
+                    location.row_index as usize
+                )
+                .id,
+                id
+            );
+        }
+        assert_eq!(w.arena().free_blocks_count(), 0);
+        w.advance_message_epoch();
+    }
+    let ids = [actors[0].0, actors[capacity].0, actors[capacity * 2].0];
+    for (cell, &id) in ids.iter().enumerate() {
+        w.set_world_transform(id, at(cell + 1, 7), Quat::IDENTITY, None);
+    }
+    let requests = w.collect_migrations();
+    // A later pose invalidates the only exit from the path.
+    w.set_world_transform(ids[2], at(3, 8), Quat::IDENTITY, None);
+    assert!(w.flush_migrations(&requests).is_err());
+    for (cell, &id) in ids.iter().enumerate() {
+        assert_eq!(
+            w.location(id).unwrap().chunk_coord(),
+            IVec3::X * cell as i32
+        );
+    }
+    assert_eq!(w.migrate_dirty()?, 3);
+    assert_eq!(w.flush_migrations(&requests)?, 0);
+    for (cell, &id) in ids.iter().enumerate() {
+        assert_eq!(
+            w.world_position(id),
+            Some(at(cell + 1, if cell == 2 { 8 } else { 7 }))
+        );
+        assert_eq!(
+            w.location(id).unwrap().chunk_coord(),
+            IVec3::X * (cell + 1) as i32
+        );
+    }
+    let counts: Vec<_> = (0..4)
+        .map(|cell| {
+            w.arena()
+                .header(w.chunk(IVec3::X * cell).unwrap().blocks[0])
+                .count as usize
+        })
+        .collect();
+    assert_eq!(counts, [capacity - 1, capacity, capacity, 2]);
+    Ok(())
+}
+
+#[test]
+fn coordinates_outside_the_packed_location_range_never_publish_or_lose_a_row() -> Result<()> {
+    let mut w = World::new(Default::default(), 1)?;
+    let far = IVec3::X * (i16::MAX as i32 + 1);
+    let outside = w.chunk_origin(far) + DVec3::ONE * 5.;
+    assert!(mobile(&mut w, outside).is_err());
+    assert!(w.chunk(far).is_none());
+    assert_eq!(w.arena().used_blocks_count(), 0);
+    let inside = w.chunk_origin(far - IVec3::X) + DVec3::ONE;
+    let actor = mobile(&mut w, inside)?;
+    w.set_world_transform(actor, outside, Quat::IDENTITY, None);
+    assert!(w.migrate_dirty().is_err());
+    assert_eq!(w.location(actor).unwrap().chunk_coord(), far - IVec3::X);
+    assert!(w.chunk(far).is_none());
+    w.set_world_transform(actor, inside, Quat::IDENTITY, None);
+    assert_eq!(w.migrate_dirty()?, 0);
+    w.despawn(actor);
+    let below = IVec3::Z * (i16::MIN as i32 - 1);
+    let pos = w.chunk_origin(below) + DVec3::ONE;
+    w.register_chunk_blueprint(ChunkBlueprint {
+        coord: below,
+        detail_entities: vec![EntitySpawnDesc {
+            world_position: pos,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(w.stream_sync(StreamSources::camera(pos)).is_err());
+    assert_eq!(w.arena().used_blocks_count(), 0);
+    Ok(())
+}

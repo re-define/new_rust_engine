@@ -468,6 +468,10 @@ fn validate_shared(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
 }
 
 fn validate_rows(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
+    ensure!(
+        rows.is_empty() || crate::EntityLocation::supports_chunk(coord),
+        "entity chunk outside 16-bit range: {coord:?}"
+    );
     for row in rows {
         ensure!(
             row.world_position.is_finite()

@@ -65,6 +65,10 @@ impl World {
                 |(coord, _)| coord,
             )
         };
+        anyhow::ensure!(
+            EntityLocation::supports_chunk(chunk_coord) && desc.world_position.is_finite(),
+            "invalid spawn position or chunk outside 16-bit range: {chunk_coord:?}"
+        );
         let row = Self::make_row(id, &desc, self.chunk_origin(chunk_coord));
         let (bid, ridx) = if is_persistent {
             let location = Self::insert_into_chunk_blocks(
