@@ -18,7 +18,6 @@ mod tests;
 
 pub(crate) use dag_blas::BlasPipelines;
 pub(crate) use deformed_mega::DeformPipelines;
-pub use khr_blas::KhrBlasPool;
 pub(crate) use persistent::RayUpdatePipelines;
 
 use crate::geometry_streaming::{ClasPagePool, ClasPipelines, GeometryStreamingSystem};
@@ -174,6 +173,38 @@ impl RayScene {
     /// True when zero alpha-cutout surfaces exist in the TLAS (trace-only / shadow rays can safely use `RAY_FLAG_FORCE_OPAQUE`).
     pub fn opaque_geometry(&self) -> bool {
         self.opaque_geometry
+    }
+    /// Select a pure RayQuery traversal / shadow pipeline from scene cutout capabilities.
+    #[inline]
+    pub fn select_traversal_pipeline(
+        &self,
+        fixed_opaque: engine_rhi::PipelineHandle,
+        no_cutout_vm: engine_rhi::PipelineHandle,
+        full: engine_rhi::PipelineHandle,
+    ) -> engine_rhi::PipelineHandle {
+        if self.opaque_geometry {
+            fixed_opaque
+        } else if !self.interpreted_cutouts {
+            no_cutout_vm
+        } else {
+            full
+        }
+    }
+    /// Select a ray-hit shading pipeline from scene material capabilities.
+    #[inline]
+    pub fn select_shade_pipeline(
+        &self,
+        fixed_opaque: engine_rhi::PipelineHandle,
+        no_vm: engine_rhi::PipelineHandle,
+        full: engine_rhi::PipelineHandle,
+    ) -> engine_rhi::PipelineHandle {
+        if self.interpreted_materials {
+            full
+        } else if self.fixed_opaque {
+            fixed_opaque
+        } else {
+            no_vm
+        }
     }
     pub fn has_interpreted_materials(&self) -> bool {
         self.interpreted_materials

@@ -5,13 +5,13 @@ use super::{
     intersection_arc_len, intersection_pose, parked_overtake_shift, straight_pose,
 };
 use crate::traffic::{
-    Dir, STOP_LINE_DIST_M, SignalPhase, TrafficBoard, paths_conflict, vehicle_signal,
+    Dir, GRID_DIM, GRID_HALF, STOP_LINE_DIST_M, SignalPhase, TrafficBoard, paths_conflict,
+    vehicle_signal,
 };
 use glam::DVec3;
-use std::collections::HashMap;
 
-type LaneMap = HashMap<((i32, i32), Dir), Vec<(usize, f64)>>;
-type JunctionBusyMap = HashMap<(i32, i32), Vec<(usize, Dir, Dir, f64)>>;
+const JUNCTION_COUNT: usize = GRID_DIM * GRID_DIM;
+const LANE_COUNT: usize = JUNCTION_COUNT * 4;
 
 const MAX_ACCEL: f64 = 3.4;
 const COMFORT_DECEL: f64 = 4.2;
@@ -19,9 +19,24 @@ const MIN_GAP_M: f64 = 2.8;
 const VEH_LEN_M: f64 = 5.0;
 const TIME_HEADWAY_S: f64 = 1.05;
 
+#[inline]
+fn junction_slot((ix, iz): (i32, i32)) -> Option<usize> {
+    if !(-GRID_HALF..=GRID_HALF).contains(&ix) || !(-GRID_HALF..=GRID_HALF).contains(&iz) {
+        return None;
+    }
+    Some(((iz + GRID_HALF) as usize) * GRID_DIM + (ix + GRID_HALF) as usize)
+}
+
+#[inline]
+fn lane_slot(from: (i32, i32), dir: Dir) -> Option<usize> {
+    junction_slot(from).map(|j| j * 4 + dir as usize)
+}
+
 pub(in crate::traffic) struct TrafficSimScratch {
-    lane_index: LaneMap,
-    junction_busy: JunctionBusyMap,
+    lane_index: Vec<Vec<(usize, f64)>>,
+    active_lanes: Vec<usize>,
+    junction_busy: Vec<Vec<(usize, Dir, Dir, f64)>>,
+    active_junctions: Vec<usize>,
     speeds: Vec<f64>,
     positions: Vec<DVec3>,
     accels: Vec<f64>,
@@ -31,13 +46,25 @@ pub(in crate::traffic) struct TrafficSimScratch {
 impl TrafficSimScratch {
     pub(in crate::traffic) fn with_capacity(n: usize) -> Self {
         Self {
-            lane_index: HashMap::with_capacity(288),
-            junction_busy: HashMap::with_capacity(81),
+            lane_index: vec![Vec::new(); LANE_COUNT],
+            active_lanes: Vec::with_capacity(LANE_COUNT),
+            junction_busy: vec![Vec::new(); JUNCTION_COUNT],
+            active_junctions: Vec::with_capacity(JUNCTION_COUNT),
             speeds: Vec::with_capacity(n),
             positions: Vec::with_capacity(n),
             accels: Vec::with_capacity(n),
             legit_red_wait: Vec::with_capacity(n),
         }
+    }
+
+    #[inline]
+    fn lane(&self, from: (i32, i32), dir: Dir) -> &[(usize, f64)] {
+        lane_slot(from, dir).map_or(&[], |slot| self.lane_index[slot].as_slice())
+    }
+
+    #[inline]
+    fn junction(&self, at: (i32, i32)) -> &[(usize, Dir, Dir, f64)] {
+        junction_slot(at).map_or(&[], |slot| self.junction_busy[slot].as_slice())
     }
 }
 
@@ -72,9 +99,8 @@ fn eval_straight_gap(
     let mut same_lane_gap = 1.0e9_f64;
     let mut legit_red_wait = false;
 
-    if let Some(lane) = scratch.lane_index.get(&(from, dir))
-        && let Ok(pos_i) =
-            lane.binary_search_by(|&(k, ks)| ks.total_cmp(&s).then_with(|| k.cmp(&idx)))
+    let lane = scratch.lane(from, dir);
+    if let Ok(pos_i) = lane.binary_search_by(|&(k, ks)| ks.total_cmp(&s).then_with(|| k.cmp(&idx)))
         && pos_i + 1 < lane.len()
     {
         let (lead_idx, lead_s) = lane[pos_i + 1];
@@ -106,8 +132,8 @@ fn eval_straight_gap(
     }
 
     let green_creep_override = !must_stop_signal && v.stall_s > 2.4;
-    if !green_creep_override && let Some(occ) = scratch.junction_busy.get(&to) {
-        for &(other_idx, other_in, other_out, other_u) in occ {
+    if !green_creep_override {
+        for &(other_idx, other_in, other_out, other_u) in scratch.junction(to) {
             if other_u >= 0.88 || !paths_conflict(dir, next_out, other_in, other_out) {
                 continue;
             }
@@ -133,8 +159,7 @@ fn eval_straight_gap(
     if !must_stop_signal
         && dist_to_stop < 14.0
         && v.stall_s < 3.5
-        && let Some(exit_lane) = scratch.lane_index.get(&(to, next_out))
-        && let Some(&(tail_idx, tail_s)) = exit_lane.first()
+        && let Some(&(tail_idx, tail_s)) = scratch.lane(to, next_out).first()
         && tail_s < VEH_LEN_M + 2.2
         && scratch.speeds[tail_idx] < 1.0
         && dist_to_stop < best_gap
@@ -185,36 +210,32 @@ fn eval_intersection_gap(
         }
     }
 
-    if let Some(occ) = scratch.junction_busy.get(&at) {
-        for &(other_idx, other_in, other_out, other_u) in occ {
-            if other_idx == idx || !paths_conflict(in_dir, out_dir, other_in, other_out) {
-                continue;
+    for &(other_idx, other_in, other_out, other_u) in scratch.junction(at) {
+        if other_idx == idx || !paths_conflict(in_dir, out_dir, other_in, other_out) {
+            continue;
+        }
+        let same_stream = in_dir == other_in || out_dir == other_out;
+        let other_ahead_progress =
+            other_u > u + 0.03 || ((other_u - u).abs() <= 0.03 && other_idx < idx);
+        if !other_ahead_progress || (!same_stream && clearing_box) {
+            continue;
+        }
+        let rel = scratch.positions[other_idx] - scratch.positions[idx];
+        let fwd = rel.x * f64::from(v.heading.x) + rel.z * f64::from(v.heading.y);
+        let lat = (-rel.x * f64::from(v.heading.y) + rel.z * f64::from(v.heading.x)).abs();
+        if fwd > 0.2 && lat < 3.4 {
+            let gap = (fwd - VEH_LEN_M).max(0.2);
+            if same_stream {
+                same_lane_gap = same_lane_gap.min(gap);
             }
-            let same_stream = in_dir == other_in || out_dir == other_out;
-            let other_ahead_progress =
-                other_u > u + 0.03 || ((other_u - u).abs() <= 0.03 && other_idx < idx);
-            if !other_ahead_progress || (!same_stream && clearing_box) {
-                continue;
-            }
-            let rel = scratch.positions[other_idx] - scratch.positions[idx];
-            let fwd = rel.x * f64::from(v.heading.x) + rel.z * f64::from(v.heading.y);
-            let lat = (-rel.x * f64::from(v.heading.y) + rel.z * f64::from(v.heading.x)).abs();
-            if fwd > 0.2 && lat < 3.4 {
-                let gap = (fwd - VEH_LEN_M).max(0.2);
-                if same_stream {
-                    same_lane_gap = same_lane_gap.min(gap);
-                }
-                if gap < best_gap {
-                    best_gap = gap;
-                    leader_speed = scratch.speeds[other_idx];
-                }
+            if gap < best_gap {
+                best_gap = gap;
+                leader_speed = scratch.speeds[other_idx];
             }
         }
     }
 
-    if let Some(next_lane) = scratch.lane_index.get(&(at, out_dir))
-        && let Some(&(lead_idx, lead_s)) = next_lane.first()
-    {
+    if let Some(&(lead_idx, lead_s)) = scratch.lane(at, out_dir).first() {
         let dist_to_exit = (1.0 - u) * arc_len;
         let gap = (dist_to_exit + lead_s - VEH_LEN_M).max(0.2);
         same_lane_gap = same_lane_gap.min(gap);
@@ -234,16 +255,22 @@ fn eval_intersection_gap(
 }
 
 fn rebuild_scratch_indices(fleet: &[VehicleAgent], scratch: &mut TrafficSimScratch) {
-    scratch.lane_index.clear();
-    scratch.junction_busy.clear();
+    for slot in scratch.active_lanes.drain(..) {
+        scratch.lane_index[slot].clear();
+    }
+    for slot in scratch.active_junctions.drain(..) {
+        scratch.junction_busy[slot].clear();
+    }
     for (idx, v) in fleet.iter().enumerate() {
         match v.segment {
             Segment::Straight { from, dir, s, .. } => {
-                scratch
-                    .lane_index
-                    .entry((from, dir))
-                    .or_default()
-                    .push((idx, s));
+                if let Some(slot) = lane_slot(from, dir) {
+                    let bucket = &mut scratch.lane_index[slot];
+                    if bucket.is_empty() {
+                        scratch.active_lanes.push(slot);
+                    }
+                    bucket.push((idx, s));
+                }
             }
             Segment::Intersection {
                 at,
@@ -252,16 +279,19 @@ fn rebuild_scratch_indices(fleet: &[VehicleAgent], scratch: &mut TrafficSimScrat
                 u,
                 ..
             } => {
-                scratch
-                    .junction_busy
-                    .entry(at)
-                    .or_default()
-                    .push((idx, in_dir, out_dir, u));
+                if let Some(slot) = junction_slot(at) {
+                    let bucket = &mut scratch.junction_busy[slot];
+                    if bucket.is_empty() {
+                        scratch.active_junctions.push(slot);
+                    }
+                    bucket.push((idx, in_dir, out_dir, u));
+                }
             }
         }
     }
-    for list in scratch.lane_index.values_mut() {
-        list.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    for &slot in &scratch.active_lanes {
+        scratch.lane_index[slot]
+            .sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     }
 
     scratch.speeds.clear();

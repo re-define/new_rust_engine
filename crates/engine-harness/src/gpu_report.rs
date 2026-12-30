@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use engine_runtime::{GpuPassKind, GpuProfileMode, GpuProfiler, GpuQueue};
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::File,
     io::{BufWriter, Write},
     path::Path,
@@ -66,8 +67,50 @@ pub struct Report<'a> {
     passes: BTreeMap<PassKey, Samples>,
 }
 
-fn ms(value: Option<f64>) -> String {
-    value.map(|v| format!("{v:.6}")).unwrap_or_default()
+struct OptMs(Option<f64>);
+impl fmt::Display for OptMs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(v) = self.0 {
+            write!(f, "{v:.6}")?;
+        }
+        Ok(())
+    }
+}
+
+struct BatchId(Option<usize>);
+impl fmt::Display for BatchId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(i) => write!(f, "{i}"),
+            None => f.write_str("DMA"),
+        }
+    }
+}
+
+struct Waits<'a>(&'a [usize]);
+impl fmt::Display for Waits<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (idx, w) in self.0.iter().enumerate() {
+            if idx != 0 {
+                f.write_str("|")?;
+            }
+            write!(f, "{w}")?;
+        }
+        Ok(())
+    }
+}
+
+struct CsvQuoted<'a>(&'a str);
+impl fmt::Display for CsvQuoted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (idx, part) in self.0.split('"').enumerate() {
+            if idx != 0 {
+                f.write_str("\"\"")?;
+            }
+            f.write_str(part)?;
+        }
+        Ok(())
+    }
 }
 
 pub fn csv_writer(path: &Path) -> Result<BufWriter<File>> {
@@ -119,13 +162,8 @@ impl<'a> Report<'a> {
                 let q = (batch.queue, batch.family);
                 let total = totals.entry(q).or_insert(Some(0.0));
                 *total = total.zip(batch.duration_ms()).map(|(a, b)| a + b);
-                let id = batch.index.map_or_else(|| "DMA".into(), |i| i.to_string());
-                let waits = batch
-                    .waits
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join("|");
+                let id = BatchId(batch.index);
+                let waits = Waits(&batch.waits);
                 for (i, p) in batch.passes.iter().enumerate() {
                     let occurrence = occurrences
                         .entry((q, p.kind, p.name.as_ref()))
@@ -142,9 +180,9 @@ impl<'a> Report<'a> {
                         q.0,
                         q.1,
                         p.kind,
-                        p.name.replace('"', "\"\""),
-                        ms(p.start_ms),
-                        ms(p.gpu_ms),
+                        CsvQuoted(p.name.as_ref()),
+                        OptMs(p.start_ms),
+                        OptMs(p.gpu_ms),
                         batch.valid_bits,
                         frame.mode
                     )?;

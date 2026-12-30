@@ -159,14 +159,16 @@ fn run_ptlas_writes(
     let (build_cmd, incremental) = PtlasTopLevel::prepare_indirect_from(
         device,
         slot,
-        step.cfg,
-        infos_addr,
-        PTLAS_INDIRECT_COMMAND_BYTES as u64,
-        count_addr,
-        step.prev_src,
-        step.force_rebuild,
-        deletions,
-        0,
+        super::PtlasBuildInput {
+            cfg: step.cfg,
+            src_infos_bda: infos_addr,
+            src_infos_bytes: PTLAS_INDIRECT_COMMAND_BYTES as u64,
+            src_infos_count_bda: count_addr,
+            prev_src: step.prev_src,
+            force_rebuild: step.force_rebuild,
+            deletions,
+            retire_tl: 0,
+        },
     )?;
     device.immediate_submit_raw(|cmd| build_cmd.record(device, cmd))?;
     Ok(incremental)

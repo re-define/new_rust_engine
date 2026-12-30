@@ -12,10 +12,21 @@ use engine_render_api::CameraSnapshot;
 use engine_world::World;
 use glam::{DVec3, DVec4};
 use std::{
+    fmt,
     fs::File,
     io::{BufWriter, Write},
     path::Path,
 };
+
+struct OptF64(Option<f64>);
+impl fmt::Display for OptF64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(v) = self.0 {
+            write!(f, "{v:.2}")?;
+        }
+        Ok(())
+    }
+}
 
 pub struct View {
     eye: DVec3,
@@ -133,7 +144,7 @@ impl Report {
             ch.nearest_surface[0],
             ch.nearest_surface[1],
         ]
-        .map(|d| d.map_or_else(String::new, |v| format!("{v:.2}")));
+        .map(OptF64);
         write!(
             self.out,
             "{frame},{},{},{},{},{},{},{},{},{near_add},{near_del},{},{},{},{},{},{},{},{},{},{near_repr},{},{near_lossy},{:.4},{},{},{add_bound},{del_bound}",

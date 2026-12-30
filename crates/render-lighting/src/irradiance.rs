@@ -98,11 +98,7 @@ impl RenderSystem for IrradianceField {
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             ..FieldPush::zeroed()
         };
-        let mut images = vec![
-            Image::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead),
-            Image::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
-            Image::all(bb.motion_vectors, RdgUsage::ShaderSampledRead),
-        ];
+        let mut images = Vec::from(crate::gbuf_motion_reads(bb));
         let mut buffers = vec![
             (rdg.track_buffer(f.camera_buf.handle), Read),
             (rdg.track_buffer(f.vis_frame_buf.handle), Read),

@@ -23,5 +23,5 @@ pub use gpu_types::{
 };
 pub use runtime::{
     VfxAttachedRibbon, VfxBurstEvent, VfxDataChannel, VfxInstanceHandle, VfxLightningEvent,
-    VfxRibbonStyle, VfxWorld,
+    VfxRibbonSample, VfxRibbonStyle, VfxWorld,
 };

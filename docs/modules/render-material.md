@@ -37,7 +37,7 @@ crates/render-material/
 - **调色与覆层顺序**。`rvtSampleSurface` 先将图集颜色解码到线性 RGB。对遮罩 $m$，以 $m\,\mathrm{saturate}(\text{palette_weight})$ 在原色和三行矩阵变换后的颜色之间插值，默认权重为零。再按 $0.94\,m\,\mathrm{saturate}(\text{coat_altitude.z})$ 混合底色、粗糙度与 `coat_tint_rough`。主光栅、次级光线、草叶和岩石接触带共享采样逻辑，无需追加纹理访问。
 - **叶尖与缺页求值**。草叶从图集继承调色后的地色，叶尖的调色与覆雪权重还需乘以叶片自身的 `coat_strength`。未命中页面时，带 `RVT_WRITER` 或 `RVT_SAMPLE_SURFACE` 的同类调色板从几何重建静态遮罩，沿用材质强度，按相同顺序直接求值。
 - **设备地址与同步**。每个材质计算入口显式读取帧描述符。计数和着色复用 `track_visibility_lists`，并声明相机、实例与装配表依赖。审计计数读取材质程序并写反馈。解析阶段还读取网格表、骨骼、上帧模型及天气参数。预留阶段写入间接参数，RDG 从 `DispatchSize::Indirect` 自动登记间接读取。
-- **Push Constants（全部经 `assert_push_abi!` 与 SPIR-V 反射静态锁定）**：`MaterialReservePush` (16 B)、`MaterialBinScatterPush` (24 B)、`MaterialBinPush` (32 B)、`MaterialResolvePush` (40 B)、`RvtRasterPush` (40 B)、`RvtFinalizePush` (64 B)。
+- **Push Constants（全部经 `assert_push_abi!` 与 SPIR-V 反射静态锁定）**：`MaterialReservePush` (16 B)、`MaterialBinScatterPush` (24 B)、`MaterialBinPush` (32 B)、`MaterialResolvePush` (40 B)、`RvtRasterPush` (40 B)、`RvtFinalizeBatchPush` (32 B)。
 
 ---
 

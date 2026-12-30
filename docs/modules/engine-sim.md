@@ -42,7 +42,8 @@ crates/engine-sim/
     │   │   └── alloc.rs       # 零实体 FastGeo 代理槽与静态页 ID 复用分配器
     │   ├── geometry.rs        # 资产局部包围球引用计数池 (BoundsPool)
     │   ├── lights.rs          # 光源视锥/重要度预算裁剪、历史提案与 DynamicLightPacket 注入
-    │   └── tests/             # 按主题拆分的提取快照/FastGeo/光源与可见性单元测试 (mod.rs, dynamic.rs, lights.rs, static_and_fast_geo.rs)
+    │   └── tests/             # 按主题拆分的提取快照、静态页、FastGeo 与光源单元测试
+    │       └── mod.rs & dynamic.rs & fast_geo.rs & lights.rs & static_pages.rs
     ├── extractor.rs           # WorldExtractor trait、ExtractContext 与默认 EnvironmentConfig / Vfx / Rvt 提取器
     ├── higen.rs               # HiGenRuntime 桥接 engine-procgen::HiGenScheduler -> 零实体 FastGeoPage
     ├── inventory.rs           # build_scene_asset_inventory 扫描 ECS、区块蓝图、StaticScene、FastGeo 与材质，生成资产引用和溯源清单
@@ -56,7 +57,9 @@ crates/engine-sim/
     │   ├── types.rs & frame.rs # NpcMoverSystem, AnimationScratch, step_frame / run_world / WorldStreaming / Migration / ExtractSnapshot
     │   ├── physics.rs         # PhysicsReceive / Feedback / Writeback / Simulation 跨线程同步
     │   ├── movement.rs & movement/ # WorkerPool 并行 Mover 扫掠、反作用冲量与 StepGraph 固定步根运动双向握手
-    │   └── animation.rs & animation/ # EvaluateAnimation，demand.rs 汇总骨骼消费者，publication.rs 发布姿态与 UAFMass 相位桶别名
+    │   │   └── job.rs & animation.rs # ControllerJob 扫掠/反馈打包，StepGraph 固定步双向握手（含 animation/tests.rs）
+    │   └── animation.rs & animation/ # EvaluateAnimation 入口、RigCache 与步态选择
+    │       └── crowd.rs & demand.rs & post.rs & publication.rs # UAFMass 相位桶别名、骨骼消费者裁剪、发布/物理混合/插槽与姿态切片缓存
     └── simulation.rs          # AgentRoster, AgentActivity, AgentPart/JointChildren 关系与 ECS 元数据注册
         ├── agents.rs          # AgentCounts, AgentSets 4 域迟滞激活队列与 MassLOD 250 桶后台调度
         ├── bodies.rs          # BodyBindings 静态/动态刚体生命周期及 PhysicsShape::xz_bounding_radius 大地基保护

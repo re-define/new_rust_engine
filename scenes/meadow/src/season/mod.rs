@@ -369,16 +369,16 @@ impl SeasonController {
                 if let Some(rvt) = world.resource_mut::<RvtWorld>() {
                     rvt.add_dynamic_stamp(
                         self.scene.rvt_vol,
-                        GpuRvtStamp::snow_footprint(
-                            self.scene.rvt_vol,
-                            [fx, fz],
-                            [step_dir.x, step_dir.y],
-                            0.38,
-                            0.25,
-                            0.30,
-                            0.12,
-                            0.62,
-                        ),
+                        GpuRvtStamp::snow_footprint(engine_render_api::rvt::SnowFootprintDesc {
+                            vol: self.scene.rvt_vol,
+                            center_xz: [fx, fz],
+                            dir_xz: [step_dir.x, step_dir.y],
+                            half_length_m: 0.38,
+                            half_width_m: 0.25,
+                            pit_depth_m: 0.30,
+                            rim_height_m: 0.12,
+                            cavity_ao: 0.62,
+                        }),
                     );
                     rvt.request_preload(self.scene.rvt_vol, [f64::from(fx), f64::from(fz)], 4.5, 0);
                 }

@@ -29,7 +29,7 @@ pub(super) const BLOCK_PITCH_M: f64 = 96.0;
 pub(super) const Z_ORIGIN_M: f64 = -36.0;
 /// Active road grid half-extent in junctions (`ix, iz in -GRID_HALF..=GRID_HALF`).
 pub(super) const GRID_HALF: i32 = 4;
-const GRID_DIM: usize = (GRID_HALF * 2 + 1) as usize;
+pub(super) const GRID_DIM: usize = (GRID_HALF * 2 + 1) as usize;
 
 /// Right-hand lane centerline offset from road center (matches `streets.py` painted arrows).
 const LANE_OFFSET_M: f64 = 2.16;
@@ -296,25 +296,18 @@ fn spawn_vehicle_headlights(
     Ok(lights)
 }
 
-pub(super) fn install(
+fn spawn_vehicle_fleet(
     builder: &mut SceneBuilder,
-    library: &library::Library,
-    parked: Vec<ParkedObstacle>,
-    board: Arc<TrafficBoard>,
+    model: &library::Model,
+    parked: &[ParkedObstacle],
     vehicle_count: usize,
     info: &mut Inventory,
-) -> Result<()> {
-    if vehicle_count == 0 {
-        return Ok(());
-    }
-    let model = library
-        .get("FireflyEV")
-        .context("missing FireflyEV traffic model")?;
+) -> Result<Vec<VehicleAgent>> {
     let (livery_assemblies, model_tris) = register_vehicle_assemblies(builder, model)?;
     let draw = DrawDistance::new(260.0, 380.0).unwrap();
     let chunk_size = builder.world().config().chunk_size_m as f64;
 
-    let initial = build_initial_segments(vehicle_count, &parked);
+    let initial = build_initial_segments(vehicle_count, parked);
     let mut agents = Vec::with_capacity(vehicle_count);
     let mut hero_lights_spawned = 0usize;
 
@@ -369,11 +362,27 @@ pub(super) fn install(
             stall_s: 0.0,
         });
     }
+    Ok(agents)
+}
+
+pub(super) fn install(
+    builder: &mut SceneBuilder,
+    library: &library::Library,
+    parked: Vec<ParkedObstacle>,
+    board: Arc<TrafficBoard>,
+    vehicle_count: usize,
+    info: &mut Inventory,
+) -> Result<()> {
+    if vehicle_count == 0 {
+        return Ok(());
+    }
+    let model = library
+        .get("FireflyEV")
+        .context("missing FireflyEV traffic model")?;
+    let mut fleet = spawn_vehicle_fleet(builder, model, &parked, vehicle_count, info)?;
 
     // Publish initial vehicle positions so frame 0 pedestrian awareness has live data.
-    board.publish_vehicles(&agents);
-
-    let mut fleet = agents;
+    board.publish_vehicles(&fleet);
     let mut scratch = TrafficSimScratch::with_capacity(vehicle_count);
 
     use engine_sim::{GraphProduct, GraphSystem, wprod, wsys};

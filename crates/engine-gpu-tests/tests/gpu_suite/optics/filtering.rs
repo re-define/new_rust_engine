@@ -265,8 +265,6 @@ pub(super) fn check_probe_material_on(
     );
     assert!((fixed[0] - interpreted[0]).abs() < 8. && (fixed[0] - rebound[0]).abs() < 8.);
     assert!(fixed[0] > cutout[0] + 15.);
-    for id in spawned.drain(..) {
-        e.world.despawn(id);
-    }
+    despawn_all(&mut e.world, &mut spawned);
     Ok(())
 }

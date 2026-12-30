@@ -3,6 +3,49 @@
 use super::*;
 use glam::{DVec3, Vec3};
 
+fn find_foot_joints(assets: &engine_assets::AssetRegistry) -> (usize, [(usize, Vec3); 2]) {
+    let (_, rig) = assets
+        .iter::<engine_assets::SkeletonAsset>()
+        .into_iter()
+        .find(|(_, r)| r.joint_names.iter().any(|n| n == "foot_l"))
+        .unwrap();
+    let feet = ["foot_l", "foot_r"].map(|name| {
+        let i = rig.joint_names.iter().position(|n| n == name).unwrap();
+        (
+            i,
+            rig.inverse_bind_matrices[i]
+                .inverse()
+                .transform_point3(Vec3::ZERO),
+        )
+    });
+    (rig.joint_names.len(), feet)
+}
+
+fn measure_locked_foot_slip(
+    agent: &engine_runtime::AgentView<'_>,
+    feet: [(usize, Vec3); 2],
+    alpha: f32,
+    slip: &mut f32,
+    contacts: &mut [usize; 2],
+) {
+    // IK and skinning use the interpolated display root. The latest
+    // physics root leads it by up to one full 60 Hz step.
+    let (display, facing) = agent.mover.display_pose(alpha).unwrap();
+    for (slot, (i, bind)) in feet.into_iter().rev().enumerate() {
+        if agent.uaf.foot_lock_blend[slot] < 0.999 {
+            continue;
+        }
+        let Some(anchor) = agent.uaf.foot_lock_world[slot] else {
+            continue;
+        };
+        let ankle = agent.uaf.palette[i].transform_point3(bind);
+        let point = display + (facing * ankle).as_dvec3();
+        let d = (point - anchor).as_vec3();
+        *slip = slip.max(d.x.hypot(d.z));
+        contacts[usize::from(agent.mover.state.velocity.z < 0.)] += 1;
+    }
+}
+
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn afterlight_delivery_motion() -> Result<()> {
@@ -21,21 +64,7 @@ fn afterlight_delivery_motion() -> Result<()> {
         start + DVec3::new(0., 0.74, 3.1),
     );
     crate::camera::prime_view(&mut engine.world, scene.camera(), view, run.size)?;
-    let (_, rig) = engine
-        .assets
-        .iter::<engine_assets::SkeletonAsset>()
-        .into_iter()
-        .find(|(_, r)| r.joint_names.iter().any(|n| n == "foot_l"))
-        .unwrap();
-    let feet = ["foot_l", "foot_r"].map(|name| {
-        let i = rig.joint_names.iter().position(|n| n == name).unwrap();
-        (
-            i,
-            rig.inverse_bind_matrices[i]
-                .inverse()
-                .transform_point3(Vec3::ZERO),
-        )
-    });
+    let (joint_count, feet) = find_foot_joints(&engine.assets);
     let mut last = start;
     let mut walk = 0.;
     let mut max_step = 0f64;
@@ -84,7 +113,7 @@ fn afterlight_delivery_motion() -> Result<()> {
         if state.velocity.z < -0.5 {
             turns += 1;
         }
-        assert_eq!(agent.uaf.palette.len(), rig.joint_names.len());
+        assert_eq!(agent.uaf.palette.len(), joint_count);
         let height = feet.map(|(i, bind)| agent.uaf.palette[i].transform_point3(bind).y - bind.y);
         for (h, last_y) in height.into_iter().zip(previous.unwrap_or(height)) {
             assert!(h.is_finite());
@@ -106,22 +135,7 @@ fn afterlight_delivery_motion() -> Result<()> {
             0
         };
         if steady_frames >= 15 {
-            // IK and skinning use the interpolated display root. The latest
-            // physics root leads it by up to one full 60 Hz step.
-            let (display, facing) = agent.mover.display_pose(out.time.steps.alpha).unwrap();
-            for (slot, (i, bind)) in feet.into_iter().rev().enumerate() {
-                if agent.uaf.foot_lock_blend[slot] < 0.999 {
-                    continue;
-                }
-                let Some(anchor) = agent.uaf.foot_lock_world[slot] else {
-                    continue;
-                };
-                let ankle = agent.uaf.palette[i].transform_point3(bind);
-                let point = display + (facing * ankle).as_dvec3();
-                let d = (point - anchor).as_vec3();
-                slip = slip.max(d.x.hypot(d.z));
-                contacts[usize::from(state.velocity.z < 0.)] += 1;
-            }
+            measure_locked_foot_slip(&agent, feet, out.time.steps.alpha, &mut slip, &mut contacts);
         }
         previous = Some(height);
     }

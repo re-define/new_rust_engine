@@ -15,7 +15,7 @@ use engine_render_core::{
     RenderRequests, RenderSystem, ScreenProbeSeeds,
     layout::draw_flags::{PROBE_SPACING, PROBE_TRACE_SIDE},
 };
-use resolve::ResolveStage;
+use resolve::FilterStage;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -69,7 +69,6 @@ engine_render_core::assert_push_abi!(GiPush =>
     crate::pipelines::shaders::GI_RT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::GI_FIXED_RT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::GI_SHADE_RT_COMP_PUSH_BYTES,
-    crate::pipelines::shaders::GI_FIXED_SHADE_RT_COMP_PUSH_BYTES,
 );
 pub(super) const RAYS: u32 = PROBE_TRACE_SIDE * PROBE_TRACE_SIDE;
 const _: () = assert!(PROBE_SPACING == 16 && RAYS == 64);
@@ -247,7 +246,6 @@ enum PlacementStage {
     Mark,
     Spawn,
     ProjectBrdf,
-    Schedule,
 }
 
 fn record_placement(
@@ -265,7 +263,6 @@ fn record_placement(
     let GiResources {
         seeds,
         brdf,
-        atlas,
         pixels,
         scratch,
         work,
@@ -299,7 +296,7 @@ fn record_placement(
             ),
         ]);
     }
-    if matches!(stage, Mark | Spawn | Schedule) {
+    if matches!(stage, Mark | Spawn) {
         buffers.extend([
             (
                 rdg.track_buffer(fb.feedback_buf.handle),
@@ -308,7 +305,7 @@ fn record_placement(
             (rdg.track_buffer(fb.vis_frame_buf.handle), Read),
         ]);
     }
-    let (name, pipeline, size, queue) = match stage {
+    let (name, pipeline, size) = match stage {
         Place => {
             pc.scratch = bounces.address;
             buffers.extend([(probes.id, Write), (work.id, Write), (bounces.id, Write)]);
@@ -317,12 +314,7 @@ fn record_placement(
                 t.height.div_ceil(PROBE_SPACING * 8),
                 1,
             ];
-            (
-                "GiPlaceUniform",
-                pipes.gi_place,
-                Groups(tiles),
-                RdgQueue::AsyncCompute,
-            )
+            ("GiPlaceUniform", pipes.gi_place, Groups(tiles))
         }
         Mark | Spawn => {
             // Mark and spawn process eight uniform tiles per 64-lane group.
@@ -330,20 +322,10 @@ fn record_placement(
             let adaptive = Groups(dispatch_groups(tile_count.div_ceil(8)));
             if matches!(stage, Mark) {
                 buffers.extend([(probes.id, Read), (scratch.id, Write)]);
-                (
-                    "GiMarkAdaptive",
-                    pipes.gi_mark,
-                    adaptive,
-                    RdgQueue::AsyncCompute,
-                )
+                ("GiMarkAdaptive", pipes.gi_mark, adaptive)
             } else {
                 buffers.extend([(scratch.id, Read), (probes.id, Both)]);
-                (
-                    "GiSpawnAdaptive",
-                    pipes.gi_spawn,
-                    adaptive,
-                    RdgQueue::AsyncCompute,
-                )
+                ("GiSpawnAdaptive", pipes.gi_spawn, adaptive)
             }
         }
         ProjectBrdf => {
@@ -360,35 +342,63 @@ fn record_placement(
                 "GiProjectBrdf",
                 pipes.gi_brdf,
                 Groups(dispatch_groups(count)),
-                RdgQueue::AsyncCompute,
-            )
-        }
-        Schedule => {
-            pc.ray_lights = brdf.address;
-            images.push(Image::all(bb.motion_vectors, Usage::ShaderSampledRead));
-            buffers.extend([
-                (rdg.track_buffer(fb.world_light_grid.handle), Read),
-                (brdf.id, Read),
-                (probes.id, Both),
-                (work.id, Both),
-            ]);
-            if let Some(far) = bb.slot::<DirectionalCache>() {
-                buffers.push((far.0.id, Read));
-            }
-            if let Some(prev) = atlas.previous {
-                pc.history_src = prev.address;
-                buffers.push((prev.id, Read));
-            }
-            (
-                "GiScheduleRays",
-                pipes.gi_schedule,
-                Groups(dispatch_groups(count)),
-                RdgQueue::Graphics,
             )
         }
     };
     let cmd = size.command(pipeline, &pc, false);
-    rdg.add_system(name, queue, images, buffers, cmd, false);
+    rdg.add_system(name, RdgQueue::AsyncCompute, images, buffers, cmd, false);
+    Ok(())
+}
+
+fn record_schedule(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    bb: &RenderBlackboard,
+    res: GiResources,
+    mut pc: GiPush,
+) -> Result<()> {
+    use Buffer::{ComputeStorageRead as Read, ComputeStorageReadWrite as Both};
+    let GiResources {
+        seeds: ScreenProbeSeeds {
+            samples: probes,
+            count,
+        },
+        brdf,
+        atlas,
+        work,
+        ..
+    } = res;
+    let fb = env.frame_buffers();
+    let pipes = crate::pipelines::Gi12Pipelines::get(env)?;
+    pc.ray_lights = brdf.address;
+    let mut buffers = vec![
+        (rdg.track_buffer(fb.camera_buf.handle), Read),
+        (
+            rdg.track_buffer(fb.feedback_buf.handle),
+            Buffer::ComputeAtomicOverlap,
+        ),
+        (rdg.track_buffer(fb.vis_frame_buf.handle), Read),
+        (rdg.track_buffer(fb.world_light_grid.handle), Read),
+        (brdf.id, Read),
+        (probes.id, Both),
+        (work.id, Both),
+    ];
+    if let Some(far) = bb.slot::<DirectionalCache>() {
+        buffers.push((far.0.id, Read));
+    }
+    if let Some(prev) = atlas.previous {
+        pc.history_src = prev.address;
+        buffers.push((prev.id, Read));
+    }
+    let cmd = Groups(dispatch_groups(count)).command(pipes.gi_schedule, &pc, false);
+    rdg.add_system(
+        "GiScheduleRays",
+        RdgQueue::Graphics,
+        vec![Image::all(bb.motion_vectors, Usage::ShaderSampledRead)],
+        buffers,
+        cmd,
+        false,
+    );
     Ok(())
 }
 
@@ -422,32 +432,26 @@ impl RenderSystem for Gi12 {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         use Gi12::*;
-        enum ActiveStage {
-            Placement(PlacementStage),
-            Trace { bounce: bool },
-            Resolve(ResolveStage),
+        if matches!(self, Prepare) {
+            return prepare(env, rdg, bb);
         }
-        let stage = match *self {
-            Prepare => return prepare(env, rdg, bb),
-            Place => ActiveStage::Placement(PlacementStage::Place),
-            Mark => ActiveStage::Placement(PlacementStage::Mark),
-            Spawn => ActiveStage::Placement(PlacementStage::Spawn),
-            ProjectBrdf => ActiveStage::Placement(PlacementStage::ProjectBrdf),
-            Schedule => ActiveStage::Placement(PlacementStage::Schedule),
-            Trace => ActiveStage::Trace { bounce: false },
-            Bounce => ActiveStage::Trace { bounce: true },
-            Scatter => ActiveStage::Resolve(ResolveStage::Scatter),
-            Filter1 => ActiveStage::Resolve(ResolveStage::Filter1),
-            Filter2 => ActiveStage::Resolve(ResolveStage::Filter2),
-            Filter3 => ActiveStage::Resolve(ResolveStage::Filter3),
-            Resolve => ActiveStage::Resolve(ResolveStage::Resolve),
-        };
         let res = *bb.require_slot::<GiResources>()?;
         let pc = res.base_push(env, rdg, bb);
-        match stage {
-            ActiveStage::Placement(s) => record_placement(s, env, rdg, bb, res, pc),
-            ActiveStage::Trace { bounce } => wavefront::record_trace(bounce, env, rdg, bb, res, pc),
-            ActiveStage::Resolve(s) => resolve::record_resolve(s, env, rdg, bb, res, pc),
+        match *self {
+            Prepare => unreachable!(),
+            Place => record_placement(PlacementStage::Place, env, rdg, bb, res, pc),
+            Mark => record_placement(PlacementStage::Mark, env, rdg, bb, res, pc),
+            Spawn => record_placement(PlacementStage::Spawn, env, rdg, bb, res, pc),
+            ProjectBrdf => record_placement(PlacementStage::ProjectBrdf, env, rdg, bb, res, pc),
+            Schedule => record_schedule(env, rdg, bb, res, pc),
+            Trace | Bounce => {
+                wavefront::record_trace(matches!(self, Bounce), env, rdg, bb, res, pc)
+            }
+            Scatter => resolve::record_filter(FilterStage::Scatter, env, rdg, res, pc),
+            Filter1 => resolve::record_filter(FilterStage::Filter1, env, rdg, res, pc),
+            Filter2 => resolve::record_filter(FilterStage::Filter2, env, rdg, res, pc),
+            Filter3 => resolve::record_filter(FilterStage::Filter3, env, rdg, res, pc),
+            Resolve => resolve::record_screen_resolve(env, rdg, bb, res, pc),
         }
     }
 }

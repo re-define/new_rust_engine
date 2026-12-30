@@ -99,14 +99,16 @@ impl RayScene {
         let (build, _did_incremental) = PtlasTopLevel::prepare_indirect_from(
             d,
             &mut self.ptlas,
-            prepared.config,
-            prepared.cmds_bda,
-            PTLAS_INDIRECT_COMMAND_BYTES as u64,
-            prepared.count_bda,
-            None,
-            prepared.force_rebuild,
-            input.deletions,
-            input.cur_tl + MAX_FRAMES_IN_FLIGHT as u64,
+            engine_rhi_vulkan::mega::PtlasBuildInput {
+                cfg: prepared.config,
+                src_infos_bda: prepared.cmds_bda,
+                src_infos_bytes: PTLAS_INDIRECT_COMMAND_BYTES as u64,
+                src_infos_count_bda: prepared.count_bda,
+                prev_src: None,
+                force_rebuild: prepared.force_rebuild,
+                deletions: input.deletions,
+                retire_tl: input.cur_tl + MAX_FRAMES_IN_FLIGHT as u64,
+            },
         )?;
         let mut ptlas_deps = vec![
             (

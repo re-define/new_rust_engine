@@ -25,6 +25,17 @@ engine_render_core::define_compute_pipelines! {
     }
 }
 
+impl RayShadowPipeline {
+    #[inline]
+    pub(crate) fn select(&self, rays: &engine_render_core::ray_scene::RayScene) -> PipelineHandle {
+        rays.select_traversal_pipeline(
+            self.ray_shadow_fixed,
+            self.ray_shadow_no_vm,
+            self.ray_shadow,
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CutoutPair {
     full: PipelineHandle,

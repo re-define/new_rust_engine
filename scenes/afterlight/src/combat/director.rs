@@ -304,16 +304,16 @@ impl CombatVfxDirector {
                     (y_base + 0.55) as f64,
                     (ang.sin() * r_out) as f64,
                 );
-            vfx.push_ribbon_sample(
-                103,
+            vfx.push_ribbon_sample(engine_sim::authoring::VfxRibbonSample {
+                trail_id: 103,
                 base,
                 tip,
-                [2.4, 5.2, 16.0, 0.90],
-                0.38,
-                VfxRibbonStyle::BladeSlash,
-                0.62,
-                1.35,
-            );
+                color_hdr: [2.4, 5.2, 16.0, 0.90],
+                max_age_s: 0.38,
+                style: VfxRibbonStyle::BladeSlash,
+                noise_erosion: 0.62,
+                core_boost: 1.35,
+            });
         }
     }
 }

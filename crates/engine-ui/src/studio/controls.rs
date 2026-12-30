@@ -1,28 +1,20 @@
 //! Controls tab: GPU/simulation summary, camera mode toggle & hints, and modular render toggles.
 
 use super::{StudioView, UiCommand, widgets};
-use engine_telemetry::TelemetrySnapshot;
+use engine_telemetry::{TelemetrySnapshot, commands as cmd};
 use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
 
 impl StudioView {
-    fn toggle_shadows(&mut self, cx: &mut Context<Self>) {
-        self.shadows_on = !self.shadows_on;
-        self.command(UiCommand::set_shadows_enabled(self.shadows_on), cx);
-    }
-
-    fn toggle_denoise(&mut self, cx: &mut Context<Self>) {
-        self.denoise_on = !self.denoise_on;
-        self.command(UiCommand::set_denoise_enabled(self.denoise_on), cx);
-    }
-
-    fn toggle_taa(&mut self, cx: &mut Context<Self>) {
-        self.taa_on = !self.taa_on;
-        self.command(UiCommand::set_taa_enabled(self.taa_on), cx);
-    }
-
-    fn toggle_day_cycle(&mut self, cx: &mut Context<Self>) {
-        self.day_cycle_on = !self.day_cycle_on;
-        self.command(UiCommand::set_day_cycle_enabled(self.day_cycle_on), cx);
+    fn toggle_render_flag(
+        &mut self,
+        field: fn(&mut Self) -> &mut bool,
+        build: fn(bool) -> UiCommand,
+        cx: &mut Context<Self>,
+    ) {
+        let flag = field(self);
+        *flag = !*flag;
+        let enabled = *flag;
+        self.command(build(enabled), cx);
     }
 
     pub(super) fn render_controls_panel(
@@ -38,13 +30,16 @@ impl StudioView {
         let toggle_btn = |id: &'static str,
                           label: &'static str,
                           active: bool,
-                          on_click: fn(&mut Self, &mut Context<Self>)| {
+                          field: fn(&mut Self) -> &mut bool,
+                          build: fn(bool) -> UiCommand| {
             div()
                 .id(id)
                 .px(px(8.0))
                 .py(px(4.0))
                 .bg(if active { rgb(0x234466) } else { rgb(0x222834) })
-                .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.toggle_render_flag(field, build, cx)),
+                )
                 .child(format!("{label}: {}", if active { "ON" } else { "OFF" }))
         };
 
@@ -85,7 +80,9 @@ impl StudioView {
                     } else {
                         rgb(0x285a3a)
                     })
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_tour(cx)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.command(UiCommand::new(cmd::ToggleTour), cx);
+                    }))
                     .child(format!(
                         "Camera [F]: {}",
                         if self.tour_on {
@@ -115,25 +112,29 @@ impl StudioView {
                 "btn-shadows",
                 "Shadows",
                 self.shadows_on,
-                Self::toggle_shadows,
+                |s| &mut s.shadows_on,
+                UiCommand::set_shadows_enabled,
             ))
             .child(toggle_btn(
                 "btn-denoise",
                 "Denoiser (ReLAX)",
                 self.denoise_on,
-                Self::toggle_denoise,
+                |s| &mut s.denoise_on,
+                UiCommand::set_denoise_enabled,
             ))
             .child(toggle_btn(
                 "btn-taa",
                 "Post TAA + ACES",
                 self.taa_on,
-                Self::toggle_taa,
+                |s| &mut s.taa_on,
+                UiCommand::set_taa_enabled,
             ))
             .child(toggle_btn(
                 "btn-day",
                 "24h Day-Night Cycle",
                 self.day_cycle_on,
-                Self::toggle_day_cycle,
+                |s| &mut s.day_cycle_on,
+                UiCommand::set_day_cycle_enabled,
             ))
     }
 }

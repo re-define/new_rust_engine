@@ -165,14 +165,16 @@ fn vulkan_staging_secondary_transfer_and_pipelined_rhi_thread() -> Result<()> {
 
         let img = GpuImage::new_2d(
             Arc::clone(&device),
-            MemoryClass::Target,
-            "m1-offscreen",
-            64,
-            64,
-            Format::R8G8B8A8Unorm,
-            ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC,
-            ImageAspect::COLOR,
-            1,
+            engine_rhi::RhiImageDesc {
+                name: "m1-offscreen",
+                width: 64,
+                height: 64,
+                format: Format::R8G8B8A8Unorm,
+                usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC,
+                aspect: ImageAspect::COLOR,
+                mip_levels: 1,
+                memory_class: MemoryClass::Target as u8,
+            },
         )?;
         let readback = GpuBuffer::new(
             Arc::clone(&device),
@@ -213,12 +215,16 @@ fn vulkan_staging_secondary_transfer_and_pipelined_rhi_thread() -> Result<()> {
                             image_barriers: vec![ImageBarrierDesc::full_range(
                                 img.handle,
                                 ImageAspect::COLOR,
-                                StageFlags::TOP_OF_PIPE,
-                                AccessFlags::NONE,
-                                StageFlags::COLOR_ATTACHMENT_OUTPUT,
-                                AccessFlags::COLOR_ATTACHMENT_WRITE,
-                                ImageLayout::Undefined,
-                                ImageLayout::ColorAttachmentOptimal,
+                                (
+                                    StageFlags::TOP_OF_PIPE,
+                                    AccessFlags::NONE,
+                                    ImageLayout::Undefined,
+                                ),
+                                (
+                                    StageFlags::COLOR_ATTACHMENT_OUTPUT,
+                                    AccessFlags::COLOR_ATTACHMENT_WRITE,
+                                    ImageLayout::ColorAttachmentOptimal,
+                                ),
                             )],
                             buffer_barriers: vec![],
                         },
@@ -248,12 +254,16 @@ fn vulkan_staging_secondary_transfer_and_pipelined_rhi_thread() -> Result<()> {
                             image_barriers: vec![ImageBarrierDesc::full_range(
                                 img.handle,
                                 ImageAspect::COLOR,
-                                StageFlags::COLOR_ATTACHMENT_OUTPUT,
-                                AccessFlags::COLOR_ATTACHMENT_WRITE,
-                                StageFlags::COPY,
-                                AccessFlags::TRANSFER_READ,
-                                ImageLayout::ColorAttachmentOptimal,
-                                ImageLayout::TransferSrcOptimal,
+                                (
+                                    StageFlags::COLOR_ATTACHMENT_OUTPUT,
+                                    AccessFlags::COLOR_ATTACHMENT_WRITE,
+                                    ImageLayout::ColorAttachmentOptimal,
+                                ),
+                                (
+                                    StageFlags::COPY,
+                                    AccessFlags::TRANSFER_READ,
+                                    ImageLayout::TransferSrcOptimal,
+                                ),
                             )],
                             buffer_barriers: vec![],
                         },

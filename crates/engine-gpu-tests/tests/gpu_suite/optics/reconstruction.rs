@@ -68,7 +68,7 @@ fn tonemap_reads_sky_guide(nodes: &[engine_core::system_graph::GraphNode]) -> bo
         .iter()
         .find(|p| !p.skipped && p.name == "CasBloomAcesTonemapPass")
         .expect("missing tonemap pass");
-    tone.reads.iter().any(|s| s.starts_with("gbuf_normal [I"))
+    node_reads(tone, "gbuf_normal [I")
 }
 
 /// Make every corner cross a color cut. This catches stale borders, a stale
@@ -94,7 +94,7 @@ fn check_frames(
         let result = e.step_frame(cam.clone(), dt, true, None, phase)?;
         let graph = result.metrics.rdg.graph.as_ref().unwrap();
         assert!(!tonemap_reads_sky_guide(&graph.gpu.nodes));
-        let ran = |name: &str| graph.gpu.nodes.iter().any(|p| p.name == name && !p.skipped);
+        let ran = |name: &str| pass_ran(&graph.gpu.nodes, name);
         let pass = passes[usize::from(frame > 0)];
         assert!(ran(pass), "frame {frame}, missing {pass}");
         let provider = !matches!(pass, "SpatialResolve" | "TaaResolvePass");

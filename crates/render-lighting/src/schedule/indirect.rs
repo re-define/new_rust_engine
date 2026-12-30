@@ -9,7 +9,8 @@ pub fn add_indirect_systems(g: &mut RenderSystemGraph) {
     world_cache(g);
     place_probes(g);
     add_probe_volume::<false>(g);
-    gather_probes(g);
+    trace_probes(g);
+    filter_and_resolve_probes(g);
     irradiance_field(g);
 }
 
@@ -175,162 +176,160 @@ impl<const IRRADIANCE: bool> GraphProduct for ProbeHits<IRRADIANCE> {
     const ASYNC_COMPUTE: bool = true;
 }
 
-fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
-    struct Specs<const IRRADIANCE: bool>;
-    impl<const IRRADIANCE: bool> Specs<IRRADIANCE> {
-        const VOLUME: &str = ProbeVolume::<IRRADIANCE>::NAME;
-        const DEMAND: &str =
-            pick::<IRRADIANCE>(prod::RadianceDemand::NAME, prod::IrradianceDemand::NAME);
-        const PRIORITIES: &str = pick::<IRRADIANCE>(
-            prod::RadiancePriorities::NAME,
-            prod::IrradiancePriorities::NAME,
-        );
-        const CUTOFF: &str =
-            pick::<IRRADIANCE>(prod::RadianceCutoff::NAME, prod::IrradianceCutoff::NAME);
-        const QUEUE: &str =
-            pick::<IRRADIANCE>(prod::RadianceQueue::NAME, prod::IrradianceQueue::NAME);
-        const GUIDE_OUT: &str =
-            pick::<IRRADIANCE>(prod::RadianceBrdf::NAME, prod::FieldOffsets::NAME);
-        const TILES: &str =
-            pick::<IRRADIANCE>(prod::RadianceTiles::NAME, prod::IrradianceTiles::NAME);
-        const HITS: &str = ProbeHits::<IRRADIANCE>::NAME;
-        const RAW: &str = pick::<IRRADIANCE>(prod::RadianceRaw::NAME, prod::IrradianceRaw::NAME);
-        const FILTERED: &str =
-            pick::<IRRADIANCE>(prod::RadianceFiltered::NAME, prod::IrradianceFiltered::NAME);
-        const PUBLISHED: &str =
-            pick::<IRRADIANCE>(prod::DirectionalCache::NAME, prod::FieldRays::NAME);
+struct ProbeSpecs<const IRRADIANCE: bool>;
 
-        const ALL: [(S, ProbeUpdate<IRRADIANCE>); 10] = [
-            (
-                S::new(pick::<IRRADIANCE>("RadianceBegin", "IrradianceBegin"))
-                    .reads(&[prod::View::NAME])
-                    .writes(&[Self::VOLUME]),
-                ProbeUpdate::Begin,
-            ),
-            (
-                S::new(pick::<IRRADIANCE>("RadianceMark", "IrradianceMark"))
-                    .reads(if IRRADIANCE {
-                        &[
-                            prod::View::NAME,
-                            Self::VOLUME,
-                            prod::Visibility::NAME,
-                            prod::GBuffer::NAME,
-                        ]
-                    } else {
-                        &[
-                            prod::View::NAME,
-                            Self::VOLUME,
-                            prod::GiSeeds::NAME,
-                            prod::Visibility::NAME,
-                            prod::GBuffer::NAME,
-                        ]
-                    })
-                    .writes(&[Self::DEMAND]),
-                ProbeUpdate::Mark,
-            ),
-            (
-                S::new(pick::<IRRADIANCE>("RadianceRank", "IrradianceRank"))
-                    .reads(&[prod::View::NAME, Self::DEMAND, prod::WorldLightGrid::NAME])
-                    .writes(&[Self::PRIORITIES]),
-                ProbeUpdate::Rank,
-            ),
-            (
-                S::new(pick::<IRRADIANCE>("RadianceBudget", "IrradianceBudget"))
-                    .reads(&[Self::PRIORITIES])
-                    .writes(&[Self::CUTOFF]),
-                ProbeUpdate::Budget,
-            ),
-            (
-                S::new(pick::<IRRADIANCE>("RadianceCompact", "IrradianceCompact"))
-                    .reads(&[Self::CUTOFF, Self::PRIORITIES])
-                    .writes(&[Self::QUEUE]),
-                ProbeUpdate::Compact,
-            ),
-            (
-                S::new(pick::<IRRADIANCE>(
-                    "RadianceScatterBrdf",
-                    "IrradianceRelocate",
-                ))
+impl<const IRRADIANCE: bool> ProbeSpecs<IRRADIANCE> {
+    const VOLUME: &str = ProbeVolume::<IRRADIANCE>::NAME;
+    const DEMAND: &str =
+        pick::<IRRADIANCE>(prod::RadianceDemand::NAME, prod::IrradianceDemand::NAME);
+    const PRIORITIES: &str = pick::<IRRADIANCE>(
+        prod::RadiancePriorities::NAME,
+        prod::IrradiancePriorities::NAME,
+    );
+    const CUTOFF: &str =
+        pick::<IRRADIANCE>(prod::RadianceCutoff::NAME, prod::IrradianceCutoff::NAME);
+    const QUEUE: &str = pick::<IRRADIANCE>(prod::RadianceQueue::NAME, prod::IrradianceQueue::NAME);
+    const GUIDE_OUT: &str = pick::<IRRADIANCE>(prod::RadianceBrdf::NAME, prod::FieldOffsets::NAME);
+    const TILES: &str = pick::<IRRADIANCE>(prod::RadianceTiles::NAME, prod::IrradianceTiles::NAME);
+    const HITS: &str = ProbeHits::<IRRADIANCE>::NAME;
+    const RAW: &str = pick::<IRRADIANCE>(prod::RadianceRaw::NAME, prod::IrradianceRaw::NAME);
+    const FILTERED: &str =
+        pick::<IRRADIANCE>(prod::RadianceFiltered::NAME, prod::IrradianceFiltered::NAME);
+    const PUBLISHED: &str = pick::<IRRADIANCE>(prod::DirectionalCache::NAME, prod::FieldRays::NAME);
+
+    const ALL: [(S, ProbeUpdate<IRRADIANCE>); 10] = [
+        (
+            S::new(pick::<IRRADIANCE>("RadianceBegin", "IrradianceBegin"))
+                .reads(&[prod::View::NAME])
+                .writes(&[Self::VOLUME]),
+            ProbeUpdate::Begin,
+        ),
+        (
+            S::new(pick::<IRRADIANCE>("RadianceMark", "IrradianceMark"))
                 .reads(if IRRADIANCE {
                     &[
                         prod::View::NAME,
-                        Self::QUEUE,
+                        Self::VOLUME,
                         prod::Visibility::NAME,
                         prod::GBuffer::NAME,
                     ]
                 } else {
                     &[
                         prod::View::NAME,
-                        Self::QUEUE,
+                        Self::VOLUME,
                         prod::GiSeeds::NAME,
                         prod::Visibility::NAME,
                         prod::GBuffer::NAME,
                     ]
                 })
-                .writes(&[Self::GUIDE_OUT]),
-                ProbeUpdate::Guide,
-            ),
-            (
-                S::new(pick::<IRRADIANCE>(
-                    "RadianceBuildTiles",
-                    "IrradianceBuildTiles",
-                ))
-                .reads(&[Self::QUEUE, Self::GUIDE_OUT])
-                .writes(&[Self::TILES]),
-                ProbeUpdate::Tiles,
-            ),
-            (
-                S::new(pick::<IRRADIANCE>("RadianceTrace", "IrradianceTrace"))
-                    .reads(&[
-                        prod::View::NAME,
-                        Self::QUEUE,
-                        Self::TILES,
-                        prod::Materials::NAME,
-                        prod::TLAS::NAME,
-                    ])
-                    .writes(&[Self::HITS]),
-                ProbeUpdate::Trace,
-            ),
-            (
-                S::new(pick::<IRRADIANCE>("RadianceDecode", "IrradianceDecode"))
-                    .reads(&[
-                        prod::View::NAME,
-                        prod::WorldCache::NAME,
-                        Self::QUEUE,
-                        Self::HITS,
-                        prod::Materials::NAME,
-                        prod::LightBuffer::NAME,
-                        prod::WorldLightGrid::NAME,
-                        prod::TLAS::NAME,
-                        prod::GBuffer::NAME,
-                        prod::Visibility::NAME,
-                        prod::MotionVectors::NAME,
-                        prod::DiffuseExitance::NAME,
-                        prod::CloudDensity::NAME,
-                        prod::SkySH::NAME,
-                    ])
-                    .writes(&[Self::RAW]),
-                ProbeUpdate::Decode,
-            ),
-            (
-                S::new(pick::<IRRADIANCE>("RadianceFilter", "IrradianceFilter"))
-                    .reads(&[
-                        Self::RAW,
-                        Self::QUEUE,
-                        prod::View::NAME,
-                        prod::WorldLightGrid::NAME,
-                    ])
-                    .writes(&[Self::FILTERED, Self::PUBLISHED]),
-                ProbeUpdate::Filter,
-            ),
-        ];
-    }
-    for (spec, stage) in Specs::<IRRADIANCE>::ALL {
+                .writes(&[Self::DEMAND]),
+            ProbeUpdate::Mark,
+        ),
+        (
+            S::new(pick::<IRRADIANCE>("RadianceRank", "IrradianceRank"))
+                .reads(&[prod::View::NAME, Self::DEMAND, prod::WorldLightGrid::NAME])
+                .writes(&[Self::PRIORITIES]),
+            ProbeUpdate::Rank,
+        ),
+        (
+            S::new(pick::<IRRADIANCE>("RadianceBudget", "IrradianceBudget"))
+                .reads(&[Self::PRIORITIES])
+                .writes(&[Self::CUTOFF]),
+            ProbeUpdate::Budget,
+        ),
+        (
+            S::new(pick::<IRRADIANCE>("RadianceCompact", "IrradianceCompact"))
+                .reads(&[Self::CUTOFF, Self::PRIORITIES])
+                .writes(&[Self::QUEUE]),
+            ProbeUpdate::Compact,
+        ),
+        (
+            S::new(pick::<IRRADIANCE>(
+                "RadianceScatterBrdf",
+                "IrradianceRelocate",
+            ))
+            .reads(if IRRADIANCE {
+                &[
+                    prod::View::NAME,
+                    Self::QUEUE,
+                    prod::Visibility::NAME,
+                    prod::GBuffer::NAME,
+                ]
+            } else {
+                &[
+                    prod::View::NAME,
+                    Self::QUEUE,
+                    prod::GiSeeds::NAME,
+                    prod::Visibility::NAME,
+                    prod::GBuffer::NAME,
+                ]
+            })
+            .writes(&[Self::GUIDE_OUT]),
+            ProbeUpdate::Guide,
+        ),
+        (
+            S::new(pick::<IRRADIANCE>(
+                "RadianceBuildTiles",
+                "IrradianceBuildTiles",
+            ))
+            .reads(&[Self::QUEUE, Self::GUIDE_OUT])
+            .writes(&[Self::TILES]),
+            ProbeUpdate::Tiles,
+        ),
+        (
+            S::new(pick::<IRRADIANCE>("RadianceTrace", "IrradianceTrace"))
+                .reads(&[
+                    prod::View::NAME,
+                    Self::QUEUE,
+                    Self::TILES,
+                    prod::Materials::NAME,
+                    prod::TLAS::NAME,
+                ])
+                .writes(&[Self::HITS]),
+            ProbeUpdate::Trace,
+        ),
+        (
+            S::new(pick::<IRRADIANCE>("RadianceDecode", "IrradianceDecode"))
+                .reads(&[
+                    prod::View::NAME,
+                    prod::WorldCache::NAME,
+                    Self::QUEUE,
+                    Self::HITS,
+                    prod::Materials::NAME,
+                    prod::LightBuffer::NAME,
+                    prod::WorldLightGrid::NAME,
+                    prod::TLAS::NAME,
+                    prod::GBuffer::NAME,
+                    prod::Visibility::NAME,
+                    prod::MotionVectors::NAME,
+                    prod::DiffuseExitance::NAME,
+                    prod::CloudDensity::NAME,
+                    prod::SkySH::NAME,
+                ])
+                .writes(&[Self::RAW]),
+            ProbeUpdate::Decode,
+        ),
+        (
+            S::new(pick::<IRRADIANCE>("RadianceFilter", "IrradianceFilter"))
+                .reads(&[
+                    Self::RAW,
+                    Self::QUEUE,
+                    prod::View::NAME,
+                    prod::WorldLightGrid::NAME,
+                ])
+                .writes(&[Self::FILTERED, Self::PUBLISHED]),
+            ProbeUpdate::Filter,
+        ),
+    ];
+}
+
+fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
+    for (spec, stage) in ProbeSpecs::<IRRADIANCE>::ALL {
         g.add(spec, stage);
     }
 }
 
-fn gather_probes(g: &mut RenderSystemGraph) {
+fn trace_probes(g: &mut RenderSystemGraph) {
     g.add(
         S::new("GiScheduleRays")
             .reads(&[
@@ -390,6 +389,9 @@ fn gather_probes(g: &mut RenderSystemGraph) {
             .writes(&[prod::GiRayLights::NAME]),
         Gi12::Bounce,
     );
+}
+
+fn filter_and_resolve_probes(g: &mut RenderSystemGraph) {
     g.add(
         S::new("GiScatter")
             .reads(&[

@@ -124,26 +124,26 @@ impl VsmShadowState {
             VSM_MASK_BYTES + VSM_TOTAL_PAGES * 8,
             storage_dst,
         )?;
-        let shadow_map_far = scene.create_image_2d(
-            MemoryClass::Shadow,
-            "ShadowMap_Far",
-            engine_render_core::layout::FAR_SHADOW_RES,
-            engine_render_core::layout::FAR_SHADOW_RES,
-            Format::D32Sfloat,
-            ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
-            ImageAspect::DEPTH,
-            1,
-        )?;
-        let vsm_pool = scene.create_image_2d(
-            MemoryClass::Shadow,
-            "VsmPhysicalPool_DualSlice_2048x4096",
-            VSM_POOL_TILES_X * VSM_PAGE_TEXELS,
-            2 * (VSM_POOL_CAPACITY as u32 / VSM_POOL_TILES_X) * VSM_PAGE_TEXELS,
-            Format::R32Sfloat,
-            ImageUsage::SAMPLED | ImageUsage::STORAGE,
-            ImageAspect::COLOR,
-            1,
-        )?;
+        let shadow_map_far = scene.create_image_2d(engine_rhi::RhiImageDesc {
+            name: "ShadowMap_Far",
+            width: engine_render_core::layout::FAR_SHADOW_RES,
+            height: engine_render_core::layout::FAR_SHADOW_RES,
+            format: Format::D32Sfloat,
+            usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
+            aspect: ImageAspect::DEPTH,
+            mip_levels: 1,
+            memory_class: MemoryClass::Shadow as u8,
+        })?;
+        let vsm_pool = scene.create_image_2d(engine_rhi::RhiImageDesc {
+            name: "VsmPhysicalPool_DualSlice_2048x4096",
+            width: VSM_POOL_TILES_X * VSM_PAGE_TEXELS,
+            height: 2 * (VSM_POOL_CAPACITY as u32 / VSM_POOL_TILES_X) * VSM_PAGE_TEXELS,
+            format: Format::R32Sfloat,
+            usage: ImageUsage::SAMPLED | ImageUsage::STORAGE,
+            aspect: ImageAspect::COLOR,
+            mip_levels: 1,
+            memory_class: MemoryClass::Shadow as u8,
+        })?;
 
         scene.immediate_submit(|enc| {
             enc.fill_buffer(tags_buf.handle, 0, WHOLE_SIZE, 0);

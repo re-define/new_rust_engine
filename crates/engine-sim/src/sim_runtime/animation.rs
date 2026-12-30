@@ -1,24 +1,14 @@
 use super::*;
+mod crowd;
 mod demand;
+mod post;
 mod publication;
+
+use crowd::CrowdAliaser;
+pub(super) use crowd::CrowdBucketKey;
 use demand::RigConsumers;
 pub(super) use publication::PosePublication;
 pub use publication::PosePublicationStats;
-
-/// UE6 `UAFMass`-modeled distant crowd phase-bucket key (`> 56 m`, reduced cadence silhouette tier).
-/// Actors matching `(skeleton, clip_range, 16-bucket quantized phase, mirrored)` share one FK
-/// evaluation and alias the bucket leader's `SkinMatrices` slice in `frame.skins`.
-pub(super) const CROWD_PHASE_BUCKETS: u8 = 16;
-pub(super) const CROWD_ALIAS_MIN_DIST_SQ: f64 = 56.0 * 56.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct CrowdBucketKey {
-    pub skeleton: AssetId,
-    pub clip_start: u32,
-    pub clip_end: u32,
-    pub phase_bucket: u8,
-    pub mirrored: bool,
-}
 
 #[derive(Default)]
 pub(super) struct RigCache {
@@ -58,6 +48,7 @@ impl RigCache {
             }
         }
     }
+
     pub(super) fn ensure(
         &mut self,
         assets: &AssetRegistry,
@@ -91,8 +82,7 @@ pub(super) fn set_gait(
     hint: Option<(&str, f32)>,
     velocity: Vec3,
 ) -> bool {
-    let v = velocity;
-    let speed = Vec3::new(v.x, 0., v.z).length();
+    let speed = Vec3::new(velocity.x, 0., velocity.z).length();
     // An explicit action family is a hard constraint. Otherwise a
     // configured database chooses the gait from the live query.
     let (clip, natural) = if bank.pose_search_dimensions().is_some() && hint.is_none() {
@@ -146,78 +136,30 @@ fn fill_foliage_palettes(
     }
 }
 
-/// `UAFMass` distant crowd phase-bucket deduplication helper:
-/// Distant `> 56 m` reduced-cadence (`<= 30 Hz`) silhouette actors without sockets,
-/// physical bones, warp targets, simulation graphs, modules, or upper-body overlays
-/// alias a single leader's evaluated `SkinMatrices` slice per 16-bucket phase.
-struct CrowdAliaser<'a> {
-    camera_pos: DVec3,
-    dt: f32,
-    leaders: &'a mut HashMap<CrowdBucketKey, (usize, EntityId)>,
-    aliases: &'a mut Vec<(usize, EntityId, usize)>,
-    publication: &'a mut PosePublication,
-}
-
-impl CrowdAliaser<'_> {
-    fn try_alias(
-        &mut self,
-        input: &ActorInput,
-        entity: EntityId,
-        rig: &RigBinding,
-        uaf: &mut UafInstance,
-    ) -> bool {
-        let can_alias = input.interval >= 1.0 / 31.0
-            && self.camera_pos.distance_squared(input.position) > CROWD_ALIAS_MIN_DIST_SQ
-            && input.targets.is_empty()
-            && uaf.simulation().is_none()
-            && !uaf.upper_body_overlay
-            && !uaf.palette.is_empty()
-            && uaf.palette.len() == rig.skeleton.joint_names.len();
-        if !can_alias {
-            return false;
+fn record_previous_palette(
+    publication: &mut PosePublication,
+    entity: EntityId,
+    previous: Option<&[Mat4]>,
+    resets_history: bool,
+    skin_matrices: &mut Vec<Mat4>,
+) {
+    // Pose cadence resets on state/clip changes. The last displayed
+    // palette is still the source of vertex motion on those frames.
+    if let Some(previous) = previous {
+        let slice = (skin_matrices.len() as u32, previous.len() as u32);
+        skin_matrices.extend_from_slice(previous);
+        publication.previous.insert(entity, slice);
+    } else if resets_history {
+        if let Some(&slice) = publication.current.get(&entity) {
+            publication.previous.insert(entity, slice);
         }
-        let Some(range) = uaf.desired_clip_range.as_ref().filter(|r| !r.is_empty()) else {
-            return false;
-        };
-        let clip_len = range.len().max(1);
-        let rel = uaf.current_sample.saturating_sub(range.start) % clip_len;
-        let frac = ((rel as f32 + uaf.sample_fraction) / clip_len as f32).fract();
-        let phase_bucket = ((frac.clamp(0.0, 0.9999) * f32::from(CROWD_PHASE_BUCKETS)) as u8)
-            % CROWD_PHASE_BUCKETS;
-        let bucket_key = CrowdBucketKey {
-            skeleton: input.skeleton,
-            clip_start: range.start as u32,
-            clip_end: range.end as u32,
-            phase_bucket,
-            mirrored: uaf.mirrored,
-        };
-        if let Some(&(leader_idx, leader_entity)) = self.leaders.get(&bucket_key) {
-            // Advance scalar playback clock lightly so phase walks smoothly across buckets.
-            let adv = uaf.sample_fraction
-                + self.dt.max(0.0) * rig.bank.fps * uaf.playback_speed.clamp(0.45, 1.85);
-            let next_rel = (rel + adv.floor() as usize) % clip_len;
-            uaf.current_sample = range.start + next_rel;
-            uaf.sample_fraction = adv.fract();
-            uaf.clip_time_s += self.dt.max(0.0);
-            if let Some(&leader_prev) = self.publication.previous.get(&leader_entity) {
-                self.publication.previous.insert(entity, leader_prev);
-            } else if let Some(&slice) = self.publication.current.get(&entity) {
-                self.publication.previous.insert(entity, slice);
-            }
-            self.aliases.push((input.index, entity, leader_idx));
-            return true;
-        }
-        self.leaders.insert(bucket_key, (input.index, entity));
-        false
+    } else {
+        publication.previous.remove(&entity);
     }
 }
 
 impl SimRuntime {
-    pub(super) fn evaluate_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let camera = frame.camera;
-        let dt = frame.ctx.dt();
-        let resets_history = frame.ctx.time.resets_history();
-        let roster = simulation::AgentRoster::snapshot(&self.world);
+    fn refresh_animation_rigs(&mut self, roster: &[EntityId]) -> Result<bool> {
         let anim = &mut self.animation;
         anim.rigs.invalidate_changed(&self.assets);
         anim.selection.clear();
@@ -230,7 +172,7 @@ impl SimRuntime {
             anim.rigs.ensure(&self.assets, skeleton, bank);
             let rig = anim.rigs.entries.get(&skeleton);
             for input in group {
-                anim.selection.push(roster.ids()[input.index]);
+                anim.selection.push(roster[input.index]);
                 if let Some(rig) = rig {
                     resize |= anim
                         .publication
@@ -241,9 +183,18 @@ impl SimRuntime {
         anim.rigs.consumers.refresh(
             &mut self.world,
             &self.assets,
-            roster.ids(),
+            roster,
             &mut anim.rigs.entries,
         )?;
+        Ok(resize)
+    }
+
+    fn prepare_animation_palettes(
+        &mut self,
+        frame: &mut Frame<'_>,
+        roster: &[EntityId],
+        resize: bool,
+    ) -> Result<Vec<Mat4>> {
         // Keep both foliage palettes at fixed offsets before character data.
         // Keep the actual wind pose, including the previous wind strength.
         let has_wind = self.world.has_foliage_entities()
@@ -253,15 +204,18 @@ impl SimRuntime {
                 .resource::<engine_world::static_scene::StaticScene>()
                 .is_some_and(|scene| scene.has_wind);
         let foliage = has_wind.then(|| {
-            evaluate_foliage_wind_palettes(frame.ctx.time.game_end_s as f32, camera.wind_strength)
+            evaluate_foliage_wind_palettes(
+                frame.ctx.time.game_end_s as f32,
+                frame.camera.wind_strength,
+            )
         });
         let foliage_size = foliage.as_ref().map_or(0, |m| m.len() * 2);
         let recycled = self
             .extraction_cache
             .resume_frame(std::mem::take(&mut frame.recycled_buffers));
-        let mut skin_matrices = anim.prepare_palettes(
+        let mut skin_matrices = self.animation.prepare_palettes(
             &self.world,
-            roster.ids(),
+            roster,
             frame.ctx.time.frame_id,
             foliage_size,
             resize,
@@ -269,13 +223,24 @@ impl SimRuntime {
         )?;
         frame.foliage = fill_foliage_palettes(
             foliage,
-            resets_history,
+            frame.ctx.time.resets_history(),
             &mut self.last_foliage_pose,
             &mut skin_matrices,
         );
+        Ok(skin_matrices)
+    }
+
+    pub(super) fn evaluate_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        let camera = frame.camera;
+        let dt = frame.ctx.dt();
+        let resets_history = frame.ctx.time.resets_history();
+        let roster = simulation::AgentRoster::snapshot(&self.world);
+        let resize = self.refresh_animation_rigs(roster.ids())?;
+        let mut skin_matrices = self.prepare_animation_palettes(frame, roster.ids(), resize)?;
 
         // Copy the last displayed palettes directly into the immutable frame before
         // workers overwrite the actors' persistent palettes. Sleepers alias the resident slice.
+        let anim = &mut self.animation;
         anim.crowd_leaders.clear();
         anim.crowd_aliases.clear();
         let mut crowd = CrowdAliaser {
@@ -329,28 +294,23 @@ impl SimRuntime {
                     continue;
                 }
 
-                // Pose cadence resets on state/clip changes. The last displayed
-                // palette is still the source of vertex motion on those frames.
-                if !resets_history
+                let previous = (!resets_history
                     && !uaf.palette.is_empty()
-                    && uaf.palette.len() == rig.skeleton.joint_names.len()
-                {
-                    let slice = (skin_matrices.len() as u32, uaf.palette.len() as u32);
-                    let previous = anim
-                        .physical
+                    && uaf.palette.len() == rig.skeleton.joint_names.len())
+                .then(|| {
+                    anim.physical
                         .get(&entity)
                         .map(|p| p.previous.as_slice())
                         .filter(|p| p.len() == uaf.palette.len())
-                        .unwrap_or(&uaf.palette);
-                    skin_matrices.extend_from_slice(previous);
-                    crowd.publication.previous.insert(entity, slice);
-                } else if resets_history {
-                    if let Some(&slice) = crowd.publication.current.get(&entity) {
-                        crowd.publication.previous.insert(entity, slice);
-                    }
-                } else {
-                    crowd.publication.previous.remove(&entity);
-                }
+                        .unwrap_or(&uaf.palette)
+                });
+                record_previous_palette(
+                    crowd.publication,
+                    entity,
+                    previous,
+                    resets_history,
+                    &mut skin_matrices,
+                );
                 jobs.push(PoseJob {
                     instance: uaf,
                     skeleton: &rig.skeleton,
@@ -401,189 +361,6 @@ impl SimRuntime {
         events.frame_id = frame.ctx.time.frame_id;
         std::mem::swap(&mut events.entries, &mut anim.events);
         frame.skins = skin_matrices;
-        Ok(())
-    }
-    /// PrePhysics pose publication: copies evaluated UAF palettes into `frame.skins`
-    /// and prepares kinematic bone targets / dynamic `JointDrive` motors before `PhysicsSimulation`.
-    pub(super) fn publish_poses(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let anim = &mut self.animation;
-        let phys_in = &mut frame.physics;
-        let skin_matrices = &mut frame.skins;
-        {
-            let roster = self
-                .world
-                .resource::<simulation::AgentRoster>()
-                .map_or(&[][..], |r| r.ids());
-            let mut poses = self.world.column_reader::<UafInstance>();
-            let mut aliases = anim.crowd_aliases.iter().copied().peekable();
-            for input in &anim.inputs {
-                while aliases.peek().is_some_and(|&(idx, _, _)| idx < input.index) {
-                    aliases.next();
-                }
-                if aliases
-                    .peek()
-                    .is_some_and(|&(idx, _, _)| idx == input.index)
-                {
-                    aliases.next();
-                    continue;
-                }
-                let entity = roster[input.index];
-                let Some(uaf) = poses(entity) else { continue };
-                if uaf.palette.is_empty() {
-                    continue;
-                }
-                let palette =
-                    anim.publication
-                        .copy_current(entity, input.index, &uaf.palette, skin_matrices);
-                if let Some(state) = anim.physical.get_mut(&entity)
-                    && let Some(rig) = anim.rigs.entries.get(&input.skeleton)
-                {
-                    state.prepare_targets(
-                        &self.world,
-                        rig.binding.bind_model(),
-                        palette,
-                        phys_in,
-                        input.reset,
-                    );
-                }
-            }
-            for &(_, follower_entity, leader_idx) in &anim.crowd_aliases {
-                anim.publication.alias_current(follower_entity, leader_idx);
-            }
-        }
-        if !anim.physical.is_empty() {
-            for &(id, pos, rot) in &phys_in.pose_targets {
-                if self.world.component::<crate::BoneCollider>(id).is_some() {
-                    self.world.set_world_transform(id, pos, rot, None);
-                }
-            }
-        }
-        anim.publication.finish(&self.world);
-        Ok(())
-    }
-
-    /// PostPhysics / EndPhysics animation finalization:
-    /// 1. Blends synced physical bone poses into published palettes (consuming same-frame
-    ///    results on synchronous steps and latest synced results on async steps);
-    /// 2. Updates `PoseStage::Published` pose history.
-    pub(super) fn finalize_post_physics_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let anim = &mut self.animation;
-        let skin_matrices = &mut frame.skins;
-        let roster = simulation::AgentRoster::snapshot(&self.world);
-        if !anim.physical.is_empty() {
-            let entity_skin_slices = &anim.publication.current;
-            for input in &anim.inputs {
-                let entity = roster.ids()[input.index];
-                let Some(state) = anim.physical.get_mut(&entity) else {
-                    continue;
-                };
-                let Some(&(first, len)) = entity_skin_slices.get(&entity) else {
-                    continue;
-                };
-                let palette = &mut skin_matrices[first as usize..(first + len) as usize];
-                if let Some(rig) = anim.rigs.entries.get(&input.skeleton) {
-                    let (contacts, publish_history) = self
-                        .world
-                        .component::<UafInstance>(entity)
-                        .map_or((Default::default(), false), |u| {
-                            (u.contacts, u.simulation().is_none())
-                        });
-                    state.blend_physics(
-                        &self.world,
-                        &rig.skeleton,
-                        rig.binding.bind_model(),
-                        palette,
-                        crate::physical::PoseConstraints {
-                            rig: rig.binding.full_body.as_ref(),
-                            contacts: &contacts,
-                            reset: input.reset,
-                            sync_step: frame.ctx.time.input.mode() == TimeMode::SingleStep,
-                        },
-                    );
-                    if rig.bank.graph.evaluation().history == engine_uaf::PoseStage::Published
-                        && publish_history
-                        && let Some(inst) = self.world.component_mut::<UafInstance>(entity)
-                    {
-                        inst.history.publish(&rig.binding, palette);
-                    }
-                } else if state.previous.len() == palette.len() {
-                    palette.copy_from_slice(&state.previous);
-                }
-            }
-        }
-        Ok(())
-    }
-    pub(super) fn attach_sockets(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let entity_skin_slices = &self.animation.publication.current;
-        let skin_matrices = &frame.skins;
-        let mut socket_updates = Vec::new();
-        for (child, att) in self
-            .world
-            .query_active::<engine_world::BoneSocketAttachment>()
-        {
-            let (Some(parent_pos), Some(parent_row)) = (
-                self.world.world_position(att.parent),
-                self.world.get_row(att.parent),
-            ) else {
-                continue;
-            };
-            let source = self
-                .world
-                .component::<engine_world::SkinComponent>(att.parent)
-                .map_or(att.parent, |s| s.pose_source);
-            let bone_mat = if let Some(&(off, cnt)) = entity_skin_slices.get(&source)
-                && cnt > 0
-            {
-                let b = (att.bone_index as u32).min(cnt - 1);
-                let skin_mat = skin_matrices
-                    .get((off + b) as usize)
-                    .copied()
-                    .unwrap_or(Mat4::IDENTITY);
-                // `skin_matrices` stores GPU skinning matrices (`pose_model * inv_bind_model`).
-                // Multiply by `bind_model` to recover the joint's true model-space transform so
-                // bone-local socket props (weapons, shields, VFX anchors) lock onto the joint!
-                let bind_mat = self
-                    .world
-                    .component::<engine_world::SkeletonComponent>(source)
-                    .and_then(|sk| self.animation.rigs.entries.get(&sk.0))
-                    .and_then(|rig| rig.binding.bind_model().get(b as usize).copied())
-                    .unwrap_or(Mat4::IDENTITY);
-                skin_mat * bind_mat
-            } else if parent_row
-                .tags
-                .intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE)
-            {
-                let variant = foliage_wind_variant(parent_pos);
-                let b = (att.bone_index as usize).min(FOLIAGE_BONE_COUNT - 1);
-                skin_matrices
-                    .get(variant * FOLIAGE_BONE_COUNT + b)
-                    .copied()
-                    .unwrap_or(Mat4::IDENTITY)
-            } else {
-                Mat4::IDENTITY
-            };
-            let parent_rs = Mat4::from_scale_rotation_translation(
-                parent_row.transform.scl(),
-                parent_row.transform.rot(),
-                Vec3::ZERO,
-            );
-            let combined = parent_rs * bone_mat * att.local_transform;
-            let (scl, rot, off_rel) = combined.to_scale_rotation_translation();
-            if let Some(&(display_pos, display_rot)) =
-                self.extraction_cache.display.get(&att.parent)
-            {
-                let delta = display_rot * parent_row.transform.rot().inverse();
-                self.extraction_cache.display.insert(
-                    child,
-                    (display_pos + (delta * off_rel).as_dvec3(), delta * rot),
-                );
-            }
-            socket_updates.push((child, parent_pos + off_rel.as_dvec3(), rot, scl));
-        }
-        for (child, wpos, rot, scl) in socket_updates {
-            self.world.set_world_transform(child, wpos, rot, Some(scl));
-        }
-
         Ok(())
     }
 }

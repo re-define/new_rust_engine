@@ -42,14 +42,6 @@ impl BlackboardSlot for TransmissionWorkState {
     type Value = ComputeBuffer;
 }
 
-fn hybrid_tlas(env: &RenderContext) -> u64 {
-    if env.config.options.transmission == SurfaceMode::Hybrid {
-        env.gpu_scene.world.rays.surface()
-    } else {
-        0
-    }
-}
-
 pub(crate) enum Transmission {
     Classify,
     Trace,
@@ -57,7 +49,10 @@ pub(crate) enum Transmission {
 impl RenderSystem for Transmission {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         match self {
-            Self::Classify => env.gpu_scene.has_transmission() && hybrid_tlas(env) != 0,
+            Self::Classify => {
+                env.gpu_scene.has_transmission()
+                    && crate::hybrid_tlas(env, env.config.options.transmission) != 0
+            }
             Self::Trace => {
                 env.config.options.transmission != SurfaceMode::Off
                     && env.gpu_scene.has_transmission()
@@ -95,7 +90,7 @@ fn trace(
     let scene = env.gpu_scene;
     let targets = &scene.viewport.targets;
     let frame = env.frame_buffers();
-    let tlas = hybrid_tlas(env);
+    let tlas = crate::hybrid_tlas(env, env.config.options.transmission);
     let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
     let pc = Push {
         camera: frame.camera_buf.device_address,
@@ -136,14 +131,15 @@ fn record_hybrid(
 
     // Stage 2: Trace hardware refraction exclusively on compacted glass pixels,
     // reading opaque background pixels & writing glass pixels in-place (disjoint sets!).
-    let mut trace_images = vec![
+    let mut trace_images = Vec::with_capacity(5);
+    trace_images.extend([
         Image::all(bb.resolved_lighting, Access::ComputeStorageReadWrite),
         Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
         Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
         Image::all(sky.prefilter, Access::ShaderSampledRead),
-    ];
+    ]);
     env.read_clouds(bb, &mut trace_images);
-    let mut trace_buffers = Vec::with_capacity(12);
+    let mut trace_buffers = Vec::with_capacity(22);
     trace_buffers.extend(crate::surface_read_buffers(env, rdg));
     trace_buffers.extend([
         (

@@ -1,11 +1,80 @@
 use super::*;
+use engine_runtime::{EngineRuntime, scene::CelestialFrame};
+use engine_world::static_scene::StaticScene;
+use std::collections::BTreeSet;
+
+fn collect_visible_tree_blocks(world: &engine_world::World) -> (BTreeSet<u32>, usize) {
+    let scene = world.resource::<StaticScene>().unwrap();
+    let selection = world.representation_selection().unwrap();
+    let mut original = BTreeSet::new();
+    let mut trees = BTreeSet::new();
+    let mut rows = 0;
+    for &id in &selection.visible {
+        let page = scene.page(id);
+        if page.wind && page.horizon {
+            assert!(!page.is_aggregate());
+            assert!(trees.insert(id));
+            rows += page.rows.len();
+        }
+        if page.is_aggregate() {
+            for &leaf in &page.sources {
+                assert!(original.insert(leaf), "overlap on leaf {leaf}");
+            }
+        } else {
+            assert!(original.insert(id), "duplicate original {id}");
+        }
+    }
+    assert!(
+        selection
+            .prewarm
+            .iter()
+            .all(|id| !selection.visible.contains(id))
+    );
+    (trees, rows)
+}
+
+fn check_skyline_clustered_peak(
+    engine: &mut EngineRuntime,
+    package: &StudioScene,
+    cel: &CelestialFrame,
+    size: [u32; 2],
+) -> Result<()> {
+    // Phase 2: dense district skyline streams >8192 clustered instances alongside indexed water.
+    let mut peak = 0;
+    let mut skyline_mixed = false;
+    let skyline_cam = make_camera(
+        package.camera(),
+        (glam::DVec3::new(0., 198., 190.), glam::DVec3::ZERO),
+        size,
+        size,
+        cel,
+        [0.; 2],
+    );
+    for i in 0..72 {
+        let out = engine.step_frame(
+            skyline_cam.clone(),
+            FrameInput::BENCHMARK,
+            i == 71,
+            None,
+            cel.phase,
+        )?;
+        let gs = out.metrics.gpu_stream;
+        peak = peak.max(gs.dag_instances_active);
+        skyline_mixed |= gs.static_blocks.indexed_rows > 0
+            && gs.static_blocks.rows > gs.static_blocks.indexed_rows;
+        if i == 71 {
+            assert_eq!(out.rgba8.unwrap().len(), (size[0] * size[1] * 4) as usize);
+        }
+    }
+    assert!(peak > 8192, "only {peak} clustered instances");
+    assert!(skyline_mixed, "no mixed indexed and clustered static pages");
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Result<()> {
     use engine_render_core::{RenderOptions, ShadowMode};
-    use engine_world::static_scene::StaticScene;
-    use std::collections::BTreeSet;
     let package = packages::afterlight()?;
     let run = packages::StudioRun {
         size: [640, 360],
@@ -73,32 +142,7 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
         let stats = engine.world.last_streaming_stats;
         assert_eq!(stats.deferred_transitions, 0);
         assert_eq!(engine.agent_ids().len(), run.npcs);
-        let scene = engine.world.resource::<StaticScene>().unwrap();
-        let selection = engine.world.representation_selection().unwrap();
-        let mut original = BTreeSet::new();
-        let mut trees = BTreeSet::new();
-        let mut rows = 0;
-        for &id in &selection.visible {
-            let page = scene.page(id);
-            if page.wind && page.horizon {
-                assert!(!page.is_aggregate());
-                assert!(trees.insert(id));
-                rows += page.rows.len();
-            }
-            if page.is_aggregate() {
-                for &leaf in &page.sources {
-                    assert!(original.insert(leaf), "overlap on leaf {leaf}");
-                }
-            } else {
-                assert!(original.insert(id), "duplicate original {id}");
-            }
-        }
-        assert!(
-            selection
-                .prewarm
-                .iter()
-                .all(|id| !selection.visible.contains(id))
-        );
+        let (trees, rows) = collect_visible_tree_blocks(&engine.world);
         loaded.push(stats.loaded_chunks);
         counts.push((trees.len(), rows));
         layers.push(trees);
@@ -116,55 +160,19 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
         low.activated_chunks, run.npcs
     );
 
-    // Phase 2: dense district skyline streams >8192 clustered instances alongside indexed water.
-    let mut peak = 0;
-    let mut skyline_mixed = false;
-    let skyline_cam = make_camera(
-        package.camera(),
-        (glam::DVec3::new(0., 198., 190.), glam::DVec3::ZERO),
-        run.size,
-        run.size,
-        &cel,
-        [0.; 2],
-    );
-    for i in 0..72 {
-        let out = engine.step_frame(
-            skyline_cam.clone(),
-            FrameInput::BENCHMARK,
-            i == 71,
-            None,
-            cel.phase,
-        )?;
-        let gs = out.metrics.gpu_stream;
-        peak = peak.max(gs.dag_instances_active);
-        skyline_mixed |= gs.static_blocks.indexed_rows > 0
-            && gs.static_blocks.rows > gs.static_blocks.indexed_rows;
-        if i == 71 {
-            assert_eq!(
-                out.rgba8.unwrap().len(),
-                (run.size[0] * run.size[1] * 4) as usize
-            );
-        }
-    }
-    assert!(peak > 8192, "only {peak} clustered instances");
-    assert!(skyline_mixed, "no mixed indexed and clustered static pages");
-    Ok(())
+    check_skyline_clustered_peak(&mut engine, &package, &cel, run.size)
 }
 
-#[test]
-#[ignore = "requires Vulkan and Afterlight assets"]
-fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Result<()> {
-    use engine_render_core::layout::MAX_LIGHTS;
-    use engine_world::{GeometryMode, LightComponent, LightKind, static_scene::StaticScene};
-    use glam::DVec3;
+fn cook_and_load_afterlight(
+    folder: &std::path::Path,
+    run: &packages::StudioRun,
+) -> Result<(
+    EngineRuntime,
+    engine_runtime::scene::SceneClock,
+    StudioScene,
+)> {
     let assets = packages::assets();
     let source = packages::afterlight()?;
-    let tmp = packages::scratch()?;
-    let folder = tmp.path().join("cooked");
-    let run = packages::StudioRun {
-        size: [480, 270],
-        ..Default::default()
-    };
     let expected = {
         let (ctx, _) = source.build_cpu(&assets, 0, Some(assets.join("baked_dag")))?;
         let info = *ctx.world.resource::<scene_afterlight::Inventory>().unwrap();
@@ -173,7 +181,7 @@ fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Resul
         assert_eq!(info.cells, 374);
         assert!(info.unique_triangles > 1_000_000);
         assert!(info.instanced_triangles > 500_000_000 && info.lamps > 10000);
-        let cells = source.cook_cells(&ctx.world, &ctx.assets, &folder, 0)?;
+        let cells = source.cook_cells(&ctx.world, &ctx.assets, folder, 0)?;
         // Geometry-only tiles are packed in static.rpack and need no ECS file.
         assert_eq!(cells, ctx.world.blueprints().len());
         assert!(cells > 0 && cells <= info.cells);
@@ -183,8 +191,8 @@ fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Resul
             .map(|(&coord, source)| (coord, source.content_bounds()))
             .collect::<Vec<_>>()
     };
-    let scene = packages::catalog()?.open(&folder)?;
-    let (mut engine, mut clock) = run.load_offscreen(&scene)?;
+    let scene = packages::catalog()?.open(folder)?;
+    let (engine, clock) = run.load_offscreen(&scene)?;
     assert!(!engine.synchronous_streaming);
     let catalog = engine.world.blueprints();
     assert_eq!(catalog.len(), expected.len());
@@ -201,6 +209,79 @@ fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Resul
             .resource::<scene_afterlight::Inventory>()
             .is_none()
     );
+    Ok((engine, clock, scene))
+}
+
+fn settle_cooked_segment(
+    engine: &mut EngineRuntime,
+    camera: &engine_render_core::CameraSnapshot,
+    phase: &str,
+    segment: usize,
+    totals: &mut [u32; 2],
+) -> Result<()> {
+    use engine_render_core::layout::MAX_LIGHTS;
+    use engine_world::GeometryMode;
+    let mut stable = 0;
+    for frame in 0..120 {
+        let input = if frame == 0 {
+            FrameInput::BENCHMARK.with_camera_cut()
+        } else {
+            FrameInput::BENCHMARK
+        };
+        let out = engine.step_frame(camera.clone(), input, false, None, phase)?;
+        let stats = engine.world.last_streaming_stats;
+        totals[0] += stats.chunks_loaded_this_frame;
+        totals[1] += stats.chunks_unloaded_this_frame;
+        let gpu = out.metrics.gpu_stream;
+        assert!(gpu.lights[1] <= MAX_LIGHTS && gpu.lights[0] >= gpu.lights[1] + gpu.lights[2]);
+        if stats.pending_reads
+            + stats.pending_builds
+            + stats.deferred_transitions
+            + stats.staged_entities
+            == 0
+        {
+            stable += 1;
+        } else {
+            stable = 0;
+        }
+        if stable >= 10 && frame >= 36 {
+            assert!(
+                gpu.geom_root_pages_resident > 512
+                    && gpu.geom_root_pages_resident <= gpu.geom_root_pages_capacity
+            );
+            assert!(gpu.lights[1] > 20 && gpu.dag_instances_active > 0);
+            // Water uses indexed draws. Its pages leave the visible set on the
+            // inland leg, while the clustered district and its lamps remain.
+            let pages = engine.world.resource::<StaticScene>().unwrap();
+            let selected = engine.world.representation_selection().unwrap();
+            let indexed: u32 = selected
+                .visible
+                .iter()
+                .map(|&id| pages.page(id))
+                .filter(|page| page.policy.mode == GeometryMode::Traditional)
+                .map(|page| page.rows.len() as u32)
+                .sum();
+            assert_eq!(indexed > 0, segment != 1, "water cut in segment {segment}");
+            assert_eq!(gpu.static_blocks.indexed_rows, indexed, "segment {segment}");
+            break;
+        }
+    }
+    assert!(stable >= 10, "did not settle in segment {segment}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
+fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Result<()> {
+    use engine_world::{LightComponent, LightKind};
+    use glam::DVec3;
+    let tmp = packages::scratch()?;
+    let folder = tmp.path().join("cooked");
+    let run = packages::StudioRun {
+        size: [480, 270],
+        ..Default::default()
+    };
+    let (mut engine, mut clock, scene) = cook_and_load_afterlight(&folder, &run)?;
     let cel = clock.publish_daylight(&mut engine.world, None, false, FrameInput::WARMUP);
     let (eye, focus) = scene.sample_camera(0.);
     let mut retired = Vec::new();
@@ -218,52 +299,7 @@ fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Resul
             &cel,
             [0.; 2],
         );
-        let mut stable = 0;
-        for frame in 0..120 {
-            let input = if frame == 0 {
-                FrameInput::BENCHMARK.with_camera_cut()
-            } else {
-                FrameInput::BENCHMARK
-            };
-            let out = engine.step_frame(camera.clone(), input, false, None, cel.phase)?;
-            let stats = engine.world.last_streaming_stats;
-            totals[0] += stats.chunks_loaded_this_frame;
-            totals[1] += stats.chunks_unloaded_this_frame;
-            let gpu = out.metrics.gpu_stream;
-            assert!(gpu.lights[1] <= MAX_LIGHTS && gpu.lights[0] >= gpu.lights[1] + gpu.lights[2]);
-            if stats.pending_reads
-                + stats.pending_builds
-                + stats.deferred_transitions
-                + stats.staged_entities
-                == 0
-            {
-                stable += 1;
-            } else {
-                stable = 0;
-            }
-            if stable >= 10 && frame >= 36 {
-                assert!(
-                    gpu.geom_root_pages_resident > 512
-                        && gpu.geom_root_pages_resident <= gpu.geom_root_pages_capacity
-                );
-                assert!(gpu.lights[1] > 20 && gpu.dag_instances_active > 0);
-                // Water uses indexed draws. Its pages leave the visible set on the
-                // inland leg, while the clustered district and its lamps remain.
-                let pages = engine.world.resource::<StaticScene>().unwrap();
-                let selected = engine.world.representation_selection().unwrap();
-                let indexed: u32 = selected
-                    .visible
-                    .iter()
-                    .map(|&id| pages.page(id))
-                    .filter(|page| page.policy.mode == GeometryMode::Traditional)
-                    .map(|page| page.rows.len() as u32)
-                    .sum();
-                assert_eq!(indexed > 0, segment != 1, "water cut in segment {segment}");
-                assert_eq!(gpu.static_blocks.indexed_rows, indexed, "segment {segment}");
-                break;
-            }
-        }
-        assert!(stable >= 10, "did not settle in segment {segment}");
+        settle_cooked_segment(&mut engine, &camera, cel.phase, segment, &mut totals)?;
         if segment != 0 {
             assert!(retired.iter().all(|id| !engine.world.is_alive(*id)));
         }

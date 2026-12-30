@@ -6,23 +6,28 @@ use engine_telemetry::{EnvironmentControls, debug_view_registry};
 use gpui::{Context, Div, IntoElement, Stateful, div, prelude::*, px, rgb};
 
 fn env_btn(id: &'static str, label: &'static str, bg: u32) -> Stateful<Div> {
-    div()
-        .id(id)
-        .cursor_pointer()
+    widgets::hover_chip(id, label, bg, 0x344c6b)
         .rounded(px(4.0))
-        .bg(rgb(bg))
         .px(px(7.0))
         .py(px(3.0))
-        .hover(|s| s.bg(rgb(0x344c6b)))
-        .child(label)
+}
+
+#[derive(Clone, Copy)]
+struct ClampedStepper {
+    minus_id: &'static str,
+    plus_id: &'static str,
+    step: f32,
+    min: f32,
+    max: f32,
+    field: fn(&mut EnvironmentControls) -> &mut f32,
 }
 
 fn stepper_row(
     label: String,
     minus_id: &'static str,
     plus_id: &'static str,
-    on_minus: fn(&mut StudioView, &mut Context<StudioView>),
-    on_plus: fn(&mut StudioView, &mut Context<StudioView>),
+    on_minus: impl Fn(&mut StudioView, &mut Context<StudioView>) + 'static,
+    on_plus: impl Fn(&mut StudioView, &mut Context<StudioView>) + 'static,
     cx: &Context<StudioView>,
 ) -> Div {
     widgets::card(0x0f151f, 5.0)
@@ -45,6 +50,17 @@ fn stepper_row(
         )
 }
 
+fn clamped_stepper(label: String, spec: ClampedStepper, cx: &Context<StudioView>) -> Div {
+    stepper_row(
+        label,
+        spec.minus_id,
+        spec.plus_id,
+        move |this, cx| this.adjust_clamped(cx, spec.field, -spec.step, (spec.min, spec.max)),
+        move |this, cx| this.adjust_clamped(cx, spec.field, spec.step, (spec.min, spec.max)),
+        cx,
+    )
+}
+
 impl StudioView {
     fn emit_environment(&mut self, next: EnvironmentControls, cx: &mut Context<Self>) {
         self.env_controls = next;
@@ -59,6 +75,19 @@ impl StudioView {
         let mut next = self.env_controls;
         update(&mut next);
         self.emit_environment(next, cx);
+    }
+
+    fn adjust_clamped(
+        &mut self,
+        cx: &mut Context<Self>,
+        field: fn(&mut EnvironmentControls) -> &mut f32,
+        delta: f32,
+        (min, max): (f32, f32),
+    ) {
+        self.adjust_environment(cx, |n| {
+            let value = field(n);
+            *value = (*value + delta).clamp(min, max);
+        });
     }
 
     fn set_hour(&mut self, hour: f32, cx: &mut Context<Self>) {
@@ -137,51 +166,39 @@ impl StudioView {
                 cx,
             ))
             .child(Self::render_tod_presets(env.hour_of_day, cx))
-            .child(stepper_row(
+            .child(clamped_stepper(
                 exposure_label,
-                "env-ev-minus",
-                "env-ev-plus",
-                |this, cx| {
-                    this.adjust_environment(cx, |n| {
-                        n.exposure_ev = (n.exposure_ev - 0.5).clamp(-4.0, 4.0)
-                    });
-                },
-                |this, cx| {
-                    this.adjust_environment(cx, |n| {
-                        n.exposure_ev = (n.exposure_ev + 0.5).clamp(-4.0, 4.0)
-                    });
+                ClampedStepper {
+                    minus_id: "env-ev-minus",
+                    plus_id: "env-ev-plus",
+                    step: 0.5,
+                    min: -4.0,
+                    max: 4.0,
+                    field: |n| &mut n.exposure_ev,
                 },
                 cx,
             ))
-            .child(stepper_row(
+            .child(clamped_stepper(
                 format!("Cloud Coverage: {:.0}%", env.cloud_coverage * 100.0),
-                "env-cloud-minus",
-                "env-cloud-plus",
-                |this, cx| {
-                    this.adjust_environment(cx, |n| {
-                        n.cloud_coverage = (n.cloud_coverage - 0.15).clamp(0.0, 1.0)
-                    });
-                },
-                |this, cx| {
-                    this.adjust_environment(cx, |n| {
-                        n.cloud_coverage = (n.cloud_coverage + 0.15).clamp(0.0, 1.0)
-                    });
+                ClampedStepper {
+                    minus_id: "env-cloud-minus",
+                    plus_id: "env-cloud-plus",
+                    step: 0.15,
+                    min: 0.0,
+                    max: 1.0,
+                    field: |n| &mut n.cloud_coverage,
                 },
                 cx,
             ))
-            .child(stepper_row(
+            .child(clamped_stepper(
                 format!("Wind Strength: {:.2}x", env.wind_strength),
-                "env-wind-minus",
-                "env-wind-plus",
-                |this, cx| {
-                    this.adjust_environment(cx, |n| {
-                        n.wind_strength = (n.wind_strength - 0.25).clamp(0.0, 3.0)
-                    });
-                },
-                |this, cx| {
-                    this.adjust_environment(cx, |n| {
-                        n.wind_strength = (n.wind_strength + 0.25).clamp(0.0, 3.0)
-                    });
+                ClampedStepper {
+                    minus_id: "env-wind-minus",
+                    plus_id: "env-wind-plus",
+                    step: 0.25,
+                    min: 0.0,
+                    max: 3.0,
+                    field: |n| &mut n.wind_strength,
                 },
                 cx,
             ))

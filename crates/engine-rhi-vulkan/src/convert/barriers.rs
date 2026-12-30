@@ -127,23 +127,31 @@ mod tests {
                 ImageBarrierDesc::full_range(
                     ImageHandle::from_raw(10),
                     ImageAspect::COLOR,
-                    StageFlags::COMPUTE_SHADER,
-                    AccessFlags::SHADER_STORAGE_WRITE,
-                    StageFlags::COMPUTE_SHADER,
-                    AccessFlags::SHADER_STORAGE_READ,
-                    ImageLayout::General,
-                    ImageLayout::General,
+                    (
+                        StageFlags::COMPUTE_SHADER,
+                        AccessFlags::SHADER_STORAGE_WRITE,
+                        ImageLayout::General,
+                    ),
+                    (
+                        StageFlags::COMPUTE_SHADER,
+                        AccessFlags::SHADER_STORAGE_READ,
+                        ImageLayout::General,
+                    ),
                 ),
                 // Layout transition: must remain a VkImageMemoryBarrier2.
                 ImageBarrierDesc::full_range(
                     ImageHandle::from_raw(11),
                     ImageAspect::COLOR,
-                    StageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    StageFlags::FRAGMENT_SHADER,
-                    AccessFlags::SHADER_SAMPLED_READ,
-                    ImageLayout::ColorAttachmentOptimal,
-                    ImageLayout::ShaderReadOnlyOptimal,
+                    (
+                        StageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        ImageLayout::ColorAttachmentOptimal,
+                    ),
+                    (
+                        StageFlags::FRAGMENT_SHADER,
+                        AccessFlags::SHADER_SAMPLED_READ,
+                        ImageLayout::ShaderReadOnlyOptimal,
+                    ),
                 ),
             ],
         };

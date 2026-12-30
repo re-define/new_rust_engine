@@ -215,11 +215,13 @@ fn record_motion_upload(
     rdg.copy_buffer_range(
         "RaySceneMotionUpload",
         RdgQueue::AsyncCompute,
-        src_id,
-        0,
-        bindings_id,
-        MOTION_TAIL_OFFSET,
-        total_motion,
+        engine_rdg::BufferCopyRange {
+            src: src_id,
+            src_offset: 0,
+            dst: bindings_id,
+            dst_offset: MOTION_TAIL_OFFSET,
+            size: total_motion,
+        },
     );
     Ok(motion_len)
 }

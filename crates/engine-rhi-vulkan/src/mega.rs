@@ -18,7 +18,7 @@ pub use abi::{
 pub use build::{AccelerationBuild, BuildResources, NvIndirectBuild};
 pub(crate) use ptlas::probe_partitioned_acceleration;
 pub use ptlas::{
-    PTLAS_INDIRECT_COMMAND_BYTES, PTLAS_PARTITION_GLOBAL, PTLAS_WRITE_INSTANCE_BYTES, PtlasConfig,
-    PtlasDevice, PtlasTopLevel,
+    PTLAS_INDIRECT_COMMAND_BYTES, PTLAS_PARTITION_GLOBAL, PTLAS_WRITE_INSTANCE_BYTES,
+    PtlasBuildInput, PtlasConfig, PtlasDevice, PtlasTopLevel,
 };
 pub use tlas::{RayInstance, RayTopLevel, TlasRefitHandle};

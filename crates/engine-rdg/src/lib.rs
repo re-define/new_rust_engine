@@ -17,6 +17,7 @@ pub mod transient;
 mod types;
 mod validation;
 
+pub use builder::BufferCopyRange;
 pub use capture::{QueueBatch, RenderGraphCapture};
 pub use command::{DispatchSize, GpuCommand, ObservedPassLifetimes, RdgCompileReport};
 pub use transient::{RdgGanttBar, TransientInterval};
@@ -40,14 +41,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Default)]
-struct TransientTelemetry {
-    image_physical_bytes: u64,
-    image_saved_bytes: u64,
-    buffer_physical_bytes: u64,
-    buffer_saved_bytes: u64,
-    placed_cache_hits: u32,
-    placed_cache_misses: u32,
-    gantt_bars: Vec<RdgGanttBar>,
+pub struct TransientTelemetry {
+    pub image_physical_bytes: u64,
+    pub image_saved_bytes: u64,
+    pub buffer_physical_bytes: u64,
+    pub buffer_saved_bytes: u64,
+    pub placed_cache_hits: u32,
+    pub placed_cache_misses: u32,
+    pub gantt_bars: Vec<RdgGanttBar>,
 }
 
 impl TransientTelemetry {
@@ -170,26 +171,8 @@ impl GpuSystemGraph {
         self.debug.clobber_resources = enabled;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_transient_telemetry(
-        &mut self,
-        img_physical: u64,
-        img_saved: u64,
-        buf_physical: u64,
-        buf_saved: u64,
-        cache_hits: u32,
-        cache_misses: u32,
-        gantt: Vec<RdgGanttBar>,
-    ) {
-        self.telemetry = TransientTelemetry {
-            image_physical_bytes: img_physical,
-            image_saved_bytes: img_saved,
-            buffer_physical_bytes: buf_physical,
-            buffer_saved_bytes: buf_saved,
-            placed_cache_hits: cache_hits,
-            placed_cache_misses: cache_misses,
-            gantt_bars: gantt,
-        };
+    pub fn set_transient_telemetry(&mut self, telemetry: TransientTelemetry) {
+        self.telemetry = telemetry;
     }
 
     /// Cull unused systems, place independent workloads on AsyncCompute/Transfer queues,

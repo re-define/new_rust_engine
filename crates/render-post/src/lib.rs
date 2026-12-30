@@ -196,7 +196,8 @@ impl PostStage {
             return reconstruct::resolve(env, rdg, bb, taa_pc, ctx.pipes.post_taa_aces);
         }
         let mut images = Vec::with_capacity(5);
-        let mut buffers = vec![camera_read(env, rdg)];
+        let mut buffers = Vec::with_capacity(2);
+        buffers.push(camera_read(env, rdg));
         images.push(RdgImageAccess::all(
             bb.hdr_color,
             RdgUsage::ShaderSampledRead,
@@ -290,13 +291,15 @@ impl PostStage {
         ctx: &PostFrameCtx<'_>,
     ) -> Result<()> {
         let bloom = *bb.require_slot::<BloomSlot>()?;
-        let mut buffers = vec![camera_read(env, rdg)];
+        let mut buffers = Vec::with_capacity(3);
+        buffers.push(camera_read(env, rdg));
         let exposure_bda = env.read_exposure(rdg, &mut buffers)?;
-        let mut images = vec![
+        let mut images = Vec::with_capacity(5);
+        images.extend([
             RdgImageAccess::all(ctx.taa.next, RdgUsage::ShaderSampledRead),
             RdgImageAccess::mip(bloom.pyramid, 0, RdgUsage::ShaderSampledRead),
             RdgImageAccess::all(bb.ldr_output, RdgUsage::ComputeStorageWrite),
-        ];
+        ]);
         let mut tm_pc = PostPush {
             camera_bda: ctx.cam_bda,
             exposure_bda,

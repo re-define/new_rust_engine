@@ -48,7 +48,7 @@ crates/engine-rhi/src/
   - `PathTracingSer`：同时具备硬件光追管线与着色器执行重排序（Shader Execution Reordering）。
 - **`CompiledPassSubmit` 13 类执行原语（`commands.rs`）**：
   `External`（DLSS/NGX 等原生内核 + 计算回退）、`Acceleration`、`GraphicsSecondary`、`ParallelSecondary`、`ComputeDispatch`、`ComputeDispatchIndirect`、`CopyImageToBuffer`、`BarrierOnly`、`ClearColorImage`、`FillBuffer`、`CopyBuffer`、`SetSplitEvent`、`WaitSplitEvent`。
-- **帧资源审计与管线构建契约（`ResourceAuditFrame` / `RhiPipelineBuilder` / `NativeDeviceHandle`）**：`ResourceAuditFrame` 提供 `import_image` / `image_slot` / `import_buffer` / `record_rejection` / `audit_image` / `audit_buffer` / `audit_sampled_slot` / `audit_device_address` / `audit_pass(queue, pass)` / `before_execute`（消除上层对具体后端 `ResourceFrame` 的 `downcast_mut`）；`RhiPipelineBuilder` 封装计算与光栅管线编译（消除向 Layer 3 泄漏 `PipelinePool`）；`NativeDeviceHandle` 以类型擦除 `Arc<dyn Any + Send + Sync>` 安全桥接外部原生插件（如 `render-ngx`）。
+- **帧资源审计与管线构建契约（`ResourceAuditFrame` / `RhiPipelineBuilder` / `NativeDeviceHandle`）**：`ResourceAuditFrame` 提供 `import_image` / `image_slot` / `import_buffer` / `record_rejection` / `audit_image` / `audit_buffer` / `audit_sampled_slot` / `audit_pass(queue, pass)` / `before_execute`（消除上层对具体后端 `ResourceFrame` 的 `downcast_mut`）；`RhiPipelineBuilder` 封装计算与光栅管线编译（消除向 Layer 3 泄漏 `PipelinePool`）；`NativeDeviceHandle` 以类型擦除 `Arc<dyn Any + Send + Sync>` 安全桥接外部原生插件（如 `render-ngx`）。
 
 ---
 

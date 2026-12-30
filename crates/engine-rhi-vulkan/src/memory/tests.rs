@@ -56,14 +56,16 @@ fn shared_heaps_errors_alignment_and_retirement_match_physical_allocations() -> 
     let usage = ImageUsage::SAMPLED | ImageUsage::STORAGE;
     let image = GpuImage::new_2d(
         device.clone(),
-        MemoryClass::Texture,
-        "texture",
-        64,
-        64,
-        format,
-        usage,
-        ImageAspect::COLOR,
-        1,
+        engine_rhi::RhiImageDesc {
+            name: "texture",
+            width: 64,
+            height: 64,
+            format,
+            usage,
+            aspect: ImageAspect::COLOR,
+            mip_levels: 1,
+            memory_class: MemoryClass::Texture as u8,
+        },
     )?;
     let a = TransientImage::color_2d(&device, "alias a", [64, 64], format, usage, 1)?;
     let b = TransientImage::color_2d(&device, "alias b", [64, 64], format, usage, 1)?;

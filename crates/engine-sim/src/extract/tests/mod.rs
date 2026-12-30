@@ -6,6 +6,9 @@ use engine_assets::{
 use engine_core::{AssetId, EntityTags};
 use engine_world::{EntitySpawnDesc, LightKind, StreamingConfig, World};
 use glam::Quat;
+use std::sync::LazyLock;
+
+static EMPTY_SKINS: LazyLock<SkinSlices> = LazyLock::new(SkinSlices::default);
 
 pub(super) fn test_time(frame_id: u64) -> engine_core::time::FrameTime {
     engine_core::time::FrameTime {
@@ -33,6 +36,29 @@ pub(super) fn test_camera() -> CameraSnapshot {
     }
 }
 
+pub(super) fn test_input_at(
+    time: engine_core::time::FrameTime,
+    camera: CameraSnapshot,
+) -> SnapshotInput<'static> {
+    SnapshotInput {
+        time,
+        camera,
+        prev_view_proj: Mat4::IDENTITY,
+        entity_skin_slices: &EMPTY_SKINS,
+        entity_prev_skin_slices: &EMPTY_SKINS,
+        foliage_skin_base: None,
+        prev_foliage_skin_base: None,
+        skin_matrices: Vec::new(),
+        selected_entity: None,
+        extensions: Default::default(),
+    }
+}
+
+pub(super) fn test_input(frame_id: u64) -> SnapshotInput<'static> {
+    test_input_at(test_time(frame_id), test_camera())
+}
+
 mod dynamic;
+mod fast_geo;
 mod lights;
-mod static_and_fast_geo;
+mod static_pages;

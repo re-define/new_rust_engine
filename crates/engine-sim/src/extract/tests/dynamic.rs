@@ -16,22 +16,14 @@ fn dynamic_history_requires_consecutive_visible_frames() -> anyhow::Result<()> {
         let snap = cache.extract(
             w,
             &assets,
-            SnapshotInput {
-                time: engine_core::time::FrameTime {
+            test_input_at(
+                engine_core::time::FrameTime {
                     frame_id: n,
                     history_epoch: if n >= 9 { 9 } else { 1 },
                     ..Default::default()
                 },
-                camera: test_camera(),
-                prev_view_proj: Mat4::IDENTITY,
-                entity_skin_slices: &SkinSlices::default(),
-                entity_prev_skin_slices: &SkinSlices::default(),
-                foliage_skin_base: None,
-                prev_foliage_skin_base: None,
-                skin_matrices: vec![],
-                selected_entity: None,
-                extensions: Default::default(),
-            },
+                test_camera(),
+            ),
         );
         snap.scene.instances().next().map(|i| i.motion_valid())
     };
@@ -75,22 +67,7 @@ fn mesh_draw_distance_fades_before_omission_and_resets_motion_on_return() -> any
         let mut camera = test_camera();
         camera.world_pos = origin + DVec3::Z * distance;
         camera.target = origin;
-        let snapshot = cache.extract(
-            world,
-            &assets,
-            SnapshotInput {
-                time: test_time(frame),
-                camera,
-                prev_view_proj: Mat4::IDENTITY,
-                entity_skin_slices: &SkinSlices::default(),
-                entity_prev_skin_slices: &SkinSlices::default(),
-                foliage_skin_base: None,
-                prev_foliage_skin_base: None,
-                skin_matrices: vec![],
-                selected_entity: None,
-                extensions: Default::default(),
-            },
-        );
+        let snapshot = cache.extract(world, &assets, test_input_at(test_time(frame), camera));
         snapshot
             .scene
             .instances()
@@ -138,20 +115,15 @@ fn skin_motion_reprojects_into_previous_jittered_frame_after_rebase() {
             world,
             &assets,
             SnapshotInput {
-                time: test_time(tick),
-                camera: cam,
                 prev_view_proj: vp,
                 entity_skin_slices: &slices,
                 entity_prev_skin_slices: previous,
-                foliage_skin_base: None,
-                prev_foliage_skin_base: None,
                 skin_matrices: if previous.is_empty() {
                     vec![Mat4::IDENTITY]
                 } else {
                     vec![Mat4::from_translation(Vec3::Y * 0.1), Mat4::IDENTITY]
                 },
-                selected_entity: None,
-                extensions: Default::default(),
+                ..test_input_at(test_time(tick), cam)
             },
         )
     };
@@ -209,26 +181,7 @@ fn ecs_projection_replaces_cached_geometry_and_lights_without_aliasing() {
     });
     w.update_streaming(DVec3::ZERO).unwrap();
     let mut cache = ExtractionCache::default();
-    let mut capture = |world: &World| {
-        cache
-            .extract(
-                world,
-                &assets,
-                SnapshotInput {
-                    time: test_time(1),
-                    camera: test_camera(),
-                    prev_view_proj: Mat4::IDENTITY,
-                    entity_skin_slices: &SkinSlices::default(),
-                    entity_prev_skin_slices: &SkinSlices::default(),
-                    foliage_skin_base: None,
-                    prev_foliage_skin_base: None,
-                    skin_matrices: vec![],
-                    selected_entity: None,
-                    extensions: Default::default(),
-                },
-            )
-            .scene
-    };
+    let mut capture = |world: &World| cache.extract(world, &assets, test_input(1)).scene;
     let original = capture(&w);
     let id = original.instances().next().unwrap().entity();
     w.insert_bundle(
@@ -335,24 +288,7 @@ fn bound_revisions_cut_only_affected_meshes_and_assembly_parts() -> anyhow::Resu
     let mut i = 0;
     let mut frame = |w: &World| {
         i += 1;
-        cache
-            .extract(
-                w,
-                &assets,
-                SnapshotInput {
-                    time: test_time(i),
-                    camera: test_camera(),
-                    prev_view_proj: Mat4::IDENTITY,
-                    entity_skin_slices: &SkinSlices::default(),
-                    entity_prev_skin_slices: &SkinSlices::default(),
-                    foliage_skin_base: None,
-                    prev_foliage_skin_base: None,
-                    skin_matrices: vec![],
-                    selected_entity: None,
-                    extensions: Default::default(),
-                },
-            )
-            .scene
+        cache.extract(w, &assets, test_input(i)).scene
     };
     let inspect = |scene: &RenderScene, id| {
         let item = scene.instances().find(|p| p.entity() == id).unwrap();

@@ -2,6 +2,11 @@
 
 use engine_telemetry::{AssetCategory, AssetOriginKind};
 use gpui::{Div, ElementId, IntoElement, Stateful, div, prelude::*, px, rgb};
+use std::path::Path;
+
+pub(super) fn display_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
 
 pub(super) fn origin_color(origin: AssetOriginKind) -> u32 {
     match origin {

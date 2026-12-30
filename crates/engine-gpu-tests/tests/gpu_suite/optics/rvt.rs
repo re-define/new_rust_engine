@@ -83,7 +83,17 @@ pub(super) fn check_snow_and_footprint(
     });
     rvt.add_static_stamp(
         vol,
-        GpuRvtStamp::color_decal(vol, [0.; 2], [1., 0.], 6., 6., 1., 0.1, [0.3; 3], 0.72),
+        GpuRvtStamp::color_decal(engine_render_api::rvt::ColorDecalDesc {
+            vol,
+            center_xz: [0.; 2],
+            dir_xz: [1., 0.],
+            half_length_m: 6.,
+            half_width_m: 6.,
+            blend: 1.,
+            softness: 0.1,
+            color_rgb: [0.3; 3],
+            roughness: 0.72,
+        }),
     );
     e.world.insert_resource(rvt);
     e.world.insert_resource(GpuWorldSurfaceParams {
@@ -137,7 +147,16 @@ pub(super) fn check_snow_and_footprint(
         .unwrap()
         .add_dynamic_stamp(
             vol,
-            GpuRvtStamp::snow_footprint(vol, [-2., 0.], [1., 0.], 1., 1., 0.25, 0.10, 0.5),
+            GpuRvtStamp::snow_footprint(engine_render_api::rvt::SnowFootprintDesc {
+                vol,
+                center_xz: [-2., 0.],
+                dir_xz: [1., 0.],
+                half_length_m: 1.,
+                half_width_m: 1.,
+                pit_depth_m: 0.25,
+                rim_height_m: 0.10,
+                cavity_ao: 0.5,
+            }),
         );
     e.render_config.capture_graph = true;
     let stamped = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
@@ -146,9 +165,7 @@ pub(super) fn check_snow_and_footprint(
         if !node.skipped && node.name.starts_with("RvtRasterTile") {
             rasterized += 1;
             assert!(
-                node.reads
-                    .iter()
-                    .any(|s| s.starts_with("world_surface_buf [B")),
+                node_reads(node, "world_surface_buf [B"),
                 "{} omitted the surface parameters used by the coat mask",
                 node.name
             );

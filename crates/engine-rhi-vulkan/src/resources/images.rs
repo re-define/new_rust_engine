@@ -304,38 +304,31 @@ impl GpuImage {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_2d(
-        device: Arc<VulkanDevice>,
-        class: MemoryClass,
-        name: &str,
-        width: u32,
-        height: u32,
-        format: Format,
-        usage: ImageUsage,
-        aspect: ImageAspect,
-        mip_levels: u32,
-    ) -> Result<Self> {
-        let extent = extent_2d(width, height);
+    pub fn new_2d(device: Arc<VulkanDevice>, desc: engine_rhi::RhiImageDesc<'_>) -> Result<Self> {
+        let class = MemoryClass::ALL
+            .get(desc.memory_class as usize)
+            .copied()
+            .unwrap_or(MemoryClass::Target);
+        let extent = extent_2d(desc.width, desc.height);
         let (handle, reqs) = Self::create_image(
             &device,
-            name,
+            desc.name,
             extent,
-            format,
-            usage,
-            mip_levels,
+            desc.format,
+            desc.usage,
+            desc.mip_levels,
             vk::ImageCreateFlags::empty(),
         )?;
         let mut image = Self::own_2d(
             Arc::clone(&device),
             handle,
             extent,
-            format,
-            aspect,
-            mip_levels,
+            desc.format,
+            desc.aspect,
+            desc.mip_levels,
         );
-        let allocation = device.allocate(class, name, reqs, MemoryLocation::GpuOnly, false)?;
-        image.bind(name, ImageMemory::Owned(allocation), 0, reqs.size)?;
+        let allocation = device.allocate(class, desc.name, reqs, MemoryLocation::GpuOnly, false)?;
+        image.bind(desc.name, ImageMemory::Owned(allocation), 0, reqs.size)?;
         Ok(image)
     }
 }

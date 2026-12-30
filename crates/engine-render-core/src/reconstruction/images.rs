@@ -38,14 +38,16 @@ impl GuideImages {
         let target = |name, format| -> Result<Target> {
             let image = GpuImage::new_2d(
                 device.clone(),
-                MemoryClass::Target,
-                name,
-                w,
-                h,
-                format,
-                ImageUsage::STORAGE | ImageUsage::SAMPLED,
-                ImageAspect::COLOR,
-                1,
+                engine_rhi::RhiImageDesc {
+                    name,
+                    width: w,
+                    height: h,
+                    format,
+                    usage: ImageUsage::STORAGE | ImageUsage::SAMPLED,
+                    aspect: ImageAspect::COLOR,
+                    mip_levels: 1,
+                    memory_class: MemoryClass::Target as u8,
+                },
             )?;
             let slot = heap.register_storage_image(image.view);
             Ok(Target { image, slot })

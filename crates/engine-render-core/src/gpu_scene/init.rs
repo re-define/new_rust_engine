@@ -131,18 +131,30 @@ impl InFlightSlotPool {
     }
 }
 
+/// Startup inputs for [`GpuSceneCache::new`].
+pub struct GpuSceneInit<'a> {
+    pub device: Arc<VulkanDevice>,
+    pub bindless: Arc<BindlessHeap>,
+    pub deletions: Arc<DeferredDeletionQueue>,
+    pub reconstruction: crate::reconstruction::Reconstruction,
+    pub dag_cache_dir: Option<PathBuf>,
+    pub io: &'a engine_jobs::io::IoPool,
+    pub transient_plan: Option<&'a crate::TransientLifetimePlan>,
+    pub ray_backend: crate::RayAccelBackend,
+}
+
 impl GpuSceneCache {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        device: Arc<VulkanDevice>,
-        bindless: Arc<BindlessHeap>,
-        deletions: Arc<DeferredDeletionQueue>,
-        reconstruction: crate::reconstruction::Reconstruction,
-        dag_cache_dir: Option<PathBuf>,
-        io: &engine_jobs::io::IoPool,
-        transient_plan: Option<&crate::TransientLifetimePlan>,
-        ray_backend: crate::RayAccelBackend,
-    ) -> Result<Self> {
+    pub fn new(init: GpuSceneInit<'_>) -> Result<Self> {
+        let GpuSceneInit {
+            device,
+            bindless,
+            deletions,
+            reconstruction,
+            dag_cache_dir,
+            io,
+            transient_plan,
+            ray_backend,
+        } = init;
         let pipeline_cache_dir = dag_cache_dir
             .as_ref()
             .and_then(|d| d.parent().map(|p| p.join("pipeline_cache")));

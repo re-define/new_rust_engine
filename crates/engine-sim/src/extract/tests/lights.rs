@@ -44,21 +44,13 @@ fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Res
             .extract(
                 w,
                 &AssetRegistry::new(),
-                SnapshotInput {
-                    time: engine_core::time::FrameTime {
+                test_input_at(
+                    engine_core::time::FrameTime {
                         history_epoch: epoch,
                         ..test_time(tick)
                     },
-                    camera: test_camera(),
-                    prev_view_proj: Mat4::IDENTITY,
-                    entity_skin_slices: &SkinSlices::default(),
-                    entity_prev_skin_slices: &SkinSlices::default(),
-                    foliage_skin_base: None,
-                    prev_foliage_skin_base: None,
-                    skin_matrices: vec![],
-                    selected_entity: None,
-                    extensions: Default::default(),
-                },
+                    test_camera(),
+                ),
             )
             .scene
     };
@@ -126,7 +118,6 @@ fn snapshot_extensions_dynamic_lights_project_into_scene_lights() -> anyhow::Res
     let assets = AssetRegistry::new();
     let world = World::new(Default::default(), 1)?;
     let mut cache = ExtractionCache::default();
-    let empty_slices = SkinSlices::default();
     let cam = test_camera();
     let mut extensions = engine_render_api::SnapshotExtensions::new();
     extensions.insert(engine_render_api::DynamicLightPacket(vec![
@@ -142,16 +133,8 @@ fn snapshot_extensions_dynamic_lights_project_into_scene_lights() -> anyhow::Res
         &world,
         &assets,
         SnapshotInput {
-            time: test_time(1),
-            camera: cam,
-            prev_view_proj: Mat4::IDENTITY,
-            entity_skin_slices: &empty_slices,
-            entity_prev_skin_slices: &empty_slices,
-            foliage_skin_base: None,
-            prev_foliage_skin_base: None,
-            skin_matrices: Vec::new(),
-            selected_entity: None,
             extensions,
+            ..test_input_at(test_time(1), cam)
         },
     );
     assert_eq!(snap.scene.lights.len(), 1);

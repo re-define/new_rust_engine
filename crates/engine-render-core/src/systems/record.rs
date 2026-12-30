@@ -246,13 +246,13 @@ fn publish_transient_telemetry(
     } else {
         Vec::new()
     };
-    gpu.set_transient_telemetry(
-        targets.transient.physical_bytes,
-        targets.transient.saved_bytes,
-        buf_pool.physical_bytes,
-        buf_pool.saved_bytes,
-        img_hits + buf_hits,
-        img_misses + buf_misses,
-        gantt,
-    );
+    gpu.set_transient_telemetry(engine_rdg::TransientTelemetry {
+        image_physical_bytes: targets.transient.physical_bytes,
+        image_saved_bytes: targets.transient.saved_bytes,
+        buffer_physical_bytes: buf_pool.physical_bytes,
+        buffer_saved_bytes: buf_pool.saved_bytes,
+        placed_cache_hits: img_hits + buf_hits,
+        placed_cache_misses: img_misses + buf_misses,
+        gantt_bars: gantt,
+    });
 }

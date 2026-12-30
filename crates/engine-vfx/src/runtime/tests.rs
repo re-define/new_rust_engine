@@ -39,26 +39,26 @@ fn vfx_world_spawns_bursts_ribbons_and_dynamic_lights() {
         scale: 1.0,
         color_tint: [1.0, 1.0, 1.0],
     });
-    world.push_ribbon_sample(
-        1,
-        DVec3::new(0.0, 1.0, 0.0),
-        DVec3::new(0.0, 2.2, 0.0),
-        [8.0, 3.0, 0.5, 1.0],
-        0.35,
-        VfxRibbonStyle::BladeSlash,
-        0.45,
-        2.5,
-    );
-    world.push_ribbon_sample(
-        1,
-        DVec3::new(0.4, 1.0, 0.2),
-        DVec3::new(1.1, 2.0, 0.6),
-        [8.0, 3.0, 0.5, 1.0],
-        0.35,
-        VfxRibbonStyle::BladeSlash,
-        0.45,
-        2.5,
-    );
+    world.push_ribbon_sample(VfxRibbonSample {
+        trail_id: 1,
+        base: DVec3::new(0.0, 1.0, 0.0),
+        tip: DVec3::new(0.0, 2.2, 0.0),
+        color_hdr: [8.0, 3.0, 0.5, 1.0],
+        max_age_s: 0.35,
+        style: VfxRibbonStyle::BladeSlash,
+        noise_erosion: 0.45,
+        core_boost: 2.5,
+    });
+    world.push_ribbon_sample(VfxRibbonSample {
+        trail_id: 1,
+        base: DVec3::new(0.4, 1.0, 0.2),
+        tip: DVec3::new(1.1, 2.0, 0.6),
+        color_hdr: [8.0, 3.0, 0.5, 1.0],
+        max_age_s: 0.35,
+        style: VfxRibbonStyle::BladeSlash,
+        noise_erosion: 0.45,
+        core_boost: 2.5,
+    });
     world.channel.publish_lightning(VfxLightningEvent {
         start: DVec3::new(0.0, 1.0, 0.0),
         end: DVec3::new(3.0, 1.5, 1.0),

@@ -61,7 +61,8 @@ crates/engine-gpu-tests/
         ├── blocks.rs                  # 静态块切分、HLOD 交叉淡入与可见性打包契约
         ├── continuity.rs              # 视角旋转/推进、流式切页与画面连续性测试
         ├── dispatch.rs                # Afterlight 主角运动、足锁漂移与混合动画时钟
-        ├── ndag.rs                    # .ndag v13 按需页流式、FixupChunk 水密割集与像素误差审计测试
+        ├── ndag.rs & ndag/            # .ndag v13 按需页流式、FixupChunk 水密割集与像素误差审计测试
+        │   └── synthetic.rs           # 宽网格片、透明裁剪、Morton 遮挡恢复与混合权重蒙皮包围盒
         └── optics.rs & optics/        # 受控光学夹具、材质程序、曝光、透射与云遮蔽
             ├── daylight.rs            # 白天市场的方向光阴影覆盖、对照与恢复
             ├── filtering.rs           # 降噪与屏外材质路径
@@ -72,7 +73,9 @@ crates/engine-gpu-tests/
             ├── reflections.rs         # 屏外反射、TAA 响应、风场 TLAS 姿态与细条抖动
             ├── rvt.rs                 # RVT 调色矩阵、动态积雪与脚印烘焙读取声明
             ├── lights.rs & lights/    # 直接光、MegaLights 与采样器对比
-            │   └── dense.rs & graph.rs & indirect.rs & visibility.rs # 密集多光源/历史切换、RDG 帧读取与缓存依赖、间接光与区域阴影可见性
+            │   ├── dense.rs & indirect.rs & visibility.rs # 密集多光源/历史切换、间接光与区域阴影可见性
+            │   └── graph.rs & graph/  # RDG 帧读取、缓存层组合与探针历史保留
+            │       └── contracts.rs   # 捕获图缓冲区读取、辐照度场统计与缓存层断言
             ├── market.rs              # 移动人群下的静止湿地反射
             └── reconstruction.rs & reconstruction/present.rs # 重构、降级和 Win32 呈现
 ```

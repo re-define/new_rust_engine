@@ -72,12 +72,42 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
     Ok(())
 }
 
+fn solid_texture(value: u8, size: u32) -> engine_assets::TextureAsset {
+    engine_assets::TextureAsset::new(
+        "swap",
+        size,
+        size,
+        true,
+        [value, value, value, 255].repeat((size * size) as usize),
+    )
+}
+
+fn glow_params(color: [f32; 3]) -> engine_assets::MaterialParameters {
+    engine_assets::MaterialParameters {
+        emissive: Some(color),
+        ..Default::default()
+    }
+}
+
+fn capture_center_rgb(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+    size: [u32; 2],
+) -> Result<(engine_render_core::GpuStreamStats, [u8; 3])> {
+    let out = step_warmup(e, cam, phase, 5)?;
+    let rgba = out.rgba8.unwrap();
+    let center = (size[0] * (size[1] / 2) + size[0] / 2) as usize * 4;
+    Ok((
+        out.metrics.gpu_stream,
+        [rgba[center], rgba[center + 1], rgba[center + 2]],
+    ))
+}
+
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()> {
-    use engine_assets::{
-        MaterialAsset, MaterialParameters, TextureAsset, TextureBinding, TextureSet, primitives,
-    };
+    use engine_assets::{MaterialAsset, TextureBinding, TextureSet, primitives};
     use engine_world::{
         ClusterGeometryComponent, EntitySpawnDesc, GeometryMode, MaterialInstanceComponent,
         ShadowComponent, TextureOverrideComponent,
@@ -89,18 +119,7 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
     };
     let (mut engine, _, cel, cam) = load_afterlight_view(&run, 0.)?;
     engine.render_config.enable_taa = false;
-    let capture = |e: &mut EngineRuntime| -> Result<_> {
-        for _ in 0..4 {
-            e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, cel.phase)?;
-        }
-        let out = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, cel.phase)?;
-        let rgba = out.rgba8.unwrap();
-        let center = (run.size[0] * (run.size[1] / 2) + run.size[0] / 2) as usize * 4;
-        Ok((
-            out.metrics.gpu_stream,
-            [rgba[center], rgba[center + 1], rgba[center + 2]],
-        ))
-    };
+    let capture = |e: &mut EngineRuntime| capture_center_rgb(e, &cam, cel.phase, run.size);
     capture(&mut engine)?;
     engine.render_config.page_budgets.geometry_idle_frames = 3;
     let (before, _) = capture(&mut engine)?;
@@ -113,21 +132,8 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
             ..Default::default()
         },
     );
-    let params = |color| MaterialParameters {
-        emissive: Some(color),
-        ..Default::default()
-    };
-    let param = assets.insert_named("swap_test/glow", params([8., 0., 0.]));
-    let image = |value, size| {
-        TextureAsset::new(
-            "swap",
-            size,
-            size,
-            true,
-            [value, value, value, 255].repeat((size * size) as usize),
-        )
-    };
-    let tex = assets.insert_named("swap_test/texture", image(255, 4));
+    let param = assets.insert_named("swap_test/glow", glow_params([8., 0., 0.]));
+    let tex = assets.insert_named("swap_test/texture", solid_texture(255, 4));
     let set = assets.insert_named(
         "swap_test/set",
         TextureSet {
@@ -159,8 +165,8 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
         red.virtual_textures_registered,
         before.virtual_textures_registered + 1
     );
-    assets.insert_with_id(param.id, params([0., 0., 8.]));
-    assets.insert_with_id(tex.id, image(180, 256));
+    assets.insert_with_id(param.id, glow_params([0., 0., 8.]));
+    assets.insert_with_id(tex.id, solid_texture(180, 256));
     engine
         .world
         .component_mut::<ClusterGeometryComponent>(id)
@@ -188,11 +194,11 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
     assert_eq!(cube.dag_instances_active, red.dag_instances_active);
     assert_eq!(cube.pooled_meshes, before.pooled_meshes + 1);
     for i in 0..24 {
-        let variant = assets.insert_named(&format!("swap_test/{i}"), params([0., 6., 0.]));
+        let variant = assets.insert_named(&format!("swap_test/{i}"), glow_params([0., 6., 0.]));
         engine
             .world
             .insert_component(id, MaterialInstanceComponent(variant.id));
-        assets.insert_with_id(tex.id, image(i + 10, 4));
+        assets.insert_with_id(tex.id, solid_texture(i + 10, 4));
         engine.step_frame(cam.clone(), FrameInput::WARMUP, false, None, cel.phase)?;
     }
     let (green, third) = capture(&mut engine)?;

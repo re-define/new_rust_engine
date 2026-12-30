@@ -96,6 +96,13 @@ impl EngineRuntime {
             (None, Vec::new())
         };
         let slot = br.telemetry_tx.write_slot_mut();
+        let mut gpu_name = std::mem::take(&mut slot.gpu_name);
+        if gpu_name != self.render_thread.device_name {
+            gpu_name.clone_from(&self.render_thread.device_name);
+        }
+        let mut phase_buf = std::mem::take(&mut slot.celestial_phase);
+        phase_buf.clear();
+        phase_buf.push_str(celestial_phase);
         let frame_ms = self.studio.smoothed_wall_ms.max(0.1);
         *slot = TelemetrySnapshot {
             time: outcome.time,
@@ -135,8 +142,8 @@ impl EngineRuntime {
             rdg_executed_passes: metrics.rdg.executed_passes as u32,
             rdg_culled_passes: metrics.rdg.culled_dead_passes as u32,
             secondary_cmdbufs: metrics.rhi.secondary_cmdbufs_executed,
-            celestial_phase: celestial_phase.to_owned(),
-            gpu_name: self.render_thread.device_name.clone(),
+            celestial_phase: phase_buf,
+            gpu_name,
             tour_enabled: self.studio.tour_enabled,
             scene_hints: controls.map(|c| c.hints),
             scene_status: controls.map(|c| c.status),

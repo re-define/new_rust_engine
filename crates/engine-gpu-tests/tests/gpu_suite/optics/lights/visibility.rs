@@ -197,24 +197,6 @@ pub(super) fn check_tube_per_sample_brdf_partial_occlusion(
         },
     );
 
-    // Tilt the receiver 22.5 deg around +X so the center reflection ray aims 45 deg
-    // up and back toward (0, +2.2, 1.77), keeping shutters strictly above camera view.
-    let tilt = glam::Quat::from_rotation_x(22.5_f32.to_radians());
-    let spawn_panel = |e: &mut EngineRuntime, mat_id| {
-        spawn_traditional(
-            e,
-            EntitySpawnDesc {
-                mesh: cube.id,
-                material: mat_id,
-                world_position: cam.world_pos + DVec3::Z * 4.,
-                rotation: tilt,
-                scale: Vec3::new(14., 10., 0.12),
-                bounds_radius: 10.,
-                ..Default::default()
-            },
-            false,
-        )
-    };
     let tube_pos = cam.world_pos + DVec3::new(0., 2.2, 1.77);
     let tube_light = LightComponent {
         kind: LightKind::TubeArea {
@@ -235,13 +217,45 @@ pub(super) fn check_tube_per_sample_brdf_partial_occlusion(
     })?;
     ids.push(light_id);
 
+    // 1. Glossy metallic receiver: almost pure specular centered at s = 0.
+    let g = sweep_tube_panel(e, cam, phase, cube.id, blocker_mat.id, glossy_mat.id)?;
+    // 2. Matte diffuse receiver: exact same geometry and shutters.
+    let m = sweep_tube_panel(e, cam, phase, cube.id, blocker_mat.id, matte_mat.id)?;
+    assert_tube_occlusion_readings(&g, &m);
+    Ok(ids)
+}
+
+fn sweep_tube_panel(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+    cube: engine_core::AssetId,
+    blocker_mat: engine_core::AssetId,
+    mat_id: engine_core::AssetId,
+) -> Result<TubeOcclusionReadings> {
+    // Tilt the receiver 22.5 deg around +X so the center reflection ray aims 45 deg
+    // up and back toward (0, +2.2, 1.77), keeping shutters strictly above camera view.
+    let tilt = glam::Quat::from_rotation_x(22.5_f32.to_radians());
+    let panel_id = spawn_traditional(
+        e,
+        EntitySpawnDesc {
+            mesh: cube,
+            material: mat_id,
+            world_position: cam.world_pos + DVec3::Z * 4.,
+            rotation: tilt,
+            scale: Vec3::new(14., 10., 0.12),
+            bounds_radius: 10.,
+            ..Default::default()
+        },
+        false,
+    )?;
     let spawn_shutter = |e: &mut EngineRuntime, x: f64, width: f32| {
         spawn_traditional(
             e,
             EntitySpawnDesc {
                 world_position: cam.world_pos + DVec3::new(x, 1.1, 2.86),
-                mesh: cube.id,
-                material: blocker_mat.id,
+                mesh: cube,
+                material: blocker_mat,
                 scale: Vec3::new(width, 0.85, 0.06),
                 bounds_radius: width,
                 ..Default::default()
@@ -260,43 +274,36 @@ pub(super) fn check_tube_per_sample_brdf_partial_occlusion(
         };
         Ok(center_mean(&image(e, cam, phase, frames)?, roi)[0])
     };
-
     let measure_pair = |e: &mut EngineRuntime| -> Result<[f32; 2]> {
         Ok([
             measure(e, DirectMode::Clustered, LocalShadows::Mega)?,
             measure(e, DirectMode::Mega, LocalShadows::Mega)?,
         ])
     };
-    let sweep_panel = |e: &mut EngineRuntime, mat_id| -> Result<TubeOcclusionReadings> {
-        let panel_id = spawn_panel(e, mat_id)?;
-        let unshadowed = measure(e, DirectMode::Clustered, LocalShadows::Off)?;
-        let open = measure_pair(e)?;
+    let unshadowed = measure(e, DirectMode::Clustered, LocalShadows::Off)?;
+    let open = measure_pair(e)?;
 
-        // Center shutter blocks s in [-0.8, +0.8] (20% of strip), leaving 80% ends open.
-        let center_block = spawn_shutter(e, 0., 0.8)?;
-        let center_blocked = measure_pair(e)?;
-        e.world.despawn(center_block);
+    // Center shutter blocks s in [-0.8, +0.8] (20% of strip), leaving 80% ends open.
+    let center_block = spawn_shutter(e, 0., 0.8)?;
+    let center_blocked = measure_pair(e)?;
+    e.world.despawn(center_block);
 
-        // End shutters block |s| > 0.8 (80% of strip), leaving only specular center open.
-        let left_block = spawn_shutter(e, -2.0, 3.2)?;
-        let right_block = spawn_shutter(e, 2.0, 3.2)?;
-        let ends_blocked = measure_pair(e)?;
-        e.world.despawn(left_block);
-        e.world.despawn(right_block);
-        e.world.despawn(panel_id);
-        Ok(TubeOcclusionReadings {
-            unshadowed,
-            open,
-            center_blocked,
-            ends_blocked,
-        })
-    };
+    // End shutters block |s| > 0.8 (80% of strip), leaving only specular center open.
+    let left_block = spawn_shutter(e, -2.0, 3.2)?;
+    let right_block = spawn_shutter(e, 2.0, 3.2)?;
+    let ends_blocked = measure_pair(e)?;
+    e.world.despawn(left_block);
+    e.world.despawn(right_block);
+    e.world.despawn(panel_id);
+    Ok(TubeOcclusionReadings {
+        unshadowed,
+        open,
+        center_blocked,
+        ends_blocked,
+    })
+}
 
-    // 1. Glossy metallic receiver: almost pure specular centered at s = 0.
-    let g = sweep_panel(e, glossy_mat.id)?;
-    // 2. Matte diffuse receiver: exact same geometry and shutters.
-    let m = sweep_panel(e, matte_mat.id)?;
-
+fn assert_tube_occlusion_readings(g: &TubeOcclusionReadings, m: &TubeOcclusionReadings) {
     println!(
         "Tube glossy R: unshd={:.1} open=({:.1},{:.1}) \
          center_blk=({:.1},{:.1}) ends_blk=({:.1},{:.1})",
@@ -355,7 +362,6 @@ pub(super) fn check_tube_per_sample_brdf_partial_occlusion(
             && m.ends_blocked[1] + 15. < m.center_blocked[1],
         "diffuse did not invert relative to specular occlusion"
     );
-    Ok(ids)
 }
 
 struct TubeOcclusionReadings {

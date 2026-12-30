@@ -86,18 +86,11 @@ impl BlackboardSlot for ReflectionWorkState {
     type Product = prod::ReflectionWork;
     type Value = Self;
 }
-fn hybrid_tlas(env: &RenderContext) -> u64 {
-    if env.config.options.reflections == SurfaceMode::Hybrid {
-        env.gpu_scene.world.rays.surface()
-    } else {
-        0
-    }
-}
 
 impl RenderSystem for Reflections {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         match self {
-            Self::Classify => hybrid_tlas(env) != 0,
+            Self::Classify => crate::hybrid_tlas(env, env.config.options.reflections) != 0,
             Self::Trace | Self::Composite => env.config.options.reflections != SurfaceMode::Off,
         }
     }
@@ -188,12 +181,14 @@ fn classify(
 }
 
 fn sampled_surfaces(bb: &RenderBlackboard, sky: SkyResources) -> Vec<Image> {
-    vec![
+    let mut images = Vec::with_capacity(5);
+    images.extend([
         Image::all(bb.resolved_lighting, Access::ShaderSampledRead),
         Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
         Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
         Image::all(sky.prefilter, Access::ShaderSampledRead),
-    ]
+    ]);
+    images
 }
 
 fn trace(
@@ -216,7 +211,7 @@ fn trace(
     } else {
         None
     };
-    let tlas = hybrid_tlas(env);
+    let tlas = crate::hybrid_tlas(env, env.config.options.reflections);
     let work_state = if tlas != 0 {
         Some(*bb.require_slot::<ReflectionWorkState>()?)
     } else {
@@ -358,7 +353,7 @@ impl TraceInputs {
     ) {
         let frame = env.frame_buffers();
         let mut trace_images = sampled_surfaces(bb, self.sky);
-        let mut trace_buffers = Vec::with_capacity(14);
+        let mut trace_buffers = Vec::with_capacity(24);
         trace_buffers.extend(crate::surface_read_buffers(env, rdg));
         trace_buffers.extend([
             (self.env_specular.id, Buffer::ComputeStorageRead),
@@ -409,7 +404,7 @@ impl TraceInputs {
         let frame = env.frame_buffers();
         let mut shade_images = sampled_surfaces(bb, self.sky);
         env.read_clouds(bb, &mut shade_images);
-        let mut shade_buffers = Vec::with_capacity(14);
+        let mut shade_buffers = Vec::with_capacity(24);
         shade_buffers.extend(crate::surface_read_buffers(env, rdg));
         shade_buffers.extend([
             (

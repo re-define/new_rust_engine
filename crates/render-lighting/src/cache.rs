@@ -177,9 +177,7 @@ fn bind_trace(
             Read,
         ));
     }
-    for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
-        io.images.push(Image::all(i, RdgUsage::ShaderSampledRead));
-    }
+    io.images.extend(crate::gbuf_motion_reads(bb));
     let place_pipe = if !ray {
         pipes.wc_place
     } else if scene.world.rays.fixed_opaque_surfaces() {

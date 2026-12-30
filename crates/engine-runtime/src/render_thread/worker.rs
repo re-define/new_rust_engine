@@ -94,16 +94,16 @@ impl RenderWorker {
             init.workers.total_slots(),
             init.device.queues.graphics,
         )?;
-        let gpu_scene = GpuSceneCache::new(
-            Arc::clone(&init.device),
-            Arc::clone(&bindless),
-            Arc::clone(&deletions),
-            init.reconstruction,
-            init.dag_cache_dir,
-            &init.io,
-            Some(&transient_plan),
-            init.ray_backend,
-        )?;
+        let gpu_scene = GpuSceneCache::new(engine_render_core::gpu_scene::GpuSceneInit {
+            device: Arc::clone(&init.device),
+            bindless: Arc::clone(&bindless),
+            deletions: Arc::clone(&deletions),
+            reconstruction: init.reconstruction,
+            dag_cache_dir: init.dag_cache_dir,
+            io: &init.io,
+            transient_plan: Some(&transient_plan),
+            ray_backend: init.ray_backend,
+        })?;
         let transfer = GpuTransferStaging::new(Arc::clone(&init.device))?;
         let rhi = RhiThread::spawn(
             Arc::clone(&init.device),

@@ -90,9 +90,7 @@ fn gi_bounce_motion_irradiance_and_secondary_light_selection() -> Result<()> {
     ids.extend(lights::indirect::check_secondary_light_selection(
         &mut e, &cam, phase,
     )?);
-    for id in ids {
-        e.world.despawn(id);
-    }
+    despawn_all(&mut e.world, &mut ids);
     Ok(())
 }
 

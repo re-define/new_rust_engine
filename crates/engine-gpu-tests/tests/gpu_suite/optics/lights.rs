@@ -311,29 +311,35 @@ fn check_direct_estimators(
     println!("13 lights, exact {exact:?}, sampled mean {mean:?}");
     assert!((0..3).all(|i| (exact[i] - mean[i]).abs() < 8.));
     // Keep sky and GI deterministic to isolate the sampled direct term.
-    let mut drift = |cold| -> Result<f64> {
-        let step = if cold {
-            FrameInput::WARMUP.with_camera_cut()
-        } else {
-            FrameInput::WARMUP
-        };
-        let mut previous = Vec::<u8>::new();
-        let mut sum = 0u64;
-        for t in 0..32 {
-            if let Some(now) = e.step_frame(cam.clone(), step, t >= 16, None, phase)?.rgba8 {
-                sum += now
-                    .iter()
-                    .zip(&previous)
-                    .map(|(a, b)| u64::from(a.abs_diff(*b)))
-                    .sum::<u64>();
-                previous = now;
-            }
-        }
-        Ok(sum as f64 / (15. * 3. * f64::from(SIZE[0] * SIZE[1])))
-    };
-    let raw = drift(true)?;
-    let filtered = drift(false)?;
+    let raw = measure_direct_drift(e, cam, phase, true)?;
+    let filtered = measure_direct_drift(e, cam, phase, false)?;
     println!("13 lights frame-to-frame error without TAA {raw:.4} -> {filtered:.4}");
     assert!(filtered < raw);
     Ok(ids)
+}
+
+fn measure_direct_drift(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+    cold: bool,
+) -> Result<f64> {
+    let step = if cold {
+        FrameInput::WARMUP.with_camera_cut()
+    } else {
+        FrameInput::WARMUP
+    };
+    let mut previous = Vec::<u8>::new();
+    let mut sum = 0u64;
+    for t in 0..32 {
+        if let Some(now) = e.step_frame(cam.clone(), step, t >= 16, None, phase)?.rgba8 {
+            sum += now
+                .iter()
+                .zip(&previous)
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum::<u64>();
+            previous = now;
+        }
+    }
+    Ok(sum as f64 / (15. * 3. * f64::from(SIZE[0] * SIZE[1])))
 }

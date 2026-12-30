@@ -131,16 +131,16 @@ pub(crate) fn meadow_footpath_stamps(vol: RvtVolumeId) -> [GpuRvtStamp; 5] {
         ),
     ]
     .map(|(cx, cz, dx, dz, hl, hw, blend)| {
-        GpuRvtStamp::color_decal(
+        GpuRvtStamp::color_decal(engine_render_api::rvt::ColorDecalDesc {
             vol,
-            [cx, cz],
-            [dx, dz],
-            hl,
-            hw,
+            center_xz: [cx, cz],
+            dir_xz: [dx, dz],
+            half_length_m: hl,
+            half_width_m: hw,
             blend,
-            0.78,
-            super::palette::FOOTPATH,
-            0.94,
-        )
+            softness: 0.78,
+            color_rgb: super::palette::FOOTPATH,
+            roughness: 0.94,
+        })
     })
 }

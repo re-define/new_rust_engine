@@ -469,22 +469,6 @@ impl ResourceAuditFrame for ResourceFrame {
         )
     }
 
-    fn audit_device_address(
-        &mut self,
-        address: u64,
-        size: u64,
-        site: ResourceSiteDesc,
-        write: bool,
-    ) -> Result<()> {
-        ResourceFrame::device_address(
-            self,
-            address,
-            size,
-            ResourceSite::new(site.system, site.pass, site.queue),
-            write,
-        )
-    }
-
     fn audit_pass(&mut self, queue: crate::RhiQueueKind, pass: &CompiledPassSubmit) -> Result<()> {
         ResourceFrame::audit_compiled_pass(self, queue, pass)
     }

@@ -263,16 +263,16 @@ impl SkyState {
                 let usage = ImageUsage::SAMPLED | ImageUsage::STORAGE;
                 let rgba = Format::R16G16B16A16Sfloat;
                 let make = |name, [w, h]: [u32; 2]| {
-                    scene.create_image_2d(
-                        MemoryClass::Target,
+                    scene.create_image_2d(engine_rhi::RhiImageDesc {
                         name,
-                        w,
-                        h,
-                        rgba,
+                        width: w,
+                        height: h,
+                        format: rgba,
                         usage,
-                        ImageAspect::COLOR,
-                        1,
-                    )
+                        aspect: ImageAspect::COLOR,
+                        mip_levels: 1,
+                        memory_class: MemoryClass::Target as u8,
+                    })
                 };
                 let transmittance = make("SkyTransmittanceLut_256x64", [256, 64])?;
                 let multiscatter = make("SkyMultiScatterLut_32x32", [32, 32])?;
@@ -304,12 +304,16 @@ impl SkyState {
                             ImageBarrierDesc::full_range(
                                 img,
                                 ImageAspect::COLOR,
-                                StageFlags::TOP_OF_PIPE,
-                                AccessFlags::NONE,
-                                StageFlags::COMPUTE_SHADER,
-                                AccessFlags::SHADER_SAMPLED_READ,
-                                ImageLayout::Undefined,
-                                ImageLayout::ShaderReadOnlyOptimal,
+                                (
+                                    StageFlags::TOP_OF_PIPE,
+                                    AccessFlags::NONE,
+                                    ImageLayout::Undefined,
+                                ),
+                                (
+                                    StageFlags::COMPUTE_SHADER,
+                                    AccessFlags::SHADER_SAMPLED_READ,
+                                    ImageLayout::ShaderReadOnlyOptimal,
+                                ),
                             )
                         })
                         .collect(),

@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// Byte-range descriptor for [`GpuSystemGraph::copy_buffer_range`].
+#[derive(Clone, Copy, Debug)]
+pub struct BufferCopyRange {
+    pub src: RdgBufferId,
+    pub src_offset: DeviceSize,
+    pub dst: RdgBufferId,
+    pub dst_offset: DeviceSize,
+    pub size: DeviceSize,
+}
+
 impl GpuSystemGraph {
     pub fn register_image(
         &mut self,
@@ -241,7 +251,7 @@ impl GpuSystemGraph {
         dst: RdgBufferId,
         size: u64,
     ) {
-        self.copy_buffer_range(name, RdgQueue::Graphics, src, 0, dst, 0, size);
+        self.copy_buffer_on_queue(name, RdgQueue::Graphics, src, dst, size);
     }
 
     pub fn copy_buffer_on_queue(
@@ -252,19 +262,24 @@ impl GpuSystemGraph {
         dst: RdgBufferId,
         size: u64,
     ) {
-        self.copy_buffer_range(name, queue, src, 0, dst, 0, size);
+        self.copy_buffer_range(
+            name,
+            queue,
+            BufferCopyRange {
+                src,
+                src_offset: 0,
+                dst,
+                dst_offset: 0,
+                size,
+            },
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn copy_buffer_range(
         &mut self,
         name: &'static str,
         queue: RdgQueue,
-        src: RdgBufferId,
-        src_offset: DeviceSize,
-        dst: RdgBufferId,
-        dst_offset: DeviceSize,
-        size: DeviceSize,
+        copy: BufferCopyRange,
     ) {
         self.add_system_ranged(
             name,
@@ -272,11 +287,11 @@ impl GpuSystemGraph {
             Vec::new(),
             Vec::new(),
             GpuCommand::CopyBuffer {
-                src,
-                src_offset,
-                dst,
-                dst_offset,
-                size,
+                src: copy.src,
+                src_offset: copy.src_offset,
+                dst: copy.dst,
+                dst_offset: copy.dst_offset,
+                size: copy.size,
             },
             false,
         );

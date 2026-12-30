@@ -303,27 +303,31 @@ impl FrameRenderTargets {
         let make_color = |name, [iw, ih]: [u32; 2], usage| {
             GpuImage::new_2d(
                 Arc::clone(&device),
-                MemoryClass::Target,
-                name,
-                iw,
-                ih,
-                rgba,
-                usage,
-                ImageAspect::COLOR,
-                1,
+                engine_rhi::RhiImageDesc {
+                    name,
+                    width: iw,
+                    height: ih,
+                    format: rgba,
+                    usage,
+                    aspect: ImageAspect::COLOR,
+                    mip_levels: 1,
+                    memory_class: MemoryClass::Target as u8,
+                },
             )
         };
         let gbuf_normal = make_color("GBuf_Normal", full, compute_s_u)?;
         let depth = GpuImage::new_2d(
             Arc::clone(&device),
-            MemoryClass::Target,
-            "Depth_ReverseZ",
-            w,
-            h,
-            Format::D32Sfloat,
-            ImageUsage::DEPTH_STENCIL_ATTACHMENT,
-            ImageAspect::DEPTH,
-            1,
+            engine_rhi::RhiImageDesc {
+                name: "Depth_ReverseZ",
+                width: w,
+                height: h,
+                format: Format::D32Sfloat,
+                usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+                aspect: ImageAspect::DEPTH,
+                mip_levels: 1,
+                memory_class: MemoryClass::Target as u8,
+            },
         )?;
         let motion = make_color("MotionVectors", full, compute_s_u)?;
 
@@ -449,12 +453,16 @@ fn init_persistent_targets(
                     ImageBarrierDesc::full_range(
                         img,
                         ImageAspect::COLOR,
-                        StageFlags::TOP_OF_PIPE,
-                        AccessFlags::NONE,
-                        StageFlags::COMPUTE_SHADER,
-                        AccessFlags::SHADER_SAMPLED_READ,
-                        ImageLayout::Undefined,
-                        ImageLayout::ShaderReadOnlyOptimal,
+                        (
+                            StageFlags::TOP_OF_PIPE,
+                            AccessFlags::NONE,
+                            ImageLayout::Undefined,
+                        ),
+                        (
+                            StageFlags::COMPUTE_SHADER,
+                            AccessFlags::SHADER_SAMPLED_READ,
+                            ImageLayout::ShaderReadOnlyOptimal,
+                        ),
                     )
                 })
                 .collect(),

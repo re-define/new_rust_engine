@@ -129,32 +129,46 @@ fn flower_material(name: &str, base_color: [f32; 4]) -> MaterialAsset {
     }
 }
 
-pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMaterials {
-    let rust_tex = assets.insert_named(
-        "meadow/tex/rust_metal",
-        textures::build_rusted_metal_texture(),
-    );
-    let warn_tex = assets.insert_named(
-        "meadow/tex/warn_sign",
-        textures::build_warning_sign_texture(),
-    );
-    let nowalk_tex = assets.insert_named(
-        "meadow/tex/nowalk_sign",
-        textures::build_no_walk_sign_texture(),
-    );
-    let fence_tex = assets.insert_named(
-        "meadow/tex/chainlink",
-        textures::build_chainlink_fence_texture(),
-    );
-    let leaf_cluster_tex = assets.insert_named(
-        "meadow/tex/leaf_sdf",
-        textures::build_leaf_cluster_alpha_texture(),
-    );
-    let rock_disp_tex = assets.insert_named(
-        "meadow/tex/rock_height",
-        textures::build_rock_displacement_texture(),
-    );
+struct MeadowTextures {
+    rust: AssetHandle<TextureAsset>,
+    warn: AssetHandle<TextureAsset>,
+    nowalk: AssetHandle<TextureAsset>,
+    fence: AssetHandle<TextureAsset>,
+    leaf_cluster: AssetHandle<TextureAsset>,
+    rock_disp: AssetHandle<TextureAsset>,
+}
 
+fn load_meadow_textures(assets: &AssetRegistry) -> MeadowTextures {
+    MeadowTextures {
+        rust: assets.insert_named(
+            "meadow/tex/rust_metal",
+            textures::build_rusted_metal_texture(),
+        ),
+        warn: assets.insert_named(
+            "meadow/tex/warn_sign",
+            textures::build_warning_sign_texture(),
+        ),
+        nowalk: assets.insert_named(
+            "meadow/tex/nowalk_sign",
+            textures::build_no_walk_sign_texture(),
+        ),
+        fence: assets.insert_named(
+            "meadow/tex/chainlink",
+            textures::build_chainlink_fence_texture(),
+        ),
+        leaf_cluster: assets.insert_named(
+            "meadow/tex/leaf_sdf",
+            textures::build_leaf_cluster_alpha_texture(),
+        ),
+        rock_disp: assets.insert_named(
+            "meadow/tex/rock_height",
+            textures::build_rock_displacement_texture(),
+        ),
+    }
+}
+
+pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMaterials {
+    let tex = load_meadow_textures(assets);
     let insert = |key: &str, mat: MaterialAsset| assets.insert_named(key, mat).id;
 
     MeadowMaterials {
@@ -162,16 +176,16 @@ pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMateria
         grass_id: insert("meadow/mat/grass", grass_material()),
         canopy_id: insert(
             "meadow/mat/canopy",
-            foliage_material("MeadowCanopyMat", leaf_cluster_tex, 0.82),
+            foliage_material("MeadowCanopyMat", tex.leaf_cluster, 0.82),
         ),
         bush_id: insert(
             "meadow/mat/bush",
-            foliage_material("MeadowBushMat", leaf_cluster_tex, 0.84),
+            foliage_material("MeadowBushMat", tex.leaf_cluster, 0.84),
         ),
         bell_mat: insert(
             "meadow/mat/diving_bell",
             MaterialAsset {
-                albedo_tex: Some(rust_tex),
+                albedo_tex: Some(tex.rust),
                 metallic: 0.28,
                 flags: MaterialFlags::TOP_COAT | MaterialFlags::DOUBLE_SIDED,
                 coat_strength: 1.0,
@@ -197,7 +211,7 @@ pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMateria
                 ..toon("MeadowBarkMat", [0.14, 0.10, 0.08, 1.0], 0.88)
             },
         ),
-        rock_mat: insert("meadow/mat/rock", rock_material(rock_disp_tex)),
+        rock_mat: insert("meadow/mat/rock", rock_material(tex.rock_disp)),
         fence_pipe_mat: insert(
             "meadow/mat/fence_pipe",
             MaterialAsset {
@@ -210,7 +224,7 @@ pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMateria
         fence_wire_mat: insert(
             "meadow/mat/fence_wire",
             MaterialAsset {
-                albedo_tex: Some(fence_tex),
+                albedo_tex: Some(tex.fence),
                 alpha_cutoff: 0.45,
                 flags: MaterialFlags::DOUBLE_SIDED,
                 ..toon("MeadowFenceWireMat", [1.0, 1.0, 1.0, 1.0], 0.55)
@@ -218,11 +232,11 @@ pub(crate) fn register_meadow_materials(assets: &AssetRegistry) -> MeadowMateria
         ),
         warn_mat: insert(
             "meadow/mat/warn_sign",
-            sign_material("WarningSignMat", warn_tex),
+            sign_material("WarningSignMat", tex.warn),
         ),
         nowalk_mat: insert(
             "meadow/mat/nowalk_sign",
-            sign_material("NoWalkSignMat", nowalk_tex),
+            sign_material("NoWalkSignMat", tex.nowalk),
         ),
         flower_blue_mat: insert(
             "meadow/mat/flower_blue",

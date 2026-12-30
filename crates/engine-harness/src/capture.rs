@@ -121,20 +121,34 @@ pub fn run_shots(
     engine.flush_gpu()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Per-invocation parameters for [`run_video_capture`].
+pub struct VideoCaptureRun<'a> {
+    pub size: [u32; 2],
+    pub npcs: usize,
+    pub boot_s: f32,
+    pub assets_root: &'a Path,
+    pub out_mp4: &'a Path,
+    pub keyframes_dir: Option<&'a Path>,
+    pub stream_report_path: Option<&'a Path>,
+    pub timing: VideoTiming,
+}
+
 pub fn run_video_capture(
     engine: &mut EngineRuntime,
     clock: &mut SceneClock,
     scene: &ScenePackage<SceneClock>,
-    size: [u32; 2],
-    npcs: usize,
-    boot_s: f32,
-    assets_root: &Path,
-    out_mp4: &Path,
-    keyframes_dir: Option<&Path>,
-    stream_report_path: Option<&Path>,
-    timing: VideoTiming,
+    run: VideoCaptureRun<'_>,
 ) -> Result<()> {
+    let VideoCaptureRun {
+        size,
+        npcs,
+        boot_s,
+        assets_root,
+        out_mp4,
+        keyframes_dir,
+        stream_report_path,
+        timing,
+    } = run;
     let [width, height] = size;
     let VideoTiming { fps, seconds } = timing;
     println!("=== NewRustEngine Video Recorder ({}) ===", scene.label());
@@ -144,20 +158,6 @@ pub fn run_video_capture(
         out_mp4.display()
     );
 
-    let start = scene_view(scene, engine, 0.);
-    engine.synchronous_streaming = true;
-    engine.studio.use_scene_camera = true;
-    clock.apply_video_duration(seconds);
-    println!(
-        "Built {} in {:.2}s | GPU: {} | Entities: {} | 64KiB Blocks: {}/{}",
-        scene.label(),
-        boot_s,
-        engine.render_thread.device_name,
-        engine.world.last_streaming_stats.total_entities,
-        engine.world.arena().used_blocks_count(),
-        engine.world.arena().total_blocks(),
-    );
-
     if let Some(dir) = keyframes_dir {
         std::fs::create_dir_all(dir)?;
     }
@@ -165,19 +165,7 @@ pub fn run_video_capture(
     let total_frames = ((seconds * fps as f32).round() as u32).max(1);
     let input = FrameInput::offline(fps)?;
     let mut recorder = video::Mp4VideoRecorder::new(out_mp4, width, height, fps, 22_000_000)?;
-
-    let t_warm = Instant::now();
-    let (warm_frames, converged, _) = settle_view(engine, clock, scene, start, size, false)?;
-    println!(
-        "Streaming warm-up: {} frames in {:.2}s ({})",
-        warm_frames,
-        t_warm.elapsed().as_secs_f32(),
-        if converged {
-            "converged"
-        } else {
-            "pool-bound, capped"
-        },
-    );
+    let warm_frames = warm_up_video_capture(engine, clock, scene, size, boot_s, seconds)?;
 
     let mut streaming = stream_report_path
         .map(|path| stream_report::Report::start(path, &engine.world))
@@ -222,7 +210,7 @@ pub fn run_video_capture(
         }
 
         recorder.push_rgba8_frame(&rgba)?;
-        save_keyframe_if_due(keyframes_dir, f, total_frames, size, rgba)?;
+        save_keyframe_if_due(keyframes_dir, f, total_frames, size, &rgba)?;
 
         if f.is_multiple_of(45) || f + 1 == total_frames {
             print_video_progress(f, total_frames, progress, &cel, &outcome, st);
@@ -250,6 +238,42 @@ pub fn run_video_capture(
     );
     stats.print_summary(total_frames);
     Ok(())
+}
+
+fn warm_up_video_capture(
+    engine: &mut EngineRuntime,
+    clock: &mut SceneClock,
+    scene: &ScenePackage<SceneClock>,
+    size: [u32; 2],
+    boot_s: f32,
+    seconds: f32,
+) -> Result<u32> {
+    let start = scene_view(scene, engine, 0.);
+    engine.synchronous_streaming = true;
+    engine.studio.use_scene_camera = true;
+    clock.apply_video_duration(seconds);
+    println!(
+        "Built {} in {:.2}s | GPU: {} | Entities: {} | 64KiB Blocks: {}/{}",
+        scene.label(),
+        boot_s,
+        engine.render_thread.device_name,
+        engine.world.last_streaming_stats.total_entities,
+        engine.world.arena().used_blocks_count(),
+        engine.world.arena().total_blocks(),
+    );
+    let t_warm = Instant::now();
+    let (warm_frames, converged, _) = settle_view(engine, clock, scene, start, size, false)?;
+    println!(
+        "Streaming warm-up: {} frames in {:.2}s ({})",
+        warm_frames,
+        t_warm.elapsed().as_secs_f32(),
+        if converged {
+            "converged"
+        } else {
+            "pool-bound, capped"
+        },
+    );
+    Ok(warm_frames)
 }
 
 fn record_video_stream_sample(
@@ -287,13 +311,18 @@ fn save_keyframe_if_due(
     frame: u32,
     total_frames: u32,
     [width, height]: [u32; 2],
-    rgba: Vec<u8>,
+    rgba: &[u8],
 ) -> Result<()> {
     if let Some(dir) = keyframes_dir {
         let shot_step = (total_frames / 6).max(1);
         if frame.is_multiple_of(shot_step) || frame + 1 == total_frames {
-            let img = image::RgbaImage::from_raw(width, height, rgba).expect("valid RGBA image");
-            img.save(dir.join(format!("shot_{:04}.png", frame)))?;
+            image::save_buffer(
+                dir.join(format!("shot_{:04}.png", frame)),
+                rgba,
+                width,
+                height,
+                image::ColorType::Rgba8,
+            )?;
         }
     }
     Ok(())

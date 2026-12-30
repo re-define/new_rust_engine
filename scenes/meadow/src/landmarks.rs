@@ -16,6 +16,10 @@ use glam::{DVec3, Quat, Vec3};
 pub(super) const BELL_XZ: [f32; 2] = [-0.8, -2.6];
 pub(super) const HATCH_XZ: [f32; 2] = [5.4, 5.4];
 
+fn ground_pos(x: f32, z: f32, y_offset: f32) -> DVec3 {
+    DVec3::new(x as f64, (terrain_height(x, z) + y_offset) as f64, z as f64)
+}
+
 pub(super) struct Bell {
     pub position: DVec3,
     pub rotation: Quat,
@@ -25,8 +29,7 @@ pub(super) struct Bell {
 pub(super) fn spawn_bell(builder: &mut SceneBuilder, mats: &MeadowMaterials) -> Result<Bell> {
     let assets = builder.assets();
     let [bell_x, bell_z] = BELL_XZ;
-    let bell_y = terrain_height(bell_x, bell_z) - 0.48;
-    let bell_pos = DVec3::new(bell_x as f64, bell_y as f64, bell_z as f64);
+    let bell_pos = ground_pos(bell_x, bell_z, -0.48);
     let bell_rot = Quat::from_euler(glam::EulerRot::YXZ, 0.12, -0.06, -0.23);
     let bell_pose = PropPose::unit(bell_pos, bell_rot);
 
@@ -108,12 +111,11 @@ pub(super) fn spawn_bell(builder: &mut SceneBuilder, mats: &MeadowMaterials) -> 
         assets::build_buried_hatch_mesh(),
     );
     let [hx, hz] = HATCH_XZ;
-    let hy = terrain_height(hx, hz) - 0.42;
     spawn_prop(
         builder,
         "BuriedHullHatch",
         PropPose::unit(
-            DVec3::new(hx as f64, hy as f64, hz as f64),
+            ground_pos(hx, hz, -0.42),
             Quat::from_euler(glam::EulerRot::YXZ, -0.5, 0.25, 0.35),
         ),
         PropVisual {
@@ -139,13 +141,7 @@ pub(super) fn spawn_clothesline(
     bell_rot: Quat,
 ) -> Result<Vec<HangingGarment>> {
     let assets = builder.assets();
-    let pole_x = -5.5_f32;
-    let pole_z = -1.6_f32;
-    let pole_base = DVec3::new(
-        pole_x as f64,
-        terrain_height(pole_x, pole_z) as f64,
-        pole_z as f64,
-    );
+    let pole_base = ground_pos(-5.5, -1.6, 0.0);
     let pole_top_local = Vec3::new(-0.18, 2.75, 0.0);
     let bell_collar_world = bell_pos + (bell_rot * Vec3::new(-2.45, 3.35, 0.55)).as_dvec3();
     let anchor_local = (bell_collar_world - pole_base).as_vec3();
@@ -232,9 +228,7 @@ pub(super) fn spawn_signs_and_fences(
     mats: &MeadowMaterials,
 ) -> Result<()> {
     let assets = builder.assets();
-    let sx = 3.85_f32;
-    let sz = 5.45_f32;
-    let sign_base = DVec3::new(sx as f64, terrain_height(sx, sz) as f64, sz as f64);
+    let sign_base = ground_pos(3.85, 5.45, 0.0);
     let sign_rot = Quat::from_euler(glam::EulerRot::YXZ, -0.32, 0.05, -0.09);
     let post_mesh = assets.insert_named("meadow/mesh/sign_post", assets::build_sign_post_mesh());
     let plate_tri = assets.insert_named(
@@ -301,7 +295,7 @@ pub(super) fn spawn_signs_and_fences(
     .enumerate()
     {
         let pose = PropPose::unit(
-            DVec3::new(fx as f64, terrain_height(fx, fz) as f64, fz as f64),
+            ground_pos(fx, fz, 0.0),
             Quat::from_euler(glam::EulerRot::YXZ, yaw, 0.08, tilt),
         );
         spawn_prop(
@@ -369,12 +363,11 @@ pub(super) fn spawn_boulders(
         (18.5, -26.0, 1.50, 1.4),
     ];
     for (i, &(rx, rz, rs, ryaw)) in rock_placements.iter().enumerate() {
-        let ry = terrain_height(rx, rz) + rs * 0.22;
         spawn_prop(
             builder,
             &format!("MeadowBoulder_{i}"),
             PropPose::new(
-                DVec3::new(rx as f64, ry as f64, rz as f64),
+                ground_pos(rx, rz, rs * 0.22),
                 Quat::from_rotation_y(ryaw),
                 Vec3::new(rs * 1.1, rs * 0.85, rs),
             ),
@@ -425,7 +418,7 @@ pub(super) fn spawn_bushes(
     let mut bush_stage1 = Vec::with_capacity(bush_spots.len());
     for (i, &(bx, bz, bs)) in bush_spots.iter().enumerate() {
         let pose = PropPose::new(
-            DVec3::new(bx as f64, terrain_height(bx, bz) as f64 - 0.12, bz as f64),
+            ground_pos(bx, bz, 0.0) - DVec3::Y * 0.12,
             Quat::from_rotation_y(i as f32 * 1.17),
             Vec3::splat(bs),
         );
@@ -475,16 +468,9 @@ pub(super) fn spawn_winter_props(
     let sm_scarf = assets.insert_named("meadow/mesh/snowman_scarf", sm_scarf_raw);
     let pack_mesh = assets.insert_named("meadow/mesh/backpack", pack_raw);
 
-    let sm_x = -2.95_f32;
-    let sm_z = -0.15_f32;
-    let sm_pose = PropPose::unit(
-        DVec3::new(sm_x as f64, terrain_height(sm_x, sm_z) as f64, sm_z as f64),
-        Quat::from_rotation_y(0.28),
-    );
-    let pk_x = -3.65_f32;
-    let pk_z = -0.25_f32;
+    let sm_pose = PropPose::unit(ground_pos(-2.95, -0.15, 0.0), Quat::from_rotation_y(0.28));
     let pk_pose = PropPose::unit(
-        DVec3::new(pk_x as f64, terrain_height(pk_x, pk_z) as f64, pk_z as f64),
+        ground_pos(-3.65, -0.25, 0.0),
         Quat::from_euler(glam::EulerRot::YXZ, 0.45, 0.0, 0.12),
     );
 

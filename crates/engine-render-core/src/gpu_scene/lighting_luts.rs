@@ -69,14 +69,16 @@ impl StagedLuts {
             |(name, side, format, bytes): (&'static str, u32, Format, &[u8])| -> Result<_> {
                 let image = GpuImage::new_2d(
                     device.clone(),
-                    MemoryClass::Texture,
-                    name,
-                    side,
-                    side,
-                    format,
-                    ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST,
-                    ImageAspect::COLOR,
-                    1,
+                    engine_rhi::RhiImageDesc {
+                        name,
+                        width: side,
+                        height: side,
+                        format,
+                        usage: ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST,
+                        aspect: ImageAspect::COLOR,
+                        mip_levels: 1,
+                        memory_class: MemoryClass::Texture as u8,
+                    },
                 )?;
                 let start = offset;
                 staging.write_mapped(start, bytes)?;
@@ -98,12 +100,16 @@ impl StagedLuts {
                     ImageBarrierDesc::full_range(
                         img,
                         ImageAspect::COLOR,
-                        StageFlags::TOP_OF_PIPE,
-                        AccessFlags::NONE,
-                        StageFlags::COPY,
-                        AccessFlags::TRANSFER_WRITE,
-                        ImageLayout::Undefined,
-                        ImageLayout::TransferDstOptimal,
+                        (
+                            StageFlags::TOP_OF_PIPE,
+                            AccessFlags::NONE,
+                            ImageLayout::Undefined,
+                        ),
+                        (
+                            StageFlags::COPY,
+                            AccessFlags::TRANSFER_WRITE,
+                            ImageLayout::TransferDstOptimal,
+                        ),
                     )
                 })
                 .collect(),
@@ -125,12 +131,16 @@ impl StagedLuts {
                     ImageBarrierDesc::full_range(
                         img,
                         ImageAspect::COLOR,
-                        StageFlags::COPY,
-                        AccessFlags::TRANSFER_WRITE,
-                        StageFlags::COMPUTE_SHADER,
-                        AccessFlags::SHADER_SAMPLED_READ,
-                        ImageLayout::TransferDstOptimal,
-                        ImageLayout::ShaderReadOnlyOptimal,
+                        (
+                            StageFlags::COPY,
+                            AccessFlags::TRANSFER_WRITE,
+                            ImageLayout::TransferDstOptimal,
+                        ),
+                        (
+                            StageFlags::COMPUTE_SHADER,
+                            AccessFlags::SHADER_SAMPLED_READ,
+                            ImageLayout::ShaderReadOnlyOptimal,
+                        ),
                     )
                 })
                 .collect(),

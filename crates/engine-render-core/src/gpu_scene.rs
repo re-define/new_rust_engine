@@ -19,9 +19,7 @@ use engine_assets::{
 };
 use engine_assets::{ClusterGeometryComponent, GeometryMode};
 use engine_core::{AssetHandle, AssetId};
-use engine_rhi::{
-    BufferHandle, BufferUsage, Format, ImageAspect, ImageLayout, ImageUsage, IndexType,
-};
+use engine_rhi::{BufferHandle, BufferUsage, ImageLayout, IndexType};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
     StagingRingBuffer, VulkanDevice,
@@ -430,6 +428,7 @@ mod blocks;
 mod device_ops;
 mod feedback;
 mod init;
+pub use init::GpuSceneInit;
 mod instances;
 mod pools;
 mod programs;

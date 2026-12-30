@@ -22,7 +22,7 @@ use engine_render_core::{
 use cache::LightingCache;
 pub use direct::DirectLighting;
 use direct::FilterLightVisibility;
-use gi::{Gi12, ScreenBrdf};
+use gi::Gi12;
 use irradiance::IrradianceField;
 use radiance::ProbeUpdate;
 use world_grid::{WorldLightGrid, WorldOccluders};
@@ -330,6 +330,11 @@ fn sky_sh_read(
 ) -> Result<(engine_render_core::RdgBufferId, RdgBufferUsage)> {
     let sky = engine_render_core::SkyState::bind_frame(env.gpu_scene, rdg, bb)?;
     Ok((sky.sky_sh_id, RdgBufferUsage::ComputeStorageRead))
+}
+
+pub(crate) fn gbuf_motion_reads(bb: &RenderBlackboard) -> [RdgImageAccess; 3] {
+    [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors]
+        .map(|id| RdgImageAccess::all(id, RdgUsage::ShaderSampledRead))
 }
 
 pub(crate) enum Gtao {

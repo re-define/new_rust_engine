@@ -39,6 +39,7 @@ const HERO_START: DVec3 = DVec3::new(0.5, 0.0, -71.8);
 const RIVAL_START: DVec3 = DVec3::new(0.5, 0.0, -67.8);
 const CYCLE_SECONDS: f64 = 12.0;
 
+#[derive(Clone, Copy)]
 struct WarriorSpec<'a> {
     name: &'a str,
     rig_id: AssetId,
@@ -64,9 +65,7 @@ fn spawn_combat_warrior(
         yaw,
         scale,
         armor_albedo,
-        blade_emissive,
-        blade_len,
-        hand_joint_idx,
+        ..
     } = spec;
     let assets = builder.assets();
     let draw = DrawDistance::new(160.0, 260.0).unwrap();
@@ -119,8 +118,28 @@ fn spawn_combat_warrior(
         }
     }
     let warrior = owner.context("empty warrior mesh")?;
+    let sword_blade = attach_plasma_sword(builder, warrior, spec, draw)?;
+    Ok((warrior, sword_blade))
+}
 
-    // Build & attach glowing Plasma Greatsword to `hand_r` via UE6-style `BoneSocketAttachment`!
+/// Build & attach glowing Plasma Greatsword to `hand_r` via UE6-style `BoneSocketAttachment`.
+fn attach_plasma_sword(
+    builder: &mut SceneBuilder,
+    warrior: EntityId,
+    spec: WarriorSpec<'_>,
+    draw: DrawDistance,
+) -> Result<EntityId> {
+    let WarriorSpec {
+        name,
+        home,
+        yaw,
+        scale,
+        blade_emissive,
+        blade_len,
+        hand_joint_idx,
+        ..
+    } = spec;
+    let assets = builder.assets();
     let hilt_mesh = assets.insert_named(&format!("{name}_HiltMesh"), build_sword_hilt_mesh());
     let blade_mesh = assets.insert_named(
         &format!("{name}_BladeMesh"),
@@ -184,7 +203,7 @@ fn spawn_combat_warrior(
     world.insert_component(sword_hilt, draw);
     world.insert_component(sword_hilt, socket);
 
-    Ok((warrior, sword_blade))
+    Ok(sword_blade)
 }
 
 fn spawn_combat_agent(
@@ -208,12 +227,7 @@ fn spawn_combat_agent(
     });
 }
 
-pub(super) fn install(
-    builder: &mut SceneBuilder,
-    root: &Path,
-    library: &library::Library,
-    info: &mut Inventory,
-) -> Result<()> {
+fn install_arena_ground(builder: &mut SceneBuilder) -> Result<()> {
     // Ground static collider across the entire avenue (`y = 0.0`) so Movers stay rock-solid.
     let ground_ent = builder.world().spawn(EntitySpawnDesc {
         name: "CombatArenaAsphalt".into(),
@@ -236,6 +250,57 @@ pub(super) fn install(
         linear_velocity: Vec3::ZERO,
         angular_velocity: Vec3::ZERO,
     });
+    Ok(())
+}
+
+fn register_combat_vfx(
+    builder: &mut SceneBuilder,
+    clock: Arc<SharedClock>,
+    hero: (EntityId, EntityId),
+    rival: (EntityId, EntityId),
+) {
+    // Register UE6 Niagara VFX System presets in `VfxWorld` resource
+    let mut vfx = VfxWorld::new();
+    let vfx_slash = vfx.register_system(presets::blazing_slash_impact(0.0));
+    let vfx_volt = vfx.register_system(presets::volt_dash_burst(0.0));
+    let vfx_charge = vfx.register_system(presets::arcane_charge_aura());
+    let vfx_slam = vfx.register_system(presets::arcane_nova_slam(0.0));
+    let vfx_spiral = vfx.register_system(presets::twin_spiral_vortex(0.0));
+    builder.world().insert_resource(vfx);
+
+    // Register Combat VFX Director in ECS `Phase::LateTransform` (right after `BoneSockets`,
+    // so post-socket blade world transforms are already live!)
+    let mut director = CombatVfxDirector {
+        clock,
+        hero_entity: hero.0,
+        rival_entity: rival.0,
+        hero_sword_entity: hero.1,
+        rival_sword_entity: rival.1,
+        vfx_slash,
+        vfx_volt,
+        vfx_charge,
+        vfx_slam,
+        vfx_spiral,
+        last_cycle: u32::MAX,
+        fired_mask: 0,
+        last_lightning_t: -1.0,
+        was_hero_ribbon_active: false,
+        was_spiral_ribbon_active: false,
+    };
+    let sys_id = builder.systems().add(move |world, ctx, _cmds| {
+        director.tick(world, ctx.time.game_end_s);
+    });
+    builder.systems().set_name(sys_id, "CombatVfxDirector");
+    builder.systems().set_phase(sys_id, Phase::LateTransform);
+}
+
+pub(super) fn install(
+    builder: &mut SceneBuilder,
+    root: &Path,
+    library: &library::Library,
+    info: &mut Inventory,
+) -> Result<()> {
+    install_arena_ground(builder)?;
 
     let model = library.get("Pico").context("missing Pico model")?;
     let rig = model.rig.context("missing Pico armature")?;
@@ -313,39 +378,11 @@ pub(super) fn install(
         }),
     );
 
-    // 3. Register UE6 Niagara VFX System presets in `VfxWorld` resource
-    let mut vfx = VfxWorld::new();
-    let vfx_slash = vfx.register_system(presets::blazing_slash_impact(0.0));
-    let vfx_volt = vfx.register_system(presets::volt_dash_burst(0.0));
-    let vfx_charge = vfx.register_system(presets::arcane_charge_aura());
-    let vfx_slam = vfx.register_system(presets::arcane_nova_slam(0.0));
-    let vfx_spiral = vfx.register_system(presets::twin_spiral_vortex(0.0));
-    builder.world().insert_resource(vfx);
-
-    // 4. Register Combat VFX Director in ECS `Phase::LateTransform` (right after `BoneSockets`,
-    //    so post-socket blade world transforms are already live!)
-    let mut director = CombatVfxDirector {
+    register_combat_vfx(
+        builder,
         clock,
-        hero_entity: hero_ent,
-        rival_entity: rival_ent,
-        hero_sword_entity: hero_sword,
-        rival_sword_entity: rival_sword,
-        vfx_slash,
-        vfx_volt,
-        vfx_charge,
-        vfx_slam,
-        vfx_spiral,
-        last_cycle: u32::MAX,
-        fired_mask: 0,
-        last_lightning_t: -1.0,
-        was_hero_ribbon_active: false,
-        was_spiral_ribbon_active: false,
-    };
-    let sys_id = builder.systems().add(move |world, ctx, _cmds| {
-        director.tick(world, ctx.time.game_end_s);
-    });
-    builder.systems().set_name(sys_id, "CombatVfxDirector");
-    builder.systems().set_phase(sys_id, Phase::LateTransform);
-
+        (hero_ent, hero_sword),
+        (rival_ent, rival_sword),
+    );
     Ok(())
 }

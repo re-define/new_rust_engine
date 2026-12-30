@@ -49,21 +49,34 @@ pub struct PreviewOutput {
     pub stats_lines: Vec<String>,
 }
 
+/// Common viewport and shading settings shared by 3D asset preview renderers.
+#[derive(Clone, Copy, Debug)]
+pub struct PreviewViewport {
+    pub width: u32,
+    pub height: u32,
+    pub camera: PreviewCamera,
+    pub mode: AssetPreviewMode,
+    pub light: PreviewLightPreset,
+    pub show_grid: bool,
+}
+
 /// Render a 3D turntable preview of `mesh_id`, automatically applying `material_id` when available
 /// and transparently unpacking `.ndag` `RootPage` triangles if cold CPU geometry was compacted.
-#[allow(clippy::too_many_arguments)]
 pub fn render_mesh_preview(
     registry: &AssetRegistry,
     mesh_id: AssetId,
     material_id: Option<AssetId>,
     dag_cache_dir: Option<&Path>,
-    width: u32,
-    height: u32,
-    camera: PreviewCamera,
-    mode: AssetPreviewMode,
-    light: PreviewLightPreset,
-    show_grid: bool,
+    viewport: PreviewViewport,
 ) -> Option<PreviewOutput> {
+    let PreviewViewport {
+        width,
+        height,
+        camera,
+        mode,
+        light,
+        show_grid,
+    } = viewport;
     let crate::MeshSnapshot { mesh, recovery } = registry.mesh_snapshot(mesh_id)?;
     let unpacked: Arc<UnpackedPageTriangles>;
     let (positions, normals, uvs, indices, unpacked_from_ndag) =
@@ -161,18 +174,20 @@ pub fn render_mesh_preview(
 }
 
 /// Render a shaderball (`Sphere` / `Cube` / `Plane`) preview of `material_id`.
-#[allow(clippy::too_many_arguments)]
 pub fn render_material_preview(
     registry: &AssetRegistry,
     material_id: AssetId,
-    width: u32,
-    height: u32,
-    camera: PreviewCamera,
     shape: MaterialShapeMode,
-    mode: AssetPreviewMode,
-    light: PreviewLightPreset,
-    show_grid: bool,
+    viewport: PreviewViewport,
 ) -> Option<PreviewOutput> {
+    let PreviewViewport {
+        width,
+        height,
+        camera,
+        mode,
+        light,
+        show_grid,
+    } = viewport;
     let mat = registry.get(AssetHandle::<MaterialAsset>::new(material_id))?;
     let mesh = cached_material_shape(shape);
     let bounds = mesh_bounds(&mesh.positions, mesh);

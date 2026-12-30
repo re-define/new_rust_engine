@@ -111,21 +111,30 @@ fn rvt_world_stamps_generate_dirty_rects_and_bounded_frame_packets() {
     });
     world.add_static_stamp(
         vol,
-        GpuRvtStamp::color_decal(
+        GpuRvtStamp::color_decal(ColorDecalDesc {
             vol,
-            [0.0, 0.0],
-            [1.0, 0.0],
-            4.0,
-            2.0,
-            0.7,
-            0.5,
-            [0.35, 0.25, 0.14],
-            0.9,
-        ),
+            center_xz: [0.0, 0.0],
+            dir_xz: [1.0, 0.0],
+            half_length_m: 4.0,
+            half_width_m: 2.0,
+            blend: 0.7,
+            softness: 0.5,
+            color_rgb: [0.35, 0.25, 0.14],
+            roughness: 0.9,
+        }),
     );
     world.add_dynamic_stamp(
         vol,
-        GpuRvtStamp::snow_footprint(vol, [1.5, 2.0], [0.0, 1.0], 0.38, 0.25, 0.30, 0.12, 0.62),
+        GpuRvtStamp::snow_footprint(SnowFootprintDesc {
+            vol,
+            center_xz: [1.5, 2.0],
+            dir_xz: [0.0, 1.0],
+            half_length_m: 0.38,
+            half_width_m: 0.25,
+            pit_depth_m: 0.30,
+            rim_height_m: 0.12,
+            cavity_ao: 0.62,
+        }),
     );
     let pkt = world.drain_frame_packet(DVec3::new(0.0, 2.0, 8.0));
     assert_eq!(pkt.volumes.len(), 1);

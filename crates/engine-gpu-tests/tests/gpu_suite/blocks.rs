@@ -336,7 +336,14 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
 #[ignore = "requires a Vulkan device"]
 fn clustered_and_mega_froxel_preserve_all_1024_lights() -> Result<()> {
     let (mut engine, cam, validation) = fixture([320, 180])?;
+    check_mega_froxel_max_lights(&mut engine, &cam)?;
+    check_clustered_froxel_sweep(&mut engine, &cam)?;
+    engine.flush_gpu()?;
+    drop(engine);
+    validation.finish()
+}
 
+fn check_mega_froxel_max_lights(engine: &mut EngineRuntime, cam: &CameraSnapshot) -> Result<()> {
     // Phase 1: Full MAX_LIGHTS froxel under stochastic MegaLights (last slot vs first slot).
     engine.render_config.options.direct = DirectMode::Mega;
     let probe_mesh = engine
@@ -374,23 +381,24 @@ fn clustered_and_mega_froxel_preserve_all_1024_lights() -> Result<()> {
         let i = 4 * (90 * 320 + 160);
         Ok(out.rgba8.unwrap()[i..i + 3].to_vec())
     };
-    let dark = capture(&mut engine)?;
+    let dark = capture(engine)?;
     let last = *lights.last().unwrap();
     engine.world.insert_component(last, lamp(36.));
-    let end = capture(&mut engine)?;
+    let end = capture(engine)?;
     engine.world.insert_component(last, lamp(0.));
     engine.world.insert_component(lights[0], lamp(36.));
-    let first = capture(&mut engine)?;
+    let first = capture(engine)?;
     assert!(end[0].saturating_sub(dark[0]) > 36, "{dark:?} vs {end:?}");
     assert!(
         first.iter().zip(&end).all(|(a, b)| a.abs_diff(*b) < 5),
         "{first:?} vs {end:?}"
     );
     engine.world.despawn(probe);
-    for id in lights.drain(..) {
-        engine.world.despawn(id);
-    }
+    despawn_all(&mut engine.world, &mut lights);
+    Ok(())
+}
 
+fn check_clustered_froxel_sweep(engine: &mut EngineRuntime, cam: &CameraSnapshot) -> Result<()> {
     // Phase 2: Clustered direct sweep across packed index lanes and group boundaries (1024..=1).
     engine.render_config.options.direct = DirectMode::Clustered;
     engine.render_config.options.reflections = engine_render_core::SurfaceMode::Off;
@@ -432,7 +440,7 @@ fn clustered_and_mega_froxel_preserve_all_1024_lights() -> Result<()> {
         }
         Ok(red)
     };
-    let off = sample(&mut engine, MAX_LIGHTS)?[4];
+    let off = sample(engine, MAX_LIGHTS)?[4];
     let mut sweep = Vec::new();
     for limit in [
         1024usize, 1023, 999, 792, 672, 552, 513, 512, 500, 260, 256, 128, 64, 33, 32, 20, 3, 2, 1,
@@ -446,7 +454,7 @@ fn clustered_and_mega_froxel_preserve_all_1024_lights() -> Result<()> {
             .component_mut::<LightComponent>(last)
             .unwrap()
             .intensity = 15.;
-        sweep.push((limit, sample(&mut engine, limit as u32)?));
+        sweep.push((limit, sample(engine, limit as u32)?));
         engine
             .world
             .component_mut::<LightComponent>(last)
@@ -465,9 +473,7 @@ fn clustered_and_mega_froxel_preserve_all_1024_lights() -> Result<()> {
             "{n} lights: {values:?}, expected {solo}"
         );
     }
-    engine.flush_gpu()?;
-    drop(engine);
-    validation.finish()
+    Ok(())
 }
 
 /// One surface fills the viewport. At UHD a single shading model needs

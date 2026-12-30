@@ -34,16 +34,11 @@ pub struct ImageBarrierDesc {
 }
 
 impl ImageBarrierDesc {
-    #[allow(clippy::too_many_arguments)]
     pub const fn full_range(
         image: ImageHandle,
         aspect: ImageAspect,
-        src_stage: StageFlags,
-        src_access: AccessFlags,
-        dst_stage: StageFlags,
-        dst_access: AccessFlags,
-        old_layout: ImageLayout,
-        new_layout: ImageLayout,
+        src: (StageFlags, AccessFlags, ImageLayout),
+        dst: (StageFlags, AccessFlags, ImageLayout),
     ) -> Self {
         Self {
             image,
@@ -52,12 +47,12 @@ impl ImageBarrierDesc {
             mip_count: REMAINING_MIP_LEVELS,
             base_layer: 0,
             layer_count: REMAINING_ARRAY_LAYERS,
-            src_stage,
-            src_access,
-            dst_stage,
-            dst_access,
-            old_layout,
-            new_layout,
+            src_stage: src.0,
+            src_access: src.1,
+            dst_stage: dst.0,
+            dst_access: dst.1,
+            old_layout: src.2,
+            new_layout: dst.2,
         }
     }
 }
@@ -219,13 +214,6 @@ pub trait ResourceAuditFrame: Send + Sync {
         write: bool,
     ) -> Result<()>;
     fn audit_sampled_slot(&mut self, slot: u32, site: ResourceSiteDesc) -> Result<()>;
-    fn audit_device_address(
-        &mut self,
-        address: u64,
-        size: u64,
-        site: ResourceSiteDesc,
-        write: bool,
-    ) -> Result<()>;
     /// Validate a compiled pass prior to execution or parallel secondary-command folding.
     fn audit_pass(&mut self, queue: RhiQueueKind, pass: &CompiledPassSubmit) -> Result<()> {
         let _ = (queue, pass);

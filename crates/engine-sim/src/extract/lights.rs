@@ -109,12 +109,13 @@ fn encode_world_light(
     }
 }
 
-type LocalLightEntry = (EntityId, GpuLight, f32, Option<(u32, f32)>);
+pub(super) type DirectionalLightEntry = (EntityId, GpuLight, bool);
+pub(super) type LocalLightEntry = (EntityId, GpuLight, f32, Option<(u32, f32)>);
 
 struct LightBuckets<'a> {
     secondary: &'a mut Vec<GpuLight>,
-    directional: Vec<(EntityId, GpuLight, bool)>,
-    local: Vec<LocalLightEntry>,
+    directional: &'a mut Vec<DirectionalLightEntry>,
+    local: &'a mut Vec<LocalLightEntry>,
     candidates: u32,
 }
 
@@ -249,21 +250,21 @@ impl ExtractionCache {
             WORLD_LIGHT_Y as f32,
             WORLD_LIGHT_XZ as f32,
         ) * (0.5 * WORLD_LIGHT_CELL as f32);
-        let mut buckets = LightBuckets {
-            secondary,
-            directional: Vec::new(),
-            local: Vec::new(),
-            candidates: 0,
+        let mut directional = std::mem::take(&mut self.light_directional);
+        directional.clear();
+        let mut local = std::mem::take(&mut self.light_local);
+        local.clear();
+        let candidates = {
+            let mut buckets = LightBuckets {
+                secondary,
+                directional: &mut directional,
+                local: &mut local,
+                candidates: 0,
+            };
+            self.collect_world_lights(world, camera, view, half, &mut buckets);
+            collect_dynamic_lights(extensions, camera, view, half, &mut buckets);
+            buckets.candidates
         };
-        self.collect_world_lights(world, camera, view, half, &mut buckets);
-        collect_dynamic_lights(extensions, camera, view, half, &mut buckets);
-
-        let LightBuckets {
-            secondary,
-            mut directional,
-            mut local,
-            candidates,
-        } = buckets;
         if secondary.len() > MAX_LIGHTS as usize {
             let score = |l: &GpuLight| {
                 contribution(l, Vec3::from_slice(&l.pos_and_range), l.pos_and_range[3])
@@ -299,14 +300,14 @@ impl ExtractionCache {
         history.clear();
         history.reserve(count);
         history.resize(directional.len(), GpuLightHistory::ABSENT);
-        for (id, gpu_l, casts_shadows) in directional {
+        for (id, gpu_l, casts_shadows) in directional.drain(..) {
             light_entities.push(id);
             if casts_shadows && primary_shadow_light_idx == u32::MAX {
                 primary_shadow_light_idx = lights.len() as u32;
             }
             lights.push(gpu_l);
         }
-        for (id, light, _, previous) in local {
+        for (id, light, _, previous) in local.drain(..) {
             let power = luminance(&light);
             history.push(match previous {
                 Some((previous_index, old)) => GpuLightHistory {
@@ -320,6 +321,8 @@ impl ExtractionCache {
             light_entities.push(id);
             lights.push(light);
         }
+        self.light_directional = directional;
+        self.light_local = local;
 
         (
             lights,

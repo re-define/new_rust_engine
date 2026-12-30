@@ -20,8 +20,8 @@ pub use engine_uaf::{
 pub use engine_vfx::{
     ColorCurve4, EmitterSpawn, ForceModules, InitialVelocity, LightRendererSpec, ShapeLocation,
     SizeCurve4, SpriteAlign, SpriteBlend, SpriteRendererSpec, SpriteShape, VfxAttachedRibbon,
-    VfxBurstEvent, VfxEmitterAsset, VfxLightningEvent, VfxRenderer, VfxRibbonStyle, VfxSystemAsset,
-    VfxSystemId, VfxWorld,
+    VfxBurstEvent, VfxEmitterAsset, VfxLightningEvent, VfxRenderer, VfxRibbonSample,
+    VfxRibbonStyle, VfxSystemAsset, VfxSystemId, VfxWorld,
 };
 pub use engine_world::{
     BoneSocketAttachment, ChunkBlueprint, DataLayerEntry, DataLayerId, DataLayerState,

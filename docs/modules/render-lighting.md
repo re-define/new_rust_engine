@@ -8,7 +8,7 @@
 
 ## 1. 模块职责与系统定位
 
-`render-lighting` 编译 **98 个 Compute 目标**，通过 `FIXED_OPAQUE_SURFACES` 与 `NO_INTERPRETED_MATERIALS` 宏按场景材质需求选择零 VM 栈开销的特化变体。高层系统分为以下三组。
+`render-lighting` 编译 **97 个 Compute 目标**，通过 `FIXED_OPAQUE_SURFACES` 与 `NO_INTERPRETED_MATERIALS` 宏按场景材质需求选择零 VM 栈开销的特化变体。高层系统分为以下三组。
 
 1. **全异步环境与空间光源结构（`add_environment_systems`，全部运行于 `AsyncCompute`）**：
    - Bruneton / Hillaire 2020 物理天空 4 张 LUT + L2 球谐辐照度 + 4 段分帧八面体 GGX 预滤波环境图（太阳/大气未变时整组脏跳过）；
@@ -31,17 +31,17 @@
 
 ```text
 crates/render-lighting/
-├── build.rs                # 98 个 Slang Compute 目标，以 ShaderTarget::define 注入特化与变体宏
+├── build.rs                # 97 个 Slang Compute 目标，以 ShaderTarget::define 注入特化与变体宏
 └── src/
     ├── lib.rs              # 天空大气 LUT (SkyLutDirtyKey 脏跳过) 与半分辨率 HZB GTAO 系统
     ├── pipelines.rs        # SkyGtao / Direct / WorldCache / Gi12 / Radiance / IrradianceField 六组按需创建的管线
     ├── light_grid.rs       # 两级对数 Froxel 视锥光源裁剪 (400B LDS 双索引位弹出)
     ├── world_grid.rs       # WorldLightGrid 与 WorldOccluders 世界空间体素光源/遮挡索引（全部经 assert_push_abi! 校验）
     ├── direct.rs           # MegaLights 提案、可见性追踪与主直接光
-    │   └── filter.rs       # 直接光时域和空域重构 (72 B FilterPush)
+    │   └── filter.rs       # 直接光时域/空域重构 (72 B FilterPush) 与可见性引导哈希滤波
     ├── cache.rs            # 24 级联空间哈希 WorldCache (探测、尾部紧缩、多弹射追踪与父级联冷启动回填)
-    ├── radiance.rs         # 泛型 ProbeUpdate<IRRADIANCE> 16 桶年龄直方图预算器与异步调度/滤波
-    │   └── trace.rs        # 三段式波前探针追踪 (Trace -> DecodeHits -> ShadeHits)
+    ├── radiance.rs         # 泛型 ProbeUpdate<IRRADIANCE> 卷布局、管线与资源分配
+    │   └── trace.rs & update.rs # 三段式波前探针追踪与异步调度/滤波/辐照度积分
     ├── irradiance.rs       # 带探针重定位与 Chebyshev 方差遮挡矩的世界辐照度体积封装（IrradianceSamples 单帧瞬态池化）
     ├── gi.rs               # Gi12 均匀+自适应屏幕探针、恒定 64 射线重分配与管线编排
     │   └── resolve.rs & wavefront.rs # 方向散射/三遍滤波/解析与 32 桶相干排序三段式波前追踪

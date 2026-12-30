@@ -15,7 +15,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderContext, RenderSystem,
+    RenderBlackboard, RenderContext, RenderSystem, SurfaceMode,
 };
 use pipelines::SkyEffectsPipelines;
 
@@ -32,6 +32,15 @@ pub(crate) fn surface_read_buffers(
         targets.surface_buf.handle,
     ]
     .map(|handle| (rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead))
+}
+
+/// Active hardware ray-tracing TLAS address when `mode` selects hybrid surface queries.
+pub(crate) fn hybrid_tlas(env: &RenderContext, mode: SurfaceMode) -> u64 {
+    if mode == SurfaceMode::Hybrid {
+        env.gpu_scene.world.rays.surface()
+    } else {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -82,12 +91,13 @@ impl RenderSystem for Atmosphere {
             height: h,
         };
 
-        let mut images = vec![
+        let mut images = Vec::with_capacity(5);
+        images.extend([
             RdgImageAccess::all(res_id, RdgUsage::ShaderSampledRead),
             RdgImageAccess::all(sky.view, RdgUsage::ShaderSampledRead),
             RdgImageAccess::all(hdr_id, RdgUsage::ComputeStorageWrite),
             RdgImageAccess::all(sky.aerial, RdgUsage::ShaderSampledRead),
-        ];
+        ]);
         env.read_clouds(bb, &mut images);
         let mut buffers = Vec::with_capacity(5);
         buffers.extend(

@@ -200,10 +200,6 @@ impl StudioView {
         }
     }
 
-    fn toggle_tour(&mut self, cx: &mut Context<Self>) {
-        self.command(UiCommand::new(cmd::ToggleTour), cx);
-    }
-
     fn request_shutdown(&mut self, cx: &mut Context<Self>) {
         if !self.closing {
             self.closing = true;

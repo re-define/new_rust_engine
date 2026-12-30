@@ -160,13 +160,7 @@ impl RenderSystem for RayShadows {
             flags: u32::from(env.gpu_scene.has_tessellation()),
         };
         let pipes = RayShadowPipeline::get(env)?;
-        let pipe = if rays.opaque_geometry() {
-            pipes.ray_shadow_fixed
-        } else if !rays.has_interpreted_cutout() {
-            pipes.ray_shadow_no_vm
-        } else {
-            pipes.ray_shadow
-        };
+        let pipe = pipes.select(rays);
         rdg.add_system(
             "MegaGeometryRayShadows",
             RdgQueue::AsyncCompute,

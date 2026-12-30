@@ -1,4 +1,4 @@
-use super::{PanelId, StudioView, UiCommand, mib};
+use super::{PanelId, StudioView, UiCommand, mib, widgets};
 use engine_telemetry::{
     GpuFrame, GpuProfileMode, GpuQueue, MemoryClass, MemoryPressure, RenderMemoryStats,
 };
@@ -27,15 +27,11 @@ fn ms(v: Option<f64>) -> String {
         .unwrap_or_else(|| "N/A".into())
 }
 
-fn gpu_button(id: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .cursor_pointer()
+fn gpu_button(id: &'static str, label: impl IntoElement) -> Stateful<Div> {
+    widgets::hover_chip(id, label, 0x243247, 0x344863)
         .rounded(px(4.))
-        .bg(rgb(0x243247))
         .px(px(7.))
         .py(px(4.))
-        .hover(|s| s.bg(rgb(0x344863)))
 }
 
 fn collect_pass_rows(
@@ -194,37 +190,41 @@ impl StudioView {
                     .flex()
                     .gap(px(4.))
                     .child(
-                        gpu_button("gpu-sort")
-                            .child(if state.submission_order {
+                        gpu_button(
+                            "gpu-sort",
+                            if state.submission_order {
                                 "Sort by cost"
                             } else {
                                 "Show order"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.gpu_panel.submission_order = !this.gpu_panel.submission_order;
-                                cx.notify();
-                            })),
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.gpu_panel.submission_order = !this.gpu_panel.submission_order;
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        gpu_button("gpu-freeze")
-                            .child(if state.frozen.is_some() {
+                        gpu_button(
+                            "gpu-freeze",
+                            if state.frozen.is_some() {
                                 "Resume"
                             } else {
                                 "Freeze"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.gpu_panel.frozen = if this.gpu_panel.frozen.is_some() {
-                                    None
-                                } else {
-                                    let sample = this.bridge.telemetry_rx.current();
-                                    sample
-                                        .gpu_profile
-                                        .clone()
-                                        .map(|frame| (frame, sample.gpu_memory))
-                                };
-                                this.update_gpu_sampling();
-                                cx.notify();
-                            })),
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.gpu_panel.frozen = if this.gpu_panel.frozen.is_some() {
+                                None
+                            } else {
+                                let sample = this.bridge.telemetry_rx.current();
+                                sample
+                                    .gpu_profile
+                                    .clone()
+                                    .map(|frame| (frame, sample.gpu_memory))
+                            };
+                            this.update_gpu_sampling();
+                            cx.notify();
+                        })),
                     ),
             )
     }
@@ -314,9 +314,8 @@ impl StudioView {
                     .justify_between()
                     .text_color(rgb(0x9bafc6))
                     .child(
-                        gpu_button("gpu-mode")
-                            .child(format!("{:?}  ⇄", frame.mode))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        gpu_button("gpu-mode", format!("{:?}  ⇄", frame.mode)).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.gpu_panel.mode = match this.gpu_panel.mode {
                                     GpuProfileMode::Isolated => GpuProfileMode::Overlap,
                                     GpuProfileMode::Overlap => GpuProfileMode::Isolated,
@@ -324,7 +323,8 @@ impl StudioView {
                                 this.gpu_panel.frozen = None;
                                 this.update_gpu_sampling();
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     )
                     .child("Filter by queue  ·  Times may overlap"),
             )
@@ -372,13 +372,10 @@ fn memory_table(m: &RenderMemoryStats) -> impl IntoElement {
             .child(div().w(px(56.)).text_right().child(local))
             .child(div().w(px(56.)).text_right().child(peak))
     };
-    let mut list = div()
+    let mut list = widgets::card(0x0d131b, 6.0)
         .id("gpu-memory-table")
         .max_h(px(230.))
         .overflow_y_scroll()
-        .p(px(6.))
-        .bg(rgb(0x0d131b))
-        .rounded(px(4.))
         .child(budget)
         .child(format!(
             "Live {:.1} / {:.1} MiB in allocator blocks",

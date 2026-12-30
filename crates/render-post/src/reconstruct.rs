@@ -85,18 +85,20 @@ impl RenderSystem for ReconstructionGuides {
             .as_ref()
             .context("missing guide targets")?
             .declare(rdg);
-        let mut images = vec![
+        let mut images = Vec::with_capacity(if rays.is_some() { 11 } else { 3 });
+        images.extend([
             Image::all(bb.motion_vectors, Access::ShaderSampledRead),
             Image::all(depth, Access::ComputeStorageWrite),
             Image::all(motion, Access::ComputeStorageWrite),
-        ];
-        let mut buffers = vec![
+        ]);
+        let mut buffers = Vec::with_capacity(if rays.is_some() { 6 } else { 2 });
+        buffers.extend([
             crate::camera_read(env, rdg),
             (
                 rdg.track_buffer(t.vis64_buf.handle),
                 Buffer::ComputeStorageRead,
             ),
-        ];
+        ]);
         let mut pc = GuidePush {
             camera: env.frame_buffers().camera_buf.device_address,
             visibility: t.vis64_buf.device_address,

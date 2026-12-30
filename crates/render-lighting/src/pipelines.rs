@@ -15,13 +15,7 @@ pub(crate) fn select_ray_traversal_pipeline(
     no_cutout_vm: engine_rhi::PipelineHandle,
     full: engine_rhi::PipelineHandle,
 ) -> engine_rhi::PipelineHandle {
-    if rays.opaque_geometry() {
-        fixed_opaque
-    } else if !rays.has_interpreted_cutout() {
-        no_cutout_vm
-    } else {
-        full
-    }
+    rays.select_traversal_pipeline(fixed_opaque, no_cutout_vm, full)
 }
 
 engine_render_core::define_compute_pipelines! {
@@ -119,7 +113,6 @@ engine_render_core::define_compute_pipelines! {
             gi_rt => shaders::GI_RT_COMP,
             gi_fixed_rt => shaders::GI_FIXED_RT_COMP,
             gi_shade_rt => shaders::GI_SHADE_RT_COMP,
-            gi_fixed_shade_rt => shaders::GI_FIXED_SHADE_RT_COMP,
         }
     }
 }

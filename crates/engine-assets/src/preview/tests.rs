@@ -58,12 +58,14 @@ fn renders_mesh_material_texture_and_skeleton_previews_with_non_uniform_pixels()
         mesh.id,
         Some(mat.id),
         None,
-        160,
-        120,
-        PreviewCamera::default(),
-        AssetPreviewMode::Shaded,
-        PreviewLightPreset::Studio,
-        true,
+        PreviewViewport {
+            width: 160,
+            height: 120,
+            camera: PreviewCamera::default(),
+            mode: AssetPreviewMode::Shaded,
+            light: PreviewLightPreset::Studio,
+            show_grid: true,
+        },
     )
     .unwrap();
     assert_eq!(mp.bgra8.len(), 160 * 120 * 4);
@@ -78,13 +80,15 @@ fn renders_mesh_material_texture_and_skeleton_previews_with_non_uniform_pixels()
     let matp = render_material_preview(
         &reg,
         mat.id,
-        160,
-        120,
-        PreviewCamera::default(),
         MaterialShapeMode::Sphere,
-        AssetPreviewMode::Wireframe,
-        PreviewLightPreset::Outdoor,
-        true,
+        PreviewViewport {
+            width: 160,
+            height: 120,
+            camera: PreviewCamera::default(),
+            mode: AssetPreviewMode::Wireframe,
+            light: PreviewLightPreset::Outdoor,
+            show_grid: true,
+        },
     )
     .unwrap();
     assert_eq!(matp.bgra8.len(), 160 * 120 * 4);

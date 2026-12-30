@@ -16,7 +16,8 @@ impl Options {
         flags: &mut ParseFlags,
     ) -> Result<bool> {
         Ok(self.parse_lighting_flag(flag, args)?
-            || self.parse_surface_and_env_flag(flag, args, flags)?)
+            || self.parse_surface_and_aa_flag(flag, args, flags)?
+            || self.parse_environment_flag(flag, args)?)
     }
 
     fn parse_lighting_flag(
@@ -130,7 +131,7 @@ impl Options {
         Ok(true)
     }
 
-    fn parse_surface_and_env_flag(
+    fn parse_surface_and_aa_flag(
         &mut self,
         flag: &str,
         args: &mut impl Iterator<Item = String>,
@@ -202,6 +203,18 @@ impl Options {
                     ],
                 )?;
             }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn parse_environment_flag(
+        &mut self,
+        flag: &str,
+        args: &mut impl Iterator<Item = String>,
+    ) -> Result<bool> {
+        let r = &mut self.render;
+        match flag {
             "--clouds" => {
                 r.clouds = enum_arg(
                     args,

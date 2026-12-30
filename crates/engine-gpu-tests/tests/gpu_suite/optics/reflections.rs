@@ -6,13 +6,38 @@ use engine_render_core::SecondaryRays;
 #[ignore = "requires Vulkan NV clusters"]
 fn reflection_replaces_sky_and_survives_thin_bar_jitter() -> Result<()> {
     use engine_render_core::CameraExposure;
-    let (mut e, mut cam, phase) = fixture(RenderOptions {
+    let (mut e, cam, phase) = fixture(RenderOptions {
         shadow: ShadowMode::Off,
         indirect: IndirectMode::Ibl,
         reflections: SurfaceMode::Hybrid,
         rays: SecondaryRays::Mega,
         ..Default::default()
     })?;
+    let mut ids = check_offscreen_mirror_and_taa(&mut e, &cam, phase)?;
+
+    // Phase 2: thin reflected signs survive Halton jitter without flashing.
+    clear_phase(
+        &mut e,
+        &mut ids,
+        &cam,
+        phase,
+        RenderOptions {
+            exposure: CameraExposure::Fixed { gain_ev: 0. },
+            shadow: ShadowMode::Off,
+            indirect: IndirectMode::Ibl,
+            reflections: SurfaceMode::Hybrid,
+            rays: SecondaryRays::Mega,
+            ..Default::default()
+        },
+    )?;
+    check_thin_bar_jitter_reflection(&mut e, cam, phase)
+}
+
+fn check_offscreen_mirror_and_taa(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+) -> Result<Vec<engine_core::EntityId>> {
     let assets = e.assets.clone();
     let mirror = assets.insert_named(
         "reflection/silver",
@@ -23,7 +48,7 @@ fn reflection_replaces_sky_and_survives_thin_bar_jitter() -> Result<()> {
             ..Default::default()
         },
     );
-    let mirror_ent = panel(&mut e, &cam, mirror.id, 3., 14.)?;
+    let mirror_ent = panel(e, cam, mirror.id, 3., 14.)?;
     let wall = |emissive| MaterialAsset {
         emissive,
         base_color: [0., 0., 0., 1.],
@@ -31,31 +56,31 @@ fn reflection_replaces_sky_and_survives_thin_bar_jitter() -> Result<()> {
         ..Default::default()
     };
     let back = assets.insert_named("reflection/back", wall([2., 0., 0.]));
-    let id = panel(&mut e, &cam, back.id, -3., 20.)?;
-    let red = capture(&mut e, &cam, phase, 16)?;
+    let id = panel(e, cam, back.id, -3., 20.)?;
+    let red = capture(e, cam, phase, 16)?;
     assets.insert_with_id(back.id, wall([0., 0., 2.]));
-    let blue = capture(&mut e, &cam, phase, 10)?;
+    let blue = capture(e, cam, phase, 10)?;
     e.render_config.options.reflections = SurfaceMode::Screen;
-    let screen = capture(&mut e, &cam, phase, 8)?;
+    let screen = capture(e, cam, phase, 8)?;
     e.render_config.options.reflections = SurfaceMode::Off;
-    let sky = capture(&mut e, &cam, phase, 8)?;
+    let sky = capture(e, cam, phase, 8)?;
     e.render_config.options.reflections = SurfaceMode::Hybrid;
     assets.insert_with_id(back.id, wall([0.; 3]));
-    let black = capture(&mut e, &cam, phase, 10)?;
+    let black = capture(e, cam, phase, 10)?;
     e.world.despawn(id);
-    let miss = capture(&mut e, &cam, phase, 10)?;
+    let miss = capture(e, cam, phase, 10)?;
     // Change only the transform. The receiver and the lighting revisions
     // remain stationary while a saturated reflection leaves the center.
     let animated = assets.insert_named("reflection/animated", wall([2., 0., 0.]));
-    let id = panel(&mut e, &cam, animated.id, -3., 10.)?;
-    let prior = capture(&mut e, &cam, phase, 14)?;
+    let id = panel(e, cam, animated.id, -3., 10.)?;
+    let prior = capture(e, cam, phase, 14)?;
     e.world.set_world_transform(
         id,
         cam.world_pos + DVec3::new(32., 0., -3.),
         glam::Quat::IDENTITY,
         None,
     );
-    let after = capture(&mut e, &cam, phase, 1)?;
+    let after = capture(e, cam, phase, 1)?;
     println!("Moving mirror image, receiver stationary {prior:?} -> {after:?}");
     assert!(prior[0] > after[0] + 90. && (after[0] - miss[0]).abs() < 4.);
     e.world.set_world_transform(
@@ -64,7 +89,7 @@ fn reflection_replaces_sky_and_survives_thin_bar_jitter() -> Result<()> {
         glam::Quat::IDENTITY,
         None,
     );
-    let restored = capture(&mut e, &cam, phase, 1)?;
+    let restored = capture(e, cam, phase, 1)?;
     assert!((restored[0] - prior[0]).abs() < 5.);
 
     // A fixed projection bypasses TAA's one-frame clamp deferral. Advance
@@ -79,7 +104,7 @@ fn reflection_replaces_sky_and_survives_thin_bar_jitter() -> Result<()> {
     for f in 0..PRE {
         e.step_frame(jittered(f), FrameInput::WARMUP, false, None, phase)?;
     }
-    let with_aa = capture(&mut e, &jittered(PRE), phase, 1)?;
+    let with_aa = capture(e, &jittered(PRE), phase, 1)?;
     assert!(with_aa[0] > miss[0] + 90.);
     e.world.set_world_transform(
         id,
@@ -87,14 +112,14 @@ fn reflection_replaces_sky_and_survives_thin_bar_jitter() -> Result<()> {
         glam::Quat::IDENTITY,
         None,
     );
-    let aa_after = capture(&mut e, &jittered(PRE + 1), phase, 1)?;
+    let aa_after = capture(e, &jittered(PRE + 1), phase, 1)?;
     e.world.set_world_transform(
         id,
         cam.world_pos - DVec3::Z * 3.,
         glam::Quat::IDENTITY,
         None,
     );
-    let aa_restored = capture(&mut e, &jittered(PRE + 2), phase, 1)?;
+    let aa_restored = capture(e, &jittered(PRE + 2), phase, 1)?;
     println!("Moving mirror with TAA {with_aa:?} -> {aa_after:?} -> {aa_restored:?}");
     assert!((aa_after[0] - miss[0]).abs() < 6.);
     assert!((aa_restored[0] - with_aa[0]).abs() < 6.);
@@ -117,31 +142,22 @@ fn reflection_replaces_sky_and_survives_thin_bar_jitter() -> Result<()> {
         },
     );
     assets.insert_with_id(animated.id, wall([32., 0., 0.]));
-    let hybrid = capture(&mut e, &cam, phase, 10)?;
+    let hybrid = capture(e, cam, phase, 10)?;
     e.render_config.options.reflections = SurfaceMode::Screen;
-    let ssr = capture(&mut e, &cam, phase, 10)?;
+    let ssr = capture(e, cam, phase, 10)?;
     println!("Black dielectric, offscreen red emitter: auto {hybrid:?}, screen {ssr:?}");
     assert!(
         hybrid[0] > ssr[0] + 60.,
         "black dielectric {hybrid:?} vs {ssr:?}"
     );
+    Ok(vec![mirror_ent, id])
+}
 
-    // Phase 2: thin reflected signs survive Halton jitter without flashing.
-    let mut ids = vec![mirror_ent, id];
-    clear_phase(
-        &mut e,
-        &mut ids,
-        &cam,
-        phase,
-        RenderOptions {
-            exposure: CameraExposure::Fixed { gain_ev: 0. },
-            shadow: ShadowMode::Off,
-            indirect: IndirectMode::Ibl,
-            reflections: SurfaceMode::Hybrid,
-            rays: SecondaryRays::Mega,
-            ..Default::default()
-        },
-    )?;
+fn check_thin_bar_jitter_reflection(
+    e: &mut EngineRuntime,
+    mut cam: CameraSnapshot,
+    phase: &str,
+) -> Result<()> {
     e.render_config.enable_taa = true;
     let jitter_mirror = e.assets.insert_named(
         "jitter/mirror",
@@ -152,7 +168,7 @@ fn reflection_replaces_sky_and_survives_thin_bar_jitter() -> Result<()> {
             ..Default::default()
         },
     );
-    panel(&mut e, &cam, jitter_mirror.id, 3., 24.)?;
+    panel(e, &cam, jitter_mirror.id, 3., 24.)?;
     let sign = e.assets.insert_named(
         "jitter/sign",
         MaterialAsset {
@@ -163,7 +179,7 @@ fn reflection_replaces_sky_and_survives_thin_bar_jitter() -> Result<()> {
     let mesh = e.assets.insert_named("jitter/bar", primitives::unit_cube());
     for i in -15..=15 {
         spawn_traditional(
-            &mut e,
+            e,
             EntitySpawnDesc {
                 world_position: cam.world_pos + DVec3::new(f64::from(i) * 0.38, 0., -3.),
                 mesh: mesh.id,
@@ -216,42 +232,8 @@ fn moving_leaf_reflection_uses_the_uploaded_pose_not_the_bind_pose() -> Result<(
     Ok(())
 }
 
-fn check_leaf_reflection(backend: engine_render_core::RayAccelBackend) -> Result<()> {
+fn spawn_wind_leaf(e: &mut EngineRuntime, cam: &CameraSnapshot) -> Result<engine_core::EntityId> {
     use engine_core::EntityTags as T;
-    use engine_render_core::{RayAccelBackend, RayWind};
-    let (mut e, mut cam, validation) = ray_fixture::isolated(RenderOptions {
-        ray_backend: backend,
-        shadow: ShadowMode::Off,
-        indirect: IndirectMode::Ibl,
-        reflections: SurfaceMode::Hybrid,
-        rays: SecondaryRays::Mega,
-        denoise: engine_render_core::DenoiseMode::Off,
-        ..Default::default()
-    })?;
-    if matches!(
-        backend,
-        RayAccelBackend::Auto | RayAccelBackend::StandardKhr
-    ) {
-        filtering::check_probe_material_on(&mut e, &cam, backend)?;
-        e.render_config.options = RenderOptions {
-            ray_backend: backend,
-            shadow: ShadowMode::Off,
-            indirect: IndirectMode::Ibl,
-            reflections: SurfaceMode::Hybrid,
-            rays: SecondaryRays::Mega,
-            denoise: engine_render_core::DenoiseMode::Off,
-            particles: ParticleMode::Off,
-            pcg: PcgMode::Off,
-            ..Default::default()
-        };
-        e.step_frame(
-            cam.clone(),
-            FrameInput::WARMUP.with_camera_cut(),
-            false,
-            None,
-            "Night",
-        )?;
-    }
     let mirror = e.assets.insert_named(
         "wind/mirror",
         MaterialAsset {
@@ -261,7 +243,7 @@ fn check_leaf_reflection(backend: engine_render_core::RayAccelBackend) -> Result
             ..Default::default()
         },
     );
-    panel(&mut e, &cam, mirror.id, 3., 36.)?;
+    panel(e, cam, mirror.id, 3., 36.)?;
     // An offscreen emitter attached to the tip of an eight metre branch.
     // A change in camera wind alone has to move its reflected centroid.
     let mut leaf = primitives::unit_cube();
@@ -281,10 +263,9 @@ fn check_leaf_reflection(backend: engine_render_core::RayAccelBackend) -> Result
             ..Default::default()
         },
     );
-    let eye = cam.world_pos;
     let row = e.world.spawn(EntitySpawnDesc {
         tags: T::PERSISTENT | T::VISIBLE | T::WIND_ANIMATED | T::CLUSTER_LOD,
-        world_position: eye - DVec3::Z * 10.,
+        world_position: cam.world_pos - DVec3::Z * 10.,
         mesh: mesh.id,
         material: mat.id,
         bounds_radius: 11.,
@@ -300,6 +281,39 @@ fn check_leaf_reflection(backend: engine_render_core::RayAccelBackend) -> Result
             },
         ),
     ));
+    Ok(row)
+}
+
+fn check_leaf_reflection(backend: engine_render_core::RayAccelBackend) -> Result<()> {
+    use engine_render_core::{RayAccelBackend, RayWind};
+    let options = RenderOptions {
+        ray_backend: backend,
+        shadow: ShadowMode::Off,
+        indirect: IndirectMode::Ibl,
+        reflections: SurfaceMode::Hybrid,
+        rays: SecondaryRays::Mega,
+        denoise: engine_render_core::DenoiseMode::Off,
+        particles: ParticleMode::Off,
+        pcg: PcgMode::Off,
+        ..Default::default()
+    };
+    let (mut e, mut cam, validation) = ray_fixture::isolated(options)?;
+    if matches!(
+        backend,
+        RayAccelBackend::Auto | RayAccelBackend::StandardKhr
+    ) {
+        filtering::check_probe_material_on(&mut e, &cam, backend)?;
+        e.render_config.options = options;
+        e.step_frame(
+            cam.clone(),
+            FrameInput::WARMUP.with_camera_cut(),
+            false,
+            None,
+            "Night",
+        )?;
+    }
+    let eye = cam.world_pos;
+    let row = spawn_wind_leaf(&mut e, &cam)?;
     let mut measure = |e: &mut EngineRuntime, mode, strength, poses| -> Result<glam::Vec2> {
         e.render_config.options.ray_wind = mode;
         cam.wind_strength = strength;

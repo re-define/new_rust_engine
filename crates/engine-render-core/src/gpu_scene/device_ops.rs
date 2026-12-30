@@ -110,30 +110,13 @@ impl GpuSceneCache {
         self.shared.rhi.capabilities().ray_tracing.ray_query
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn create_image_2d(
         &self,
-        class: MemoryClass,
-        name: &str,
-        width: u32,
-        height: u32,
-        format: Format,
-        usage: ImageUsage,
-        aspect: ImageAspect,
-        mip_levels: u32,
+        desc: engine_rhi::RhiImageDesc<'_>,
     ) -> Result<crate::RenderImage> {
         self.shared
             .rhi
-            .create_image_2d(engine_rhi::RhiImageDesc {
-                name,
-                width,
-                height,
-                format,
-                usage,
-                aspect,
-                mip_levels,
-                memory_class: class as u8,
-            })
+            .create_image_2d(desc)
             .map(crate::RenderImage::from_rhi)
     }
 

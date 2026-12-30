@@ -241,22 +241,38 @@ impl PtlasTopLevel {
         }
         Ok(())
     }
+}
 
+/// Indirect build inputs for [`PtlasTopLevel::prepare_indirect_from`].
+pub struct PtlasBuildInput<'a> {
+    pub cfg: PtlasConfig,
+    pub src_infos_bda: u64,
+    pub src_infos_bytes: u64,
+    pub src_infos_count_bda: u64,
+    pub prev_src: Option<(u64, PtlasConfig)>,
+    pub force_rebuild: bool,
+    pub deletions: &'a crate::DeferredDeletionQueue,
+    pub retire_tl: u64,
+}
+
+impl PtlasTopLevel {
     /// Record a GPU-indirect PTLAS build or incremental partition update (supports both in-place
     /// `prev_src == None` and double-buffered ping-pong `prev_src == Some((addr, config))`).
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare_indirect_from(
         d: &Arc<VulkanDevice>,
         slot: &mut Option<Self>,
-        cfg: PtlasConfig,
-        src_infos_bda: u64,
-        src_infos_bytes: u64,
-        src_infos_count_bda: u64,
-        prev_src: Option<(u64, PtlasConfig)>,
-        force_rebuild: bool,
-        deletions: &crate::DeferredDeletionQueue,
-        retire_tl: u64,
+        input: PtlasBuildInput<'_>,
     ) -> Result<(AccelerationBuild, bool)> {
+        let PtlasBuildInput {
+            cfg,
+            src_infos_bda,
+            src_infos_bytes,
+            src_infos_count_bda,
+            prev_src,
+            force_rebuild,
+            deletions,
+            retire_tl,
+        } = input;
         let ext = d
             .ptlas
             .as_ref()

@@ -10,27 +10,29 @@ use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec4};
 use std::collections::{HashMap, VecDeque};
 
+/// Parameters for one dual-edge ribbon trail sample passed to [`VfxWorld::push_ribbon_sample`].
+#[derive(Clone, Copy, Debug)]
+pub struct VfxRibbonSample {
+    pub trail_id: u64,
+    pub base: DVec3,
+    pub tip: DVec3,
+    pub color_hdr: [f32; 4],
+    pub max_age_s: f32,
+    pub style: VfxRibbonStyle,
+    pub noise_erosion: f32,
+    pub core_boost: f32,
+}
+
 impl VfxWorld {
     /// Push one dual-edge blade / energy ribbon sample `(base, tip)` for the given trail ID.
     /// Call once per frame while a slash/trail window is active; samples fade out automatically
     /// with Catmull-Rom curvature subdivision!
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_ribbon_sample(
-        &mut self,
-        trail_id: u64,
-        base: DVec3,
-        tip: DVec3,
-        color_hdr: [f32; 4],
-        max_age_s: f32,
-        style: VfxRibbonStyle,
-        noise_erosion: f32,
-        core_boost: f32,
-    ) {
+    pub fn push_ribbon_sample(&mut self, sample: VfxRibbonSample) {
         push_ribbon_sample_into(
             &mut self.ribbons,
-            trail_id,
-            RibbonSample::new(base, tip, color_hdr, max_age_s),
-            RibbonTrailParams::with_defaults(style, noise_erosion, core_boost),
+            sample.trail_id,
+            RibbonSample::new(sample.base, sample.tip, sample.color_hdr, sample.max_age_s),
+            RibbonTrailParams::with_defaults(sample.style, sample.noise_erosion, sample.core_boost),
         );
     }
 

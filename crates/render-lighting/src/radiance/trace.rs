@@ -6,11 +6,12 @@
 use super::{ProbePipelines, Push, Resources, WavefrontHits, pick};
 use crate::pipelines::select_ray_traversal_pipeline;
 use anyhow::Result;
+use engine_render_core::buf::IndirectQueueLayout;
 use engine_render_core::layout::draw_flags::{RC_COST_BUDGET, RC_MAX_UPDATES};
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
-    ComputeBuffer, DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image,
-    RdgQueue, RdgUsage, RenderBlackboard, RenderContext,
+    BufferKey, ComputeBuffer, DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer, RdgQueue,
+    RenderBlackboard, RenderContext,
 };
 
 pub(super) struct WavefrontDecodeInput<const IRRADIANCE: bool> {
@@ -43,16 +44,12 @@ pub(super) fn record_trace_rays<const IRRADIANCE: bool>(
         + u64::from(RC_COST_BUDGET / 3 + 1) * (vol.rays - vol.base_rays);
     let hits_queue = env.transient_queue_bytes(
         rdg,
-        engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
-            vol.prefix[5],
-        ),
+        BufferKey::<IndirectQueueLayout>::new(vol.names.pending_hits),
         16 + max_hits * lighting_stride::RC_PENDING_HIT,
     )?;
     let shade_queue = env.transient_queue_bytes(
         rdg,
-        engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
-            vol.prefix[6],
-        ),
+        BufferKey::<IndirectQueueLayout>::new(vol.names.shade_jobs),
         16 + max_hits * lighting_stride::RC_SHADE_JOB,
     )?;
     let max_hits_u32 = u32::try_from(max_hits)?;
@@ -130,10 +127,7 @@ pub(super) fn record_decode_and_shade<const IRRADIANCE: bool>(
     input.pc.sky_sh = sky.sky_sh_bda;
 
     // Stage 2: Pure-compute decode + Screen/WorldCache resolve.
-    let decode_imgs = [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors]
-        .into_iter()
-        .map(|i| Image::all(i, RdgUsage::ShaderSampledRead))
-        .collect();
+    let decode_imgs = Vec::from(crate::gbuf_motion_reads(bb));
     let mut decode_bufs = vec![
         (rdg.track_buffer(f.camera_buf.handle), Read),
         (work.id, Read),

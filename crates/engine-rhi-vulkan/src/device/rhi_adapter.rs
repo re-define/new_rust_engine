@@ -46,22 +46,10 @@ impl engine_rhi::RhiDevice for VulkanRhiDevice {
         &self,
         desc: engine_rhi::RhiImageDesc<'_>,
     ) -> Result<Box<dyn engine_rhi::RhiImage>> {
-        let class = crate::MemoryClass::ALL
-            .get(desc.memory_class as usize)
-            .copied()
-            .unwrap_or(crate::MemoryClass::Target);
-        let img = crate::GpuImage::new_2d(
+        Ok(Box::new(crate::GpuImage::new_2d(
             Arc::clone(&self.device),
-            class,
-            desc.name,
-            desc.width,
-            desc.height,
-            desc.format,
-            desc.usage,
-            desc.aspect,
-            desc.mip_levels,
-        )?;
-        Ok(Box::new(img))
+            desc,
+        )?))
     }
 
     fn register_sampled_image(

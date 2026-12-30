@@ -47,7 +47,8 @@ impl Geometry<'_> {
             &pc,
             false,
         );
-        let mut ranges = vec![
+        let mut ranges = Vec::with_capacity(9);
+        ranges.extend([
             RdgBufferRange::whole(self.track(&fb.camera_buf), ComputeStorageRead),
             RdgBufferRange::whole(
                 self.track(&scene.world.instances_gpu_buf),
@@ -61,7 +62,7 @@ impl Geometry<'_> {
                 deferred_occ.id,
                 phase.choose(ComputeStorageWrite, ComputeStorageRead),
             ),
-        ];
+        ]);
         if matches!(phase, Phase::Main) {
             ranges.push(RdgBufferRange::whole(fb_id, ComputeAtomicOverlap));
         } else {
@@ -235,16 +236,18 @@ impl Geometry<'_> {
         } else {
             None
         };
-        let (max_vis_brick, soft_cap) = if brick_bufs.is_some() {
-            (
-                GpuSceneCache::MAX_BRICK_JOBS as u32,
-                GpuSceneCache::MAX_SOFT_BRICKS as u32,
-            )
-        } else {
-            (0, 0)
-        };
-
         let (fb, scene) = (self.fb, self.scene);
+        let (out_vis_brick_bda, out_soft_brick_bda, depth_buckets_bda, max_vis_brick, soft_cap) =
+            match brick_bufs {
+                Some((hv, sw)) => (
+                    hv.address,
+                    sw.address,
+                    fb.brick_depth_buckets_buf.device_address,
+                    GpuSceneCache::MAX_BRICK_JOBS as u32,
+                    GpuSceneCache::MAX_SOFT_BRICKS as u32,
+                ),
+                None => (0, 0, 0, 0, 0),
+            };
         let (t, lists) = (&scene.viewport.targets, phase.lists(fb));
         let layout = &t.hiz_layout;
         let pc = ClusterOccPush {
@@ -255,15 +258,11 @@ impl Geometry<'_> {
             out_deferred_bda: cluster_deferred.address,
             out_vis_tri_bda: lists.triangles.device_address,
             out_soft_tri_bda: lists.soft_triangles.device_address,
-            out_vis_brick_bda: brick_bufs.map_or(0, |(hv, _)| hv.address),
-            out_soft_brick_bda: brick_bufs.map_or(0, |(_, sw)| sw.address),
+            out_vis_brick_bda,
+            out_soft_brick_bda,
             hiz_bda: t.hiz_pyramid_buf.device_address,
             cluster_args_bda: fb.cluster_args_buf.device_address,
-            depth_buckets_bda: if brick_bufs.is_some() {
-                fb.brick_depth_buckets_buf.device_address
-            } else {
-                0
-            },
+            depth_buckets_bda,
             materials_bda: scene.world.material_table_buf.device_address,
             hiz_width: layout.mip0_width,
             hiz_height: layout.mip0_height,

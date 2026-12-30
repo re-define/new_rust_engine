@@ -109,12 +109,14 @@ fn dispatch_mode(
                 &mut engine,
                 &mut clock,
                 &scene,
-                run.size,
-                &run.trace,
-                t_boot.elapsed().as_secs_f32(),
-                frames,
-                args.benchmark,
-                args.stream_report.as_deref(),
+                engine_harness::benchmark::BenchmarkRun {
+                    size: run.size,
+                    trace: &run.trace,
+                    boot_s: t_boot.elapsed().as_secs_f32(),
+                    frames,
+                    options: args.benchmark,
+                    stream_report_path: args.stream_report.as_deref(),
+                },
             )
         }
         Mode::Graphs(dir) => {
@@ -155,14 +157,16 @@ fn dispatch_mode(
                 &mut engine,
                 &mut clock,
                 &scene,
-                run.size,
-                run.npcs,
-                t_boot.elapsed().as_secs_f32(),
-                &assets,
-                &out,
-                args.keyframes.as_deref(),
-                args.stream_report.as_deref(),
-                args.timing,
+                engine_harness::capture::VideoCaptureRun {
+                    size: run.size,
+                    npcs: run.npcs,
+                    boot_s: t_boot.elapsed().as_secs_f32(),
+                    assets_root: &assets,
+                    out_mp4: &out,
+                    keyframes_dir: args.keyframes.as_deref(),
+                    stream_report_path: args.stream_report.as_deref(),
+                    timing: args.timing,
+                },
             )
         }
         Mode::Interactive => {

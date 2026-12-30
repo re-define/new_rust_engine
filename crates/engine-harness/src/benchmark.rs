@@ -44,19 +44,31 @@ impl Default for BenchmarkOptions {
     }
 }
 
+/// Per-invocation parameters for [`run_benchmark`].
+pub struct BenchmarkRun<'a> {
+    pub size: [u32; 2],
+    pub trace: &'a Trace,
+    pub boot_s: f32,
+    pub frames: u32,
+    pub options: BenchmarkOptions,
+    pub stream_report_path: Option<&'a Path>,
+}
+
 /// Measure pure live Vulkan GPU/CPU rendering throughput (no RGBA8 GPU->CPU readback or video encode).
-#[allow(clippy::too_many_arguments)]
 pub fn run_benchmark(
     engine: &mut EngineRuntime,
     clock: &mut SceneClock,
     scene: &ScenePackage<SceneClock>,
-    size: [u32; 2],
-    trace: &Trace,
-    boot_s: f32,
-    frames: u32,
-    options: BenchmarkOptions,
-    stream_report_path: Option<&Path>,
+    run: BenchmarkRun<'_>,
 ) -> Result<()> {
+    let BenchmarkRun {
+        size,
+        trace,
+        boot_s,
+        frames,
+        options,
+        stream_report_path,
+    } = run;
     anyhow::ensure!(frames > 0, "benchmark requires at least one measured frame");
     let [width, height] = size;
     engine.render_config.page_budgets.shadow_job_limit = options.shadow_limit;

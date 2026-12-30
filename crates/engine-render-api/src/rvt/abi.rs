@@ -81,69 +81,85 @@ fn volume_mask(vol: RvtVolumeId) -> f32 {
     (1u32 << (vol.0 & 3)) as f32
 }
 
+/// Descriptor for [`GpuRvtStamp::snow_footprint`].
+#[derive(Clone, Copy, Debug)]
+pub struct SnowFootprintDesc {
+    pub vol: RvtVolumeId,
+    pub center_xz: [f32; 2],
+    pub dir_xz: [f32; 2],
+    pub half_length_m: f32,
+    pub half_width_m: f32,
+    pub pit_depth_m: f32,
+    pub rim_height_m: f32,
+    pub cavity_ao: f32,
+}
+
+/// Descriptor for [`GpuRvtStamp::color_decal`].
+#[derive(Clone, Copy, Debug)]
+pub struct ColorDecalDesc {
+    pub vol: RvtVolumeId,
+    pub center_xz: [f32; 2],
+    pub dir_xz: [f32; 2],
+    pub half_length_m: f32,
+    pub half_width_m: f32,
+    pub blend: f32,
+    pub softness: f32,
+    pub color_rgb: [f32; 3],
+    pub roughness: f32,
+}
+
 impl GpuRvtStamp {
     /// Directional winter snow boot impression: deep elliptical pit + displaced outer snow rim + cavity AO.
-    #[allow(clippy::too_many_arguments)]
-    pub fn snow_footprint(
-        vol: RvtVolumeId,
-        center_xz: [f32; 2],
-        dir_xz: [f32; 2],
-        half_length_m: f32,
-        half_width_m: f32,
-        pit_depth_m: f32,
-        rim_height_m: f32,
-        cavity_ao: f32,
-    ) -> Self {
-        let dir = normalize_dir_xz(dir_xz);
+    pub fn snow_footprint(desc: SnowFootprintDesc) -> Self {
+        let dir = normalize_dir_xz(desc.dir_xz);
         Self {
             center_extents: [
-                center_xz[0],
-                center_xz[1],
-                half_length_m.max(0.05),
-                half_width_m.max(0.05),
+                desc.center_xz[0],
+                desc.center_xz[1],
+                desc.half_length_m.max(0.05),
+                desc.half_width_m.max(0.05),
             ],
-            dir_strength: [dir[0], dir[1], -pit_depth_m.abs(), rim_height_m.abs()],
+            dir_strength: [
+                dir[0],
+                dir[1],
+                -desc.pit_depth_m.abs(),
+                desc.rim_height_m.abs(),
+            ],
             color_rough: [0.64, 0.78, 1.14, 0.44],
             meta: [
                 RvtStampKind::SnowFootprint as u32 as f32,
-                volume_mask(vol),
-                cavity_ao.clamp(0.0, 0.95),
+                volume_mask(desc.vol),
+                desc.cavity_ao.clamp(0.0, 0.95),
                 0.0,
             ],
         }
     }
 
     /// Zero-overdraw world-space color/roughness decal baked directly into RVT Surface tiles.
-    #[allow(clippy::too_many_arguments)]
-    pub fn color_decal(
-        vol: RvtVolumeId,
-        center_xz: [f32; 2],
-        dir_xz: [f32; 2],
-        half_length_m: f32,
-        half_width_m: f32,
-        blend: f32,
-        softness: f32,
-        color_rgb: [f32; 3],
-        roughness: f32,
-    ) -> Self {
-        let dir = normalize_dir_xz(dir_xz);
+    pub fn color_decal(desc: ColorDecalDesc) -> Self {
+        let dir = normalize_dir_xz(desc.dir_xz);
         Self {
             center_extents: [
-                center_xz[0],
-                center_xz[1],
-                half_length_m.max(0.05),
-                half_width_m.max(0.05),
+                desc.center_xz[0],
+                desc.center_xz[1],
+                desc.half_length_m.max(0.05),
+                desc.half_width_m.max(0.05),
             ],
             dir_strength: [
                 dir[0],
                 dir[1],
-                blend.clamp(0.0, 1.0),
-                softness.clamp(0.05, 1.0),
+                desc.blend.clamp(0.0, 1.0),
+                desc.softness.clamp(0.05, 1.0),
             ],
-            color_rough: [color_rgb[0], color_rgb[1], color_rgb[2], roughness],
+            color_rough: [
+                desc.color_rgb[0],
+                desc.color_rgb[1],
+                desc.color_rgb[2],
+                desc.roughness,
+            ],
             meta: [
                 RvtStampKind::ColorDecal as u32 as f32,
-                volume_mask(vol),
+                volume_mask(desc.vol),
                 0.0,
                 0.0,
             ],

@@ -17,6 +17,13 @@ struct TraceContext<'a> {
     pc: GiPush,
 }
 
+#[derive(Clone, Copy)]
+struct PrimaryQueues {
+    pending_hits: ComputeBuffer,
+    far_miss: ComputeBuffer,
+    resume: ComputeBuffer,
+}
+
 pub(super) fn record_trace(
     is_bounce: bool,
     env: &RenderContext,
@@ -195,65 +202,90 @@ impl TraceContext<'_> {
 
         // Stage 1b/1c: Pure-compute far-field RadianceCache lookup + rare HW resume trace.
         if let Some(far) = bb.slot::<DirectionalCache>() {
-            let mut far_pc = self.pc;
-            far_pc.history_src = far_miss.address;
-            far_pc.scratch = resume.address;
-            let far_bufs = vec![
-                (rdg.track_buffer(fb.camera_buf.handle), Read),
-                (rdg.track_buffer(fb.world_light_grid.handle), Read),
-                (self.res.seeds.samples.id, Read),
-                (self.res.work.id, Read),
-                (far.0.id, Read),
-                (far_miss.id, Read),
-                (resume.id, Both),
-                (self.res.rays.id, Both),
-                (
-                    rdg.track_buffer(fb.feedback_buf.handle),
-                    Buffer::ComputeAtomicOverlap,
-                ),
-            ];
-            rdg.add_system(
-                "Gi12EvalFar",
-                RdgQueue::Graphics,
-                Vec::new(),
-                far_bufs,
-                DispatchSize::indirect(far_miss.id).command(self.pipes.gi_eval_far, &far_pc, false),
-                false,
-            );
-
-            let resume_pipe = select_ray_traversal_pipeline(
-                rays,
-                self.pipes.gi_trace_resume_fixed,
-                self.pipes.gi_trace_resume_no_vm,
-                self.pipes.gi_trace_resume,
-            );
-            let mut resume_pc = self.pc;
-            resume_pc.scratch = resume.address;
-            resume_pc.history_dst = pending_hits.address;
-            let mut resume_bufs = vec![
-                (rdg.track_buffer(fb.camera_buf.handle), Read),
-                (self.res.seeds.samples.id, Read),
-                (self.res.work.id, Read),
-                (resume.id, Read),
-                (pending_hits.id, Both),
-                (self.res.rays.id, Both),
-                (
-                    rdg.track_buffer(fb.feedback_buf.handle),
-                    Buffer::ComputeAtomicOverlap,
-                ),
-            ];
-            env.secondary_reads(rdg, &mut resume_bufs);
-            rdg.add_system(
-                "Gi12TraceResume",
-                RdgQueue::Graphics,
-                Vec::new(),
-                resume_bufs,
-                DispatchSize::indirect(resume.id).command(resume_pipe, &resume_pc, true),
-                false,
+            self.record_far_eval_and_resume(
+                env,
+                rdg,
+                far.0,
+                PrimaryQueues {
+                    pending_hits,
+                    far_miss,
+                    resume,
+                },
             );
         }
 
         self.record_decode_hits(false, env, rdg, bb, pending_hits)
+    }
+
+    fn record_far_eval_and_resume(
+        &self,
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        far: ComputeBuffer,
+        queues: PrimaryQueues,
+    ) {
+        use Buffer::{ComputeStorageRead as Read, ComputeStorageReadWrite as Both};
+        let fb = env.frame_buffers();
+        let mut far_pc = self.pc;
+        far_pc.history_src = queues.far_miss.address;
+        far_pc.scratch = queues.resume.address;
+        let far_bufs = vec![
+            (rdg.track_buffer(fb.camera_buf.handle), Read),
+            (rdg.track_buffer(fb.world_light_grid.handle), Read),
+            (self.res.seeds.samples.id, Read),
+            (self.res.work.id, Read),
+            (far.id, Read),
+            (queues.far_miss.id, Read),
+            (queues.resume.id, Both),
+            (self.res.rays.id, Both),
+            (
+                rdg.track_buffer(fb.feedback_buf.handle),
+                Buffer::ComputeAtomicOverlap,
+            ),
+        ];
+        rdg.add_system(
+            "Gi12EvalFar",
+            RdgQueue::Graphics,
+            Vec::new(),
+            far_bufs,
+            DispatchSize::indirect(queues.far_miss.id).command(
+                self.pipes.gi_eval_far,
+                &far_pc,
+                false,
+            ),
+            false,
+        );
+
+        let resume_pipe = select_ray_traversal_pipeline(
+            &env.gpu_scene.world.rays,
+            self.pipes.gi_trace_resume_fixed,
+            self.pipes.gi_trace_resume_no_vm,
+            self.pipes.gi_trace_resume,
+        );
+        let mut resume_pc = self.pc;
+        resume_pc.scratch = queues.resume.address;
+        resume_pc.history_dst = queues.pending_hits.address;
+        let mut resume_bufs = vec![
+            (rdg.track_buffer(fb.camera_buf.handle), Read),
+            (self.res.seeds.samples.id, Read),
+            (self.res.work.id, Read),
+            (queues.resume.id, Read),
+            (queues.pending_hits.id, Both),
+            (self.res.rays.id, Both),
+            (
+                rdg.track_buffer(fb.feedback_buf.handle),
+                Buffer::ComputeAtomicOverlap,
+            ),
+        ];
+        env.secondary_reads(rdg, &mut resume_bufs);
+        rdg.add_system(
+            "Gi12TraceResume",
+            RdgQueue::Graphics,
+            Vec::new(),
+            resume_bufs,
+            DispatchSize::indirect(queues.resume.id).command(resume_pipe, &resume_pc, true),
+            false,
+        );
     }
 
     fn record_bounce_wavefront(
@@ -360,11 +392,7 @@ impl TraceContext<'_> {
         rdg.add_system(
             label,
             RdgQueue::Graphics,
-            vec![
-                Image::all(bb.motion_vectors, Usage::ShaderSampledRead),
-                Image::all(bb.gbuf_normal, Usage::ShaderSampledRead),
-                Image::all(bb.gbuf_albedo, Usage::ShaderSampledRead),
-            ],
+            Vec::from(crate::gbuf_motion_reads(bb)),
             decode_bufs,
             DispatchSize::indirect(pending_hits.id).command(decode_pipe, &decode_pc, false),
             false,
@@ -381,13 +409,8 @@ impl TraceContext<'_> {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         use Buffer::{ComputeStorageRead as Read, ComputeStorageReadWrite as Both};
-        let scene = &env.gpu_scene;
         let fb = env.frame_buffers();
-        let shade_pipe = if scene.world.rays.fixed_opaque_surfaces() {
-            self.pipes.gi_fixed_shade_rt
-        } else {
-            self.pipes.gi_shade_rt
-        };
+        let shade_pipe = self.pipes.gi_shade_rt;
         let mut shade_pc = self.pc;
         shade_pc.history_dst = self.res.shade_jobs.address;
         let mut shade_imgs = Vec::new();
@@ -437,11 +460,7 @@ impl TraceContext<'_> {
         let fb = env.frame_buffers();
         let t = &scene.viewport.targets;
         let mut pc = self.pc;
-        let mut images = vec![
-            Image::all(bb.motion_vectors, Usage::ShaderSampledRead),
-            Image::all(bb.gbuf_normal, Usage::ShaderSampledRead),
-            Image::all(bb.gbuf_albedo, Usage::ShaderSampledRead),
-        ];
+        let mut images = Vec::from(crate::gbuf_motion_reads(bb));
         let mut buffers = vec![
             (rdg.track_buffer(fb.camera_buf.handle), Read),
             (rdg.track_buffer(t.vis64_buf.handle), Read),

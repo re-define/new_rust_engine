@@ -81,7 +81,7 @@ impl BloomPyramid {
         lvl: usize,
     ) -> Result<()> {
         debug_assert!(lvl < self.levels, "bloom level {lvl} is not allocated");
-        let mut buffers = Vec::new();
+        let mut buffers = Vec::with_capacity(if lvl == 0 { 2 } else { 0 });
         let (dst_w, dst_h) = self.mip_extent(lvl);
         let mut pc = BloomPush {
             dst_slot: self.targets.mip_slots_u[lvl],

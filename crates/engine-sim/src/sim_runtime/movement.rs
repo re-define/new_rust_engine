@@ -1,146 +1,9 @@
 use super::*;
-use engine_physics::PhysicsSceneQuery;
 mod animation;
+mod job;
 pub(super) use animation::{Driver, FixedJob};
-
-impl<'a> ControllerJob<'a> {
-    fn new(
-        mover: &'a mut MoverComponent,
-        controller: &'a mut AgentController,
-        bank: Option<&'a MotionBank>,
-        output: &'a mut MovementResult,
-    ) -> Self {
-        Self {
-            mover,
-            behavior: controller.behavior.as_mut(),
-            motion_bank: bank,
-            output,
-            fixed: None,
-        }
-    }
-
-    pub(super) fn run(
-        &mut self,
-        query: QueryView<'_>,
-        time: FrameTime,
-        player: Option<(EntityId, crate::PlayerInput)>,
-    ) {
-        let job = &mut *self.output;
-        if let Some(fixed) = &mut self.fixed {
-            fixed
-                .actor
-                .begin_simulation_frame(time.steps.alpha, job.reset || time.resets_history());
-            if job.active {
-                fixed
-                    .actor
-                    .buffer_simulation_impact(job.impact_now, job.impact_end);
-            }
-        }
-        if job.reset {
-            self.mover.reset_frame();
-        }
-        if !job.active {
-            return;
-        }
-        let mover = &mut *self.mover;
-        if time.input.dt() == 0. {
-            mover.clear_step_events();
-            return;
-        }
-        let player_input = player
-            .filter(|(actor, _)| *actor == mover.entity)
-            .map(|(_, p)| p);
-        if job.systems.ai || player_input.is_some() {
-            job.motion = self.behavior.update(AgentUpdate {
-                mover,
-                motion_graph: self.motion_bank.map(|b| b.graph.evaluation()),
-                query: Some(&query),
-                time,
-                impact: job.impact_now,
-                player: player_input,
-            });
-        }
-        if let Some(feet) = job.motion.teleport {
-            mover.teleport(feet);
-            if let Some(fixed) = &mut self.fixed {
-                fixed.actor.begin_simulation_frame(1., true);
-            }
-            // The new cell may not be resident until the next streaming
-            // commit. Never integrate gravity against the old query area.
-            job.reset = true;
-            return;
-        }
-        if let Some((walk, run)) = job.motion.speeds {
-            mover.set_speeds(walk, run);
-        }
-        if let Some(dash) = job.motion.dash.take() {
-            mover.queue_layered_move(Box::new(dash));
-        }
-        let mut graph = self
-            .fixed
-            .as_deref_mut()
-            .zip(self.motion_bank)
-            .map(|(fixed, bank)| Driver {
-                job: fixed,
-                bank,
-                behavior: &mut *self.behavior,
-                hint: job.motion.clip,
-                jump_speed: mover.jump_speed,
-                pending: false,
-            });
-        job.prediction = mover.simulate(
-            &job.motion.input,
-            Some(&query),
-            time.steps,
-            engine_mover::MotionSources {
-                traversal: self
-                    .motion_bank
-                    .map(|b| &b.graph as &dyn engine_mover::TraversalMotion),
-                actions: self
-                    .motion_bank
-                    .map(|b| b as &dyn engine_mover::MotionProgram),
-                graph: graph
-                    .as_mut()
-                    .map(|s| s as &mut dyn engine_mover::StepGraph),
-            },
-        );
-        job.reactions.clear();
-        job.reactions.extend(mover.drain_reactions());
-        let pos = mover.state.position;
-        job.ground_offset = mover
-            .state
-            .grounded
-            .then(|| query.support(pos, 0.28, 0.35, mover.entity))
-            .flatten()
-            .map_or(0., |h| {
-                let raw = (h.point.y - pos.y).clamp(-0.35, 0.35) as f32;
-                // When the capsule is elevated onto a step edge while its center still overhangs
-                // the lower tread, attenuate downward hip shift so the mesh never sinks into stairs.
-                if raw < -0.01 {
-                    (raw * 0.35).max(-0.08)
-                } else {
-                    raw
-                }
-            });
-    }
-}
-
-// Collect at the simulation boundary. Some rows have no display job and
-// a visible actor can be presented more than once without advancing.
-fn collect_simulation(
-    jobs: &[ControllerJob<'_>],
-    events: &mut Vec<(EntityId, engine_uaf::AnimationNotify)>,
-) -> usize {
-    let mut evaluations = 0;
-    for fixed in jobs.iter().filter_map(|job| job.fixed.as_ref()) {
-        let actor = &fixed.actor;
-        if let Some(state) = actor.simulation() {
-            evaluations += state.steps_this_frame();
-            events.extend(actor.notifies().iter().cloned().map(|e| (actor.entity, e)));
-        }
-    }
-    evaluations
-}
+use job::build_physics_anim_feedback;
+pub(super) use job::collect_simulation;
 
 fn targets(dst: &mut Vec<WarpTarget>, controller: &AgentController) -> std::ops::Range<usize> {
     let first = dst.len();
@@ -148,55 +11,104 @@ fn targets(dst: &mut Vec<WarpTarget>, controller: &AgentController) -> std::ops:
     first..dst.len()
 }
 
-fn build_physics_anim_feedback(
-    mover: &MoverComponent,
-    active: bool,
+#[derive(Clone, Copy)]
+struct DisplayPose {
+    pos: DVec3,
+    facing: Quat,
+    mesh_rot: Quat,
+}
+
+struct CommitView {
+    camera_pos: DVec3,
+    projected_scale: f32,
     alpha: f32,
-    display: (DVec3, Quat),
-    ground_offset: f32,
-    impacts: (f32, Option<f32>),
-) -> PhysicsAnimFeedback {
-    let (display_pos, display_rot) = display;
-    PhysicsAnimFeedback {
-        grounded: mover.state.grounded,
-        velocity: if active {
-            mover.state.velocity
-        } else {
-            Vec3::ZERO
+    selected_entity: Option<EntityId>,
+}
+
+struct ActorVisual {
+    id: EntityId,
+    display: DisplayPose,
+    prev_interval: f32,
+    policy: crate::AgentPolicy,
+}
+
+fn cold_actor_input(
+    index: usize,
+    skeleton: AssetId,
+    display: DisplayPose,
+    mover_active: bool,
+    grounded: bool,
+) -> ActorInput {
+    ActorInput {
+        index,
+        skeleton,
+        position: display.pos,
+        rotation: display.facing,
+        mesh_rotation: display.mesh_rot,
+        cold: true,
+        mover_active,
+        clip: None,
+        prediction: TrajectoryPrediction::default(),
+        targets: 0..0,
+        interval: 0.,
+        reset: true,
+        physics: PhysicsAnimFeedback {
+            grounded,
+            ..Default::default()
         },
-        landed: active && mover.events.landed,
-        landing_speed: mover.events.landing_speed,
-        jumps: mover.state.jumps,
-        jump_speed: mover.jump_speed,
-        slide_phase: mover.slide_phase(),
-        dashing: mover.state.dashing,
-        traversal: mover.state.traversal.as_ref().map(|path| {
-            let interp_time = if mover.state.mode_time >= engine_core::time::FIXED_DT {
-                (mover.state.mode_time - engine_core::time::FIXED_DT * (1.0 - alpha.clamp(0., 1.)))
-                    .clamp(0.0, path.duration_s)
-            } else {
-                mover.state.mode_time
-            };
-            engine_uaf::TraversalPose::new(path, interp_time, display_pos, display_rot)
-        }),
-        ground_height_offset: ground_offset,
-        motion: if active {
-            mover.display_motion(alpha)
-        } else {
-            None
-        },
-        motion_root: if active {
-            mover.events.motion_root
-        } else {
-            None
-        },
-        traversal_root: if active {
-            mover.events.traversal_root
-        } else {
-            Default::default()
-        },
-        impact_impulse: impacts.0,
-        impact_end: impacts.1,
+    }
+}
+
+fn build_active_actor_input(
+    warps: &mut Vec<WarpTarget>,
+    view: &CommitView,
+    actor: ActorVisual,
+    mover: &MoverComponent,
+    controller: &AgentController,
+    res: &mut MovementResult,
+) -> ActorInput {
+    let simulated = res.fixed_targets.is_some();
+    let warp_range = res
+        .fixed_targets
+        .take()
+        .unwrap_or_else(|| targets(warps, controller));
+    let physics = build_physics_anim_feedback(
+        mover,
+        res.active,
+        view.alpha,
+        (actor.display.pos, actor.display.mesh_rot),
+        res.ground_offset,
+        (res.impact_now, res.impact_end),
+    );
+    // The animation worker handles transitions and hit/landing deadlines.
+    let critical = simulated
+        || view.selected_entity == Some(actor.id)
+        || !controller.warp_targets.is_empty()
+        || !mover.state.grounded
+        || mover.sliding()
+        || physics.motion.is_some()
+        || mover.state.dashing
+        || res.impact_now > 2.0;
+    let projected =
+        view.projected_scale / mover.state.position.distance(view.camera_pos).max(0.1) as f32;
+    let interval = actor.policy.interval(
+        pose_interval(projected, critical, actor.prev_interval),
+        critical,
+    );
+    ActorInput {
+        index: res.npc_idx,
+        position: actor.display.pos,
+        rotation: actor.display.facing,
+        mesh_rotation: actor.display.mesh_rot,
+        clip: res.motion.clip,
+        cold: !res.systems.animation,
+        mover_active: res.active,
+        skeleton: res.skeleton,
+        prediction: std::mem::take(&mut res.prediction),
+        targets: warp_range,
+        interval,
+        reset: res.reset || res.pose_reset,
+        physics,
     }
 }
 
@@ -388,28 +300,18 @@ impl SimRuntime {
     fn commit_movement_results(&mut self, frame: &mut Frame<'_>) -> u32 {
         let camera = frame.camera;
         let phys_in = &mut frame.physics;
-        let projected_scale = camera.height as f32 / (0.5 * camera.fov_y_rad).tan();
+        let view = CommitView {
+            camera_pos: camera.world_pos,
+            projected_scale: camera.height as f32 / (0.5 * camera.fov_y_rad).tan(),
+            alpha: frame.ctx.time.steps.alpha,
+            selected_entity: frame.selected_entity,
+        };
         let roster = simulation::AgentRoster::snapshot(&self.world);
         let anim = &mut self.animation;
         let mut active_npc_count = 0_u32;
 
-        for MovementResult {
-            npc_idx,
-            skeleton,
-            active,
-            systems,
-            pose_reset,
-            reset,
-            motion,
-            prediction,
-            impact_now,
-            impact_end,
-            ground_offset,
-            fixed_targets,
-            reactions,
-        } in anim.movement.drain(..)
-        {
-            let id = roster.ids()[npc_idx];
+        for mut res in anim.movement.drain(..) {
+            let id = roster.ids()[res.npc_idx];
             let Some(mover) = self.world.component::<MoverComponent>(id) else {
                 continue;
             };
@@ -419,19 +321,23 @@ impl SimRuntime {
             let pos = mover.state.position;
             let rot = mover.state.orientation;
             let visual_rot = rot * controller.mesh_root_rot;
-            let mut display_pos = pos;
-            let mut display_facing = rot;
-            let mut display_rot = visual_rot;
-            if active {
+            let mut display = DisplayPose {
+                pos,
+                facing: rot,
+                mesh_rot: visual_rot,
+            };
+            if res.active {
                 active_npc_count += 1;
                 anim.children.clear();
                 anim.children.extend(self.world.children(id));
                 // Rebuild display overrides even when paused. The cache is transient.
-                if let Some((p, q)) = mover.display_pose(frame.ctx.time.steps.alpha) {
-                    display_pos = p;
-                    display_facing = q;
-                    display_rot = q * controller.mesh_root_rot;
-                    let pose = (display_pos, display_rot);
+                if let Some((p, q)) = mover.display_pose(view.alpha) {
+                    display = DisplayPose {
+                        pos: p,
+                        facing: q,
+                        mesh_rot: q * controller.mesh_root_rot,
+                    };
+                    let pose = (display.pos, display.mesh_rot);
                     self.extraction_cache.display.insert(id, pose);
                     for &child in &anim.children {
                         self.extraction_cache.display.insert(child, pose);
@@ -444,46 +350,34 @@ impl SimRuntime {
                 .map_or((false, 0.0), |a| {
                     (a.palette.is_empty(), a.cadence_interval())
                 });
-            if !active && (!systems.animation || cold) || frame.ctx.dt() == 0. {
-                if !cold {
-                    continue;
+            if !res.active && (!res.systems.animation || cold) || frame.ctx.dt() == 0. {
+                if cold {
+                    anim.inputs.push(cold_actor_input(
+                        res.npc_idx,
+                        res.skeleton,
+                        display,
+                        res.active,
+                        mover.state.grounded,
+                    ));
                 }
-                anim.inputs.push(ActorInput {
-                    index: npc_idx,
-                    skeleton,
-                    position: display_pos,
-                    rotation: display_facing,
-                    mesh_rotation: display_rot,
-                    cold: true,
-                    mover_active: active,
-                    clip: None,
-                    prediction: TrajectoryPrediction::default(),
-                    targets: 0..0,
-                    interval: 0.,
-                    reset: true,
-                    physics: PhysicsAnimFeedback {
-                        grounded: mover.state.grounded,
-                        ..Default::default()
-                    },
-                });
                 continue;
             }
-            if let Some(feet) = motion.teleport {
+            if let Some(feet) = res.motion.teleport {
                 // A discontinuity invalidates reprojection on the entire character.
                 self.extraction_cache.invalidate_motion(id);
                 for &child in &anim.children {
                     self.extraction_cache.invalidate_motion(child);
                 }
-                if systems.physics {
+                if res.systems.physics {
                     phys_in.teleports.push((id, feet + mover.body_offset()));
                 }
             }
             let body_offset = mover.body_offset();
-            if systems.physics
-                && active
+            if res.systems.physics
+                && res.active
                 && (mover.events.slide_started
                     || mover.events.slide_ended
-                    || motion.teleport.is_some())
+                    || res.motion.teleport.is_some())
             {
                 phys_in.shape_changes.push((
                     id,
@@ -493,62 +387,38 @@ impl SimRuntime {
                     ),
                 ));
             }
-
-            if systems.animation || cold {
-                let simulated = fixed_targets.is_some();
-                let warp_range =
-                    fixed_targets.unwrap_or_else(|| targets(&mut anim.warps, controller));
-                let physics = build_physics_anim_feedback(
-                    mover,
-                    active,
-                    frame.ctx.time.steps.alpha,
-                    (display_pos, display_rot),
-                    ground_offset,
-                    (impact_now, impact_end),
-                );
-                // The animation worker handles transitions and hit/landing deadlines.
-                let critical = simulated
-                    || frame.selected_entity == Some(id)
-                    || !controller.warp_targets.is_empty()
-                    || !mover.state.grounded
-                    || mover.sliding()
-                    || physics.motion.is_some()
-                    || mover.state.dashing
-                    || impact_now > 2.0;
-                let projected = projected_scale / pos.distance(camera.world_pos).max(0.1) as f32;
-                let interval = self
+            if res.systems.animation || cold {
+                let policy = self
                     .world
                     .component::<crate::AgentPolicy>(id)
                     .copied()
-                    .unwrap_or_default()
-                    .interval(pose_interval(projected, critical, prev_interval), critical);
-                if interval > 0. {
+                    .unwrap_or_default();
+                let input = build_active_actor_input(
+                    &mut anim.warps,
+                    &view,
+                    ActorVisual {
+                        id,
+                        display,
+                        prev_interval,
+                        policy,
+                    },
+                    mover,
+                    controller,
+                    &mut res,
+                );
+                if input.interval > 0. {
                     self.agents.reduced();
                 }
-                anim.inputs.push(ActorInput {
-                    index: npc_idx,
-                    position: display_pos,
-                    rotation: display_facing,
-                    mesh_rotation: display_rot,
-                    clip: motion.clip,
-                    cold: !systems.animation,
-                    mover_active: active,
-                    skeleton,
-                    prediction,
-                    targets: warp_range,
-                    interval,
-                    reset: reset || pose_reset,
-                    physics,
-                });
+                anim.inputs.push(input);
             }
-            if active {
+            if res.active {
                 self.world.set_world_transform(id, pos, visual_rot, None);
                 for &child in &anim.children {
                     self.world.set_world_transform(child, pos, visual_rot, None);
                 }
-                if systems.physics {
+                if res.systems.physics {
                     phys_in.pose_targets.push((id, pos + body_offset, rot));
-                    phys_in.impulses.extend(reactions);
+                    phys_in.impulses.extend(res.reactions);
                 }
             }
         }

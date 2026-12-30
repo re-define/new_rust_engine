@@ -5,8 +5,8 @@ use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use engine_runtime::assets::AssetRegistry;
 use engine_runtime::assets::preview::{
-    PreviewCamera, render_material_preview, render_mesh_preview, render_skeleton_preview,
-    render_texture_preview,
+    PreviewCamera, PreviewViewport, render_material_preview, render_mesh_preview,
+    render_skeleton_preview, render_texture_preview,
 };
 use engine_runtime::telemetry::{AssetCategory, AssetPreviewFrame, AssetPreviewRequest};
 use std::path::{Path, PathBuf};
@@ -140,30 +140,25 @@ fn render_preview_request(
         zoom: req.zoom,
         pan: req.pan,
     };
+    let viewport = PreviewViewport {
+        width: req.width,
+        height: req.height,
+        camera: cam,
+        mode: req.mode,
+        light: req.light,
+        show_grid: req.show_grid,
+    };
     let out = match req.category {
         AssetCategory::Mesh => render_mesh_preview(
             assets,
             req.asset_id,
             req.material_override,
             Some(dag_cache_dir),
-            req.width,
-            req.height,
-            cam,
-            req.mode,
-            req.light,
-            req.show_grid,
+            viewport,
         )?,
-        AssetCategory::Material => render_material_preview(
-            assets,
-            req.asset_id,
-            req.width,
-            req.height,
-            cam,
-            req.mat_shape,
-            req.mode,
-            req.light,
-            req.show_grid,
-        )?,
+        AssetCategory::Material => {
+            render_material_preview(assets, req.asset_id, req.mat_shape, viewport)?
+        }
         AssetCategory::Texture => {
             render_texture_preview(assets, req.asset_id, req.width, req.height, req.tex_channel)?
         }

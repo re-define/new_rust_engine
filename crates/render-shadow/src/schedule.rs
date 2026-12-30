@@ -40,6 +40,12 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
             .writes(&[prod::ShadowMask::NAME]),
         RayShadows,
     );
+    add_vsm_page_systems(g);
+    add_vsm_cull_systems(g);
+    add_vsm_raster_and_resolve(g);
+}
+
+fn add_vsm_page_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("VsmClearMask").writes(&[prod::DynamicMask::NAME]),
         Vsm::ClearMask,
@@ -78,6 +84,9 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
             .writes(&[prod::VsmMapping::NAME, prod::DirtyPages::NAME]),
         Vsm::Allocate,
     );
+}
+
+fn add_vsm_cull_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("ShadowTraversal").reads(DAG_SHADOW_READS).writes(&[
             prod::NodeQueue::NAME,
@@ -126,6 +135,9 @@ pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
             .writes(&[prod::IndexedShadowLists::NAME]),
         Vsm::Indexed,
     );
+}
+
+fn add_vsm_raster_and_resolve(g: &mut RenderSystemGraph) {
     g.add(
         S::new("VsmClearTiles")
             .reads(&[prod::DirtyPages::NAME])

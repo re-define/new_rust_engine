@@ -203,14 +203,16 @@ impl VirtualTextureSystem {
         let mip_levels = compressed.mips.len().max(1) as u32;
         let img = GpuImage::new_2d(
             Arc::clone(&self.device),
-            MemoryClass::Texture,
-            &tex.name,
-            compressed.width,
-            compressed.height,
-            vk_format,
-            ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
-            ImageAspect::COLOR,
-            mip_levels,
+            engine_rhi::RhiImageDesc {
+                name: &tex.name,
+                width: compressed.width,
+                height: compressed.height,
+                format: vk_format,
+                usage: ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
+                aspect: ImageAspect::COLOR,
+                mip_levels,
+                memory_class: MemoryClass::Texture as u8,
+            },
         )?;
         let target_slot = self
             .bindless

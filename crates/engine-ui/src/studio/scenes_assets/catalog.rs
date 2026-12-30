@@ -354,23 +354,69 @@ impl StudioView {
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_owned()
-    } else {
-        let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{head}…")
+    let mut iter = s.char_indices();
+    let keep = max_chars.saturating_sub(1);
+    if let Some((cut, _)) = iter.nth(keep)
+        && (max_chars == 0 || iter.next().is_some())
+    {
+        let mut out = String::with_capacity(cut + '…'.len_utf8());
+        out.push_str(&s[..cut]);
+        out.push('…');
+        return out;
     }
+    s.to_owned()
 }
 
 fn truncate_tail(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_owned()
-    } else {
-        let tail: String = s
-            .chars()
-            .skip(count - max_chars.saturating_sub(1))
-            .collect();
-        format!("…{tail}")
+    if max_chars == 0 {
+        return if s.is_empty() {
+            String::new()
+        } else {
+            "…".to_owned()
+        };
+    }
+    let keep = max_chars - 1;
+    if keep == 0 {
+        return if s.chars().nth(1).is_some() {
+            "…".to_owned()
+        } else {
+            s.to_owned()
+        };
+    }
+    let mut rev = s.char_indices().rev();
+    if let Some((tail_start, _)) = rev.nth(keep - 1)
+        && rev.next().is_some()
+        && rev.next().is_some()
+    {
+        let tail = &s[tail_start..];
+        let mut out = String::with_capacity('…'.len_utf8() + tail.len());
+        out.push('…');
+        out.push_str(tail);
+        return out;
+    }
+    s.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_and_tail_truncation_preserve_utf8_boundaries() {
+        assert_eq!(truncate_label("", 0), "");
+        assert_eq!(truncate_label("a", 0), "…");
+        assert_eq!(truncate_label("a", 1), "a");
+        assert_eq!(truncate_label("ab", 1), "…");
+        assert_eq!(truncate_label("abc", 3), "abc");
+        assert_eq!(truncate_label("abcd", 3), "ab…");
+        assert_eq!(truncate_label("你好世界", 3), "你好…");
+
+        assert_eq!(truncate_tail("", 0), "");
+        assert_eq!(truncate_tail("a", 0), "…");
+        assert_eq!(truncate_tail("a", 1), "a");
+        assert_eq!(truncate_tail("ab", 1), "…");
+        assert_eq!(truncate_tail("abc", 3), "abc");
+        assert_eq!(truncate_tail("abcd", 3), "…cd");
+        assert_eq!(truncate_tail("你好世界", 3), "…世界");
     }
 }

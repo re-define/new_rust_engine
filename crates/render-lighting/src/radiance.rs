@@ -2,24 +2,34 @@
 //! directory, history, scratch space and budget. A reflection can request
 //! the directional volume while the diffuse provider runs an irradiance field.
 mod trace;
+mod update;
 
-use crate::ScreenBrdf;
+use crate::gi::ScreenBrdf;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
-use engine_render_core::dispatch::dispatch_64;
+use engine_render_core::buf::{IndirectQueueLayout, RadianceScratchLayout, RadianceVolumeLayout};
+use engine_render_core::layout::draw_flags::{
+    FIELD_IRR_RES, FIELD_LEVELS, FIELD_MARK_STRIDE, FIELD_RES, FIELD_SIDE, PROBE_SPACING,
+    RC_BASE_RES, RC_BUDGET, RC_CONTROL_WORDS, RC_COST_BUDGET, RC_LEVELS, RC_MAX_UPDATES, RC_PAGES,
+    RC_RES, RC_SIDE, RC_TILE,
+};
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
-    ComputeBuffer, DirectionalCache, DispatchSize,
-    DispatchSize::Groups,
-    GpuSystemGraph, IndirectMode, LightingCacheFrame, RdgBufferUsage as Buffer,
-    RdgImageAccess as Image, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
-    ScreenProbeSeeds,
-    layout::draw_flags::{
-        FIELD_IRR_RES, FIELD_LEVELS, FIELD_MARK_STRIDE, FIELD_RES, FIELD_SIDE, PROBE_SPACING,
-        RC_BASE_RES, RC_BUDGET, RC_CONTROL_WORDS, RC_COST_BUDGET, RC_LEVELS, RC_MAX_UPDATES,
-        RC_PAGES, RC_RES, RC_SIDE, RC_TILE,
-    },
+    BufferKey, ComputeBuffer, GpuSystemGraph, IndirectMode, LightingCacheFrame, RenderBlackboard,
+    RenderContext, RenderSystem, ScreenProbeSeeds,
 };
+use update::{AsyncStage, AsyncStageInput};
+
+#[derive(Clone, Copy)]
+struct VolumeNames {
+    atlas: &'static str,
+    queue: &'static str,
+    tiles: &'static str,
+    scratch: &'static str,
+    init: &'static str,
+    pending_hits: &'static str,
+    shade_jobs: &'static str,
+}
 
 #[derive(Clone, Copy)]
 struct Volume {
@@ -27,7 +37,7 @@ struct Volume {
     rays: u64,
     base_rays: u64,
     page: u64,
-    prefix: [&'static str; 7],
+    names: VolumeNames,
 }
 
 const DIRECTIONAL: Volume = Volume {
@@ -35,30 +45,30 @@ const DIRECTIONAL: Volume = Volume {
     rays: (RC_RES * RC_RES) as u64,
     base_rays: (RC_BASE_RES * RC_BASE_RES) as u64,
     page: lighting_stride::RC_PAGE,
-    prefix: [
-        "DirectionalRadiance",
-        "DirectionalQueue",
-        "RadianceTraceTiles",
-        "RadianceScratch",
-        "InitializeDirectionalRadiance",
-        "RadiancePendingHits",
-        "RadianceShadeJobs",
-    ],
+    names: VolumeNames {
+        atlas: "DirectionalRadiance",
+        queue: "DirectionalQueue",
+        tiles: "RadianceTraceTiles",
+        scratch: "RadianceScratch",
+        init: "InitializeDirectionalRadiance",
+        pending_hits: "RadiancePendingHits",
+        shade_jobs: "RadianceShadeJobs",
+    },
 };
 const FIELD: Volume = Volume {
     cells: FIELD_SIDE * FIELD_SIDE * FIELD_SIDE * FIELD_LEVELS,
     rays: (FIELD_RES * FIELD_RES) as u64,
     base_rays: ((FIELD_RES / 2) * (FIELD_RES / 2)) as u64,
     page: lighting_stride::FIELD_PAGE,
-    prefix: [
-        "IrradianceVolume",
-        "IrradianceQueue",
-        "IrradianceTraceTiles",
-        "IrradianceScratch",
-        "InitializeIrradianceVolume",
-        "IrradiancePendingHits",
-        "IrradianceShadeJobs",
-    ],
+    names: VolumeNames {
+        atlas: "IrradianceVolume",
+        queue: "IrradianceQueue",
+        tiles: "IrradianceTraceTiles",
+        scratch: "IrradianceScratch",
+        init: "InitializeIrradianceVolume",
+        pending_hits: "IrradiancePendingHits",
+        shade_jobs: "IrradianceShadeJobs",
+    },
 };
 const _: () = assert!(
     RC_BASE_RES == 2 * RC_TILE
@@ -241,7 +251,7 @@ impl<const IRRADIANCE: bool> Resources<IRRADIANCE> {
             cells,
             rays,
             page,
-            prefix: [atlas, queue, trace, temp, init, _, _],
+            names,
             ..
         } = Self::VOLUME;
         // The directory and each physical page have a separate ready/free
@@ -258,35 +268,27 @@ impl<const IRRADIANCE: bool> Resources<IRRADIANCE> {
         let scratch_bytes = updates * rays * lighting_stride::RC_RAY;
         let data = env.compute_buffer_bytes(
             rdg,
-            engine_render_core::BufferKey::<engine_render_core::buf::RadianceVolumeLayout>::new(
-                atlas,
-            ),
+            BufferKey::<RadianceVolumeLayout>::new(names.atlas),
             bytes,
         )?;
         if data.fresh {
-            data.clear(rdg, init);
+            data.clear(rdg, names.init);
         }
         Ok(Self {
             data,
             work: env.transient_queue_bytes(
                 rdg,
-                engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
-                    queue,
-                ),
+                BufferKey::<IndirectQueueLayout>::new(names.queue),
                 queue_bytes,
             )?,
             tiles: env.transient_queue_bytes(
                 rdg,
-                engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
-                    trace,
-                ),
+                BufferKey::<IndirectQueueLayout>::new(names.tiles),
                 tile_bytes,
             )?,
             scratch: env.transient_buffer_bytes(
                 rdg,
-                engine_render_core::BufferKey::<engine_render_core::buf::RadianceScratchLayout>::new(
-                    temp,
-                ),
+                BufferKey::<RadianceScratchLayout>::new(names.scratch),
                 scratch_bytes,
             )?,
         })
@@ -302,198 +304,6 @@ pub(crate) struct FieldAtlas {
 impl engine_render_core::BlackboardSlot for FieldAtlas {
     type Product = engine_render_core::prod::FieldRays;
     type Value = Self;
-}
-
-impl FieldAtlas {
-    // Integration reads radiance rays and writes the irradiance map.
-    // Occlusion reads depth and writes moments and validity. Both address
-    // the same per-page allocation, so declare each read/write explicitly.
-    pub(crate) fn finish(
-        self,
-        env: &RenderContext,
-        rdg: &mut GpuSystemGraph,
-        occlusion: bool,
-    ) -> Result<()> {
-        use Buffer::{ComputeStorageRead as Read, ComputeStorageReadWrite as Both};
-        let feedback = &env.frame_buffers().feedback_buf;
-        let mut buffers = vec![(self.data.id, Both), (self.jobs.id, Read)];
-        let pipes = crate::pipelines::IrradianceFieldPipelines::get(env)?;
-        let (name, kernel) = if occlusion {
-            buffers.push((
-                rdg.track_buffer(feedback.handle),
-                Buffer::ComputeAtomicOverlap,
-            ));
-            ("IrradianceOcclusion", pipes.field_occlusion)
-        } else {
-            ("IrradianceIntegrate", pipes.field_integrate)
-        };
-        let pc = Push {
-            work: self.jobs.address,
-            data: self.data.address,
-            feedback: feedback.device_address,
-            ..Push::zeroed()
-        };
-        let cmd = DispatchSize::indirect(self.jobs.id).command(kernel, &pc, false);
-        rdg.add_system(
-            name,
-            RdgQueue::AsyncCompute,
-            Vec::new(),
-            buffers,
-            cmd,
-            false,
-        );
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy)]
-enum AsyncStage {
-    Begin,
-    Mark,
-    Rank,
-    Budget,
-    Compact,
-    Guide,
-    Tiles,
-    Filter,
-}
-
-struct AsyncStageInput<const IRRADIANCE: bool> {
-    stage: AsyncStage,
-    resources: Resources<IRRADIANCE>,
-    pipes: ProbePipelines,
-    pc: Push,
-    seeds: Option<ScreenProbeSeeds>,
-    brdf: Option<ScreenBrdf>,
-}
-
-fn record_async_stage<const IRRADIANCE: bool>(
-    env: &RenderContext,
-    rdg: &mut GpuSystemGraph,
-    bb: &mut RenderBlackboard,
-    input: AsyncStageInput<IRRADIANCE>,
-) {
-    use AsyncStage::*;
-    use Buffer::{
-        ComputeStorageRead as Read, ComputeStorageReadWrite as Both, ComputeStorageWrite as Write,
-    };
-    let AsyncStageInput {
-        stage,
-        resources:
-            Resources {
-                data,
-                work,
-                tiles,
-                scratch,
-            },
-        pipes,
-        pc,
-        seeds,
-        brdf,
-    } = input;
-    let f = env.frame_buffers();
-    let t = &env.gpu_scene.viewport.targets;
-    let mut images = Vec::new();
-    let access = match stage {
-        Begin => Write,
-        Filter => Read,
-        Guide if IRRADIANCE => Read,
-        _ => Both,
-    };
-    let mut buffers = vec![
-        (rdg.track_buffer(f.camera_buf.handle), Read),
-        (work.id, access),
-    ];
-    let relocates = IRRADIANCE && matches!(stage, Guide);
-    if relocates || matches!(stage, Begin | Rank | Compact | Filter) {
-        buffers.push((data.id, Both));
-    } else if matches!(stage, Budget) {
-        buffers.push((data.id, Read));
-    }
-    if relocates || matches!(stage, Rank | Compact) {
-        buffers.push((
-            rdg.track_buffer(f.feedback_buf.handle),
-            Buffer::ComputeAtomicOverlap,
-        ));
-    }
-    let slots = Groups([Resources::<IRRADIANCE>::VOLUME.cells.div_ceil(128), 1, 1]);
-    let probes = DispatchSize::indirect(work.id);
-    let (name, pipeline, size) = match stage {
-        Begin => {
-            buffers.push((tiles.id, Write));
-            (
-                pick::<IRRADIANCE>("RadianceBegin", "IrradianceBegin"),
-                pipes.begin,
-                slots,
-            )
-        }
-        Mark | Guide => {
-            if let Some(s) = seeds {
-                buffers.push((s.samples.id, Read));
-            } else {
-                buffers.push((rdg.track_buffer(t.vis64_buf.handle), Read));
-                images.push(Image::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead));
-            }
-            let size = Groups(dispatch_64(pc.probe_count));
-            if relocates {
-                ("IrradianceRelocate", pipes.guide, probes)
-            } else if matches!(stage, Guide) {
-                if let Some(b) = brdf {
-                    buffers.push((b.0.id, Read));
-                }
-                ("RadianceScatterBrdf", pipes.guide, size)
-            } else {
-                (
-                    pick::<IRRADIANCE>("RadianceMark", "IrradianceMark"),
-                    pipes.mark,
-                    size,
-                )
-            }
-        }
-        Rank => {
-            buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
-            (
-                pick::<IRRADIANCE>("RadianceRank", "IrradianceRank"),
-                pipes.rank,
-                slots,
-            )
-        }
-        Budget => (
-            pick::<IRRADIANCE>("RadianceBudget", "IrradianceBudget"),
-            pipes.budget,
-            Groups([1; 3]),
-        ),
-        Compact => (
-            pick::<IRRADIANCE>("RadianceCompact", "IrradianceCompact"),
-            pipes.compact,
-            slots,
-        ),
-        Tiles => {
-            buffers.push((tiles.id, Both));
-            (
-                pick::<IRRADIANCE>("RadianceBuildTiles", "IrradianceBuildTiles"),
-                pipes.tiles,
-                Groups(dispatch_64(RC_MAX_UPDATES)),
-            )
-        }
-        Filter => {
-            buffers.push((scratch.id, Read));
-            buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
-            rdg.mark_external_buffer_output(data.id);
-            if IRRADIANCE {
-                bb.insert_slot::<FieldAtlas>(FieldAtlas { data, jobs: work });
-            } else {
-                bb.insert_slot::<DirectionalCache>(DirectionalCache(data));
-            }
-            (
-                pick::<IRRADIANCE>("RadianceFilter", "IrradianceFilter"),
-                pipes.filter,
-                probes,
-            )
-        }
-    };
-    let cmd = size.command(pipeline, &pc, false);
-    rdg.add_system(name, RdgQueue::AsyncCompute, images, buffers, cmd, false);
 }
 
 impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
@@ -591,19 +401,15 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             Tiles => AsyncStage::Tiles,
             Filter => AsyncStage::Filter,
         };
-        record_async_stage(
-            env,
-            rdg,
-            bb,
-            AsyncStageInput {
-                stage,
-                resources: res,
-                pipes,
-                pc,
-                seeds,
-                brdf,
-            },
-        );
+        AsyncStageInput {
+            stage,
+            resources: res,
+            pipes,
+            pc,
+            seeds,
+            brdf,
+        }
+        .record(env, rdg, bb);
         Ok(())
     }
 }

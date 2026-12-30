@@ -61,14 +61,16 @@ impl SvtPhysicalPool {
         let capacity = tiles_per_row * tiles_per_row;
         let atlas = GpuImage::new_2d(
             Arc::clone(device),
-            MemoryClass::TexturePool,
-            name,
-            dim,
-            dim,
-            vk_format,
-            ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
-            ImageAspect::COLOR,
-            1,
+            engine_rhi::RhiImageDesc {
+                name,
+                width: dim,
+                height: dim,
+                format: vk_format,
+                usage: ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
+                aspect: ImageAspect::COLOR,
+                mip_levels: 1,
+                memory_class: MemoryClass::TexturePool as u8,
+            },
         )?;
         let atlas_slot =
             bindless.register_sampled_image(atlas.view, ImageLayout::ShaderReadOnlyOptimal);
@@ -311,14 +313,16 @@ pub(super) fn init_pools_and_placeholders(
         stage.write_mapped(i * 16, &rgba)?;
         imgs.push(GpuImage::new_2d(
             Arc::clone(device),
-            MemoryClass::Texture,
-            name,
-            1,
-            1,
-            Format::R8G8B8A8Unorm,
-            ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
-            ImageAspect::COLOR,
-            1,
+            engine_rhi::RhiImageDesc {
+                name,
+                width: 1,
+                height: 1,
+                format: Format::R8G8B8A8Unorm,
+                usage: ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
+                aspect: ImageAspect::COLOR,
+                mip_levels: 1,
+                memory_class: MemoryClass::Texture as u8,
+            },
         )?);
     }
     device.immediate_submit(|enc| {
@@ -329,24 +333,32 @@ pub(super) fn init_pools_and_placeholders(
             pre_barriers.push(ImageBarrierDesc::full_range(
                 p.atlas.handle,
                 ImageAspect::COLOR,
-                StageFlags::TOP_OF_PIPE,
-                AccessFlags::NONE,
-                StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
-                AccessFlags::SHADER_SAMPLED_READ,
-                ImageLayout::Undefined,
-                ImageLayout::ShaderReadOnlyOptimal,
+                (
+                    StageFlags::TOP_OF_PIPE,
+                    AccessFlags::NONE,
+                    ImageLayout::Undefined,
+                ),
+                (
+                    StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
+                    AccessFlags::SHADER_SAMPLED_READ,
+                    ImageLayout::ShaderReadOnlyOptimal,
+                ),
             ));
         }
         for img in &imgs {
             pre_barriers.push(ImageBarrierDesc::full_range(
                 img.handle,
                 ImageAspect::COLOR,
-                StageFlags::TOP_OF_PIPE,
-                AccessFlags::NONE,
-                StageFlags::COPY,
-                AccessFlags::TRANSFER_WRITE,
-                ImageLayout::Undefined,
-                ImageLayout::TransferDstOptimal,
+                (
+                    StageFlags::TOP_OF_PIPE,
+                    AccessFlags::NONE,
+                    ImageLayout::Undefined,
+                ),
+                (
+                    StageFlags::COPY,
+                    AccessFlags::TRANSFER_WRITE,
+                    ImageLayout::TransferDstOptimal,
+                ),
             ));
         }
         enc.pipeline_barrier(&BarrierPlan {
@@ -367,12 +379,16 @@ pub(super) fn init_pools_and_placeholders(
                 ImageBarrierDesc::full_range(
                     img.handle,
                     ImageAspect::COLOR,
-                    StageFlags::COPY,
-                    AccessFlags::TRANSFER_WRITE,
-                    StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
-                    AccessFlags::SHADER_SAMPLED_READ,
-                    ImageLayout::TransferDstOptimal,
-                    ImageLayout::ShaderReadOnlyOptimal,
+                    (
+                        StageFlags::COPY,
+                        AccessFlags::TRANSFER_WRITE,
+                        ImageLayout::TransferDstOptimal,
+                    ),
+                    (
+                        StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
+                        AccessFlags::SHADER_SAMPLED_READ,
+                        ImageLayout::ShaderReadOnlyOptimal,
+                    ),
                 )
             })
             .collect();

@@ -25,6 +25,7 @@ use types::{
     RibbonTrailParams, SpriteEmitterState, VfxEmitterState, VfxSystemInstance,
 };
 
+pub use ribbons::VfxRibbonSample;
 pub use types::{
     VfxAttachedRibbon, VfxBurstEvent, VfxDataChannel, VfxInstanceHandle, VfxLightningEvent,
     VfxRibbonStyle,

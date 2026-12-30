@@ -51,13 +51,7 @@ fn select_trace_variant(
     no_vm: PipelineHandle,
     full: PipelineHandle,
 ) -> PipelineHandle {
-    if rays.opaque_geometry() {
-        fixed
-    } else if !rays.has_interpreted_cutout() {
-        no_vm
-    } else {
-        full
-    }
+    rays.select_traversal_pipeline(fixed, no_vm, full)
 }
 
 fn select_shade_variant(
@@ -66,13 +60,7 @@ fn select_shade_variant(
     no_vm: PipelineHandle,
     full: PipelineHandle,
 ) -> PipelineHandle {
-    if rays.fixed_opaque_surfaces() && !rays.has_interpreted_materials() {
-        fixed
-    } else if !rays.has_interpreted_materials() {
-        no_vm
-    } else {
-        full
-    }
+    rays.select_shade_pipeline(fixed, no_vm, full)
 }
 
 impl ReflectionsPipelines {

@@ -38,14 +38,16 @@ impl RvtScratchTargets {
         let make = |name, format, usage, aspect| {
             GpuImage::new_2d(
                 Arc::clone(device),
-                MemoryClass::Target,
-                name,
-                width,
-                height_px,
-                format,
-                usage,
-                aspect,
-                1,
+                engine_rhi::RhiImageDesc {
+                    name,
+                    width,
+                    height: height_px,
+                    format,
+                    usage,
+                    aspect,
+                    mip_levels: 1,
+                    memory_class: MemoryClass::Target as u8,
+                },
             )
         };
         let mrt = ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED;
@@ -146,24 +148,30 @@ impl RvtGpuVolume {
         let mut make_atlas = |label: &str, format: Format| -> Result<GpuImage> {
             let img = GpuImage::new_2d(
                 Arc::clone(device),
-                MemoryClass::TexturePool,
-                label,
-                dim,
-                dim,
-                format,
-                ImageUsage::SAMPLED | ImageUsage::STORAGE,
-                ImageAspect::COLOR,
-                1,
+                engine_rhi::RhiImageDesc {
+                    name: label,
+                    width: dim,
+                    height: dim,
+                    format,
+                    usage: ImageUsage::SAMPLED | ImageUsage::STORAGE,
+                    aspect: ImageAspect::COLOR,
+                    mip_levels: 1,
+                    memory_class: MemoryClass::TexturePool as u8,
+                },
             )?;
             init_barriers.push(ImageBarrierDesc::full_range(
                 img.handle,
                 ImageAspect::COLOR,
-                StageFlags::TOP_OF_PIPE,
-                AccessFlags::NONE,
-                StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
-                AccessFlags::SHADER_SAMPLED_READ,
-                ImageLayout::Undefined,
-                ImageLayout::ShaderReadOnlyOptimal,
+                (
+                    StageFlags::TOP_OF_PIPE,
+                    AccessFlags::NONE,
+                    ImageLayout::Undefined,
+                ),
+                (
+                    StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
+                    AccessFlags::SHADER_SAMPLED_READ,
+                    ImageLayout::ShaderReadOnlyOptimal,
+                ),
             ));
             Ok(img)
         };

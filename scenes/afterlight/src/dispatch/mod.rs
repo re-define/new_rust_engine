@@ -252,6 +252,123 @@ fn register_outfits(
     })
 }
 
+struct CrowdSpawnCtx<'a> {
+    model: &'a library::Model,
+    rig_id: AssetId,
+    bank: &'a MotionBank,
+    paths: &'a [Route],
+    hero_legs: &'a [SidewalkLeg],
+    city_legs: &'a [SidewalkLeg],
+    outfit_materials: &'a [Option<AssetId>; PED_OUTFIT_ALBEDOS.len()],
+    board: &'a Arc<TrafficBoard>,
+    draw: DrawDistance,
+}
+
+fn spawn_pedestrian(
+    builder: &mut SceneBuilder,
+    ctx: &CrowdSpawnCtx<'_>,
+    i: usize,
+    script: Option<review::Review>,
+    info: &mut Inventory,
+) -> Result<()> {
+    let phase = (0.28 + i as f64 * 0.61803398875).fract();
+    let seed = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul((i as u64) + 17);
+
+    let (home, yaw, mode) = if let Some(ref recording) = script {
+        let route = ctx
+            .paths
+            .first()
+            .context("Pico review requires an authored walk")?;
+        promenade(route, recording.start)
+    } else if i.is_multiple_of(4) && !ctx.paths.is_empty() {
+        promenade(&ctx.paths[(i / 4) % ctx.paths.len()], 0.12 + 0.76 * phase)
+    } else {
+        sidewalk_start(i, phase, ctx.hero_legs, ctx.city_legs)
+    };
+
+    let outfit_mat = if script.is_some() {
+        ctx.outfit_materials[0]
+    } else {
+        ctx.outfit_materials[i % ctx.outfit_materials.len()]
+    };
+    let scale = if script.is_some() {
+        Vec3::ONE
+    } else {
+        Vec3::splat(0.94 + 0.12 * phase as f32)
+    };
+
+    let mut owner = None;
+    for part in &ctx.model.parts {
+        let material = if part.paintable {
+            outfit_mat.unwrap_or(part.material)
+        } else {
+            part.material
+        };
+        let row = EntitySpawnDesc {
+            name: format!("Pico {i:03}"),
+            world_position: home,
+            rotation: yaw,
+            scale,
+            mesh: part.mesh,
+            material,
+            skeleton: ctx.rig_id,
+            tags: part.tags | T::MOVABLE,
+            bounds_radius: 1.72,
+            tint: [1.0; 4],
+            ..Default::default()
+        };
+        info.record(&row, part.triangles);
+        let world = builder.world();
+        let id = world.spawn(row)?;
+        world.insert_component(id, ctx.draw);
+        if let Some(parent) = owner {
+            world.insert_bundle(
+                id,
+                (
+                    AgentPart(parent),
+                    SkinComponent {
+                        pose_source: parent,
+                    },
+                ),
+            );
+        } else {
+            owner = Some(id);
+        }
+    }
+    let entity = owner.context("empty Pico mesh")?;
+    let mut mover = MoverComponent::new(entity, home, yaw);
+    mover.capsule_radius = 0.34;
+    mover.capsule_half_height = 0.45;
+    mover.max_step_height = 0.28;
+
+    let is_jogger = i % 9 == 4 && script.is_none();
+    let walk_speed = 0.96 + 0.48 * phase as f32;
+    let hurry_speed = 2.35 + 0.65 * phase as f32;
+
+    let mut agent = NpcAgent {
+        entity,
+        mover,
+        mesh_root_rot: Quat::IDENTITY,
+        uaf: UafInstance::new(entity, ctx.bank.bone_names.len(), phase as f32, false),
+        warp_targets: Vec::new(),
+        behavior: Box::new(UrbanPedestrian {
+            board: Arc::clone(ctx.board),
+            mode,
+            walk_speed,
+            hurry_speed,
+            is_jogger,
+            rng_state: seed,
+            last_progress_pos: home,
+            stuck_s: 0.0,
+        }),
+    };
+    if let Some(review) = script {
+        review.install(&mut agent, ctx.bank, yaw * Vec3::Z)?;
+    }
+    builder.add_agent(agent);
+    Ok(())
+}
+
 /// Spawn `count` complex UAF-animated urban pedestrians across Port Meridian's sidewalks,
 /// storefronts, and signal-controlled crosswalks, plus the `AfterlightCrowdGrid` ECS system.
 pub(super) fn install(
@@ -283,109 +400,24 @@ pub(super) fn install(
     builder.set_locomotion_for_skeleton(rig, bank.clone(), TraitStack::default());
 
     install_city_ground(builder, paths, count)?;
-
     install_crowd_grid(builder, Arc::clone(&board));
 
     let (hero_legs, city_legs) = sidewalk_legs();
-
     let outfit_materials = register_outfits(&assets, model);
     let mut review = review::Review::load(root)?;
+    let spawn_ctx = CrowdSpawnCtx {
+        model,
+        rig_id: rig.id,
+        bank: &bank,
+        paths,
+        hero_legs: &hero_legs,
+        city_legs: &city_legs,
+        outfit_materials: &outfit_materials,
+        board: &board,
+        draw,
+    };
     for i in 0..count {
-        let phase = (0.28 + i as f64 * 0.61803398875).fract();
-        let script = review.take();
-        let seed = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul((i as u64) + 17);
-
-        let (home, yaw, mode) = if let Some(ref recording) = script {
-            let route = paths
-                .first()
-                .context("Pico review requires an authored walk")?;
-            promenade(route, recording.start)
-        } else if i.is_multiple_of(4) && !paths.is_empty() {
-            promenade(&paths[(i / 4) % paths.len()], 0.12 + 0.76 * phase)
-        } else {
-            sidewalk_start(i, phase, &hero_legs, &city_legs)
-        };
-
-        let outfit_mat = if script.is_some() {
-            outfit_materials[0]
-        } else {
-            outfit_materials[i % outfit_materials.len()]
-        };
-        let scale = if script.is_some() {
-            Vec3::ONE
-        } else {
-            Vec3::splat(0.94 + 0.12 * phase as f32)
-        };
-
-        let mut owner = None;
-        for part in &model.parts {
-            let material = if part.paintable {
-                outfit_mat.unwrap_or(part.material)
-            } else {
-                part.material
-            };
-            let row = EntitySpawnDesc {
-                name: format!("Pico {i:03}"),
-                world_position: home,
-                rotation: yaw,
-                scale,
-                mesh: part.mesh,
-                material,
-                skeleton: rig.id,
-                tags: part.tags | T::MOVABLE,
-                bounds_radius: 1.72,
-                tint: [1.0; 4],
-                ..Default::default()
-            };
-            info.record(&row, part.triangles);
-            let world = builder.world();
-            let id = world.spawn(row)?;
-            world.insert_component(id, draw);
-            if let Some(parent) = owner {
-                world.insert_bundle(
-                    id,
-                    (
-                        AgentPart(parent),
-                        SkinComponent {
-                            pose_source: parent,
-                        },
-                    ),
-                );
-            } else {
-                owner = Some(id);
-            }
-        }
-        let entity = owner.context("empty Pico mesh")?;
-        let mut mover = MoverComponent::new(entity, home, yaw);
-        mover.capsule_radius = 0.34;
-        mover.capsule_half_height = 0.45;
-        mover.max_step_height = 0.28;
-
-        let is_jogger = i % 9 == 4 && script.is_none();
-        let walk_speed = 0.96 + 0.48 * phase as f32;
-        let hurry_speed = 2.35 + 0.65 * phase as f32;
-
-        let mut agent = NpcAgent {
-            entity,
-            mover,
-            mesh_root_rot: Quat::IDENTITY,
-            uaf: UafInstance::new(entity, bank.bone_names.len(), phase as f32, false),
-            warp_targets: Vec::new(),
-            behavior: Box::new(UrbanPedestrian {
-                board: Arc::clone(&board),
-                mode,
-                walk_speed,
-                hurry_speed,
-                is_jogger,
-                rng_state: seed,
-                last_progress_pos: home,
-                stuck_s: 0.0,
-            }),
-        };
-        if let Some(review) = script {
-            review.install(&mut agent, &bank, yaw * Vec3::Z)?;
-        }
-        builder.add_agent(agent);
+        spawn_pedestrian(builder, &spawn_ctx, i, review.take(), info)?;
     }
 
     install_dynamic_props(builder, library, paths, count.min(paths.len()), draw, info)?;

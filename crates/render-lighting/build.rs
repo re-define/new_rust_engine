@@ -403,8 +403,6 @@ fn main() {
             .define("RAY_NO_SHADOW_RAY", "1")
             .define("PROBE_FAST_MATERIAL", "1"),
         ShaderTarget::cs_entry("gi_shade_rt", "lighting/gi/gi_shade_hits", "cs_shade"),
-        ShaderTarget::cs_entry("gi_fixed_shade_rt", "lighting/gi/gi_shade_hits", "cs_shade")
-            .define("FIXED_OPAQUE_SURFACES", "1"),
     ];
     compile_crate_shaders(&targets);
 }

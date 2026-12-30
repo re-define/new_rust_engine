@@ -62,7 +62,6 @@ pub struct RvtScheduledBake {
     pub color_storage_slot: u32,
     pub normal_storage_slot: u32,
     pub height_storage_slot: u32,
-    pub stamps_bda: u64,
     pub stamp_count: u32,
 }
 
@@ -450,7 +449,6 @@ impl RvtGpuRuntime {
                     color_storage_slot: vol.color_storage_slot,
                     normal_storage_slot: vol.normal_storage_slot,
                     height_storage_slot: vol.height_storage_slot,
-                    stamps_bda,
                     stamp_count: if tile_has_stamp { active_stamps } else { 0 },
                 });
             }

@@ -215,7 +215,8 @@ impl Geometry<'_> {
         // merging hoists cluster/brick input barriers ahead of the indexed pass and fuses both into
         // a single dynamic rendering scope on the GPU.
         if !indexed_cmds.is_empty() || dag_cmd.is_none() {
-            let mut accesses = base_accesses.to_vec();
+            let mut accesses = Vec::with_capacity(if indexed_cmds.is_empty() { 3 } else { 12 });
+            accesses.extend(base_accesses);
             let mut images = vec![depth_image];
             if !indexed_cmds.is_empty() {
                 accesses.extend([
@@ -289,14 +290,15 @@ impl Geometry<'_> {
             pass_bit: phase.bit(),
         };
         let mut images = Vec::new();
-        let mut buffers = vec![
+        let mut buffers = Vec::with_capacity(if bricks { 6 } else { 12 });
+        buffers.extend([
             self.compute_read(&fb.camera_buf),
             self.compute_read(&scene.world.instances_gpu_buf),
             self.compute_read(&fb.skins_gpu_buf),
             self.compute_read(jobs),
             self.access(&fb.cluster_args_buf, args),
             self.access(&scene.viewport.targets.vis64_buf, ComputeAtomicOverlap),
-        ];
+        ]);
         if !bricks {
             buffers.push(self.compute_read(&scene.world.material_table_buf));
             // The foliage deformation path samples RVT even when shading uses no texture.

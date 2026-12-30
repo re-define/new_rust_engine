@@ -70,6 +70,8 @@ pub struct ExtractionCache {
     previous_models: FrameColumn<(DVec3, glam::Mat3)>,
     affected: HashSet<BlockId>,
     retained_lights: HashMap<EntityId, (u32, f32)>,
+    light_directional: Vec<lights::DirectionalLightEntry>,
+    light_local: Vec<lights::LocalLightEntry>,
     fast_geo_world: u64,
     fast_geo_cursor: engine_world::MessageCursor<engine_world::FastGeoDelta>,
     fast_geo_asset_revision: u64,

@@ -26,10 +26,10 @@ const SPLIT_NAMES_P2: [&str; tess::MAX_PATCH_SPLIT_LEVELS as usize] = [
 impl Geometry<'_> {
     // All three stages consume the same two lookup buffers. Raster stages additionally
     // sample the material VT/SVT tables and current frame's RVT atlases.
-    fn tess_inputs(&mut self) -> Vec<(RdgBufferId, RdgBufferUsage)> {
+    fn tess_inputs(&mut self, extra_cap: usize) -> Vec<(RdgBufferId, RdgBufferUsage)> {
         let (fb, scene) = (self.fb, self.scene);
         let table = &scene.shared.tess_table;
-        let mut buffers = Vec::with_capacity(13);
+        let mut buffers = Vec::with_capacity(5 + extra_cap);
         buffers.extend([
             self.compute_read(&fb.camera_buf),
             self.compute_read(&scene.world.instances_gpu_buf),
@@ -126,7 +126,7 @@ impl Geometry<'_> {
             _pad0: 0,
         };
 
-        let mut buffers = self.tess_inputs();
+        let mut buffers = self.tess_inputs(11);
         buffers.extend([
             self.compute_read(lists.soft_triangles),
             (split_queue.id, ComputeStorageReadWrite),
@@ -189,7 +189,7 @@ impl Geometry<'_> {
             [(&fb.cluster_args_buf, ComputeStorageReadWrite)],
         );
 
-        let mut buffers = self.tess_inputs();
+        let mut buffers = self.tess_inputs(8);
         buffers.extend([
             self.compute_read(&scene.world.material_table_buf),
             self.compute_read(&fb.cluster_soft_tri_pass1_buf),
@@ -250,7 +250,7 @@ impl Geometry<'_> {
             max_visible_patches,
         };
 
-        let mut buffers = self.tess_inputs();
+        let mut buffers = self.tess_inputs(13);
         buffers.extend([
             self.compute_read(&fb.cluster_soft_tri_pass1_buf),
             (split_queue.id, ComputeStorageRead),

@@ -1,5 +1,7 @@
-//! Reconstruct the two demodulated lobes, then add them to the exact
-//! terms. Only the pre-spatial signal is eligible for reprojection.
+//! Direct-lighting filters: demodulated temporal/spatial lobe reconstruction
+//! and cross-tile visibility guide hashing. Only the pre-spatial signal is
+//! eligible for reprojection.
+use super::{LightProposals, has_local_lights};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -160,6 +162,67 @@ impl RenderSystem for DirectFilter {
             GpuCommand::compute(pipeline, &pc, groups),
             false,
         );
+        Ok(())
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FilterLightVisibilityPush {
+    camera: u64,
+    votes: u64,
+    history: u64,
+}
+engine_render_core::assert_push_abi!(FilterLightVisibilityPush =>
+    crate::pipelines::shaders::FILTER_LIGHT_VISIBILITY_COMP_PUSH_BYTES,
+);
+
+/// Publish the cross-tile union for the next frame. No shading stage
+/// reads this frame's hash or treats a previous shadow as a ray result.
+pub(crate) struct FilterLightVisibility;
+impl RenderSystem for FilterLightVisibility {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
+        env.config.options.direct.sampled()
+    }
+    fn record(
+        &self,
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        bb: &mut RenderBlackboard,
+    ) -> Result<()> {
+        let LightProposals {
+            votes: raw,
+            hashes: history,
+            ..
+        } = *bb.require_slot::<LightProposals>()?;
+        let t = &env.gpu_scene.viewport.targets;
+        let fb = env.frame_buffers();
+        let camera = rdg.track_buffer(fb.camera_buf.handle);
+        let has_local = has_local_lights(env);
+        let pc = FilterLightVisibilityPush {
+            camera: fb.camera_buf.device_address,
+            votes: if has_local { raw.address } else { 0 },
+            history: history.current.address,
+        };
+        let pipes = crate::pipelines::DirectPipelines::get(env)?;
+        let groups = if has_local {
+            [t.width.div_ceil(64), t.height.div_ceil(64), 1]
+        } else {
+            [1, 1, 1]
+        };
+        rdg.add_system(
+            "FilterLightVisibility",
+            RdgQueue::AsyncCompute,
+            vec![],
+            vec![
+                (camera, Buffer::ComputeStorageRead),
+                (raw.id, Buffer::ComputeStorageRead),
+                (history.current.id, Buffer::ComputeStorageWrite),
+            ],
+            GpuCommand::compute(pipes.filter_light_visibility, &pc, groups),
+            false,
+        );
+        rdg.mark_external_buffer_output(history.current.id);
         Ok(())
     }
 }

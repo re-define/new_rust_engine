@@ -118,7 +118,7 @@ impl StudioView {
     }
 
     pub(super) fn render_project_card(proj: &SceneProjectSnapshot, cx: &Context<Self>) -> Div {
-        let dir_label = proj.active_directory.to_string_lossy().replace('\\', "/");
+        let dir_label = widgets::display_path(&proj.active_directory);
 
         let mut card = widgets::card(0x0f151f, 6.0)
             .flex()
@@ -154,7 +154,7 @@ impl StudioView {
             let roots_str = proj
                 .asset_roots
                 .iter()
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .map(|r| widgets::display_path(r))
                 .collect::<Vec<_>>()
                 .join(", ");
             card = card.child(
