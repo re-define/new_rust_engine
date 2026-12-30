@@ -2,8 +2,8 @@
 //! and skin-matrix palette generation.
 
 use super::CompactPose;
-use crate::SkeletonBankBinding;
 use crate::motion_bank::lod::JointPlan;
+use crate::{SkeletonBankBinding, nlerp_shortest};
 use engine_assets::SkeletonAsset;
 use glam::{Mat4, Quat, Vec3};
 
@@ -27,20 +27,6 @@ pub fn bake_skin_matrices_bound(
         .filter(|_| n == skeleton.joint_names.len());
     forward_kinematics(skeleton, binding, pose, model, lod);
     skin_palette(skeleton, model, out, lod);
-}
-
-/// Shortest-arc normalized linear interpolation between two unit quaternions (`nlerp`).
-/// Aligns hemisphere (`dot < 0`) and normalizes so `Mat4::from_scale_rotation_translation`
-/// never receives a shrunken non-unit quaternion on throttled interpolation frames.
-#[inline]
-fn nlerp_shortest(a: Quat, b: Quat, alpha: f32) -> Quat {
-    let target = if a.dot(b) < 0.0 { -b } else { b };
-    let q = a.lerp(target, alpha);
-    if q.length_squared() > 1e-12 {
-        q.normalize()
-    } else {
-        a.normalize()
-    }
 }
 
 #[inline]

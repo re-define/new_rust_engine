@@ -59,6 +59,28 @@ struct Solver<'a> {
     max_err_sq: f64,
 }
 
+fn index_local_triangles(group_tris: &[[u32; 3]]) -> (Vec<u32>, Vec<[usize; 3]>) {
+    let mut g2l: HashMap<u32, usize> = HashMap::with_capacity(group_tris.len());
+    let mut l2g: Vec<u32> = Vec::with_capacity(group_tris.len());
+    let mut local_tris: Vec<[usize; 3]> = Vec::with_capacity(group_tris.len());
+    for &t in group_tris {
+        let mut lt = [0usize; 3];
+        for k in 0..3 {
+            let g = t[k];
+            let l = *g2l.entry(g).or_insert_with(|| {
+                let idx = l2g.len();
+                l2g.push(g);
+                idx
+            });
+            lt[k] = l;
+        }
+        if lt[0] != lt[1] && lt[1] != lt[2] && lt[2] != lt[0] {
+            local_tris.push(lt);
+        }
+    }
+    (l2g, local_tris)
+}
+
 impl<'a> Solver<'a> {
     fn build(
         metric: Metric<'a>,
@@ -67,24 +89,7 @@ impl<'a> Solver<'a> {
         max_displacement: Option<f32>,
         movable: bool,
     ) -> (Self, BinaryHeap<CollapseCandidate>) {
-        let mut g2l: HashMap<u32, usize> = HashMap::with_capacity(group_tris.len());
-        let mut l2g: Vec<u32> = Vec::with_capacity(group_tris.len());
-        let mut local_tris: Vec<[usize; 3]> = Vec::with_capacity(group_tris.len());
-        for &t in group_tris {
-            let mut lt = [0usize; 3];
-            for k in 0..3 {
-                let g = t[k];
-                let l = *g2l.entry(g).or_insert_with(|| {
-                    let idx = l2g.len();
-                    l2g.push(g);
-                    idx
-                });
-                lt[k] = l;
-            }
-            if lt[0] != lt[1] && lt[1] != lt[2] && lt[2] != lt[0] {
-                local_tris.push(lt);
-            }
-        }
+        let (l2g, local_tris) = index_local_triangles(group_tris);
 
         let priority = metric.surface.map_or(0., crate::BakeSurface::sensitivity);
         let vertices: Vec<Vertex> = l2g.iter().map(|&g| metric.vertex(g as usize)).collect();

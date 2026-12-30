@@ -55,10 +55,6 @@ impl RowMask {
     pub fn any(&self) -> bool {
         self.0.iter().any(|&w| w != 0)
     }
-    #[inline]
-    pub fn word(&self, idx: usize) -> u64 {
-        self.0[idx]
-    }
     pub fn truncate(&mut self, len: usize) {
         let full_words = len / 64;
         let rem = len % 64;
@@ -79,21 +75,31 @@ impl RowMask {
         self.0[..len / 64].iter().all(|&w| w == u64::MAX)
             && (len.is_multiple_of(64) || self.0[len / 64].trailing_ones() as usize >= len % 64)
     }
-    pub fn indices(&self, len: usize, all: bool) -> impl Iterator<Item = usize> {
-        self.0[..len.div_ceil(64)]
-            .iter()
-            .enumerate()
-            .flat_map(move |(i, &word)| {
-                let mut bits = if all { u64::MAX } else { word };
-                std::iter::from_fn(move || {
-                    if bits == 0 {
-                        return None;
-                    }
-                    let row = 64 * i + bits.trailing_zeros() as usize;
+    pub fn indices(self, len: usize, all: bool) -> impl Iterator<Item = usize> {
+        let words = len.div_ceil(64);
+        let mut word_idx = 0usize;
+        let mut bits = if words > 0 {
+            if all { u64::MAX } else { self.0[0] }
+        } else {
+            0
+        };
+        std::iter::from_fn(move || {
+            loop {
+                if bits != 0 {
+                    let row = 64 * word_idx + bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    (row < len).then_some(row)
-                })
-            })
+                    if row < len {
+                        return Some(row);
+                    }
+                    bits = 0;
+                }
+                word_idx += 1;
+                if word_idx >= words {
+                    return None;
+                }
+                bits = if all { u64::MAX } else { self.0[word_idx] };
+            }
+        })
     }
 }
 

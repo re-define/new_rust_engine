@@ -1,8 +1,74 @@
 //! Main per-frame 3-state streaming loop, row publishing, slow-streaming guard, and HLOD handoff.
 
 use super::*;
+use crate::streaming::StreamView;
 
 impl World {
+    /// Synchronous for initial placement, deterministic captures and explicit teleports.
+    pub fn update_streaming(&mut self, position: DVec3) -> Result<StreamingStats> {
+        self.stream_sync(StreamSources::camera(position))
+    }
+
+    pub fn stream_sync(&mut self, sources: StreamSources) -> Result<StreamingStats> {
+        self.stream_sync_view(sources, StreamView::default(), None)
+    }
+
+    /// Finish all reads and transitions now. Only `None` signals a camera cut.
+    pub fn stream_sync_view(
+        &mut self,
+        sources: StreamSources,
+        view: StreamView,
+        dt: Option<f32>,
+    ) -> Result<StreamingStats> {
+        self.stream(sources, None, view, dt, &[])
+    }
+
+    pub fn stream_frame(&mut self, sources: StreamSources) -> Result<StreamingStats> {
+        self.stream(
+            sources,
+            Some(self.partition.stream_queue.frame),
+            StreamView::default(),
+            None,
+            &[],
+        )
+    }
+
+    /// `dt` is elapsed view time in seconds. `None` signals a camera cut (clears retention immediately).
+    pub fn stream_frame_view(
+        &mut self,
+        sources: StreamSources,
+        view: StreamView,
+        frame_id: u64,
+        dt: Option<f32>,
+    ) -> Result<StreamingStats> {
+        self.stream(sources, Some(frame_id), view, dt, &[])
+    }
+
+    /// Stream concurrently across multiple camera viewports (split-screen, portals, PiP).
+    pub fn stream_multi_view(
+        &mut self,
+        views: &[(StreamSources, StreamView)],
+        budget_frame: Option<u64>,
+        dt: Option<f32>,
+    ) -> Result<StreamingStats> {
+        let Some(&(primary_src, primary_view)) = views.first() else {
+            return Ok(self.last_streaming_stats);
+        };
+        let extra_views: Vec<crate::StreamingSource> = views
+            .iter()
+            .skip(1)
+            .map(|&(src, _)| crate::StreamingSource {
+                position: src.view,
+                forward: (src.predicted - src.view).normalize_or_zero(),
+                priority: 16,
+                radius_override_m: 0.0,
+                sector_half_angle_rad: std::f32::consts::PI,
+                target_state: ChunkResidency::Activated,
+            })
+            .collect();
+        self.stream(primary_src, budget_frame, primary_view, dt, &extra_views)
+    }
+
     pub(super) fn publish_rows(
         &mut self,
         change: Transition,
@@ -10,17 +76,8 @@ impl World {
         stats: &mut StreamingStats,
     ) -> Result<()> {
         let Transition { coord, desired, .. } = change;
-        self.retire_blocks(coord, Retire::Authored);
         let fast_geo = rows.fast_geo.take();
-        {
-            let (_, chunk) = self.spatial.set_residency(coord, desired);
-            chunk.staged_fast_geo = fast_geo.clone();
-        }
-        if desired == ChunkResidency::Activated
-            && let Some(page) = fast_geo
-        {
-            self.mount_fast_geo_page(page);
-        }
+        self.begin_cell_publish(coord, desired, fast_geo);
         for (slot, mut d) in SourceRows::new(rows, self.persistence.chunk_delta(coord)) {
             if !self.prepare_row(coord, slot, &mut d) {
                 continue;
@@ -54,6 +111,26 @@ impl World {
         }
     }
 
+    fn sync_config_resource(&mut self) -> Result<u64> {
+        let config_tick = self
+            .resource_ticks::<StreamingConfig>()
+            .map_or(0, |t| t.changed);
+        if config_tick != self.partition.last_config_tick {
+            if let Some(&res_cfg) = self.resource::<StreamingConfig>() {
+                res_cfg.validate()?;
+                let cell_changed = (res_cfg.chunk_size_m - self.config.chunk_size_m).abs() > 1e-6
+                    || res_cfg.chunk_height_m != self.config.chunk_height_m;
+                self.config = res_cfg;
+                if cell_changed {
+                    self.partition
+                        .configure_cell_grid(res_cfg.chunk_size_m, res_cfg.chunk_height_m);
+                }
+            }
+            self.partition.last_config_tick = config_tick;
+        }
+        Ok(config_tick)
+    }
+
     pub(super) fn stream(
         &mut self,
         sources: StreamSources,
@@ -76,22 +153,7 @@ impl World {
         };
         self.partition.stream_queue.drain();
 
-        let config_tick = self
-            .resource_ticks::<StreamingConfig>()
-            .map_or(0, |t| t.changed);
-        if config_tick != self.partition.last_config_tick {
-            if let Some(&res_cfg) = self.resource::<StreamingConfig>() {
-                res_cfg.validate()?;
-                let cell_changed = (res_cfg.chunk_size_m - self.config.chunk_size_m).abs() > 1e-6
-                    || res_cfg.chunk_height_m != self.config.chunk_height_m;
-                self.config = res_cfg;
-                if cell_changed {
-                    self.partition
-                        .configure_cell_grid(res_cfg.chunk_size_m, res_cfg.chunk_height_m);
-                }
-            }
-            self.partition.last_config_tick = config_tick;
-        }
+        let config_tick = self.sync_config_resource()?;
         let origins_tick = self
             .resource_ticks::<SimulationOrigins>()
             .map_or(0, |t| t.changed);

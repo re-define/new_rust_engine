@@ -1,5 +1,8 @@
 use super::{Proxy, ProxyPartition, ProxySlot, QueryWorld};
-use crate::geometry::{local_to_world, na_to_quat, na_to_vec3, vec3_to_na, vec3_to_point};
+use crate::geometry::{
+    local_to_world, na_to_quat, na_to_vec3, resolve_surface_normal, try_world_to_local_vec3,
+    vec3_to_na, vec3_to_point,
+};
 use crate::{BodyKind, PhysicsSceneQuery, QueryFilter, SweepHit};
 use engine_core::EntityId;
 use glam::{DVec3, Vec3};
@@ -14,7 +17,7 @@ use rapier3d::parry::{
         intersection_test,
         visitors::BoundingVolumeIntersectionsVisitor,
     },
-    shape::{FeatureId, TypedSimdCompositeShape},
+    shape::TypedSimdCompositeShape,
 };
 use rapier3d::prelude::*;
 
@@ -208,43 +211,18 @@ impl PhysicsSceneQuery for QueryView<'_> {
             return None;
         }
         let p = &self.world.dynamics.proxies[loc.slot as usize];
-        let (before, after) = match p.samples {
-            Some(start) => {
-                debug_assert!(self.world.intermediate_steps > 0);
-                let step = substep
-                    .map(|s| s as usize)
-                    .or(self.step)
-                    .unwrap_or(self.world.intermediate_steps)
-                    .min(self.world.intermediate_steps);
-                let prev = if step == 0 {
-                    p.prev_pose
-                } else {
-                    self.world.samples[start + step - 1]
-                };
-                let cur = if step < self.world.intermediate_steps {
-                    self.world.samples[start + step]
-                } else {
-                    p.pose
-                };
-                (prev, cur)
-            }
-            None => (p.prev_pose, p.pose),
-        };
+        let (before, after) = p.step_poses(
+            &self.world.samples,
+            self.world.intermediate_steps,
+            substep.map(|s| s as usize).or(self.step),
+        );
         if before == after {
             return Some((DVec3::ZERO, 0.0));
         }
-        let local_d = (point - self.world.origin).as_vec3();
-        if !local_d.is_finite() {
-            return None;
-        }
-        let p_local = vec3_to_point(local_d);
+        let p_local = vec3_to_point(try_world_to_local_vec3(self.world.origin, point)?);
         let on_support = before.inverse_transform_point(&p_local);
         let p_after = after.transform_point(&on_support);
-        let delta = DVec3::new(
-            f64::from(p_after.x - p_local.x),
-            f64::from(p_after.y - p_local.y),
-            f64::from(p_after.z - p_local.z),
-        );
+        let delta = na_to_vec3(&(p_after - p_local)).as_dvec3();
         let dq = na_to_quat(&after.rotation) * na_to_quat(&before.rotation).inverse();
         let fwd = dq * Vec3::Z;
         let yaw_delta = fwd.x.atan2(fwd.z);
@@ -278,10 +256,7 @@ impl PhysicsSceneQuery for QueryView<'_> {
             resolved,
             max_dist,
             |parts, part_origin, limit| {
-                let o = (origin - part_origin).as_vec3();
-                if !o.is_finite() {
-                    return None;
-                }
+                let o = try_world_to_local_vec3(part_origin, origin)?;
                 let ray = Ray::new(vec3_to_point(o), vec3_to_na(dir));
                 let mut visitor =
                     RayCompositeShapeToiAndNormalBestFirstVisitor::new(parts, &ray, limit, true);
@@ -332,10 +307,9 @@ impl PhysicsSceneQuery for QueryView<'_> {
             if partition.proxies.is_empty() {
                 continue;
             }
-            let o = (origin - part_origin).as_vec3();
-            if !o.is_finite() {
+            let Some(o) = try_world_to_local_vec3(part_origin, origin) else {
                 continue;
-            }
+            };
             let pose = Isometry::translation(o.x, o.y, o.z);
             let bounds = ball.compute_aabb(&pose);
             let mut check = |&slot: &u32| {
@@ -405,10 +379,7 @@ impl PhysicsSceneQuery for QueryView<'_> {
             resolved,
             len,
             |parts, part_origin, limit| {
-                let o = (origin - part_origin).as_vec3();
-                if !o.is_finite() {
-                    return None;
-                }
+                let o = try_world_to_local_vec3(part_origin, origin)?;
                 let pose = Isometry::translation(o.x, o.y, o.z);
                 let opts = ShapeCastOptions {
                     max_time_of_impact: limit,
@@ -449,77 +420,4 @@ impl PhysicsSceneQuery for QueryView<'_> {
             started_penetrating,
         })
     }
-}
-
-/// Resolve the true geometric face normal on the impacted collider when a rounded capsule
-/// contacts a sharp cuboid, compound child, or triangle-mesh edge (avoiding radial hemisphere
-/// tilt on flat stair/curb treads).
-fn resolve_surface_normal(
-    shape: &dyn Shape,
-    pose: &Isometry<f32>,
-    witness1: Point<f32>,
-    fallback: Vec3,
-) -> Vec3 {
-    if let Some(compound) = shape.as_compound() {
-        let mut best: Option<(f32, &dyn Shape, Isometry<f32>)> = None;
-        for (sub_iso, sub_shape) in compound.shapes() {
-            let world_iso = pose * sub_iso;
-            let dist = sub_shape
-                .distance_to_point(&world_iso, &witness1, true)
-                .abs();
-            if best.is_none_or(|(d, _, _)| dist < d) {
-                best = Some((dist, sub_shape.as_ref(), world_iso));
-            }
-        }
-        if let Some((_, sub_shape, world_iso)) = best {
-            return resolve_surface_normal(sub_shape, &world_iso, witness1, fallback);
-        }
-    }
-    if let Some(trimesh) = shape.as_trimesh() {
-        let local = pose.inverse_transform_point(&witness1);
-        let (_, feat) = trimesh.project_local_point_and_get_feature(&local);
-        if let FeatureId::Face(face_id) = feat {
-            let tri_idx = face_id % (trimesh.num_triangles() as u32);
-            if let Some(n) = trimesh.triangle(tri_idx).normal() {
-                let rot = na_to_quat(&pose.rotation);
-                let world_face = (rot * na_to_vec3(&n)).normalize_or_zero();
-                if world_face.dot(fallback) > 0.0 {
-                    return world_face;
-                }
-            }
-        }
-    }
-    if let Some(cuboid) = shape.as_cuboid() {
-        let local = pose.inverse_transform_point(&witness1);
-        let he = cuboid.half_extents;
-        let rot = na_to_quat(&pose.rotation);
-        let local_n = rot.inverse() * fallback;
-        // Prefer the cuboid's top face normal when the witness lies on a tread top edge
-        // (`|y - hy| <= 1.5 cm`, tread width >= 8 cm so razor barriers don't read as treads).
-        if he.x >= 0.04
-            && he.z >= 0.04
-            && local_n.y > 0.08
-            && (local.y - he.y).abs() <= 0.015
-            && local.x.abs() <= he.x + 0.015
-            && local.z.abs() <= he.z + 0.015
-        {
-            return (rot * Vec3::Y).normalize_or_zero();
-        }
-        // Otherwise pick the closest cuboid face aligned with the contact normal.
-        let dx = (local.x.abs() - he.x).abs();
-        let dy = (local.y.abs() - he.y).abs();
-        let dz = (local.z.abs() - he.z).abs();
-        let local_face = if dy <= dx && dy <= dz {
-            Vec3::Y * if local.y >= 0.0 { 1.0 } else { -1.0 }
-        } else if dx <= dz {
-            Vec3::X * if local.x >= 0.0 { 1.0 } else { -1.0 }
-        } else {
-            Vec3::Z * if local.z >= 0.0 { 1.0 } else { -1.0 }
-        };
-        let world_face = (rot * local_face).normalize_or_zero();
-        if world_face.dot(fallback) > 0.0 {
-            return world_face;
-        }
-    }
-    fallback
 }

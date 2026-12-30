@@ -8,22 +8,21 @@ mod tests;
 mod types;
 
 use crate::asset::{
-    LightRendererSpec, LoopBehavior, RibbonBlend, RibbonRendererSpec, ShapeLocation,
-    SpriteRendererSpec, VfxEmitterAsset, VfxRenderer, VfxSystemAsset, VfxSystemId,
+    RibbonBlend, RibbonRendererSpec, ShapeLocation, SpriteRendererSpec, VfxEmitterAsset,
+    VfxRenderer, VfxSystemAsset, VfxSystemId,
 };
 use crate::gpu_types::{
-    GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_SPAWN_BATCHES, GPU_VFX_PERSISTENT_EMITTERS, VfxDynamicLight,
-    VfxFramePacket,
+    GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_SPAWN_BATCHES, GPU_VFX_PERSISTENT_EMITTERS, VfxFramePacket,
 };
-use compile::{encode_emitter, encode_spawn_batch, world_offset};
+use compile::{encode_dynamic_light, encode_emitter, encode_spawn_batch, world_offset};
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
 use ribbons::push_ribbon_sample_into;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use types::{
-    InstanceSlot, LiveLightningArc, RibbonTrail, RibbonTrailParams, SpriteEmitterState,
-    VfxEmitterState, VfxSystemInstance,
+    EmitterTickContext, InstanceSlot, LiveLightningArc, RibbonSample, RibbonTrail,
+    RibbonTrailParams, SpriteEmitterState, VfxEmitterState, VfxSystemInstance,
 };
 
 pub use types::{
@@ -133,36 +132,17 @@ impl VfxWorld {
         scale: f32,
         color_tint: [f32; 3],
     ) -> Option<VfxInstanceHandle> {
-        let asset = self.assets.get(system.0 as usize)?;
+        let asset = Arc::clone(self.assets.get(system.0 as usize)?);
         let required = asset
             .emitters
             .iter()
             .filter(|em| matches!(em.renderer, VfxRenderer::Sprite(_)))
             .count();
-        if required > self.free_emitter_slots.len() {
-            // Reclaim lazily under pressure. The pending list is bounded by the slot count.
-            self.retiring_emitter_slots.retain(|&(slot, until)| {
-                if until > self.clock_s {
-                    return true;
-                }
-                self.free_emitter_slots.push_back(slot);
-                false
-            });
-            if required > self.free_emitter_slots.len() {
-                return None;
-            }
+        if !self.reserve_sprite_slots(required) {
+            return None;
         }
         let scale = scale.max(0.01);
-        let (slot_idx, generation) = if let Some(free) = self.free_slots.pop() {
-            (free, self.slots[free as usize].generation)
-        } else {
-            let idx = self.slots.len() as u32;
-            self.slots.push(InstanceSlot {
-                generation: 1,
-                instance: None,
-            });
-            (idx, 1)
-        };
+        let (slot_idx, generation) = self.alloc_instance_slot();
         let handle = VfxInstanceHandle::from_parts(slot_idx, generation);
         let emitter_states = asset
             .emitters
@@ -188,7 +168,7 @@ impl VfxWorld {
             })
             .collect();
         self.slots[slot_idx as usize].instance = Some(VfxSystemInstance {
-            asset: Arc::clone(asset),
+            asset,
             position,
             rotation,
             scale,
@@ -201,6 +181,34 @@ impl VfxWorld {
         });
         self.active_slots.push(slot_idx);
         Some(handle)
+    }
+
+    fn reserve_sprite_slots(&mut self, required: usize) -> bool {
+        if required <= self.free_emitter_slots.len() {
+            return true;
+        }
+        // Reclaim lazily under pressure. The pending list is bounded by the slot count.
+        self.retiring_emitter_slots.retain(|&(slot, until)| {
+            if until > self.clock_s {
+                return true;
+            }
+            self.free_emitter_slots.push_back(slot);
+            false
+        });
+        required <= self.free_emitter_slots.len()
+    }
+
+    fn alloc_instance_slot(&mut self) -> (u32, u32) {
+        if let Some(free) = self.free_slots.pop() {
+            (free, self.slots[free as usize].generation)
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(InstanceSlot {
+                generation: 1,
+                instance: None,
+            });
+            (idx, 1)
+        }
     }
 
     #[inline]
@@ -300,31 +308,14 @@ impl VfxWorld {
                 .take()
                 .expect("active VFX instance");
             if inst.alive {
-                let duration = inst.asset.duration_s.max(0.01);
-                inst.age_s += packet.dt;
-                if inst.age_s >= duration {
-                    inst.loops_completed = inst.loops_completed.saturating_add(1);
-                    inst.alive = match inst.asset.loop_behavior {
-                        LoopBehavior::Once => false,
-                        LoopBehavior::Infinite => true,
-                        LoopBehavior::Multiple(n) => inst.loops_completed < n,
-                    };
-                    if inst.alive {
-                        inst.age_s %= duration;
-                        for es in &mut inst.emitter_states {
-                            if let VfxEmitterState::Sprite(s) = es {
-                                s.fired_bursts.fill(false);
-                            }
-                        }
-                    }
-                }
+                let norm_age = inst.advance_clock(packet.dt);
                 let ctx = EmitterTickContext {
                     position: inst.position,
                     rotation: inst.rotation,
                     scale: inst.scale,
                     color_tint: inst.color_tint,
                     age_s: inst.age_s,
-                    norm_age: (inst.age_s / duration).min(1.0),
+                    norm_age,
                     alive: inst.alive,
                     in_range: inst.position.distance_squared(camera_world_pos)
                         <= f64::from(inst.asset.max_distance_m).powi(2),
@@ -335,27 +326,31 @@ impl VfxWorld {
                 }
             }
 
-            let slot = &mut self.slots[slot_idx as usize];
             if inst.alive {
-                slot.instance = Some(inst);
+                self.slots[slot_idx as usize].instance = Some(inst);
                 active_i += 1;
             } else {
                 self.active_slots.swap_remove(active_i);
-                for es in inst.emitter_states {
-                    let VfxEmitterState::Sprite(s) = es else {
-                        continue;
-                    };
-                    if s.particles_until_s > self.clock_s {
-                        self.retiring_emitter_slots
-                            .push((s.emitter_slot, s.particles_until_s));
-                    } else {
-                        self.free_emitter_slots.push_back(s.emitter_slot);
-                    }
-                }
-                slot.generation = slot.generation.wrapping_add(1).max(1);
-                self.free_slots.push(slot_idx);
+                self.retire_instance(slot_idx, inst);
             }
         }
+    }
+
+    fn retire_instance(&mut self, slot_idx: u32, inst: VfxSystemInstance) {
+        for es in inst.emitter_states {
+            let VfxEmitterState::Sprite(s) = es else {
+                continue;
+            };
+            if s.particles_until_s > self.clock_s {
+                self.retiring_emitter_slots
+                    .push((s.emitter_slot, s.particles_until_s));
+            } else {
+                self.free_emitter_slots.push_back(s.emitter_slot);
+            }
+        }
+        let slot = &mut self.slots[slot_idx as usize];
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        self.free_slots.push(slot_idx);
     }
 
     fn tick_emitter(
@@ -376,7 +371,9 @@ impl VfxWorld {
 
         match (em.renderer, es) {
             (VfxRenderer::Light(light_spec), VfxEmitterState::Light) => {
-                emit_light_emitter(light_spec, world_origin, ctx, packet);
+                if let Some(light) = encode_dynamic_light(light_spec, world_origin, ctx) {
+                    packet.dynamic_lights.push(light);
+                }
             }
             (VfxRenderer::Sprite(sprite_spec), VfxEmitterState::Sprite(s)) => {
                 self.emit_sprite_emitter(em, sprite_spec, s, world_origin, ctx, packet);
@@ -405,25 +402,21 @@ impl VfxWorld {
             em,
             sprite_spec,
             es.emitter_slot,
-            ctx.rotation,
-            ctx.scale,
             world_origin,
-            ctx.camera_world_pos,
+            ctx,
         ));
         let spawn_count = es.spawn_count(&em.spawn, ctx.age_s, ctx.alive, world_origin, packet.dt);
         if spawn_count > 0 && packet.spawns.len() < GPU_VFX_MAX_SPAWN_BATCHES as usize {
             let seed = self.next_seed();
-            let max_life = em.lifetime_range[0].max(em.lifetime_range[1]).max(0.05);
+            let max_life = em.max_lifetime_s();
             es.particles_until_s = es.particles_until_s.max(self.clock_s + f64::from(max_life));
             self.max_particle_life_remaining_s = self.max_particle_life_remaining_s.max(max_life);
             packet.spawns.push(encode_spawn_batch(
-                u32::from(es.emitter_slot),
+                es.emitter_slot,
                 spawn_count,
                 em,
-                ctx.rotation,
-                ctx.scale,
-                ctx.color_tint,
                 seed,
+                ctx,
             ));
         }
     }
@@ -444,7 +437,6 @@ impl VfxWorld {
             c[2] * ctx.color_tint[2],
             c[3],
         ];
-        let max_age_s = em.lifetime_range[1].max(em.lifetime_range[0]).max(0.05);
         let (base, tip) = match em.shape {
             ShapeLocation::LineSegment { start, end } => (
                 world_offset(world_origin, ctx.rotation, start, ctx.scale),
@@ -463,10 +455,7 @@ impl VfxWorld {
         push_ribbon_sample_into(
             &mut self.ribbons,
             trail_id,
-            base,
-            tip,
-            color_hdr,
-            max_age_s,
+            RibbonSample::new(base, tip, color_hdr, em.max_lifetime_s()),
             RibbonTrailParams {
                 style,
                 noise_erosion: ribbon_spec.noise_erosion,
@@ -487,47 +476,5 @@ impl VfxWorld {
             .wrapping_mul(1_664_525)
             .wrapping_add(1_013_904_223);
         self.rng_counter
-    }
-}
-
-#[derive(Clone, Copy)]
-struct EmitterTickContext {
-    position: DVec3,
-    rotation: Quat,
-    scale: f32,
-    color_tint: [f32; 3],
-    age_s: f32,
-    norm_age: f32,
-    alive: bool,
-    in_range: bool,
-    camera_world_pos: DVec3,
-}
-
-fn emit_light_emitter(
-    light_spec: LightRendererSpec,
-    world_origin: DVec3,
-    ctx: &EmitterTickContext,
-    packet: &mut VfxFramePacket,
-) {
-    let mult = light_spec.intensity_curve.sample(ctx.norm_age);
-    let intensity = light_spec.peak_intensity * mult * ctx.scale;
-    if intensity > 0.25 {
-        let lpos = world_offset(
-            world_origin,
-            ctx.rotation,
-            light_spec.local_offset,
-            ctx.scale,
-        );
-        packet.dynamic_lights.push(VfxDynamicLight {
-            position: lpos.to_array(),
-            color: [
-                light_spec.color[0] * ctx.color_tint[0],
-                light_spec.color[1] * ctx.color_tint[1],
-                light_spec.color[2] * ctx.color_tint[2],
-            ],
-            intensity,
-            range: light_spec.range * ctx.scale,
-            radius: light_spec.radius * ctx.scale,
-        });
     }
 }

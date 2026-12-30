@@ -209,58 +209,63 @@ impl SceneGraph {
     }
 }
 
-#[test]
-fn rejects_cycles_without_detaching_the_old_parent() {
-    let [root, a, b, c] = [0, 1, 2, 3].map(|i| EntityId::new(i, 1));
-    let mut graph = SceneGraph::default();
-    graph.attach(a, root);
-    graph.attach(b, a);
-    graph.attach(c, b);
-    graph.attach(a, c);
-    assert_eq!(graph.parent(a), Some(root));
-    assert_eq!(graph.children(root).collect::<Vec<_>>(), [a]);
-    assert_eq!(graph.children(c).next(), None);
-    assert_eq!(
-        (
-            graph.depth(root),
-            graph.depth(a),
-            graph.depth(b),
-            graph.depth(c)
-        ),
-        (0, 1, 2, 3)
-    );
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn unlink_middle_head_tail_and_parent_preserves_descendants() {
-    let [root, a, b, c, d, leaf] = [0, 1, 2, 3, 4, 5].map(|i| EntityId::new(i, 1));
-    let mut g = SceneGraph::default();
-    for id in [a, b, c, d] {
-        g.attach(id, root);
+    #[test]
+    fn rejects_cycles_without_detaching_the_old_parent() {
+        let [root, a, b, c] = [0, 1, 2, 3].map(|i| EntityId::new(i, 1));
+        let mut graph = SceneGraph::default();
+        graph.attach(a, root);
+        graph.attach(b, a);
+        graph.attach(c, b);
+        graph.attach(a, c);
+        assert_eq!(graph.parent(a), Some(root));
+        assert_eq!(graph.children(root).collect::<Vec<_>>(), [a]);
+        assert_eq!(graph.children(c).next(), None);
+        assert_eq!(
+            (
+                graph.depth(root),
+                graph.depth(a),
+                graph.depth(b),
+                graph.depth(c)
+            ),
+            (0, 1, 2, 3)
+        );
     }
-    g.attach(leaf, b);
-    assert_eq!(g.depth(leaf), 2);
-    g.detach(c);
-    assert_eq!(g.depth(c), 0);
-    g.attach(a, c);
-    assert_eq!(g.depth(a), 1);
-    assert_eq!(g.children(root).collect::<Vec<_>>(), [d, b]);
-    g.remove_entity(d);
-    assert_eq!(g.children(root).collect::<Vec<_>>(), [b]);
-    g.attach(c, root);
-    assert_eq!(g.depth(a), 2);
-    assert_eq!(g.remove_entity(root), [c, b]);
-    assert_eq!(g.parent(c), None);
-    assert_eq!(g.parent(b), None);
-    assert_eq!(g.depth(c), 0);
-    assert_eq!(g.depth(a), 1);
-    assert_eq!(g.depth(leaf), 1);
-    assert_eq!(g.parent(a), Some(c));
-    assert_eq!(g.parent(leaf), Some(b));
-    g.attach(b, c);
-    assert_eq!(g.depth(leaf), 2);
-    assert_eq!(g.children(c).collect::<Vec<_>>(), [b, a]);
-    assert_eq!(g.remove_entity(b), [leaf]);
-    assert_eq!(g.depth(leaf), 0);
-    assert_eq!(g.children(c).collect::<Vec<_>>(), [a]);
+
+    #[test]
+    fn unlink_middle_head_tail_and_parent_preserves_descendants() {
+        let [root, a, b, c, d, leaf] = [0, 1, 2, 3, 4, 5].map(|i| EntityId::new(i, 1));
+        let mut g = SceneGraph::default();
+        for id in [a, b, c, d] {
+            g.attach(id, root);
+        }
+        g.attach(leaf, b);
+        assert_eq!(g.depth(leaf), 2);
+        g.detach(c);
+        assert_eq!(g.depth(c), 0);
+        g.attach(a, c);
+        assert_eq!(g.depth(a), 1);
+        assert_eq!(g.children(root).collect::<Vec<_>>(), [d, b]);
+        g.remove_entity(d);
+        assert_eq!(g.children(root).collect::<Vec<_>>(), [b]);
+        g.attach(c, root);
+        assert_eq!(g.depth(a), 2);
+        assert_eq!(g.remove_entity(root), [c, b]);
+        assert_eq!(g.parent(c), None);
+        assert_eq!(g.parent(b), None);
+        assert_eq!(g.depth(c), 0);
+        assert_eq!(g.depth(a), 1);
+        assert_eq!(g.depth(leaf), 1);
+        assert_eq!(g.parent(a), Some(c));
+        assert_eq!(g.parent(leaf), Some(b));
+        g.attach(b, c);
+        assert_eq!(g.depth(leaf), 2);
+        assert_eq!(g.children(c).collect::<Vec<_>>(), [b, a]);
+        assert_eq!(g.remove_entity(b), [leaf]);
+        assert_eq!(g.depth(leaf), 0);
+        assert_eq!(g.children(c).collect::<Vec<_>>(), [a]);
+    }
 }

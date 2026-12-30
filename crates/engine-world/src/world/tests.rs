@@ -502,7 +502,7 @@ fn file_streaming_is_bounded_cancellable_and_toggles_loaded_to_activated_without
 }
 
 #[test]
-fn synchronous_teleport_can_reuse_the_entire_arena() -> Result<()> {
+fn arena_reuses_blocks_on_teleport_and_rejects_overflow_without_leaks() -> Result<()> {
     let mut w = World::new(StreamingConfig::default(), 1)?;
     // The destination sorts ahead of the source in the spatial index.
     for base in [-100, 100] {
@@ -528,12 +528,8 @@ fn synchronous_teleport_can_reuse_the_entire_arena() -> Result<()> {
         assert_eq!(stats.total_entities, 16);
         assert_eq!(w.spatial.arena.free_blocks_count(), 0);
     }
-    Ok(())
-}
 
-#[test]
-fn insufficient_space_leaves_cell_unloaded_without_leaking_blocks() {
-    let mut w = World::new(StreamingConfig::default(), 1).unwrap();
+    let mut w = World::new(StreamingConfig::default(), 1)?;
     w.register_chunk_blueprint(ChunkBlueprint {
         coord: IVec3::ZERO,
         detail_entities: vec![EntitySpawnDesc::default(); 16 * BLOCK_ENTITY_CAPACITY + 1],
@@ -542,6 +538,7 @@ fn insufficient_space_leaves_cell_unloaded_without_leaking_blocks() {
     assert!(w.update_streaming(DVec3::ZERO).is_err());
     assert!(!w.spatial.chunks.contains_key(&IVec3::ZERO));
     assert_eq!(w.spatial.arena.used_blocks_count(), 0);
+    Ok(())
 }
 
 #[test]

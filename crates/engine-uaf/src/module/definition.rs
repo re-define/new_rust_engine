@@ -159,111 +159,11 @@ impl UafModule {
         let need_gt = spec.has_gt_bindings || variables.has_input_bindings();
         let need_wt = spec.has_wt_bindings || variables.has_input_bindings();
 
-        let mut raw_events: Vec<(ModuleEventKind, usize)> = Vec::new();
-        let mut seen = HashMap::<Arc<str>, usize>::new();
-        let mut push_event = |kind: ModuleEventKind| -> Result<()> {
-            let event_name: Arc<str> = kind.name().into();
-            ensure!(!event_name.trim().is_empty(), "empty module event name");
-            ensure!(
-                seen.insert(event_name.clone(), raw_events.len()).is_none(),
-                "duplicate module event '{event_name}'"
-            );
-            raw_events.push((kind, raw_events.len()));
-            Ok(())
-        };
+        let (raw_events, seen) = collect_raw_events(&name, need_gt, spec.events)?;
+        let (ordered, mut per_event_deps) =
+            linearize_events(&name, &raw_events, &seen, spec.dependencies)?;
 
-        if need_gt {
-            push_event(ModuleEventKind::ExecuteBindingsGt)?;
-        }
-        for ev in spec.events {
-            ensure!(
-                !matches!(
-                    ev.name.as_str(),
-                    ModuleEventKind::EXECUTE_BINDINGS_GT
-                        | ModuleEventKind::EXECUTE_BINDINGS_WT
-                        | ModuleEventKind::INITIALIZE
-                ),
-                "reserved synthetic event name '{}'",
-                ev.name
-            );
-            let end_group = ev.end_tick_group.unwrap_or(ev.tick_group);
-            ensure!(
-                end_group >= ev.tick_group,
-                "event '{}' end_tick_group ({end_group:?}) precedes tick_group ({:?})",
-                ev.name,
-                ev.tick_group
-            );
-            push_event(ModuleEventKind::UserEvent {
-                name: ev.name.into(),
-                tick_group: ev.tick_group,
-                end_tick_group: end_group,
-                sort_order: ev.sort_order,
-                is_game_thread_task: ev.is_game_thread_task,
-            })?;
-        }
-        ensure!(
-            raw_events.iter().any(|(k, _)| k.is_user_event()),
-            "UAF module '{name}' must declare at least one user event"
-        );
-
-        // Validate dependencies and build intra-module topological edges.
         let n = raw_events.len();
-        let mut adj = vec![Vec::<usize>::new(); n];
-        let mut indegree = vec![0usize; n];
-        let mut per_event_deps = vec![Vec::<ModuleEventDependency>::new(); n];
-        for dep in spec.dependencies {
-            let &ev_idx = seen.get(dep.event_name.as_ref()).with_context(|| {
-                format!("dependency references unknown event '{}'", dep.event_name)
-            })?;
-            if let DependencyTarget::ModuleEvent {
-                entity: None,
-                event,
-            } = &dep.target
-            {
-                let &other_idx = seen.get(event.as_ref()).with_context(|| {
-                    format!("intra-module dependency references unknown event '{event}'")
-                })?;
-                ensure!(
-                    ev_idx != other_idx,
-                    "self-dependency on module event '{}'",
-                    dep.event_name
-                );
-                let (earlier, later) = match dep.ordering {
-                    EventDependencyOrdering::Before => (other_idx, ev_idx),
-                    EventDependencyOrdering::After => (ev_idx, other_idx),
-                };
-                if !adj[earlier].contains(&later) {
-                    adj[earlier].push(later);
-                    indegree[later] += 1;
-                }
-            }
-            per_event_deps[ev_idx].push(dep);
-        }
-
-        // Priority Kahn's topological sort keyed by UE6 linearization key:
-        // (ScriptEventPhase, TickGroup, sort_order, declaration_order).
-        let sort_key = |i: usize| {
-            let (ref kind, decl) = raw_events[i];
-            (kind.phase(), kind.tick_group(), kind.sort_order(), decl)
-        };
-        let mut ready: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
-        let mut ordered = Vec::with_capacity(n);
-        while !ready.is_empty() {
-            ready.sort_by_key(|&i| sort_key(i));
-            let current = ready.remove(0);
-            ordered.push(current);
-            for &next in &adj[current] {
-                indegree[next] -= 1;
-                if indegree[next] == 0 {
-                    ready.push(next);
-                }
-            }
-        }
-        ensure!(
-            ordered.len() == n,
-            "cycle detected in UAF module '{name}' event dependencies"
-        );
-
         let mut events = Vec::with_capacity(n);
         let mut by_name = HashMap::with_capacity(n);
         let mut first_user_idx = None;
@@ -322,4 +222,125 @@ impl UafModule {
     pub fn variables(&self) -> &ModuleVariableLayout {
         &self.variables
     }
+}
+
+type RawModuleEvents = (Vec<(ModuleEventKind, usize)>, HashMap<Arc<str>, usize>);
+
+fn collect_raw_events(
+    module_name: &str,
+    need_gt: bool,
+    user_events: Vec<UserEventSpec>,
+) -> Result<RawModuleEvents> {
+    let mut raw_events: Vec<(ModuleEventKind, usize)> = Vec::new();
+    let mut seen = HashMap::<Arc<str>, usize>::new();
+    let mut push_event = |kind: ModuleEventKind| -> Result<()> {
+        let event_name: Arc<str> = kind.name().into();
+        ensure!(!event_name.trim().is_empty(), "empty module event name");
+        ensure!(
+            seen.insert(event_name.clone(), raw_events.len()).is_none(),
+            "duplicate module event '{event_name}'"
+        );
+        raw_events.push((kind, raw_events.len()));
+        Ok(())
+    };
+
+    if need_gt {
+        push_event(ModuleEventKind::ExecuteBindingsGt)?;
+    }
+    for ev in user_events {
+        ensure!(
+            !matches!(
+                ev.name.as_str(),
+                ModuleEventKind::EXECUTE_BINDINGS_GT
+                    | ModuleEventKind::EXECUTE_BINDINGS_WT
+                    | ModuleEventKind::INITIALIZE
+            ),
+            "reserved synthetic event name '{}'",
+            ev.name
+        );
+        let end_group = ev.end_tick_group.unwrap_or(ev.tick_group);
+        ensure!(
+            end_group >= ev.tick_group,
+            "event '{}' end_tick_group ({end_group:?}) precedes tick_group ({:?})",
+            ev.name,
+            ev.tick_group
+        );
+        push_event(ModuleEventKind::UserEvent {
+            name: ev.name.into(),
+            tick_group: ev.tick_group,
+            end_tick_group: end_group,
+            sort_order: ev.sort_order,
+            is_game_thread_task: ev.is_game_thread_task,
+        })?;
+    }
+    ensure!(
+        raw_events.iter().any(|(k, _)| k.is_user_event()),
+        "UAF module '{module_name}' must declare at least one user event"
+    );
+    Ok((raw_events, seen))
+}
+
+fn linearize_events(
+    module_name: &str,
+    raw_events: &[(ModuleEventKind, usize)],
+    seen: &HashMap<Arc<str>, usize>,
+    dependencies: Vec<ModuleEventDependency>,
+) -> Result<(Vec<usize>, Vec<Vec<ModuleEventDependency>>)> {
+    let n = raw_events.len();
+    let mut adj = vec![Vec::<usize>::new(); n];
+    let mut indegree = vec![0usize; n];
+    let mut per_event_deps = vec![Vec::<ModuleEventDependency>::new(); n];
+    for dep in dependencies {
+        let &ev_idx = seen
+            .get(dep.event_name.as_ref())
+            .with_context(|| format!("dependency references unknown event '{}'", dep.event_name))?;
+        if let DependencyTarget::ModuleEvent {
+            entity: None,
+            event,
+        } = &dep.target
+        {
+            let &other_idx = seen.get(event.as_ref()).with_context(|| {
+                format!("intra-module dependency references unknown event '{event}'")
+            })?;
+            ensure!(
+                ev_idx != other_idx,
+                "self-dependency on module event '{}'",
+                dep.event_name
+            );
+            let (earlier, later) = match dep.ordering {
+                EventDependencyOrdering::Before => (other_idx, ev_idx),
+                EventDependencyOrdering::After => (ev_idx, other_idx),
+            };
+            if !adj[earlier].contains(&later) {
+                adj[earlier].push(later);
+                indegree[later] += 1;
+            }
+        }
+        per_event_deps[ev_idx].push(dep);
+    }
+
+    // Priority Kahn's topological sort keyed by UE6 linearization key:
+    // (ScriptEventPhase, TickGroup, sort_order, declaration_order).
+    let sort_key = |i: usize| {
+        let (ref kind, decl) = raw_events[i];
+        (kind.phase(), kind.tick_group(), kind.sort_order(), decl)
+    };
+    let mut ready: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+    let mut ordered = Vec::with_capacity(n);
+    while !ready.is_empty() {
+        ready.sort_by_key(|&i| sort_key(i));
+        let current = ready.remove(0);
+        ordered.push(current);
+        for &next in &adj[current] {
+            indegree[next] -= 1;
+            if indegree[next] == 0 {
+                ready.push(next);
+            }
+        }
+    }
+    ensure!(
+        ordered.len() == n,
+        "cycle detected in UAF module '{module_name}' event dependencies"
+    );
+    Ok((ordered, per_event_deps))
 }

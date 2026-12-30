@@ -1,6 +1,7 @@
 //! Geometry is built once per recipe. Queries and the solver share immutable shape data.
 use engine_assets::ColliderShape;
 use glam::{DVec3, Quat, Vec3};
+use rapier3d::parry::shape::FeatureId;
 use rapier3d::prelude::*;
 
 const LWC_ORIGIN_QUANT_M: f64 = 128.0;
@@ -84,13 +85,19 @@ pub(crate) fn na_to_vec3(v: &Vector<f32>) -> Vec3 {
 }
 
 #[inline]
+pub(crate) fn try_world_to_local_vec3(origin: DVec3, world: DVec3) -> Option<Vec3> {
+    let local = (world - origin).as_vec3();
+    local.is_finite().then_some(local)
+}
+
+#[inline]
 pub(crate) fn world_to_local(origin: DVec3, world: DVec3) -> Vector<f32> {
     vec3_to_na((world - origin).as_vec3())
 }
 
 #[inline]
 pub(crate) fn local_to_world(origin: DVec3, local: Vector<f32>) -> DVec3 {
-    origin + DVec3::new(local.x as f64, local.y as f64, local.z as f64)
+    origin + na_to_vec3(&local).as_dvec3()
 }
 
 #[inline]
@@ -174,4 +181,75 @@ fn build_shape(shape: &ColliderShape) -> SharedShape {
             }
         }
     }
+}
+
+/// Resolve the true geometric face normal on the impacted collider when a rounded capsule
+/// contacts a sharp cuboid, compound child, or triangle-mesh edge (avoiding radial hemisphere
+/// tilt on flat stair/curb treads).
+pub(crate) fn resolve_surface_normal(
+    shape: &dyn Shape,
+    pose: &Isometry<f32>,
+    witness1: Point<f32>,
+    fallback: Vec3,
+) -> Vec3 {
+    if let Some(compound) = shape.as_compound() {
+        let mut best: Option<(f32, &dyn Shape, Isometry<f32>)> = None;
+        for (sub_iso, sub_shape) in compound.shapes() {
+            let world_iso = pose * sub_iso;
+            let dist = sub_shape
+                .distance_to_point(&world_iso, &witness1, true)
+                .abs();
+            if best.is_none_or(|(d, _, _)| dist < d) {
+                best = Some((dist, sub_shape.as_ref(), world_iso));
+            }
+        }
+        if let Some((_, sub_shape, world_iso)) = best {
+            return resolve_surface_normal(sub_shape, &world_iso, witness1, fallback);
+        }
+    } else if let Some(trimesh) = shape.as_trimesh() {
+        let local = pose.inverse_transform_point(&witness1);
+        let (_, feat) = trimesh.project_local_point_and_get_feature(&local);
+        if let FeatureId::Face(face_id) = feat {
+            let tri_idx = face_id % (trimesh.num_triangles() as u32);
+            if let Some(n) = trimesh.triangle(tri_idx).normal() {
+                let rot = na_to_quat(&pose.rotation);
+                let world_face = (rot * na_to_vec3(&n)).normalize_or_zero();
+                if world_face.dot(fallback) > 0.0 {
+                    return world_face;
+                }
+            }
+        }
+    } else if let Some(cuboid) = shape.as_cuboid() {
+        let local = pose.inverse_transform_point(&witness1);
+        let he = cuboid.half_extents;
+        let rot = na_to_quat(&pose.rotation);
+        let local_n = rot.inverse() * fallback;
+        // Prefer the cuboid's top face normal when the witness lies on a tread top edge
+        // (`|y - hy| <= 1.5 cm`, tread width >= 8 cm so razor barriers don't read as treads).
+        if he.x >= 0.04
+            && he.z >= 0.04
+            && local_n.y > 0.08
+            && (local.y - he.y).abs() <= 0.015
+            && local.x.abs() <= he.x + 0.015
+            && local.z.abs() <= he.z + 0.015
+        {
+            return (rot * Vec3::Y).normalize_or_zero();
+        }
+        // Otherwise pick the closest cuboid face aligned with the contact normal.
+        let dx = (local.x.abs() - he.x).abs();
+        let dy = (local.y.abs() - he.y).abs();
+        let dz = (local.z.abs() - he.z).abs();
+        let local_face = if dy <= dx && dy <= dz {
+            Vec3::Y * if local.y >= 0.0 { 1.0 } else { -1.0 }
+        } else if dx <= dz {
+            Vec3::X * if local.x >= 0.0 { 1.0 } else { -1.0 }
+        } else {
+            Vec3::Z * if local.z >= 0.0 { 1.0 } else { -1.0 }
+        };
+        let world_face = (rot * local_face).normalize_or_zero();
+        if world_face.dot(fallback) > 0.0 {
+            return world_face;
+        }
+    }
+    fallback
 }

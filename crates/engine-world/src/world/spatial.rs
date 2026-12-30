@@ -157,9 +157,13 @@ impl World {
         let size = self.config.chunk_size_m;
         let h = self.config.migration_hysteresis_m;
         for &entity in &self.spatial.migration_dirty {
-            let Some(row) = self.get_row(entity) else {
+            let Some(&loc) = self.registry.location(entity) else {
                 continue;
             };
+            let row = block_soa::read_row(
+                self.spatial.arena.block_bytes(loc.block_id),
+                loc.row_index as usize,
+            );
             if !row.tags.contains(EntityTags::MOVABLE) {
                 continue;
             }
@@ -175,7 +179,7 @@ impl World {
             {
                 continue;
             }
-            let from_chunk = self.registry.locations[entity.index as usize].chunk_coord();
+            let from_chunk = loc.chunk_coord();
             let position = self.chunk_origin(from_chunk) + p.as_dvec3();
             let to_chunk = self.chunk_coord_for_pos(position);
             if to_chunk != from_chunk {
@@ -205,10 +209,9 @@ impl World {
     pub fn flush_migrations(&mut self, requests: &[MigrationRequest]) -> Result<u32> {
         let mut migrated = 0u32;
         for req in requests {
-            if !self.is_alive(req.entity) {
+            let Some(&src_loc) = self.registry.location(req.entity) else {
                 continue;
-            }
-            let src_loc = self.registry.locations[req.entity.index as usize];
+            };
             if src_loc.is_persistent() || src_loc.chunk_coord() != req.from_chunk {
                 continue;
             }

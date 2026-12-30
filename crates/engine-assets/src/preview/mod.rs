@@ -2,6 +2,7 @@
 //! Supports `MeshAsset` (with `.ndag` RootPage fallback when cold CPU buffers were compacted),
 //! `MaterialAsset` (shaderball), `TextureAsset` (2D channel inspector), and `SkeletonAsset` (3D rig).
 
+mod canvas;
 mod raster;
 mod shading;
 
@@ -9,16 +10,14 @@ use crate::{
     AssetRegistry, MaterialAsset, MeshAsset, PagedDagMetadata, SkeletonAsset, TextureAsset,
     UnpackedPageTriangles, append_page_triangles, paged_dag_cache_filename, primitives,
 };
+use canvas::{draw_line_3d, setup_scene};
 use engine_core::{AssetHandle, AssetId};
 pub use engine_telemetry::{
     AssetPreviewMode, MaterialShapeMode, PreviewLightPreset, TextureChannelMode,
 };
 use glam::{Mat4, Vec3};
 use parking_lot::Mutex;
-use raster::{
-    Framebuffer, MaterialTextures, PreviewMesh, PreviewStyle, build_camera, draw_line_3d,
-    draw_studio_grid, linear_to_bgra, rasterize_mesh,
-};
+use raster::{MaterialTextures, PreviewMesh, PreviewStyle, rasterize_mesh};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -92,12 +91,9 @@ pub fn render_mesh_preview(
             (&[][..], &[][..], &[][..], &[][..], false)
         };
 
-    let (center, min_y, radius) = mesh_bounds(positions, &mesh);
-    let mut fb = Framebuffer::new(width, height, light);
-    let cam = build_camera(center, radius, camera, fb.width as f32 / fb.height as f32);
-    if show_grid {
-        draw_studio_grid(&mut fb, cam.view_proj, center, min_y, radius);
-    }
+    let bounds = mesh_bounds(positions, &mesh);
+    let radius = bounds.2;
+    let (mut fb, cam) = setup_scene(width, height, camera, light, show_grid, bounds);
 
     let default_mat = MaterialAsset {
         name: "StudioClay".into(),
@@ -179,12 +175,8 @@ pub fn render_material_preview(
 ) -> Option<PreviewOutput> {
     let mat = registry.get(AssetHandle::<MaterialAsset>::new(material_id))?;
     let mesh = cached_material_shape(shape);
-    let (center, min_y, radius) = mesh_bounds(&mesh.positions, mesh);
-    let mut fb = Framebuffer::new(width, height, light);
-    let cam = build_camera(center, radius, camera, fb.width as f32 / fb.height as f32);
-    if show_grid {
-        draw_studio_grid(&mut fb, cam.view_proj, center, min_y, radius);
-    }
+    let bounds = mesh_bounds(&mesh.positions, mesh);
+    let (mut fb, cam) = setup_scene(width, height, camera, light, show_grid, bounds);
     let textures = MaterialTextures::resolve(registry, &mat);
     rasterize_mesh(
         &mut fb,
@@ -354,7 +346,7 @@ pub fn render_skeleton_preview(
         min_p = min_p.min(p);
         max_p = max_p.max(p);
     }
-    let (center, min_y, radius) = if min_p.is_finite() {
+    let bounds = if min_p.is_finite() {
         let c = (min_p + max_p) * 0.5;
         let r = ((max_p - min_p).length() * 0.5).max(0.5);
         (c, min_p.y, r)
@@ -362,11 +354,7 @@ pub fn render_skeleton_preview(
         (Vec3::ZERO, 0.0, 1.0)
     };
 
-    let mut fb = Framebuffer::new(width, height, light);
-    let cam = build_camera(center, radius, camera, fb.width as f32 / fb.height as f32);
-    if show_grid {
-        draw_studio_grid(&mut fb, cam.view_proj, center, min_y, radius);
-    }
+    let (mut fb, cam) = setup_scene(width, height, camera, light, show_grid, bounds);
 
     for (i, &pos) in joints.iter().enumerate() {
         if let Some(Some(parent)) = skel.parents.get(i)
@@ -382,40 +370,13 @@ pub fn render_skeleton_preview(
                 0.95,
             );
         }
-        // Highlight joint node as a 3×3 bright dot.
-        let clip = cam.view_proj * pos.extend(1.0);
-        if clip.w > 1e-4 {
-            let ndc = clip.truncate() / clip.w;
-            if (0.0..=1.0).contains(&ndc.z) {
-                let sx = ((ndc.x * 0.5 + 0.5) * fb.width as f32).round() as i32;
-                let sy = ((0.5 - ndc.y * 0.5) * fb.height as f32).round() as i32;
-                let is_root = skel.parents.get(i).copied().flatten().is_none();
-                let col = if is_root {
-                    Vec3::new(0.98, 0.65, 0.22)
-                } else {
-                    Vec3::new(0.95, 0.96, 0.62)
-                };
-                // Slight depth bias so joint markers cleanly sit on top of their own bone endpoints
-                // while still failing depth tests against closer bones in front of them.
-                let joint_z = (ndc.z - 1e-4).max(0.0);
-                for dy in -2..=2 {
-                    for dx in -2..=2 {
-                        if dx * dx + dy * dy <= 5 {
-                            let x = sx + dx;
-                            let y = sy + dy;
-                            if x >= 0 && y >= 0 && x < fb.width as i32 && y < fb.height as i32 {
-                                let idx = (y as usize) * (fb.width as usize) + (x as usize);
-                                if joint_z <= fb.depth[idx] {
-                                    fb.depth[idx] = joint_z;
-                                    fb.bgra[idx * 4..idx * 4 + 4]
-                                        .copy_from_slice(&linear_to_bgra(col));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let is_root = skel.parents.get(i).copied().flatten().is_none();
+        let col = if is_root {
+            Vec3::new(0.98, 0.65, 0.22)
+        } else {
+            Vec3::new(0.95, 0.96, 0.62)
+        };
+        fb.plot_joint_dot(cam.view_proj, pos, col);
     }
 
     let roots = skel.parents.iter().filter(|p| p.is_none()).count();

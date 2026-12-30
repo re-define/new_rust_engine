@@ -2,7 +2,7 @@
 
 use super::node::{GraphBuilder, link_edge};
 use super::{
-    Branch, Driver, EvaluationGraph, Layer, Mask, Op, dynamic, machine, registry, slot,
+    Branch, Definition, Driver, EvaluationGraph, Layer, Mask, Op, dynamic, machine, registry, slot,
     spec::LayerSpec,
 };
 use crate::program::{BlendCurve, BlendMethod};
@@ -10,7 +10,87 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
 impl<'a> GraphBuilder<'a> {
-    pub(super) fn compile_slot(
+    pub(super) fn compile_branch_node(
+        &mut self,
+        index: usize,
+        node_id: &str,
+        trait_start: usize,
+        op: Definition,
+    ) -> Result<Op> {
+        match op {
+            Definition::Slot { fallback, options } => {
+                self.compile_slot(index, node_id, fallback, options)
+            }
+            Definition::Chooser {
+                fallback,
+                rows,
+                frequency,
+                selection_mode,
+                blend_s,
+                curve,
+                method,
+                rotation_space,
+            } => self.compile_chooser(
+                index,
+                node_id,
+                fallback,
+                rows,
+                slot::ChooserConfig {
+                    frequency,
+                    selection_mode,
+                    blend_s,
+                    curve,
+                    method,
+                    rotation_space,
+                },
+            ),
+            Definition::ProxyPlayer {
+                key,
+                fallback,
+                options,
+                frequency,
+                blend_s,
+                curve,
+                method,
+                rotation_space,
+            } => self.compile_proxy_player(
+                index,
+                node_id,
+                ProxyPlayerInputs {
+                    key,
+                    fallback,
+                    options,
+                    frequency,
+                    blend_s,
+                    curve,
+                    method,
+                    rotation_space,
+                },
+            ),
+            Definition::StateMachine {
+                entry,
+                states,
+                transitions,
+            }
+            | Definition::StateTree {
+                entry,
+                states,
+                transitions,
+            } => self.compile_state_machine(index, node_id, entry, states, transitions),
+            Definition::TraitNode { inputs } => {
+                self.compile_trait_node(index, node_id, trait_start, inputs)
+            }
+            Definition::BlendStack {
+                base,
+                layers: items,
+                actions,
+                max_active_layers,
+            } => self.compile_blend_stack(index, node_id, base, items, actions, max_active_layers),
+            _ => unreachable!("compile_branch_node only handles composite branch/stack ops"),
+        }
+    }
+
+    fn compile_slot(
         &mut self,
         index: usize,
         node_id: &str,
@@ -34,7 +114,7 @@ impl<'a> GraphBuilder<'a> {
         Ok(Op::Branch(self.branches.len() - 1))
     }
 
-    pub(super) fn compile_chooser(
+    fn compile_chooser(
         &mut self,
         index: usize,
         node_id: &str,
@@ -58,7 +138,7 @@ impl<'a> GraphBuilder<'a> {
         Ok(Op::Branch(self.branches.len() - 1))
     }
 
-    pub(super) fn compile_proxy_player(
+    fn compile_proxy_player(
         &mut self,
         index: usize,
         node_id: &str,
@@ -91,7 +171,7 @@ impl<'a> GraphBuilder<'a> {
         Ok(Op::Branch(self.branches.len() - 1))
     }
 
-    pub(super) fn compile_state_machine(
+    fn compile_state_machine(
         &mut self,
         index: usize,
         node_id: &str,
@@ -117,7 +197,7 @@ impl<'a> GraphBuilder<'a> {
         Ok(Op::Branch(self.branches.len() - 1))
     }
 
-    pub(super) fn compile_trait_node(
+    fn compile_trait_node(
         &mut self,
         index: usize,
         node_id: &str,
@@ -146,7 +226,7 @@ impl<'a> GraphBuilder<'a> {
         Ok(Op::Branch(self.branches.len() - 1))
     }
 
-    pub(super) fn compile_blend_stack(
+    fn compile_blend_stack(
         &mut self,
         index: usize,
         node_id: &str,
@@ -213,13 +293,13 @@ impl<'a> GraphBuilder<'a> {
     }
 }
 
-pub(super) struct ProxyPlayerInputs {
-    pub key: String,
-    pub fallback: String,
-    pub options: BTreeMap<String, String>,
-    pub frequency: slot::EvaluationFrequency,
-    pub blend_s: f32,
-    pub curve: BlendCurve,
-    pub method: BlendMethod,
-    pub rotation_space: crate::BlendRotationSpace,
+struct ProxyPlayerInputs {
+    key: String,
+    fallback: String,
+    options: BTreeMap<String, String>,
+    frequency: slot::EvaluationFrequency,
+    blend_s: f32,
+    curve: BlendCurve,
+    method: BlendMethod,
+    rotation_space: crate::BlendRotationSpace,
 }

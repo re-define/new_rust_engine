@@ -29,12 +29,14 @@ crates/engine-mover/src/
 ├── trajectory.rs       # 2.0 s TrajectoryHistory 环形缓冲, 36 步模式推演 predict_with_query, 贴墙预判与 TrajectoryAnalysis
 ├── layered.rs          # SnapshotLayer, LayerFlags, LayeredMove trait 与内置 DashMove
 ├── traversal.rs        # can_stand 滑铲/Stance 起身净空球检测, probe_traversal 四阶段探测, admissible 预演与差分根步进
-└── mover.rs            # MoverSyncState, MoverInputCmd, GroundReactionConfig, MovementFrame, MoverComponent 公开状态机门面
+└── mover.rs            # MovementFrame 与 MoverComponent 公开状态机门面、修饰器管理与帧模拟调度
+    ├── state.rs        # MoverSyncState, MoverInputCmd, ProposedMove, MovementEvents, GroundReactionConfig 与朝向辅助
     ├── step.rs         # 固定步 integrate 循环、RemainingMs 时间退还、移动平台跟随、可插拔转换、分层混合与步报告记录
-    ├── sweep.rs        # 4 次迭代胶囊体 Sweep & Slide、斜坡切面偏转、自动跨阶与 resolve_ground_support 地面支撑
+    ├── sweep.rs        # 4 次迭代胶囊体 Sweep & Slide、斜坡切面偏转、自动跨阶与动态推力反作用
+    ├── ground.rs       # 胶囊体地面支撑 find_floor_support、踏面法线探针、栖息半径判定与 resolve_ground_support
     ├── playback.rs     # 稳态零堆内联 ReportStorage, 动作播放器 Player, StepReport, display_motion 插值与 MoverCheckpoint
     ├── simulation.rs   # MotionSources, GraphStep, ResolvedStep, GraphMove 与固定步动画图握手契约 StepGraph
-    └── tests/          # 按主题拆分的运动学单元测试 (mod.rs, modifiers_trajectory.rs, platforms.rs, sweep_steps.rs)
+    └── tests/          # 按主题拆分的运动学单元测试 (mod.rs, modifiers_trajectory.rs, platforms.rs, simulation.rs, sweep_steps.rs)
 ```
 
 ---
@@ -83,7 +85,7 @@ crates/engine-mover/src/
 
 ## 5. 核心算法与数学公式
 
-### 5.1 4 次迭代胶囊体 Sweep & Slide、下半球跨阶与胶囊体地面支撑（`mover.rs`）
+### 5.1 4 次迭代胶囊体 Sweep & Slide、下半球跨阶与胶囊体地面支撑（`mover/sweep.rs`、`mover/ground.rs`）
 - **扫掠起点与双账本位移记录（对标 UE6 `FMovementRecord`）**：以 $\mathbf{O} = \mathbf{p}_{\text{feet}} + (h + r + 0.01)\hat{\mathbf{y}}$ 为起点最多迭代 4 次，同时累积更新位置的 `total_delta` 与更新自主速度的 `relevant_delta`（离散跨阶抬升与皮肤退穿仅计入 `total_delta`，绝不向 `velocity.y` 注入伪垂直速度尖峰）。命中 `toi > 0` 时留出 `1 mm` 安全裕量：
   $$\Delta\mathbf{p}_{\text{safe}} = \mathbf{d}_{\text{rem}} \cdot \operatorname{clamp}\!\left(\text{toi} - \frac{0.001}{\|\mathbf{d}_{\text{rem}}\|},\ 0,\ 1\right)$$
 - **斜坡切面偏转（`ComputeDeflectedMoveOntoRamp`）**：接地且 `toi > 0`、`n_y >= 0.65` 时先推进 $\Delta\mathbf{p}_{\text{safe}}$，再将剩余水平位移 $\Delta\mathbf{h} = (d_x, 0, d_z)$ 保持水平分量投影至斜坡切平面 $\Delta y = -(n_x d_x + n_z d_z)/n_y$（并对 $H_{\text{step}}$ 限幅）。

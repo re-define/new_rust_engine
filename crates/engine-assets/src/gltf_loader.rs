@@ -1,13 +1,16 @@
 //! glTF mesh, skin, material and scene hierarchy import.
 
+mod assets;
+
 use crate::registry::AssetRegistry;
-use crate::types::{
-    MaterialAsset, MaterialFlags, MeshAsset, ShadingModel, SkeletonAsset, TextureAsset,
-};
+use crate::types::{MaterialAsset, MeshAsset, ShadingModel, SkeletonAsset, TextureAsset};
 use anyhow::{Context, Result};
+use assets::{
+    MeshPrimitives, import_gltf_materials, import_gltf_meshes, import_gltf_skeletons,
+    import_gltf_textures,
+};
 use engine_core::AssetHandle;
 use glam::{Mat4, Vec3};
-use std::collections::HashMap;
 use std::path::Path;
 
 pub struct GltfInstanceSpec {
@@ -85,7 +88,43 @@ type ImportedGltf = (
     Vec<gltf::image::Data>,
     Vec<UvTransform2D>,
 );
-type MeshPrimitives = HashMap<usize, Vec<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>>;
+
+fn parse_khr_uv_transform(mat: &serde_json::Value) -> UvTransform2D {
+    let xf_val = mat
+        .get("pbrMetallicRoughness")
+        .and_then(|p| p.get("baseColorTexture"))
+        .and_then(|t| t.get("extensions"))
+        .and_then(|e| e.get("KHR_texture_transform"))
+        .or_else(|| {
+            mat.get("normalTexture")
+                .and_then(|t| t.get("extensions"))
+                .and_then(|e| e.get("KHR_texture_transform"))
+        });
+    let mut xf = UvTransform2D::default();
+    let Some(obj) = xf_val else {
+        return xf;
+    };
+    if let Some(arr) = obj.get("offset").and_then(|v| v.as_array())
+        && arr.len() >= 2
+    {
+        xf.offset = [
+            arr[0].as_f64().unwrap_or(0.0) as f32,
+            arr[1].as_f64().unwrap_or(0.0) as f32,
+        ];
+    }
+    if let Some(arr) = obj.get("scale").and_then(|v| v.as_array())
+        && arr.len() >= 2
+    {
+        xf.scale = [
+            arr[0].as_f64().unwrap_or(1.0) as f32,
+            arr[1].as_f64().unwrap_or(1.0) as f32,
+        ];
+    }
+    if let Some(rot) = obj.get("rotation").and_then(|v| v.as_f64()) {
+        xf.rotation = rot as f32;
+    }
+    xf
+}
 
 /// Import a glTF 2.0 / GLB scene while natively supporting `KHR_texture_transform` UV transforms
 /// (common in Poly Haven CC0 photogrammetry kits) without requiring extra crate feature flags.
@@ -101,42 +140,7 @@ fn import_gltf_with_khr_uv(path: &Path) -> Result<ImportedGltf> {
             std::fs::read(path).with_context(|| format!("read glTF JSON {}", path.display()))?;
         if let Ok(mut root_val) = serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
             if let Some(mats) = root_val.get("materials").and_then(|v| v.as_array()) {
-                mat_uv_xforms.reserve(mats.len());
-                for m in mats {
-                    let xf_val = m
-                        .get("pbrMetallicRoughness")
-                        .and_then(|p| p.get("baseColorTexture"))
-                        .and_then(|t| t.get("extensions"))
-                        .and_then(|e| e.get("KHR_texture_transform"))
-                        .or_else(|| {
-                            m.get("normalTexture")
-                                .and_then(|t| t.get("extensions"))
-                                .and_then(|e| e.get("KHR_texture_transform"))
-                        });
-                    let mut xf = UvTransform2D::default();
-                    if let Some(obj) = xf_val {
-                        if let Some(arr) = obj.get("offset").and_then(|v| v.as_array())
-                            && arr.len() >= 2
-                        {
-                            xf.offset = [
-                                arr[0].as_f64().unwrap_or(0.0) as f32,
-                                arr[1].as_f64().unwrap_or(0.0) as f32,
-                            ];
-                        }
-                        if let Some(arr) = obj.get("scale").and_then(|v| v.as_array())
-                            && arr.len() >= 2
-                        {
-                            xf.scale = [
-                                arr[0].as_f64().unwrap_or(1.0) as f32,
-                                arr[1].as_f64().unwrap_or(1.0) as f32,
-                            ];
-                        }
-                        if let Some(rot) = obj.get("rotation").and_then(|v| v.as_f64()) {
-                            xf.rotation = rot as f32;
-                        }
-                    }
-                    mat_uv_xforms.push(xf);
-                }
+                mat_uv_xforms.extend(mats.iter().map(parse_khr_uv_transform));
             }
             let stripped_khr = if let Some(req) = root_val
                 .get_mut("extensionsRequired")
@@ -176,338 +180,33 @@ struct GltfContext<'a> {
     doc: &'a gltf::Document,
 }
 
-struct ImportedTextures {
-    handles: Vec<AssetHandle<TextureAsset>>,
-    has_alpha: Vec<bool>,
+struct SceneCollector<'a> {
+    mesh_prims: &'a MeshPrimitives,
+    skeletons: &'a [AssetHandle<SkeletonAsset>],
+    registry: &'a AssetRegistry,
+    instances: Vec<GltfInstanceSpec>,
+    bounds: [Vec3; 2],
 }
 
-struct ImportedMaterials {
-    handles: Vec<AssetHandle<MaterialAsset>>,
-    fallback: AssetHandle<MaterialAsset>,
-}
-
-fn import_gltf_textures(ctx: &GltfContext<'_>, images: &[gltf::image::Data]) -> ImportedTextures {
-    let mut linear_images = std::collections::HashSet::new();
-    for mat in ctx.doc.materials() {
-        if let Some(n) = mat.normal_texture() {
-            linear_images.insert(n.texture().source().index());
-        }
-        if let Some(mr) = mat.pbr_metallic_roughness().metallic_roughness_texture() {
-            linear_images.insert(mr.texture().source().index());
-        }
-        if let Some(occ) = mat.occlusion_texture() {
-            linear_images.insert(occ.texture().source().index());
-        }
-    }
-
-    let doc_images: Vec<_> = ctx.doc.images().collect();
-    let mut handles = Vec::with_capacity(images.len());
-    let mut has_alpha = Vec::with_capacity(images.len());
-    for (idx, img) in images.iter().enumerate() {
-        let (rgba8, alpha) = match img.format {
-            gltf::image::Format::R8G8B8A8 => {
-                let any_trans = img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] < 250);
-                (img.pixels.clone(), any_trans)
-            }
-            gltf::image::Format::R8G8B8 => {
-                let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
-                for &[r, g, b] in img.pixels.as_chunks::<3>().0 {
-                    out.extend_from_slice(&[r, g, b, 255]);
-                }
-                (out, false)
-            }
-            gltf::image::Format::R8 => {
-                let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
-                for &g in &img.pixels {
-                    out.extend_from_slice(&[g, g, g, 255]);
-                }
-                (out, false)
-            }
-            gltf::image::Format::R8G8 => {
-                let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
-                for &[r, g] in img.pixels.as_chunks::<2>().0 {
-                    out.extend_from_slice(&[r, g, 0, 255]);
-                }
-                (out, false)
-            }
-            _ => (vec![255u8; (img.width * img.height * 4) as usize], false),
-        };
-        let img_source = doc_images
-            .get(idx)
-            .and_then(|src| match src.source() {
-                gltf::image::Source::Uri { uri, .. } if !uri.starts_with("data:") => {
-                    ctx.path.parent().map(|dir| dir.join(uri))
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| ctx.path.to_path_buf());
-        let handle = ctx.registry.insert_named_from_path(
-            &format!("{}::tex::{idx}", ctx.prefix),
-            img_source,
-            TextureAsset::new(
-                format!("{}_tex_{idx}", ctx.prefix),
-                img.width,
-                img.height,
-                !linear_images.contains(&idx),
-                rgba8,
-            ),
-        );
-        handles.push(handle);
-        has_alpha.push(alpha);
-    }
-
-    ImportedTextures { handles, has_alpha }
-}
-
-fn import_gltf_materials(
-    ctx: &GltfContext<'_>,
-    textures: &ImportedTextures,
-    default_shading: ShadingModel,
-) -> ImportedMaterials {
-    let mut handles = Vec::new();
-    for (idx, mat) in ctx.doc.materials().enumerate() {
-        let pbr = mat.pbr_metallic_roughness();
-        let base_tex_idx = pbr
-            .base_color_texture()
-            .map(|info| info.texture().source().index());
-        let albedo_tex = base_tex_idx.and_then(|i| textures.handles.get(i).copied());
-        let base_has_alpha = base_tex_idx
-            .and_then(|i| textures.has_alpha.get(i).copied())
-            .unwrap_or(false);
-        let normal_tex = mat.normal_texture().and_then(|info| {
-            textures
-                .handles
-                .get(info.texture().source().index())
-                .copied()
-        });
-        let orm_tex = pbr.metallic_roughness_texture().and_then(|info| {
-            textures
-                .handles
-                .get(info.texture().source().index())
-                .copied()
-        });
-        // Only enable alpha cutout when the base texture actually carries an alpha channel!
-        // Opaque 3D photogrammetry needle glTFs (`.jpg` textures) stay alpha_cutoff = 0.0 ->
-        // unlocking 100% opaque zero-discard Compute SW Micro-Triangle Rasterization!
-        let alpha_cutoff = if !base_has_alpha {
-            0.0
-        } else {
-            match mat.alpha_mode() {
-                gltf::material::AlphaMode::Mask => mat.alpha_cutoff().unwrap_or(0.45),
-                gltf::material::AlphaMode::Blend if default_shading == ShadingModel::FOLIAGE => {
-                    0.42
-                }
-                _ => mat.alpha_cutoff().unwrap_or(0.0),
-            }
-        };
-        let emissive = mat.emissive_factor();
-        let has_emissive = emissive[0].max(emissive[1]).max(emissive[2]) > 0.05;
-        let shading = if has_emissive {
-            ShadingModel::EMITTER
-        } else {
-            default_shading
-        };
-        let mut flags = MaterialFlags::NONE;
-        if mat.double_sided() || shading == ShadingModel::FOLIAGE {
-            flags |= MaterialFlags::DOUBLE_SIDED;
-        }
-        let handle = ctx.registry.insert_named_from_path(
-            &format!("{}::mat::{idx}", ctx.prefix),
-            ctx.path,
-            MaterialAsset {
-                name: mat.name().unwrap_or("gltf_mat").into(),
-                shading,
-                base_color: pbr.base_color_factor(),
-                metallic: pbr.metallic_factor(),
-                roughness: pbr.roughness_factor(),
-                emissive,
-                alpha_cutoff,
-                flags,
-                albedo_tex,
-                normal_tex,
-                orm_tex,
-                ..Default::default()
-            },
-        );
-        handles.push(handle);
-    }
-    let fallback = ctx.registry.insert_named_from_path(
-        &format!("{}::mat::fallback", ctx.prefix),
-        ctx.path,
-        MaterialAsset {
-            shading: default_shading,
-            ..Default::default()
-        },
-    );
-    ImportedMaterials { handles, fallback }
-}
-
-fn import_gltf_skeletons(
-    ctx: &GltfContext<'_>,
-    buffers: &[gltf::buffer::Data],
-) -> Vec<AssetHandle<SkeletonAsset>> {
-    let mut node_parent: HashMap<usize, usize> = HashMap::new();
-    for node in ctx.doc.nodes() {
-        for child in node.children() {
-            node_parent.insert(child.index(), node.index());
-        }
-    }
-
-    let mut skeletons = Vec::new();
-    for (sidx, skin) in ctx.doc.skins().enumerate() {
-        let reader = skin.reader(|b| Some(&buffers[b.index()]));
-        let ibms: Vec<Mat4> = reader
-            .read_inverse_bind_matrices()
-            .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
-            .unwrap_or_default();
-        let joints: Vec<_> = skin.joints().collect();
-        let joint_node_to_idx: HashMap<usize, u16> = joints
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.index(), i as u16))
-            .collect();
-
-        let mut joint_names = Vec::with_capacity(joints.len());
-        let mut parents = Vec::with_capacity(joints.len());
-        let mut bind_locals = Vec::with_capacity(joints.len());
-        for j in &joints {
-            joint_names.push(j.name().unwrap_or("joint").to_owned());
-            let parent = node_parent
-                .get(&j.index())
-                .and_then(|p| joint_node_to_idx.get(p).copied());
-            parents.push(parent);
-            bind_locals.push(Mat4::from_cols_array_2d(&j.transform().matrix()));
-        }
-        let ibms = if ibms.len() == joints.len() {
-            ibms
-        } else {
-            vec![Mat4::IDENTITY; joints.len()]
-        };
-        let skel = ctx.registry.insert_named_from_path(
-            &format!("{}::skel::{sidx}", ctx.prefix),
-            ctx.path,
-            SkeletonAsset {
-                name: skin.name().unwrap_or("skeleton").into(),
-                joint_names,
-                parents,
-                inverse_bind_matrices: ibms,
-                bind_local_transforms: bind_locals,
-            },
-        );
-        skeletons.push(skel);
-    }
-    skeletons
-}
-
-fn import_gltf_meshes(
-    ctx: &GltfContext<'_>,
-    buffers: &[gltf::buffer::Data],
-    mat_uv_xforms: &[UvTransform2D],
-    materials: &ImportedMaterials,
-) -> MeshPrimitives {
-    let mut mesh_prims = MeshPrimitives::new();
-    for mesh in ctx.doc.meshes() {
-        let mut prim_list = Vec::new();
-        for (pidx, prim) in mesh.primitives().enumerate() {
-            let reader = prim.reader(|b| Some(&buffers[b.index()]));
-            let Some(positions) = reader.read_positions().map(|it| it.collect::<Vec<_>>()) else {
-                continue;
-            };
-            let normals: Vec<[f32; 3]> = reader
-                .read_normals()
-                .map(|it| it.collect())
-                .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
-            let mut uvs: Vec<[f32; 2]> = reader
-                .read_tex_coords(0)
-                .map(|tc| tc.into_f32().collect())
-                .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
-            if let Some(m_idx) = prim.material().index()
-                && let Some(xf) = mat_uv_xforms.get(m_idx)
-                && !xf.is_identity()
-            {
-                for uv in &mut uvs {
-                    *uv = xf.apply(*uv);
-                }
-            }
-            let joints: Vec<[u16; 4]> = reader
-                .read_joints(0)
-                .map(|j| j.into_u16().collect())
-                .unwrap_or_default();
-            let weights: Vec<[f32; 4]> = reader
-                .read_weights(0)
-                .map(|w| w.into_f32().collect())
-                .unwrap_or_default();
-            let indices: Vec<u32> = reader
-                .read_indices()
-                .map(|idx| idx.into_u32().collect())
-                .unwrap_or_else(|| (0..positions.len() as u32).collect());
-
-            let mut asset = MeshAsset {
-                name: format!("{}_m{}_p{pidx}", ctx.prefix, mesh.index()),
-                positions,
-                normals,
-                uvs,
-                joints,
-                weights,
-                indices,
-                bounds_center: [0.0; 3],
-                bounds_radius: 0.0,
-                flags: crate::types::MeshFlags::DAG_ELIGIBLE,
-                bake_surface: None,
-            };
-            asset.compute_bounds();
-            let mat_h = prim
-                .material()
-                .index()
-                .and_then(|i| materials.handles.get(i).copied())
-                .unwrap_or(materials.fallback);
-            if let Some(m) = ctx.registry.get(mat_h) {
-                asset.bind_bake_surface(&m, ctx.registry);
-            }
-            let mh = ctx.registry.insert_named_from_path(
-                &format!("{}::mesh::{}::{pidx}", ctx.prefix, mesh.index()),
-                ctx.path,
-                asset,
-            );
-            prim_list.push((mh, mat_h));
-        }
-        mesh_prims.insert(mesh.index(), prim_list);
-    }
-    mesh_prims
-}
-
-fn collect_scene_instances(
-    ctx: &GltfContext<'_>,
-    mesh_prims: &MeshPrimitives,
-    skeletons: &[AssetHandle<SkeletonAsset>],
-) -> (Vec<GltfInstanceSpec>, Vec3, Vec3) {
-    let mut instances = Vec::new();
-    let mut bounds = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
-
-    fn visit(
-        node: gltf::Node,
-        parent_xf: Mat4,
-        mesh_prims: &MeshPrimitives,
-        skeletons: &[AssetHandle<SkeletonAsset>],
-        registry: &AssetRegistry,
-        instances: &mut Vec<GltfInstanceSpec>,
-        bounds: &mut [Vec3; 2],
-    ) {
+impl SceneCollector<'_> {
+    fn visit(&mut self, node: gltf::Node, parent_xf: Mat4) {
         let local = Mat4::from_cols_array_2d(&node.transform().matrix());
         let world = parent_xf * local;
         if let Some(mesh) = node.mesh()
-            && let Some(prims) = mesh_prims.get(&mesh.index())
+            && let Some(prims) = self.mesh_prims.get(&mesh.index())
         {
-            let skel = node.skin().and_then(|s| skeletons.get(s.index()).copied());
+            let skel = node
+                .skin()
+                .and_then(|s| self.skeletons.get(s.index()).copied());
             for &(mh, mat_h) in prims {
-                if let Some(m) = registry.get(mh) {
+                if let Some(m) = self.registry.get(mh) {
                     for &p in &m.positions {
                         let wp = world.transform_point3(Vec3::from_array(p));
-                        bounds[0] = bounds[0].min(wp);
-                        bounds[1] = bounds[1].max(wp);
+                        self.bounds[0] = self.bounds[0].min(wp);
+                        self.bounds[1] = self.bounds[1].max(wp);
                     }
                 }
-                instances.push(GltfInstanceSpec {
+                self.instances.push(GltfInstanceSpec {
                     name: node.name().unwrap_or("gltf_node").to_owned(),
                     transform: world,
                     mesh: mh,
@@ -517,31 +216,34 @@ fn collect_scene_instances(
             }
         }
         for child in node.children() {
-            visit(
-                child, world, mesh_prims, skeletons, registry, instances, bounds,
-            );
+            self.visit(child, world);
         }
     }
+}
 
+fn collect_scene_instances(
+    ctx: &GltfContext<'_>,
+    mesh_prims: &MeshPrimitives,
+    skeletons: &[AssetHandle<SkeletonAsset>],
+) -> (Vec<GltfInstanceSpec>, Vec3, Vec3) {
+    let mut collector = SceneCollector {
+        mesh_prims,
+        skeletons,
+        registry: ctx.registry,
+        instances: Vec::new(),
+        bounds: [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)],
+    };
     if let Some(scene) = ctx.doc.default_scene().or_else(|| ctx.doc.scenes().next()) {
         for root in scene.nodes() {
-            visit(
-                root,
-                Mat4::IDENTITY,
-                mesh_prims,
-                skeletons,
-                ctx.registry,
-                &mut instances,
-                &mut bounds,
-            );
+            collector.visit(root, Mat4::IDENTITY);
         }
     }
-    let [mut bounds_min, mut bounds_max] = bounds;
+    let [mut bounds_min, mut bounds_max] = collector.bounds;
     if !bounds_min.is_finite() {
         bounds_min = Vec3::ZERO;
         bounds_max = Vec3::ZERO;
     }
-    (instances, bounds_min, bounds_max)
+    (collector.instances, bounds_min, bounds_max)
 }
 
 /// Load a glTF 2.0 scene with native `KHR_texture_transform` UV baking into `AssetRegistry`.

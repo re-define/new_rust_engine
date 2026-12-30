@@ -38,6 +38,20 @@ fn selected_column<'a, T: Component>(
     values_mut(&mut *column.data).iter_mut()
 }
 
+fn scatter_column<'a, T: Component>(
+    column: &'a mut Packed,
+    rows: &[Row],
+    tick: u64,
+    out: &mut [Option<&'a mut T>],
+) {
+    let mut data = selected_column::<T>(column, rows, tick);
+    let mut start = 0;
+    for r in rows {
+        out[r.index] = data.nth(r.row - start);
+        start = r.row + 1;
+    }
+}
+
 type PairWith<'a, A, B, C> = Option<(&'a mut A, &'a mut B, Option<&'a mut C>)>;
 
 /// Reject duplicate live entities in `ids` before mutably borrowing any storage.
@@ -127,14 +141,8 @@ fn gather_table_column<'a, T: Component>(
 ) -> Vec<Option<&'a mut T>> {
     let mut out = none_vec(ids.len());
     visit_table_pages(c, registry, ids, allowed, |page_tbl, group| {
-        let Some(col) = page_tbl.cols.get_mut(TypeId::of::<T>()) else {
-            return;
-        };
-        let mut data = selected_column::<T>(col, group, tick);
-        let mut start = 0;
-        for r in group {
-            out[r.index] = data.nth(r.row - start);
-            start = r.row + 1;
+        if let Some(col) = page_tbl.cols.get_mut(TypeId::of::<T>()) {
+            scatter_column::<T>(col, group, tick, &mut out);
         }
     });
     out
@@ -204,12 +212,7 @@ fn gather_table_pair_optional<'a, R: Component, O: Component>(
                 start = r.row + 1;
             }
         } else if let Some(cr) = page_tbl.cols.get_mut(TypeId::of::<R>()) {
-            let mut ir = selected_column::<R>(cr, group, tick);
-            let mut start = 0;
-            for r in group {
-                out_r[r.index] = ir.nth(r.row - start);
-                start = r.row + 1;
-            }
+            scatter_column::<R>(cr, group, tick, &mut out_r);
         }
     });
     (out_r, out_o)
@@ -317,14 +320,8 @@ impl World {
 
         let mut out = none_vec(ids.len());
         self.visit_selected(ids, &[ty], |page, rows, tick| {
-            let Some(col) = page.cols.get_mut(ty) else {
-                return;
-            };
-            let mut data = selected_column::<T>(col, rows, tick);
-            let mut start = 0;
-            for r in rows {
-                out[r.index] = data.nth(r.row - start);
-                start = r.row + 1;
+            if let Some(col) = page.cols.get_mut(ty) {
+                scatter_column::<T>(col, rows, tick, &mut out);
             }
         })?;
         Ok(out)
@@ -360,6 +357,15 @@ impl World {
             return Ok(out);
         }
 
+        self.select_pair_mixed(ids, [ta, tb], (a_sparse, b_sparse))
+    }
+
+    fn select_pair_mixed<A: Component, B: Component>(
+        &mut self,
+        ids: &[EntityId],
+        keys: [TypeId; 2],
+        sparse: (bool, bool),
+    ) -> anyhow::Result<Vec<Option<(&mut A, &mut B)>>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -370,10 +376,10 @@ impl World {
             .map(|&id| self.has_component::<A>(id) && self.has_component::<B>(id))
             .collect();
         let tick = self.components.changes.advance();
-        self.components.changes.write(ta);
-        self.components.changes.write(tb);
+        self.components.changes.write(keys[0]);
+        self.components.changes.write(keys[1]);
 
-        let (va, vb) = match (a_sparse, b_sparse) {
+        let (va, vb) = match sparse {
             (true, true) => {
                 let (sa, sb) = self.sparse.sets_pair_mut::<A, B>();
                 (
@@ -407,11 +413,13 @@ impl World {
             keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2],
             "duplicate component in mutable selection"
         );
-        let a_sparse = self.meta.is_sparse(keys[0]);
-        let b_sparse = self.meta.is_sparse(keys[1]);
-        let c_sparse = self.meta.is_sparse(keys[2]);
+        let sparse = (
+            self.meta.is_sparse(keys[0]),
+            self.meta.is_sparse(keys[1]),
+            self.meta.is_sparse(keys[2]),
+        );
 
-        if !a_sparse && !b_sparse && !c_sparse {
+        if sparse == (false, false, false) {
             let mut out = none_vec(ids.len());
             self.visit_selected(ids, &keys, |page, rows, tick| {
                 let Some((a, b, c)) = page.cols.pair_with_mut::<A, B, C>() else {
@@ -442,6 +450,16 @@ impl World {
             return Ok(out);
         }
 
+        self.select_pair_with_mixed(ids, keys, sparse, include)
+    }
+
+    fn select_pair_with_mixed<A: Component, B: Component, C: Component>(
+        &mut self,
+        ids: &[EntityId],
+        keys: [TypeId; 3],
+        sparse: (bool, bool, bool),
+        include: impl Fn(&C) -> bool,
+    ) -> anyhow::Result<Vec<PairWith<'_, A, B, C>>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -455,18 +473,18 @@ impl World {
             .enumerate()
             .map(|(i, &id)| both[i] && self.component::<C>(id).is_some_and(&include))
             .collect();
-        let any_c = opt_c.iter().any(|&v| v);
 
         let tick = self.components.changes.advance();
         self.components.changes.write(keys[0]);
         self.components.changes.write(keys[1]);
-        if any_c {
+        if opt_c.iter().any(|&v| v) {
             self.components.changes.write(keys[2]);
         }
 
-        let (va, vb, vc) = match (a_sparse, b_sparse, c_sparse) {
+        let (c, r, s) = (&mut self.components, &self.registry, &mut self.sparse);
+        let (va, vb, vc) = match sparse {
             (true, true, true) => {
-                let (sa, sb, sc) = self.sparse.sets_triple_mut::<A, B, C>();
+                let (sa, sb, sc) = s.sets_triple_mut::<A, B, C>();
                 (
                     gather_sparse_column(sa, ids, Some(&both), tick),
                     gather_sparse_column(sb, ids, Some(&both), tick),
@@ -474,82 +492,53 @@ impl World {
                 )
             }
             (true, true, false) => {
-                let (sa, sb) = self.sparse.sets_pair_mut::<A, B>();
+                let (sa, sb) = s.sets_pair_mut::<A, B>();
                 (
                     gather_sparse_column(sa, ids, Some(&both), tick),
                     gather_sparse_column(sb, ids, Some(&both), tick),
-                    gather_table_column::<C>(
-                        &mut self.components,
-                        &self.registry,
-                        ids,
-                        &opt_c,
-                        tick,
-                    ),
+                    gather_table_column::<C>(c, r, ids, &opt_c, tick),
                 )
             }
             (true, false, true) => {
-                let (sa, sc) = self.sparse.sets_pair_mut::<A, C>();
+                let (sa, sc) = s.sets_pair_mut::<A, C>();
                 (
                     gather_sparse_column(sa, ids, Some(&both), tick),
-                    gather_table_column::<B>(
-                        &mut self.components,
-                        &self.registry,
-                        ids,
-                        &both,
-                        tick,
-                    ),
+                    gather_table_column::<B>(c, r, ids, &both, tick),
                     gather_sparse_column(sc, ids, Some(&opt_c), tick),
                 )
             }
             (false, true, true) => {
-                let (sb, sc) = self.sparse.sets_pair_mut::<B, C>();
+                let (sb, sc) = s.sets_pair_mut::<B, C>();
                 (
-                    gather_table_column::<A>(
-                        &mut self.components,
-                        &self.registry,
-                        ids,
-                        &both,
-                        tick,
-                    ),
+                    gather_table_column::<A>(c, r, ids, &both, tick),
                     gather_sparse_column(sb, ids, Some(&both), tick),
                     gather_sparse_column(sc, ids, Some(&opt_c), tick),
                 )
             }
             (false, false, true) => {
-                let (va, vb) = gather_table_pair::<A, B>(
-                    &mut self.components,
-                    &self.registry,
-                    ids,
-                    &both,
-                    tick,
-                );
-                let vc = gather_sparse_column(self.sparse.set_mut::<C>(), ids, Some(&opt_c), tick);
-                (va, vb, vc)
+                let (va, vb) = gather_table_pair::<A, B>(c, r, ids, &both, tick);
+                (
+                    va,
+                    vb,
+                    gather_sparse_column(s.set_mut::<C>(), ids, Some(&opt_c), tick),
+                )
             }
             (false, true, false) => {
                 // `A` and `C` both live in Table storage; borrow them disjointly per page.
-                let (va, vc) = gather_table_pair_optional::<A, C>(
-                    &mut self.components,
-                    &self.registry,
-                    ids,
-                    &both,
-                    &opt_c,
-                    tick,
-                );
-                let vb = gather_sparse_column(self.sparse.set_mut::<B>(), ids, Some(&both), tick);
-                (va, vb, vc)
+                let (va, vc) = gather_table_pair_optional::<A, C>(c, r, ids, &both, &opt_c, tick);
+                (
+                    va,
+                    gather_sparse_column(s.set_mut::<B>(), ids, Some(&both), tick),
+                    vc,
+                )
             }
             (true, false, false) => {
-                let (vb, vc) = gather_table_pair_optional::<B, C>(
-                    &mut self.components,
-                    &self.registry,
-                    ids,
-                    &both,
-                    &opt_c,
-                    tick,
-                );
-                let va = gather_sparse_column(self.sparse.set_mut::<A>(), ids, Some(&both), tick);
-                (va, vb, vc)
+                let (vb, vc) = gather_table_pair_optional::<B, C>(c, r, ids, &both, &opt_c, tick);
+                (
+                    gather_sparse_column(s.set_mut::<A>(), ids, Some(&both), tick),
+                    vb,
+                    vc,
+                )
             }
             (false, false, false) => unreachable!(),
         };

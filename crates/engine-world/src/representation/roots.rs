@@ -1,6 +1,8 @@
 //! Root tiles may be kilometres apart or belong to different mesh families.
 //! A flat, immutable split order avoids walking the full catalog per view.
-use super::*;
+use super::{RepresentationNode, Visitor};
+use glam::{DVec2, DVec3};
+use std::ops::Range;
 
 const LEAF_ROOTS: usize = 16;
 

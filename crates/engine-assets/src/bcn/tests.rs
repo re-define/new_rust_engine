@@ -1,5 +1,6 @@
 use super::encode::BC7_WEIGHTS4;
 use super::*;
+use crate::types::TextureAsset;
 
 /// Independent Khronos-spec BC7 Mode-6 software decoder verifying bit-exact layout!
 fn decode_bc7_mode6_block(bytes: &[u8; 16]) -> [[u8; 4]; 16] {
@@ -138,7 +139,7 @@ fn bc5_normal_roundtrip_accurate() {
 }
 
 #[test]
-fn odd_mips_cover_the_full_image_in_linear_space() {
+fn linear_mip_chain_covers_odd_extents_and_preserves_energy() {
     for (w, h) in [(3, 1), (1, 3), (3, 3), (5, 3), (4, 1), (7, 5)] {
         for bright in 0..w * h {
             let mut image = vec![0; 4 * (w * h) as usize];
@@ -163,6 +164,22 @@ fn odd_mips_cover_the_full_image_in_linear_space() {
     assert_eq!(
         generate_rgba8_mip_chain(&strip, 5, 1, false, false, true)[1].2,
         [51; 8]
+    );
+    // Checkerboard of 0 and 255 sRGB: linear average is 0.5 -> sRGB ~188 (NOT naive 128!).
+    let mut rgba = vec![0u8; 16 * 16 * 4];
+    for y in 0..16 {
+        for x in 0..16 {
+            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+            let o = (y * 16 + x) * 4;
+            rgba[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let mips = generate_rgba8_mip_chain(&rgba, 16, 16, true, false, true);
+    assert_eq!(mips.len(), 5);
+    let avg_r = mips[1].2[0];
+    assert!(
+        (184..=192).contains(&avg_r),
+        "expected linear-space mip avg ~188, got {avg_r}"
     );
 }
 
@@ -190,24 +207,4 @@ fn long_strip_has_a_single_svt_root_and_matching_pool_format() {
         assert!(pages.tile_bytes(0, pages.mips[0].tiles_x, 0).is_none());
         assert_eq!(c.format, CompressedFormat::Bc7Srgb);
     }
-}
-
-#[test]
-fn linear_mip_chain_preserves_energy() {
-    // Checkerboard of 0 and 255 sRGB: linear average is 0.5 -> sRGB ~188 (NOT naive 128!)
-    let mut rgba = vec![0u8; 16 * 16 * 4];
-    for y in 0..16 {
-        for x in 0..16 {
-            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
-            let o = (y * 16 + x) * 4;
-            rgba[o..o + 4].copy_from_slice(&[v, v, v, 255]);
-        }
-    }
-    let mips = generate_rgba8_mip_chain(&rgba, 16, 16, true, false, true);
-    assert_eq!(mips.len(), 5); // 16, 8, 4, 2, 1
-    let avg_r = mips[1].2[0];
-    assert!(
-        (184..=192).contains(&avg_r),
-        "expected linear-space mip avg ~188, got {avg_r}"
-    );
 }

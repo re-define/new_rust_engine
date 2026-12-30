@@ -1,9 +1,11 @@
 //! Traversal probes see the current fixed step. Animation supplies a sampled, warped
 //! root, while only the Mover can accept a path and move the collision capsule.
+use crate::mover::yaw_of;
 use crate::{
     ModeId, MoverComponent, MoverInputCmd, RootMotionDelta, TraversalKind, TraversalMotion,
     TraversalPath, TraversalProbe,
 };
+use engine_core::time::FIXED_DT;
 use engine_physics::{BodyKind, PhysicsSceneQuery, SweepHit};
 use glam::{DVec3, Vec3};
 
@@ -61,12 +63,12 @@ impl MoverComponent {
     ) -> bool {
         let mut last = path.probe.start;
         let offset = self.body_offset() + DVec3::Y * 0.01;
-        let steps = (path.duration_s / engine_core::time::FIXED_DT).ceil() as u32;
+        let steps = (path.duration_s / FIXED_DT).ceil() as u32;
         if !(1..=240).contains(&steps) {
             return false;
         }
         for i in 1..=steps {
-            let phase = (i as f32 * engine_core::time::FIXED_DT / path.duration_s).min(1.);
+            let phase = (i as f32 * FIXED_DT / path.duration_s).min(1.);
             let Some(sample) = motion.sample(path, phase) else {
                 return false;
             };
@@ -196,8 +198,7 @@ impl MoverComponent {
         let path = self.state.traversal.as_ref()?;
         let phase = ((self.state.mode_time + dt) / path.duration_s).min(1.);
         let sample = motion.sample(path, phase)?;
-        let facing = self.state.orientation * Vec3::Z;
-        let turn = path.probe.start_yaw + sample.yaw_delta - facing.x.atan2(facing.z);
+        let turn = path.probe.start_yaw + sample.yaw_delta - yaw_of(self.state.orientation);
         Some(RootMotionDelta {
             translation: sample.translation - (self.state.position - path.probe.start).as_vec3(),
             yaw_delta: turn.sin().atan2(turn.cos()),
@@ -216,11 +217,10 @@ impl MoverComponent {
         let obstacle = self.probe_obstacle_top(fwd, q, reach)?;
         let (floor, kind) = self.classify_landing(fwd, &obstacle, q)?;
         let contacts = self.probe_contacts(fwd, &obstacle, floor.point, kind, q)?;
-        let facing = self.state.orientation * Vec3::Z;
         Some(TraversalProbe {
             start: self.state.position,
             forward: fwd,
-            start_yaw: facing.x.atan2(facing.z),
+            start_yaw: yaw_of(self.state.orientation),
             entry_speed: self.state.velocity.dot(fwd).max(0.),
             radius: self.capsule_radius,
             face: obstacle.face,

@@ -120,7 +120,7 @@ impl RapierBackend {
         if new_origin == self.physics_origin {
             return;
         }
-        let shift_v = vec3_to_na((self.physics_origin - new_origin).as_vec3());
+        let shift_v = world_to_local(new_origin, self.physics_origin);
         for (_, body) in self.bodies.iter_mut() {
             let cur = *body.translation();
             body.set_translation(cur + shift_v, false);
@@ -134,7 +134,7 @@ impl RapierBackend {
             .friction(spawn.friction)
             .restitution(spawn.restitution)
             .user_data(spawn.entity.to_u64() as u128);
-        if matches!(spawn.kind, BodyKind::Dynamic) && spawn.mass > 0.0 {
+        if spawn.kind == BodyKind::Dynamic && spawn.mass > 0.0 {
             builder = builder.mass(spawn.mass);
         }
         builder.build()
@@ -204,7 +204,7 @@ impl RapierBackend {
                     previous: None,
                 },
             );
-            if matches!(spawn.kind, BodyKind::Dynamic) {
+            if spawn.kind == BodyKind::Dynamic {
                 if let Err(idx) = self
                     .dynamic_entities
                     .binary_search_by_key(&spawn.entity.to_u64(), |e| e.to_u64())

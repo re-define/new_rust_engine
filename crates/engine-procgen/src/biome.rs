@@ -67,6 +67,38 @@ pub struct PcgChunk {
     pub seed: u64,
 }
 
+impl PcgChunk {
+    // Exact 3-tier boundary decomposition (`Tier 0 Interiors -> Tier 1 Decoupled Edges -> Tier 2 Corners`):
+    // - Tier 0: `dist_x >= h && dist_z >= h` (separated from other chunks' interiors by >= 2h > r)
+    // - Tier 1: `(dist_x < h && dist_z >= c)` or `(dist_z < h && dist_x >= c)` where `c = 1.75 * h`.
+    //   Any X-edge and Z-edge are separated by >= sqrt(0.75^2 + 0.75^2) * h = 1.0607 * h > h, so every
+    //   edge strip in the infinite 2D plane is 100% mutually independent and depends ONLY on Tier 0!
+    // - Tier 2: corner patches (`dist_x < c && dist_z < c` outside Tier 0), separated by `L - 2c >= h`
+    //   and depending ONLY on the 4 adjacent Tier 0 interiors + 4 adjacent Tier 1 edges inside the 3×3!
+    fn boundary_tier(self, [nx, nz]: [f32; 2], [x, z]: [f32; 2], h: f32) -> Option<usize> {
+        let distance = |d: f32| {
+            let local = d.clamp(0.0, self.size);
+            local.min(self.size - local)
+        };
+        let dx = distance(x - nx);
+        let dz = distance(z - nz);
+        if dx >= h && dz >= h {
+            // All neighbor interiors participate in transitive greedy placement.
+            return Some(0);
+        }
+        let [x0, z0] = self.origin;
+        let near_x = (x - x0).abs().min((x - (x0 + self.size)).abs());
+        let near_z = (z - z0).abs().min((z - (z0 + self.size)).abs());
+        let c = 1.75 * h;
+        // Outside interiors only the four touching corners and seams affect this chunk.
+        if dx < c && dz < c {
+            (near_x < c && near_z < c).then_some(2)
+        } else {
+            ((dx < h && near_x < h) || (dz < h && near_z < h)).then_some(1)
+        }
+    }
+}
+
 /// A scene can override candidate placement without reimplementing terrain
 /// tests, spacing, scaling, or deterministic seeding. Offsets are cell-local.
 pub trait PointPattern {
@@ -179,7 +211,9 @@ impl PoissonGrid {
     }
 }
 
-pub(crate) struct SurfaceSamplers<H, N, S, E> {
+/// Closure-based terrain surface queries shared by biome evaluation and `HiGen` scheduling.
+#[derive(Clone, Copy)]
+pub struct SurfaceSamplers<H, N, S, E> {
     pub height: H,
     pub normal: N,
     pub shore_dist: S,
@@ -404,62 +438,29 @@ where
     S: Fn(f32, f32) -> f32,
     E: Fn(f32, f32) -> bool,
 {
+    let samplers = SurfaceSamplers {
+        height: height_fn,
+        normal: normal_fn,
+        shore_dist: shore_dist_fn,
+        exclude: exclude_fn,
+    };
     evaluate_pcg_chunk_ex(
         pattern,
         chunk,
         rules,
         BiomeEvaluationOptions::default(),
-        height_fn,
-        normal_fn,
-        shore_dist_fn,
-        exclude_fn,
+        &samplers,
     )
-}
-
-impl PcgChunk {
-    // Exact 3-tier boundary decomposition (`Tier 0 Interiors -> Tier 1 Decoupled Edges -> Tier 2 Corners`):
-    // - Tier 0: `dist_x >= h && dist_z >= h` (separated from other chunks' interiors by >= 2h > r)
-    // - Tier 1: `(dist_x < h && dist_z >= c)` or `(dist_z < h && dist_x >= c)` where `c = 1.75 * h`.
-    //   Any X-edge and Z-edge are separated by >= sqrt(0.75^2 + 0.75^2) * h = 1.0607 * h > h, so every
-    //   edge strip in the infinite 2D plane is 100% mutually independent and depends ONLY on Tier 0!
-    // - Tier 2: corner patches (`dist_x < c && dist_z < c` outside Tier 0), separated by `L - 2c >= h`
-    //   and depending ONLY on the 4 adjacent Tier 0 interiors + 4 adjacent Tier 1 edges inside the 3×3!
-    fn boundary_tier(self, [nx, nz]: [f32; 2], [x, z]: [f32; 2], h: f32) -> Option<usize> {
-        let distance = |d: f32| {
-            let local = d.clamp(0.0, self.size);
-            local.min(self.size - local)
-        };
-        let dx = distance(x - nx);
-        let dz = distance(z - nz);
-        if dx >= h && dz >= h {
-            // All neighbor interiors participate in transitive greedy placement.
-            return Some(0);
-        }
-        let [x0, z0] = self.origin;
-        let near_x = (x - x0).abs().min((x - (x0 + self.size)).abs());
-        let near_z = (z - z0).abs().min((z - (z0 + self.size)).abs());
-        let c = 1.75 * h;
-        // Outside interiors only the four touching corners and seams affect this chunk.
-        if dx < c && dz < c {
-            (near_x < c && near_z < c).then_some(2)
-        } else {
-            ((dx < h && near_x < h) || (dz < h && near_z < h)).then_some(1)
-        }
-    }
 }
 
 /// Extended PCG evaluator with O(1) cross-layer Poisson exclusion, continuous steepness density,
 /// and 3×3 deterministic halo neighbor seeding eliminating chunk-border dead-zone corridors.
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_pcg_chunk_ex<H, N, S, E>(
     pattern: &dyn PointPattern,
     chunk: PcgChunk,
     rules: &[BiomeLayerRule],
     options: BiomeEvaluationOptions,
-    height_fn: H,
-    normal_fn: N,
-    shore_dist_fn: S,
-    exclude_fn: E,
+    samplers: &SurfaceSamplers<H, N, S, E>,
 ) -> Vec<PcgPlacement>
 where
     H: Fn(f32, f32) -> f32,
@@ -467,13 +468,7 @@ where
     S: Fn(f32, f32) -> f32,
     E: Fn(f32, f32) -> bool,
 {
-    let samplers = SurfaceSamplers {
-        height: height_fn,
-        normal: normal_fn,
-        shore_dist: shore_dist_fn,
-        exclude: exclude_fn,
-    };
-    BiomeEvalScratch::default().evaluate(pattern, chunk, rules, options, &samplers)
+    BiomeEvalScratch::default().evaluate(pattern, chunk, rules, options, samplers)
 }
 
 #[cfg(test)]

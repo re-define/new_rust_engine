@@ -1,6 +1,6 @@
 //! Runtime handles, data channel events, emitter state, and ribbon/lightning structs.
 
-use crate::asset::{EmitterSpawn, VfxSystemAsset, VfxSystemId};
+use crate::asset::{EmitterSpawn, LoopBehavior, VfxSystemAsset, VfxSystemId};
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
 use std::collections::VecDeque;
@@ -160,6 +160,45 @@ pub(super) struct VfxSystemInstance {
     pub emitter_states: Vec<VfxEmitterState>,
 }
 
+impl VfxSystemInstance {
+    /// Advance the instance clock by `dt`, handle loop transitions, and return normalized age `[0, 1]`.
+    pub(super) fn advance_clock(&mut self, dt: f32) -> f32 {
+        let duration = self.asset.duration_s.max(0.01);
+        self.age_s += dt;
+        if self.age_s >= duration {
+            self.loops_completed = self.loops_completed.saturating_add(1);
+            self.alive = match self.asset.loop_behavior {
+                LoopBehavior::Once => false,
+                LoopBehavior::Infinite => true,
+                LoopBehavior::Multiple(n) => self.loops_completed < n,
+            };
+            if self.alive {
+                self.age_s %= duration;
+                for es in &mut self.emitter_states {
+                    if let VfxEmitterState::Sprite(s) = es {
+                        s.fired_bursts.fill(false);
+                    }
+                }
+            }
+        }
+        (self.age_s / duration).min(1.0)
+    }
+}
+
+/// Shared per-instance frame context passed to emitter tick and GPU packet encoders.
+#[derive(Clone, Copy)]
+pub(super) struct EmitterTickContext {
+    pub(super) position: DVec3,
+    pub(super) rotation: Quat,
+    pub(super) scale: f32,
+    pub(super) color_tint: [f32; 3],
+    pub(super) age_s: f32,
+    pub(super) norm_age: f32,
+    pub(super) alive: bool,
+    pub(super) in_range: bool,
+    pub(super) camera_world_pos: DVec3,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RibbonSample {
     pub(super) base: DVec3,
@@ -167,6 +206,19 @@ pub(super) struct RibbonSample {
     pub(super) age_s: f32,
     pub(super) max_age_s: f32,
     pub(super) color_hdr: [f32; 4],
+}
+
+impl RibbonSample {
+    #[inline]
+    pub(super) fn new(base: DVec3, tip: DVec3, color_hdr: [f32; 4], max_age_s: f32) -> Self {
+        Self {
+            base,
+            tip,
+            age_s: 0.0,
+            max_age_s: max_age_s.max(0.05),
+            color_hdr,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -284,12 +284,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arena_rejects_mib_that_would_wrap_to_a_small_pool() {
+    fn arena_rejects_wrapping_mib_and_recycles_across_bitmap_words() {
         assert!(WorldMemoryArena::with_megabytes((1 << 28) + 1).is_err());
-    }
 
-    #[test]
-    fn arena_exhaust_and_recycle_across_bitmap_words() {
         let mut arena = WorldMemoryArena::new(65).unwrap();
         let ids: Vec<_> = (0..65)
             .map(|_| arena.alloc_block(1, 0, 256).unwrap())

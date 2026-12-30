@@ -160,119 +160,169 @@ pub(super) fn compile(
     });
     ensure!(!specs.is_empty(), "no pose databases configured");
     let mut databases = Vec::<Database>::with_capacity(specs.len());
-    let total_poses = bank.poses.len();
     for (slot, spec) in specs.into_iter().enumerate() {
-        let name = spec.name;
         ensure!(
-            !name.trim().is_empty() && !databases.iter().any(|d| d.name == name),
-            "invalid or duplicate pose database '{name}'"
+            !spec.name.trim().is_empty() && !databases.iter().any(|d| d.name == spec.name),
+            "invalid or duplicate pose database '{}'",
+            spec.name
         );
-        ensure!(spec.bias.is_finite(), "invalid cost in '{name}'");
-        let mut included = vec![false; bank.clips.len()];
-        for pattern in spec.clips {
-            let prefix = pattern.strip_suffix('*');
-            ensure!(
-                !prefix.unwrap_or(&pattern).contains('*'),
-                "expected a clip name or trailing wildcard in '{name}'"
-            );
-            let mut found = false;
-            for ((_, clip), slot) in bank.clips.iter().zip(&mut included) {
-                if prefix.map_or_else(|| clip == &pattern, |p| clip.starts_with(p)) {
-                    *slot = true;
-                    found = true;
-                }
-            }
-            ensure!(found, "no clips matched '{pattern}' in '{name}'");
-        }
-        let samples = bank
-            .clips
-            .iter()
-            .zip(included)
-            .filter(|(_, use_clip)| *use_clip)
-            .flat_map(|((range, _), _)| range.clone())
-            .collect::<Vec<_>>();
-        ensure!(!samples.is_empty(), "empty pose database '{name}'");
-
-        let mut in_db = vec![false; total_poses];
-        for &s in &samples {
-            in_db[s] = true;
-        }
-
-        let mut blocked = if spec.block_transitions.is_empty() {
-            Vec::new()
-        } else {
-            vec![false; total_poses]
-        };
-        for w in &spec.block_transitions {
-            let r = clip_phase_range(bank, &w.clip, w.start_phase, w.end_phase)?;
-            for s in r {
-                if in_db[s] {
-                    blocked[s] = true;
-                }
-            }
-        }
-
-        let mut cost_biases = if spec.cost_modifiers.is_empty() {
-            Vec::new()
-        } else {
-            vec![0.0f32; total_poses]
-        };
-        let mut min_cost_bias = 0.0f32;
-        for m in &spec.cost_modifiers {
-            ensure!(m.cost_bias.is_finite(), "invalid cost_bias in '{name}'");
-            let r = clip_phase_range(bank, &m.clip, m.start_phase, m.end_phase)?;
-            for s in r {
-                if in_db[s] {
-                    cost_biases[s] += m.cost_bias;
-                    min_cost_bias = min_cost_bias.min(cost_biases[s]);
-                }
-            }
-        }
-
-        let mut event_tags: HashMap<String, Vec<usize>> = HashMap::new();
-        for ev in &spec.events {
-            ensure!(
-                !ev.tag.trim().is_empty(),
-                "empty pose event tag in '{name}'"
-            );
-            let (lo, hi) = match (ev.phase, ev.start_phase, ev.end_phase) {
-                (Some(p), None, None) => (p, p),
-                (None, Some(s), Some(e)) => (s, e),
-                (Some(p), Some(s), Some(e)) => (s.min(p), e.max(p)),
-                _ => anyhow::bail!(
-                    "pose event '{}' in '{name}' needs either 'phase' or 'start_phase'+'end_phase'",
-                    ev.tag
-                ),
-            };
-            let r = clip_phase_range(bank, &ev.clip, lo, hi)?;
-            let entry = event_tags.entry(ev.tag.clone()).or_default();
-            for s in r {
-                if in_db[s] {
-                    entry.push(s);
-                }
-            }
-        }
-        for list in event_tags.values_mut() {
-            list.sort_unstable();
-            list.dedup();
-        }
-
-        let mode = spec.index.unwrap_or(default_index);
-        let index = DatabaseIndex::build(mode, &samples, matrix, dims);
-
-        databases.push(Database {
-            id: DatabaseId { generation, slot },
-            name,
-            bias: spec.bias,
-            samples,
-            index,
-            blocked,
-            cost_biases,
-            min_cost_bias,
-            event_tags,
-        });
+        let id = DatabaseId { generation, slot };
+        databases.push(compile_database(
+            bank,
+            spec,
+            id,
+            default_index,
+            matrix,
+            dims,
+        )?);
     }
     Ok(databases)
+}
+
+fn compile_database(
+    bank: &MotionBank,
+    spec: Spec,
+    id: DatabaseId,
+    default_index: PoseSearchIndexMode,
+    matrix: &[f32],
+    dims: usize,
+) -> Result<Database> {
+    let name = spec.name;
+    ensure!(spec.bias.is_finite(), "invalid cost in '{name}'");
+    let mut included = vec![false; bank.clips.len()];
+    for pattern in spec.clips {
+        let prefix = pattern.strip_suffix('*');
+        ensure!(
+            !prefix.unwrap_or(&pattern).contains('*'),
+            "expected a clip name or trailing wildcard in '{name}'"
+        );
+        let mut found = false;
+        for ((_, clip), slot) in bank.clips.iter().zip(&mut included) {
+            if prefix.map_or_else(|| clip == &pattern, |p| clip.starts_with(p)) {
+                *slot = true;
+                found = true;
+            }
+        }
+        ensure!(found, "no clips matched '{pattern}' in '{name}'");
+    }
+    let samples = bank
+        .clips
+        .iter()
+        .zip(included)
+        .filter(|(_, use_clip)| *use_clip)
+        .flat_map(|((range, _), _)| range.clone())
+        .collect::<Vec<_>>();
+    ensure!(!samples.is_empty(), "empty pose database '{name}'");
+
+    let mut in_db = vec![false; bank.poses.len()];
+    for &s in &samples {
+        in_db[s] = true;
+    }
+    let annotations = compile_annotations(
+        bank,
+        &name,
+        &in_db,
+        &spec.block_transitions,
+        &spec.cost_modifiers,
+        &spec.events,
+    )?;
+    let mode = spec.index.unwrap_or(default_index);
+    let index = DatabaseIndex::build(mode, &samples, matrix, dims);
+
+    Ok(Database {
+        id,
+        name,
+        bias: spec.bias,
+        samples,
+        index,
+        blocked: annotations.blocked,
+        cost_biases: annotations.cost_biases,
+        min_cost_bias: annotations.min_cost_bias,
+        event_tags: annotations.event_tags,
+    })
+}
+
+struct CompiledAnnotations {
+    blocked: Vec<bool>,
+    cost_biases: Vec<f32>,
+    min_cost_bias: f32,
+    event_tags: HashMap<String, Vec<usize>>,
+}
+
+fn compile_annotations(
+    bank: &MotionBank,
+    name: &str,
+    in_db: &[bool],
+    block_transitions: &[BlockWindowSpec],
+    cost_modifiers: &[CostModifierSpec],
+    events: &[PoseEventSpec],
+) -> Result<CompiledAnnotations> {
+    let total_poses = in_db.len();
+    let mut blocked = if block_transitions.is_empty() {
+        Vec::new()
+    } else {
+        vec![false; total_poses]
+    };
+    for w in block_transitions {
+        let r = clip_phase_range(bank, &w.clip, w.start_phase, w.end_phase)?;
+        for s in r {
+            if in_db[s] {
+                blocked[s] = true;
+            }
+        }
+    }
+
+    let mut cost_biases = if cost_modifiers.is_empty() {
+        Vec::new()
+    } else {
+        vec![0.0f32; total_poses]
+    };
+    let mut min_cost_bias = 0.0f32;
+    for m in cost_modifiers {
+        ensure!(m.cost_bias.is_finite(), "invalid cost_bias in '{name}'");
+        let r = clip_phase_range(bank, &m.clip, m.start_phase, m.end_phase)?;
+        for s in r {
+            if in_db[s] {
+                cost_biases[s] += m.cost_bias;
+                min_cost_bias = min_cost_bias.min(cost_biases[s]);
+            }
+        }
+    }
+
+    let mut event_tags: HashMap<String, Vec<usize>> = HashMap::new();
+    for ev in events {
+        ensure!(
+            !ev.tag.trim().is_empty(),
+            "empty pose event tag in '{name}'"
+        );
+        let (lo, hi) = match (ev.phase, ev.start_phase, ev.end_phase) {
+            (Some(p), None, None) => (p, p),
+            (None, Some(s), Some(e)) => (s, e),
+            (Some(p), Some(s), Some(e)) => (s.min(p), e.max(p)),
+            _ => anyhow::bail!(
+                "pose event '{}' in '{name}' needs either 'phase' or 'start_phase'+'end_phase'",
+                ev.tag
+            ),
+        };
+        let r = clip_phase_range(bank, &ev.clip, lo, hi)?;
+        let entry = event_tags.entry(ev.tag.clone()).or_default();
+        for s in r {
+            if in_db[s] {
+                entry.push(s);
+            }
+        }
+    }
+    for list in event_tags.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+
+    Ok(CompiledAnnotations {
+        blocked,
+        cost_biases,
+        min_cost_bias,
+        event_tags,
+    })
 }
 
 impl MotionBank {

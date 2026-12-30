@@ -81,7 +81,7 @@ C_{\text{target}} = \max(1,\; 4W), \qquad
 G = \max\!\left(1,\; G_{\min},\; \left\lceil \frac{N}{C_{\text{target}}} \right\rceil\right)
 $$
 
-- **两段式自旋休眠**：空闲 Worker 先执行 `spin_iters`（默认 32）次 `spin_loop()`，每 8 次迭代重探一次任务队列；仍为空则在 `park_lock` 内执行 `sleeping.fetch_add(1, SeqCst)` 并二次校验 `!shutdown && !has_any_work()` 后挂起于 `Condvar`。入队端执行 `fence(SeqCst)` 后仅当 `sleeping.load(SeqCst) > 0` 时唤醒休眠线程。
+- **两段式自旋休眠**：空闲 Worker 先执行 `spin_iters`（默认 32）次 `spin_loop()`，每 8 次迭代重探一次任务队列；仍为空则在 `park_lock` 内执行 `sleeping.fetch_add(1, SeqCst)` 并二次校验 `!shutdown && !has_any_work()` 后挂起于 `Condvar`。入队端执行 `fence(SeqCst)` 后仅当 `sleeping.load(Relaxed) > 0` 时唤醒休眠线程。
 
 ### 5.3 `IoPool` 线性老化防饥饿打分方程
 

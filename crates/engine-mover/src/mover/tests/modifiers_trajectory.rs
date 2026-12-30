@@ -117,29 +117,33 @@ fn instant_effects_modifiers_stance_and_hierarchical_gameplay_tag_cancellation()
 
     let mut mover = MoverComponent::new(EntityId::new(2, 1), DVec3::ZERO, Quat::IDENTITY);
     mover.set_speeds(6.0, 8.0);
-    mover.walking.accel = 200.0;
     let mut clock = EngineClock::default();
 
-    // Mount crouch stance modifier + verify capsule height, speed scaling, and active tag.
+    // Mount crouch stance modifier at default accel=16.0: verify capsule height,
+    // speed convergence to exact 3.0 m/s, trajectory agreement, and active tag.
     let handle = mover.add_modifier(Box::new(StanceModifier::crouch(0.28, 0.5, crouch_tag)));
     mover.blackboard.set_scalar("stamina", 42.0);
-    for _ in 0..10 {
-        mover.simulate_frame(
-            &MoverInputCmd {
-                move_intent: Vec3::X,
-                ..Default::default()
-            },
-            None,
-            clock.advance(FrameInput::BENCHMARK).steps,
-        );
+    let cmd = MoverInputCmd {
+        move_intent: Vec3::X,
+        ..Default::default()
+    };
+    for _ in 0..45 {
+        mover.simulate_frame(&cmd, None, clock.advance(FrameInput::BENCHMARK).steps);
     }
     assert!((mover.current_half_height() - 0.28).abs() < 1e-5);
     assert!((mover.blackboard.speed_scale - 0.5).abs() < 1e-5);
     assert!(mover.blackboard.active_tags.has_exact(crouch_tag));
     assert!(
-        (mover.state.velocity.x - 3.0).abs() < 0.2,
-        "crouch speed_scale=0.5 should cap speed near 3.0 m/s, got {}",
+        (mover.state.velocity.x - 3.0).abs() < 0.05,
+        "crouch speed_scale=0.5 at default accel=16.0 must converge to 3.0 m/s, got {}",
         mover.state.velocity.x
+    );
+    // Trajectory prediction must agree with simulation (no double speed_scale multiplication!).
+    let pred = mover.predict_with_query(&cmd, None);
+    assert!(
+        (pred.points[2].local_offset.length() - 1.8).abs() < 0.12,
+        "0.6s predicted distance at 3.0 m/s should be ~1.8m, got {:?}",
+        pred.points[2].local_offset
     );
 
     let cp = mover.checkpoint();
@@ -195,38 +199,6 @@ fn simultaneous_expiry_and_tag_cancellation_preserve_other_stances() {
     assert_eq!(mover.cancel_modifiers_by_exact_tag(crouch), 2);
     assert_eq!(mover.blackboard.speed_scale, 1.0);
     assert_eq!(mover.current_half_height(), mover.capsule_half_height);
-}
-
-#[test]
-fn stance_modifier_converges_to_exact_scaled_speed_at_default_accel() {
-    let mut reg = engine_core::GameplayTagRegistry::new();
-    let crouch_tag = reg.register("Movement.Stance.Crouch");
-    let mut mover = MoverComponent::new(EntityId::new(22, 1), DVec3::ZERO, Quat::IDENTITY);
-    mover.set_speeds(6.0, 8.0);
-    // Keep default `walking.accel = 16.0` (must converge to 3.0 m/s, NOT ~1.28 m/s fixed point!).
-    mover.add_modifier(Box::new(crate::StanceModifier::crouch(
-        0.28, 0.5, crouch_tag,
-    )));
-    let cmd = MoverInputCmd {
-        move_intent: Vec3::X,
-        ..Default::default()
-    };
-    let mut clock = EngineClock::default();
-    for _ in 0..45 {
-        mover.simulate_frame(&cmd, None, clock.advance(FrameInput::BENCHMARK).steps);
-    }
-    assert!(
-        (mover.state.velocity.x - 3.0).abs() < 0.05,
-        "crouch speed_scale=0.5 at default accel=16.0 must converge to 3.0 m/s, got {}",
-        mover.state.velocity.x
-    );
-    // Trajectory prediction must agree with simulation (no double speed_scale multiplication!).
-    let pred = mover.predict_with_query(&cmd, None);
-    assert!(
-        (pred.points[2].local_offset.length() - 1.8).abs() < 0.12,
-        "0.6s predicted distance at 3.0 m/s should be ~1.8m, got {:?}",
-        pred.points[2].local_offset
-    );
 }
 
 #[test]

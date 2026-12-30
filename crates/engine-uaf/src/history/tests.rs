@@ -126,15 +126,15 @@ fn history_uses_actual_hip_relative_joints_and_replaces_publication_in_place() {
 }
 
 #[test]
-fn configurable_capacity_sampling_interval_and_curves() {
+fn configurable_capacity_sampling_curves_sparse_bones_and_root_recovery() {
     let binding = test_binding();
     let mut h = PoseHistory::default();
     h.configure(PoseHistoryConfig {
         pose_count: 8,
         sampling_interval_s: 0.05,
-        collected_bones: vec![0, 1],
+        collected_bones: Vec::new(),
         collected_curves: vec!["speed".into()],
-        root_bone_recovery_time_s: 0.2,
+        root_bone_recovery_time_s: 0.0,
     });
     h.prepare(PoseStage::PostIk, HistoryScope::Full, &binding, 3);
     let pose = [Mat4::IDENTITY; 3];
@@ -148,10 +148,7 @@ fn configurable_capacity_sampling_interval_and_curves() {
     assert_eq!(latest_speed, 11.0);
     let older_speed = h.curve_value("speed", 0.05).unwrap();
     assert!(older_speed < latest_speed);
-}
 
-#[test]
-fn sparse_collected_bones_subset_and_root_bone_recovery() {
     let mut binding = test_binding();
     binding.hip_joint_idx = Some(0);
     binding.ankles_left_right = [None, None];

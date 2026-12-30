@@ -32,6 +32,57 @@ fn pack_normal_and_sggx(n: Vec3, ndf_alpha: f32) -> u32 {
     enc(nn.x) | (enc(nn.y) << 8) | (enc(nn.z) << 16) | (alpha_u8 << 24)
 }
 
+const DIRS6: [[i32; 3]; 6] = [
+    [-1, 0, 0],
+    [1, 0, 0],
+    [0, -1, 0],
+    [0, 1, 0],
+    [0, 0, -1],
+    [0, 0, 1],
+];
+
+fn encode_voxel_cell(
+    grid: &HashMap<[i32; 3], DagVoxel>,
+    g: [i32; 3],
+    material: u32,
+) -> (GpuVoxelCell, DagVoxel) {
+    let v = &grid[&g];
+    let mut exposed = 0u32;
+    for (f, d) in DIRS6.iter().enumerate() {
+        if !grid.contains_key(&[g[0] + d[0], g[1] + d[1], g[2] + d[2]]) {
+            exposed |= 1u32 << f;
+        }
+    }
+    // Preserve authored AO. Neighbour occupancy changes with LOD
+    // and must not independently darken the voxel representation.
+    let (mut sggx_axis, sggx_alpha) = v.ndf.fit_isotropic();
+    if sggx_axis.dot(v.avg_nrm_dir) < 0.0 {
+        sggx_axis = -sggx_axis;
+    }
+    let ndf_code = Sggx::encode_ndf_alpha(sggx_alpha);
+
+    let exp6 = (if exposed == 0 { 63 } else { exposed }) & 63;
+    let cov_u8 = (v.coverage.clamp(0., 1.) * 255.0).round() as u32 & 0xFF;
+    let uv_u9 = (v.uv.x.rem_euclid(1.0) * 511.0).round() as u32 & 0x1FF;
+    let uv_v9 = (v.uv.y.rem_euclid(1.0) * 511.0).round() as u32 & 0x1FF;
+    let packed_meta = exp6 | (cov_u8 << 6) | (uv_u9 << 14) | (uv_v9 << 23);
+
+    let [color_rough, emission] = v.sample.packed();
+    let properties = u32::from_le_bytes(
+        [v.ao, v.cls, v.sample.metal, v.sample.slope]
+            .map(|x| (x.clamp(0., 1.) * 255.).round() as u8),
+    );
+    let cell = GpuVoxelCell {
+        material,
+        color_rough,
+        emission,
+        properties,
+        packed_normal: pack_normal_and_sggx(sggx_axis, ndf_code),
+        exposed_mask: packed_meta,
+    };
+    (cell, v.clone())
+}
+
 struct BuiltBrick {
     brick: GpuVoxelBrick,
     cells: Vec<GpuVoxelCell>,
@@ -94,51 +145,10 @@ fn build_brick(
 
     let mut brick_cells = Vec::with_capacity(occ.count_ones() as usize);
     let mut brick_voxels = Vec::with_capacity(occ.count_ones() as usize);
-    const DIRS6: [[i32; 3]; 6] = [
-        [-1, 0, 0],
-        [1, 0, 0],
-        [0, -1, 0],
-        [0, 1, 0],
-        [0, 0, -1],
-        [0, 0, 1],
-    ];
-
     for g in bit_to_grid.into_iter().flatten() {
-        let v = &grid[&g];
-        let mut exposed = 0u32;
-        for (f, d) in DIRS6.iter().enumerate() {
-            if !grid.contains_key(&[g[0] + d[0], g[1] + d[1], g[2] + d[2]]) {
-                exposed |= 1u32 << f;
-            }
-        }
-        // Preserve authored AO. Neighbour occupancy changes with LOD
-        // and must not independently darken the voxel representation.
-        let (mut sggx_axis, sggx_alpha) = v.ndf.fit_isotropic();
-        if sggx_axis.dot(v.avg_nrm_dir) < 0.0 {
-            sggx_axis = -sggx_axis;
-        }
-        let ndf_code = Sggx::encode_ndf_alpha(sggx_alpha);
-
-        let exp6 = (if exposed == 0 { 63 } else { exposed }) & 63;
-        let cov_u8 = (v.coverage.clamp(0., 1.) * 255.0).round() as u32 & 0xFF;
-        let uv_u9 = (v.uv.x.rem_euclid(1.0) * 511.0).round() as u32 & 0x1FF;
-        let uv_v9 = (v.uv.y.rem_euclid(1.0) * 511.0).round() as u32 & 0x1FF;
-        let packed_meta = exp6 | (cov_u8 << 6) | (uv_u9 << 14) | (uv_v9 << 23);
-
-        let [color_rough, emission] = v.sample.packed();
-        let properties = u32::from_le_bytes(
-            [v.ao, v.cls, v.sample.metal, v.sample.slope]
-                .map(|x| (x.clamp(0., 1.) * 255.).round() as u8),
-        );
-        brick_cells.push(GpuVoxelCell {
-            material,
-            color_rough,
-            emission,
-            properties,
-            packed_normal: pack_normal_and_sggx(sggx_axis, ndf_code),
-            exposed_mask: packed_meta,
-        });
-        brick_voxels.push(v.clone());
+        let (cell, voxel) = encode_voxel_cell(grid, g, material);
+        brick_cells.push(cell);
+        brick_voxels.push(voxel);
     }
 
     let origin = Vec3::new(

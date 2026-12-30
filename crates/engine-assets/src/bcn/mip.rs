@@ -1,5 +1,5 @@
 //! Area-preserving box reduction. Mip dimensions always round down, as on the GPU.
-use super::{TextureUsage, linear_to_srgb_u8, srgb_u8_to_linear};
+use super::{TextureUsage, linear_to_srgb_u8, srgb_u8_to_linear_lut};
 use crate::{MaterialAsset, material_graph::Input};
 use glam::{Vec3, Vec4};
 
@@ -24,7 +24,7 @@ fn axis_weights(src: u32, i: u32) -> [f32; 3] {
 type Chain = Vec<(u32, u32, Vec<u8>)>;
 
 struct Filter {
-    srgb: Option<[f32; 256]>,
+    srgb: Option<&'static [f32; 256]>,
     normal: bool,
     // Length of each previous mean, retained until the next reduction.
     lengths: Vec<f32>,
@@ -40,7 +40,7 @@ impl Filter {
                 .normalize_or(Vec3::Z);
             return (v * self.lengths.get(i).copied().unwrap_or(1.)).extend(0.);
         }
-        if let Some(lut) = &self.srgb {
+        if let Some(lut) = self.srgb {
             Vec4::new(lut[r as usize], lut[g as usize], lut[b as usize], a as f32)
         } else {
             Vec4::new(r as f32, g as f32, b as f32, a as f32)
@@ -150,8 +150,7 @@ pub(super) fn build(
     if gen_mips {
         let mut filter = Filter {
             lengths: Vec::new(),
-            srgb: (is_srgb && !is_normal_map)
-                .then(|| std::array::from_fn(|i| srgb_u8_to_linear(i as u8))),
+            srgb: (is_srgb && !is_normal_map).then(srgb_u8_to_linear_lut),
             normal: is_normal_map,
         };
         while let Some((w, h, src)) = chain.last() {

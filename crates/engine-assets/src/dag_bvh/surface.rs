@@ -169,7 +169,7 @@ pub(super) fn bound(
 mod tests {
     use super::*;
     #[test]
-    fn translated_patch_bound_is_tight_in_both_directions() {
+    fn surface_bound_is_tight_for_translations_retriangulations_and_openings() {
         let v = [
             [0., 0., 0.],
             [1., 0., 0.],
@@ -183,9 +183,7 @@ mod tests {
         let upper = bound(&v, &a, &b, 1.);
         assert!((0.351..=0.351 + 1. / 128.).contains(&upper));
         assert_eq!(upper, bound(&v, &b, &a, 1.));
-    }
-    #[test]
-    fn flat_retriangulation_is_tight_but_a_filled_opening_is_rejected() {
+
         let v = [
             [0., 0., 0.],
             [1., 0., 0.],

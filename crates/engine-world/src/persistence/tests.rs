@@ -73,7 +73,7 @@ fn persisted_render_flags_follow_live_components_instead_of_spatial_tags() -> Re
 #[test]
 fn persistence_deltas_survive_chunk_unload_reload_and_savegame_roundtrip() -> Result<()> {
     let mut world = World::new(Default::default(), 2)?;
-    world.register_chunk_blueprint(ChunkBlueprint {
+    let blueprint = ChunkBlueprint {
         coord: IVec3::ZERO,
         detail_entities: vec![
             EntitySpawnDesc {
@@ -90,7 +90,8 @@ fn persistence_deltas_survive_chunk_unload_reload_and_savegame_roundtrip() -> Re
             },
         ],
         ..Default::default()
-    });
+    };
+    world.register_chunk_blueprint(blueprint.clone());
 
     let mut res_cursor = crate::MessageCursor::<crate::ResidencyEvent>::new();
     // 1. Load chunk (0,0)
@@ -127,24 +128,7 @@ fn persistence_deltas_survive_chunk_unload_reload_and_savegame_roundtrip() -> Re
     let restored_store = WorldPersistenceStore::from_bytes(&save_bytes)?;
     let mut world2 = World::new(Default::default(), 2)?;
     world2.load_persistence(restored_store);
-    world2.register_chunk_blueprint(ChunkBlueprint {
-        coord: IVec3::ZERO,
-        detail_entities: vec![
-            EntitySpawnDesc {
-                name: "CrateA".into(),
-                world_position: DVec3::new(10.0, 0.0, 10.0),
-                tags: EntityTags::VISIBLE | EntityTags::PHYSICS_CAPABLE,
-                ..Default::default()
-            },
-            EntitySpawnDesc {
-                name: "ChestB".into(),
-                world_position: DVec3::new(20.0, 0.0, 10.0),
-                tags: EntityTags::VISIBLE | EntityTags::PHYSICS_CAPABLE,
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    });
+    world2.register_chunk_blueprint(blueprint);
 
     let mut res_cursor2 = crate::MessageCursor::<crate::ResidencyEvent>::new();
     let stats = world2.stream_sync(StreamSources::camera(DVec3::ZERO))?;

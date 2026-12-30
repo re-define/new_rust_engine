@@ -60,4 +60,5 @@ fn world_with_bodies(bodies: impl IntoIterator<Item = PhysicsBodySpawn>) -> Quer
 
 mod modifiers_trajectory;
 mod platforms;
+mod simulation;
 mod sweep_steps;

@@ -1,5 +1,8 @@
-//! Stack-machine task execution, injection sites, dynamic blend layers, and masked pose blending.
+//! Stack-machine task execution, injection sites, and dynamic blend layers.
 
+use super::compose::{
+    BlendCtx, BlendSpec, WeightMap, apply_dead_blend, combine, composite, merge_sub_stats,
+};
 use super::{EvaluationVm, Task, pose_slot};
 use crate::program::*;
 
@@ -34,25 +37,9 @@ impl EvaluationVm {
         inst.begin_pose(ctx.dt);
         let bones = ctx.bank.bone_names.len();
         let mut depth = 0;
-        let task_count = self.tasks.len();
-        for ti in 0..task_count {
-            let task = self.tasks[ti];
-            match task {
-                Task::Operation(i) => {
-                    let op = &graph.operations[i];
-                    let start = depth - op.inputs.len();
-                    let inputs = &self.stack[start..depth];
-                    let out = &mut inst.current_pose;
-                    if let Some(first) = inputs.first() {
-                        out.copy_from(first);
-                    } else {
-                        out.hip = glam::Vec3::ZERO;
-                        out.rotations.fill(glam::Quat::IDENTITY);
-                        out.values.reset(&graph.schema);
-                    }
-                    op.implementation.evaluate_values(ctx, inputs, out);
-                    depth = start;
-                }
+        for ti in 0..self.tasks.len() {
+            match self.tasks[ti] {
+                Task::Operation(i) => self.eval_operation(graph, ctx, inst, i, &mut depth),
                 Task::MotionMatch => {
                     inst.current_pose.values.reset(&graph.schema);
                     inst.sample_current(ctx.bank);
@@ -85,15 +72,7 @@ impl EvaluationVm {
                     sample_pose(ctx.bank, a, b, t, mirrored, &mut inst.current_pose);
                     stats.samples += 1;
                 }
-                Task::Modify(modifier) => match modifier {
-                    Modifier::Inertialize => stack.inertialization.apply(inst),
-                    Modifier::FootIk => FootIkTrait::apply(ctx, inst),
-                    Modifier::UpperBody => UpperBodyOverlayTrait::apply(ctx, inst),
-                    Modifier::DoubleJump => {
-                        inst.graph.double_jump(ctx.bank, &mut inst.current_pose)
-                    }
-                    Modifier::Hit => inst.graph.apply_hit(ctx.bank, &mut inst.current_pose),
-                },
+                Task::Modify(modifier) => apply_modifier(modifier, stack, ctx, inst),
                 Task::Decorator(i) => {
                     inst.program.memory.evaluate(i, ctx, &mut inst.current_pose);
                 }
@@ -103,19 +82,11 @@ impl EvaluationVm {
                     depth += 1;
                 }
                 Task::Blend(w, mask, additive, rotation_space) => {
-                    depth -= 1;
-                    let a = &self.stack[depth];
-                    let b = &mut inst.current_pose;
-                    let mut blend_ctx = BlendCtx {
+                    self.eval_blend_task(
                         graph,
-                        bank: ctx.bank,
-                        mesh_a: &mut self.mesh_a,
-                        mesh_b: &mut self.mesh_b,
-                    };
-                    combine(
-                        &mut blend_ctx,
-                        a,
-                        b,
+                        ctx.bank,
+                        &mut depth,
+                        &mut inst.current_pose,
                         BlendSpec {
                             map: WeightMap::Uniform(w),
                             mask,
@@ -195,6 +166,48 @@ impl EvaluationVm {
         inst.last_root_motion
     }
 
+    fn eval_operation(
+        &self,
+        graph: &EvaluationGraph,
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+        op_idx: usize,
+        depth: &mut usize,
+    ) {
+        let op = &graph.operations[op_idx];
+        let start = *depth - op.inputs.len();
+        let inputs = &self.stack[start..*depth];
+        let out = &mut inst.current_pose;
+        if let Some(first) = inputs.first() {
+            out.copy_from(first);
+        } else {
+            out.hip = glam::Vec3::ZERO;
+            out.rotations.fill(glam::Quat::IDENTITY);
+            out.values.reset(&graph.schema);
+        }
+        op.implementation.evaluate_values(ctx, inputs, out);
+        *depth = start;
+    }
+
+    fn eval_blend_task(
+        &mut self,
+        graph: &EvaluationGraph,
+        bank: &crate::MotionBank,
+        depth: &mut usize,
+        out: &mut CompactPose,
+        spec: BlendSpec<'_>,
+    ) {
+        *depth -= 1;
+        let a = &self.stack[*depth];
+        let mut blend_ctx = BlendCtx {
+            graph,
+            bank,
+            mesh_a: &mut self.mesh_a,
+            mesh_b: &mut self.mesh_b,
+        };
+        combine(&mut blend_ctx, a, out, spec);
+    }
+
     fn eval_injection_site(
         &mut self,
         frame: &EvalFrame<'_, '_>,
@@ -236,19 +249,20 @@ impl EvaluationVm {
                 } => {
                     std::mem::swap(pose, prev_pose);
                     *prev_dt = frame.ctx.dt.max(1.0 / 120.0);
-                    let a = (clip_frame.floor() as usize).min(len.saturating_sub(1));
-                    let b = if *looping {
-                        (a + 1) % (*len).max(1)
-                    } else {
-                        (a + 1).min(len.saturating_sub(1))
-                    };
+                    let sample = mover::Sample::from_clip_frame(
+                        *start,
+                        *len,
+                        *looping,
+                        *clip_frame,
+                        inst.mirrored,
+                    );
                     pose.values.reset(&frame.graph.schema);
                     sample_pose(
                         frame.ctx.bank,
-                        *start + a,
-                        *start + b,
-                        clip_frame.fract() as f32,
-                        inst.mirrored,
+                        sample.a,
+                        sample.b,
+                        sample.t,
+                        sample.mirrored,
                         pose,
                     );
                     stats.samples += 1;
@@ -342,185 +356,25 @@ impl EvaluationVm {
     }
 }
 
+fn apply_modifier(
+    modifier: Modifier,
+    stack: &TraitStack,
+    ctx: &UafEvalContext,
+    inst: &mut UafInstance,
+) {
+    match modifier {
+        Modifier::Inertialize => stack.inertialization.apply(inst),
+        Modifier::FootIk => FootIkTrait::apply(ctx, inst),
+        Modifier::UpperBody => UpperBodyOverlayTrait::apply(ctx, inst),
+        Modifier::DoubleJump => inst.graph.double_jump(ctx.bank, &mut inst.current_pose),
+        Modifier::Hit => inst.graph.apply_hit(ctx.bank, &mut inst.current_pose),
+    }
+}
+
 struct EvalFrame<'a, 'b> {
     graph: &'a EvaluationGraph,
     stack: &'a TraitStack,
     ctx: &'a UafEvalContext<'b>,
     depth: usize,
     bones: usize,
-}
-
-#[inline]
-fn merge_sub_stats(stats: &mut EvaluationStats, sub: &EvaluationStats, depth: usize) {
-    stats.task_count += sub.task_count + 1;
-    stats.samples += sub.samples;
-    stats.cache_hits += sub.cache_hits;
-    stats.blend_depth = stats.blend_depth.max(depth + 1 + sub.blend_depth);
-}
-
-#[inline]
-fn apply_dead_blend(
-    capture: &transition::Capture,
-    elapsed: f32,
-    duration: f32,
-    pose: &mut CompactPose,
-) {
-    if duration > 1e-4 {
-        let norm_t = (elapsed / duration).clamp(0.0, 1.0);
-        let profile =
-            blend::Profile::uniform_with_curve(BlendMethod::DeadBlend, BlendCurve::Smooth);
-        capture.apply(&profile, norm_t, pose);
-    }
-}
-
-struct BlendCtx<'a> {
-    graph: &'a EvaluationGraph,
-    bank: &'a crate::MotionBank,
-    mesh_a: &'a mut Vec<glam::Quat>,
-    mesh_b: &'a mut Vec<glam::Quat>,
-}
-
-struct BlendSpec<'a> {
-    map: WeightMap<'a>,
-    mask: Mask,
-    additive: bool,
-    rotation_space: crate::BlendRotationSpace,
-}
-
-impl<'a> BlendSpec<'a> {
-    fn full_local(map: WeightMap<'a>) -> Self {
-        Self {
-            map,
-            mask: Mask::FullBody,
-            additive: false,
-            rotation_space: crate::BlendRotationSpace::Local,
-        }
-    }
-}
-
-fn composite(
-    ctx: &mut BlendCtx<'_>,
-    entry: &mut dynamic::Playing,
-    spec: &dynamic::Action,
-    source: &CompactPose,
-    target: &mut CompactPose,
-    base: Option<&CompactPose>,
-) {
-    let profile = &spec.profile;
-    let map = if profile.uniform() {
-        WeightMap::Uniform(entry.weight)
-    } else {
-        WeightMap::Profile(profile, entry.ramp)
-    };
-    if entry.replacement.is_none() {
-        combine(
-            ctx,
-            source,
-            target,
-            BlendSpec {
-                map,
-                mask: spec.mask,
-                additive: spec.additive,
-                rotation_space: spec.rotation_space,
-            },
-        );
-        return;
-    }
-    let base = base.expect("replacement preserves the stack base");
-    combine(
-        ctx,
-        base,
-        target,
-        BlendSpec {
-            map: WeightMap::Uniform(1.),
-            mask: spec.mask,
-            additive: spec.additive,
-            rotation_space: spec.rotation_space,
-        },
-    );
-    match &mut entry.capture {
-        Some(capture) if capture.ready() => {
-            capture.apply(profile, entry.ramp.enter, target);
-            if entry.ramp.leave > 0. {
-                let leave = blend::Ramp {
-                    enter: profile.longest,
-                    ..entry.ramp
-                };
-                combine(
-                    ctx,
-                    base,
-                    target,
-                    BlendSpec::full_local(WeightMap::Profile(profile, leave)),
-                );
-            }
-        }
-        Some(capture) if !entry.suspended => {
-            capture.record(profile, entry.ramp.enter, source, target);
-        }
-        _ => {
-            combine(ctx, source, target, BlendSpec::full_local(map));
-        }
-    }
-}
-
-enum WeightMap<'a> {
-    Uniform(f32),
-    Profile(&'a blend::Profile, blend::Ramp),
-}
-
-fn combine(ctx: &mut BlendCtx<'_>, a: &CompactPose, b: &mut CompactPose, spec: BlendSpec<'_>) {
-    let (hip, weights) = match spec.mask {
-        Mask::FullBody => (1., None),
-        Mask::UpperBody => (0., Some(&ctx.bank.upper_body_mask.weights)),
-        Mask::Named(i) => (ctx.graph.masks[i].hip, Some(&ctx.graph.masks[i].weights)),
-    };
-    let alpha = |bone: Option<usize>| {
-        let factor = match spec.map {
-            WeightMap::Uniform(w) => w,
-            WeightMap::Profile(profile, time) => profile.channel(time, bone),
-        };
-        factor * bone.zip(weights).map_or(1., |(i, m)| m[i])
-    };
-    let w = match spec.map {
-        WeightMap::Uniform(w) => w,
-        WeightMap::Profile(profile, time) => profile.hip(time),
-    };
-    b.values.interpolate(&a.values, alpha, spec.additive);
-    b.hip = if spec.additive {
-        a.hip + b.hip * (w * hip)
-    } else {
-        a.hip.lerp(b.hip, w * hip)
-    };
-    if spec.rotation_space == crate::BlendRotationSpace::MeshSpace
-        && !spec.additive
-        && let Some(parents) = ctx.bank.bone_parents.as_deref()
-        && parents.len() == a.rotations.len()
-        && parents.len() == b.rotations.len()
-    {
-        let n = a.rotations.len();
-        ctx.mesh_a.resize(n, glam::Quat::IDENTITY);
-        ctx.mesh_b.resize(n, glam::Quat::IDENTITY);
-        crate::BoneSpace::local_to_mesh_rotation(&a.rotations, parents, ctx.mesh_a);
-        crate::BoneSpace::local_to_mesh_rotation(&b.rotations, parents, ctx.mesh_b);
-        for (i, (from, to)) in ctx.mesh_a.iter().zip(ctx.mesh_b.iter_mut()).enumerate() {
-            let alpha = alpha(Some(i));
-            *to = if alpha <= 0. {
-                *from
-            } else {
-                from.slerp(*to, alpha)
-            };
-        }
-        crate::BoneSpace::mesh_rotation_to_local(ctx.mesh_b, parents, &mut b.rotations);
-        return;
-    }
-    for (i, (from, to)) in a.rotations.iter().zip(&mut b.rotations).enumerate() {
-        let alpha = alpha(Some(i));
-        *to = if alpha <= 0. {
-            *from
-        } else if spec.additive {
-            (glam::Quat::IDENTITY.slerp(*to, alpha) * *from).normalize()
-        } else {
-            from.slerp(*to, alpha)
-        };
-    }
 }

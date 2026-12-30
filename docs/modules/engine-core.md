@@ -31,7 +31,7 @@
 | [`src/tags.rs`](../../crates/engine-core/src/tags.rs) | `EntityTags`、`TagRegistry`、`tag_registry()` | 128 位实体位掩码与进程级线程安全自定义位分配器 |
 | [`src/gameplay_tags.rs`](../../crates/engine-core/src/gameplay_tags.rs) | `GameplayTag`、`GameplayTagRegistry`、`GameplayTagContainer` | 开放式点分层级语义标签驻留表与二分有序标签容器 |
 | [`src/motion.rs`](../../crates/engine-core/src/motion.rs) + [`src/motion/program.rs`](../../crates/engine-core/src/motion/program.rs) | `RootMotionDelta`、`TrajectoryPoint`、`TrajectoryAnalysis`、`TrajectoryPrediction`（含过去/未来各 3 采样点与启停/急转/贴墙分析）、`TraversalProbe`、`TraversalPath`、`TraversalMotion`、`Playback`、`MotionStep`、`MotionProposal`、`MotionProgram` | 角色固定步长根运动、过去+未来轨迹预测与四阶段翻越抽象协议 |
-| [`src/system_graph.rs`](../../crates/engine-core/src/system_graph.rs) | `Dependencies`、`AccessHistory`、`GraphProduct`、`product<P>()`、`SystemSpec`、`SystemPlan`、`SystemGraph<T>`、`GraphSnapshot` | 最小堆 Kahn 拓扑排序、两阶段读写 Hazard 推导、环最小路径诊断与前缀锁定 |
+| [`src/system_graph.rs`](../../crates/engine-core/src/system_graph.rs) + [`src/system_graph/tests.rs`](../../crates/engine-core/src/system_graph/tests.rs) | `Dependencies`、`AccessHistory`、`GraphProduct`、`product<P>()`、`GraphSystem`、`system<S>()`、`SystemSpec`、`SystemPlan`、`SystemGraph<T>`、`GraphSnapshot` | 最小堆 Kahn 拓扑排序、两阶段读写 Hazard 推导、环最小路径诊断与前缀锁定 |
 | [`src/time.rs`](../../crates/engine-core/src/time.rs) | `FIXED_HZ (60)`、`FIXED_DT`、`TimeMode`、`FrameInput`、`StepPlan`、`QueryStamp`、`PhysicsStamp`、`FrameTime`、`EngineClock` | 交互/暂停/单步/离线四态帧时钟与固定步长累加器 |
 | [`src/trace.rs`](../../crates/engine-core/src/trace.rs) + [`src/trace/export.rs`](../../crates/engine-core/src/trace/export.rs) | `Trace`、`TraceFrame`、`Span`、`TraceSummary` | 弱引用 TLS 车道缓存采样与双进程轨（CPU `pid=1` / GPU `pid=2`）Chrome Trace JSON 流式导出 |
 
@@ -108,6 +108,6 @@ $$
    - 当前为 `read` 且 `writer != Some(sys)` 时加入 `readers`（支持多 Reader 同波次并发，且同一系统读写同一产品不产生自环）。
 3. **最早并行波次分层与前缀锁定**：沿 `order` 正向动态规划 $\text{level}[v] = \max_{(u,v)\in E}(\text{level}[u] + 1)$；调用 `preserve_dependencies()` 可固化已有 `SystemPlan` 边集，防止后续动态追加带 `.before(...)` 的扩展系统在重编译时翻转既有读写因果。
 
-### 5.4 `Trace` 弱引用车道采样与双轨非重叠导出
+### 5.4 `Trace` 弱引用车道采样与双轨导出（支持硬件校准与相对回退）
 
-每个宿主线程通过 `thread_local! { CACHE: RefCell<(u64, Weak<Lane>)> }` 缓存当前会话车道（`Weak` 确保会话结束后长驻工作线程不泄漏内存，上限 `MAX_LANES = 256`）。`Trace::export` 将 CPU 事件按 `(start, Reverse(duration))` 排入 `pid = 1`；所有仅在单队列帧内相对有效的 GPU 队列时间戳按 `(frame, queue)` 分组排入 `pid = 2`，每组基准起点置于全部 CPU 最大结束时刻 `epoch + 100 us` 之后顺序平铺，从根源上防止未校准硬件时钟造成虚假的 CPU/GPU 时间轴重叠。
+每个宿主线程通过 `thread_local! { CACHE: RefCell<(u64, Weak<Lane>)> }` 缓存当前会话车道（`Weak` 确保会话结束后长驻工作线程不泄漏内存，上限 `MAX_LANES = 256`）。`Trace::export` 将 CPU 事件按 `(start, Reverse(duration))` 排入 `pid = 1`；GPU 队列事件排入 `pid = 2`：当所有 GPU 事件通过 `gpu_pass_calibrated`（经 `VK_KHR_calibrated_timestamps` / `EXT` 与 `Trace::elapsed_ns` 锚定）记录时，直接按共享 CPU 单调时钟原位输出并标记 `"gpu_clock": "calibrated"`，真实呈现 CPU↔GPU 及多队列并行重叠；若仅含相对队列时间戳（回退路径），则按 `(frame, queue)` 分组排在全部 CPU 最大结束时刻 `epoch + 100 us` 之后顺序平铺（`"gpu_clock": "frame_queue_relative"`），从根源上防止未校准硬件时钟造成虚假重叠。

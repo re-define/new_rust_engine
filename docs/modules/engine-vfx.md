@@ -29,7 +29,7 @@ crates/engine-vfx/src/
     ├── mod.rs         # VfxWorld 主状态机、代际实例槽管理、三路发射累加器与 tick_and_compile 编排
     ├── types.rs       # VfxInstanceHandle, VfxRibbonStyle, VfxDataChannel, VfxBurstEvent, VfxLightningEvent, VfxAttachedRibbon 与内部槽结构
     ├── ribbons.rs     # 附着武器刀光采样、Catmull-Rom 双边丝带细分与分形闪电弧发射
-    ├── compile.rs     # 相机相对发射器描述符、SpawnBatch 编码与数学辅助函数
+    ├── compile.rs     # 相机相对发射器描述符、SpawnBatch、动态光源编码与数学辅助函数
     └── tests.rs       # 发射器、丝带、实体清理与 VfxFramePacket 单元测试
 ```
 

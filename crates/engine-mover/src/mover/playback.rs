@@ -1,6 +1,8 @@
 //! The fixed-step player owns no animation assets. It advances at most once
 //! per admitted simulation id and gives the collision solver one proposal.
-use super::*;
+use super::{GraphMove, MoverComponent, ProposedMove, RootMotionDelta};
+use crate::TraversalPath;
+use engine_core::EntityId;
 use engine_core::motion::{MotionCommand, MotionProgram, MotionSample, MotionStep, Playback};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -76,29 +78,6 @@ pub(super) struct Player {
     pub current: Option<MotionSample>,
     pub previous: Option<MotionSample>,
     pub accepted: RootMotionDelta,
-}
-
-impl ProposedMove {
-    pub(super) fn mix(&mut self, mode: MixMode, next: ProposedMove) {
-        match mode {
-            MixMode::Additive => {
-                self.linear_velocity += next.linear_velocity;
-                self.delta_yaw += next.delta_yaw;
-            }
-            MixMode::Override => *self = next,
-            MixMode::Blend(w) => {
-                let w = w.clamp(0., 1.);
-                self.linear_velocity = self.linear_velocity.lerp(next.linear_velocity, w);
-                self.delta_yaw += (next.delta_yaw - self.delta_yaw) * w;
-            }
-        }
-    }
-    pub(super) fn delta(self, dt: f32) -> RootMotionDelta {
-        RootMotionDelta {
-            translation: self.linear_velocity * dt,
-            yaw_delta: self.delta_yaw,
-        }
-    }
 }
 
 impl MoverComponent {

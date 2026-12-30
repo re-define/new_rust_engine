@@ -139,60 +139,40 @@ impl StreamIndex {
             .any(relevant)
     }
 
-    pub fn visit(
+    fn ensure_sorted(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.cells
+            .sort_unstable_by_key(|c| (c.coord.z, c.coord.x, c.coord.y));
+        self.resident = self
+            .cells
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.state != ChunkResidency::Unloaded).then_some(i))
+            .collect();
+        self.dirty = false;
+    }
+
+    fn collect_candidates(
         &mut self,
         plan: &StreamPlan,
-        dt: Option<f32>,
         extra: &[DVec3],
         weighted_sources: &[StreamingSource],
-        mut visit: impl FnMut(Transition),
+        r: i32,
     ) {
         let cfg = &plan.cfg;
         let sources = plan.sources;
-        // Both the dense and indexed paths visit every resident. Fold this
-        // signal into the visit so a stationary view needs no resident scan.
-        self.retention_active = false;
-        let mut consider = |i, c: &mut Cell| {
-            let mut demand = plan.demand_with_sources(
-                c.coord,
-                c.content_bounds,
-                c.state,
-                extra,
-                weighted_sources,
-            );
-            self.retention_active |= c.hold.apply(c.state, &mut demand, cfg, dt);
-            if c.state != demand.state {
-                visit(Transition::new(i, c.coord, c.state, demand));
-            }
-        };
-        if self.dirty {
-            self.cells
-                .sort_unstable_by_key(|c| (c.coord.z, c.coord.x, c.coord.y));
-            self.resident = self
-                .cells
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| (c.state != ChunkResidency::Unloaded).then_some(i))
-                .collect();
-            self.dirty = false;
-        }
         let size = f64::from(cfg.chunk_size_m);
-        let radius = |r: f32| (f64::from(r) / size).ceil() as i32;
-        let r = radius(plan.search_radius());
-        let width = (r as usize).saturating_mul(2).saturating_add(1);
-        // Dense traversal is faster on small maps and caps pathological radii.
-        if self.cells.len() <= width.saturating_mul(width).saturating_mul(4).max(4096) {
-            for (i, cell) in self.cells.iter_mut().enumerate() {
-                consider(i, cell);
-            }
-            return;
-        }
+        let radius = |rad_m: f32| (f64::from(rad_m) / size).ceil() as i32;
+
         self.candidates.clear();
         self.candidates.extend(self.resident.iter().copied());
-        let view = cfg.chunk_coord(sources.view);
-        let predicted = cfg.chunk_coord(sources.predicted);
-        let auth = cfg.chunk_coord(sources.authority);
-        let windows = [(view, r), (predicted, r), (auth, r)];
+        let windows = [
+            (cfg.chunk_coord(sources.view), r),
+            (cfg.chunk_coord(sources.predicted), r),
+            (cfg.chunk_coord(sources.authority), r),
+        ];
         let extra_windows = extra
             .iter()
             .map(|&origin| (cfg.chunk_coord(origin), r))
@@ -250,8 +230,48 @@ impl StreamIndex {
         }
         self.candidates.sort_unstable();
         self.candidates.dedup();
-        for &i in &self.candidates {
-            consider(i, &mut self.cells[i]);
+    }
+
+    pub fn visit(
+        &mut self,
+        plan: &StreamPlan,
+        dt: Option<f32>,
+        extra: &[DVec3],
+        weighted_sources: &[StreamingSource],
+        mut visit: impl FnMut(Transition),
+    ) {
+        let cfg = &plan.cfg;
+        self.ensure_sorted();
+        // Both the dense and indexed paths visit every resident. Fold this
+        // signal into the visit so a stationary view needs no resident scan.
+        self.retention_active = false;
+        let r = (f64::from(plan.search_radius()) / f64::from(cfg.chunk_size_m)).ceil() as i32;
+        let width = (r as usize).saturating_mul(2).saturating_add(1);
+        let dense = self.cells.len() <= width.saturating_mul(width).saturating_mul(4).max(4096);
+        if !dense {
+            self.collect_candidates(plan, extra, weighted_sources, r);
+        }
+        let mut consider = |i: usize, c: &mut Cell, retention_active: &mut bool| {
+            let mut demand = plan.demand_with_sources(
+                c.coord,
+                c.content_bounds,
+                c.state,
+                extra,
+                weighted_sources,
+            );
+            *retention_active |= c.hold.apply(c.state, &mut demand, cfg, dt);
+            if c.state != demand.state {
+                visit(Transition::new(i, c.coord, c.state, demand));
+            }
+        };
+        if dense {
+            for (i, cell) in self.cells.iter_mut().enumerate() {
+                consider(i, cell, &mut self.retention_active);
+            }
+        } else {
+            for &i in &self.candidates {
+                consider(i, &mut self.cells[i], &mut self.retention_active);
+            }
         }
     }
 }

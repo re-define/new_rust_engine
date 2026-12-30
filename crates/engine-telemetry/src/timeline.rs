@@ -118,7 +118,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timeline_history_bounds_capacity_and_flags_hitches() {
+    fn timeline_history_bounds_capacity_and_reports_hitch_thresholds() {
         let mut h = FrameTimelineHistory::default();
         for i in 1..=130u64 {
             let ms = if i == 50 { 42.0 } else { 8.0 };
@@ -139,10 +139,7 @@ mod tests {
             hitch: false,
         });
         assert_eq!(h.p99_frame_ms, 36.0);
-    }
 
-    #[test]
-    fn hitch_reports_the_threshold_before_the_spike() {
         let mut history = FrameTimelineHistory::default();
         for frame_ms in [25.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 200.0] {
             history.push(FrameTimingSample {

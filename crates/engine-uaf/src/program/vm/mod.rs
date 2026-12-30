@@ -1,5 +1,6 @@
 //! Lower the currently relevant graph into a worker-local task list, then apply it.
 
+mod compose;
 mod eval;
 mod lower;
 

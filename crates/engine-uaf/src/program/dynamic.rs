@@ -390,6 +390,46 @@ impl State {
         parent: &mut timeline::Clocks,
         history: &mut crate::PoseHistory,
     ) -> bool {
+        let mut refresh = self.resolve_transitions_and_limits(graph, active, ctx.dt);
+        self.entries.retain_mut(|p| {
+            if p.retire {
+                p.release(parent);
+                refresh = true;
+                return false;
+            }
+            let id = p.id;
+            let spec = &graph.stacks[id.stack].actions[p.action];
+            let child = &mut p.instance;
+            // The root collects display history. Borrow it for established
+            // readers without copying complete skeleton frames into each layer.
+            let bound = child.program.graph_id == spec.graph.id;
+            if bound {
+                std::mem::swap(history, &mut child.history);
+            }
+            let dropped = child.program.clocks.dropped;
+            refresh |= spec.graph.update(stack, ctx, child);
+            if bound {
+                std::mem::swap(history, &mut child.history);
+            }
+            parent.dropped = parent
+                .dropped
+                .saturating_add(child.program.clocks.dropped.saturating_sub(dropped));
+            parent.forward(&child.program.clocks, id);
+            p.stop |= spec
+                .until
+                .and_then(|clock| child.sequence_state(clock))
+                .is_some_and(|s| s.finished);
+            true
+        });
+        refresh
+    }
+
+    fn resolve_transitions_and_limits(
+        &mut self,
+        graph: &EvaluationGraph,
+        active: &NodeSet,
+        dt_raw: f32,
+    ) -> bool {
         let mut refresh = false;
         // Visit newest first. A transition owns all older contributions in
         // the same stack, but never later overlays or a different stack.
@@ -400,7 +440,7 @@ impl State {
             self.overflow_blends
                 .resize_with(graph.stacks.len(), || None);
         }
-        let dt = ctx.dt.max(0.0);
+        let dt = dt_raw.max(0.0);
         for (slot, ob) in self.overflow_blends.iter_mut().enumerate() {
             if let Some(blend) = ob.as_mut() {
                 blend.elapsed += dt;
@@ -432,7 +472,7 @@ impl State {
                     p.suspended = false;
                     let spec = &graph.stacks[slot].actions[p.action];
                     let previous = p.phase;
-                    p.retire = !p.advance(spec, ctx.dt);
+                    p.retire = !p.advance(spec, dt_raw);
                     refresh |= previous != LayerPhase::Playing || p.phase != LayerPhase::Playing;
                     if !p.retire && p.replacement.is_some() {
                         *transition = if p.phase == LayerPhase::Playing {
@@ -471,36 +511,6 @@ impl State {
                 }
             }
         }
-        self.entries.retain_mut(|p| {
-            if p.retire {
-                p.release(parent);
-                refresh = true;
-                return false;
-            }
-            let id = p.id;
-            let spec = &graph.stacks[id.stack].actions[p.action];
-            let child = &mut p.instance;
-            // The root collects display history. Borrow it for established
-            // readers without copying complete skeleton frames into each layer.
-            let bound = child.program.graph_id == spec.graph.id;
-            if bound {
-                std::mem::swap(history, &mut child.history);
-            }
-            let dropped = child.program.clocks.dropped;
-            refresh |= spec.graph.update(stack, ctx, child);
-            if bound {
-                std::mem::swap(history, &mut child.history);
-            }
-            parent.dropped = parent
-                .dropped
-                .saturating_add(child.program.clocks.dropped.saturating_sub(dropped));
-            parent.forward(&child.program.clocks, id);
-            p.stop |= spec
-                .until
-                .and_then(|clock| child.sequence_state(clock))
-                .is_some_and(|s| s.finished);
-            true
-        });
         refresh
     }
 }

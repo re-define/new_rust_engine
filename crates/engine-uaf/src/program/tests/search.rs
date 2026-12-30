@@ -1,21 +1,7 @@
 use super::*;
 use crate::{PoseQuery, SearchOutcome};
-use engine_core::motion::TrajectoryPrediction;
 use glam::Vec3;
 use serde_json::json;
-
-fn prediction(v: Vec3) -> TrajectoryPrediction {
-    let mut p = TrajectoryPrediction {
-        desired_speed: v.length(),
-        ..Default::default()
-    };
-    for (pt, t) in p.points.iter_mut().zip([0.2, 0.4, 0.6]) {
-        pt.time_offset_s = t;
-        pt.local_offset = t * v;
-        pt.facing_dir = Vec3::Z;
-    }
-    p
-}
 
 fn channels() -> serde_json::Value {
     json!({"channels":[

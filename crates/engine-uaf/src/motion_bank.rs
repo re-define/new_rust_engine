@@ -318,6 +318,19 @@ impl MotionBank {
             .is_some_and(|&i| self.cycle_travel[i].is_some())
     }
 
+    /// Next sample index inside `sample`'s owning clip, wrapping looped clips and clamping one-shots.
+    #[inline]
+    pub(crate) fn next_sample_in_clip(&self, sample: usize) -> usize {
+        let range = self.clip_range_of(sample);
+        if sample + 1 < range.end {
+            sample + 1
+        } else if self.is_looped(sample) {
+            range.start
+        } else {
+            sample
+        }
+    }
+
     /// Find clip range owning `sample_idx`.
     pub fn clip_range_of(&self, sample_idx: usize) -> Range<usize> {
         self.clip_by_sample

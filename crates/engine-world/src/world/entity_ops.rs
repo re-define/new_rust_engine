@@ -113,12 +113,11 @@ impl World {
     }
 
     pub fn despawn(&mut self, id: EntityId) {
-        if !self.is_alive(id) {
+        let Some(&loc) = self.registry.location(id) else {
             return;
-        }
+        };
         self.begin_structural_scope();
         let was_activated = self.is_entity_activated(id);
-        let loc = self.registry.locations[id.index as usize];
         let tick = self.components.changes.advance();
         let mut queue = crate::HookQueue::default();
         self.collect_remove_hooks(id, tick, &mut queue);
@@ -225,10 +224,7 @@ impl World {
     }
 
     pub fn get_row(&self, id: EntityId) -> Option<EntityRowData> {
-        if !self.is_alive(id) {
-            return None;
-        }
-        let loc = self.registry.locations[id.index as usize];
+        let loc = self.registry.location(id)?;
         Some(block_soa::read_row(
             self.spatial.arena.block_bytes(loc.block_id),
             loc.row_index as usize,
@@ -243,10 +239,10 @@ impl World {
         domain: crate::SimulationDomain,
         active: bool,
     ) {
-        if !self.is_alive(id) {
+        let Some(loc) = self.registry.location(id) else {
             return;
-        }
-        let mut activity = self.registry.locations[id.index as usize].activity();
+        };
+        let mut activity = loc.activity();
         match domain {
             crate::SimulationDomain::Any => {
                 activity = if active {
@@ -276,10 +272,9 @@ impl World {
     }
 
     pub fn set_entity_activity(&mut self, id: EntityId, activity: SystemActivity) {
-        if !self.is_alive(id) {
+        let Some(&loc) = self.registry.location(id) else {
             return;
-        }
-        let loc = self.registry.locations[id.index as usize];
+        };
         let prev_activity = loc.activity();
         let prev =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
@@ -324,10 +319,9 @@ impl World {
         scale: Option<Vec3>,
         mark_children_dirty: bool,
     ) {
-        if !self.is_alive(id) {
+        let Some(&loc) = self.registry.location(id) else {
             return;
-        }
-        let loc = self.registry.locations[id.index as usize];
+        };
         let tags =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
         let origin = if loc.is_persistent() {
@@ -378,10 +372,9 @@ impl World {
     pub fn set_tags(&mut self, id: EntityId, tags: EntityTags) {
         let tags =
             tags.without(EntityTags::VISIBLE | EntityTags::CAST_SHADOW | EntityTags::CLUSTER_LOD);
-        if !self.is_alive(id) {
+        let Some(&loc) = self.registry.location(id) else {
             return;
-        }
-        let loc = self.registry.locations[id.index as usize];
+        };
         let cols = block_soa::tags_mut(self.spatial.arena.block_bytes_mut(loc.block_id));
         let prev = cols[loc.row_index as usize];
         if is_foliage_entity(prev) != is_foliage_entity(tags) {

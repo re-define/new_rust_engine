@@ -27,8 +27,9 @@ crates/engine-world/src/
 ├── lib.rs                      # 顶层公共符号导出
 ├── block_soa.rs                # 64 KiB SpatialBlock 内 64B 对齐 SoA 列布局 (最多 816 实体/块)
 ├── fast_geo.rs & fast_geo/     # FastGeoStaticCluster (Auto FP32/FP64 压缩), FastGeoCollider, registry.rs (FastGeoRegistry/Delta), transform.rs (FastGeoCellTransformer) 与 tests.rs
-├── representation.rs           # RepresentationIndex 后序 HLOD 树、像素误差裁剪与 5 帧双向 GPU 预热门控
+├── representation.rs           # RepresentationIndex 后序 HLOD 树、配置校验与 GPU/归档驻留状态
 │   ├── roots.rs                # KD 分组 HLOD 根节点空间索引
+│   ├── visitor.rs              # 后序像素误差裁剪、预热尺寸计算与 5 帧双向 GPU 预热门控遍历器
 │   └── tests.rs                # 5 帧双向预热门控与 HLOD 切换单元测试
 ├── data_layers.rs              # DataLayerManager 3 态运行时动态内容叠加层 (page_tag 0x4000_0000+)
 ├── persistence.rs & persistence/ # WorldPersistenceStore 管理区块原始槽位的增量存档与运行时实体 (含 tests.rs)
@@ -55,24 +56,28 @@ crates/engine-world/src/
 │   ├── source.rs               # 区块目录、内容边界校验与解码载荷估算
 │   ├── index.rs                # StreamIndex 的 Z/X/Y 排序索引、LooseHierarchicalGrid 联合候选集和驻留保留计时
 │   ├── queue.rs                # StreamQueue 异步 IoPool 读取队列 (MAX_PENDING=32，支持提权与抢占取消)
-│   └── view.rs & view/         # StreamView 俯仰极点平滑扇形增益、速度调制优先级与量化位姿哈希 (含 tests.rs)
+│   └── view.rs & view/         # StreamView 俯仰极点平滑扇形增益、量化位姿哈希与滞留计时
+│       └── demand.rs & tests.rs # 三态驻留需求评估、速度调制优先级与视图覆盖单元测试
 └── ecs.rs                      # ECS 核心容器与 16B 对齐线性字节带 Commands (零 Box 堆分配、跨帧容量复用、异常/Drop 零泄漏；测试见 ecs/tests.rs、ecs/tests_architecture.rs)
     ├── archetype.rs & archetype/ # Column, Packed(512位脏掩码+last_added+ComponentTicks), PageContentionMask, Table (world_ops.rs 承载 World 组件增删查改, tests.rs)
     ├── pages.rs                # 32 KiB 分页 Archetype (流式 Cell 页与 Runtime 页物理隔离, ActivityMasks, RowMask 行级位掩码)
     ├── presentation.rs         # 内置组件与 7-bit 组合签名 O(1) 预建表缓存 (spawn_tables: [usize; 128])
     ├── bundle.rs               # 1..=6 元组 Bundle 单次迁移写入
     ├── changes.rs              # 全局单调 change_tick 与每组件 4,096 容量移除环形日志 Removed
-    ├── sparse.rs               # 二级 256 槽分页 SparseSet<T> / SparseStorage 零原型迁移存储
+    ├── sparse.rs & sparse/     # 二级 256 槽分页 SparseSet<T> 零原型迁移存储
+    │   └── world_ops.rs        # SparseStorage 容器与 World 稀疏组件增删查改接口
     ├── metadata.rs             # StoragePolicy, 传递防环 requires, 严格延迟 HookQueue 与 ComponentRegistry
     ├── relationship.rs         # Relationship / RelationshipTarget、内置逆向边索引、ForeignRelationshipSpec
     ├── events.rs               # StructuralEvent 与 8,192 容量统一出口 StructuralEventBus
     ├── messages.rs             # MessageBus / MessageCursor<M> 双 Epoch 消息通道与 ObserverRegistry
     ├── resources.rs            # 单例资源 Resources 与惰性写刻度守卫 ResMut<R>
-    ├── query_typed.rs          # Added<T>, Changed<T>, With<T>, Without<T>, ComponentDelta<T>
+    ├── query_typed.rs & query_typed/ # Added<T>, Changed<T>, With<T>, Without<T>, WorldFilter 与 WorldFetch 组合查询
+    │   └── delta.rs            # RemovedEvents、ComponentDelta<T> 与 World 过滤查询执行入口
     ├── select.rs & select/     # 别名安全稀疏批量可变借用 select_mut / select_pair_mut / select_pair_with_mut 与 column_reader (全对称支持 Table 与 Sparse；测试拆至 tests.rs)
     └── schedule.rs             # 10 阶段 Phase, SystemSet, 自适应 WaveCost 并行门控与读写冒险图编译
         ├── query.rs            # QueryBuilder 与页视图 PageView (含精确行级 matching_indices / contention_words)
-        └── execute.rs & execute/ # 基于 ScopedJobGraph 的无波次屏障并行 DAG 执行器 (测试拆至 tests.rs)
+        └── execute.rs & execute/ # 基于 ScopedJobGraph 的无波次屏障并行 DAG 执行器
+            └── views.rs & tests.rs # 按页不交 PageView 组装、行级刻度/稀疏过滤与调度执行单元测试
 ```
 
 ---

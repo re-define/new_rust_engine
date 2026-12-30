@@ -1,129 +1,13 @@
 //! 3D CSR spatial acceleration grid over LOD-0 mesh triangles for box-clipped ray voxelization.
 
+mod intersect;
+
+pub(super) use intersect::{inverse_direction, tri_intersects_box};
+
 use super::MAX_CLUSTER_BONE_INFLUENCES;
 use crate::types::MeshAsset;
 use glam::{Vec2, Vec3};
-
-/// Exact Möller–Trumbore ray-triangle intersection (double-sided) returning hit distance `t` in `[0, t_max]`.
-#[inline]
-fn intersect_ray_tri(
-    orig: Vec3,
-    dir: Vec3,
-    p0: Vec3,
-    p1: Vec3,
-    p2: Vec3,
-    t_max: f32,
-) -> Option<(f32, f32, f32)> {
-    let e1 = p1 - p0;
-    let e2 = p2 - p0;
-    let h = dir.cross(e2);
-    let det = e1.dot(h);
-    if det.abs() < 1e-7 {
-        return None;
-    }
-    let inv_det = 1.0 / det;
-    let s = orig - p0;
-    let u = s.dot(h) * inv_det;
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-    let q = s.cross(e1);
-    let v = dir.dot(q) * inv_det;
-    if v < 0.0 || u + v > 1.0 {
-        return None;
-    }
-    let t = e2.dot(q) * inv_det;
-    if t >= 0.0 && t <= t_max {
-        Some((t, u, v))
-    } else {
-        None
-    }
-}
-
-/// Exact 13-axis Akenine-Möller Triangle–AABB SAT intersection (UE `VoxelizeTri26`, `Cluster.cpp:1714`).
-/// Eliminates the bloated empty-air AABB halo stamped around diagonal pine needles and twigs!
-#[inline]
-pub(super) fn tri_intersects_box(
-    p0: Vec3,
-    p1: Vec3,
-    p2: Vec3,
-    box_center: Vec3,
-    half: f32,
-) -> bool {
-    let v0 = p0 - box_center;
-    let v1 = p1 - box_center;
-    let v2 = p2 - box_center;
-
-    // 1. 3 Box face axes (AABB overlap)
-    if v0.x.min(v1.x).min(v2.x) > half || v0.x.max(v1.x).max(v2.x) < -half {
-        return false;
-    }
-    if v0.y.min(v1.y).min(v2.y) > half || v0.y.max(v1.y).max(v2.y) < -half {
-        return false;
-    }
-    if v0.z.min(v1.z).min(v2.z) > half || v0.z.max(v1.z).max(v2.z) < -half {
-        return false;
-    }
-
-    let e0 = v1 - v0;
-    let e1 = v2 - v1;
-    let e2 = v0 - v2;
-
-    // 2. Triangle plane normal axis
-    let n = e0.cross(e1);
-    let r_n = half * (n.x.abs() + n.y.abs() + n.z.abs());
-    let d_n = n.dot(v0);
-    if d_n > r_n || d_n < -r_n {
-        return false;
-    }
-
-    // 3. 9 edge × coordinate-axis separating tests
-    for e in [e0, e1, e2] {
-        let ex = e.x.abs();
-        let ey = e.y.abs();
-        let ez = e.z.abs();
-
-        // e × X = (0, -e.z, e.y)
-        let a0 = -e.z * v0.y + e.y * v0.z;
-        let a1 = -e.z * v1.y + e.y * v1.z;
-        let a2 = -e.z * v2.y + e.y * v2.z;
-        let rx = half * (ez + ey);
-        if a0.min(a1).min(a2) > rx || a0.max(a1).max(a2) < -rx {
-            return false;
-        }
-
-        // e × Y = (e.z, 0, -e.x)
-        let b0 = e.z * v0.x - e.x * v0.z;
-        let b1 = e.z * v1.x - e.x * v1.z;
-        let b2 = e.z * v2.x - e.x * v2.z;
-        let ry = half * (ez + ex);
-        if b0.min(b1).min(b2) > ry || b0.max(b1).max(b2) < -ry {
-            return false;
-        }
-
-        // e × Z = (-e.y, e.x, 0)
-        let c0 = -e.y * v0.x + e.x * v0.y;
-        let c1 = -e.y * v1.x + e.x * v1.y;
-        let c2 = -e.y * v2.x + e.x * v2.y;
-        let rz = half * (ey + ex);
-        if c0.min(c1).min(c2) > rz || c0.max(c1).max(c2) < -rz {
-            return false;
-        }
-    }
-
-    true
-}
-
-#[inline]
-pub(super) fn inverse_direction(dir: Vec3) -> Vec3 {
-    dir.map(|d| {
-        if d.abs() > 1e-7 {
-            d.recip()
-        } else {
-            1e7_f32.copysign(d)
-        }
-    })
-}
+use intersect::intersect_ray_tri;
 
 /// Sparse weighted bone-vote container preserving true `u16` skeleton bone indices
 /// (`0..=u16::MAX`) up to `MAX_CLUSTER_BONE_INFLUENCES` distinct bones per triangle/voxel,
@@ -410,44 +294,18 @@ impl MeshRayGrid {
         let mut gy = start_y as isize;
         let mut gz = start_z as isize;
 
-        let step_x: isize = if dir.x >= 0.0 { 1 } else { -1 };
-        let step_y: isize = if dir.y >= 0.0 { 1 } else { -1 };
-        let step_z: isize = if dir.z >= 0.0 { 1 } else { -1 };
-
-        let next_bx = self.origin.x + (gx + if step_x > 0 { 1 } else { 0 }) as f32 * self.cell_size;
-        let next_by = self.origin.y + (gy + if step_y > 0 { 1 } else { 0 }) as f32 * self.cell_size;
-        let next_bz = self.origin.z + (gz + if step_z > 0 { 1 } else { 0 }) as f32 * self.cell_size;
-
-        let mut tmax_x = if dir.x.abs() > 1e-7 {
-            (next_bx - orig.x) * inv_d.x
-        } else {
-            f32::INFINITY
+        let axis_dda = |o: f32, d: f32, inv: f32, g: isize, org: f32| -> (isize, f32, f32) {
+            let step = if d >= 0.0 { 1 } else { -1 };
+            let next_b = org + (g + isize::from(step > 0)) as f32 * self.cell_size;
+            if d.abs() > 1e-7 {
+                (step, (next_b - o) * inv, self.cell_size * inv.abs())
+            } else {
+                (step, f32::INFINITY, f32::INFINITY)
+            }
         };
-        let mut tmax_y = if dir.y.abs() > 1e-7 {
-            (next_by - orig.y) * inv_d.y
-        } else {
-            f32::INFINITY
-        };
-        let mut tmax_z = if dir.z.abs() > 1e-7 {
-            (next_bz - orig.z) * inv_d.z
-        } else {
-            f32::INFINITY
-        };
-        let tdelta_x = if dir.x.abs() > 1e-7 {
-            self.cell_size * inv_d.x.abs()
-        } else {
-            f32::INFINITY
-        };
-        let tdelta_y = if dir.y.abs() > 1e-7 {
-            self.cell_size * inv_d.y.abs()
-        } else {
-            f32::INFINITY
-        };
-        let tdelta_z = if dir.z.abs() > 1e-7 {
-            self.cell_size * inv_d.z.abs()
-        } else {
-            f32::INFINITY
-        };
+        let (step_x, mut tmax_x, tdelta_x) = axis_dda(orig.x, dir.x, inv_d.x, gx, self.origin.x);
+        let (step_y, mut tmax_y, tdelta_y) = axis_dda(orig.y, dir.y, inv_d.y, gy, self.origin.y);
+        let (step_z, mut tmax_z, tdelta_z) = axis_dda(orig.z, dir.z, inv_d.z, gz, self.origin.z);
 
         let mut best_t = t_max;
         let mut best_hit: Option<(usize, f32, f32)> = None;

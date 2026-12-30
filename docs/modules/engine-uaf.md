@@ -48,13 +48,13 @@ crates/engine-uaf/src/
 │       ├── database.rs & features.rs # 数据库/标注与特征提取共享方差归一化
 │       └── index.rs & index/pca_kd.rs & index/vp_tree.rs # PCA KD-Tree 与 VP-Tree 空间搜索索引
 ├── program.rs                    # 声明式求值图与虚拟机门面
-│   ├── compiler.rs & compiler/   # spec.rs 图声明、link.rs 子图链接、node.rs & branch_nodes.rs 节点编译
+│   ├── compiler.rs & compiler/spec.rs & compiler/link.rs & compiler/node.rs & compiler/pose_nodes.rs & compiler/branch_nodes.rs # 图声明、子图链接与节点编译
 │   ├── branch.rs                 # 活跃分支与过渡路由
 │   ├── interfaces.rs             # Trait 生命周期、状态和接口查询
 │   ├── operation.rs              # 固定输入数量的姿态操作及类型校验
 │   ├── walk.rs                   # 小图零分配位集 NodeSet 与单趟父先于子相关性边传播器 Walk
-│   ├── update.rs                 # EvaluationGraph::update 单次状态推进、同步组时钟与根运动提取
-│   ├── vm/                       # EvaluationVm 扁平字节码降低与姿态栈/MeshSpace 并行求值 (mod.rs, lower.rs, eval.rs)
+│   ├── update.rs & update/root_motion.rs # EvaluationGraph::update 单次状态推进、同步组时钟与根运动/对齐/脚步提取
+│   ├── vm/mod.rs & vm/lower.rs & vm/eval.rs & vm/compose.rs # EvaluationVm 扁平字节码降低、任务执行与姿态合成/MeshSpace 并行混合
 │   ├── machine.rs & machine/compile.rs & machine/condition.rs # 层级 StateTree / StateMachine 编译、执行与转移条件
 │   ├── slot.rs & slot/chooser.rs # Slot, 多列 Chooser (含 gameplay_tag/speed_range/angle_sector) 与 ProxyTable
 │   ├── dynamic.rs                # 有界动态层栈 BlendStack (MAX_BLEND_STACK_LAYERS = 4 + 溢出 DeadBlend 折叠)
@@ -63,12 +63,12 @@ crates/engine-uaf/src/
 │   ├── timeline.rs               # 公共标记分段线性相位同步组与瞬时/区间 AnimationNotify
 │   ├── values.rs                 # Arc CoW 类型化附加姿态通道 PoseValues (f32/bool/Vec3)
 │   ├── parameters.rs & registry.rs # 图参数/事件句柄与开放式 AnimationTrait/PoseTrait/StateTreeTask/AnimOp 注册表
-│   ├── tests.rs & tests/         # 回放 playback.rs、求值规范 uaf_ue6.rs 与文档示例回归
+│   ├── tests.rs & tests/         # 回放 playback.rs、时间轴 timeline.rs、求值规范 uaf_ue6.rs、扭曲与动态层 warping_and_layers.rs 与文档示例回归
 │   └── mover.rs & simulation.rs  # MotionProgram 实现、StepGraph SimulationState 与 display_alpha 双端点姿态插值
 ├── traits.rs                     # 角色动画状态 UafInstance、TraitStack 与评估上下文
-│   ├── matching.rs & modifiers.rs # 运动匹配、惯性化与脚部 IK / 上半身叠加修饰器
+│   ├── matching.rs & inertialization.rs & modifiers.rs # 运动匹配、三次 Hermite 惯性化与脚部 IK / 上半身叠加修饰器
 │   └── presentation.rs & presentation/skinning.rs # 降频节流、Worker 调度与 FK/重定向/蒙皮矩阵生成
-├── warping.rs                    # SkewWarp、OffsetRootBoneTrait、SteeringTrait、StrafeWarpingTrait 与双人 InteractionAlignment 求解器
+├── warping.rs & warping/traits.rs # SkewWarp、双人 InteractionAlignment 与 OffsetRootBone/Steering/StrafeWarping 扭曲特质
 ├── traversal.rs                  # 四关键帧三段式翻越轨迹扭曲与 TraversalMotion 实现
 ├── full_body_ik.rs               # 8 次迭代脊柱/骨盆松弛 + 解析双骨余弦定理 FullBodyRig + LWC 脚部锁定
 ├── history.rs & history/         # Evaluated/PostIk/Published 三阶段环形 PoseHistory (含 tests.rs)

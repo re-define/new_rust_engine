@@ -54,6 +54,7 @@ struct Event {
     duration: Option<u64>,
     fields: Box<[(&'static str, u64)]>,
     gpu: bool,
+    calibrated: bool,
 }
 #[derive(Clone, Copy)]
 pub struct TraceFrame<'a> {
@@ -88,6 +89,12 @@ impl Trace {
             step: None,
             request: None,
         }
+    }
+
+    /// Current monotonic elapsed nanoseconds on this trace's host clock, if active.
+    #[inline]
+    pub fn elapsed_ns(&self) -> Option<u64> {
+        self.0.as_deref().map(Session::now)
     }
 
     #[inline]
@@ -190,6 +197,31 @@ impl<'a> TraceFrame<'a> {
                 duration: None,
                 fields: fields.into(),
                 gpu: false,
+                calibrated: false,
+            });
+        }
+    }
+    fn push_gpu_pass(
+        self,
+        queue: &'static str,
+        name: Cow<'static, str>,
+        start: u64,
+        duration_ns: u64,
+        fields: &[(&'static str, u64)],
+        calibrated: bool,
+    ) {
+        if let Some(session) = self.session {
+            session.push(Event {
+                frame: self.frame,
+                step: None,
+                request: None,
+                category: queue,
+                name,
+                start,
+                duration: Some(duration_ns),
+                fields: fields.into(),
+                gpu: true,
+                calibrated,
             });
         }
     }
@@ -203,19 +235,19 @@ impl<'a> TraceFrame<'a> {
         duration_ns: u64,
         fields: &[(&'static str, u64)],
     ) {
-        if let Some(session) = self.session {
-            session.push(Event {
-                frame: self.frame,
-                step: None,
-                request: None,
-                category: queue,
-                name,
-                start: offset_ns,
-                duration: Some(duration_ns),
-                fields: fields.into(),
-                gpu: true,
-            });
-        }
+        self.push_gpu_pass(queue, name, offset_ns, duration_ns, fields, false);
+    }
+    /// Record a GPU pass whose `start_ns` has been calibrated onto the same monotonic
+    /// timeline as CPU trace spans via `VK_KHR_calibrated_timestamps` / `VK_EXT_calibrated_timestamps`.
+    pub fn gpu_pass_calibrated(
+        self,
+        queue: &'static str,
+        name: Cow<'static, str>,
+        start_ns: u64,
+        duration_ns: u64,
+        fields: &[(&'static str, u64)],
+    ) {
+        self.push_gpu_pass(queue, name, start_ns, duration_ns, fields, true);
     }
 }
 
@@ -241,6 +273,7 @@ impl Drop for Span<'_> {
             duration: Some(self.session.now().saturating_sub(self.start)),
             fields: Box::default(),
             gpu: false,
+            calibrated: false,
         });
     }
 }

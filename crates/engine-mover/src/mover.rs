@@ -1,25 +1,31 @@
+mod ground;
 mod playback;
 mod simulation;
+mod state;
 mod step;
 mod sweep;
 #[cfg(test)]
 mod tests;
-use crate::TraversalPath;
-use crate::layered::{LayeredMove, MixMode};
+
+use crate::layered::LayeredMove;
 use crate::modes::{FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode};
 use crate::modifiers::{
     ActiveModifier, InstantMovementEffect, ModifierHandle, MovementModifier, SimBlackboard,
 };
 use crate::trajectory::TrajectoryHistory;
 use crate::transitions::MovementTransition;
-use engine_core::motion::{MotionCommand, MotionProgram};
+use engine_core::motion::MotionProgram;
 pub use engine_core::motion::{RootMotionDelta, TrajectoryPoint, TrajectoryPrediction};
 use engine_core::{EntityId, GameplayTag, GameplayTagRegistry};
 use engine_physics::PhysicsSceneQuery;
 use glam::{DVec3, Quat, Vec3};
 pub use playback::{MoverCheckpoint, StepReport};
-use serde::{Deserialize, Serialize};
 pub use simulation::{GraphMove, GraphStep, MotionSources, ResolvedStep, StepGraph};
+use state::add_opt_root_motion;
+pub use state::{
+    GroundReactionConfig, MovementEvents, MoverInputCmd, MoverSyncState, ProposedMove,
+};
+pub(crate) use state::{slerp_yaw_toward, yaw_of};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -29,115 +35,6 @@ pub(crate) const WALKABLE_FLOOR_NORMAL_Y: f32 = 0.65;
 const BTN_JUMP: u8 = 1 << 0;
 const BTN_VAULT: u8 = 1 << 1;
 const BTN_SLIDE: u8 = 1 << 2;
-
-#[inline]
-fn add_root_motion(dst: &mut RootMotionDelta, src: RootMotionDelta) {
-    dst.translation += src.translation;
-    dst.yaw_delta += src.yaw_delta;
-}
-
-#[inline]
-fn add_opt_root_motion(dst: &mut Option<RootMotionDelta>, src: RootMotionDelta) {
-    add_root_motion(dst.get_or_insert_with(Default::default), src);
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MovementEvents {
-    pub jump: u8,
-    pub landed: bool,
-    pub landing_speed: f32,
-    pub vault_started: bool,
-    pub mantle_started: bool,
-    pub slide_started: bool,
-    pub slide_ended: bool,
-    /// Root displacement actually accepted by collision over this frame.
-    pub traversal_root: RootMotionDelta,
-    /// Accumulated collision-authoritative delta for program-driven substeps.
-    pub motion_root: Option<RootMotionDelta>,
-}
-
-/// Authoritative Mover 2.0 state (pure data; safe to snapshot, network, or rollback).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct MoverSyncState {
-    pub position: DVec3,
-    pub orientation: Quat,
-    pub velocity: Vec3,
-    pub active_mode: ModeId,
-    pub grounded: bool,
-    pub ground_normal: Vec3,
-    #[serde(default)]
-    pub support: Option<EntityId>,
-    pub mode_time: f32,
-    #[serde(default)]
-    pub jumps: u8,
-    #[serde(default)]
-    pub traversal: Option<TraversalPath>,
-    #[serde(default)]
-    pub dashing: bool,
-}
-
-impl Default for MoverSyncState {
-    fn default() -> Self {
-        Self {
-            position: DVec3::ZERO,
-            orientation: Quat::IDENTITY,
-            velocity: Vec3::ZERO,
-            active_mode: ModeId::WALKING,
-            grounded: true,
-            ground_normal: Vec3::Y,
-            support: None,
-            mode_time: 0.0,
-            jumps: 0,
-            traversal: None,
-            dashing: false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MoverInputCmd {
-    pub move_intent: Vec3, // world-space XZ desired direction (magnitude 0..1)
-    pub look_dir: Vec3,
-    pub jump_pressed: bool,
-    pub vault_pressed: bool,
-    /// Continuously test approach geometry while walking towards an obstacle.
-    pub auto_traverse: bool,
-    pub slide_pressed: bool,
-    pub sprint_down: bool,
-    pub warped_root_motion: Option<RootMotionDelta>,
-    pub animation: Option<MotionCommand>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ProposedMove {
-    pub linear_velocity: Vec3,
-    pub delta_yaw: f32,
-}
-
-/// Optional UE6 ChaosMover-inspired physical reaction parameters for dynamic body contacts.
-/// When enabled, standing on or pushing into `BodyKind::Dynamic` rigid bodies emits clamped
-/// reaction impulses into [`MoverComponent::pending_reactions`] for `PhysicsInputBuffer::impulses`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GroundReactionConfig {
-    pub enabled: bool,
-    /// Simulated character mass (kg) used for downward gravitational support reaction.
-    pub character_mass_kg: f32,
-    /// Fraction `[0.0, 1.0]` of character weight transferred onto dynamic support surfaces.
-    pub fractional_ground_reaction: f32,
-    /// Maximum horizontal radial push force (N) exerted when walking into a dynamic body.
-    pub radial_force_limit: f32,
-}
-
-impl Default for GroundReactionConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            character_mass_kg: 75.0,
-            fractional_ground_reaction: 0.85,
-            radial_force_limit: 400.0,
-        }
-    }
-}
 
 #[derive(Clone, Default)]
 struct MovementFrame {

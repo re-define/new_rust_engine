@@ -78,6 +78,31 @@ pub(super) struct Sample {
     pub t: f32,
     pub mirrored: bool,
 }
+
+impl Sample {
+    #[inline]
+    pub(super) fn from_clip_frame(
+        start: usize,
+        len: usize,
+        looping: bool,
+        frame: f64,
+        mirrored: bool,
+    ) -> Self {
+        let last = len.saturating_sub(1);
+        let a = (frame.floor() as usize).min(last);
+        let b = if looping {
+            (a + 1) % len.max(1)
+        } else {
+            (a + 1).min(last)
+        };
+        Self {
+            a: start + a,
+            b: start + b,
+            t: frame.fract() as f32,
+            mirrored,
+        }
+    }
+}
 impl Player {
     fn sample(&self, time: f64, mirrored: bool) -> Sample {
         let a = self.frames.start + time.floor() as usize;

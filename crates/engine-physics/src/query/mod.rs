@@ -8,7 +8,7 @@ mod tests;
 mod view;
 mod world;
 
-use crate::geometry::{local_pose, vec3_to_na};
+use crate::geometry::{local_pose, world_to_local};
 use crate::{BodyKind, PhysicsShape};
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
@@ -76,28 +76,47 @@ impl Proxy {
     }
 
     #[inline]
+    fn step_poses(
+        &self,
+        samples: &[Isometry<f32>],
+        intermediate_steps: usize,
+        step: Option<usize>,
+    ) -> (Isometry<f32>, Isometry<f32>) {
+        let Some(start) = self.samples else {
+            return (self.prev_pose, self.pose);
+        };
+        debug_assert!(intermediate_steps > 0);
+        let step = step.unwrap_or(intermediate_steps).min(intermediate_steps);
+        let prev = if step == 0 {
+            self.prev_pose
+        } else {
+            samples[start + step - 1]
+        };
+        let cur = if step < intermediate_steps {
+            samples[start + step]
+        } else {
+            self.pose
+        };
+        (prev, cur)
+    }
+
+    #[inline]
     fn needs_dynamic_extrapolation(&self, dt: f32) -> bool {
         self.linvel.length() * dt > DYNAMIC_EXTRAP_LIN_STEP_M
             || self.angvel.length() * dt > DYNAMIC_EXTRAP_ANG_STEP_RAD
     }
-}
 
-fn extrapolate_pose(
-    origin: DVec3,
-    base_pos: DVec3,
-    base_rot: Quat,
-    linvel: Vec3,
-    angvel: Vec3,
-    dt: f32,
-) -> Isometry<f32> {
-    let pos = base_pos + linvel.as_dvec3() * f64::from(dt);
-    let ang_speed = angvel.length();
-    let rot = if ang_speed > 1e-5 {
-        (Quat::from_axis_angle(angvel / ang_speed, ang_speed * dt) * base_rot).normalize()
-    } else {
-        base_rot
-    };
-    local_pose(origin, pos, rot)
+    fn extrapolated_pose(&self, origin: DVec3, dt: f32) -> Isometry<f32> {
+        let pos = self.position + self.linvel.as_dvec3() * f64::from(dt);
+        let ang_speed = self.angvel.length();
+        let rot = if ang_speed > 1e-5 {
+            (Quat::from_axis_angle(self.angvel / ang_speed, ang_speed * dt) * self.rotation)
+                .normalize()
+        } else {
+            self.rotation
+        };
+        local_pose(origin, pos, rot)
+    }
 }
 
 #[derive(Default)]
@@ -147,7 +166,7 @@ impl ProxyPartition {
     }
 
     fn rebase(&mut self, old_origin: DVec3, new_origin: DVec3) {
-        let shift_v = vec3_to_na((old_origin - new_origin).as_vec3());
+        let shift_v = world_to_local(new_origin, old_origin);
         for (i, p) in self.proxies.iter_mut().enumerate() {
             p.pose.translation.vector += shift_v;
             p.prev_pose.translation.vector += shift_v;

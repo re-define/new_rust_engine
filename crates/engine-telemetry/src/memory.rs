@@ -171,7 +171,7 @@ mod tests {
     use super::{DeviceMemoryBudget as Heaps, MemoryPressure::*};
 
     #[test]
-    fn overlapping_gauges_are_independent_and_hysteretic() {
+    fn memory_pressure_gauges_handle_hysteresis_and_unavailable_budgets() {
         let heaps = Heaps {
             heap_bytes: 2000,
             driver_usage_bytes: 850,
@@ -205,10 +205,7 @@ mod tests {
             ),
             Critical
         );
-    }
 
-    #[test]
-    fn unavailable_budget_falls_back_without_overflow() {
         let heaps = Heaps {
             heap_bytes: 100,
             ..Heaps::default()

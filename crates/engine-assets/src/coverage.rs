@@ -209,24 +209,27 @@ mod tests {
     }
 
     #[test]
-    fn joint_depth_sees_half_the_emitter_and_preserves_the_reverse_side() {
+    fn joint_depth_coverage_preserves_reverse_side_and_rejects_live_layers() {
         let mut detail = patch(0.5, 0.001, false);
         // Overlap within one mesh must not add a second layer of occlusion.
         detail.indices.extend_from_within(..);
-        let backing = patch(1., 0., true);
+        let mut backing = patch(1., 0., true);
         let [a, b] = bake_coverage_pair(&detail, &backing, 0.1).unwrap();
         let filter = a.coverage.unwrap();
         assert!((filter.open[22] - 0.5).abs() < 0.015, "{filter:?}");
         assert!(filter.open[4] > 0.99);
         assert_eq!(filter.open, b.coverage.unwrap().open);
         assert_eq!(filter.radiance, [8., 2., 1.]);
-        assert!(detail.bake_surface.unwrap().material.coverage.is_none());
-    }
+        assert!(
+            detail
+                .bake_surface
+                .as_ref()
+                .unwrap()
+                .material
+                .coverage
+                .is_none()
+        );
 
-    #[test]
-    fn independent_or_nonconstant_layers_need_the_live_surface() {
-        let detail = patch(0.5, 0.001, false);
-        let mut backing = patch(1., 0., true);
         for pitch in [0., -1., f32::NAN] {
             assert!(bake_coverage_pair(&detail, &backing, pitch).is_err());
         }

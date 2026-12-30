@@ -68,7 +68,7 @@ impl FastGeoCellTransformer {
         let mut page = bp
             .fast_geo
             .take()
-            .map(|arc| (*arc).clone())
+            .map(Arc::unwrap_or_clone)
             .unwrap_or_else(|| FastGeoPage::new(bp.coord, 0));
         let mut col_idx = page.colliders.len() as u32;
 

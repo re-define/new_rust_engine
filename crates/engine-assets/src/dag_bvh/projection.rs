@@ -195,7 +195,7 @@ impl Projection {
     }
 }
 #[test]
-fn coverage_detects_holes_and_lateral_shift_even_at_constant_area() {
+fn coverage_detects_holes_lateral_shift_and_front_back_emission() {
     let mut a = Projection::new(([0.; 3], [1.; 3]), 0.);
     a.masks[0][10] = 0b11111;
     let mut b = Projection::new(([0.; 3], [1.; 3]), 0.);
@@ -206,10 +206,7 @@ fn coverage_detects_holes_and_lateral_shift_even_at_constant_area() {
     assert!(hole > 0.);
     b.masks[0][10] = 0b111110;
     assert!(a.difference(&b).loss(1.) > hole);
-}
 
-#[test]
-fn oblique_holes_and_front_back_emission_survive_comparison() {
     let mut a = Projection::new(([0.; 3], [1.; 3]), 0.);
     let mut b = Projection::new(([0.; 3], [1.; 3]), 0.);
     a.masks[4][14] = 0b11111;

@@ -1,6 +1,7 @@
 mod branch_nodes;
 mod link;
 mod node;
+mod pose_nodes;
 mod spec;
 
 use super::*;

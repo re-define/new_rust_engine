@@ -1,7 +1,8 @@
-//! Motion matching, sampling and velocity-continuous transitions.
-use super::{CompactPose, MotionBank, UafEvalContext, UafInstance};
+//! Motion matching, locomotion clip advancement, and pose sampling.
+
+use super::{CompactPose, InertializationTrait, MotionBank, UafEvalContext, UafInstance};
 use engine_core::motion::RootMotionDelta;
-use glam::{Quat, Vec3};
+use glam::Vec3;
 use std::ops::Range;
 
 /// Per-update diagnostics. A missing optional index and an exhausted filter
@@ -115,6 +116,7 @@ impl MotionMatchingTrait {
                 c.evaluate(time_since_last_jump_s)
             })
     }
+
     /// Pick from the usable part of each clip without allocating a temporary
     /// array per actor. Keep the authored phase distribution across clips.
     fn spread_initial_sample(bank: &MotionBank, style: &Range<usize>, phase: f32) -> usize {
@@ -297,6 +299,56 @@ impl MotionMatchingTrait {
         }
     }
 
+    fn match_legacy_tree(
+        &self,
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+        inertialization: &InertializationTrait,
+        style: Option<&Range<usize>>,
+        first_tick: bool,
+        end: bool,
+    ) {
+        let bank = ctx.bank;
+        if let Some(range) = style {
+            if first_tick {
+                inst.current_sample = Self::spread_initial_sample(bank, range, inst.phase_offset);
+                inst.sample_fraction = if !bank.is_looped(inst.current_sample)
+                    && inst.current_sample + 1 == bank.clip_range_of(inst.current_sample).end
+                {
+                    0.
+                } else {
+                    (inst.phase_offset * 13.7).fract().abs()
+                };
+                inst.decision.reason = SelectionReason::InitialStyle;
+            } else if !range.contains(&inst.current_sample)
+                && inst.time_since_last_jump_s >= self.pose_jump_threshold_time_s * 0.5
+            {
+                let target = self.search(ctx, inst, Some(range), None);
+                if target != inst.current_sample {
+                    inertialization.cut(bank, inst, target);
+                    inst.decision.reason = SelectionReason::StyleChange;
+                }
+            } else if end && inst.search_cooldown_s <= 0. && range.contains(&inst.current_sample) {
+                let target = self.search(ctx, inst, Some(range), Some(inst.current_sample));
+                if target != inst.current_sample {
+                    inertialization.cut(bank, inst, target);
+                    inst.decision.reason = SelectionReason::ClipEnd;
+                } else {
+                    inst.search_cooldown_s = self.search_interval_s.max(inst.cadence.interval * 4.);
+                }
+            }
+        } else if inst.search_cooldown_s <= 0.
+            && inst.time_since_last_jump_s >= self.pose_jump_threshold_time_s
+        {
+            inst.search_cooldown_s = self.search_interval_s.max(inst.cadence.interval * 4.);
+            let target = self.search(ctx, inst, None, None);
+            if !bank.clip_range_of(inst.current_sample).contains(&target) {
+                inertialization.cut(bank, inst, target);
+                inst.decision.reason = SelectionReason::BetterCandidate;
+            }
+        }
+    }
+
     pub(crate) fn advance(
         &self,
         ctx: &UafEvalContext,
@@ -356,43 +408,8 @@ impl MotionMatchingTrait {
 
         if bank.pose_search_dimensions().is_some() {
             self.match_databases(ctx, inst, inertialization, style.as_ref(), first_tick, end);
-        } else if let Some(range) = style {
-            if first_tick {
-                inst.current_sample = Self::spread_initial_sample(bank, &range, inst.phase_offset);
-                inst.sample_fraction = if !bank.is_looped(inst.current_sample)
-                    && inst.current_sample + 1 == bank.clip_range_of(inst.current_sample).end
-                {
-                    0.
-                } else {
-                    (inst.phase_offset * 13.7).fract().abs()
-                };
-                inst.decision.reason = SelectionReason::InitialStyle;
-            } else if !range.contains(&inst.current_sample)
-                && inst.time_since_last_jump_s >= self.pose_jump_threshold_time_s * 0.5
-            {
-                let target = self.search(ctx, inst, Some(&range), None);
-                if target != inst.current_sample {
-                    inertialization.cut(bank, inst, target);
-                    inst.decision.reason = SelectionReason::StyleChange;
-                }
-            } else if end && inst.search_cooldown_s <= 0. && range.contains(&inst.current_sample) {
-                let target = self.search(ctx, inst, Some(&range), Some(inst.current_sample));
-                if target != inst.current_sample {
-                    inertialization.cut(bank, inst, target);
-                    inst.decision.reason = SelectionReason::ClipEnd;
-                } else {
-                    inst.search_cooldown_s = self.search_interval_s.max(inst.cadence.interval * 4.);
-                }
-            }
-        } else if inst.search_cooldown_s <= 0.
-            && inst.time_since_last_jump_s >= self.pose_jump_threshold_time_s
-        {
-            inst.search_cooldown_s = self.search_interval_s.max(inst.cadence.interval * 4.);
-            let target = self.search(ctx, inst, None, None);
-            if !bank.clip_range_of(inst.current_sample).contains(&target) {
-                inertialization.cut(bank, inst, target);
-                inst.decision.reason = SelectionReason::BetterCandidate;
-            }
+        } else {
+            self.match_legacy_tree(ctx, inst, inertialization, style.as_ref(), first_tick, end);
         }
 
         inst.decision.current = inst.current_sample;
@@ -432,14 +449,7 @@ impl UafInstance {
             return;
         }
         let a = self.current_sample.min(bank.poses.len() - 1);
-        let range = bank.clip_range_of(a);
-        let b = if a + 1 < range.end {
-            a + 1
-        } else if bank.is_looped(a) {
-            range.start
-        } else {
-            a
-        };
+        let b = bank.next_sample_in_clip(a);
         sample_pose(
             bank,
             a,
@@ -472,116 +482,5 @@ pub(crate) fn sample_pose(
             continue;
         };
         *dst = crate::MirrorBoneTable::mirror_rotation(a.slerp(*b, t), mirrored);
-    }
-}
-
-/// Capture velocity residuals on a cut, advance time in Update and apply once in Evaluate.
-pub struct InertializationTrait {
-    pub default_duration_s: f32,
-}
-
-impl Default for InertializationTrait {
-    fn default() -> Self {
-        Self {
-            default_duration_s: 0.22,
-        }
-    }
-}
-
-impl InertializationTrait {
-    #[inline]
-    pub fn hermite_weights(elapsed_s: f32, duration_s: f32) -> (f32, f32) {
-        let d = duration_s.max(0.02);
-        let u = (elapsed_s / d).clamp(0.0, 1.0);
-        let u2 = u * u;
-        let u3 = u2 * u;
-        let w0 = 2.0 * u3 - 3.0 * u2 + 1.0;
-        let w1 = (u3 - 2.0 * u2 + u) * d;
-        (w0, w1)
-    }
-
-    fn cut(&self, bank: &MotionBank, inst: &mut UafInstance, target_idx: usize) {
-        let target_idx = target_idx.min(bank.poses.len().saturating_sub(1));
-        if target_idx == inst.current_sample {
-            return;
-        }
-        let clip = bank.clip_range_of(target_idx);
-        let next_idx = if target_idx + 1 < clip.end {
-            target_idx + 1
-        } else if bank.is_looped(target_idx) {
-            clip.start
-        } else {
-            clip.end - 1
-        };
-        let target_pose = &bank.poses[target_idx];
-        let target_next = &bank.poses[next_idx];
-        let target_rots = bank.pose_rotations(target_idx);
-        let target_next_rots = bank.pose_rotations(next_idx);
-        let inv_dt = 1.0 / inst.prev_dt.max(1.0 / 120.0);
-        let effective_fps = bank.fps.max(1.0) * inst.playback_speed.clamp(0.45, 1.85);
-        let d = self.default_duration_s.clamp(0.08, 0.45);
-        let mirrored = inst.mirrored;
-        let n = inst.current_pose.rotations.len().min(target_rots.len());
-        if inst.hermite_rot_x0.len() < n {
-            inst.hermite_rot_x0.resize(n, Vec3::ZERO);
-            inst.hermite_rot_v0.resize(n, Vec3::ZERO);
-        }
-        for i in 0..n {
-            let dst_q = bank.mirror_table.sample_rotation(target_rots, i, mirrored);
-            let dst_next_q = bank
-                .mirror_table
-                .sample_rotation(target_next_rots, i, mirrored);
-            let cur_q = inst.current_pose.rotations[i];
-            let prev_q = inst.prev_pose.rotations.get(i).copied().unwrap_or(cur_q);
-            let x0 = crate::quat_delta_scaled_axis(cur_q, dst_q);
-            let src_vel = crate::quat_delta_scaled_axis(cur_q, prev_q) * inv_dt;
-            let dst_vel = crate::quat_delta_scaled_axis(dst_next_q, dst_q) * effective_fps;
-            // Limit overshoot when crossing between clips with different speeds.
-            let rel_v = (src_vel - dst_vel).clamp_length_max((x0.length() * 2.5 / d).max(1.5));
-            inst.hermite_rot_x0[i] = x0;
-            inst.hermite_rot_v0[i] = rel_v;
-        }
-        let target_hip = crate::MirrorBoneTable::mirror_hip(target_pose.hip, mirrored);
-        let target_next_hip = crate::MirrorBoneTable::mirror_hip(target_next.hip, mirrored);
-        let hip_x0 = inst.current_pose.hip - target_hip;
-        let hip_src_v = (inst.current_pose.hip - inst.prev_pose.hip) * inv_dt;
-        let hip_dst_v = (target_next_hip - target_hip) * effective_fps;
-        inst.hermite_hip_x0 = hip_x0;
-        inst.hermite_hip_v0 =
-            (hip_src_v - hip_dst_v).clamp_length_max((hip_x0.length() * 2.5 / d).max(0.8));
-        inst.hermite_elapsed_s = 0.0;
-        inst.hermite_duration_s = d;
-
-        inst.current_sample = target_idx;
-        inst.sample_fraction = 0.0;
-        inst.clip_time_s = (target_idx - clip.start) as f32 / bank.fps.max(1.0);
-        inst.record_reselect(target_idx);
-    }
-
-    pub(crate) fn advance(&self, dt: f32, inst: &mut UafInstance) -> bool {
-        inst.hermite_elapsed_s += dt;
-        inst.hermite_elapsed_s < inst.hermite_duration_s
-    }
-
-    pub(crate) fn apply(&self, inst: &mut UafInstance) {
-        let (w0, w1) = Self::hermite_weights(inst.hermite_elapsed_s, inst.hermite_duration_s);
-        let hip_off = inst.hermite_hip_x0 * w0 + inst.hermite_hip_v0 * w1;
-        inst.current_pose.hip += hip_off;
-
-        let n = inst
-            .current_pose
-            .rotations
-            .len()
-            .min(inst.hermite_rot_x0.len())
-            .min(inst.hermite_rot_v0.len());
-        for i in 0..n {
-            let off = inst.hermite_rot_x0[i] * w0 + inst.hermite_rot_v0[i] * w1;
-            let len = off.length();
-            if len > 1e-4 {
-                inst.current_pose.rotations[i] = (Quat::from_axis_angle(off / len, len)
-                    * inst.current_pose.rotations[i])
-                    .normalize();
-            }
-        }
     }
 }

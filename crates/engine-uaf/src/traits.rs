@@ -1,4 +1,5 @@
 //! Per-actor state and policies shared by serial and parallel animation entry points.
+mod inertialization;
 mod matching;
 mod modifiers;
 pub(crate) mod presentation;
@@ -12,10 +13,10 @@ use engine_core::EntityId;
 use engine_core::motion::{RootMotionDelta, TrajectoryPrediction};
 use glam::{DVec3, Mat4, Quat, Vec3};
 
+pub use inertialization::InertializationTrait;
 pub(crate) use matching::sample_pose;
 pub use matching::{
-    ContinuingPoseBiasCurve, InertializationTrait, MotionDecision, MotionMatchingTrait,
-    SearchOutcome, SelectionReason,
+    ContinuingPoseBiasCurve, MotionDecision, MotionMatchingTrait, SearchOutcome, SelectionReason,
 };
 pub use modifiers::{FootIkTrait, UpperBodyOverlayTrait};
 use presentation::PoseCadence;

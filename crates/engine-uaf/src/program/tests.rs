@@ -6,8 +6,10 @@ mod machine;
 mod playback;
 mod search;
 mod simulation;
+mod timeline;
 mod uaf_ue6;
 mod values;
+mod warping_and_layers;
 use super::*;
 use crate::test_motion::bank;
 use crate::{MotionBank, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding, evaluate_pose_jobs};
@@ -37,6 +39,27 @@ fn context(bank: &MotionBank) -> UafEvalContext<'_> {
         bank,
         leg_bone_lengths: [[0.42, 0.42]; 2],
     }
+}
+
+fn prediction(v: glam::Vec3) -> engine_core::motion::TrajectoryPrediction {
+    let mut p = engine_core::motion::TrajectoryPrediction {
+        desired_speed: v.length(),
+        ..Default::default()
+    };
+    for (pt, t) in p.points.iter_mut().zip([0.2, 0.4, 0.6]) {
+        pt.time_offset_s = t;
+        pt.local_offset = t * v;
+        pt.facing_dir = glam::Vec3::Z;
+    }
+    p
+}
+
+fn node_index(graph: &EvaluationGraph, name: &str) -> usize {
+    graph
+        .nodes
+        .iter()
+        .position(|n| n.name.as_ref() == name)
+        .unwrap()
 }
 
 #[test]
@@ -103,8 +126,9 @@ fn traversal_skips_locomotion_but_keeps_root_clock_and_transition_endpoints() {
 }
 
 #[test]
-fn identical_blend_inputs_compile_to_a_single_sample_without_a_cache_write() {
+fn identical_and_shared_subgraphs_are_sampled_once() {
     let mut bank = bank();
+    let stack = TraitStack::default();
     bank.set_evaluation_graph(
         br#"{"root":"out","nodes":[
         {"id":"out","op":"blend","a":"pose","b":"pose","weight":0.5},
@@ -113,15 +137,10 @@ fn identical_blend_inputs_compile_to_a_single_sample_without_a_cache_write() {
     )
     .unwrap();
     let mut inst = actor(&bank, 1);
-    TraitStack::default().tick(&context(&bank), &mut inst);
+    stack.tick(&context(&bank), &mut inst);
     assert_eq!(inst.last_evaluation.task_count, 1);
     assert_eq!(inst.last_evaluation.samples, 1);
-}
 
-#[test]
-fn shared_subgraph_is_sampled_once_and_blended_on_the_pose_stack() {
-    let mut bank = bank();
-    let stack = TraitStack::default();
     let mut a = actor(&bank, 1);
     let mut b = a.clone();
     a.upper_body_overlay = true;
@@ -298,7 +317,7 @@ fn workers_update_every_actor_before_throttling_pose_and_wake_on_impact() {
 }
 
 #[test]
-fn full_weight_mask_keeps_lower_body_and_blends_upper_bones() {
+fn bone_and_uniform_masks_cull_hidden_inputs_and_blend_weights() {
     let mut bank = bank();
     let stack = TraitStack::default();
     let (range, clip) = bank.clips().iter().find(|(r, _)| r.len() > 10).unwrap();
@@ -331,6 +350,30 @@ fn full_weight_mask_keeps_lower_body_and_blends_upper_bones() {
         }
     }
     assert!(changed);
+
+    let (first_clip, name) = bank.clips()[0].clone();
+    for level in [0., 0.25, 1.] {
+        let graph = serde_json::json!({"root":"out",
+        "masks":{"uniform":{"hip":level,"default":level}},
+        "nodes":[
+            {"id":"base","op":"reference"},
+            {"id":"source","op":"sequence","clip":name,
+             "timeline":{"notifies":[{"name":"entry","phase":0.0}]}},
+            {"id":"out","op":"blend","a":"base","b":"source","weight":1.0,"mask":"uniform"}
+        ]});
+        bank.set_evaluation_graph(graph.to_string().as_bytes())
+            .unwrap();
+        let mut a = actor(&bank, 0);
+        stack.tick(&context(&bank), &mut a);
+        assert_eq!(a.notifies().len(), usize::from(level > 0.));
+        assert_eq!(a.last_update.active.contains(0), level < 1.);
+        assert_eq!(a.last_update.active.contains(1), level > 0.);
+        assert!(
+            a.current_pose
+                .hip
+                .abs_diff_eq(bank.poses[first_clip.start].hip * level, 1e-6)
+        );
+    }
 }
 
 #[test]
@@ -359,156 +402,6 @@ fn documented_layer_graph_loads_and_prunes_the_overlay() {
             .iter()
             .all(|q| q.is_normalized())
     );
-}
-
-#[test]
-fn documented_stride_graph_follows_the_same_fraction_of_the_marker_interval() {
-    let mut bank = bank();
-    let example = include_str!("../../../../docs/modules/engine-uaf.md")
-        .split("```json")
-        .nth(2)
-        .unwrap()
-        .split_once("```")
-        .unwrap()
-        .0;
-    bank.set_evaluation_graph(example.as_bytes()).unwrap();
-    let frames = |name: &str| {
-        bank.clips()
-            .iter()
-            .find(|(_, n)| n == name)
-            .unwrap()
-            .0
-            .len() as f64
-    };
-    let (walk, run) = (frames("walk_41"), frames("run_41"));
-    let mut a = actor(&bank, 0);
-    let stack = TraitStack::default();
-    let mut ctx = context(&bank);
-    ctx.dt = walk as f32 / (4. * bank.fps);
-    stack.tick(&ctx, &mut a);
-    assert_eq!(a.notifies().len(), 1);
-    assert_eq!(&*a.notifies()[0].name, "left");
-    assert_eq!(a.notifies()[0].kind, NotifyKind::Instant);
-    assert_eq!(a.last_evaluation.samples, 2);
-    stack.update(&ctx, &mut a);
-    assert!((a.sequence_frame(0).unwrap() / walk - 0.25).abs() < 1e-6);
-    assert!((a.sequence_frame(1).unwrap() / run - 0.20).abs() < 1e-6);
-    assert!(a.notifies().is_empty());
-    ctx.dt *= 1.2;
-    stack.update(&ctx, &mut a);
-    assert_eq!(a.notifies().len(), 1);
-    assert_eq!(&*a.notifies()[0].name, "support");
-    assert_eq!(a.notifies()[0].kind, NotifyKind::Begin);
-}
-
-#[test]
-fn marker_sync_switches_leader_without_seeking_or_double_delivery() {
-    let mut bank = bank();
-    let (range, name) = bank.clips()[0].clone();
-    let group = |id: &str, marker: f64, rate: f32| {
-        serde_json::json!({
-            "id":id,"op":"sequence","clip":name,"rate":rate,
-            "timeline":{"group":"stride","markers":[
-              {"name":"left","phase":0.0},{"name":"right","phase":marker}
-            ],"notifies":[{"name":"foot","phase":marker}]}
-        })
-    };
-    let json = serde_json::json!({"root":"blend","nodes":[
-        group("walk",0.5,1.), group("run",0.25,2.),
-        {"id":"blend","op":"blend","a":"walk","b":"run","weight":"overlay","mask":"upper_body"}
-    ]});
-    bank.set_evaluation_graph(json.to_string().as_bytes())
-        .unwrap();
-    let stack = TraitStack::default();
-    let mut a = actor(&bank, 0);
-    let mut ctx = context(&bank);
-    ctx.dt = range.len() as f32 / bank.fps * 0.25;
-    stack.update(&ctx, &mut a);
-    a.upper_body_overlay = true;
-    stack.update(&ctx, &mut a);
-    let phase = |inst: &UafInstance, i: usize| inst.sequence_frame(i).unwrap() / range.len() as f64;
-    assert_eq!(phase(&a, 0), 0.25);
-    assert_eq!(phase(&a, 1), 0.125);
-    stack.update(&ctx, &mut a);
-    assert_eq!(phase(&a, 1), 0.25);
-    assert_eq!(a.notifies().len(), 1);
-    assert_eq!(&*a.notifies()[0].node, "walk");
-    assert_eq!(a.last_evaluation.revision, 0);
-    stack.evaluate(&ctx, &mut a);
-    stack.evaluate(&ctx, &mut a);
-    assert_eq!(a.last_evaluation.revision, 1);
-    assert_eq!(phase(&a, 1), 0.25);
-    // A full layer at 1.0 hides the first clock; the second inherits its phase.
-    let mut switched = json;
-    switched["nodes"][2].as_object_mut().unwrap().remove("mask");
-    bank.set_evaluation_graph(switched.to_string().as_bytes())
-        .unwrap();
-    let mut b = actor(&bank, 1);
-    let mut ctx = context(&bank);
-    ctx.dt = range.len() as f32 / bank.fps * 0.25;
-    stack.update(&ctx, &mut b);
-    stack.update(&ctx, &mut b);
-    b.upper_body_overlay = true;
-    ctx.dt *= 0.25;
-    stack.update(&ctx, &mut b);
-    assert_eq!(phase(&b, 1), 0.25);
-    assert_eq!(&*b.notifies()[0].node, "run");
-    // Switching exactly on the same foot marker must not replay its instant.
-    b.upper_body_overlay = false;
-    ctx.dt = 0.;
-    stack.update(&ctx, &mut b);
-    assert!(b.notifies().is_empty());
-    assert_eq!(phase(&b, 0), 0.5);
-}
-
-#[test]
-fn update_delivers_wrapping_windows_and_closes_them_on_rebind() {
-    let mut bank = bank();
-    let (range, name) = bank.clips()[0].clone();
-    let json = serde_json::json!({"root":"loop","nodes":[
-        {"id":"loop","op":"sequence","clip":name,"timeline":{"notifies":[
-          {"name":"contact","phase":0.8,"end":0.15},
-          {"name":"tick","phase":0.25},{"name":"seam","phase":0.0}
-        ]}}
-    ]});
-    bank.set_evaluation_graph(json.to_string().as_bytes())
-        .unwrap();
-    let mut a = actor(&bank, 0);
-    let mut ctx = context(&bank);
-    let stack = TraitStack::default();
-    let events = |a: &UafInstance| {
-        a.notifies()
-            .iter()
-            .map(|e| (e.name.to_string(), e.kind))
-            .collect::<Vec<_>>()
-    };
-    stack.update(&ctx, &mut a);
-    assert_eq!(
-        events(&a),
-        vec![
-            ("contact".into(), NotifyKind::Begin),
-            ("seam".into(), NotifyKind::Instant)
-        ]
-    );
-    ctx.dt = 2. * range.len() as f32 / bank.fps;
-    stack.update(&ctx, &mut a);
-    assert_eq!(a.notifies().len(), 8);
-    assert!(
-        a.notifies()
-            .windows(2)
-            .all(|w| w[0].fraction < w[1].fraction)
-    );
-    assert_eq!(a.notifies()[0].kind, NotifyKind::End);
-    assert_eq!(a.notifies()[2].kind, NotifyKind::Begin);
-    assert_eq!(a.last_evaluation.revision, 0);
-    ctx.dt = 0.;
-    stack.update(&ctx, &mut a);
-    assert!(a.notifies().is_empty());
-    bank.set_evaluation_graph(br#"{"root":"pose","nodes":[{"id":"pose","op":"reference"}]}"#)
-        .unwrap();
-    stack.tick(&context(&bank), &mut a);
-    assert_eq!(events(&a), vec![("contact".into(), NotifyKind::End)]);
-    assert_eq!(a.dropped_notifies(), 0);
 }
 
 #[test]
@@ -611,132 +504,6 @@ fn stack_prunes_covered_layers_and_resolves_named_masks_before_playback() {
         bank.set_evaluation_graph(json.to_string().as_bytes())
             .is_err()
     );
-}
-
-#[test]
-fn uniform_masks_cull_only_fully_hidden_inputs_and_preserve_fractional_weight() {
-    let mut bank = bank();
-    let (clip, name) = bank.clips()[0].clone();
-    let stack = TraitStack::default();
-    for level in [0., 0.25, 1.] {
-        let graph = serde_json::json!({"root":"out",
-        "masks":{"uniform":{"hip":level,"default":level}},
-        "nodes":[
-            {"id":"base","op":"reference"},
-            {"id":"source","op":"sequence","clip":name,
-             "timeline":{"notifies":[{"name":"entry","phase":0.0}]}},
-            {"id":"out","op":"blend","a":"base","b":"source","weight":1.0,"mask":"uniform"}
-        ]});
-        bank.set_evaluation_graph(graph.to_string().as_bytes())
-            .unwrap();
-        let mut a = actor(&bank, 0);
-        stack.tick(&context(&bank), &mut a);
-        assert_eq!(a.notifies().len(), usize::from(level > 0.));
-        assert_eq!(a.last_update.active.contains(0), level < 1.);
-        assert_eq!(a.last_update.active.contains(1), level > 0.);
-        assert!(
-            a.current_pose
-                .hip
-                .abs_diff_eq(bank.poses[clip.start].hip * level, 1e-6)
-        );
-    }
-}
-
-#[test]
-fn authored_cycles_wrap_footsteps_and_skew_travel_without_a_pose_cut() {
-    let dir = crate::test_motion::directory();
-    let path = dir.path().join("bank.json");
-    let mut doc: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    doc["clips"][0]["looped"] = true.into();
-    std::fs::write(path, doc.to_string()).unwrap();
-    let mut bank = MotionBank::load_from_dir(dir.path()).unwrap();
-    let stack = TraitStack::default();
-    let clip = bank.clips()[0].0.clone();
-    let last = clip.end - 1;
-    bank.set_evaluation_graph(
-        br#"{"root":"walk","nodes":[
-            {"id":"walk","op":"motion_match","footsteps":["right","left"]}
-        ]}"#,
-    )
-    .unwrap();
-    bank.poses[last].planted = [false, false];
-    bank.poses[clip.start].planted = [true, false];
-    bank.poses[clip.start + 1].planted = [false, true];
-    bank.poses[clip.start + 2].planted = [false, false];
-    let mut ctx = context(&bank);
-    ctx.dt = 2.5 / bank.fps;
-    let mut a = actor(&bank, 1);
-    a.desired_clip_range = Some(clip.clone());
-    stack.update(&ctx, &mut a);
-    a.current_sample = last;
-    a.sample_fraction = 0.25;
-    stack.update(&ctx, &mut a);
-    assert_eq!(a.current_sample, clip.start + 1);
-    assert!((a.sample_fraction - 0.75).abs() < 1e-5);
-    assert_eq!(a.notifies().len(), 2);
-    for (e, (name, t)) in a.notifies().iter().zip([("right", 0.3), ("left", 0.7)]) {
-        assert_eq!(e.name.as_ref(), name);
-        assert!((e.fraction - t).abs() < 1e-5);
-    }
-    let steps = clip.len() * 2 + 5;
-    let expected = bank.poses[clip]
-        .iter()
-        .cycle()
-        .skip(last)
-        .take(steps)
-        .map(|p| p.ground_velocity / bank.fps)
-        .sum::<glam::Vec2>();
-    let travel = bank.remaining_authored_travel(last, steps as f32 / bank.fps, Quat::IDENTITY);
-    assert!(glam::Vec2::new(travel.x, travel.z).abs_diff_eq(expected, 0.0001));
-}
-
-#[test]
-fn contacts_crossed_during_a_skipped_pose_keep_subframe_order_and_mirror() {
-    let mut bank = bank();
-    let stack = TraitStack::default();
-    let (clip, name) = bank.clips()[0].clone();
-    let json = serde_json::json!({"root":"layers","nodes":[
-        {"id":"walk","op":"motion_match","footsteps":["right","left"]},
-        {"id":"tick","op":"sequence","clip":name,"timeline":{"notifies":[{"name":"middle","phase":1.5/clip.len() as f64}]}},
-        {"id":"layers","op":"blend","a":"walk","b":"tick","weight":0.5}
-    ]});
-    bank.set_evaluation_graph(json.to_string().as_bytes())
-        .unwrap();
-    bank.poses[clip.start].planted = [false, false];
-    bank.poses[clip.start + 1].planted = [true, false];
-    bank.poses[clip.start + 2].planted = [false, true];
-    bank.poses[clip.start + 3].planted = [false, false];
-    let mut ctx = context(&bank);
-    ctx.dt = 3. / bank.fps;
-    for mirrored in [false, true] {
-        let mut a = actor(&bank, 1);
-        a.mirrored = mirrored;
-        a.desired_clip_range = Some(clip.clone());
-        stack.update(&ctx, &mut a);
-        a.current_sample = clip.start;
-        a.sample_fraction = 0.;
-        stack.update(&ctx, &mut a);
-        assert_eq!(a.last_evaluation.revision, 0);
-        let names: Vec<_> = a.notifies().iter().map(|e| e.name.as_ref()).collect();
-        assert_eq!(
-            names,
-            if mirrored {
-                ["left", "middle", "right"]
-            } else {
-                ["right", "middle", "left"]
-            }
-        );
-        for (event, expected) in a.notifies().iter().zip([1. / 3., 0.5, 2. / 3.]) {
-            assert!((event.fraction - expected).abs() < 1e-5);
-        }
-        stack.evaluate(&ctx, &mut a);
-        stack.evaluate(&ctx, &mut a);
-        assert_eq!(a.last_evaluation.revision, 1);
-        assert_eq!(a.notifies().len(), 3);
-        stack.update(&UafEvalContext { dt: 0., ..ctx }, &mut a);
-        assert!(a.notifies().is_empty());
-    }
 }
 
 #[test]

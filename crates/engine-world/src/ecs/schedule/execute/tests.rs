@@ -4,6 +4,15 @@ use engine_core::time::{EngineClock, FrameInput};
 use glam::DVec3;
 use std::sync::atomic::AtomicBool;
 
+fn warmup_ctx() -> SystemContext {
+    let mut clock = EngineClock::default();
+    SystemContext {
+        time: clock.advance(FrameInput::WARMUP),
+        step_id: None,
+        simulation_origin: DVec3::ZERO,
+    }
+}
+
 /// Proves that `Schedule::run_phase` executes wave-free via `ScopedJobGraph`:
 /// Chain 1 (`A -> B` on `u32`) and Chain 2 (`C -> D` on `u64`) have NO hazard between them.
 /// `A` blocks until `D` (at level 1!) finishes; a wave-barrier executor would deadlock!
@@ -42,14 +51,8 @@ fn typed_schedule_executes_wave_free_across_disjoint_chains() -> anyhow::Result<
     sched.after(b, a);
     sched.after(d, c);
 
-    let mut clock = EngineClock::default();
-    let ctx = SystemContext {
-        time: clock.advance(FrameInput::WARMUP),
-        step_id: None,
-        simulation_origin: DVec3::ZERO,
-    };
     let pool = WorkerPool::new("ecs-wave-free-test", 4);
-    sched.run_parallel(&mut world, ctx, &pool)?;
+    sched.run_parallel(&mut world, warmup_ctx(), &pool)?;
 
     assert_eq!(world.component::<u32>(e), Some(&20));
     assert_eq!(world.component::<u64>(e), Some(&30));
@@ -78,14 +81,8 @@ fn system_sets_order_independent_plugins_without_sharing_ids() -> anyhow::Result
 
     sched.order_sets(INPUT, APPLY);
 
-    let mut clock = EngineClock::default();
-    let ctx = SystemContext {
-        time: clock.advance(FrameInput::WARMUP),
-        step_id: None,
-        simulation_origin: DVec3::ZERO,
-    };
     let pool = WorkerPool::new("set-order-test", 2);
-    sched.run_parallel(&mut world, ctx, &pool)?;
+    sched.run_parallel(&mut world, warmup_ctx(), &pool)?;
     assert_eq!(world.component::<u32>(e), Some(&30));
     Ok(())
 }

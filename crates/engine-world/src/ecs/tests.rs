@@ -2,6 +2,13 @@ use super::*;
 use crate::{ChunkBlueprint, ChunkResidency, StreamSources};
 use glam::IVec3;
 
+fn activated_entities(w: &World, cursor: &mut MessageCursor<ResidencyEvent>) -> Vec<EntityId> {
+    w.read_messages(cursor)
+        .filter(|e| e.activated)
+        .map(|e| e.entity)
+        .collect()
+}
+
 #[test]
 #[should_panic(expected = "ECS deferred hook or observer cycle")]
 fn cyclic_deferred_hooks_fail_instead_of_retaining_unflushed_edits() {
@@ -320,11 +327,7 @@ fn mobile_rows_keep_components_and_do_not_duplicate_on_reload() -> anyhow::Resul
     let mut res_cursor = MessageCursor::<ResidencyEvent>::new();
     let mut phys_cursor = MessageCursor::<PhysicsActivityEvent>::new();
     w.update_streaming(DVec3::ZERO)?;
-    let ids: Vec<_> = w
-        .read_messages(&mut res_cursor)
-        .filter(|e| e.activated)
-        .map(|e| e.entity)
-        .collect();
+    let ids = activated_entities(&w, &mut res_cursor);
     for &id in &ids {
         w.insert_component(id, 17_u32);
     }
@@ -541,11 +544,7 @@ fn unloading_pages_drops_values_and_preserves_neighbors_and_dynamic_addresses() 
     }
     let mut res_cursor = MessageCursor::<ResidencyEvent>::new();
     world.update_streaming(DVec3::ZERO)?;
-    let ids: Vec<_> = world
-        .read_messages(&mut res_cursor)
-        .filter(|e| e.activated)
-        .map(|e| e.entity)
-        .collect();
+    let ids = activated_entities(&world, &mut res_cursor);
     assert_eq!(ids.len(), 1200);
     let shared = Arc::new(7);
     world.insert_batch(ids.iter().map(|&id| (id, shared.clone())));
@@ -577,11 +576,7 @@ fn unloading_pages_drops_values_and_preserves_neighbors_and_dynamic_addresses() 
     let _ = world.read_messages(&mut res_cursor).count();
     world.update_streaming(DVec3::ZERO)?;
     assert_eq!(world.component_page_stats().cell_pages, 2);
-    let fresh: Vec<_> = world
-        .read_messages(&mut res_cursor)
-        .filter(|e| e.activated)
-        .map(|e| e.entity)
-        .collect();
+    let fresh = activated_entities(&world, &mut res_cursor);
     world.insert_batch(fresh.into_iter().map(|id| (id, shared.clone())));
     assert_eq!(world.component_page_stats().cached_pages, 0);
     assert_eq!(world.query_added::<Arc<i32>>(tick).count(), 600);
@@ -636,11 +631,7 @@ fn sparse_storage_never_migrates_archetypes_and_cleans_up_on_despawn_and_unload(
         ..Default::default()
     });
     w.update_streaming(DVec3::ZERO)?;
-    let ids: Vec<_> = w
-        .read_messages(&mut res_cursor)
-        .filter(|e| e.activated)
-        .map(|e| e.entity)
-        .collect();
+    let ids = activated_entities(&w, &mut res_cursor);
     for &id in &ids {
         assert!(w.insert_sparse(id, AlertedTag));
     }

@@ -5,7 +5,7 @@ use crate::primitives;
 use std::collections::HashSet;
 
 #[test]
-fn rounding_a_center_does_not_cut_off_a_child_at_large_coordinates() {
+fn bounds_preserve_large_coordinates_and_mixed_voxel_brick_corners() {
     let x = 1_048_576.0f32;
     let y = x.next_up();
     let a = [x, 0., 0., 1.];
@@ -23,6 +23,25 @@ fn rounding_a_center_does_not_cut_off_a_child_at_large_coordinates() {
             assert!((p.x - c[0]).abs() <= e[0]);
         }
     }
+
+    // Neither min nor max corner of either brick gives the farthest
+    // point. The diagonal (-4, 4, 1) was outside the two-point sphere.
+    let boxes = [
+        (Vec3::new(-4., 1., -1.), Vec3::new(-1., 4., 1.)),
+        (Vec3::new(1., -4., -1.), Vec3::new(4., -1., 1.)),
+    ];
+    let (sphere, center, _) = cluster_bounds(boxes.into_iter());
+    assert_eq!(center, [0.; 3]);
+    for (lo, hi) in boxes {
+        for x in [lo.x, hi.x] {
+            for y in [lo.y, hi.y] {
+                for z in [lo.z, hi.z] {
+                    assert!(Vec3::new(x, y, z).distance(center.into()) <= sphere[3]);
+                }
+            }
+        }
+    }
+    assert_eq!(sphere[3], 33.0f32.sqrt());
 }
 
 #[test]
@@ -67,28 +86,6 @@ fn qem_reconnects_static_export_noise_without_welding_discontinuities() {
     mesh.weights = vec![[1., 0., 0., 0.]; mesh.positions.len()];
     assert!(simplification_vertices(&mesh, false).is_empty());
     assert!(simplification_vertices(&mesh, true).is_empty());
-}
-
-#[test]
-fn voxel_bounds_include_mixed_corners_across_offset_bricks() {
-    // Neither min nor max corner of either brick gives the farthest
-    // point. The diagonal (-4, 4, 1) was outside the two-point sphere.
-    let boxes = [
-        (Vec3::new(-4., 1., -1.), Vec3::new(-1., 4., 1.)),
-        (Vec3::new(1., -4., -1.), Vec3::new(4., -1., 1.)),
-    ];
-    let (sphere, center, _) = cluster_bounds(boxes.into_iter());
-    assert_eq!(center, [0.; 3]);
-    for (lo, hi) in boxes {
-        for x in [lo.x, hi.x] {
-            for y in [lo.y, hi.y] {
-                for z in [lo.z, hi.z] {
-                    assert!(Vec3::new(x, y, z).distance(center.into()) <= sphere[3]);
-                }
-            }
-        }
-    }
-    assert_eq!(sphere[3], 33.0f32.sqrt());
 }
 
 #[test]

@@ -1,6 +1,4 @@
-use super::{
-    Proxy, ProxyPartition, ProxySlot, QueryView, STATIC_ORIGIN_REBASE_THRESHOLD_M, extrapolate_pose,
-};
+use super::{Proxy, ProxyPartition, ProxySlot, QueryView, STATIC_ORIGIN_REBASE_THRESHOLD_M};
 use crate::geometry::{local_pose, next_origin, substep_pose};
 use crate::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsShape};
 use engine_core::{EntityId, time::FIXED_DT};
@@ -105,26 +103,11 @@ impl QueryWorld {
             }
             return;
         }
-        let final_pose = extrapolate_pose(
-            origin,
-            p.position,
-            p.rotation,
-            p.linvel,
-            p.angvel,
-            FIXED_DT * steps as f32,
-        );
+        let final_pose = p.extrapolated_pose(origin, FIXED_DT * steps as f32);
         if self.intermediate_steps > 0 {
             let start = self.samples.len();
-            self.samples.extend((1..steps).map(|k| {
-                extrapolate_pose(
-                    origin,
-                    p.position,
-                    p.rotation,
-                    p.linvel,
-                    p.angvel,
-                    FIXED_DT * k as f32,
-                )
-            }));
+            self.samples
+                .extend((1..steps).map(|k| p.extrapolated_pose(origin, FIXED_DT * k as f32)));
             p.samples = Some(start);
         } else {
             p.samples = None;

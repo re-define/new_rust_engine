@@ -7,7 +7,7 @@
 use super::*;
 mod build;
 mod stream;
-use crate::streaming::{CellCounts, CellRows, StreamView, Transition};
+use crate::streaming::{CellCounts, CellRows, Transition};
 
 type LayerRows = std::iter::Enumerate<std::vec::IntoIter<EntitySpawnDesc>>;
 
@@ -289,69 +289,24 @@ impl World {
         &self.partition.blueprints
     }
 
-    /// Synchronous for initial placement, deterministic captures and explicit teleports.
-    pub fn update_streaming(&mut self, position: DVec3) -> Result<StreamingStats> {
-        self.stream_sync(StreamSources::camera(position))
-    }
-
-    pub fn stream_sync(&mut self, sources: StreamSources) -> Result<StreamingStats> {
-        self.stream_sync_view(sources, StreamView::default(), None)
-    }
-
-    /// Finish all reads and transitions now. Only `None` signals a camera cut.
-    pub fn stream_sync_view(
+    pub(super) fn begin_cell_publish(
         &mut self,
-        sources: StreamSources,
-        view: StreamView,
-        dt: Option<f32>,
-    ) -> Result<StreamingStats> {
-        self.stream(sources, None, view, dt, &[])
-    }
-
-    pub fn stream_frame(&mut self, sources: StreamSources) -> Result<StreamingStats> {
-        self.stream(
-            sources,
-            Some(self.partition.stream_queue.frame),
-            StreamView::default(),
-            None,
-            &[],
-        )
-    }
-
-    /// `dt` is elapsed view time in seconds. `None` signals a camera cut (clears retention immediately).
-    pub fn stream_frame_view(
-        &mut self,
-        sources: StreamSources,
-        view: StreamView,
-        frame_id: u64,
-        dt: Option<f32>,
-    ) -> Result<StreamingStats> {
-        self.stream(sources, Some(frame_id), view, dt, &[])
-    }
-
-    /// Stream concurrently across multiple camera viewports (split-screen, portals, PiP).
-    pub fn stream_multi_view(
-        &mut self,
-        views: &[(StreamSources, StreamView)],
-        budget_frame: Option<u64>,
-        dt: Option<f32>,
-    ) -> Result<StreamingStats> {
-        let Some(&(primary_src, primary_view)) = views.first() else {
-            return Ok(self.last_streaming_stats);
+        coord: IVec3,
+        desired: ChunkResidency,
+        fast_geo: Option<std::sync::Arc<crate::FastGeoPage>>,
+    ) -> u32 {
+        self.retire_blocks(coord, Retire::Authored);
+        let slot = {
+            let (_, chunk) = self.spatial.set_residency(coord, desired);
+            chunk.staged_fast_geo = fast_geo.clone();
+            chunk.slot_id
         };
-        let extra_views: Vec<crate::StreamingSource> = views
-            .iter()
-            .skip(1)
-            .map(|&(src, _)| crate::StreamingSource {
-                position: src.view,
-                forward: (src.predicted - src.view).normalize_or_zero(),
-                priority: 16,
-                radius_override_m: 0.0,
-                sector_half_angle_rad: std::f32::consts::PI,
-                target_state: ChunkResidency::Activated,
-            })
-            .collect();
-        self.stream(primary_src, budget_frame, primary_view, dt, &extra_views)
+        if desired == ChunkResidency::Activated
+            && let Some(page) = fast_geo
+        {
+            self.mount_fast_geo_page(page);
+        }
+        slot
     }
 
     /// Zero-I/O toggle between `Loaded` (staged hidden) and `Activated` (live in world).

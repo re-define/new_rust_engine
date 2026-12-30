@@ -50,9 +50,9 @@ impl PcaKdTreeIndex {
             })
             .collect();
 
-        let mut nodes = Vec::new();
+        let mut nodes = vec![KdNode::default()];
         let mut order = Vec::with_capacity(n);
-        build_kd_recursive(&mut points, k, &mut nodes, &mut order);
+        fill_kd_slot(0, &mut points, k, &mut nodes, &mut order);
 
         Self {
             dims,
@@ -118,6 +118,58 @@ fn compute_pca_basis(
     dims: usize,
     k: usize,
 ) -> (Vec<f32>, Vec<f32>) {
+    let (mean, mut cov) = compute_mean_and_covariance(samples, matrix, dims);
+    let mut basis64: Vec<Vec<f64>> = Vec::with_capacity(k);
+    let mut work = vec![0.0f64; dims];
+    for axis_idx in 0..k {
+        let mut v = vec![0.0f64; dims];
+        for (j, slot) in v.iter_mut().enumerate() {
+            *slot = ((j + axis_idx * 7 + 1) as f64).sin() + 0.5;
+        }
+        orthonormalize_or_canonical(&mut v, &basis64);
+
+        for _ in 0..24 {
+            cov_mul_vec(&cov, &v, dims, &mut work);
+            orthogonalize(&mut work, &basis64);
+            let norm = vec_norm(&work);
+            if norm <= 1e-12 {
+                break;
+            }
+            let inv = 1.0 / norm;
+            for j in 0..dims {
+                v[j] = work[j] * inv;
+            }
+        }
+        // Final Gram-Schmidt pass to guarantee strict orthonormality (Parseval bound).
+        orthonormalize_or_canonical(&mut v, &basis64);
+
+        // Deflate covariance: C <- C - lambda * v * v^T.
+        cov_mul_vec(&cov, &v, dims, &mut work);
+        let lambda: f64 = v.iter().zip(&work).map(|(&a, &b)| a * b).sum();
+        if lambda > 0.0 {
+            for r in 0..dims {
+                let lvr = lambda * v[r];
+                let cov_row = &mut cov[r * dims..(r + 1) * dims];
+                for c in 0..dims {
+                    cov_row[c] -= lvr * v[c];
+                }
+            }
+        }
+        basis64.push(v);
+    }
+
+    let mut basis = Vec::with_capacity(k * dims);
+    for row in &basis64 {
+        basis.extend(row.iter().map(|&x| x as f32));
+    }
+    (mean, basis)
+}
+
+fn compute_mean_and_covariance(
+    samples: &[usize],
+    matrix: &[f32],
+    dims: usize,
+) -> (Vec<f32>, Vec<f64>) {
     let inv_n = 1.0 / (samples.len() as f64);
     let mut mean64 = vec![0.0f64; dims];
     for &s in samples {
@@ -156,77 +208,18 @@ fn compute_pca_basis(
             cov[c * dims + r] = v;
         }
     }
-
-    let mut basis64: Vec<Vec<f64>> = Vec::with_capacity(k);
-    let mut work = vec![0.0f64; dims];
-    for axis_idx in 0..k {
-        let mut v = vec![0.0f64; dims];
-        for (j, slot) in v.iter_mut().enumerate() {
-            *slot = ((j + axis_idx * 7 + 1) as f64).sin() + 0.5;
-        }
-        orthonormalize_or_canonical(&mut v, &basis64);
-
-        for _ in 0..24 {
-            for r in 0..dims {
-                let cov_row = &cov[r * dims..(r + 1) * dims];
-                let mut sum = 0.0f64;
-                for c in 0..dims {
-                    sum += cov_row[c] * v[c];
-                }
-                work[r] = sum;
-            }
-            orthogonalize(&mut work, &basis64);
-            let norm = vec_norm(&work);
-            if norm <= 1e-12 {
-                break;
-            }
-            let inv = 1.0 / norm;
-            for j in 0..dims {
-                v[j] = work[j] * inv;
-            }
-        }
-        // Final Gram-Schmidt pass to guarantee strict orthonormality (Parseval bound).
-        orthonormalize_or_canonical(&mut v, &basis64);
-
-        // Deflate covariance: C <- C - lambda * v * v^T.
-        let mut lambda = 0.0f64;
-        for r in 0..dims {
-            let cov_row = &cov[r * dims..(r + 1) * dims];
-            let mut dot = 0.0f64;
-            for c in 0..dims {
-                dot += cov_row[c] * v[c];
-            }
-            lambda += v[r] * dot;
-        }
-        if lambda > 0.0 {
-            for r in 0..dims {
-                let lvr = lambda * v[r];
-                let cov_row = &mut cov[r * dims..(r + 1) * dims];
-                for c in 0..dims {
-                    cov_row[c] -= lvr * v[c];
-                }
-            }
-        }
-        basis64.push(v);
-    }
-
-    let mut basis = Vec::with_capacity(k * dims);
-    for row in &basis64 {
-        basis.extend(row.iter().map(|&x| x as f32));
-    }
-    (mean, basis)
+    (mean, cov)
 }
 
-fn build_kd_recursive(
-    points: &mut [(usize, [f32; MAX_PCA_DIMS])],
-    k: usize,
-    nodes: &mut Vec<KdNode>,
-    order: &mut Vec<usize>,
-) -> usize {
-    let idx = nodes.len();
-    nodes.push(KdNode::default());
-    fill_kd_slot(idx, points, k, nodes, order);
-    idx
+fn cov_mul_vec(cov: &[f64], v: &[f64], dims: usize, out: &mut [f64]) {
+    for (r, slot) in out.iter_mut().enumerate().take(dims) {
+        let cov_row = &cov[r * dims..(r + 1) * dims];
+        let mut sum = 0.0f64;
+        for c in 0..dims {
+            sum += cov_row[c] * v[c];
+        }
+        *slot = sum;
+    }
 }
 
 fn fill_kd_slot(

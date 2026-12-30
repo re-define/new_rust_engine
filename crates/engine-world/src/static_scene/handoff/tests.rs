@@ -141,7 +141,7 @@ fn merge_reverse_and_converge_even_when_game_time_is_frozen() {
 }
 
 #[test]
-fn partial_cuts_scene_replacements_and_camera_cuts_never_keep_stale_masks() {
+fn partial_cuts_independent_branches_and_high_fps_transitions() {
     let mut view = View::default();
     let pages = directory();
     let tick = FrameInput::BENCHMARK;
@@ -154,13 +154,8 @@ fn partial_cuts_scene_replacements_and_camera_cuts_never_keep_stale_masks() {
     );
     assert!(view.draw(&pages, &[4, 5], tick).is_some());
     assert!(view.draw(&directory(), &[6], tick).is_none());
-}
 
-#[test]
-fn independently_changing_branches_do_not_mask_unrelated_pages() {
     let mut view = View::default();
-    let pages = directory();
-    let tick = FrameInput::BENCHMARK;
     assert!(view.draw(&pages, &[0, 1, 2, 3], tick).is_none());
     let blend = view.draw(&pages, &[4, 5], tick).unwrap();
     check_masks(&blend, 2, 4);
@@ -173,22 +168,18 @@ fn independently_changing_branches_do_not_mask_unrelated_pages() {
             .iter()
             .all(|(page, _)| matches!(page.id, 2 | 3))
     );
-}
 
-#[test]
-fn high_frame_rates_cannot_round_a_new_transition_to_completion() {
     let mut view = View::default();
-    let pages = directory();
-    let tick = FrameInput::offline(240).unwrap();
-    assert!(view.draw(&pages, &[4, 5], tick).is_none());
+    let fast = FrameInput::offline(240).unwrap();
+    assert!(view.draw(&pages, &[4, 5], fast).is_none());
     for _ in 0..35 {
-        assert!(view.draw(&pages, &[6], tick).is_some());
+        assert!(view.draw(&pages, &[6], fast).is_some());
     }
-    assert!(view.draw(&pages, &[6], tick).is_none());
+    assert!(view.draw(&pages, &[6], fast).is_none());
 }
 
 #[test]
-fn boundary_reverses_without_restarting_and_releases_the_last_page() {
+fn boundary_reverses_releases_and_retires_faintest_edges_first() {
     let mut view = View::default();
     let pages = directory();
     let mut draw = |ids: &[u32]| view.frame(&pages, ids, FrameInput::BENCHMARK).boundary;
@@ -208,6 +199,22 @@ fn boundary_reverses_without_restarting_and_releases_the_last_page() {
         assert_eq!(draw(&[]).unwrap().outgoing[0].0.id, 0);
     }
     assert!(draw(&[]).is_none());
+
+    let mut view = View::default();
+    view.frame(&pages, &[0, 1, 2], FrameInput::WARMUP);
+    view.frame(&pages, &[1, 2], FrameInput::WARMUP);
+    let mut edge = view
+        .frame(&pages, &[1, 3], FrameInput::WARMUP)
+        .boundary
+        .unwrap();
+    assert!(view.history.trim_boundary(&mut edge, 1));
+    assert_eq!(edge.outgoing.len(), 1);
+    assert_eq!(edge.outgoing[0].0.id, 2);
+    assert_eq!(edge.incoming.len(), 1);
+    let next = view.frame(&pages, &[1, 3], FrameInput::WARMUP);
+    let rest = next.boundary.unwrap();
+    assert_eq!(rest.outgoing.len(), 1);
+    assert_eq!(rest.outgoing[0].0.id, 2);
 }
 
 #[test]
@@ -260,24 +267,4 @@ fn oversized_changes_cannot_spoil_unrelated_fades() {
     let next = view.frame(&pages, &[2], tick);
     assert!(!next.clipped_transitions);
     assert_eq!(next.boundary.unwrap().outgoing.len(), 1);
-}
-
-#[test]
-fn retire_faintest_edges_first_and_only_once() {
-    let pages = directory();
-    let mut view = View::default();
-    view.frame(&pages, &[0, 1, 2], FrameInput::WARMUP);
-    view.frame(&pages, &[1, 2], FrameInput::WARMUP);
-    let mut edge = view
-        .frame(&pages, &[1, 3], FrameInput::WARMUP)
-        .boundary
-        .unwrap();
-    assert!(view.history.trim_boundary(&mut edge, 1));
-    assert_eq!(edge.outgoing.len(), 1);
-    assert_eq!(edge.outgoing[0].0.id, 2);
-    assert_eq!(edge.incoming.len(), 1);
-    let next = view.frame(&pages, &[1, 3], FrameInput::WARMUP);
-    let rest = next.boundary.unwrap();
-    assert_eq!(rest.outgoing.len(), 1);
-    assert_eq!(rest.outgoing[0].0.id, 2);
 }

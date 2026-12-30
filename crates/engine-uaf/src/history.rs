@@ -180,13 +180,11 @@ impl PoseHistory {
             if self.root_recovery_offset.length_squared() < 1e-8 {
                 self.root_recovery_offset = Vec3::ZERO;
             }
-            let r = self.root_recovery_rot;
-            let target = if r.w < 0.0 {
-                -Quat::IDENTITY
-            } else {
-                Quat::IDENTITY
-            };
-            self.root_recovery_rot = r.lerp(target, (1.0 - decay).clamp(0.0, 1.0)).normalize();
+            self.root_recovery_rot = crate::nlerp_shortest(
+                self.root_recovery_rot,
+                Quat::IDENTITY,
+                (1.0 - decay).clamp(0.0, 1.0),
+            );
             if self.root_recovery_rot.w.abs() > 0.999_999 {
                 self.root_recovery_rot = Quat::IDENTITY;
             }

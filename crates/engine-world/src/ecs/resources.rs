@@ -49,12 +49,12 @@ impl Resources {
         self.slots.iter_mut()
     }
 
-    pub(crate) fn insert<R: Component>(&mut self, value: R, tick: u64) -> (Option<R>, bool) {
+    pub(crate) fn insert<R: Component>(&mut self, value: R, tick: u64) -> Option<R> {
         let ty = TypeId::of::<R>();
         if let Some(slot) = self.slots.get_mut(&ty) {
             let prev = std::mem::replace(&mut slot.value, Box::new(value));
             slot.ticks.changed = tick;
-            (Some(*prev.downcast::<R>().unwrap()), false)
+            Some(*prev.downcast::<R>().unwrap())
         } else {
             self.slots.insert(
                 ty,
@@ -66,7 +66,7 @@ impl Resources {
                     },
                 },
             );
-            (None, true)
+            None
         }
     }
 
@@ -136,7 +136,7 @@ impl World {
     /// and emitting `StructuralEvent::ResourceChanged`.
     pub fn insert_resource<R: Component>(&mut self, value: R) -> Option<R> {
         let tick = self.components.changes.advance();
-        let (prev, _) = self.resources.insert(value, tick);
+        let prev = self.resources.insert(value, tick);
         self.emit_structural(StructuralEvent::ResourceChanged {
             resource: TypeId::of::<R>(),
             tick,

@@ -158,7 +158,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cuts_are_bounded_and_rejected_work_is_cached() -> anyhow::Result<()> {
+    fn cuts_are_bounded_cached_and_fingerprinted_by_geometry() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let file = root.join("test.hcut");
@@ -174,15 +174,12 @@ mod tests {
         assert!(read(&file, 4, 2, 4).is_none());
         save(root, &file, 4, None)?;
         assert_eq!(read(&file, 4, 2, 4), Some(None));
-        Ok(())
-    }
 
-    #[test]
-    fn same_name_different_geometry_cannot_reuse_a_cut() {
         let mut model = engine_assets::primitives::unit_cube();
         let key = fingerprint(&model, None, false);
         assert_ne!(fingerprint(&model, None, true), key);
         model.positions[0][0] += 0.1;
         assert_ne!(fingerprint(&model, None, false), key);
+        Ok(())
     }
 }

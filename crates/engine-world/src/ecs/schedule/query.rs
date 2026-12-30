@@ -95,30 +95,7 @@ impl<'a> PageView<'a> {
             (None, Some(a)) if !a.full(len) => (*a, false),
             _ => (pages::RowMask::all(), true),
         };
-        let mut word_idx = 0usize;
-        let words = len.div_ceil(64);
-        let mut bits = if words > 0 {
-            if all { u64::MAX } else { mask.word(0) }
-        } else {
-            0
-        };
-        std::iter::from_fn(move || {
-            loop {
-                if bits != 0 {
-                    let row = 64 * word_idx + bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    if row < len {
-                        return Some(row);
-                    }
-                    bits = 0;
-                }
-                word_idx += 1;
-                if word_idx >= words {
-                    return None;
-                }
-                bits = if all { u64::MAX } else { mask.word(word_idx) };
-            }
-        })
+        mask.indices(len, all)
     }
 
     /// Iterate row indices on this page where `T` changed since `last_run_tick()`.
@@ -239,28 +216,31 @@ pub struct QueryBuilder {
     pub(super) names: Vec<(TypeId, &'static str)>,
 }
 
+fn push_unique(list: &mut Vec<TypeId>, ty: TypeId) {
+    if !list.contains(&ty) {
+        list.push(ty);
+    }
+}
+
 impl QueryBuilder {
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn record<T: 'static>(&mut self) {
-        self.names
-            .push((TypeId::of::<T>(), std::any::type_name::<T>()));
+    fn record<T: 'static>(&mut self) -> TypeId {
+        let ty = TypeId::of::<T>();
+        self.names.push((ty, std::any::type_name::<T>()));
+        ty
     }
 
     pub fn read<T: Component>(mut self) -> Self {
-        let ty = TypeId::of::<T>();
-        self.record::<T>();
-        if !self.access.reads.contains(&ty) {
-            self.access.reads.push(ty);
-        }
+        let ty = self.record::<T>();
+        push_unique(&mut self.access.reads, ty);
         self
     }
 
     pub fn write<T: Component>(mut self) -> Self {
-        let ty = TypeId::of::<T>();
-        self.record::<T>();
+        let ty = self.record::<T>();
         assert!(
             !self.access.writes.contains(&ty),
             "duplicate write component in QueryBuilder"
@@ -271,62 +251,46 @@ impl QueryBuilder {
 
     /// Filter: matching entities must carry `T` (supports both `Table` and `Sparse` components).
     pub fn with<T: Component>(mut self) -> Self {
-        let ty = TypeId::of::<T>();
-        self.record::<T>();
-        if !self.access.with.contains(&ty) {
-            self.access.with.push(ty);
-        }
+        let ty = self.record::<T>();
+        push_unique(&mut self.access.with, ty);
         self
     }
 
     /// Filter: matching entities must NOT carry `T` (supports both `Table` and `Sparse` components).
     pub fn without<T: Component>(mut self) -> Self {
-        let ty = TypeId::of::<T>();
-        self.record::<T>();
-        if !self.access.without.contains(&ty) {
-            self.access.without.push(ty);
-        }
+        let ty = self.record::<T>();
+        push_unique(&mut self.access.without, ty);
         self
     }
 
     /// Filter: only dispatch pages where component `T` changed since this system's last run.
     pub fn changed<T: Component>(mut self) -> Self {
-        let ty = TypeId::of::<T>();
-        self.record::<T>();
-        if !self.access.reads.contains(&ty) && !self.access.writes.contains(&ty) {
-            self.access.reads.push(ty);
+        let ty = self.record::<T>();
+        if !self.access.writes.contains(&ty) {
+            push_unique(&mut self.access.reads, ty);
         }
-        if !self.access.changed.contains(&ty) {
-            self.access.changed.push(ty);
-        }
+        push_unique(&mut self.access.changed, ty);
         self
     }
 
     /// Filter: only dispatch pages where component `T` was added since this system's last run.
     pub fn added<T: Component>(mut self) -> Self {
-        let ty = TypeId::of::<T>();
-        self.record::<T>();
-        if !self.access.reads.contains(&ty) && !self.access.writes.contains(&ty) {
-            self.access.reads.push(ty);
+        let ty = self.record::<T>();
+        if !self.access.writes.contains(&ty) {
+            push_unique(&mut self.access.reads, ty);
         }
-        if !self.access.added.contains(&ty) {
-            self.access.added.push(ty);
-        }
+        push_unique(&mut self.access.added, ty);
         self
     }
 
     pub fn resource<R: Component>(mut self) -> Self {
-        let ty = TypeId::of::<R>();
-        self.record::<R>();
-        if !self.access.res_reads.contains(&ty) {
-            self.access.res_reads.push(ty);
-        }
+        let ty = self.record::<R>();
+        push_unique(&mut self.access.res_reads, ty);
         self
     }
 
     pub fn resource_mut<R: Component>(mut self) -> Self {
-        let ty = TypeId::of::<R>();
-        self.record::<R>();
+        let ty = self.record::<R>();
         assert!(
             !self.access.res_writes.contains(&ty),
             "duplicate resource_mut in QueryBuilder"
@@ -336,11 +300,8 @@ impl QueryBuilder {
     }
 
     pub fn sparse_read<S: Component>(mut self) -> Self {
-        let ty = TypeId::of::<S>();
-        self.record::<S>();
-        if !self.access.sparse_reads.contains(&ty) {
-            self.access.sparse_reads.push(ty);
-        }
+        let ty = self.record::<S>();
+        push_unique(&mut self.access.sparse_reads, ty);
         self
     }
 }

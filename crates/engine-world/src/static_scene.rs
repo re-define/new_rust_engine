@@ -180,15 +180,10 @@ pub fn refresh(world: &mut World, assets: &AssetRegistry) -> Result<()> {
     };
     let mesh_delta = assets.poll_changes_of::<MeshAsset>(&mut scene.mesh_cursor);
     let mat_delta = assets.poll_changes_of::<MaterialAsset>(&mut scene.material_cursor);
-    let mesh_hit = match mesh_delta.as_slice() {
-        Some(ids) => ids.iter().any(|id| scene.dependencies.contains(id)),
-        None => true,
+    let deps_hit = |ids: Option<&[AssetId]>| {
+        ids.is_none_or(|ids| ids.iter().any(|id| scene.dependencies.contains(id)))
     };
-    let mat_hit = match mat_delta.as_slice() {
-        Some(ids) => ids.iter().any(|id| scene.dependencies.contains(id)),
-        None => true,
-    };
-    if !mesh_hit && !mat_hit {
+    if !deps_hit(mesh_delta.as_slice()) && !deps_hit(mat_delta.as_slice()) {
         return Ok(());
     }
     let mut source = build::Sources::default();

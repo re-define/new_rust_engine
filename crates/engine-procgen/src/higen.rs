@@ -232,14 +232,13 @@ impl HiGenScheduler {
         camera_forward: Vec3,
         surface: &dyn TerrainSurface,
     ) -> Vec<HiGenDelta> {
-        self.tick(
-            camera_pos,
-            camera_forward,
-            |x, z| surface.height(x, z),
-            |x, z| surface.normal(x, z),
-            |x, z| surface.shore_distance(x, z),
-            |x, z| surface.is_excluded(x, z),
-        )
+        let samplers = SurfaceSamplers {
+            height: |x, z| surface.height(x, z),
+            normal: |x, z| surface.normal(x, z),
+            shore_dist: |x, z| surface.shore_distance(x, z),
+            exclude: |x, z| surface.is_excluded(x, z),
+        };
+        self.tick_with_pattern(&Scatter, camera_pos, camera_forward, &samplers)
     }
 
     /// Advance runtime generation & cleanup around `(camera_pos, camera_forward)`.
@@ -259,27 +258,21 @@ impl HiGenScheduler {
         S: Fn(f32, f32) -> f32,
         E: Fn(f32, f32) -> bool,
     {
-        self.tick_with_pattern(
-            &Scatter,
-            camera_pos,
-            camera_forward,
-            height_fn,
-            normal_fn,
-            shore_dist_fn,
-            exclude_fn,
-        )
+        let samplers = SurfaceSamplers {
+            height: height_fn,
+            normal: normal_fn,
+            shore_dist: shore_dist_fn,
+            exclude: exclude_fn,
+        };
+        self.tick_with_pattern(&Scatter, camera_pos, camera_forward, &samplers)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn tick_with_pattern<H, N, S, E>(
         &mut self,
         pattern: &dyn PointPattern,
         camera_pos: DVec3,
         camera_forward: Vec3,
-        height_fn: H,
-        normal_fn: N,
-        shore_dist_fn: S,
-        exclude_fn: E,
+        samplers: &SurfaceSamplers<H, N, S, E>,
     ) -> Vec<HiGenDelta>
     where
         H: Fn(f32, f32) -> f32,
@@ -292,12 +285,6 @@ impl HiGenScheduler {
             cam_xz: Vec2::new(camera_pos.x as f32, camera_pos.z as f32),
             fwd_xz: Vec2::new(camera_forward.x, camera_forward.z).normalize_or_zero(),
             dir_weight: self.config.direction_weight.clamp(0.0, 0.9),
-        };
-        let samplers = SurfaceSamplers {
-            height: height_fn,
-            normal: normal_fn,
-            shore_dist: shore_dist_fn,
-            exclude: exclude_fn,
         };
 
         let mut deltas = cleanup_out_of_range(&mut self.resident, &self.config.tiers, view.cam_xz);
@@ -333,7 +320,7 @@ impl HiGenScheduler {
                     },
                     &tier.rules,
                     tier.options,
-                    &samplers,
+                    samplers,
                 );
                 placements_count += placements.len() as u32;
                 self.resident.insert(key);

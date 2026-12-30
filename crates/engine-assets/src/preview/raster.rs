@@ -1,14 +1,13 @@
-//! Pure-CPU studio PBR rasterizer for sub-window 3D/2D asset previews (BGRA8 output).
+//! Pure-CPU studio PBR triangle clipper and software rasterizer for 3D asset previews.
 
-use crate::{AssetRegistry, MaterialAsset, MaterialFlags, ShadingModel, TextureAsset};
-use glam::{Mat4, Vec2, Vec3, Vec4};
-use std::sync::Arc;
-
-pub(super) use super::shading::linear_to_bgra;
+use super::canvas::{CameraMatrices, Framebuffer};
 use super::shading::{
-    LightRig, aces_tonemap, eval_uv_checker, light_rig, linear_from_bgra, sample_albedo, shade_pbr,
+    LightRig, aces_tonemap, eval_uv_checker, light_rig, linear_to_bgra, sample_albedo, shade_pbr,
 };
-use super::{AssetPreviewMode, PreviewCamera, PreviewLightPreset};
+use super::{AssetPreviewMode, PreviewLightPreset};
+use crate::{AssetRegistry, MaterialAsset, MaterialFlags, ShadingModel, TextureAsset};
+use glam::{Vec2, Vec3, Vec4};
+use std::sync::Arc;
 
 pub(super) struct PreviewMesh<'a> {
     pub(super) positions: &'a [[f32; 3]],
@@ -40,216 +39,7 @@ impl MaterialTextures {
     }
 }
 
-pub(super) struct Framebuffer {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    /// BGRA8 premultiplied/opaque pixels matching `gpui::RenderImage`.
-    pub(super) bgra: Vec<u8>,
-    pub(super) depth: Vec<f32>,
-}
-
-impl Framebuffer {
-    pub(super) fn new(width: u32, height: u32, light: PreviewLightPreset) -> Self {
-        let w = width.clamp(64, 1024);
-        let h = height.clamp(64, 1024);
-        let count = (w as usize) * (h as usize);
-        let mut bgra = vec![0u8; count * 4];
-        let (top, bot) = match light {
-            PreviewLightPreset::Studio => {
-                (Vec3::new(0.11, 0.14, 0.19), Vec3::new(0.05, 0.06, 0.09))
-            }
-            PreviewLightPreset::Outdoor => {
-                (Vec3::new(0.24, 0.36, 0.54), Vec3::new(0.12, 0.14, 0.17))
-            }
-            PreviewLightPreset::WarmKey => {
-                (Vec3::new(0.16, 0.13, 0.12), Vec3::new(0.06, 0.05, 0.06))
-            }
-            PreviewLightPreset::Rim => (Vec3::new(0.05, 0.07, 0.11), Vec3::new(0.02, 0.03, 0.05)),
-        };
-        for y in 0..h {
-            let t = y as f32 / (h.max(2) - 1) as f32;
-            let c = top.lerp(bot, t);
-            let px = linear_to_bgra(c);
-            let row = (y as usize) * (w as usize) * 4;
-            for x in 0..w as usize {
-                bgra[row + x * 4..row + x * 4 + 4].copy_from_slice(&px);
-            }
-        }
-        Self {
-            width: w,
-            height: h,
-            bgra,
-            depth: vec![f32::INFINITY; count],
-        }
-    }
-
-    #[inline]
-    pub(super) fn plot_blend(&mut self, x: i32, y: i32, z: f32, col: Vec3, alpha: f32) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return;
-        }
-        let idx = (y as usize) * (self.width as usize) + (x as usize);
-        if z > self.depth[idx] {
-            return;
-        }
-        let a = alpha.clamp(0.0, 1.0);
-        let p = idx * 4;
-        let dst = linear_from_bgra([
-            self.bgra[p],
-            self.bgra[p + 1],
-            self.bgra[p + 2],
-            self.bgra[p + 3],
-        ]);
-        let blended = dst.lerp(col, a);
-        self.bgra[p..p + 4].copy_from_slice(&linear_to_bgra(blended));
-        if a > 0.95 {
-            self.depth[idx] = z;
-        }
-    }
-}
-
-pub(super) struct CameraMatrices {
-    pub(super) eye: Vec3,
-    pub(super) view_proj: Mat4,
-}
-
-pub(super) fn build_camera(
-    center: Vec3,
-    radius: f32,
-    cam: PreviewCamera,
-    aspect: f32,
-) -> CameraMatrices {
-    let r = radius.max(0.15);
-    let dist = (r * 2.55 / cam.zoom.clamp(0.25, 8.0)).max(r * 0.35);
-    let pitch = cam.pitch.clamp(-1.42, 1.42);
-    let (sy, cy) = cam.yaw.sin_cos();
-    let (sp, cp) = pitch.sin_cos();
-    let dir = Vec3::new(cp * sy, sp, cp * cy);
-    let right = Vec3::Y.cross(dir).normalize_or(Vec3::X);
-    let up = dir.cross(right).normalize_or(Vec3::Y);
-    let target = center + (right * cam.pan[0] + up * cam.pan[1]) * r;
-    let eye = target + dir * dist;
-    let near = (dist - r * 3.5).max(r * 0.01).max(0.005);
-    let far = (dist + r * 6.0).max(near + 10.0);
-    let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-    let proj = Mat4::perspective_rh(42.0f32.to_radians(), aspect.max(0.25), near, far);
-    CameraMatrices {
-        eye,
-        view_proj: proj * view,
-    }
-}
-
-pub(super) fn draw_line_3d(
-    fb: &mut Framebuffer,
-    view_proj: Mat4,
-    a: Vec3,
-    b: Vec3,
-    color: Vec3,
-    alpha: f32,
-) {
-    let mut ca = view_proj * a.extend(1.0);
-    let mut cb = view_proj * b.extend(1.0);
-    let near_eps = 1e-4;
-    if ca.w <= near_eps && cb.w <= near_eps {
-        return;
-    }
-    if ca.w <= near_eps {
-        let t = (near_eps - ca.w) / (cb.w - ca.w);
-        ca = ca.lerp(cb, t);
-    } else if cb.w <= near_eps {
-        let t = (near_eps - cb.w) / (ca.w - cb.w);
-        cb = cb.lerp(ca, t);
-    }
-    let pa = ca.truncate() / ca.w;
-    let pb = cb.truncate() / cb.w;
-    let w = fb.width as f32;
-    let h = fb.height as f32;
-    let sx0 = (pa.x * 0.5 + 0.5) * w;
-    let sy0 = (0.5 - pa.y * 0.5) * h;
-    let sx1 = (pb.x * 0.5 + 0.5) * w;
-    let sy1 = (0.5 - pb.y * 0.5) * h;
-    let dx = sx1 - sx0;
-    let dy = sy1 - sy0;
-    let steps = dx.abs().max(dy.abs()).ceil().min(2048.0) as i32;
-    if steps <= 0 {
-        fb.plot_blend(sx0.round() as i32, sy0.round() as i32, pa.z, color, alpha);
-        return;
-    }
-    let inv = 1.0 / steps as f32;
-    for i in 0..=steps {
-        let t = i as f32 * inv;
-        let x = (sx0 + dx * t).round() as i32;
-        let y = (sy0 + dy * t).round() as i32;
-        let z = pa.z + (pb.z - pa.z) * t;
-        if (0.0..=1.0).contains(&z) {
-            fb.plot_blend(x, y, z, color, alpha);
-        }
-    }
-}
-
-pub(super) fn draw_studio_grid(
-    fb: &mut Framebuffer,
-    view_proj: Mat4,
-    center: Vec3,
-    min_y: f32,
-    radius: f32,
-) {
-    let half = (radius * 1.8).max(0.5);
-    let n = 6i32;
-    let step = half / n as f32;
-    let y = min_y - radius * 0.01;
-    let grid_col = Vec3::new(0.16, 0.21, 0.28);
-    let major_col = Vec3::new(0.24, 0.31, 0.40);
-    for i in -n..=n {
-        let offset = i as f32 * step;
-        let col = if i == 0 { major_col } else { grid_col };
-        let alpha = if i == 0 { 0.55 } else { 0.30 };
-        draw_line_3d(
-            fb,
-            view_proj,
-            Vec3::new(center.x - half, y, center.z + offset),
-            Vec3::new(center.x + half, y, center.z + offset),
-            col,
-            alpha,
-        );
-        draw_line_3d(
-            fb,
-            view_proj,
-            Vec3::new(center.x + offset, y, center.z - half),
-            Vec3::new(center.x + offset, y, center.z + half),
-            col,
-            alpha,
-        );
-    }
-    let axis_len = half * 0.35;
-    let origin = Vec3::new(center.x, y + 1e-4, center.z);
-    draw_line_3d(
-        fb,
-        view_proj,
-        origin,
-        origin + Vec3::X * axis_len,
-        Vec3::new(0.85, 0.22, 0.22),
-        0.85,
-    );
-    draw_line_3d(
-        fb,
-        view_proj,
-        origin,
-        origin + Vec3::Y * axis_len,
-        Vec3::new(0.22, 0.82, 0.30),
-        0.85,
-    );
-    draw_line_3d(
-        fb,
-        view_proj,
-        origin,
-        origin + Vec3::Z * axis_len,
-        Vec3::new(0.25, 0.50, 0.92),
-        0.85,
-    );
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ClipVert {
     clip: Vec4,
     pos: Vec3,
@@ -325,6 +115,85 @@ struct RasterContext<'a> {
     needs_albedo: bool,
 }
 
+struct TriAttrs<'a> {
+    sub: &'a [ClipVert; 3],
+    tangent: Vec3,
+    wire_edge_scale: Vec3,
+    backfacing: bool,
+}
+
+struct FragmentSample {
+    uv: Vec2,
+    base_col: Vec3,
+    screen_w: Vec3,
+    persp_b: Vec3,
+}
+
+fn shade_fragment(
+    ctx: &RasterContext<'_>,
+    cam_eye: Vec3,
+    tri: &TriAttrs<'_>,
+    frag: FragmentSample,
+) -> [u8; 4] {
+    let [v0, v1, v2] = tri.sub;
+    let b = frag.persp_b;
+    let mut color = match ctx.mode {
+        AssetPreviewMode::Albedo => frag.base_col,
+        AssetPreviewMode::UvChecker => eval_uv_checker(frag.uv),
+        AssetPreviewMode::Normals | AssetPreviewMode::Shaded | AssetPreviewMode::Wireframe => {
+            let mut n = (v0.normal * b.x + v1.normal * b.y + v2.normal * b.z).normalize_or(Vec3::Y);
+            if tri.backfacing {
+                n = -n;
+            }
+            if let Some(ntex) = &ctx.textures.normal {
+                let ns = ntex.sample_bilinear(frag.uv, ntex.srgb);
+                let tn = Vec3::new(
+                    ns.x * 2.0 - 1.0,
+                    ns.y * 2.0 - 1.0,
+                    (ns.z * 2.0 - 1.0).max(0.05),
+                )
+                .normalize_or(Vec3::Z);
+                let t = (tri.tangent - n * tri.tangent.dot(n)).normalize_or(Vec3::X);
+                let bitan = n.cross(t).normalize_or(Vec3::Z);
+                n = (t * tn.x + bitan * tn.y + n * tn.z).normalize_or(n);
+            }
+            if ctx.mode == AssetPreviewMode::Normals {
+                n * 0.5 + Vec3::splat(0.5)
+            } else {
+                let world_p = v0.pos * b.x + v1.pos * b.y + v2.pos * b.z;
+                let view_dir = (cam_eye - world_p).normalize_or(Vec3::Z);
+                shade_pbr(
+                    ctx.material,
+                    ctx.textures,
+                    frag.uv,
+                    frag.base_col,
+                    n,
+                    view_dir,
+                    &ctx.rig,
+                )
+            }
+        }
+    };
+
+    if ctx.mode == AssetPreviewMode::Wireframe {
+        let d_edge = (frag.screen_w.x * tri.wire_edge_scale.x)
+            .min(frag.screen_w.y * tri.wire_edge_scale.y)
+            .min(frag.screen_w.z * tri.wire_edge_scale.z);
+        let wire = (1.0 - (d_edge / 1.15).clamp(0.0, 1.0)).powi(2);
+        color = color.lerp(Vec3::new(0.45, 0.85, 1.0), wire * 0.78);
+    }
+
+    let out = if matches!(
+        ctx.mode,
+        AssetPreviewMode::Shaded | AssetPreviewMode::Wireframe
+    ) {
+        aces_tonemap(color)
+    } else {
+        color.clamp(Vec3::ZERO, Vec3::ONE)
+    };
+    linear_to_bgra(out)
+}
+
 fn rasterize_triangle(
     fb: &mut Framebuffer,
     cam: &CameraMatrices,
@@ -366,12 +235,14 @@ fn rasterize_triangle(
         return;
     }
 
-    let (p0, p1, p2) = (sub[0].pos, sub[1].pos, sub[2].pos);
-    let (n0, n1, n2) = (sub[0].normal, sub[1].normal, sub[2].normal);
     let (uv0, uv1, uv2) = (sub[0].uv, sub[1].uv, sub[2].uv);
-
     let tangent = if ctx.needs_normal && ctx.textures.normal.is_some() {
-        compute_tangent(p1 - p0, p2 - p0, uv1 - uv0, uv2 - uv0)
+        compute_tangent(
+            sub[1].pos - sub[0].pos,
+            sub[2].pos - sub[0].pos,
+            uv1 - uv0,
+            uv2 - uv0,
+        )
     } else {
         Vec3::X
     };
@@ -382,6 +253,12 @@ fn rasterize_triangle(
         Vec3::new(area.abs() / e0, area.abs() / e1, area.abs() / e2)
     } else {
         Vec3::ZERO
+    };
+    let tri = TriAttrs {
+        sub,
+        tangent,
+        wire_edge_scale,
+        backfacing,
     };
 
     for py in min_y..=max_y {
@@ -421,63 +298,18 @@ fn rasterize_triangle(
             };
             fb.depth[idx] = z;
 
-            let mut color = match ctx.mode {
-                AssetPreviewMode::Albedo => base_col,
-                AssetPreviewMode::UvChecker => eval_uv_checker(uv),
-                AssetPreviewMode::Normals
-                | AssetPreviewMode::Shaded
-                | AssetPreviewMode::Wireframe => {
-                    let mut n = (n0 * b0 + n1 * b1 + n2 * b2).normalize_or(Vec3::Y);
-                    if backfacing {
-                        n = -n;
-                    }
-                    if let Some(ntex) = &ctx.textures.normal {
-                        let ns = ntex.sample_bilinear(uv, ntex.srgb);
-                        let tn = Vec3::new(
-                            ns.x * 2.0 - 1.0,
-                            ns.y * 2.0 - 1.0,
-                            (ns.z * 2.0 - 1.0).max(0.05),
-                        )
-                        .normalize_or(Vec3::Z);
-                        let t = (tangent - n * tangent.dot(n)).normalize_or(Vec3::X);
-                        let b = n.cross(t).normalize_or(Vec3::Z);
-                        n = (t * tn.x + b * tn.y + n * tn.z).normalize_or(n);
-                    }
-                    if ctx.mode == AssetPreviewMode::Normals {
-                        n * 0.5 + Vec3::splat(0.5)
-                    } else {
-                        let world_p = p0 * b0 + p1 * b1 + p2 * b2;
-                        let view_dir = (cam.eye - world_p).normalize_or(Vec3::Z);
-                        shade_pbr(
-                            ctx.material,
-                            ctx.textures,
-                            uv,
-                            base_col,
-                            n,
-                            view_dir,
-                            &ctx.rig,
-                        )
-                    }
-                }
-            };
-
-            if ctx.mode == AssetPreviewMode::Wireframe {
-                let d_edge = (w0 * wire_edge_scale.x)
-                    .min(w1 * wire_edge_scale.y)
-                    .min(w2 * wire_edge_scale.z);
-                let wire = (1.0 - (d_edge / 1.15).clamp(0.0, 1.0)).powi(2);
-                color = color.lerp(Vec3::new(0.45, 0.85, 1.0), wire * 0.78);
-            }
-
-            let out = if matches!(
-                ctx.mode,
-                AssetPreviewMode::Shaded | AssetPreviewMode::Wireframe
-            ) {
-                aces_tonemap(color)
-            } else {
-                color.clamp(Vec3::ZERO, Vec3::ONE)
-            };
-            fb.bgra[idx * 4..idx * 4 + 4].copy_from_slice(&linear_to_bgra(out));
+            let px_out = shade_fragment(
+                ctx,
+                cam.eye,
+                &tri,
+                FragmentSample {
+                    uv,
+                    base_col,
+                    screen_w: Vec3::new(w0, w1, w2),
+                    persp_b: Vec3::new(b0, b1, b2),
+                },
+            );
+            fb.bgra[idx * 4..idx * 4 + 4].copy_from_slice(&px_out);
         }
     }
 }
@@ -509,12 +341,7 @@ pub(super) fn rasterize_mesh(
         clips.push(cam.view_proj * Vec4::new(p[0], p[1], p[2], 1.0));
     }
 
-    let mut clipped = [[ClipVert {
-        clip: Vec4::ZERO,
-        pos: Vec3::ZERO,
-        normal: Vec3::Y,
-        uv: Vec2::ZERO,
-    }; 3]; 2];
+    let mut clipped = [[ClipVert::default(); 3]; 2];
 
     for &tri in mesh.indices.as_chunks::<3>().0 {
         let [i0, i1, i2] = tri.map(|i| i as usize);

@@ -294,38 +294,7 @@ impl Condition<usize> {
                 op,
                 value,
                 ratio,
-            } => {
-                let Some(seq_id) = sequence.or(eval.active_sequence) else {
-                    return false;
-                };
-                let (Some(seq), Some(st)) = (
-                    eval.graph.sequences.get(seq_id),
-                    eval.clocks.states.get(seq_id),
-                ) else {
-                    return false;
-                };
-                if !st.active && !st.finished {
-                    return false;
-                }
-                let rem_ratio = if st.finished {
-                    0.0f32
-                } else {
-                    (1.0 - st.phase as f32).clamp(0.0, 1.0)
-                };
-                let measured = if *ratio {
-                    rem_ratio
-                } else {
-                    let span = if seq.looping {
-                        seq.len as f32
-                    } else {
-                        seq.len.saturating_sub(1) as f32
-                    };
-                    let fps = info.ctx.bank.fps.max(1.0);
-                    let rate = seq.rate.max(1e-4);
-                    rem_ratio * span / (fps * rate)
-                };
-                op.apply(measured, *value)
-            }
+            } => time_remaining_matches(eval, *sequence, *op, *value, *ratio),
             Self::IsLooping { sequence, expected } => {
                 let Some(seq_id) = sequence.or(eval.active_sequence) else {
                     return false;
@@ -364,6 +333,45 @@ impl Condition<usize> {
             Self::StateAnimTaskIsValid { target } => eval.graph.branch_primed_valid(target, eval),
         }
     }
+}
+
+fn time_remaining_matches(
+    eval: &ConditionEval<'_, '_>,
+    sequence: Option<usize>,
+    op: Compare,
+    value: f32,
+    ratio: bool,
+) -> bool {
+    let Some(seq_id) = sequence.or(eval.active_sequence) else {
+        return false;
+    };
+    let (Some(seq), Some(st)) = (
+        eval.graph.sequences.get(seq_id),
+        eval.clocks.states.get(seq_id),
+    ) else {
+        return false;
+    };
+    if !st.active && !st.finished {
+        return false;
+    }
+    let rem_ratio = if st.finished {
+        0.0f32
+    } else {
+        (1.0 - st.phase as f32).clamp(0.0, 1.0)
+    };
+    let measured = if ratio {
+        rem_ratio
+    } else {
+        let span = if seq.looping {
+            seq.len as f32
+        } else {
+            seq.len.saturating_sub(1) as f32
+        };
+        let fps = eval.info.ctx.bank.fps.max(1.0);
+        let rate = seq.rate.max(1e-4);
+        rem_ratio * span / (fps * rate)
+    };
+    op.apply(measured, value)
 }
 
 impl Condition<String> {

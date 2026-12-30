@@ -120,7 +120,8 @@ pub(super) fn calibrate(tex: &mut CompressedTexture, src: &[u8], threshold: u8) 
 
 #[test]
 fn uniform_mip_preserves_coverage_after_quantization() {
-    use super::{TextureAsset, TextureUsage, load_or_compress_texture};
+    use super::{TextureUsage, load_or_compress_texture};
+    use crate::types::TextureAsset;
     for size in [64u32, 512] {
         let mut pixels = vec![255; 4 * (size * size) as usize];
         for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {

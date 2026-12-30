@@ -77,50 +77,6 @@ fn a_hold_cannot_consume_the_second_jump_and_landing_rearms_both() {
 }
 
 #[test]
-fn grounded_walker_steps_up_curb_and_stops_at_tall_wall() {
-    let world = world_with_bodies([
-        // Flat road at y = 0.0
-        static_cuboid(10, DVec3::new(0.0, -0.25, 0.0), [20.0, 0.25, 20.0]),
-        // Raised 0.161 m sidewalk curb starting at x = 1.0
-        static_cuboid(11, DVec3::new(3.0, 0.0805, 0.0), [2.0, 0.0805, 5.0]),
-        // Tall 1.2 m wall starting at x = 4.0 (must NOT be climbed)
-        static_cuboid(12, DVec3::new(4.5, 0.6, 0.0), [0.5, 0.6, 5.0]),
-    ]);
-    let view = world.view();
-    let mut mover = MoverComponent::new(EntityId::new(1, 1), DVec3::ZERO, Quat::IDENTITY);
-    mover.capsule_radius = 0.34;
-    mover.capsule_half_height = 0.45;
-    mover.set_speeds(1.8, 2.6);
-    let mut clock = EngineClock::default();
-    for _ in 0..180 {
-        mover.simulate_frame(
-            &MoverInputCmd {
-                move_intent: Vec3::X,
-                look_dir: Vec3::X,
-                ..Default::default()
-            },
-            Some(&view),
-            clock.advance(FrameInput::BENCHMARK).steps,
-        );
-    }
-    assert!(
-        mover.state.position.x > 2.5,
-        "walker must climb the 0.161 m curb instead of snagging (x = {})",
-        mover.state.position.x
-    );
-    assert!(
-        (mover.state.position.y - 0.161).abs() < 0.02,
-        "walker should stand cleanly on the 0.161 m sidewalk (y = {})",
-        mover.state.position.y
-    );
-    assert!(
-        mover.state.position.x < 3.9,
-        "walker must stop at the 1.2 m wall (x = {})",
-        mover.state.position.x
-    );
-}
-
-#[test]
 fn slow_and_diagonal_walkers_climb_and_descend_narrow_tread_staircase_without_sticking() {
     let mut bodies = vec![
         // Ground floor at y = 0.0

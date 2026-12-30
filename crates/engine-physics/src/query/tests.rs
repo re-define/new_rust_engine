@@ -27,6 +27,22 @@ fn body(id: EntityId, kind: BodyKind, position: DVec3) -> PhysicsBodySpawn {
 fn down(q: QueryView<'_>, origin: DVec3) -> Option<EntityId> {
     q.raycast_down(origin + DVec3::Y * 2., 4., None)?.hit_entity
 }
+fn dynamic_sample(
+    entity: EntityId,
+    position: DVec3,
+    linear_velocity: Vec3,
+    angular_velocity: Vec3,
+) -> crate::DynamicBodySample {
+    crate::DynamicBodySample {
+        entity,
+        position,
+        rotation: Quat::IDENTITY,
+        linear_velocity,
+        angular_velocity,
+        prev_position: DVec3::ZERO,
+        prev_rotation: Quat::IDENTITY,
+    }
+}
 
 #[test]
 fn zero_step_spawn_move_resize_rebase_remove_and_reuse_slot() {
@@ -122,6 +138,12 @@ fn platform_steps_match_the_solver_path_and_ignore_owned_bones() {
             .sweep_capsule(p - DVec3::Z * 2., 0.3, 0.1, Vec3::Z * 4., Some(actor))
             .unwrap();
         assert_eq!(hit.hit_entity, Some(id));
+        // Kinematic platform carries both translation (+3 m/step) and Y rotation (+0.4 rad/step).
+        let (delta, yaw) = q
+            .support_delta(id, DVec3::new(3. * f64::from(step), 0.5, 0.))
+            .expect("moving platform support delta");
+        assert!((delta.x - 3.0).abs() < 1e-4, "step {step} delta {delta:?}");
+        assert!((yaw - 0.4).abs() < 1e-4, "step {step} yaw {yaw}");
     }
     let q = w.view();
     assert!(q.raycast_down(DVec3::Y * 3., 5., Some(actor)).is_none());
@@ -135,10 +157,15 @@ fn platform_steps_match_the_solver_path_and_ignore_owned_bones() {
     assert_eq!(hits, [actor, bone]);
     w.sync_inputs(&Default::default(), 2);
     assert_eq!(down(w.view().at_substep(0), DVec3::X * 9.), Some(id));
+    let (d_idle, y_idle) = w
+        .view()
+        .support_delta(id, DVec3::new(9.0, 0.5, 0.0))
+        .expect("idle support delta");
+    assert!(d_idle.length() < 1e-6 && y_idle.abs() < 1e-6);
 }
 
 #[test]
-fn dynamics_only_import_the_completed_gameplay_pose() {
+fn dynamics_only_import_the_completed_gameplay_pose_without_dirtying_statics() {
     let mut w = QueryWorld::default();
     let id = EntityId::new(13, 3);
     let stale = EntityId::new(13, 2);
@@ -151,19 +178,19 @@ fn dynamics_only_import_the_completed_gameplay_pose() {
         .spawn_bodies
         .push(body(floor, BodyKind::Static, DVec3::Z * 3.));
     w.sync_inputs(&input, 0);
+    assert!(!w.statics.dirty && !w.dynamics.dirty);
+    let static_state = (w.statics.rebalance_count, w.statics.edits_since_rebalance);
     let mut out = PhysicsOutputBuffer::default();
     for (e, x) in [(id, 6.), (stale, 9.), (floor, 12.)] {
-        out.bodies.push(crate::DynamicBodySample {
-            entity: e,
-            position: DVec3::X * x,
-            rotation: Quat::IDENTITY,
-            linear_velocity: Vec3::ZERO,
-            angular_velocity: Vec3::ZERO,
-            prev_position: DVec3::ZERO,
-            prev_rotation: Quat::IDENTITY,
-        });
+        out.bodies
+            .push(dynamic_sample(e, DVec3::X * x, Vec3::ZERO, Vec3::ZERO));
     }
     w.sync_dynamics(&out);
+    assert!(!w.statics.dirty && !w.dynamics.dirty);
+    assert_eq!(
+        (w.statics.rebalance_count, w.statics.edits_since_rebalance),
+        static_state
+    );
     assert_eq!(down(w.view(), DVec3::X * 6.), Some(id));
     assert_eq!(down(w.view(), DVec3::ZERO), None);
     assert_eq!(down(w.view(), DVec3::Z * 3.), Some(floor));
@@ -234,45 +261,26 @@ fn rapier_and_query_world_agree_on_collision_filters_and_bone_owners() {
     const LAYER_SOLID: u32 = 1 << 2;
 
     let mut input = PhysicsInputBuffer::default();
-    // Overlapping actor_a & its own bone_a -> MUST be excluded in both Rapier and QueryWorld.
+    input.spawn_bodies.extend([
+        // Overlapping actor_a & its own bone_a -> MUST be excluded in both Rapier and QueryWorld.
+        body(actor_a, BodyKind::Dynamic, DVec3::ZERO),
+        body(bone_a, BodyKind::Kinematic, DVec3::ZERO),
+        // Overlapping actor_b & bone_b at X=10 -> cross-actor hits allowed in both.
+        body(actor_b, BodyKind::Kinematic, DVec3::X * 10.),
+        body(bone_b, BodyKind::Dynamic, DVec3::X * 10.),
+        // Filtered wall (LAYER_GHOST) vs allowed wall (LAYER_SOLID) at X=20 / X=30.
+        body(wall_filtered, BodyKind::Static, DVec3::X * 20.),
+        body(wall_allowed, BodyKind::Static, DVec3::X * 30.),
+    ]);
     input
-        .spawn_bodies
-        .push(body(actor_a, BodyKind::Dynamic, DVec3::ZERO));
-    input
-        .spawn_bodies
-        .push(body(bone_a, BodyKind::Kinematic, DVec3::ZERO));
-    input.bone_owners.push((bone_a, actor_a));
-
-    // Overlapping actor_b & bone_b at X=10; test actor_a querying at X=10 hits bone_b,
-    // and Rapier collides actor_a with bone_b if overlapping.
-    input
-        .spawn_bodies
-        .push(body(actor_b, BodyKind::Kinematic, DVec3::X * 10.));
-    input
-        .spawn_bodies
-        .push(body(bone_b, BodyKind::Dynamic, DVec3::X * 10.));
-    input.bone_owners.push((bone_b, actor_b));
-
-    // Filtered wall (LAYER_GHOST) vs allowed wall (LAYER_SOLID) at X=20 / X=30.
-    input
-        .spawn_bodies
-        .push(body(wall_filtered, BodyKind::Static, DVec3::X * 20.));
-    input
-        .spawn_bodies
-        .push(body(wall_allowed, BodyKind::Static, DVec3::X * 30.));
-
-    input
-        .collision_filters
-        .push((actor_a, LAYER_PLAYER, LAYER_PLAYER | LAYER_SOLID));
-    input
-        .collision_filters
-        .push((bone_b, LAYER_SOLID, LAYER_PLAYER | LAYER_SOLID));
-    input
-        .collision_filters
-        .push((wall_filtered, LAYER_GHOST, LAYER_GHOST));
-    input
-        .collision_filters
-        .push((wall_allowed, LAYER_SOLID, LAYER_PLAYER | LAYER_SOLID));
+        .bone_owners
+        .extend([(bone_a, actor_a), (bone_b, actor_b)]);
+    input.collision_filters.extend([
+        (actor_a, LAYER_PLAYER, LAYER_PLAYER | LAYER_SOLID),
+        (bone_b, LAYER_SOLID, LAYER_PLAYER | LAYER_SOLID),
+        (wall_filtered, LAYER_GHOST, LAYER_GHOST),
+        (wall_allowed, LAYER_SOLID, LAYER_PLAYER | LAYER_SOLID),
+    ]);
 
     let mut qw = QueryWorld::default();
     qw.sync_inputs(&input, 1);
@@ -281,19 +289,31 @@ fn rapier_and_query_world_agree_on_collision_filters_and_bone_owners() {
     rapier.advance(&input, 1. / 60., 2);
     rapier.write_outputs(&mut out);
 
+    let has_contact = |out: &PhysicsOutputBuffer, a: EntityId, b: EntityId| {
+        out.contacts
+            .iter()
+            .any(|c| (c.entity_a == a && c.entity_b == b) || (c.entity_a == b && c.entity_b == a))
+    };
+    let touches = |out: &PhysicsOutputBuffer, e: EntityId| {
+        out.contacts
+            .iter()
+            .any(|c| c.entity_a == e || c.entity_b == e)
+    };
+    let step_actor_at = |rapier: &mut RapierBackend, out: &mut PhysicsOutputBuffer, x: f64| {
+        let mut teleport = PhysicsInputBuffer::default();
+        teleport.teleports.push((actor_a, DVec3::X * x));
+        rapier.advance(&teleport, 1. / 60., 2);
+        out.clear();
+        rapier.write_outputs(out);
+    };
+
     // 1. Own bone vs own actor: no contact in Rapier, no hit in QueryWorld.
     assert!(
-        !out.contacts
-            .iter()
-            .any(|c| (c.entity_a == actor_a && c.entity_b == bone_a)
-                || (c.entity_a == bone_a && c.entity_b == actor_a)),
+        !has_contact(&out, actor_a, bone_a),
         "Rapier must ignore own bone vs own actor"
     );
     assert!(
-        !out.contacts
-            .iter()
-            .any(|c| (c.entity_a == actor_b && c.entity_b == bone_b)
-                || (c.entity_a == bone_b && c.entity_b == actor_b)),
+        !has_contact(&out, actor_b, bone_b),
         "Rapier must ignore own bone vs own actor_b"
     );
     let q = qw.view();
@@ -315,16 +335,9 @@ fn rapier_and_query_world_agree_on_collision_filters_and_bone_owners() {
         .expect("actor_a must hit actor_b's bone in QueryWorld");
     assert!(cross_hit.hit_entity == Some(bone_b) || cross_hit.hit_entity == Some(actor_b));
 
-    let mut cross_in = PhysicsInputBuffer::default();
-    cross_in.teleports.push((actor_a, DVec3::X * 10.));
-    rapier.advance(&cross_in, 1. / 60., 2);
-    out.clear();
-    rapier.write_outputs(&mut out);
+    step_actor_at(&mut rapier, &mut out, 10.);
     assert!(
-        out.contacts
-            .iter()
-            .any(|c| (c.entity_a == actor_a && c.entity_b == bone_b)
-                || (c.entity_a == bone_b && c.entity_b == actor_a)),
+        has_contact(&out, actor_a, bone_b),
         "Rapier must allow actor_a to collide with actor_b's bone"
     );
 
@@ -349,60 +362,17 @@ fn rapier_and_query_world_agree_on_collision_filters_and_bone_owners() {
         Some(wall_filtered)
     );
 
-    let mut ghost_in = PhysicsInputBuffer::default();
-    ghost_in.teleports.push((actor_a, DVec3::X * 20.));
-    rapier.advance(&ghost_in, 1. / 60., 2);
-    out.clear();
-    rapier.write_outputs(&mut out);
+    step_actor_at(&mut rapier, &mut out, 20.);
     assert!(
-        !out.contacts
-            .iter()
-            .any(|c| c.entity_a == wall_filtered || c.entity_b == wall_filtered),
+        !touches(&out, wall_filtered),
         "Rapier must not collide actor_a with LAYER_GHOST wall"
     );
 
-    let mut solid_in = PhysicsInputBuffer::default();
-    solid_in.teleports.push((actor_a, DVec3::X * 30.));
-    rapier.advance(&solid_in, 1. / 60., 2);
-    out.clear();
-    rapier.write_outputs(&mut out);
+    step_actor_at(&mut rapier, &mut out, 30.);
     assert!(
-        out.contacts
-            .iter()
-            .any(|c| c.entity_a == wall_allowed || c.entity_b == wall_allowed),
+        touches(&out, wall_allowed),
         "Rapier must collide actor_a with LAYER_SOLID wall"
     );
-}
-
-#[test]
-fn dynamic_updates_do_not_dirty_static_partition() {
-    let mut w = QueryWorld::default();
-    let st = EntityId::new(1, 1);
-    let dyn_id = EntityId::new(2, 1);
-    let mut input = PhysicsInputBuffer::default();
-    input
-        .spawn_bodies
-        .push(body(st, BodyKind::Static, DVec3::ZERO));
-    input
-        .spawn_bodies
-        .push(body(dyn_id, BodyKind::Dynamic, DVec3::X * 5.));
-    w.sync_inputs(&input, 1);
-    assert!(!w.statics.dirty && !w.dynamics.dirty);
-
-    let mut out = PhysicsOutputBuffer::default();
-    out.bodies.push(crate::DynamicBodySample {
-        entity: dyn_id,
-        position: DVec3::X * 8.,
-        rotation: Quat::IDENTITY,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-        prev_position: DVec3::X * 8.,
-        prev_rotation: Quat::IDENTITY,
-    });
-    w.sync_dynamics(&out);
-    assert!(!w.statics.dirty && !w.dynamics.dirty);
-    assert_eq!(down(w.view(), DVec3::X * 8.), Some(dyn_id));
-    assert_eq!(down(w.view(), DVec3::ZERO), Some(st));
 }
 
 #[test]
@@ -454,15 +424,12 @@ fn fast_dynamic_bodies_extrapolate_substep_poses_from_velocity() {
 
     // Ball moving at +60 m/s along X -> 1.0 m per 60 Hz substep!
     let mut out = PhysicsOutputBuffer::default();
-    out.bodies.push(crate::DynamicBodySample {
-        entity: ball,
-        position: DVec3::ZERO,
-        rotation: Quat::IDENTITY,
-        linear_velocity: Vec3::new(60.0, 0.0, 0.0),
-        angular_velocity: Vec3::ZERO,
-        prev_position: DVec3::ZERO,
-        prev_rotation: Quat::IDENTITY,
-    });
+    out.bodies.push(dynamic_sample(
+        ball,
+        DVec3::ZERO,
+        Vec3::new(60.0, 0.0, 0.0),
+        Vec3::ZERO,
+    ));
     w.sync_dynamics(&out);
 
     // Substep 0 predicts X = 1.0 m; Substep 1 predicts X = 2.0 m.
@@ -483,15 +450,9 @@ fn staged_snapshot_and_teleport_discard_predicted_rotation() {
 
     let new_position = DVec3::Z * 8.;
     let mut output = PhysicsOutputBuffer::default();
-    output.bodies.push(crate::DynamicBodySample {
-        entity: id,
-        position: new_position,
-        rotation: Quat::IDENTITY,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::Y * 45.,
-        prev_position: DVec3::ZERO,
-        prev_rotation: Quat::IDENTITY,
-    });
+    output
+        .bodies
+        .push(dynamic_sample(id, new_position, Vec3::ZERO, Vec3::Y * 45.));
     world.sync_dynamics_staged(&output);
     assert_eq!(down(world.view(), DVec3::X), Some(id));
     input.clear();
@@ -510,47 +471,4 @@ fn staged_snapshot_and_teleport_discard_predicted_rotation() {
         assert_eq!(down(view, destination + DVec3::Z), None);
         assert_eq!(view.support_delta(id, destination), Some((DVec3::ZERO, 0.)));
     }
-}
-
-#[test]
-fn kinematic_support_delta_carries_translation_and_rotation_per_substep() {
-    let mut w = QueryWorld::default();
-    let plat = EntityId::new(60, 1);
-    let mut input = PhysicsInputBuffer::default();
-    input
-        .spawn_bodies
-        .push(body(plat, BodyKind::Kinematic, DVec3::ZERO));
-    w.sync_inputs(&input, 1);
-
-    // Move platform +2 m in X and rotate +0.4 rad around Y across 2 substeps.
-    input.clear();
-    input
-        .pose_targets
-        .push((plat, DVec3::new(2.0, 0.0, 0.0), Quat::from_rotation_y(0.4)));
-    w.sync_inputs(&input, 2);
-
-    let (d0, y0) = w
-        .view()
-        .at_substep(0)
-        .support_delta(plat, DVec3::new(0.0, 0.5, 0.0))
-        .expect("substep 0 support delta");
-    assert!((d0.x - 1.0).abs() < 1e-4);
-    assert!((y0 - 0.2).abs() < 1e-4);
-
-    let (d1, y1) = w
-        .view()
-        .at_substep(1)
-        .support_delta(plat, DVec3::new(1.0, 0.5, 0.0))
-        .expect("substep 1 support delta");
-    assert!((d1.x - 1.0).abs() < 1e-4);
-    assert!((y1 - 0.2).abs() < 1e-4);
-
-    // Next frame platform stops -> delta is zero.
-    input.clear();
-    w.sync_inputs(&input, 1);
-    let (d_idle, y_idle) = w
-        .view()
-        .support_delta(plat, DVec3::new(2.0, 0.5, 0.0))
-        .expect("idle support delta");
-    assert!(d_idle.length() < 1e-6 && y_idle.abs() < 1e-6);
 }

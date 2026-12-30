@@ -163,20 +163,20 @@ impl AttributeSchema {
         let collection = binding.set_collection();
         let hierarchy = collection.set_hierarchy();
 
-        // Map concrete bone name -> (bone index, assigned SetGuid, TranslationRetargetMode).
-        let mut bone_info: HashMap<&str, (usize, SetGuid, TranslationRetargetMode)> =
+        // Map concrete bone name -> (assigned SetGuid, TranslationRetargetMode).
+        let mut bone_info: HashMap<&str, (SetGuid, TranslationRetargetMode)> =
             HashMap::with_capacity(bone_names.len());
         let root_guid = hierarchy.first().map(|s| s.guid).unwrap_or_default();
-        for (i, name) in bone_names.iter().enumerate() {
+        for name in bone_names {
             bone_info.insert(
                 name.as_str(),
-                (i, root_guid, TranslationRetargetMode::Skeleton),
+                (root_guid, TranslationRetargetMode::Skeleton),
             );
         }
         for b in binding.bone_bindings() {
             if let Some(entry) = bone_info.get_mut(b.bone_name.as_ref()) {
-                entry.1 = b.set_guid;
-                entry.2 = b.retarget_mode;
+                entry.0 = b.set_guid;
+                entry.1 = b.retarget_mode;
             }
         }
 
@@ -188,6 +188,13 @@ impl AttributeSchema {
             }
         }
 
+        let ctx = BakeContext {
+            binding,
+            bone_names,
+            parents,
+            bone_info: &bone_info,
+            attr_types: &attr_types,
+        };
         let mut named_sets = Vec::with_capacity(hierarchy.len() * num_lods);
         let mut name_to_set = HashMap::with_capacity(hierarchy.len());
         let mut guid_to_set = HashMap::with_capacity(hierarchy.len());
@@ -195,90 +202,8 @@ impl AttributeSchema {
         for (set_idx, set) in hierarchy.iter().enumerate() {
             name_to_set.insert(set.name.clone(), set_idx);
             guid_to_set.insert(set.guid, set_idx);
-
             for (lod, retained) in lods.iter().enumerate() {
-                // A named set contains attributes assigned directly to `set.guid` OR to any descendant set.
-                let mut bone_names_in_set = Vec::new();
-                let mut bone_binding_indices = Vec::new();
-                let mut bone_retargets = Vec::new();
-                let mut bone_binding_to_set = HashMap::new();
-                let mut bone_name_to_set = HashMap::new();
-
-                for &concrete_idx in *retained {
-                    if concrete_idx >= bone_names.len() {
-                        continue;
-                    }
-                    let bname = &bone_names[concrete_idx];
-                    let &(_, assigned, retarget) = &bone_info[bname.as_str()];
-                    if assigned == set.guid || collection.is_descendant_of(assigned, set.guid) {
-                        let local_idx = AttributeSetIndex(bone_names_in_set.len() as u16);
-                        let bind_idx = AttributeBindingIndex(concrete_idx as u16);
-                        let arc_name: Arc<str> = bname.as_str().into();
-                        bone_binding_to_set.insert(bind_idx, local_idx);
-                        bone_name_to_set.insert(arc_name.clone(), local_idx);
-                        bone_names_in_set.push(arc_name);
-                        bone_binding_indices.push(bind_idx);
-                        bone_retargets.push(retarget);
-                    }
-                }
-                let bone_parents: Vec<Option<AttributeSetIndex>> = bone_binding_indices
-                    .iter()
-                    .map(|bind_idx| {
-                        let parent_concrete = parents
-                            .and_then(|ps| ps.get(bind_idx.as_usize()).copied().flatten())?;
-                        bone_binding_to_set
-                            .get(&AttributeBindingIndex(parent_concrete))
-                            .copied()
-                    })
-                    .collect();
-
-                let mut typed_sets = vec![TypedSetSchema {
-                    attribute_type: AttributeType::BoneTransform,
-                    lod,
-                    names: bone_names_in_set.into_boxed_slice(),
-                    binding_indices: bone_binding_indices.into_boxed_slice(),
-                    parent_indices: bone_parents.into_boxed_slice(),
-                    binding_to_set: bone_binding_to_set,
-                    name_to_set: bone_name_to_set,
-                }];
-
-                for &ty in &attr_types[1..] {
-                    let mut names = Vec::new();
-                    let mut bindings = Vec::new();
-                    let mut b2s = HashMap::new();
-                    let mut n2s = HashMap::new();
-                    for (global_idx, a) in binding.attribute_bindings().iter().enumerate() {
-                        if a.attribute_type == ty
-                            && (a.set_guid == set.guid
-                                || collection.is_descendant_of(a.set_guid, set.guid))
-                        {
-                            let local_idx = AttributeSetIndex(names.len() as u16);
-                            let bind_idx = AttributeBindingIndex(global_idx as u16);
-                            b2s.insert(bind_idx, local_idx);
-                            n2s.insert(a.attribute_name.clone(), local_idx);
-                            names.push(a.attribute_name.clone());
-                            bindings.push(bind_idx);
-                        }
-                    }
-                    let count = names.len();
-                    typed_sets.push(TypedSetSchema {
-                        attribute_type: ty,
-                        lod,
-                        names: names.into_boxed_slice(),
-                        binding_indices: bindings.into_boxed_slice(),
-                        parent_indices: vec![None; count].into_boxed_slice(),
-                        binding_to_set: b2s,
-                        name_to_set: n2s,
-                    });
-                }
-
-                named_sets.push(NamedSetSchema {
-                    guid: set.guid,
-                    name: set.name.clone(),
-                    lod,
-                    typed_sets,
-                    retarget_modes: bone_retargets.into_boxed_slice(),
-                });
+                named_sets.push(bake_named_set(&ctx, set, lod, retained));
             }
         }
 
@@ -314,5 +239,104 @@ impl AttributeSchema {
     pub fn root_set(&self, lod: usize) -> Option<&NamedSetSchema> {
         let lod = lod.min(self.num_lods.saturating_sub(1));
         self.named_sets.get(lod)
+    }
+}
+
+struct BakeContext<'a> {
+    binding: &'a AbstractSkeletonSetBinding,
+    bone_names: &'a [String],
+    parents: Option<&'a [Option<u16>]>,
+    bone_info: &'a HashMap<&'a str, (SetGuid, TranslationRetargetMode)>,
+    attr_types: &'a [AttributeType],
+}
+
+fn bake_named_set(
+    ctx: &BakeContext<'_>,
+    set: &super::AbstractSet,
+    lod: usize,
+    retained: &[usize],
+) -> NamedSetSchema {
+    let collection = ctx.binding.set_collection();
+    // A named set contains attributes assigned directly to `set.guid` OR to any descendant set.
+    let mut bone_names_in_set = Vec::new();
+    let mut bone_binding_indices = Vec::new();
+    let mut bone_retargets = Vec::new();
+    let mut bone_binding_to_set = HashMap::new();
+    let mut bone_name_to_set = HashMap::new();
+
+    for &concrete_idx in retained {
+        if concrete_idx >= ctx.bone_names.len() {
+            continue;
+        }
+        let bname = &ctx.bone_names[concrete_idx];
+        let &(assigned, retarget) = &ctx.bone_info[bname.as_str()];
+        if assigned == set.guid || collection.is_descendant_of(assigned, set.guid) {
+            let local_idx = AttributeSetIndex(bone_names_in_set.len() as u16);
+            let bind_idx = AttributeBindingIndex(concrete_idx as u16);
+            let arc_name: Arc<str> = bname.as_str().into();
+            bone_binding_to_set.insert(bind_idx, local_idx);
+            bone_name_to_set.insert(arc_name.clone(), local_idx);
+            bone_names_in_set.push(arc_name);
+            bone_binding_indices.push(bind_idx);
+            bone_retargets.push(retarget);
+        }
+    }
+    let bone_parents: Vec<Option<AttributeSetIndex>> = bone_binding_indices
+        .iter()
+        .map(|bind_idx| {
+            let parent_concrete = ctx
+                .parents
+                .and_then(|ps| ps.get(bind_idx.as_usize()).copied().flatten())?;
+            bone_binding_to_set
+                .get(&AttributeBindingIndex(parent_concrete))
+                .copied()
+        })
+        .collect();
+
+    let mut typed_sets = vec![TypedSetSchema {
+        attribute_type: AttributeType::BoneTransform,
+        lod,
+        names: bone_names_in_set.into_boxed_slice(),
+        binding_indices: bone_binding_indices.into_boxed_slice(),
+        parent_indices: bone_parents.into_boxed_slice(),
+        binding_to_set: bone_binding_to_set,
+        name_to_set: bone_name_to_set,
+    }];
+
+    for &ty in &ctx.attr_types[1..] {
+        let mut names = Vec::new();
+        let mut bindings = Vec::new();
+        let mut b2s = HashMap::new();
+        let mut n2s = HashMap::new();
+        for (global_idx, a) in ctx.binding.attribute_bindings().iter().enumerate() {
+            if a.attribute_type == ty
+                && (a.set_guid == set.guid || collection.is_descendant_of(a.set_guid, set.guid))
+            {
+                let local_idx = AttributeSetIndex(names.len() as u16);
+                let bind_idx = AttributeBindingIndex(global_idx as u16);
+                b2s.insert(bind_idx, local_idx);
+                n2s.insert(a.attribute_name.clone(), local_idx);
+                names.push(a.attribute_name.clone());
+                bindings.push(bind_idx);
+            }
+        }
+        let count = names.len();
+        typed_sets.push(TypedSetSchema {
+            attribute_type: ty,
+            lod,
+            names: names.into_boxed_slice(),
+            binding_indices: bindings.into_boxed_slice(),
+            parent_indices: vec![None; count].into_boxed_slice(),
+            binding_to_set: b2s,
+            name_to_set: n2s,
+        });
+    }
+
+    NamedSetSchema {
+        guid: set.guid,
+        name: set.name.clone(),
+        lod,
+        typed_sets,
+        retarget_modes: bone_retargets.into_boxed_slice(),
     }
 }

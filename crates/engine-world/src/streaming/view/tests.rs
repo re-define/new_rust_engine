@@ -1,5 +1,6 @@
 use super::*;
 use ChunkResidency::*;
+use glam::IVec3;
 
 fn config() -> StreamingConfig {
     StreamingConfig {
@@ -23,7 +24,7 @@ fn lens(direction: DVec3) -> StreamView {
 }
 
 #[test]
-fn overhead_view_covers_all_azimuths_in_three_states() {
+fn view_coverage_covers_poles_hierarchy_and_velocity_priority() {
     let sources = StreamSources::camera(DVec3::new(64., 86., 64.));
     for axis in [DVec3::Y, -DVec3::Y, DVec3::new(0.01, -1., 0.)] {
         let plan = config().plan(sources, lens(axis));
@@ -33,10 +34,7 @@ fn overhead_view_covers_all_azimuths_in_three_states() {
             assert_eq!(plan.target(dir * 4, Unloaded, &[]), Unloaded);
         }
     }
-}
 
-#[test]
-fn pitching_over_a_visible_cell_never_drops_coverage_at_the_pole() {
     let mut previous = 0.;
     for i in 0..=900 {
         let (s, c) = (i as f64 * 0.1).to_radians().sin_cos();
@@ -46,10 +44,7 @@ fn pitching_over_a_visible_cell_never_drops_coverage_at_the_pole() {
         previous = gain;
     }
     assert_eq!(previous, 1.);
-}
 
-#[test]
-fn a_wide_parent_off_axis_cannot_reject_an_in_view_descendant() {
     let plan = config().plan(StreamSources::camera(DVec3::ZERO), lens(DVec3::X));
     let parent =
         plan.representation_reach(DVec2::new(560., 260.), DVec2::new(64., 260.), true, false);
@@ -58,10 +53,7 @@ fn a_wide_parent_off_axis_cannot_reject_an_in_view_descendant() {
         let child = plan.representation_reach(DVec2::new(550., z), DVec2::ZERO, true, false);
         assert!(parent >= child);
     }
-}
 
-#[test]
-fn forward_cell_gets_higher_velocity_angle_priority_than_rear_cell() {
     let cfg = StreamingConfig::default();
     let src = StreamSources {
         authority: DVec3::ZERO,
@@ -75,8 +67,7 @@ fn forward_cell_gets_higher_velocity_angle_priority_than_rear_cell() {
 }
 
 #[test]
-fn stationary_stream_recomputes_after_lens_changes_and_unquantized_rotation() -> anyhow::Result<()>
-{
+fn stationary_stream_recomputes_on_lens_change_and_retention_expiry() -> anyhow::Result<()> {
     let cfg = StreamingConfig {
         rotation_quantization_deg: 0.,
         ..config()
@@ -95,11 +86,7 @@ fn stationary_stream_recomputes_after_lens_changes_and_unquantized_rotation() ->
         assert_eq!(step(view)?.skipped_updates, 0);
         assert_eq!(step(view)?.skipped_updates, 1);
     }
-    Ok(())
-}
 
-#[test]
-fn turning_away_ticks_retention_until_a_stationary_view_can_skip() -> anyhow::Result<()> {
     let mut world = crate::World::new(config(), 1)?;
     let src = StreamSources::camera(DVec3::new(64., 0., 64.));
     for x in [-2, 2] {

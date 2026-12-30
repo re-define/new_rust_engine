@@ -99,6 +99,19 @@ pub(crate) fn quat_delta_scaled_axis(from: glam::Quat, to: glam::Quat) -> glam::
     if dq.w < 0.0 { -dq } else { dq }.to_scaled_axis()
 }
 
+/// Shortest-arc normalized linear interpolation between two unit quaternions (`nlerp`).
+/// Aligns hemisphere (`dot < 0`) and normalizes to avoid shrinkage on large swings.
+#[inline]
+pub(crate) fn nlerp_shortest(a: glam::Quat, b: glam::Quat, alpha: f32) -> glam::Quat {
+    let target = if a.dot(b) < 0.0 { -b } else { b };
+    let q = a.lerp(target, alpha);
+    if q.length_squared() > 1e-12 {
+        q.normalize()
+    } else {
+        a.normalize()
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/support/motion.rs"]
 mod test_motion;

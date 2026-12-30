@@ -383,6 +383,14 @@ impl Default for VfxEmitterAsset {
     }
 }
 
+impl VfxEmitterAsset {
+    /// Conservative upper bound on particle/ribbon lifetime for GPU slot retention and aging.
+    #[inline]
+    pub(crate) fn max_lifetime_s(&self) -> f32 {
+        self.lifetime_range[0].max(self.lifetime_range[1]).max(0.05)
+    }
+}
+
 /// Top-level UE Niagara `UNiagaraSystem` asset combining multiple synchronized emitters.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VfxSystemAsset {

@@ -179,8 +179,7 @@ impl BakeSurface {
         let mut metal = m.metallic.clamp(0., 1.);
         let mut emission = Vec3::from(m.emissive);
         if m.shading == ShadingModel::FOLIAGE && m.flags.contains(MaterialFlags::VERTEX_PALETTE) {
-            let u = ((uv.y - 0.74) / 0.24).clamp(0., 1.);
-            let tip = u * u * (3. - 2. * u);
+            let tip = engine_core::smoothstep((uv.y - 0.74) / 0.24);
             let tip_c = (color * 1.20).lerp(
                 Vec3::from(m.vertex_palette_tip),
                 m.vertex_palette_tip_blend.clamp(0., 1.),

@@ -133,11 +133,52 @@ fn cell_center(g: [i32; 3], vs: f32) -> Vec3 {
     )
 }
 
+/// Generate the `attempt`-th 4D R-sequence ray and clip it strictly to `[-half_vs, +half_vs]^3`.
+fn sample_box_ray(
+    seed_f: [f32; 4],
+    attempt: u32,
+    center: Vec3,
+    half_vs: f32,
+) -> Option<(Vec3, Vec3, f32)> {
+    let kf = attempt as f32;
+    let u1 = (seed_f[0] + kf * R4_ALPHA[0]).fract();
+    let u2 = (seed_f[1] + kf * R4_ALPHA[1]).fract();
+    let u3 = (seed_f[2] + kf * R4_ALPHA[2]).fract();
+    let u4 = (seed_f[3] + kf * R4_ALPHA[3]).fract();
+
+    let z = 1.0 - 2.0 * u1;
+    let sin_t = (1.0 - z * z).max(0.0).sqrt();
+    let phi = std::f32::consts::TAU * u2;
+    let dir = Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), z);
+
+    // Duff et al. 2017 orthonormal basis
+    let sign = if dir.z >= 0.0 { 1.0f32 } else { -1.0f32 };
+    let a = -1.0 / (sign + dir.z);
+    let b = dir.x * dir.y * a;
+    let tan_x = Vec3::new(1.0 + sign * a * dir.x * dir.x, sign * b, -sign * dir.x);
+    let tan_y = Vec3::new(b, sign + a * dir.y * dir.y, -dir.y);
+
+    let disk_radius = half_vs * 1.732_050_8;
+    let r_disk = u3.sqrt() * disk_radius;
+    let theta = std::f32::consts::TAU * u4;
+    let offset = tan_x * (r_disk * theta.cos()) + tan_y * (r_disk * theta.sin());
+
+    let inv_dir = inverse_direction(dir);
+    let center_t = -offset * inv_dir;
+    let ext_t = inv_dir.abs() * half_vs;
+    let t_enter = (center_t - ext_t).max_element();
+    let t_exit = (center_t + ext_t).min_element();
+    if t_enter >= t_exit {
+        return None;
+    }
+
+    Some((center + offset + dir * t_enter, dir, t_exit - t_enter))
+}
+
 /// Trace up to `VOXEL_NUM_RAYS` (16) isotropic 4D R-sequence rays strictly clipped to
 /// `[-0.5*vs, +0.5*vs]^3` against the LOD-0 `MeshRayGrid`. Returns `None` on zero hits.
 fn trace_voxel_cell(ray_grid: &MeshRayGrid, g: [i32; 3], vs: f32) -> Option<DagVoxel> {
     let half_vs = vs * 0.5;
-    let disk_radius = half_vs * 1.732_050_8;
     let center = cell_center(g, vs);
     let seed_f = [
         hash_to_unit_f32(hash_voxel_u32(g, 0x11)),
@@ -160,42 +201,13 @@ fn trace_voxel_cell(ray_grid: &MeshRayGrid, g: [i32; 3], vs: f32) -> Option<DagV
 
     let mut attempt = 0u32;
     while ray_count < VOXEL_NUM_RAYS && attempt < 96 {
-        let kf = attempt as f32;
-        attempt += 1;
-
-        let u1 = (seed_f[0] + kf * R4_ALPHA[0]).fract();
-        let u2 = (seed_f[1] + kf * R4_ALPHA[1]).fract();
-        let u3 = (seed_f[2] + kf * R4_ALPHA[2]).fract();
-        let u4 = (seed_f[3] + kf * R4_ALPHA[3]).fract();
-
-        let z = 1.0 - 2.0 * u1;
-        let sin_t = (1.0 - z * z).max(0.0).sqrt();
-        let phi = std::f32::consts::TAU * u2;
-        let dir = Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), z);
-
-        // Duff et al. 2017 orthonormal basis
-        let sign = if dir.z >= 0.0 { 1.0f32 } else { -1.0f32 };
-        let a = -1.0 / (sign + dir.z);
-        let b = dir.x * dir.y * a;
-        let tan_x = Vec3::new(1.0 + sign * a * dir.x * dir.x, sign * b, -sign * dir.x);
-        let tan_y = Vec3::new(b, sign + a * dir.y * dir.y, -dir.y);
-
-        let r_disk = u3.sqrt() * disk_radius;
-        let theta = std::f32::consts::TAU * u4;
-        let offset = tan_x * (r_disk * theta.cos()) + tan_y * (r_disk * theta.sin());
-
-        let inv_dir = inverse_direction(dir);
-        let center_t = -offset * inv_dir;
-        let ext_t = inv_dir.abs() * half_vs;
-        let t_enter = (center_t - ext_t).max_element();
-        let t_exit = (center_t + ext_t).min_element();
-        if t_enter >= t_exit {
+        let Some((ray_orig, dir, ray_len)) = sample_box_ray(seed_f, attempt, center, half_vs)
+        else {
+            attempt += 1;
             continue;
-        }
-
+        };
+        attempt += 1;
         ray_count += 1;
-        let ray_orig = center + offset + dir * t_enter;
-        let ray_len = t_exit - t_enter;
 
         if let Some((ti, bu, bv)) = ray_grid.trace_ray(ray_orig, dir, ray_len) {
             let tri = &ray_grid.tris[ti];

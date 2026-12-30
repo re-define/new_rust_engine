@@ -1,12 +1,14 @@
 //! Wave-free counter-driven DAG execution and per-page disjoint column borrowing for `Schedule`.
 
+mod views;
+
 use super::{Access, Callback, Kernel, Node, PageView, Phase, Plan, Region, Schedule, WaveCost};
 use crate::{
     World,
     ecs::{
         Commands, ComponentRegistry, SystemContext,
         archetype::{Packed, PageContentionMask},
-        pages::{ActivityMasks, RowMask},
+        pages::ActivityMasks,
         resources::ResourceSlot,
         sparse::TypeErasedSparse,
     },
@@ -176,6 +178,21 @@ impl Schedule {
     }
 }
 
+fn validate_region_resources(dag_nodes: &[usize], nodes: &[Node], w: &World) -> anyhow::Result<()> {
+    for &idx in dag_nodes {
+        let Callback::Typed(access, _) = &nodes[idx].callback else {
+            unreachable!()
+        };
+        for &key in access.res_reads.iter().chain(&access.res_writes) {
+            anyhow::ensure!(
+                w.resources.contains_key(&key),
+                "missing ECS resource for system {idx}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn prepare_node_slices<'a>(
     dag_nodes: &[usize],
     levels: &[usize],
@@ -282,6 +299,7 @@ fn run_typed_region(
     }
 
     // Validate resources and compute level-aligned change ticks before borrowing storage.
+    validate_region_resources(dag_nodes, nodes, w)?;
     let min_level = dag_nodes
         .iter()
         .map(|&idx| plan.levels[idx])
@@ -292,18 +310,6 @@ fn run_typed_region(
         .map(|&idx| plan.levels[idx])
         .max()
         .unwrap_or(min_level);
-
-    for &idx in dag_nodes {
-        let Callback::Typed(access, _) = &nodes[idx].callback else {
-            unreachable!()
-        };
-        for &key in access.res_reads.iter().chain(&access.res_writes) {
-            anyhow::ensure!(
-                w.resources.contains_key(&key),
-                "missing ECS resource for system {idx}"
-            );
-        }
-    }
 
     let base_tick = w.components.changes.advance();
     for _ in min_level..max_level {
@@ -339,30 +345,31 @@ fn run_typed_region(
                     .collect();
                 let node_tick = base_tick + (slice.level - min_level) as u64;
                 let id = dag.add_after(slice.name, JobPriority::Normal, &dep_ids, move |_| {
-                    let t0 = std::time::Instant::now();
                     // SAFETY: `Schedule::compile` adds a directed dependency edge for every
                     // read-write or write-write conflict on Component, Resource, or SparseSet,
                     // and `ScopedJobGraph` establishes AcqRel happens-before synchronization
                     // across every edge before dispatching successors.
                     unsafe {
-                        execute_node_disjoint(storage_ref, slice, node_tick, ctx, Some(pool));
+                        execute_timed_node(
+                            storage_ref,
+                            slice,
+                            node_tick,
+                            ctx,
+                            Some(pool),
+                            &times_ref[pos],
+                        );
                     }
-                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
-                    times_ref[pos].store(u64::from(ms.to_bits()), Ordering::Relaxed);
                 });
                 dag_ids.push(id);
             }
         })?;
     } else {
         for (pos, slice) in slices.into_iter().enumerate() {
-            let t0 = std::time::Instant::now();
             let node_tick = base_tick + (slice.level - min_level) as u64;
             // SAFETY: Executing sequentially in topological order guarantees exclusive access.
             unsafe {
-                execute_node_disjoint(&storage, slice, node_tick, ctx, pool);
+                execute_timed_node(&storage, slice, node_tick, ctx, pool, &node_times[pos]);
             }
-            let ms = t0.elapsed().as_secs_f32() * 1000.0;
-            node_times[pos].store(u64::from(ms.to_bits()), Ordering::Relaxed);
         }
     }
 
@@ -384,245 +391,22 @@ fn run_typed_region(
     Ok(())
 }
 
-/// Narrow `mask` in place to rows `0..len` satisfying `pred`.
-fn retain_rows(mask: &mut RowMask, len: usize, mut pred: impl FnMut(usize) -> bool) {
-    for row in 0..len {
-        if mask.has(row) && !pred(row) {
-            mask.set(row, false);
-        }
-    }
-}
-
-unsafe fn collect_tick_columns(
-    page: &PageStorage<'_>,
-    types: &[TypeId],
-    since: u64,
-    added: bool,
-    out: &mut Vec<SyncPtr<Packed>>,
-) -> bool {
-    out.clear();
-    for &ty in types {
-        let Some(ptr) = page
-            .cols
-            .iter()
-            .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-            .filter(|ptr| {
-                let col = unsafe { &*ptr.0 };
-                (if added { col.last_added } else { col.last }) > since
-            })
-        else {
-            return false;
-        };
-        out.push(ptr);
-    }
-    true
-}
-
-/// Evaluate table tick filters (`Changed`/`Added`) and sparse filters (`With`/`Without`/`Changed`/`Added`)
-/// for a single page. Returns `None` when the page can be skipped completely.
-unsafe fn build_page_filter_mask(
+/// # Safety
+/// Caller must ensure no concurrently running node conflicts with `slice.access`.
+unsafe fn execute_timed_node(
     storage: &RegionStorage<'_>,
-    page: &PageStorage<'_>,
-    slice: &NodeSlice<'_>,
-    table_changed: &[TypeId],
-    table_added: &[TypeId],
-    changed_ptrs: &mut Vec<SyncPtr<Packed>>,
-    added_ptrs: &mut Vec<SyncPtr<Packed>>,
-) -> Option<RowMask> {
-    let since = slice.last_run_tick;
-    if !unsafe { collect_tick_columns(page, table_changed, since, false, changed_ptrs) }
-        || !unsafe { collect_tick_columns(page, table_added, since, true, added_ptrs) }
-    {
-        return None;
+    slice: NodeSlice<'_>,
+    node_tick: u64,
+    ctx: SystemContext,
+    pool: Option<&WorkerPool>,
+    time_slot: &AtomicU64,
+) {
+    let t0 = std::time::Instant::now();
+    unsafe {
+        execute_node_disjoint(storage, slice, node_tick, ctx, pool);
     }
-
-    let len = page.ids.len();
-    let mut mask = if let Some(d) = slice.domain {
-        *page.active.get(d)
-    } else {
-        RowMask::all()
-    };
-    mask.truncate(len);
-
-    for &ptr in changed_ptrs.iter() {
-        let ticks = unsafe { &(*ptr.0).ticks };
-        retain_rows(&mut mask, len, |row| ticks[row].changed > since);
-    }
-    for &ptr in added_ptrs.iter() {
-        let ticks = unsafe { &(*ptr.0).ticks };
-        retain_rows(&mut mask, len, |row| ticks[row].added > since);
-    }
-    for &ty in &slice.sparse.with {
-        let &set = storage.sparse.get(&ty)?;
-        retain_rows(&mut mask, len, |row| set.contains_erased(page.ids[row]));
-    }
-    for &ty in &slice.sparse.without {
-        if let Some(&set) = storage.sparse.get(&ty) {
-            retain_rows(&mut mask, len, |row| !set.contains_erased(page.ids[row]));
-        }
-    }
-    for &ty in &slice.sparse.changed {
-        let &set = storage.sparse.get(&ty)?;
-        retain_rows(&mut mask, len, |row| {
-            set.ticks_of_erased(page.ids[row])
-                .is_some_and(|t| t.changed > since)
-        });
-    }
-    for &ty in &slice.sparse.added {
-        let &set = storage.sparse.get(&ty)?;
-        retain_rows(&mut mask, len, |row| {
-            set.ticks_of_erased(page.ids[row])
-                .is_some_and(|t| t.added > since)
-        });
-    }
-    mask.any().then_some(mask)
-}
-
-/// Collect matching `PageView`s and bind read-only resources/sparse sets for `slice`.
-unsafe fn build_page_views<'a>(
-    storage: &'a RegionStorage<'_>,
-    slice: &NodeSlice<'_>,
-    tick: u64,
-) -> Vec<PageView<'a>> {
-    let mut batches: Vec<PageView<'a>> = Vec::new();
-    let access = slice.access;
-
-    if access.is_singleton_only() {
-        batches.push(PageView {
-            last_run_tick: slice.last_run_tick,
-            ..Default::default()
-        });
-    } else {
-        let since = slice.last_run_tick;
-        // O(1) whole-system early-out if any required sparse filter set is missing or untouched.
-        let sparse_global_ok = slice
-            .sparse
-            .with
-            .iter()
-            .all(|ty| storage.sparse.get(ty).is_some_and(|s| s.len_erased() > 0))
-            && slice.sparse.changed.iter().all(|ty| {
-                storage
-                    .sparse
-                    .get(ty)
-                    .is_some_and(|s| s.last_tick_erased() > since)
-            })
-            && slice.sparse.added.iter().all(|ty| {
-                storage
-                    .sparse
-                    .get(ty)
-                    .is_some_and(|s| s.last_added_tick_erased() > since)
-            });
-
-        let table_changed: Vec<TypeId> = access
-            .changed
-            .iter()
-            .copied()
-            .filter(|ty| !slice.sparse.changed.contains(ty))
-            .collect();
-        let table_added: Vec<TypeId> = access
-            .added
-            .iter()
-            .copied()
-            .filter(|ty| !slice.sparse.added.contains(ty))
-            .collect();
-        let needs_row_filter =
-            !table_changed.is_empty() || !table_added.is_empty() || !slice.sparse.is_empty();
-
-        if sparse_global_ok {
-            let mut changed_ptrs = Vec::with_capacity(table_changed.len());
-            let mut added_ptrs = Vec::with_capacity(table_added.len());
-            for page in &storage.pages {
-                if slice.tables.binary_search(&page.arch_idx).is_err() {
-                    continue;
-                }
-                if let Some(d) = slice.domain
-                    && !page.active.get(d).any()
-                {
-                    continue;
-                }
-                let filter_mask = if needs_row_filter {
-                    let Some(mask) = (unsafe {
-                        build_page_filter_mask(
-                            storage,
-                            page,
-                            slice,
-                            &table_changed,
-                            &table_added,
-                            &mut changed_ptrs,
-                            &mut added_ptrs,
-                        )
-                    }) else {
-                        continue;
-                    };
-                    Some(mask)
-                } else {
-                    None
-                };
-
-                let mut view = PageView {
-                    ids: page.ids,
-                    active: slice.domain.map(|d| page.active.get(d)),
-                    filter_mask,
-                    contention: Some(page.contention),
-                    fragments: Some(page.fragments),
-                    last_run_tick: slice.last_run_tick,
-                    ..Default::default()
-                };
-                for &(ty, ptr) in &page.cols {
-                    if access.writes.contains(&ty) {
-                        let col: &'a mut Packed = unsafe { &mut *ptr.0 };
-                        if let Some(ref fm) = filter_mask {
-                            col.write_active(tick, fm);
-                        } else if let Some(domain) = slice.domain {
-                            col.write_active(tick, page.active.get(domain));
-                        } else {
-                            col.write_all(tick);
-                        }
-                        view.ticks.push((ty, col.ticks.as_slice()));
-                        view.writes.push((ty, &mut *col.data));
-                    } else if access.reads.contains(&ty) {
-                        let col: &'a Packed = unsafe { &*ptr.0 };
-                        view.ticks.push((ty, col.ticks.as_slice()));
-                        view.reads.push((ty, &*col.data));
-                    }
-                }
-                batches.push(view);
-            }
-        }
-    }
-
-    // Bind read-only singleton resources and sparse storages across all matching batches.
-    // Mutable singleton resources (`res_writes`) cannot be aliased across multiple batches
-    // simultaneously, so they are bound per batch during serial execution.
-    for &ty in &access.res_writes {
-        if let Some(&ptr) = storage.resources.get(&ty) {
-            let slot: &mut ResourceSlot = unsafe { &mut *ptr.0 };
-            slot.ticks.changed = tick;
-        }
-    }
-    for &ty in &access.res_reads {
-        if let Some(&ptr) = storage.resources.get(&ty) {
-            let slot: &'a ResourceSlot = unsafe { &*ptr.0 };
-            for batch in &mut batches {
-                batch.res_reads.push((ty, &*slot.value));
-            }
-        }
-    }
-    for &ty in access
-        .sparse_reads
-        .iter()
-        .chain(&slice.sparse.changed)
-        .chain(&slice.sparse.added)
-    {
-        if let Some(&s) = storage.sparse.get(&ty) {
-            for batch in &mut batches {
-                if !batch.sparse_reads.iter().any(|&(k, _)| k == ty) {
-                    batch.sparse_reads.push((ty, s));
-                }
-            }
-        }
-    }
-    batches
+    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+    time_slot.store(u64::from(ms.to_bits()), Ordering::Relaxed);
 }
 
 #[inline]
@@ -653,7 +437,7 @@ unsafe fn execute_node_disjoint(
     ctx: SystemContext,
     pool: Option<&WorkerPool>,
 ) {
-    let batches = unsafe { build_page_views(storage, &slice, tick) };
+    let batches = unsafe { views::build_page_views(storage, &slice, tick) };
     let count = batches.len();
     let total_rows: usize = batches.iter().map(|b| b.ids.len()).sum();
     let kernel = slice.kernel;

@@ -241,6 +241,12 @@ fn reused_scratch_matches_fresh_chunk_evaluation_across_heterogeneous_tiers() {
     let shore = |_: f32, _: f32| 25.0;
     let exclude = |_: f32, _: f32| false;
 
+    let samplers = SurfaceSamplers {
+        height,
+        normal,
+        shore_dist: shore,
+        exclude,
+    };
     let mut sched = HiGenScheduler::new(config.clone());
     let deltas = sched.tick(
         DVec3::new(16.0, 0.0, 16.0),
@@ -268,10 +274,7 @@ fn reused_scratch_matches_fresh_chunk_evaluation_across_heterogeneous_tiers() {
             },
             &tier.rules,
             tier.options,
-            height,
-            normal,
-            shore,
-            exclude,
+            &samplers,
         );
         assert_eq!(batch.placements.len(), expected.len());
         total_placements += expected.len();

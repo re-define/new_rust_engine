@@ -18,73 +18,43 @@ use std::{
     sync::Arc,
 };
 
-/// Typed lifecycle trigger event fired to observers registered via `world.observe::<OnAdd<T>>(...)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OnAdd<T: Component> {
-    pub entity: EntityId,
-    pub tick: u64,
-    _marker: PhantomData<fn() -> T>,
-}
-impl<T: Component> OnAdd<T> {
-    pub fn new(entity: EntityId, tick: u64) -> Self {
-        Self {
-            entity,
-            tick,
-            _marker: PhantomData,
+macro_rules! lifecycle_event {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct $name<T: Component> {
+            pub entity: EntityId,
+            pub tick: u64,
+            _marker: PhantomData<fn() -> T>,
         }
-    }
+        impl<T: Component> $name<T> {
+            pub fn new(entity: EntityId, tick: u64) -> Self {
+                Self {
+                    entity,
+                    tick,
+                    _marker: PhantomData,
+                }
+            }
+        }
+    };
 }
 
-/// Typed lifecycle trigger event fired to observers registered via `world.observe::<OnInsert<T>>(...)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OnInsert<T: Component> {
-    pub entity: EntityId,
-    pub tick: u64,
-    _marker: PhantomData<fn() -> T>,
-}
-impl<T: Component> OnInsert<T> {
-    pub fn new(entity: EntityId, tick: u64) -> Self {
-        Self {
-            entity,
-            tick,
-            _marker: PhantomData,
-        }
-    }
-}
-
-/// Typed lifecycle trigger event fired to observers registered via `world.observe::<OnReplace<T>>(...)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OnReplace<T: Component> {
-    pub entity: EntityId,
-    pub tick: u64,
-    _marker: PhantomData<fn() -> T>,
-}
-impl<T: Component> OnReplace<T> {
-    pub fn new(entity: EntityId, tick: u64) -> Self {
-        Self {
-            entity,
-            tick,
-            _marker: PhantomData,
-        }
-    }
-}
-
-/// Typed lifecycle trigger event fired to observers registered via `world.observe::<OnRemove<T>>(...)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OnRemove<T: Component> {
-    pub entity: EntityId,
-    pub tick: u64,
-    _marker: PhantomData<fn() -> T>,
-}
-impl<T: Component> OnRemove<T> {
-    pub fn new(entity: EntityId, tick: u64) -> Self {
-        Self {
-            entity,
-            tick,
-            _marker: PhantomData,
-        }
-    }
-}
+lifecycle_event!(
+    OnAdd,
+    "Typed lifecycle trigger event fired to observers registered via `world.observe::<OnAdd<T>>(...)`."
+);
+lifecycle_event!(
+    OnInsert,
+    "Typed lifecycle trigger event fired to observers registered via `world.observe::<OnInsert<T>>(...)`."
+);
+lifecycle_event!(
+    OnReplace,
+    "Typed lifecycle trigger event fired to observers registered via `world.observe::<OnReplace<T>>(...)`."
+);
+lifecycle_event!(
+    OnRemove,
+    "Typed lifecycle trigger event fired to observers registered via `world.observe::<OnRemove<T>>(...)`."
+);
 
 /// Independent per-consumer read cursor into `World`'s `Messages<M>` channel.
 #[derive(Debug)]

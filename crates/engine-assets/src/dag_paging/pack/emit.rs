@@ -230,6 +230,76 @@ fn serialize_page_payload(
     payload
 }
 
+struct PageFixupAcc<'a> {
+    fixup: FixupChunk,
+    page_dep_set: BTreeSet<u32>,
+    page_dependencies: &'a mut Vec<u32>,
+}
+
+impl<'a> PageFixupAcc<'a> {
+    fn new(page_dependencies: &'a mut Vec<u32>) -> Self {
+        Self {
+            fixup: FixupChunk::default(),
+            page_dep_set: BTreeSet::new(),
+            page_dependencies,
+        }
+    }
+
+    fn record_group(
+        &mut self,
+        g_idx: u32,
+        p_u32: u32,
+        first_local: u32,
+        cluster_cnt: u32,
+        parents: &[(u32, u32, u32)],
+    ) {
+        let first_part = self.fixup.part_fixups.len() as u32;
+        self.fixup.part_fixups.push(PartFixup {
+            group_idx: g_idx,
+            page_idx: p_u32,
+            first_local_cluster: first_local,
+            cluster_count: cluster_cnt,
+        });
+
+        let first_parent = self.fixup.parent_fixups.len() as u32;
+        let mut grp_dep_set: BTreeSet<u32> = BTreeSet::new();
+        for &(pg, pp, pl) in parents {
+            if pp < p_u32 {
+                grp_dep_set.insert(pp);
+                self.page_dep_set.insert(pp);
+                self.fixup.parent_fixups.push(ParentFixup {
+                    parent_group_idx: pg,
+                    parent_page_idx: pp,
+                    parent_local_cluster: pl,
+                    child_page_idx: p_u32,
+                });
+            }
+        }
+        let num_parents = self.fixup.parent_fixups.len() as u32 - first_parent;
+
+        let grp_dep_start = self.page_dependencies.len() as u32;
+        let grp_dep_count = grp_dep_set.len() as u32;
+        self.page_dependencies.extend(grp_dep_set);
+        self.fixup.group_fixups.push(GroupFixup {
+            group_idx: g_idx,
+            first_part,
+            num_parts: 1,
+            first_parent,
+            num_parents,
+            dep_start: grp_dep_start,
+            dep_count: grp_dep_count,
+            flags: 0,
+        });
+    }
+
+    fn finish(self) -> (FixupChunk, u32, u16) {
+        let deps_start = self.page_dependencies.len() as u32;
+        let deps_count = self.page_dep_set.len() as u16;
+        self.page_dependencies.extend(self.page_dep_set);
+        (self.fixup, deps_start, deps_count)
+    }
+}
+
 pub(super) fn emit_page(
     inputs: &PageEmitInputs<'_>,
     p_u32: u32,
@@ -250,8 +320,7 @@ pub(super) fn emit_page(
 
     let page_tri_cids = super::triangle_cluster_ids(dag, glist.iter().copied());
     let mut tri_cursor = 0usize;
-    let mut fixup = FixupChunk::default();
-    let mut page_dep_set: BTreeSet<u32> = BTreeSet::new();
+    let mut fixups = PageFixupAcc::new(page_dependencies);
 
     for &g_idx in glist {
         let g = dag.groups[g_idx];
@@ -313,54 +382,17 @@ pub(super) fn emit_page(
         }
 
         let cluster_cnt = buf.meshlets.len() as u32 - first_local;
-        let first_part = fixup.part_fixups.len() as u32;
-        fixup.part_fixups.push(PartFixup {
-            group_idx: g_idx as u32,
-            page_idx: p_u32,
-            first_local_cluster: first_local,
-            cluster_count: cluster_cnt,
-        });
-
-        let first_parent = fixup.parent_fixups.len() as u32;
-        let mut grp_dep_set: BTreeSet<u32> = BTreeSet::new();
-        for &(pg, pp, pl) in &inputs.group_parents[g_idx] {
-            if pp < p_u32 {
-                grp_dep_set.insert(pp);
-                page_dep_set.insert(pp);
-                fixup.parent_fixups.push(ParentFixup {
-                    parent_group_idx: pg,
-                    parent_page_idx: pp,
-                    parent_local_cluster: pl,
-                    child_page_idx: p_u32,
-                });
-            }
-        }
-        let num_parents = fixup.parent_fixups.len() as u32 - first_parent;
-
-        let grp_dep_start = page_dependencies.len() as u32;
-        let grp_dep_count = grp_dep_set.len() as u32;
-        for dp in grp_dep_set {
-            page_dependencies.push(dp);
-        }
-        fixup.group_fixups.push(GroupFixup {
-            group_idx: g_idx as u32,
-            first_part,
-            num_parts: 1,
-            first_parent,
-            num_parents,
-            dep_start: grp_dep_start,
-            dep_count: grp_dep_count,
-            flags: 0,
-        });
+        fixups.record_group(
+            g_idx as u32,
+            p_u32,
+            first_local,
+            cluster_cnt,
+            &inputs.group_parents[g_idx],
+        );
     }
 
     let payload = serialize_page_payload(&buf, p_u32, is_root, inputs.has_skin, max_bytes);
-
-    let deps_start = page_dependencies.len() as u32;
-    let deps_count = page_dep_set.len() as u16;
-    for dp in page_dep_set {
-        page_dependencies.push(dp);
-    }
+    let (fixup, deps_start, deps_count) = fixups.finish();
 
     let fixup_bytes = fixup.to_bytes();
     let mut digest = crc32fast::Hasher::new();

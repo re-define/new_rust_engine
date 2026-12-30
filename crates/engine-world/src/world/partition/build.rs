@@ -147,18 +147,8 @@ impl Build {
     pub fn publish(mut self, w: &mut World) {
         let coord = self.change.coord;
         let desired = self.change.desired;
-        w.retire_blocks(coord, Retire::Authored);
         let fast_geo = self.fast_geo.take();
-        let slot = {
-            let (_, chunk) = w.spatial.set_residency(coord, desired);
-            chunk.staged_fast_geo = fast_geo.clone();
-            chunk.slot_id
-        };
-        if desired == ChunkResidency::Activated
-            && let Some(page) = fast_geo
-        {
-            w.mount_fast_geo_page(page);
-        }
+        let slot = w.begin_cell_publish(coord, desired, fast_geo);
         let arena = &mut w.spatial.arena;
         if let Some(extra) = self.extra {
             for source in self.extra_blocks {

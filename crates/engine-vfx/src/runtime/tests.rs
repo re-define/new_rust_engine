@@ -1,5 +1,5 @@
 use super::*;
-use crate::asset::{EmitterSpawn, SimSpace, SimTarget};
+use crate::asset::{EmitterSpawn, LightRendererSpec, SimSpace, SimTarget};
 
 fn test_burst_and_light_system() -> VfxSystemAsset {
     VfxSystemAsset::new("TestBurstAndLight", 1.2)

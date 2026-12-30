@@ -31,7 +31,7 @@ fn encode(ev: &Event, tid: usize, epoch: u64) -> Value {
     for &(key, value) in &ev.fields {
         args[key] = value.into();
     }
-    if ev.gpu {
+    if ev.gpu && !ev.calibrated {
         args["queue_offset_ns"] = ev.start.into();
     }
     let mut value = json!({"name":ev.name,"cat":ev.category,"pid":if ev.gpu {2}else{1},
@@ -58,6 +58,7 @@ impl Trace {
             .map(|s| s.lanes.lock().unwrap().clone())
             .unwrap_or_default();
         let mut gpu: BTreeMap<(u64, &'static str), Vec<Event>> = BTreeMap::new();
+        let mut all_gpu_calibrated = true;
         let mut epoch = 0;
         write!(output, "{{\"traceEvents\":[")?;
         {
@@ -81,6 +82,7 @@ impl Trace {
                 for e in events {
                     if e.gpu {
                         stats.gpu_passes += 1;
+                        all_gpu_calibrated &= e.calibrated;
                         gpu.entry((e.frame, e.category)).or_default().push(e);
                     } else {
                         epoch = epoch.max(e.start.saturating_add(e.duration.unwrap_or(0)));
@@ -89,11 +91,12 @@ impl Trace {
                 }
             }
             if !gpu.is_empty() {
-                emit(metadata(
-                    2,
-                    0,
-                    "GPU queue intervals (independent origins, packed after CPU)",
-                ))?;
+                let proc_name = if all_gpu_calibrated {
+                    "GPU Queues (calibrated to Engine CPU clock)"
+                } else {
+                    "GPU queue intervals (independent origins, packed after CPU)"
+                };
+                emit(metadata(2, 0, proc_name))?;
                 let mut ids = BTreeMap::new();
                 for ((_, queue), mut events) in gpu {
                     let next_tid = ids.len() + 1;
@@ -104,22 +107,33 @@ impl Trace {
                             *entry.insert(next_tid)
                         }
                     };
-                    let base = epoch.saturating_add(100_000);
+                    let base = if all_gpu_calibrated {
+                        0
+                    } else {
+                        epoch.saturating_add(100_000)
+                    };
                     events.sort_by_key(|e| e.start);
                     for e in events {
                         emit(encode(&e, tid, base))?;
-                        epoch = epoch.max(
-                            base.saturating_add(e.start)
-                                .saturating_add(e.duration.unwrap_or(0)),
-                        );
+                        if !all_gpu_calibrated {
+                            epoch = epoch.max(
+                                base.saturating_add(e.start)
+                                    .saturating_add(e.duration.unwrap_or(0)),
+                            );
+                        }
                     }
                 }
             }
         }
         stats.dropped = session.map_or(0, |s| s.dropped.swap(0, Ordering::Relaxed));
+        let gpu_clock = if stats.gpu_passes > 0 && all_gpu_calibrated {
+            "calibrated"
+        } else {
+            "frame_queue_relative"
+        };
         let meta = json!({"session":session.map(|s|s.id),"first_frame":session.map(|s|s.first),
             "stride":session.map(|s|s.stride),"events":stats.events,"dropped":stats.dropped,
-            "gpu_passes":stats.gpu_passes,"gpu_clock":"frame_queue_relative"});
+            "gpu_passes":stats.gpu_passes,"gpu_clock":gpu_clock});
         write!(output, "],\"metadata\":{meta}}}")?;
         output.flush()?;
         Ok(stats)
@@ -189,6 +203,26 @@ mod tests {
         assert!(event("copy")["ts"].as_f64() > event("draw")["ts"].as_f64());
         assert_eq!(t.export(Vec::new())?, TraceSummary::default());
         assert_eq!(other.export(Vec::new())?.events, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn calibrated_gpu_passes_preserve_cpu_aligned_timestamps() -> anyhow::Result<()> {
+        let t = Trace::capture(1, 1, 16);
+        t.frame(1)
+            .gpu_pass_calibrated("GPU Graphics", "draw".into(), 25_000, 4_000, &[]);
+        t.frame(1)
+            .gpu_pass_calibrated("GPU Compute", "cull".into(), 20_000, 3_000, &[]);
+        let mut bytes = Vec::new();
+        let stats = t.export(&mut bytes)?;
+        assert_eq!(stats.gpu_passes, 2);
+        let data: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(data["metadata"]["gpu_clock"], "calibrated");
+        let rows = data["traceEvents"].as_array().unwrap();
+        let find = |name: &str| rows.iter().find(|e| e["name"] == name).unwrap();
+        assert_eq!(find("cull")["ts"], 20.0);
+        assert_eq!(find("draw")["ts"], 25.0);
+        assert!(find("draw")["args"].get("queue_offset_ns").is_none());
         Ok(())
     }
 }

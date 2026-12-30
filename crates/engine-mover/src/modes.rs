@@ -1,5 +1,11 @@
 use crate::mover::{MoverInputCmd, MoverSyncState, ProposedMove};
+use glam::Vec3;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+#[inline]
+pub(crate) fn horizontal_intent(input: &MoverInputCmd) -> Vec3 {
+    input.move_intent.with_y(0.0).clamp_length_max(1.0)
+}
 
 /// Open movement mode identifier supporting built-in locomotion presets (`0..1024`)
 /// and arbitrary game/plugin custom modes (`>= 1024`, e.g. Swimming, Flying, Climbing, Driving).
@@ -123,6 +129,18 @@ impl Default for WalkingMode {
     }
 }
 
+impl WalkingMode {
+    #[inline]
+    pub(crate) fn target_speed(&self, sprint_down: bool, speed_scale: f32) -> f32 {
+        let base = if sprint_down {
+            self.sprint_speed
+        } else {
+            self.walk_speed
+        };
+        base * speed_scale
+    }
+}
+
 impl MovementMode for WalkingMode {
     fn generate_move(
         &self,
@@ -130,17 +148,12 @@ impl MovementMode for WalkingMode {
         state: &MoverSyncState,
         ctx: MoveContext,
     ) -> ProposedMove {
-        let max_spd = if input.sprint_down {
-            self.sprint_speed
-        } else {
-            self.walk_speed
-        } * ctx.speed_scale;
-        let intent = input.move_intent.with_y(0.).clamp_length_max(1.0);
-        let desired = intent * max_spd;
+        let desired =
+            horizontal_intent(input) * self.target_speed(input.sprint_down, ctx.speed_scale);
         let cur_h = state.velocity.with_y(0.);
         let blended = cur_h.lerp(desired, (self.accel * ctx.dt).min(1.0));
         ProposedMove {
-            linear_velocity: blended.with_y(0.),
+            linear_velocity: blended,
             delta_yaw: 0.0,
         }
     }
@@ -182,7 +195,7 @@ impl MovementMode for FallingMode {
         ctx: MoveContext,
     ) -> ProposedMove {
         let mut vel = state.velocity;
-        let intent = input.move_intent.with_y(0.).clamp_length_max(1.);
+        let intent = horizontal_intent(input);
         if intent.length_squared() > 1e-6 {
             let target = intent
                 * if input.sprint_down {
@@ -280,7 +293,7 @@ impl MovementMode for SlidingMode {
         let mut velocity = if state.mode_time < self.duration_s {
             motion.normalize_or_zero() * (motion.length() - self.drag * ctx.dt).max(0.)
         } else {
-            let intent = input.move_intent.with_y(0.).clamp_length_max(1.);
+            let intent = horizontal_intent(input);
             motion.lerp(intent * self.crawl_speed, (18. * ctx.dt).min(1.))
         };
         if !state.grounded {

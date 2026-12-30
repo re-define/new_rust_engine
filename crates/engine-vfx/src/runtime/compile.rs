@@ -1,9 +1,11 @@
-//! Low-level GPU emitter/spawn-batch encoding and world-offset helpers for VfxWorld.
+//! Low-level GPU emitter, spawn-batch, and dynamic-light encoding helpers for VfxWorld.
 
+use super::types::EmitterTickContext;
 use crate::asset::{
-    InitialVelocity, ShapeLocation, SimSpace, SimTarget, SpriteRendererSpec, VfxEmitterAsset,
+    InitialVelocity, LightRendererSpec, ShapeLocation, SimSpace, SimTarget, SpriteRendererSpec,
+    VfxEmitterAsset,
 };
-use crate::gpu_types::{GpuVfxEmitterDesc, GpuVfxSpawnBatch};
+use crate::gpu_types::{GpuVfxEmitterDesc, GpuVfxSpawnBatch, VfxDynamicLight};
 use glam::{DVec3, Quat, Vec3};
 
 #[inline]
@@ -15,37 +17,35 @@ pub(super) fn encode_emitter(
     em: &VfxEmitterAsset,
     sprite_spec: SpriteRendererSpec,
     emitter_slot: u16,
-    inst_rot: Quat,
-    inst_scale: f32,
     world_origin: DVec3,
-    camera_world_pos: DVec3,
+    ctx: &EmitterTickContext,
 ) -> GpuVfxEmitterDesc {
-    let rel_origin = (world_origin - camera_world_pos).as_vec3();
+    let rel_origin = (world_origin - ctx.camera_world_pos).as_vec3();
     let is_local = em.sim_space == SimSpace::Local;
     let is_stateless = em.sim_target == SimTarget::Stateless;
     let vortex_axis = if is_local {
         em.forces.vortex_axis.normalize_or_zero()
     } else {
-        (inst_rot * em.forces.vortex_axis).normalize_or_zero()
+        (ctx.rotation * em.forces.vortex_axis).normalize_or_zero()
     };
     let rel_attractor = if is_local {
-        em.forces.attractor_offset * inst_scale
+        em.forces.attractor_offset * ctx.scale
     } else {
         let world_attractor = world_offset(
             world_origin,
-            inst_rot,
+            ctx.rotation,
             em.forces.attractor_offset,
-            inst_scale,
+            ctx.scale,
         );
-        (world_attractor - camera_world_pos).as_vec3()
+        (world_attractor - ctx.camera_world_pos).as_vec3()
     };
     let flags_w = u32::from(em.forces.ground_bounce_y.is_some())
         | (u32::from(is_local) << 1)
         | (u32::from(is_stateless) << 2);
 
     GpuVfxEmitterDesc {
-        origin_scale: [rel_origin.x, rel_origin.y, rel_origin.z, inst_scale],
-        rotation: inst_rot.to_array(),
+        origin_scale: [rel_origin.x, rel_origin.y, rel_origin.z, ctx.scale],
+        rotation: ctx.rotation.to_array(),
         gravity_drag: [
             em.forces.gravity.x,
             em.forces.gravity.y,
@@ -58,7 +58,7 @@ pub(super) fn encode_emitter(
             em.forces.curl_speed,
             em.forces
                 .ground_bounce_y
-                .map_or(-10000.0, |gy| gy - camera_world_pos.y as f32),
+                .map_or(-10000.0, |gy| gy - ctx.camera_world_pos.y as f32),
         ],
         vortex_axis_strength: [
             vortex_axis.x,
@@ -98,18 +98,17 @@ pub(super) fn encode_emitter(
 }
 
 pub(super) fn encode_spawn_batch(
-    emitter_idx: u32,
+    emitter_slot: u16,
     count: u32,
     em: &VfxEmitterAsset,
-    rot: Quat,
-    scale: f32,
-    tint: [f32; 3],
     seed: u32,
+    ctx: &EmitterTickContext,
 ) -> GpuVfxSpawnBatch {
+    let scale = ctx.scale;
     let rot_for_space = if em.sim_space == SimSpace::Local {
         Quat::IDENTITY
     } else {
-        rot
+        ctx.rotation
     };
     let (shape_kind, shape_a, shape_b) = match em.shape {
         ShapeLocation::Point => (0u32, [0.0; 4], [0.0; 4]),
@@ -190,7 +189,7 @@ pub(super) fn encode_spawn_batch(
     };
 
     GpuVfxSpawnBatch {
-        header: [emitter_idx, count, shape_kind, vel_kind],
+        header: [u32::from(emitter_slot), count, shape_kind, vel_kind],
         shape_a,
         shape_b,
         vel_dir_spread,
@@ -206,6 +205,41 @@ pub(super) fn encode_spawn_batch(
             em.rotation_speed_range[0],
             em.rotation_speed_range[1],
         ],
-        tint_seed: [tint[0], tint[1], tint[2], f32::from_bits(seed)],
+        tint_seed: [
+            ctx.color_tint[0],
+            ctx.color_tint[1],
+            ctx.color_tint[2],
+            f32::from_bits(seed),
+        ],
+    }
+}
+
+pub(super) fn encode_dynamic_light(
+    light_spec: LightRendererSpec,
+    world_origin: DVec3,
+    ctx: &EmitterTickContext,
+) -> Option<VfxDynamicLight> {
+    let mult = light_spec.intensity_curve.sample(ctx.norm_age);
+    let intensity = light_spec.peak_intensity * mult * ctx.scale;
+    if intensity > 0.25 {
+        let lpos = world_offset(
+            world_origin,
+            ctx.rotation,
+            light_spec.local_offset,
+            ctx.scale,
+        );
+        Some(VfxDynamicLight {
+            position: lpos.to_array(),
+            color: [
+                light_spec.color[0] * ctx.color_tint[0],
+                light_spec.color[1] * ctx.color_tint[1],
+                light_spec.color[2] * ctx.color_tint[2],
+            ],
+            intensity,
+            range: light_spec.range * ctx.scale,
+            radius: light_spec.radius * ctx.scale,
+        })
+    } else {
+        None
     }
 }

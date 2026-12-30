@@ -29,10 +29,7 @@ impl VfxWorld {
         push_ribbon_sample_into(
             &mut self.ribbons,
             trail_id,
-            base,
-            tip,
-            color_hdr,
-            max_age_s,
+            RibbonSample::new(base, tip, color_hdr, max_age_s),
             RibbonTrailParams::with_defaults(style, noise_erosion, core_boost),
         );
     }
@@ -62,10 +59,7 @@ impl VfxWorld {
                     push_ribbon_sample_into(
                         ribbons,
                         r.trail_id,
-                        base,
-                        tip,
-                        r.color_hdr,
-                        r.max_age_s,
+                        RibbonSample::new(base, tip, r.color_hdr, r.max_age_s),
                         RibbonTrailParams::with_defaults(r.style, r.noise_erosion, r.core_boost),
                     );
                 }
@@ -142,10 +136,7 @@ impl VfxWorld {
 pub(super) fn push_ribbon_sample_into(
     ribbons: &mut HashMap<u64, RibbonTrail>,
     trail_id: u64,
-    base: DVec3,
-    tip: DVec3,
-    color_hdr: [f32; 4],
-    max_age_s: f32,
+    sample: RibbonSample,
     params: RibbonTrailParams,
 ) {
     let trail = ribbons.entry(trail_id).or_insert_with(|| RibbonTrail {
@@ -156,18 +147,12 @@ pub(super) fn push_ribbon_sample_into(
     // Skip stationary/micro-jitter blade samples (matches UE6 Niagara Ribbon MinSegmentLength)
     // so held weapons never pile up static bright blocks.
     if let Some(front) = trail.samples.front()
-        && front.tip.distance_squared(tip) < 0.0025
-        && front.base.distance_squared(base) < 0.0025
+        && front.tip.distance_squared(sample.tip) < 0.0025
+        && front.base.distance_squared(sample.base) < 0.0025
     {
         return;
     }
-    trail.samples.push_front(RibbonSample {
-        base,
-        tip,
-        age_s: 0.0,
-        max_age_s: max_age_s.max(0.05),
-        color_hdr,
-    });
+    trail.samples.push_front(sample);
     while trail.samples.len() > 48 {
         trail.samples.pop_back();
     }
@@ -241,13 +226,10 @@ fn emit_lightning_arcs(
     packet: &mut VfxFramePacket,
 ) {
     // Age & emit camera-facing quads for crackling jagged lightning arcs.
-    let mut li = 0;
-    while li < arcs.len() {
-        let arc = &mut arcs[li];
+    arcs.retain_mut(|arc| {
         arc.age_s += dt;
         if arc.age_s >= arc.lifetime_s {
-            arcs.swap_remove(li);
-            continue;
+            return false;
         }
         let life_t = (arc.age_s / arc.lifetime_s).clamp(0.0, 1.0);
         let fade = (1.0 - life_t) * (1.0 - life_t);
@@ -290,8 +272,8 @@ fn emit_lightning_arcs(
                 ],
             });
         }
-        li += 1;
-    }
+        true
+    });
 }
 
 #[inline]

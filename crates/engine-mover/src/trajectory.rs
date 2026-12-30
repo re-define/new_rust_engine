@@ -2,8 +2,8 @@
 //! `TrajectoryPrediction` (with optional wall deflection), and `TrajectoryAnalysis`
 //! (`is_stopping`, `is_pivoting`, `projected_stop_offset`).
 
-use crate::modes::MoveContext;
-use crate::mover::{MoverComponent, MoverInputCmd};
+use crate::modes::{MoveContext, horizontal_intent};
+use crate::mover::{MoverComponent, MoverInputCmd, WALKABLE_FLOOR_NORMAL_Y, slerp_yaw_toward};
 use engine_core::motion::{TrajectoryAnalysis, TrajectoryPoint, TrajectoryPrediction};
 use engine_core::time::FIXED_DT;
 use engine_physics::PhysicsSceneQuery;
@@ -12,7 +12,8 @@ use glam::{DVec3, Quat, Vec3};
 /// 2.0 seconds of 60 Hz fixed-step history (`120 × 1/60 s = 2.0 s`).
 pub const TRAJECTORY_HISTORY_CAPACITY: usize = 120;
 const PAST_SAMPLE_OFFSETS_S: [f32; 3] = [-0.6, -0.4, -0.2];
-const FUTURE_SAMPLE_STEPS: [usize; 3] = [12, 24, 36]; // +0.2 s, +0.4 s, +0.6 s at 60 Hz
+const FUTURE_ROLLOUT_STEPS: usize = 36; // 0.6 s at 60 Hz
+const FUTURE_SAMPLE_STEPS: [usize; 3] = [12, 24, FUTURE_ROLLOUT_STEPS]; // +0.2 s, +0.4 s, +0.6 s
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TrajectorySample {
@@ -185,9 +186,9 @@ impl MoverComponent {
             self.capsule_radius * 0.85,
             horiz_delta * 4.0,
             Some(self.entity),
-        ) && hit.normal.y < crate::mover::WALKABLE_FLOOR_NORMAL_Y
+        ) && hit.normal.y < WALKABLE_FLOOR_NORMAL_Y
+            && let Some(wn) = hit.normal.with_y(0.0).try_normalize()
         {
-            let wn = hit.normal.with_y(0.).normalize_or_zero();
             let inward = velocity.dot(wn);
             if inward < 0.0 {
                 *velocity -= wn * inward;
@@ -208,12 +209,8 @@ impl MoverComponent {
         let inv_rot = self.state.orientation.inverse();
         let mode = self.active_mode_ref();
         let speed_scale = self.blackboard.speed_scale;
-        let base_target_speed = if input.sprint_down {
-            self.walking.sprint_speed
-        } else {
-            self.walking.walk_speed
-        } * speed_scale;
-        let desired_vel = input.move_intent.with_y(0.).clamp_length_max(1.0) * base_target_speed;
+        let base_target_speed = self.walking.target_speed(input.sprint_down, speed_scale);
+        let desired_vel = horizontal_intent(input) * base_target_speed;
         let desired_speed = desired_vel.length();
         let desired_facing = (desired_vel.length_squared() > 0.01).then(|| desired_vel.normalize());
 
@@ -237,7 +234,7 @@ impl MoverComponent {
         let mut stop_hit: Option<(f32, Vec3)> = None;
         let mut next_sample_slot = 0usize;
 
-        for step in 1..=36usize {
+        for step in 1..=FUTURE_ROLLOUT_STEPS {
             let mut proposed = mode.generate_move(input, &sim_state, move_ctx);
 
             if self.predict_wall_deflection
@@ -258,20 +255,20 @@ impl MoverComponent {
             sim_state.velocity = proposed.linear_velocity;
             sim_state.mode_time += FIXED_DT;
 
+            let sim_vel_h = sim_state.velocity.with_y(0.0);
             let dir = if has_look {
                 look_h
-            } else if sim_state.velocity.with_y(0.).length_squared() > 0.04 {
-                sim_state.velocity.with_y(0.)
+            } else if sim_vel_h.length_squared() > 0.04 {
+                sim_vel_h
             } else {
                 sim_rot * Vec3::Z
             };
             if dir.length_squared() > 1e-4 {
-                let target_q = Quat::from_rotation_y(dir.x.atan2(dir.z));
-                sim_rot = sim_rot.slerp(target_q, (FIXED_DT * 10.0).min(1.0));
+                sim_rot = slerp_yaw_toward(sim_rot, dir, FIXED_DT);
                 sim_state.orientation = sim_rot;
             }
 
-            if is_stopping && stop_hit.is_none() && sim_state.velocity.with_y(0.).length() <= 0.15 {
+            if is_stopping && stop_hit.is_none() && sim_vel_h.length() <= 0.15 {
                 stop_hit = Some((
                     step as f32 * FIXED_DT,
                     inv_rot * (sim_pos - self.state.position).as_vec3(),

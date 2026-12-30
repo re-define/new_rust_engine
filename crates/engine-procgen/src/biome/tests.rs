@@ -120,10 +120,12 @@ fn cross_layer_hash_exclusion_and_steepness_density_work() {
             cross_layer_exclusion: true,
             steepness_falloff: 0.25,
         },
-        |_, _| 10.0,
-        |_, _| Vec3::new(0.0, 0.85, 0.5268).normalize(),
-        |_, _| 50.0,
-        |_, _| false,
+        &SurfaceSamplers {
+            height: |_, _| 10.0,
+            normal: |_, _| Vec3::new(0.0, 0.85, 0.5268).normalize(),
+            shore_dist: |_, _| 50.0,
+            exclude: |_, _| false,
+        },
     );
     let trees: Vec<_> = out.iter().filter(|p| p.layer_id == 1).collect();
     let shrubs: Vec<_> = out.iter().filter(|p| p.layer_id == 2).collect();
@@ -172,10 +174,12 @@ fn cross_layer_exclusion_respects_later_radius_even_if_first_is_zero() {
                 cross_layer_exclusion,
                 steepness_falloff: 0.0,
             },
-            |_, _| 5.0,
-            |_, _| Vec3::Y,
-            |_, _| 10.0,
-            |_, _| false,
+            &SurfaceSamplers {
+                height: |_, _| 5.0,
+                normal: |_, _| Vec3::Y,
+                shore_dist: |_, _| 10.0,
+                exclude: |_, _| false,
+            },
         )
     };
     assert_eq!(evaluate(false).len(), 8);

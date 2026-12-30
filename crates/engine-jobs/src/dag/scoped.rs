@@ -90,30 +90,18 @@ impl RuntimeDag {
     }
 
     fn unlock_dependents(self: &Arc<Self>, shared: &Arc<PoolShared>, idx: usize) {
-        let mut first_unlocked: Option<JobBox> = None;
-        let mut extra_unlocked: Vec<JobBox> = Vec::new();
-        for &dep_idx in &self.nodes[idx].dependents {
+        let unlocked = self.nodes[idx].dependents.iter().filter_map(|&dep_idx| {
             if self.nodes[dep_idx]
                 .remaining_deps
                 .fetch_sub(1, Ordering::AcqRel)
                 == 1
-                && let Some(job) = self.make_node_job(shared, dep_idx)
             {
-                if let Some(first) = first_unlocked.take() {
-                    extra_unlocked.push(first);
-                    extra_unlocked.push(job);
-                } else if !extra_unlocked.is_empty() {
-                    extra_unlocked.push(job);
-                } else {
-                    first_unlocked = Some(job);
-                }
+                self.make_node_job(shared, dep_idx)
+            } else {
+                None
             }
-        }
-        if let Some(single) = first_unlocked {
-            shared.enqueue_local_or_global(single);
-        } else if !extra_unlocked.is_empty() {
-            shared.enqueue_batch_local_or_global(extra_unlocked);
-        }
+        });
+        shared.enqueue_batch_local_or_global(unlocked);
     }
 }
 

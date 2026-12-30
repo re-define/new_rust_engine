@@ -92,7 +92,7 @@ fn automatic_vault_uses_collision_not_a_world_marker() {
 }
 
 #[test]
-fn rejects_high_overhung_or_unsupported_obstacles_and_respects_jump() {
+fn rejects_invalid_obstacles_respects_jump_and_requires_animation_provider() {
     let high = ([0., 1., 4.], [4., 2., 0.45]);
     let deep = ([0., 0.43, 6.], [4., 0.86, 4.5]);
     let ceiling = ([0., 2., 4.], [4., 0.3, 1.8]);
@@ -133,6 +133,19 @@ fn rejects_high_overhung_or_unsupported_obstacles_and_respects_jump() {
     );
     assert_eq!(mover.events.jump, 1);
     assert!(!mover.events.vault_started);
+
+    // Without an animation provider, automatic displacement never triggers.
+    let mut m = walker();
+    let mut clock = EngineClock::default();
+    for _ in 0..120 {
+        m.simulate_frame(
+            &forward(),
+            Some(&scene.view()),
+            clock.advance(FrameInput::BENCHMARK).steps,
+        );
+        assert!(m.state.traversal.is_none());
+    }
+    assert!(m.state.position.z > 3.4 && m.state.position.z < 3.5);
 }
 
 #[test]
@@ -206,7 +219,7 @@ fn broad_platform_mantles_to_the_top_instead_of_vaulting_past_it() {
 }
 
 #[test]
-fn a_slide_gate_is_not_a_ledge_and_a_split_deck_is_one_surface() {
+fn traversal_probe_handles_slide_gates_split_decks_and_compound_rails() {
     let mover = walker();
     let scene = arena(&[GROUND, ([0., 1.28, 1.8], [3., 0.22, 1.6])]);
     assert!(mover.probe_traversal(Vec3::Z, &scene.view(), 1.2).is_none());
@@ -218,10 +231,7 @@ fn a_slide_gate_is_not_a_ledge_and_a_split_deck_is_one_surface() {
     let path = mover.probe_traversal(Vec3::Z, &tiled.view(), 1.2).unwrap();
     assert!(matches!(path.kind, TraversalKind::Mantle));
     assert_eq!(path.landing, EntityId::new(3, 1));
-}
 
-#[test]
-fn vaulted_rail_and_floor_may_share_one_collision_mesh() {
     let mut scene = QueryWorld::default();
     let mut input = PhysicsInputBuffer::default();
     let shape = ColliderShape::Compound {
@@ -363,20 +373,4 @@ fn an_obstruction_inserted_after_selection_cannot_be_warped_through() {
         assert!(m.state.position.z < 2.0);
     }
     assert!(m.state.traversal.is_none());
-}
-
-#[test]
-fn no_animation_provider_means_no_automatic_displacement() {
-    let scene = arena(&[GROUND, WALL]);
-    let mut m = walker();
-    let mut clock = EngineClock::default();
-    for _ in 0..120 {
-        m.simulate_frame(
-            &forward(),
-            Some(&scene.view()),
-            clock.advance(FrameInput::BENCHMARK).steps,
-        );
-        assert!(m.state.traversal.is_none());
-    }
-    assert!(m.state.position.z > 3.4 && m.state.position.z < 3.5);
 }

@@ -97,10 +97,11 @@ impl HudFrame {
         } else {
             ("I/O", data.pending_reads)
         };
-        let text = format!("{tag} {}", Count(value));
+        let mut text = StackStr::new();
+        write!(text, "{tag} {}", Count(value)).expect("compact HUD text fits in stack buffer");
         self.rect([2, 2], [62, 13], GRAPHITE);
         self.rect([2, 2], [1, 13], MINT);
-        self.text([7, 5], &text, 1, VALUE);
+        self.text([7, 5], text.as_str(), 1, VALUE);
     }
 }
 
@@ -109,7 +110,7 @@ struct Panel<'a> {
     frame: &'a mut HudFrame,
     scale: u32,
     y: u32,
-    value: String,
+    value: StackStr,
 }
 
 impl<'a> Panel<'a> {
@@ -121,7 +122,7 @@ impl<'a> Panel<'a> {
             frame,
             scale,
             y: 0,
-            value: String::with_capacity(24),
+            value: StackStr::new(),
         }
     }
 
@@ -218,16 +219,52 @@ impl<'a> Panel<'a> {
         self.frame
             .text(self.point(left, y), label, self.scale, color);
         self.value.clear();
-        self.value
-            .write_fmt(value)
-            .expect("writing a HUD value to a String");
-        if self.value.len() as u32 * 6 > right - left - (label.len() as u32 + 1) * 6 {
-            self.value.clear();
-            self.value.push_str("--");
+        let max_width = right - left - (label.len() as u32 + 1) * 6;
+        let text = match self.value.write_fmt(value) {
+            Ok(()) if self.value.len as u32 * 6 <= max_width => self.value.as_str(),
+            _ => "--",
+        };
+        let x = right + 1 - text.len() as u32 * 6;
+        let origin = self.point(x, y);
+        self.frame.text(origin, text, self.scale, VALUE);
+    }
+}
+
+const STACK_STR_CAP: usize = 32;
+const _: () = assert!(WIDTH <= STACK_STR_CAP as u32 * 6);
+
+/// Fixed-capacity UTF-8 scratch buffer for formatting HUD fields without heap allocation.
+struct StackStr {
+    bytes: [u8; STACK_STR_CAP],
+    len: usize,
+}
+
+impl StackStr {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; STACK_STR_CAP],
+            len: 0,
         }
-        let x = right + 1 - self.value.len() as u32 * 6;
-        self.frame
-            .text(self.point(x, y), &self.value, self.scale, VALUE);
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).expect("HUD scratch buffer is valid UTF-8")
+    }
+}
+
+impl fmt::Write for StackStr {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let next = self.len.checked_add(s.len()).ok_or(fmt::Error)?;
+        if next > self.bytes.len() {
+            return Err(fmt::Error);
+        }
+        self.bytes[self.len..next].copy_from_slice(s.as_bytes());
+        self.len = next;
+        Ok(())
     }
 }
 

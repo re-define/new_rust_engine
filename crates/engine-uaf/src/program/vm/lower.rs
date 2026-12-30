@@ -53,105 +53,8 @@ impl EvaluationVm {
                 self.pending.push(Work::Run(Task::Decorator(i)));
             }
             let edges = inst.program.walk.children(id);
-            match node.op {
-                Op::Operation(i) => {
-                    self.pending.push(Work::Run(Task::Operation(i)));
-                    for input in edges.iter().rev() {
-                        self.pending.push(Work::Run(Task::Push));
-                        self.pending.push(Work::Visit(input.child));
-                    }
-                    continue;
-                }
-                Op::MotionMatch => self.tasks.push(Task::MotionMatch),
-                Op::Previous => self.tasks.push(Task::Previous),
-                Op::Reference => self.tasks.push(Task::Reference),
-                Op::Sequence(clock) => {
-                    let seq = &graph.sequences[clock];
-                    let t = inst.program.clocks.states[clock].frame;
-                    let a = (t.floor() as usize).min(seq.len - 1);
-                    self.tasks.push(Task::Sequence(mover::Sample {
-                        a: seq.start + a,
-                        b: seq.start
-                            + if seq.looping {
-                                (a + 1) % seq.len
-                            } else {
-                                (a + 1).min(seq.len - 1)
-                            },
-                        t: t.fract() as f32,
-                        mirrored: inst.mirrored,
-                    }));
-                    if !seq.tracks.is_empty() {
-                        self.tasks.push(Task::Tracks(clock));
-                    }
-                }
-                Op::Mover(_) => {
-                    if let Some(sample) = signals.motion {
-                        self.tasks.push(Task::Sequence(sample));
-                    }
-                }
-                Op::Branch(slot) => {
-                    if self.lower_branch(graph, inst, slot, edges) {
-                        continue;
-                    }
-                }
-                Op::PoseHistory(_, hist_idx) => {
-                    if !graph.history_nodes[hist_idx].curve_channels.is_empty() {
-                        self.pending
-                            .push(Work::Run(Task::CapturePoseHistory(hist_idx)));
-                    }
-                }
-                Op::InteractionAlign(_, _) | Op::Steering(_, _) => {}
-                Op::OffsetRootBone(_, idx) => {
-                    self.pending.push(Work::Run(Task::OffsetRootBone(idx)));
-                }
-                Op::StrafeWarping(_, idx) => {
-                    self.pending.push(Work::Run(Task::StrafeWarping(idx)));
-                }
-                Op::InjectionSite(_, idx) => {
-                    if inst
-                        .program
-                        .injections
-                        .as_ref()
-                        .and_then(|s| s.slots.get(idx))
-                        .and_then(Option::as_ref)
-                        .is_some_and(|slot| slot.is_live())
-                    {
-                        self.pending.push(Work::Run(Task::InjectionSite(idx)));
-                    }
-                }
-                Op::Traversal(_) => {
-                    if let Some(sample) = signals.traversal {
-                        self.tasks.push(Task::Traversal(sample));
-                    }
-                }
-                Op::Modify(_, modifier) => {
-                    let enabled = match modifier {
-                        Modifier::Inertialize => signals.inertializing,
-                        Modifier::FootIk => signals.grounded,
-                        Modifier::UpperBody => signals.overlay,
-                        Modifier::DoubleJump => inst.graph.state == AnimState::DOUBLE_JUMP,
-                        Modifier::Hit => signals.hit > 0.,
-                    };
-                    if enabled {
-                        self.pending.push(Work::Run(Task::Modify(modifier)));
-                    }
-                }
-                Op::Blend {
-                    dynamic: Some(slot),
-                    ..
-                } if inst.program.layers.as_ref().is_some_and(|s| {
-                    s.entries
-                        .iter()
-                        .any(|p| p.id.stack == slot && p.needs_pose())
-                        || s.overflow_blends
-                            .get(slot)
-                            .and_then(Option::as_ref)
-                            .is_some()
-                }) =>
-                {
-                    self.pending.push(Work::Run(Task::Layers(slot)));
-                }
-                Op::Blend { .. } | Op::Decorate(_) => {}
+            if self.lower_op(graph, inst, signals, node.op, edges) {
+                continue;
             }
             if let Some((first, layers)) = edges.split_first() {
                 for layer in layers.iter().rev() {
@@ -169,6 +72,106 @@ impl EvaluationVm {
         }
         debug_assert_eq!(depth, 0);
         stats
+    }
+
+    /// Emit tasks for `op`. Returns `true` when child edges have already been scheduled.
+    fn lower_op(
+        &mut self,
+        graph: &EvaluationGraph,
+        inst: &UafInstance,
+        signals: Signals,
+        op: Op,
+        edges: &[walk::Edge],
+    ) -> bool {
+        match op {
+            Op::Operation(i) => {
+                self.pending.push(Work::Run(Task::Operation(i)));
+                for input in edges.iter().rev() {
+                    self.pending.push(Work::Run(Task::Push));
+                    self.pending.push(Work::Visit(input.child));
+                }
+                return true;
+            }
+            Op::MotionMatch => self.tasks.push(Task::MotionMatch),
+            Op::Previous => self.tasks.push(Task::Previous),
+            Op::Reference => self.tasks.push(Task::Reference),
+            Op::Sequence(clock) => {
+                let seq = &graph.sequences[clock];
+                let frame = inst.program.clocks.states[clock].frame;
+                self.tasks
+                    .push(Task::Sequence(mover::Sample::from_clip_frame(
+                        seq.start,
+                        seq.len,
+                        seq.looping,
+                        frame,
+                        inst.mirrored,
+                    )));
+                if !seq.tracks.is_empty() {
+                    self.tasks.push(Task::Tracks(clock));
+                }
+            }
+            Op::Mover(_) => {
+                if let Some(sample) = signals.motion {
+                    self.tasks.push(Task::Sequence(sample));
+                }
+            }
+            Op::Branch(slot) => return self.lower_branch(graph, inst, slot, edges),
+            Op::PoseHistory(_, hist_idx) => {
+                if !graph.history_nodes[hist_idx].curve_channels.is_empty() {
+                    self.pending
+                        .push(Work::Run(Task::CapturePoseHistory(hist_idx)));
+                }
+            }
+            Op::InteractionAlign(_, _) | Op::Steering(_, _) => {}
+            Op::OffsetRootBone(_, idx) => self.pending.push(Work::Run(Task::OffsetRootBone(idx))),
+            Op::StrafeWarping(_, idx) => self.pending.push(Work::Run(Task::StrafeWarping(idx))),
+            Op::InjectionSite(_, idx) => {
+                if inst
+                    .program
+                    .injections
+                    .as_ref()
+                    .and_then(|s| s.slots.get(idx))
+                    .and_then(Option::as_ref)
+                    .is_some_and(|slot| slot.is_live())
+                {
+                    self.pending.push(Work::Run(Task::InjectionSite(idx)));
+                }
+            }
+            Op::Traversal(_) => {
+                if let Some(sample) = signals.traversal {
+                    self.tasks.push(Task::Traversal(sample));
+                }
+            }
+            Op::Modify(_, modifier) => {
+                let enabled = match modifier {
+                    Modifier::Inertialize => signals.inertializing,
+                    Modifier::FootIk => signals.grounded,
+                    Modifier::UpperBody => signals.overlay,
+                    Modifier::DoubleJump => inst.graph.state == AnimState::DOUBLE_JUMP,
+                    Modifier::Hit => signals.hit > 0.,
+                };
+                if enabled {
+                    self.pending.push(Work::Run(Task::Modify(modifier)));
+                }
+            }
+            Op::Blend {
+                dynamic: Some(slot),
+                ..
+            } if inst.program.layers.as_ref().is_some_and(|s| {
+                s.entries
+                    .iter()
+                    .any(|p| p.id.stack == slot && p.needs_pose())
+                    || s.overflow_blends
+                        .get(slot)
+                        .and_then(Option::as_ref)
+                        .is_some()
+            }) =>
+            {
+                self.pending.push(Work::Run(Task::Layers(slot)));
+            }
+            Op::Blend { .. } | Op::Decorate(_) => {}
+        }
+        false
     }
 
     fn lower_branch(

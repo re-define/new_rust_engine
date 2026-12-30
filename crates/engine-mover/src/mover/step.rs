@@ -1,9 +1,10 @@
 //! Fixed-step Mover integration, moving-support carry, pluggable mode transitions,
 //! layered-move proposal mixing, and step-report recording.
 
+use super::state::{add_opt_root_motion, add_root_motion, rotate_yaw, slerp_yaw_toward, yaw_of};
 use super::{
     GraphStep, MotionSources, MoverComponent, MoverInputCmd, MoverSyncState, ProposedMove,
-    RootMotionDelta, StepReport, TrajectoryPrediction, add_opt_root_motion, add_root_motion,
+    RootMotionDelta, StepReport, TrajectoryPrediction,
 };
 use crate::TraversalPath;
 use crate::layered::LayerFlags;
@@ -81,8 +82,7 @@ impl MoverComponent {
             self.state.position += carried.as_dvec3();
         }
         if yaw_delta.abs() > 1e-6 {
-            self.state.orientation =
-                (Quat::from_rotation_y(yaw_delta) * self.state.orientation).normalize();
+            self.state.orientation = rotate_yaw(self.state.orientation, yaw_delta);
         }
     }
 
@@ -409,8 +409,7 @@ impl MoverComponent {
         dt: f32,
     ) {
         if drive_facing || delta_yaw.abs() > 1e-5 {
-            self.state.orientation =
-                (Quat::from_rotation_y(delta_yaw) * self.state.orientation).normalize();
+            self.state.orientation = rotate_yaw(self.state.orientation, delta_yaw);
             return;
         }
         let look_h = input.look_dir.with_y(0.);
@@ -420,8 +419,7 @@ impl MoverComponent {
             self.state.velocity.with_y(0.)
         };
         if dir.length_squared() > 0.04 {
-            let target_q = Quat::from_rotation_y(dir.x.atan2(dir.z));
-            self.state.orientation = self.state.orientation.slerp(target_q, (dt * 10.0).min(1.0));
+            self.state.orientation = slerp_yaw_toward(self.state.orientation, dir, dt);
         }
     }
 
@@ -433,11 +431,9 @@ impl MoverComponent {
         warped_root_motion: Option<RootMotionDelta>,
         proposed: RootMotionDelta,
     ) {
-        let rotation = self.state.orientation * initial_orientation.inverse();
-        let forward = rotation * Vec3::Z;
         let accepted = RootMotionDelta {
             translation: (self.state.position - step_start).as_vec3(),
-            yaw_delta: forward.x.atan2(forward.z),
+            yaw_delta: yaw_of(self.state.orientation * initial_orientation.inverse()),
         };
         if graph_motion.is_some() {
             add_opt_root_motion(&mut self.events.motion_root, accepted);

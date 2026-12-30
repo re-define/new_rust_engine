@@ -29,9 +29,11 @@ crates/engine-assets/src/
 ├── lib.rs                    # 公共 API 重导出门面
 ├── types/                    # 按域拆分的核心资产定义 (mod.rs 重导出, mesh.rs MeshAsset/GpuVertex/GpuSkinVertex/Skeleton/Collider, material.rs MaterialAsset/ShadingModel/GpuWorldSurfaceParams, texture.rs TextureAsset, tests.rs)
 ├── registry.rs               # Asset / AssetRecord / MeshSnapshot，按类型同锁发布资产与溯源元数据，变更环形日志与 AssetCursor
-├── preview/                  # 纯 CPU Studio 资产子窗口预览渲染器（mod.rs 预览入口与缓存, raster.rs 相机/近裁剪/光栅循环, shading.rs PBR 布光/采样/ACES/BGRA8, tests.rs）
+├── preview/                  # 纯 CPU Studio 资产子窗口预览渲染器（帧缓冲/相机/网格线 + 近裁剪光栅 + PBR 着色）
+│   └── mod.rs & canvas.rs & raster.rs & shading.rs & tests.rs
 ├── material.rs               # MaterialKey, MaterialParameters, TextureBinding, TextureSet 8 槽贴图覆写解析
 ├── material_graph.rs         # OpticalLayers, MaterialGraph -> SurfaceProgram 16 寄存器 SSA 字节码编译器与求值器
+│   └── tests.rs              # SSA 常量折叠、可见性切片与边界校验单测
 ├── appearance.rs             # BakeSurface 材质+8贴图 FNV-1a 指纹、双线性采样、光学条件矩与 RGB9E5 编码
 ├── assembly.rs               # NaniteAssemblyPart, AssemblyPartPlacement, NaniteAssemblyAsset (6x-12x 几何复用)
 ├── primitives.rs             # unit_cube(), uv_sphere() 程序化基础几何体
@@ -40,20 +42,23 @@ crates/engine-assets/src/
 ├── foliage.rs                # 12 骨骼植物层级风场自动蒙皮与 32 变体双帧风场矩阵调色板求值
 ├── coverage.rs               # 192x192 正交深度 26 方向双层遮挡与发光背板 CoverageProxy 烘焙
 ├── cache.rs                  # publish() 同目录 NamedTempFile + persist 原子缓存发布
-├── gltf_loader.rs            # glTF 2.0 / GLB 场景、骨骼、KHR_texture_transform 与可选植物蒙皮加载
-├── bcn.rs                    # 纹理压缩与 SVT 虚拟纹理顶层接口
+├── gltf_loader.rs            # glTF 2.0 / GLB 场景遍历、KHR_texture_transform 解析与入口
+│   └── assets.rs             # 贴图、材质、骨骼与网格原语提取注册
+├── bcn.rs                    # 纹理压缩、sRGB 查找表与 SVT 虚拟纹理顶层接口
 │   ├── archive.rs            # .vtex v5 76B Header、Root Tile 置顶目录、CRC32 校验与按需 LZ4 解码
+│   ├── cook.rs               # TextureBake、SVT 136x136 边框瓦片多线程编码与缓存键装配
 │   ├── encode.rs             # BC5 (RGTC2) 与 BC7 Mode 6 (PCA + 2x2 最小二乘端点精化) 编码器
 │   ├── mip.rs                # 奇偶面积守恒盒式下采样与 Toksvig 法线方差粗糙度响应
 │   └── coverage.rs           # 解码态 BC7/RGBA8 Alpha 256 桶直方图与 20 步二分覆盖率校准
 ├── dag_bvh.rs                # 统一三角形 + SGGX 体素 Cluster DAG 门面与空间包围运算（直接重导出 engine_gpu_abi::dag_limits）
 │   ├── abi.rs                # GpuBvhNode(64B), GpuClusterGroup(32B), BakedMeshlet, GpuMeshlet(64B), GpuVoxelBrick(32B), GpuVoxelCell(24B), CutStats 与 BakedClusterDag
 │   ├── builder.rs            # bake_mesh_dag_bvh 多层 Cluster DAG 构建与分组规约流水线
-│   │   └── finalize.rs       # 根切口尾部分区、Meshlet 局部索引打包与 BVH8 终结
+│   │   └── grouping.rs & finalize.rs # 层级聚类/缝边界聚合/骨骼权重排序 & 根切口尾部分区与 BVH8 终结
 │   ├── partition.rs          # Morton3D + 边邻接贪心 Meshlet 划分与带权图递归二分 Cluster Group 聚类
 │   ├── qem.rs                # 体积约束 + 5D 法线/UV 仿射场消元 Garland-Heckbert 简化器 (Rev 11)
 │   │   └── fit.rs & ring.rs & solver.rs & tests.rs
-│   ├── ray_grid.rs           # 13 轴 SAT 三角形-AABB 测试、<=64^3 3D CSR 网格、稀疏 BoneVotes (无>=12骨骼钳制) 与 Amanatides-Woo DDA
+│   ├── ray_grid.rs           # <=64^3 3D CSR 网格、稀疏 BoneVotes (无>=12骨骼钳制) 与 Amanatides-Woo DDA
+│   │   └── intersect.rs      # Möller–Trumbore 射线求交与 13 轴 SAT 三角形-AABB 测试
 │   ├── voxelize.rs           # 16 射线 4D R-sequence 盒裁剪体素化与候选格网收集
 │   │   └── reduce.rs & bricks.rs
 │   ├── reduction.rs          # 三角形简化切口与 SGGX 体素砖块切口竞争择优

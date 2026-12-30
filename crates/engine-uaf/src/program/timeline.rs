@@ -334,126 +334,146 @@ impl Clocks {
     }
 
     pub fn update(&mut self, graph: &super::EvaluationGraph, weights: &[f32], delta_frames: f64) {
-        let sequences = &graph.sequences;
         self.states
-            .resize(sequences.len(), SequenceState::default());
+            .resize(graph.sequences.len(), SequenceState::default());
         self.groups.resize_with(graph.groups.len(), Cursor::default);
-        for (g, group) in graph.groups.iter().enumerate() {
-            let prev = self.groups[g].leader;
-            let mut leader = None;
-            let rank = |i: usize| {
-                let s = &sequences[i];
-                let priority = self
-                    .controls
-                    .get(i)
-                    .and_then(|c| c.priority)
-                    .unwrap_or(s.timeline.priority);
-                // A completed one-shot yields leadership to a running player.
-                (
-                    !self.states[i].finished,
-                    priority,
-                    weights[s.node],
-                    Some(i) == prev,
-                )
-            };
-            for &i in &group.members {
-                if weights[sequences[i].node] > 0.
-                    && leader.is_none_or(|other| rank(i) > rank(other))
-                {
-                    leader = Some(i);
-                }
-            }
-            if prev != leader {
-                self.close(Some(g));
-            }
-            let Some(id) = leader else {
-                self.groups[g] = Cursor::default();
-                for &i in &group.members {
-                    self.states[i] = sequences[i].inactive();
-                }
-                continue;
-            };
-            let s = &sequences[id];
-            let old = if self.states[id].active {
-                self.states[id].phase
-            } else if let Some(p) = prev {
-                sequences[p].map_to(s, self.groups[g].phase).rem_euclid(1.)
-            } else {
-                0.
-            };
-            let speed = self.controls.get(id).and_then(|c| c.rate).unwrap_or(s.rate);
-            let span = s.span();
-            let advance = if prev.is_none() || span == 0. {
-                0.
-            } else {
-                delta_frames * speed as f64 / span
-            };
-            let end = if s.looping {
-                old + advance
-            } else if span == 0. {
-                1.
-            } else {
-                (old + advance).min(1.)
-            };
-            for &member in &group.members {
-                let seq = &sequences[member];
-                let previous = self.states[member];
-                if weights[seq.node] <= 0. {
-                    self.states[member] = seq.inactive();
-                    continue;
-                }
-                let mapped = if member == id {
-                    end
-                } else {
-                    // Map the interval before wrapping. A one-shot follower must
-                    // never restart just because its leader crossed a seam.
-                    let from = s.map_to(seq, old);
-                    let to = s.map_to(seq, end);
-                    let start = if previous.active {
-                        previous.phase
-                    } else {
-                        from.rem_euclid(1.)
-                    };
-                    start + (to - from).max(0.)
-                };
-                let finished = !seq.looping && (mapped >= 1. || previous.finished || seq.len == 1);
-                let phase = if finished { 1. } else { mapped.rem_euclid(1.) };
-                self.states[member] = SequenceState {
-                    active: true,
-                    looping: seq.looping,
-                    leader: member == id,
-                    frame: phase * seq.span(),
-                    phase,
-                    finished,
-                    just_finished: finished && !previous.finished,
-                    loops_this_update: if seq.looping {
-                        mapped.floor() as u64
-                    } else {
-                        0
-                    },
-                };
-            }
-            self.groups[g] = Cursor {
-                leader,
-                phase: self.states[id].phase,
-            };
-            let entry = match prev {
-                None => Entry::Start,
-                Some(p) if p != id => Entry::Handoff,
-                _ => Entry::Continuing,
-            };
-            self.deliver(
-                g,
-                &graph.nodes[s.node].name,
-                s,
-                Interval {
-                    entry,
-                    old,
-                    end,
-                    advance,
-                },
-            );
+        for g in 0..graph.groups.len() {
+            self.update_group(graph, g, weights, delta_frames);
         }
+    }
+
+    fn select_group_leader(
+        &self,
+        sequences: &[Sequence],
+        members: &[usize],
+        weights: &[f32],
+        prev: Option<usize>,
+    ) -> Option<usize> {
+        let rank = |i: usize| {
+            let s = &sequences[i];
+            let priority = self
+                .controls
+                .get(i)
+                .and_then(|c| c.priority)
+                .unwrap_or(s.timeline.priority);
+            // A completed one-shot yields leadership to a running player.
+            (
+                !self.states[i].finished,
+                priority,
+                weights[s.node],
+                Some(i) == prev,
+            )
+        };
+        let mut leader = None;
+        for &i in members {
+            if weights[sequences[i].node] > 0. && leader.is_none_or(|other| rank(i) > rank(other)) {
+                leader = Some(i);
+            }
+        }
+        leader
+    }
+
+    fn update_group(
+        &mut self,
+        graph: &super::EvaluationGraph,
+        g: usize,
+        weights: &[f32],
+        delta_frames: f64,
+    ) {
+        let sequences = &graph.sequences;
+        let group = &graph.groups[g];
+        let prev = self.groups[g].leader;
+        let leader = self.select_group_leader(sequences, &group.members, weights, prev);
+        if prev != leader {
+            self.close(Some(g));
+        }
+        let Some(id) = leader else {
+            self.groups[g] = Cursor::default();
+            for &i in &group.members {
+                self.states[i] = sequences[i].inactive();
+            }
+            return;
+        };
+        let s = &sequences[id];
+        let old = if self.states[id].active {
+            self.states[id].phase
+        } else if let Some(p) = prev {
+            sequences[p].map_to(s, self.groups[g].phase).rem_euclid(1.)
+        } else {
+            0.
+        };
+        let speed = self.controls.get(id).and_then(|c| c.rate).unwrap_or(s.rate);
+        let span = s.span();
+        let advance = if prev.is_none() || span == 0. {
+            0.
+        } else {
+            delta_frames * speed as f64 / span
+        };
+        let end = if s.looping {
+            old + advance
+        } else if span == 0. {
+            1.
+        } else {
+            (old + advance).min(1.)
+        };
+        for &member in &group.members {
+            let seq = &sequences[member];
+            let previous = self.states[member];
+            if weights[seq.node] <= 0. {
+                self.states[member] = seq.inactive();
+                continue;
+            }
+            let mapped = if member == id {
+                end
+            } else {
+                // Map the interval before wrapping. A one-shot follower must
+                // never restart just because its leader crossed a seam.
+                let from = s.map_to(seq, old);
+                let to = s.map_to(seq, end);
+                let start = if previous.active {
+                    previous.phase
+                } else {
+                    from.rem_euclid(1.)
+                };
+                start + (to - from).max(0.)
+            };
+            let finished = !seq.looping && (mapped >= 1. || previous.finished || seq.len == 1);
+            let phase = if finished { 1. } else { mapped.rem_euclid(1.) };
+            self.states[member] = SequenceState {
+                active: true,
+                looping: seq.looping,
+                leader: member == id,
+                frame: phase * seq.span(),
+                phase,
+                finished,
+                just_finished: finished && !previous.finished,
+                loops_this_update: if seq.looping {
+                    mapped.floor() as u64
+                } else {
+                    0
+                },
+            };
+        }
+        self.groups[g] = Cursor {
+            leader,
+            phase: self.states[id].phase,
+        };
+        let entry = match prev {
+            None => Entry::Start,
+            Some(p) if p != id => Entry::Handoff,
+            _ => Entry::Continuing,
+        };
+        self.deliver(
+            g,
+            &graph.nodes[s.node].name,
+            s,
+            Interval {
+                entry,
+                old,
+                end,
+                advance,
+            },
+        );
     }
 
     fn deliver(&mut self, g: usize, node: &Arc<str>, seq: &Sequence, interval: Interval) {

@@ -619,7 +619,7 @@ fn skin_children_spatial_indexed_and_partition_origin_resources_sync_automatical
         coord: IVec3::new(8, 0, 0), // ~1088m away from origin
         ..Default::default()
     });
-    let s1 = w.stream_frame_view(
+    w.stream_frame_view(
         crate::StreamSources::camera(DVec3::ZERO),
         Default::default(),
         1,
@@ -629,7 +629,6 @@ fn skin_children_spatial_indexed_and_partition_origin_resources_sync_automatical
         w.chunk_residency(IVec3::new(8, 0, 0)),
         crate::ChunkResidency::Unloaded
     );
-    let _ = s1;
     let s2 = w.stream_frame_view(
         crate::StreamSources::camera(DVec3::ZERO),
         Default::default(),
