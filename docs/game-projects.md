@@ -27,7 +27,8 @@ cargo run --locked --release -p player-skyway -- --project games/skyway/game.jso
 ## 发布 Windows x64 目录
 
 ```powershell
-pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -Assets assets -Destination ../SkywayRelay
+$game = Join-Path $env:LOCALAPPDATA "Programs/NewRustEngine-Games/Skyway-$(Get-Date -Format yyyyMMdd-HHmmss)"
+pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -Assets assets -Destination $game
 ```
 
 [发布脚本](../scripts/export-game.ps1)从清单读取 Cargo 包名，只构建对应二进制。构建指定 MSVC x64、静态 C 运行库、Release 和已锁定依赖。已备齐依赖可加 `-Offline`。发布目标须使用新目录，脚本不会覆盖已有安装。成功时输出 `Ready` 和程序位置。脚本默认用项目旁的 `player/Cargo.toml`，可用 `-CargoManifest` 指向其他入口。实际程序路径由 Cargo 返回，支持自定义构建目录。
@@ -43,11 +44,13 @@ pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -A
 把**整个安装目录**复制到其他位置。运行机需要 Windows x64 和[满足能力要求的 Vulkan 驱动](modules/engine-rhi-vulkan.md)。双击 EXE 使用项目默认值。无需工作区、Rust、GPUI、Slang 编译器或开发资产目录。`--verify` 可以在无渲染设备的环境检查文件和 CPU 装载。PowerShell 下让图形子系统程序经过管道并检查退出码。
 
 ```powershell
-& ../SkywayRelay/SkywayRelay.exe --verify | Out-Host
+& (Join-Path $game 'SkywayRelay.exe') --verify | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Game verification failed' }
 ```
 
 开发二进制也能用 `--project` 配合 `--export` 发布，但普通的动态 MSVC 构建可能依赖额外的运行库。正式交付使用上面的脚本。安装清单检查丢失和改写，不承担发行签名责任。
+
+`--verify` 不创建运行缓存。把程序移到另一台机器或目录后，应从目标目录再启动一次并确认缓存可写。若报 `create cache` 或“拒绝访问”，先检查用户可写路径和该程序所在位置的系统策略。可用 `--cache` 指向一个新的用户目录。发布脚本不会修改目录访问权限。
 
 ## 从样例派生自己的项目
 
@@ -66,7 +69,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Game verification failed' }
 以游戏目录和 `new_rust_engine` 同级为例，在游戏目录执行下面的命令。开发资产放在本项目 `assets` 内。
 
 ```powershell
-pwsh -NoProfile -File ../new_rust_engine/scripts/export-game.ps1 -Project ./game.json -Destination ../MyRelease
+$game = Join-Path $env:LOCALAPPDATA "Programs/MyGame-$(Get-Date -Format yyyyMMdd-HHmmss)"
+pwsh -NoProfile -File ../new_rust_engine/scripts/export-game.ps1 -Project ./game.json -Destination $game
 ```
 
 ### 资源如何纳入发布包

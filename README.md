@@ -19,7 +19,8 @@ cargo run --release --locked -p player-skyway -- --project games/skyway/game.jso
 以下命令将游戏发布到仓库外的新目录。发布后双击 `SkywayRelay.exe` 即可运行。整个目录一起移动，运行机需要兼容的 Vulkan 驱动。
 
 ```powershell
-pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -Assets assets -Destination ../SkywayRelay
+$game = Join-Path $env:LOCALAPPDATA "Programs/NewRustEngine-Games/Skyway-$(Get-Date -Format yyyyMMdd-HHmmss)"
+pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -Assets assets -Destination $game
 ```
 
 ## 使用 Studio 查看场景
