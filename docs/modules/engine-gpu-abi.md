@@ -1,14 +1,24 @@
-# `engine-gpu-abi` 模块技术文档
+# `engine-gpu-abi` — CPU 与 GPU 共用的布局常量
 
-`engine-gpu-abi` 位于第 0 层。[包清单](../../crates/engine-gpu-abi/Cargo.toml)没有外部依赖或其他工作区依赖。[src/lib.rs](../../crates/engine-gpu-abi/src/lib.rs) 集中定义烘焙、CPU 资源分配和 Slang 寻址共享的数值约束。
+- **所属层级**　Layer 0
+- **Crate 路径**　`crates/engine-gpu-abi`
+- **实现入口**　[lib.rs](../../crates/engine-gpu-abi/src/lib.rs)
 
-## 1. 常量导出与使用方
+## 职责与边界
+
+Rust 分配器、命令录制器和 Slang 生成器从这里取同一组容量和布局约束。这个包保持零生产依赖，方便构建脚本与运行时共用。
+
+## 数据流与生命周期
+
+常量先参与 Rust 的大小和偏移计算，再由构建端导出供着色器引用。运行中的缓冲区按构建时的值分配，更新常量需要重新生成并编译所有使用者。
+
+### 常量导出与使用方
 
 - `engine-assets` 通过 `dag_bvh` 重导出 `dag_limits`，每个网格簇最多 128 个顶点和 128 个三角形，BVH 分支数上限为 8。`engine-world` 使用 `GPU_MAX_MESHES` 控制合并资源数量。
 - `engine-render-api` 和 `engine-render-core` 将本包重导出为 `layout`。渲染特性通过这些接口访问常量。渲染内核的构建脚本也直接使用噪声尺寸生成 1024 × 1024 的 STBN 图集，其中有 8 × 8 张 128 × 128 的切片。
 - [engine-shader-build 的 write_engine_layout](../../crates/engine-shader-build/src/lib.rs) 按 `ALL_SLANG_TABLES` 的顺序遍历顶层 `TOP_LEVEL_SLANG` 和各领域 `SLANG` 表（共 14 张表），将数值常量写入 `OUT_DIR/engine_layout.slang`。`layout_word` 和 `shared_constants!` 在编译期检查主机常量能否用 32 位无符号数表示。共享结构定义与布局断言由 [structs.rs](../../crates/engine-shader-build/src/structs.rs) 生成。
 
-## 2. 关键布局契约
+### 关键布局契约
 
 | 数据 | 约束与使用方式 |
 | --- | --- |
@@ -26,7 +36,17 @@
 
 修改间接参数和计数器时，应同步核对 [GPU 遍历的范围重叠检查](../../crates/engine-render-core/src/gpu_scene/traversal/tests.rs) 与着色器实际读写范围。检查覆盖所有 BVH 层、材质桶和两个阶段的 PatchSplit 终止记录。
 
-## 3. 相关文档
+## 修改与扩展
+
+修改簇上限时沿烘焙器、分页归档、GPU 缓冲分配、推送常量和着色器轮询一遍。磁盘含义发生变化就更新格式版本和缓存键。不要编辑生成头。
+
+## 验证与排障
+
+在仓库根目录运行 `cargo test --locked -p engine-shader-build -p engine-render-api`。
+
+先查反射跨度、`size_of` 和字段偏移，再检查单位与哨兵值。仅编译常量包无法发现着色器消费端语义错误，需重建引用管线并执行真机检查。
+
+### 关联文档
 
 - [HUD 图元、分块及像素坐标](engine-hud.md)
 - [着色器构建与结构体生成](engine-shader-build.md)

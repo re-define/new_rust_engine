@@ -35,8 +35,7 @@ pub(super) fn manual(name: &str, directory: &Path, source: &str) -> Result<()> {
         title.split_whitespace().next() == Some(name),
         "first heading must identify {name}"
     );
-    // Some manuals have a short introduction without a metadata block.
-    // Validate explicit declarations before the next heading when provided.
+    let (mut found_layer, mut found_path) = (false, false);
     let mut path_field = false;
     for event in events {
         match event {
@@ -54,6 +53,7 @@ pub(super) fn manual(name: &str, directory: &Path, source: &str) -> Result<()> {
                             Some(number) == super::layers::layer(name),
                             "wrong layer for {name}: {number}"
                         );
+                        found_layer = true;
                     }
                 }
             }
@@ -62,12 +62,17 @@ pub(super) fn manual(name: &str, directory: &Path, source: &str) -> Result<()> {
                     Path::new(path.as_ref()) == directory,
                     "wrong package path for {name}: {path}"
                 );
+                found_path = true;
                 path_field = false;
             }
             Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::Item) => path_field = false,
             _ => {}
         }
     }
+    ensure!(
+        found_layer && found_path,
+        "{name} needs an explicit layer and package path"
+    );
     Ok(())
 }
 

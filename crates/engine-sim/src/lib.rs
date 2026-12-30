@@ -3,7 +3,8 @@
 //! Zero Vulkan, zero direct RDG dependency, zero `engine-render-core`, and zero `render-*` shader dependencies.
 //! Scene packages (`scene-*`) build against `engine-sim` + `engine-render-api` exclusively.
 
-// The scene-authoring and standalone HUD examples must compile against the public API.
+// Compile the scene-facing examples against the same public API as the built-in scenes.
+#![cfg_attr(doctest, doc = include_str!("../../../docs/modules/engine-audio.md"))]
 #![cfg_attr(doctest, doc = include_str!("../../../docs/modules/engine-hud.md"))]
 
 pub mod agent;

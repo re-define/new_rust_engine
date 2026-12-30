@@ -1,25 +1,42 @@
-# `engine-gpu-tests` — 独立真机 GPU 集成与物理光学契约测试包
+# `engine-gpu-tests` — 真机测试夹具与图形回归
 
-- **所属层级**：Layer 4（独立 GPU 集成与光学契约测试包）
-- **Crate 路径**：`crates/engine-gpu-tests`
-- **编译特性**：`dlss = ["render-ngx/sdk"]`
-- **依赖边界**：生产 `[dependencies]` 为空，端到端测试依赖（运行时、渲染核心、Vulkan RHI、评测框架与 `scene-afterlight`）集中于 `[dev-dependencies]`，且无其他包反向依赖本包（详见 [契约与接口](../contracts-and-interfaces.md)）。
+- **所属层级**　Layer 4
+- **Crate 路径**　`crates/engine-gpu-tests`
+- **实现入口**　[tests/gpu_suite.rs](../../crates/engine-gpu-tests/tests/gpu_suite.rs) · [tests/gpu_suite/packages.rs](../../crates/engine-gpu-tests/tests/gpu_suite/packages.rs) · [tests/light_grid.rs](../../crates/engine-gpu-tests/tests/light_grid.rs)
 
----
+## 职责与边界
 
-## 1. 模块职责与共享夹具
+这个包只承载需要真实 GPU 和窗口能力的集成测试。纯逻辑留在对应 CPU 包。运行时与场景属于测试依赖，生产代码不引用这个包。
+
+- **编译特性**　`dlss = ["render-ngx/sdk"]`
+
+- **依赖边界**　生产 `[dependencies]` 为空，端到端测试依赖（运行时、渲染核心、Vulkan RHI、评测框架与 `scene-afterlight`）集中于 `[dev-dependencies]`，且无其他包反向依赖本包（详见 [契约与接口](../contracts-and-interfaces.md)）。
+
+## 数据流与生命周期
+
+建立满足用例的最小场景，固定视口和时钟，提交目标帧并按帧号读取结果。多阶段用例共用设备，阶段间恢复配置、清理临时实体并按需切镜。最后核对资源释放。
+
+### 共享夹具与运行条件
 
 `engine-gpu-tests` 集中承载需 Vulkan 设备的端到端回归测试，包含两个集成测试入口：[`tests/light_grid.rs`](../../crates/engine-gpu-tests/tests/light_grid.rs) 与 [`tests/gpu_suite.rs`](../../crates/engine-gpu-tests/tests/gpu_suite.rs)。`cargo test --workspace` 校验全套测试编译，实际真机执行须显式传入 `--ignored` 并串行运行（`--test-threads=1`）。共享引导器 [`tests/gpu_suite/packages.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/packages.rs)（`StudioRun::load_offscreen` / `StudioRun::load_with`）统一装配离屏与 Win32 交换链运行时，注入重构工厂、资源验证器与时钟。
 
-### 关键不变量与合成夹具约束
+#### 关键不变量与合成夹具约束
 
-- **大世界烘焙与回读**：`afterlight_world.rs` 使用 128 m 分区的 374 个源区块核对烘焙前后已登记区块的坐标、文件长度与世界边界，验证街灯卸载与回访（出生点管灯含投影与补光灯，回访逐灯核对位置与投影标志）；临时包写入 `target/tmp/gpu-cells-*`，GPU 排空与引擎释放后显式清理。
-- **宽实例与宽索引打包**：`blocks.rs` 独立构造 $128 \times 72$ 个传统可见网格核对 `VisBuffer64` 9,216 个不重叠实例编号（跨过 8,192 边界），Afterlight 天际线另覆盖混合簇负载；`ndag/synthetic.rs` 对 `TRADITIONAL_MESH` 插入含 `1 << VIS_INDEXED_PRIM_BITS` 退化三角形的前缀段，回读核对实例分段槽、段内图元编号与材质颜色。
-- **满载光源与 HLOD 连续性**：`optics/lights/dense.rs` 使用 `DirectMode::Mega` 验证 `MAX_LIGHTS` 个重叠点光源零丢弃且首尾单灯亮度一致，`Clustered` 独立核对单灯能量；`continuity.rs` 在 6 个固定机位往返切换 HLOD（分别开关局部阴影），要求切换前两帧 RGB 最大通道差 $> 8$ 与 $> 22$ 级的像素数分别 $< 64$ 与 $< 16$，并验证首帧 `flush_gpu` 仅推进一次 HLOD 驻留版本且空队列再排空不变。
+- **大世界烘焙与回读**　`afterlight_world.rs` 使用 128 m 分区的 374 个源区块核对烘焙前后已登记区块的坐标、文件长度与世界边界，验证街灯卸载与回访（出生点管灯含投影与补光灯，回访逐灯核对位置与投影标志）。临时包写入 `target/tmp/gpu-cells-*`，GPU 排空与引擎释放后显式清理。
+- **宽实例与宽索引打包**　`blocks.rs` 独立构造 $128 \times 72$ 个传统可见网格核对 `VisBuffer64` 9,216 个不重叠实例编号（跨过 8,192 边界），Afterlight 天际线另覆盖混合簇负载。`ndag/synthetic.rs` 对 `TRADITIONAL_MESH` 插入含 `1 << VIS_INDEXED_PRIM_BITS` 退化三角形的前缀段，回读核对实例分段槽、段内图元编号与材质颜色。
+- **满载光源与 HLOD 连续性**　`optics/lights/dense.rs` 使用 `DirectMode::Mega` 验证 `MAX_LIGHTS` 个重叠点光源零丢弃且首尾单灯亮度一致，`Clustered` 独立核对单灯能量。`continuity.rs` 在 6 个固定机位往返切换 HLOD（分别开关局部阴影），要求切换前两帧 RGB 最大通道差 $> 8$ 与 $> 22$ 级的像素数分别 $< 64$ 与 $< 16$，并验证首帧 `flush_gpu` 仅推进一次 HLOD 驻留版本且空队列再排空不变。
 
----
+## 修改与扩展
 
-## 2. 真机测试套件覆盖总览
+加入光学或材质回归时先在合成几何上保留可复现失败条件。涉及流送、人群、远景交接和大世界阴影时再引入整场景。给断言附带机位、信号名和测量值。
+
+## 验证与排障
+
+在仓库根目录运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。
+
+确认实际运行了目标用例，普通工作区测试会跳过标为忽略的真机项。检查校验报告和关键帧，区分缺少设备、SDK 或资产与结果超出阈值。
+
+### 真机测试套件覆盖总览
 
 | 测试模块 | 核对不变量 |
 | :--- | :--- |
@@ -38,9 +55,7 @@
 | [RVT 调色与动态雪](../../crates/engine-gpu-tests/tests/gpu_suite/optics/rvt.rs) | 非对称矩阵验证 RGB 行列方向、调色范围与首帧响应；贴花粗糙度确认图集命中；增雪时积雪材质连续变化且非积雪材质不变、无重烘；满雪脚印可见，且 `RvtRasterTile` 声明读取 `world_surface_buf`。 |
 | [重构与 Win32 呈现](../../crates/engine-gpu-tests/tests/gpu_suite/optics/reconstruction.rs)（[`present.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/optics/reconstruction/present.rs)） | 发光面/天空边界保留 RGB 线性过滤且按输入像素区分天空（不依赖外部重构 Alpha）；原生 TAA 边缘居中预热 32 帧后用 `oscillation` 检验 16 帧亮度反转及对比度；含 Win32 交换链呈现验证。 |
 
----
-
-## 3. 常用验证命令
+### 常用验证命令
 
 ```powershell
 # 无 GPU 环境编译检查
@@ -60,9 +75,7 @@ cargo test --release -p engine-gpu-tests --test gpu_suite continuity -- --ignore
 
 完整套件覆盖 NV 簇、硬件光追与 Windows 交换链呈现（需可用桌面）。启用 `dlss` 特性的原生重构测试需 RTX 显卡、NGX SDK 与运行库（见 [render-ngx.md](render-ngx.md)）。[光学着色器入口](../../crates/engine-render-core/src/optics_tests.rs) 编译执行 [optical_contracts.slang](../../shaders/tests/optical_contracts.slang)；全量真机验收编排见 [自动化手册](../automation.md)。
 
----
-
-## 4. 相关文档
+### 关联文档
 
 - 宿主与 CLI 入口：[citadel-studio.md](citadel-studio.md)
 - 无头评测与画质门禁：[engine-harness.md](engine-harness.md)

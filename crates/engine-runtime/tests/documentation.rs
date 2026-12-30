@@ -4,6 +4,8 @@
 mod catalog;
 #[path = "module_boundaries/layers.rs"]
 mod layers;
+#[path = "documentation/maintenance.rs"]
+mod maintenance;
 #[path = "module_boundaries/metadata.rs"]
 mod metadata;
 #[path = "documentation/references.rs"]

@@ -1,32 +1,70 @@
-# `engine-sim` — 纯 CPU 仿真运行时、声明式场景构建 API 与世界执行图
+# `engine-sim` — 仿真帧、场景构建与快照提取
 
-- **所属层级**：Layer 4（纯 CPU 仿真与场景构建层）
-- **Crate 路径**：`crates/engine-sim`
-- **工作区依赖**：`engine-core`、`engine-input`、`engine-audio`、`engine-hud`、`engine-jobs`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-telemetry`（`catalog`）、`engine-render-api`（依赖隔离边界见 [契约与接口](../contracts-and-interfaces.md)）。
+- **所属层级**　Layer 4
+- **Crate 路径**　`crates/engine-sim`
+- **实现入口**　[sim_runtime/frame.rs](../../crates/engine-sim/src/sim_runtime/frame.rs) · [scene/registry.rs](../../crates/engine-sim/src/scene/registry.rs) · [graph.rs](../../crates/engine-sim/src/graph.rs) · [authoring.rs](../../crates/engine-sim/src/authoring.rs)
 
----
+## 职责与边界
+
+仿真组织世界、物理、移动、动画和提取。场景通过 `engine_sim::authoring` 描述内容。直接访问窗口、播放设备与 Vulkan 的操作由宿主处理。
+
+- **工作区依赖**　`engine-core`、`engine-input`、`engine-audio`、`engine-hud`、`engine-jobs`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-telemetry`（`catalog`）、`engine-render-api`（依赖隔离边界见 [契约与接口](../contracts-and-interfaces.md)）。
+
+## 数据流与生命周期
+
+载入场景后建立世界资源与系统图。帧时钟先确定本次游戏增量和固定步，再运行流送、激活、模拟与提取。快照、消息和物理回执各有独立的消费时机。已提交的帧数据不能由下一帧直接覆盖。
 
 `ScenePackage::load_into` 在执行构建器前注入 `AudioTimeline`，`SimRuntime::step_frame` 在推进游戏时间的帧末发布 `AudioEvent`。场景通过 `engine_sim::authoring` 取得两者。纯 CPU 执行不实例化混音器。 详见[音频手册](engine-audio.md)。
 
-## 1. 模块职责与核心能力
+### 协作契约
+
+#### 角色名册、四域迟滞激活与刚体绑定
+
+- **`AgentRoster`**　`ids()` 提供按注册顺序排列的共享 `Arc<Vec<EntityId>>` 快照。登记时写时复制，重建时按代次与旧槽位保留幸存者并追加稳定排序的新实体，成员未变时维持原资源变更时间戳。
+- **`AgentSets`（4 域迟滞激活 + 250 桶后台调度）**　对 Physics、Animation、Mover、AI 维护独立进/出距离迟滞阈值防止边界抖动；通过活动队列、事件游标与休眠空间索引筛选候选，LOD 输入按槽序合并全速与后台队列，休眠角色跳过采样。暂停时保留上帧错峰标志；单个后台角色按 `0.25 s` 累计间隔更新，多角色按 250 桶错峰调度。`AgentCounts.active` 从唤醒队列扣除降频姿态，`reduced`、`background` 与 `dormant` 分列统计。灯光提取按 `query_activated` 筛选页，单次实体定位共享位置、旋转与标签。
+- **`BodyBindings::refresh_activity`**　先消费驻留事件与物理代理增量再统一调整跟踪表；预加载状态撤销活动与跟踪，重入时同代实体只留一份；错过事件保留期时查询激活页重建候选。激活判定仅读取 `SpatialSample` 与碰撞半径，并通过 `PhysicsShape::xz_bounding_radius` 扩展大尺寸地面/路面静态刚体的流式保护足迹，变更在批末提交。
+
+#### `SceneHost` 装配、区块烘焙与资产盘点
+
+- **构建闭包与宿主分工**　构建函数签名为 `fn(&mut SceneBuilder<'_>, &Path, usize) -> Result<S>`（构建器、资产根目录、NPC 数量）。`ScenePackage::build_cpu` 使用 `CpuSceneContext`，不启动物理或渲染线程，也不执行提取器；`SimRuntime` 支持无头仿真与帧提取；`engine_runtime::load_scene` 使用 `EngineRuntime`。
+- **区块发布与烘焙**　`SceneBuilder::needs_source_cells` 指示是否需生成原始区块。`publish_cells` 按 `(z, x, y)` 合并多次提交（同坐标保留末次，显式 `chunks` 文件优先于程序化来源），存在 `render_blocks` 时直接安装静态目录。`ScenePackage::cook_cells` 将 `ChunkBlueprint::write_binary` 返回的目录信息存入 `chunks[].info`（使跨区块几何在冷加载前参与范围查询），并在所有区块写完后再写出 `scene.json`。
+- **资产引用与只读导入**　`ScenePackage::link_asset` 仅在解析成功后发布引用（重复路径复用 ID，重名文件独立分配 ID）。`unlink_asset` 拒绝解除仍被实例引用的资产以保护 `placements`。导入与预览不生成场景实例。普通文件经 `persist_noclobber` 发布，外部 glTF 在独立暂存目录解析并复制相对依赖，非法路径、越界符号链接或无效 JSON 会中止导入并清理暂存目录。
+- **跨驻留资产盘点（`build_scene_asset_inventory`）**　通过 `query2::<MeshComponent, MaterialComponent>()`、骨骼与装配体组件统计常驻、预加载与激活实体；未加载的内存蓝图按源槽位补齐并排除已提升或持久化销毁物体；文件区块仅统计已驻留数据而不触发冷加载。`StaticScene` 只统计原始页，`FastGeo` 同时统计平铺实例与压缩簇（挂载页优先于内存蓝图副本），并按装配体实例数展开部件引用。纹理引用以材质为单位去重，相同频次的预览材质按 ID 稳定排序。
+
+#### `WaveCost` 自适应并行门控（`src/graph.rs`）
+
+对同一拓扑波前内的多个场景系统，复用 `engine_world::WaveCost` 在线跟踪单任务耗时 $t_i$ 与实测墙钟耗时 $t_{\text{wall}}$：
+$$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}\right), \quad \text{gain} = \max\!\left(0,\ \sum_i t_i - \text{span}\right), \quad \text{overhead} = \max(0,\ t_{\text{wall}} - \text{span})$$
+工作槽不足 2 时内联执行；前 3 次采样及此后每 64 个样本探测并行性能。节省时间按 $0.75$ 历史权重 + $0.25$ 新样本权重平滑；并行开销降低时立即采用较小值，升高时按相同权重平滑。其余轮次比较 `saving_ms` 与 `overhead_ms`（前一轮并行门槛 $0.8\times$ 开销，前一轮内联门槛 $1.2\times$ 开销），仅当节省超过门槛时经 `WorkerPool::scoped_dag` 分派，汇合后按注册顺序回放 `Commands`。
+
+#### `HiGenRuntime`、流送视角预测与视口输入 / HUD
+
+- **`HiGenRuntime`**　每帧由 `WorldStreaming` 驱动，将 `engine-procgen::HiGenScheduler` 产出的程序化微散布直接装入 `FastGeoPage` 挂载至 `World`，零 ECS 实体开销。
+- **流送视角预测（`SimRuntime::stream_world`）**　在后期变换前采样相机，`StreamSources.authority` 取仿真原点，`view` 取相机位置。连续帧按位置差乘 $\text{lookahead\_s} / \max(\text{view\_dt}, 0.001)$ 计算预测偏移，并按 `prediction_limit_m` 或区块边长限幅。历史重置、视图时间不前进或单帧跨越 $\ge 1$ 个区块边长时关闭预测。同步与异步路径共享来源与视锥（`stream_sync_view` / `stream_frame_view`），随后推进静态归档与 HiGen。
+- **视口输入**　经 `engine_sim::{InputEvent, input_keys}` 复用 [engine-input](engine-input.md) 纯数据契约。`CameraController::route_input` 在跟随模式且存在 `SceneControls` 时将操作交由场景，否则交由相机。`ToggleTour` 与 `Reset` 同时清空两边输入。合并键盘与摇杆时仅限幅最大长度以保留微调量，鼠标位移单次积分。`SceneControls::sample` 仅向被控实体输出 `PlayerInput`，暂停帧保留按下边缘直至继续，每帧清空拖动与滚轮增量。
+- **自定义 HUD 与文档测试**　场景经 `SceneBuilder::add_extractor` 注册 `WorldExtractor`，在 `extract` 中构造 `engine_sim::HudFrame` 并写入 `ExtractContext.extensions`（同类型占单一槽位，多生产者须先合并再发布）。内置诊断由 [engine-runtime](engine-runtime.md) 在仿真后追加，分块与绘制见 [engine-hud](engine-hud.md)。`cargo test --doc -p engine-sim` 直接编译并运行 [HUD 手册](engine-hud.md) 中的两个示例。
+
+## 修改与扩展
+
+新增场景系统时先确定执行阶段、读写集合、睡眠和卸载行为。若需要传递帧数据，注册 `WorldExtractor` 并明确扩展合并规则。时间事件要使用共享游戏时钟，不从墙钟重新计算。
+
+### 构建与执行入口
 
 `engine-sim` 是所有场景包与离线构建工具的纯 CPU 底座，无 Vulkan、无渲染内核、无着色器编译传递依赖：
 
-1. **宿主无关的场景装配协议（`SceneHost` / `SceneBuilder` / `ScenePackage<S>`）**：
+1. **宿主无关的场景装配协议（`SceneHost` / `SceneBuilder` / `ScenePackage<S>`）**
    - `SceneHost` 抽象世界、资产、渲染配置、执行图、系统与提取器的最小状态访问接口，由 `CpuSceneContext`（离线构建）、`SimRuntime`（无头仿真）与 `engine_runtime::EngineRuntime`（完整 GPU 运行时）共同实现，使 `--bake-dags`、`--cook-cells` 与实机运行共享同一装配闭包；
    - `ScenePackage<S>::load_into` 与 `build_cpu` 统一处理配置解析、程序化构建、区块烘焙及 `scene.json` 中的 `asset_roots` / `assets` / `placements`；内置数据驱动 `"project"` 构建器（`register_project_builder`）、工程脚手架（`create_new_project`）、本地导入（`copy_asset_into_project`）、清单写回（`save_manifest`）与资产引用扫描（`inventory::build_scene_asset_inventory`）。
-2. **世界执行图与自适应调度（`WorldSystemGraph` / `BuiltinStep`）**：
+2. **世界执行图与自适应调度（`WorldSystemGraph` / `BuiltinStep`）**
    - 定义 27 个强类型 `wsys::*` 系统标签、对应 `wprod::*` 产品令牌及 16 个内置步骤枚举 `BuiltinStep`；
    - 通过 `engine_world::WaveCost` 在线门控并行派发至 `WorkerPool::scoped_dag`，由 `SimRuntime::run_world` 按批次执行内置步骤、场景回调与 ECS 阶段。
-3. **纯 CPU 渲染快照投影与扩展提取（`extract` / `WorldExtractor`）**：
+3. **纯 CPU 渲染快照投影与扩展提取（`extract` / `WorldExtractor`）**
    - `ExtractionCache`、`RenderWorld`、`SnapshotInput` 将 `World` 空间块、ECS 增量绑定（`bindings`）、资产包围球池（`geometry`）、视锥/重要度光源裁剪与 VFX 动态点光源（`lights`）、`FastGeoDelta` 增量编译（含每簇 `max_draw_distance_m` 距离剔除与风场激活）以及 `StaticScene` HLOD 过渡（`Handoffs`）投影为不可变 `engine-render-api::RenderSnapshot`；
    - `WorldExtractor` / `ExtractContext` / `default_world_extractors()` 按序向 `SnapshotExtensions` 写入环境、VFX、RVT 及自定义子系统帧包。
-4. **独立多帧仿真运行时（`SimRuntime`）**：
+4. **独立多帧仿真运行时（`SimRuntime`）**
    - 在无 GPU 环境下驱动完整游戏线程闭环（`SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`step_frame` / `step_cpu` / `load_scene`），整合异步 `PhysicsThread`、并行 `NpcMoverSystem`、`StepGraph` 根运动握手、屏幕高度自适应 UAF 动画 + `UAFMass` 半帧显示相位别名、`BoneSockets`、`HiGenRuntime` 零实体生态散布、`AgentRoster` / `AgentSets` / `BodyBindings`、`PhysicalPose` / `BoneColliders`、`CameraController` 与 `SceneControls`。
 
----
-
-## 2. 模块组织与作者门面
+### 模块组织与作者门面
 
 `src/authoring.rs` 集中导出场景构建所需的资产、世界、物理、运动、动画、生态与特效类型。场景包通过 `engine_sim::authoring`、仿真 API 与 `engine_render_api` 访问引擎能力：局部实例染色使用 `TintComponent`，大范围地表调色与积雪通过 `GpuWorldSurfaceParams` 资源由环境提取器写入每帧渲染配置。
 
@@ -41,39 +79,13 @@
 | `src/higen.rs`、`src/inventory.rs` | `HiGenRuntime` 零实体生态散布桥接；`build_scene_asset_inventory` 跨驻留状态资产引用扫描 |
 | `src/camera.rs`、`src/controls.rs` | 自由飞行/漫游轨迹 `CameraController` 与设备无关 `PlayerInput`/`SceneControls` |
 
----
+## 验证与排障
 
-## 3. 核心算法与协作契约
+在仓库根目录运行 `cargo test --locked -p engine-sim`。
 
-### 3.1 角色名册、四域迟滞激活与刚体绑定
+核对暂停、单步、掉帧补步和镜头切换时的步号、消息与提取顺序。资源缺失先区分尚未发布、已降为 Loaded 和已卸载，再查仿真域是否激活。
 
-- **`AgentRoster`**：`ids()` 提供按注册顺序排列的共享 `Arc<Vec<EntityId>>` 快照；登记时写时复制，重建时按代次与旧槽位保留幸存者并追加稳定排序的新实体，成员未变时维持原资源变更时间戳。
-- **`AgentSets`（4 域迟滞激活 + 250 桶后台调度）**：对 Physics、Animation、Mover、AI 维护独立进/出距离迟滞阈值防止边界抖动；通过活动队列、事件游标与休眠空间索引筛选候选，LOD 输入按槽序合并全速与后台队列，休眠角色跳过采样。暂停时保留上帧错峰标志；单个后台角色按 `0.25 s` 累计间隔更新，多角色按 250 桶错峰调度。`AgentCounts.active` 从唤醒队列扣除降频姿态，`reduced`、`background` 与 `dormant` 分列统计。灯光提取按 `query_activated` 筛选页，单次实体定位共享位置、旋转与标签。
-- **`BodyBindings::refresh_activity`**：先消费驻留事件与物理代理增量再统一调整跟踪表；预加载状态撤销活动与跟踪，重入时同代实体只留一份；错过事件保留期时查询激活页重建候选。激活判定仅读取 `SpatialSample` 与碰撞半径，并通过 `PhysicsShape::xz_bounding_radius` 扩展大尺寸地面/路面静态刚体的流式保护足迹，变更在批末提交。
-
-### 3.2 `SceneHost` 装配、区块烘焙与资产盘点
-
-- **构建闭包与宿主分工**：构建函数签名为 `fn(&mut SceneBuilder<'_>, &Path, usize) -> Result<S>`（构建器、资产根目录、NPC 数量）。`ScenePackage::build_cpu` 使用 `CpuSceneContext`，不启动物理或渲染线程，也不执行提取器；`SimRuntime` 支持无头仿真与帧提取；`engine_runtime::load_scene` 使用 `EngineRuntime`。
-- **区块发布与烘焙**：`SceneBuilder::needs_source_cells` 指示是否需生成原始区块；`publish_cells` 按 `(z, x, y)` 合并多次提交（同坐标保留末次，显式 `chunks` 文件优先于程序化来源），存在 `render_blocks` 时直接安装静态目录。`ScenePackage::cook_cells` 将 `ChunkBlueprint::write_binary` 返回的目录信息存入 `chunks[].info`（使跨区块几何在冷加载前参与范围查询），并在所有区块写完后再写出 `scene.json`。
-- **资产引用与只读导入**：`ScenePackage::link_asset` 仅在解析成功后发布引用（重复路径复用 ID，重名文件独立分配 ID）；`unlink_asset` 拒绝解除仍被实例引用的资产以保护 `placements`。导入与预览不生成场景实例。普通文件经 `persist_noclobber` 发布，外部 glTF 在独立暂存目录解析并复制相对依赖，非法路径、越界符号链接或无效 JSON 会中止导入并清理暂存目录。
-- **跨驻留资产盘点（`build_scene_asset_inventory`）**：通过 `query2::<MeshComponent, MaterialComponent>()`、骨骼与装配体组件统计常驻、预加载与激活实体；未加载的内存蓝图按源槽位补齐并排除已提升或持久化销毁物体；文件区块仅统计已驻留数据而不触发冷加载。`StaticScene` 只统计原始页，`FastGeo` 同时统计平铺实例与压缩簇（挂载页优先于内存蓝图副本），并按装配体实例数展开部件引用。纹理引用以材质为单位去重，相同频次的预览材质按 ID 稳定排序。
-
-### 3.3 `WaveCost` 自适应并行门控（`src/graph.rs`）
-
-对同一拓扑波前内的多个场景系统，复用 `engine_world::WaveCost` 在线跟踪单任务耗时 $t_i$ 与实测墙钟耗时 $t_{\text{wall}}$：
-$$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}\right), \quad \text{gain} = \max\!\left(0,\ \sum_i t_i - \text{span}\right), \quad \text{overhead} = \max(0,\ t_{\text{wall}} - \text{span})$$
-工作槽不足 2 时内联执行；前 3 次采样及此后每 64 个样本探测并行性能。节省时间按 $0.75$ 历史权重 + $0.25$ 新样本权重平滑；并行开销降低时立即采用较小值，升高时按相同权重平滑。其余轮次比较 `saving_ms` 与 `overhead_ms`（前一轮并行门槛 $0.8\times$ 开销，前一轮内联门槛 $1.2\times$ 开销），仅当节省超过门槛时经 `WorkerPool::scoped_dag` 分派，汇合后按注册顺序回放 `Commands`。
-
-### 3.4 `HiGenRuntime`、流送视角预测与视口输入 / HUD
-
-- **`HiGenRuntime`**：每帧由 `WorldStreaming` 驱动，将 `engine-procgen::HiGenScheduler` 产出的程序化微散布直接装入 `FastGeoPage` 挂载至 `World`，零 ECS 实体开销。
-- **流送视角预测（`SimRuntime::stream_world`）**：在后期变换前采样相机，`StreamSources.authority` 取仿真原点，`view` 取相机位置。连续帧按位置差乘 $\text{lookahead\_s} / \max(\text{view\_dt}, 0.001)$ 计算预测偏移，并按 `prediction_limit_m` 或区块边长限幅；历史重置、视图时间不前进或单帧跨越 $\ge 1$ 个区块边长时关闭预测。同步与异步路径共享来源与视锥（`stream_sync_view` / `stream_frame_view`），随后推进静态归档与 HiGen。
-- **视口输入**：经 `engine_sim::{InputEvent, input_keys}` 复用 [engine-input](engine-input.md) 纯数据契约。`CameraController::route_input` 在跟随模式且存在 `SceneControls` 时将操作交由场景，否则交由相机；`ToggleTour` 与 `Reset` 同时清空两边输入。合并键盘与摇杆时仅限幅最大长度以保留微调量，鼠标位移单次积分。`SceneControls::sample` 仅向被控实体输出 `PlayerInput`，暂停帧保留按下边缘直至继续，每帧清空拖动与滚轮增量。
-- **自定义 HUD 与文档测试**：场景经 `SceneBuilder::add_extractor` 注册 `WorldExtractor`，在 `extract` 中构造 `engine_sim::HudFrame` 并写入 `ExtractContext.extensions`（同类型占单一槽位，多生产者须先合并再发布）。内置诊断由 [engine-runtime](engine-runtime.md) 在仿真后追加，分块与绘制见 [engine-hud](engine-hud.md)；`cargo test --doc -p engine-sim` 直接编译并运行 [HUD 手册](engine-hud.md) 中的两个示例。
-
----
-
-## 4. 相关文档
+### 关联文档
 
 - 上游 GPU 总装运行时：[engine-runtime.md](engine-runtime.md)
 - 零 Vulkan 渲染配置与快照扩展契约：[engine-render-api.md](engine-render-api.md)

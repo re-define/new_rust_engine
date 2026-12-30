@@ -1,10 +1,18 @@
-# NewRustEngine 系统架构全景（System Architecture）
+# 系统架构与单帧交接
 
-本文描述 NewRustEngine（Rust 2024 工作区，37 个 Crate）的六层单向依赖拓扑、跨线程并发流水线与单帧端到端数据流。
+从一帧的输入追到输出，可以分清三类所有权。世界拥有实体和驻留状态。渲染端拥有设备资源及其完成时间线。交互宿主拥有窗口、输入与场景音频。计算池和 I/O 池按职责复用，跨线程交换快照、命令与回执。
 
----
+| 要解决的问题 | 生产者与消费者 | 何时可见或可回收 |
+| --- | --- | --- |
+| 大区块进入视野 | I/O 工作者 → 分帧构建 → 世界 | 解码完成仍不可查询，在整区发布时写入位置索引与变更刻度 |
+| 活跃角色跨区 | 移动和物理写入 → 迁移屏障 → 提取 | 同一实体只处理最新位置，空块在修复尾行索引后归还 |
+| 场景事件到点 | 游戏时钟 → 时间线 → 世界消息 → 播放工作线程 | 只在推进帧派发，每个订阅者独立推进游标 |
+| 画面与 HUD | 提取器 → 只读快照 → 渲染系统 → 后处理 | 快照交接后仿真不能改写。设备完成最后一次使用后才能复用 GPU 槽 |
+| 控制台操作 | 工作台 → 类型化命令 → 宿主或运行时 | 接收者验证意图。UI 从最新遥测读取处理结果 |
 
-## 1. 六层 36-Crate 单向依赖拓扑
+详细字段见[接口契约](contracts-and-interfaces.md)，布局和格式见[数据结构与 ABI](data-structures-and-abi.md)，按包定位见[手册目录](README.md)。
+
+## 六层依赖与包的职责
 
 引擎遵循自底向上的六层无环依赖架构，由 `crates/engine-runtime/tests/module_boundaries.rs` 基于离线 Cargo 元数据与源码扫描强制校验（完整依赖策略见[跨模块接口契约](contracts-and-interfaces.md)）：
 
@@ -53,7 +61,7 @@ flowchart TD
 
 [场景音频](modules/engine-audio.md)沿独立路径输出。`engine-sim` 将游戏时间命中的事件写入世界消息。交互宿主在帧末读取，已登记音频的场景独占一个播放控制线程，Kira 管理设备回调及长音频解码。关停时先断开该场景的命令通道并等待控制线程退出。
 
-## 2. 跨线程并发与双线程池执行模型
+## 一帧如何在线程之间交接
 
 交互模式由窗口（UI）、游戏（GT）、物理（PT）、渲染（RT）、RHI 五条主线程协作；GT 与 RT 共享统一的引擎级 `WorkerPool`，后台磁盘读取与解压进入 `IoPool`。无头模式省去 GPUI 窗口线程；资产预览按需使用独立工作线程。GPU 同时在途帧数上限 `MAX_FRAMES_IN_FLIGHT = 2`。
 
@@ -65,6 +73,7 @@ sequenceDiagram
     participant RT as Render Thread + shared WorkerPool
     participant RHI as RHI Thread (Vulkan 3-Queue)
     participant IO as IoPool (Async Disk Read/LZ4)
+    participant AU as 可选的场景音频线程
 
     UI->>GT: engine-input 交换原生鼠标与键盘队列，Studio 另发类型化命令
     Note over GT: 每帧读取 XInput 并合并动作，按需输出震动
@@ -84,6 +93,10 @@ sequenceDiagram
     Note over RHI: Sync2 屏障折叠 -> Graphics / AsyncCompute / Transfer<br/>4-Timeline 提交 -> Present -> 时间线延迟回收
     RT-->>GT: 上一提交的指标或当前同步读回
     GT-->>UI: 按订阅组装并发布三缓冲 TelemetrySnapshot
+    opt 已启用场景音频
+        GT->>AU: 独立游标读取本帧事件和暂停状态
+        Note over AU: 加载流、混音控制、停止与回收
+    end
 ```
 
 ### 并发隔离与防死锁不变量
@@ -95,9 +108,9 @@ sequenceDiagram
 
 ---
 
-## 3. 单帧端到端生命周期（End-to-End Frame Lifecycle）
+## 从仿真到显示的执行顺序
 
-### 3.1 游戏主线程（[`WorldSystemGraph` 默认节点](../crates/engine-sim/src/graph/builtin.rs) + `engine_world::Schedule`）
+### 游戏主线程（[`WorldSystemGraph` 默认节点](../crates/engine-sim/src/graph/builtin.rs) + `engine_world::Schedule`）
 
 1. **异步物理回收（`PhysicsReceive -> PhysicsFeedback / PhysicsWriteback`）**：取回上一帧动态刚体位姿、接触冲量峰值（`StepImpulses`）与触发器事件，刷新 `QueryWorld` 动态 `Qbvh` 分区。
 2. **三态空间流式与程序化生态（`WorldStreaming`）**：
@@ -113,7 +126,7 @@ sequenceDiagram
    - 提交 `PhysicsInputBuffer` 至后台 `PhysicsThread`，主线程并发完成 N-1 物理骨骼融合、插槽变换传播、跨 128 m 区块滞回搬移、`VfxWorld` 帧包编译与 `RvtWorld` 图章推进。
    - 通过 `WorldExtractor` 链组装列式不可变 `RenderSnapshot`（含 `SnapshotExtensions` 与可选 `HudFrame`），并消费渲染线程回传的静态页驻留差集闭合 5 帧 HLOD 预热门控。
 
-### 3.2 渲染线程（`RenderSystemGraph` $\to$ `engine-rdg` 四阶段编译）
+### 渲染线程（`RenderSystemGraph` $\to$ `engine-rdg` 四阶段编译）
 
 1. **反馈消费与持久 `GPUScene` 增量同步（`FeedbackReceive -> Upload -> SceneSync`）**：
    - 工作线程并行准备新注册静态网格数据，渲染线程按静态页与预热页顺序发布槽位；`GeometryStreaming` 将首帧驻留链接合入组表，连同 BVH、簇组、描述符与几何页在单次传输批次中以互不重叠的目标范围提交。
@@ -131,14 +144,20 @@ sequenceDiagram
    - 阶段 3：记录资源寿命并计算图像/缓冲双轨瞬态堆的放置与别名（已录制命令保持当帧地址有效，重排后的布局在下帧绑定目标前生效，配置变更时失效重算）；
    - 阶段 4：32 槽 Split-Barrier 提升 + `MergeRenderPasses` + `WorkerPool` 并行录制连续 Compute 次级命令缓冲，产出 `RhiFramePacket`。
 
-### 3.3 RHI 提交线程（`RhiThread` Vulkan 1.4/1.3 执行）
+### RHI 提交线程（`RhiThread` Vulkan 1.4/1.3 执行）
 
 - 将同批所有内存屏障、Buffer 屏障与同布局图像屏障按位或折叠为单条全局 `VkMemoryBarrier2`；
 - 按 4-Timeline 协议（中间 Graphics 分叉走专用 `fork_timeline`，仅最末 Graphics 批次 Signal 单调帧号 `graphics_timeline`）执行 `vkQueueSubmit2` 与 `vkQueuePresentKHR`，并按已完成时间线无阻塞回收延迟销毁资源、Bindless 槽位与 `StagingRingBuffer` 空间。
 
 ---
 
-## 4. 延伸阅读
+## 三个容易混淆的时刻
+
+- **读完与可查询**　异步票据完成后，`ready_bytes` 继续包含分帧构建的原始载荷。撤销请求时同时退还预留句柄、隐藏块与临时列页。只有发布后的实体才参与一般查询。
+- **跨区与改变组件**　蓝图行第一次离开源区块时迁出区块组件页。此后仅改变空间行与索引，跨区本身不应触发新的原型搬迁。组件增删仍可能改变原型。
+- **事件到期与听见声音**　到期由游戏时间确定。设备播放还要经过命令队列、解码和硬件缓冲。`audio status` 可区分时间未到、无设备和解码错误。
+
+## 维护入口
 
 - [核心、VFX 与 HUD 的跨语言布局与磁盘格式](data-structures-and-abi.md)
 - [跨模块 Trait、开放注册表与本地边界检查](contracts-and-interfaces.md)

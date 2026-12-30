@@ -1,12 +1,14 @@
-# `engine-ui` — 视口、控制台与按需检视器
+# `engine-ui` — 工作台、控制台与只读预览
 
-`crates/engine-ui` 位于第 4 层。工作区内仅依赖启用 `bridge` 的 `engine-telemetry`，使用 [工作区清单](../../Cargo.toml) 锁定的同版 `gpui` 与 `gpui_platform`（另依赖 `image`、`raw-window-handle`、`anyhow` 及 Windows 下的 `windows-sys`）。渲染器、场景、模拟器与原生输入后端由宿主组装，依赖隔离边界见 [契约与接口](../contracts-and-interfaces.md)。
+- **所属层级**　Layer 4
+- **Crate 路径**　`crates/engine-ui`
+- **实现入口**　[studio.rs](../../crates/engine-ui/src/studio.rs) · [studio/console/command.rs](../../crates/engine-ui/src/studio/console/command.rs) · [viewport.rs](../../crates/engine-ui/src/viewport.rs)
 
----
+## 职责与边界
 
-控制台支持 `audio list` 和 `audio status` 查询当前场景，`audio at 2.5 bell` 按绝对游戏时间请求播放。界面只构造 `commands::Audio`，除数值校验外，资源和设备检查由 Studio 完成。 详见[音频手册](engine-audio.md)。
+默认窗口展示渲染画面和控制台，其他面板由命令按需打开。GPUI 处理工作台交互，主视口玩法输入归原生输入模块。资产预览仅改变预览相机。
 
-## 1. 工作台布局与控制台命令
+### 工作台布局与控制台命令
 
 启动时 Vulkan 视口占据控制台上方全部可用区域，`StudioLaunchOptions::default()` 将 `initial_tab` 设为 `None`（默认无固定工具栏、状态栏或侧栏）。窗口标题初始为 `Citadel Studio`，收到场景工程快照后附加场景名并随切换更新。传入 `--ui-tab <panel>` 可在启动时打开指定检视器；`ui hide` 或面板右上角 **Hide** 恢复默认布局。
 
@@ -33,27 +35,31 @@
 
 HUD 合成路径见 [engine-hud](engine-hud.md) 与 [render-post](render-post.md)。
 
----
+## 数据流与生命周期
 
-## 2. 窗口、输入隔离与线程生命周期
+解析器把一行文本变成面板动作、查询或类型化命令。游戏线程处理状态变化并发布只读遥测。UI 按版本和订阅情况刷新，关闭面板时解除订阅并释放预览引用。
 
-- **异步开窗与原生视口**：GPUI 经 `gpui_platform::application()` 创建平台实例，`App::open_window` 先建隐藏外壳，待原生视口创建成功再安装 `StudioView` 并显示主窗口，`launch_gpui_studio_with_options` 将 `Result<Rc<dyn ViewportSurface>>` 交回宿主（图形版 PerMonitorV2 与 Common Controls 清单由 `gpui_platform` 提供）。
-- **像素对齐的原生子窗口**：`ViewportSurface` 暴露原生窗口/显示句柄、像素尺寸与布局元素。Windows 下使用主窗口持有的 `WS_POPUP`（`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`）供 Vulkan 交换链直接呈现。布局与缩放时将 GPUI 逻辑四边乘缩放率后分别舍入再算宽高，避免非整数 DPI 与相邻控件出现缝隙；最小化或布局为空时隐藏视口。
-- **输入直连与焦点互斥**：宿主将原生句柄交予 [engine-input](engine-input.md)，主视口键鼠、滚轮、捕获与手柄均由原生后端直连处理，不经 GPUI 或 `UiBridge` 转发。宿主与 `StudioLaunchOptions.console_focus` 共享 `Arc<AtomicBool>`：为 `true` 时控制台独占文本编辑、原生后端暂停游戏输入。浮动预览窗口交互仅控制预览相机。
-- **桥接通道与按需轮询**：`UiBridge.cmd_tx` 发送 `SetPanel(Option<&'static str>)`、`SetHud` 等类型化 `UiCommand`；`GPU` 面板仅在可见且未冻结时每 12 帧请求一次硬件时间戳采样。主线程前景异步任务约每 16 ms 轮询连接、`telemetry_rx`（三缓冲快照）与 `preview_rx`（BGRA8 预览帧），不依赖绘制回调（最小化时仍可收帧与退出）且不限制 Vulkan 帧率；关闭检视器时帧号递增不触发静态控制台重绘。操作反馈按 `SceneProjectSnapshot.revision`、手柄回复按 `console_reply` 序号去重。
-- **无损关闭握手与自动验收**：关闭主窗口或达到 `auto_close_after_frames`（需引擎帧号达标且 GPUI 至少绘制 4 帧，无面板时输出 `tab=none`）时，主窗口仅发送一次 `UiCommand::shutdown()`、关闭预览并保持消息泵运行；待游戏线程排空并释放交换链后丢弃 `EngineBridgeEnd`，主窗口检测到断开再销毁原生视口，防止末帧 `ERROR_SURFACE_LOST_KHR`。
+控制台支持 `audio list` 和 `audio status` 查询当前场景，`audio at 2.5 bell` 按绝对游戏时间请求播放。界面只构造 `commands::Audio`，除数值校验外，资源和设备检查由 Studio 完成。 详见[音频手册](engine-audio.md)。
 
----
+### 窗口、输入隔离与线程生命周期
 
-## 3. 场景工程、会话代次与只读资产预览
+- **异步开窗与原生视口**　GPUI 经 `gpui_platform::application()` 创建平台实例，`App::open_window` 先建隐藏外壳，待原生视口创建成功再安装 `StudioView` 并显示主窗口，`launch_gpui_studio_with_options` 将 `Result<Rc<dyn ViewportSurface>>` 交回宿主（图形版 PerMonitorV2 与 Common Controls 清单由 `gpui_platform` 提供）。
+- **像素对齐的原生子窗口**　`ViewportSurface` 暴露原生窗口/显示句柄、像素尺寸与布局元素。Windows 下使用主窗口持有的 `WS_POPUP`（`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`）供 Vulkan 交换链直接呈现。布局与缩放时将 GPUI 逻辑四边乘缩放率后分别舍入再算宽高，避免非整数 DPI 与相邻控件出现缝隙。最小化或布局为空时隐藏视口。
+- **输入直连与焦点互斥**　宿主将原生句柄交予 [engine-input](engine-input.md)，主视口键鼠、滚轮、捕获与手柄均由原生后端直连处理，不经 GPUI 或 `UiBridge` 转发。宿主与 `StudioLaunchOptions.console_focus` 共享 `Arc<AtomicBool>`：为 `true` 时控制台独占文本编辑、原生后端暂停游戏输入。浮动预览窗口交互仅控制预览相机。
+- **桥接通道与按需轮询**　`UiBridge.cmd_tx` 发送 `SetPanel(Option<&'static str>)`、`SetHud` 等类型化 `UiCommand`；`GPU` 面板仅在可见且未冻结时每 12 帧请求一次硬件时间戳采样。主线程前景异步任务约每 16 ms 轮询连接、`telemetry_rx`（三缓冲快照）与 `preview_rx`（BGRA8 预览帧），不依赖绘制回调（最小化时仍可收帧与退出）且不限制 Vulkan 帧率；关闭检视器时帧号递增不触发静态控制台重绘。操作反馈按 `SceneProjectSnapshot.revision`、手柄回复按 `console_reply` 序号去重。
+- **无损关闭握手与自动验收**　关闭主窗口或达到 `auto_close_after_frames`（需引擎帧号达标且 GPUI 至少绘制 4 帧，无面板时输出 `tab=none`）时，主窗口仅发送一次 `UiCommand::shutdown()`、关闭预览并保持消息泵运行。待游戏线程排空并释放交换链后丢弃 `EngineBridgeEnd`，主窗口检测到断开再销毁原生视口，防止末帧 `ERROR_SURFACE_LOST_KHR`。
 
-- **工程与资产管理（`ui assets`）**：支持打开工程目录/`scene.json`、新建工程、切换已发现场景、挂载搜索目录、导入本地副本或链接外部资产；目录单次遍历筛选，点击预览时才复制选中项概要。导入、链接与预览均不摆放或修改场景物体，清单已有 `placements` 仅在加载场景时生效。
-- **未保存清单切换确认**：修改清单后切换/重载/新建工程会在面板内提示 **Save & switch**（保存失败可重试）、**Discard & switch**（丢弃未保存清单改动，保留已导入磁盘文件）或 **Cancel**。
-- **会话代次隔离与预览状态机**：目录行、文件选择器与浮动预览窗口均捕获发起时的 `SceneProjectSnapshot.session`；切换、同路径重载或失败回滚均推进代次，旧回调与迟到预览窗口均被拒收，并自动关闭旧预览、解除 GPU 面板冻结。`Preview` 在关闭、开窗中与可见间切换，等待期间多次点击仅保留末次选择；滚轮缩放经 `ScrollEvent` 仅作用于预览窗口，预览帧按请求序号与资产身份过滤迟到帧。
+### 场景工程、会话代次与只读资产预览
 
----
+- **工程与资产管理（`ui assets`）**　支持打开工程目录/`scene.json`、新建工程、切换已发现场景、挂载搜索目录、导入本地副本或链接外部资产。目录单次遍历筛选，点击预览时才复制选中项概要。导入、链接与预览均不摆放或修改场景物体，清单已有 `placements` 仅在加载场景时生效。
+- **未保存清单切换确认**　修改清单后切换/重载/新建工程会在面板内提示 **Save & switch**（保存失败可重试）、**Discard & switch**（丢弃未保存清单改动，保留已导入磁盘文件）或 **Cancel**。
+- **会话代次隔离与预览状态机**　目录行、文件选择器与浮动预览窗口均捕获发起时的 `SceneProjectSnapshot.session`；切换、同路径重载或失败回滚均推进代次，旧回调与迟到预览窗口均被拒收，并自动关闭旧预览、解除 GPU 面板冻结。`Preview` 在关闭、开窗中与可见间切换，等待期间多次点击仅保留末次选择；滚轮缩放经 `ScrollEvent` 仅作用于预览窗口，预览帧按请求序号与资产身份过滤迟到帧。
 
-## 4. 模块布局与插件扩展
+## 修改与扩展
+
+新增面板注册 `StudioPanel` 并定义订阅和关闭时机。新增控制台命令同步更新帮助、解析、命令协议和宿主回执。禁止在 UI 层直接持有可写世界或设备句柄。
+
+### 模块布局与插件扩展
 
 核心模块位于 `crates/engine-ui/src/`：
 - `src/viewport.rs`：原生表面句柄封装、Win32 `WS_POPUP` 子窗口与 DPI 四边舍入布局。
@@ -73,3 +79,9 @@ pub trait StudioPanel: 'static {
 ```
 
 交互宿主入口见 [citadel-studio](citadel-studio.md)，命令与遥测协议见 [engine-telemetry](engine-telemetry.md)。
+
+## 验证与排障
+
+在仓库根目录运行 `cargo test --locked -p engine-ui`。
+
+用无效参数、重复命令与同序号回复检查解析和去重。真实窗口再测面板显隐、焦点切换、预览关闭与场景重载，确认控制台抢焦时不会触发角色移动。

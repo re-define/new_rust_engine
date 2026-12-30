@@ -142,12 +142,25 @@ fn build_cpu_and_cook_cells_run_without_vulkan() -> Result<()> {
     let legacy = r.parse(&spec.to_string(), Path::new("cpu_demo/scene.json"))?;
     assert!(legacy.manifest.audio.is_empty());
     let tmp = tempfile::tempdir()?;
-    std::fs::write(tmp.path().join("bell.wav"), b"copy verbatim")?;
+    std::fs::create_dir(tmp.path().join("audio"))?;
+    std::fs::write(tmp.path().join("audio/bell.wav"), b"copy verbatim")?;
+    // Exercise the documented scene fragment in both the authoring and
+    // the cooked package, including a second ID referring to the same file.
+    let manual = include_str!("../../../../docs/modules/engine-audio.md");
+    let json = manual
+        .split_once("```json")
+        .expect("audio JSON example")
+        .1
+        .split_once("```")
+        .expect("closed audio example")
+        .0;
     let mut spec = spec;
-    spec["audio"] = serde_json::json!({
-        "clips": [{"id":"bell","file":"bell.wav"},{"id":"echo","file":"bell.wav"}],
-        "cues": [{"at_s": 2.5, "event":{"op":"play","clip":"bell"}}]
-    });
+    let mut fragment = serde_json::from_str::<serde_json::Value>(json)?;
+    spec["audio"] = fragment["audio"].take();
+    spec["audio"]["clips"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id":"echo","file":"audio/bell.wav"}));
     let pkg = r.parse(&spec.to_string(), &tmp.path().join("scene.json"))?;
     let (ctx, count) = pkg.build_cpu(Path::new("."), 3, None)?;
     assert_eq!(count, 3);
@@ -163,8 +176,8 @@ fn build_cpu_and_cook_cells_run_without_vulkan() -> Result<()> {
         info.file_bytes,
         dir.join("cell_0_0.wcell").metadata()?.len()
     );
-    std::fs::remove_file(tmp.path().join("bell.wav"))?;
-    assert_eq!(std::fs::read(dir.join("bell.wav"))?, b"copy verbatim");
+    std::fs::remove_file(tmp.path().join("audio/bell.wav"))?;
+    assert_eq!(std::fs::read(dir.join("audio/bell.wav"))?, b"copy verbatim");
     let (mut loaded, _) = cooked.build_cpu(tmp.path(), 3, None)?;
     let timeline = loaded
         .world

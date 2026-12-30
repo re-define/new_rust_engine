@@ -1,62 +1,46 @@
-# `engine-telemetry` 模块技术文档
+# `engine-telemetry` — 控制台命令、只读快照与诊断采样
 
-> **架构层级**：Layer 0 — GPU 剖析/显存遥测值类型与 UI ↔ 游戏线程无锁双向桥接契约层  
-> **物理路径**：[`crates/engine-telemetry/`](../../crates/engine-telemetry/)
+- **所属层级**　Layer 0
+- **Crate 路径**　`crates/engine-telemetry`
+- **实现入口**　[bridge.rs](../../crates/engine-telemetry/src/bridge.rs) · [timeline.rs](../../crates/engine-telemetry/src/timeline.rs) · [memory.rs](../../crates/engine-telemetry/src/memory.rs)
 
-`engine-telemetry` 按编译特性分离基础诊断、资产目录与工作台通信（边界约束见[接口契约](../contracts-and-interfaces.md)）：
-- **默认模式（无外部依赖）**：开放调试视图注册表、多队列 GPU 时间戳剖析、14 类显存账本与迟滞压力状态机、资产预览枚举；供渲染与后端模块直接依赖。
-- **`catalog = ["dep:engine-core"]`**：向 `engine-sim` 提供工程目录、资产来源清单与预览 DTO，不引入命令总线或时间线。
-- **`bridge = ["catalog", "dep:engine-jobs", "dep:crossbeam-channel"]`**：供 `engine-runtime` 与 `engine-ui` 提供双向无锁桥接、开放命令/遥测扩展及 120 帧卡顿与 RDG 甘特图历史。
+## 职责与边界
 
----
+这个包定义 UI 与引擎共享的值和命令。设备句柄、世界可变借用和 GPUI 控件都留在各自宿主。仿真可单独使用目录功能，避免引入交互桥。
+
+## 数据流与生命周期
+
+用户操作通过类型化命令送达拥有者。运行时把检查结果写入新快照，工作台只读取已发布的完整版本。切换项目时用会话代次拒绝过期资产引用，`console_reply` 按序号只显示一次。
 
 `commands::Audio` 描述操作意图，不携带文件名或设备句柄。`console_reply` 为手柄和音频共用的最近回复，同一份遥测只保留最新回复，UI 按序号去重。 详见[音频手册](engine-audio.md)。
 
-## 1. 源码布局
+### 内存布局与所有权
 
-| 源码文件 | 核心公开类型 | 职责说明 |
-| :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-telemetry/src/lib.rs) | `DebugViewId`、`DebugViewDesc`、`DebugViewRegistry`、`debug_view_registry()`、`mib()` | 开放调试视图注册表、CLI 解析、图例、快捷键循环与 MiB 换算 |
-| [`src/gpu.rs`](../../crates/engine-telemetry/src/gpu.rs) | `GpuQueue`、`GpuPassKind`、`GpuPass`、`GpuBatch`、`GpuProfileMode`、`GpuFrame` | Graphics / AsyncCompute / Transfer 三队列剖析记录与 `Isolated` / `Overlap` 计时模式 |
-| [`src/memory.rs`](../../crates/engine-telemetry/src/memory.rs) | `MemoryClass`、`MemoryUsage`、`GpuMemoryStats`、`DeviceMemoryBudget`、`DeletionStats`、`MemoryPressure`、`RenderMemoryStats` | 14 类显存实时/峰值账本与整数迟滞压力评估 |
-| [`src/preview.rs`](../../crates/engine-telemetry/src/preview.rs) | `AssetPreviewMode`、`PreviewLightPreset`、`TextureChannelMode`、`MaterialShapeMode` | 无特性依赖的资产预览模式单源枚举（由 `engine-assets` 与 `engine-ui` 共用） |
-| [`src/assets.rs`](../../crates/engine-telemetry/src/assets.rs) | `AssetOriginKind`、`AssetCategory`、`SceneProjectEntry`、`SceneAssetSummary`、`SceneProjectSnapshot`、`SelectedEntityAssets`、`AssetPreviewRequest`、`AssetPreviewFrame` | `catalog` 特性：工程目录、资产来源清单与预览子窗口 DTO |
-| [`src/bridge.rs`](../../crates/engine-telemetry/src/bridge.rs) | `UiCommand`、`commands::*`、`TelemetrySections`、`TelemetrySnapshot`、`UiBridge`、`EngineBridgeEnd`、`create_ui_bridge` | `bridge` 特性：开放命令通道、三缓冲遥测快照与预览帧三缓冲通道 |
-| [`src/timeline.rs`](../../crates/engine-telemetry/src/timeline.rs) | `FrameTimingSample`、`RdgGanttEntry`、`RdgTelemetrySummary`、`FrameTimelineHistory` | `bridge` 特性：120 帧滚动时间轴、卡顿检测与 RDG 甘特图摘要 |
-
----
-
-## 2. 核心数据结构与内存布局
-
-- **`DebugViewId`（`#[repr(transparent)] pub struct DebugViewId(pub u32)`）与 `DebugViewRegistry`**：内置常量 `LIT=0`、`CLUSTERS=1`、`CLOD=2`、`VOXELS=3`、`VIS_BUFFER=4`、`NORMALS=5`、`ROUGHNESS=6`、`MOTION_VECTORS=7` 与着色器 `DebugViewPush.mode` 一一对应。特性包或插件通过 `debug_view_registry().register(...)` 动态分配 `>= 8` 的 ID；Studio 面板与 `--debug-view` CLI 共用注册表中的名称、别名、标签与图例。名称与别名忽略 ASCII 大小写并优先保留首次注册，重复别名返回原 ID 且不遮蔽已有视图。
-- **`MemoryClass`（`#[repr(u8)]`，14 类）**：`Scene(0)`、`Geometry(1)`、`GeometryPool(2)`、`Texture(3)`、`TexturePool(4)`、`Shadow(5)`、`Visibility(6)`、`Frame(7)`、`Target(8)`、`Transient(9)`、`RayTracing(10)`、`Compute(11)`、`Upload(12)`、`Readback(13)`。`GpuMemoryStats` 内嵌定长 `[MemoryUsage; 14]`（`Copy` 值类型，无堆分配），`MemoryUsage::remove` 使用饱和减法防下溢。
-- **开放命令与遥测扩展**：
+- **`DebugViewId`（`#[repr(transparent)] pub struct DebugViewId(pub u32)`）与 `DebugViewRegistry`**　内置常量 `LIT=0`、`CLUSTERS=1`、`CLOD=2`、`VOXELS=3`、`VIS_BUFFER=4`、`NORMALS=5`、`ROUGHNESS=6`、`MOTION_VECTORS=7` 与着色器 `DebugViewPush.mode` 一一对应。特性包或插件通过 `debug_view_registry().register(...)` 动态分配 `>= 8` 的 ID。Studio 面板与 `--debug-view` CLI 共用注册表中的名称、别名、标签与图例。名称与别名忽略 ASCII 大小写并优先保留首次注册，重复别名返回原 ID 且不遮蔽已有视图。
+- **`MemoryClass`（`#[repr(u8)]`，14 类）**　`Scene(0)`、`Geometry(1)`、`GeometryPool(2)`、`Texture(3)`、`TexturePool(4)`、`Shadow(5)`、`Visibility(6)`、`Frame(7)`、`Target(8)`、`Transient(9)`、`RayTracing(10)`、`Compute(11)`、`Upload(12)`、`Readback(13)`。`GpuMemoryStats` 内嵌定长 `[MemoryUsage; 14]`（`Copy` 值类型，无堆分配），`MemoryUsage::remove` 使用饱和减法防下溢。
+- **开放命令与遥测扩展**
   - `UiCommand` 封装 `name: &'static str`、`project: Option<ProjectSessionId>` 与 `payload: Box<dyn Any + Send + Sync>`；`cmd.downcast::<MyCmd>()` 匹配失败时保留项目代次供继续链式匹配。
   - `TelemetrySections` 以 `HashMap<TypeId, Arc<dyn Any + Send + Sync>>`（支持零拷贝 `insert_arc`）向 `TelemetrySnapshot` 注入自定义只读面板数据。
   - `FrameTimelineHistory` 内嵌 `pub rdg: RdgTelemetrySummary`。
-- **双向无锁桥 `create_ui_bridge`**：UI $\to$ GT 为无界 `Sender<UiCommand>`（主视口原生输入由[engine-input](engine-input.md)独立传输）；GT $\to$ UI 为两条无等待三缓冲通道（`TelemetrySnapshot` 与 `Option<Arc<AssetPreviewFrame>>`）。
+- **双向无锁桥 `create_ui_bridge`**　UI $\to$ GT 为无界 `Sender<UiCommand>`（主视口原生输入由[engine-input](engine-input.md)独立传输）。GT $\to$ UI 为两条无等待三缓冲通道（`TelemetrySnapshot` 与 `Option<Arc<AssetPreviewFrame>>`）。
 
----
+### 关键接口契约
 
-## 3. 关键接口契约
+#### 命令、会话代次与快照订阅
 
-### 3.1 命令、会话代次与快照订阅
+- **连接态与关闭顺序**　`UiBridge::is_connected` 通过 `Weak<()>` 观测游戏线程持有的 `EngineBridgeEnd` 生命周期（首帧发布前即可识别断开）。三缓冲仅保留最新已发布状态，需保序的操作走 `cmd_tx` / `cmd_rx`（Studio 关窗同步约定见[接口契约](../contracts-and-interfaces.md)）。
+- **工程会话隔离**　`SceneProjectSnapshot.session: ProjectSessionId` 标识一次场景与资产注册表生命周期。工程加载、资产引用管理与目录切换命令由 `session.*` 构造，宿主按 `UiCommand::project_session()` 拒绝过期命令。`AddAssetReference { path, copy_into_project }` 只登记资产不新增场景实例，预览相机操作只作用于预览窗口。`pending_switch` 存在时，`commands::ResolveSceneSwitch { revision, choice }` 仅对同代次同版本生效（`SwitchChoice::{Save, Discard, Cancel}`）。
+- **按需面板订阅与常驻摘要**　`commands::SetPanel(Option<&'static str>)` 默认 `None`（仅保留视口与控制台），`chunks`、`controls`、`environment`、`gpu`、`timeline` 按需填充对应数据。`SceneProjectSnapshot` 与区块摘要 `Arc<[ChunkSummaryItem]>` 跨快照共享 `Arc`。未订阅检视器时，`TelemetrySnapshot` 仍维护 `total_entities`、`active_agents`、`total_agents`、三态区块计数、`pending_reads`、`pending_bytes`、`ready_bytes` 与 `deferred_transitions` 供控制台查询（渲染器 HUD 直接读取当帧仿真结果，不依赖桥接通道）。
+- **HUD 与手柄命令**　`commands::SetHud` 的五个 `Option<bool>`（`visible`、`stats`、`crosshair`、`ecs`、`streaming`）独立生效，`None` 保留原值。试振反馈 `console_reply: Option<(u64, Arc<str>)>` 带序号防重复输出。
 
-- **连接态与关闭顺序**：`UiBridge::is_connected` 通过 `Weak<()>` 观测游戏线程持有的 `EngineBridgeEnd` 生命周期（首帧发布前即可识别断开）。三缓冲仅保留最新已发布状态，需保序的操作走 `cmd_tx` / `cmd_rx`（Studio 关窗同步约定见[接口契约](../contracts-and-interfaces.md)）。
-- **工程会话隔离**：`SceneProjectSnapshot.session: ProjectSessionId` 标识一次场景与资产注册表生命周期；工程加载、资产引用管理与目录切换命令由 `session.*` 构造，宿主按 `UiCommand::project_session()` 拒绝过期命令。`AddAssetReference { path, copy_into_project }` 只登记资产不新增场景实例，预览相机操作只作用于预览窗口。`pending_switch` 存在时，`commands::ResolveSceneSwitch { revision, choice }` 仅对同代次同版本生效（`SwitchChoice::{Save, Discard, Cancel}`）。
-- **按需面板订阅与常驻摘要**：`commands::SetPanel(Option<&'static str>)` 默认 `None`（仅保留视口与控制台），`chunks`、`controls`、`environment`、`gpu`、`timeline` 按需填充对应数据；`SceneProjectSnapshot` 与区块摘要 `Arc<[ChunkSummaryItem]>` 跨快照共享 `Arc`。未订阅检视器时，`TelemetrySnapshot` 仍维护 `total_entities`、`active_agents`、`total_agents`、三态区块计数、`pending_reads`、`pending_bytes`、`ready_bytes` 与 `deferred_transitions` 供控制台查询（渲染器 HUD 直接读取当帧仿真结果，不依赖桥接通道）。
-- **HUD 与手柄命令**：`commands::SetHud` 的五个 `Option<bool>`（`visible`、`stats`、`crosshair`、`ecs`、`streaming`）独立生效，`None` 保留原值；试振反馈 `console_reply: Option<(u64, Arc<str>)>` 带序号防重复输出。
+#### GPU 与显存
 
-### 3.2 GPU 与显存
+1. **队列局部时钟契约（`GpuPass` / `GpuBatch`）**　`start_ms` 仅相对于本帧当前硬件队列的首个时间戳起点，不同队列时钟相互独立。批次内任一 Pass 时间戳未就绪（`None`）时，`GpuBatch::duration_ms()` 整体返回 `None`，不以 `0.0` 污染分位数统计。
+2. **纯观测非侵入契约（`MemoryPressure`）**　仅供遥测告警与报表展示，不反向影响流送决策、队列容量或渲染画质。
 
-1. **队列局部时钟契约（`GpuPass` / `GpuBatch`）**：`start_ms` 仅相对于本帧当前硬件队列的首个时间戳起点，不同队列时钟相互独立。批次内任一 Pass 时间戳未就绪（`None`）时，`GpuBatch::duration_ms()` 整体返回 `None`，不以 `0.0` 污染分位数统计。
-2. **纯观测非侵入契约（`MemoryPressure`）**：仅供遥测告警与报表展示，不反向影响流送决策、队列容量或渲染画质。
+### 计算方法与适用条件
 
----
-
-## 4. 核心算法与数学公式
-
-### 4.1 双量表整数交叉乘法迟滞显存压力状态机（`MemoryPressure::next`）
+#### 双量表整数交叉乘法迟滞显存压力状态机（`MemoryPressure::next`）
 
 同时独立评估两个可能重叠的物理量表（不相加）：
 - 量表 1（驱动预算或物理堆）：若 `driver_budget_bytes > 0` 取 $(U_1, L_1) = (\text{driver\_usage}, \text{driver\_budget})$，否则取 $(\text{live\_local}, \text{heap\_bytes})$；
@@ -69,11 +53,11 @@ $$
 $$
 
 带迟滞环的状态转移规则：
-- **`Critical`**：当前已处 `Critical` 时维持阈值为 **$92\%$**，从低态进入阈值为 **$97\%$**；
-- **`High`**（未达 `Critical` 时）：从 `Normal` 进入阈值为 **$90\%$**，当前已处 `High` 或从 `Critical` 回落时维持阈值为 **$85\%$**（降至 $<85\%$ 才恢复 `Normal`）；
-- **`Normal`**：其余情况。
+- **`Critical`**　当前已处 `Critical` 时维持阈值为 **$92\%$**，从低态进入阈值为 **$97\%$**。
+- **`High`**（未达 `Critical` 时）：从 `Normal` 进入阈值为 **$90\%$**，当前已处 `High` 或从 `Critical` 回落时维持阈值为 **$85\%$**（降至 $<85\%$ 才恢复 `Normal`）。
+- **`Normal`**　其余情况。
 
-### 4.2 120 帧滚动动态基线卡顿（Hitch）检测
+#### 120 帧滚动动态基线卡顿（Hitch）检测
 
 `FrameTimelineHistory` 维护最近 $N \le 120$ 帧样本，推入新帧前根据当前滑动均值 $\bar{t}$ 计算自适应卡顿门限：
 
@@ -86,3 +70,25 @@ t_{\text{hitch}} = \max(20.0\text{ ms},\; 2.0 \cdot t_{\text{base}})
 $$
 
 当 `sample.frame_ms > t_hitch` 时标记 `hitch = true` 并累加 `hitch_count`。`hitch_threshold_ms` 保留判定本帧时使用的阈值，防止尖峰抬高用于解释自身的基线。推入后，P99（与基准报告的 P95）采用最近秩法，经 `select_nth_unstable_by` 直接选取 0 起始升序下标 $\lceil 99N / 100 \rceil - 1$，无需完整排序；窗口满 100 帧时 P99 对应第 99 小样本，单个最慢帧不影响该值。
+
+## 修改与扩展
+
+新增可选诊断块优先用 `TelemetrySections`，明确订阅条件、采样周期与过期值处理。新增命令需同时覆盖构造、运行时分发、失败回报和 UI 展示。
+
+### 源码布局
+
+| 源码文件 | 核心公开类型 | 职责说明 |
+| :--- | :--- | :--- |
+| [`src/lib.rs`](../../crates/engine-telemetry/src/lib.rs) | `DebugViewId`、`DebugViewDesc`、`DebugViewRegistry`、`debug_view_registry()`、`mib()` | 开放调试视图注册表、CLI 解析、图例、快捷键循环与 MiB 换算 |
+| [`src/gpu.rs`](../../crates/engine-telemetry/src/gpu.rs) | `GpuQueue`、`GpuPassKind`、`GpuPass`、`GpuBatch`、`GpuProfileMode`、`GpuFrame` | Graphics / AsyncCompute / Transfer 三队列剖析记录与 `Isolated` / `Overlap` 计时模式 |
+| [`src/memory.rs`](../../crates/engine-telemetry/src/memory.rs) | `MemoryClass`、`MemoryUsage`、`GpuMemoryStats`、`DeviceMemoryBudget`、`DeletionStats`、`MemoryPressure`、`RenderMemoryStats` | 14 类显存实时/峰值账本与整数迟滞压力评估 |
+| [`src/preview.rs`](../../crates/engine-telemetry/src/preview.rs) | `AssetPreviewMode`、`PreviewLightPreset`、`TextureChannelMode`、`MaterialShapeMode` | 无特性依赖的资产预览模式单源枚举（由 `engine-assets` 与 `engine-ui` 共用） |
+| [`src/assets.rs`](../../crates/engine-telemetry/src/assets.rs) | `AssetOriginKind`、`AssetCategory`、`SceneProjectEntry`、`SceneAssetSummary`、`SceneProjectSnapshot`、`SelectedEntityAssets`、`AssetPreviewRequest`、`AssetPreviewFrame` | `catalog` 特性：工程目录、资产来源清单与预览子窗口 DTO |
+| [`src/bridge.rs`](../../crates/engine-telemetry/src/bridge.rs) | `UiCommand`、`commands::*`、`TelemetrySections`、`TelemetrySnapshot`、`UiBridge`、`EngineBridgeEnd`、`create_ui_bridge` | `bridge` 特性：开放命令通道、三缓冲遥测快照与预览帧三缓冲通道 |
+| [`src/timeline.rs`](../../crates/engine-telemetry/src/timeline.rs) | `FrameTimingSample`、`RdgGanttEntry`、`RdgTelemetrySummary`、`FrameTimelineHistory` | `bridge` 特性：120 帧滚动时间轴、卡顿检测与 RDG 甘特图摘要 |
+
+## 验证与排障
+
+在仓库根目录运行 `cargo test --locked -p engine-telemetry --features bridge`。
+
+反馈丢失先核对命令是否被处理、快照是否发布、接收端是否已见过该序号。检查延迟统计时分清瞬时值和滚动窗口，避免在快照路径复制整个资产库。

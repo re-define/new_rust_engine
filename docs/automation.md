@@ -1,6 +1,14 @@
-# 推送前的本地检查
+# 从本地复现到推送前验收
 
-全部检查在本地开发机运行。Git 的 [pre-push 钩子](../.githooks/pre-push) 在传输对象前调用[统一脚本](../scripts/check.ps1)，任一步失败即中止推送，不依赖远端 CI 或仓库密钥。
+所有检查先在本地运行。[pre-push 钩子](../.githooks/pre-push) 在传输对象前调用 [PowerShell 7 脚本](../scripts/check.ps1)，任何阶段失败都会中止本次推送。先用最小套件定位问题，再执行与交付范围一致的完整检查。
+
+| 当前改动 | 首次运行 | 如何判断下一步 |
+| --- | --- | --- |
+| 文档、依赖或目录 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts` | 查看包名、层级、链接和手册结构。改示例还需运行对应包测试 |
+| 流送与跨区 | `cargo test --locked -p engine-world -p engine-sim` | 核对取消、重访、顺序和容量，再按[实测方法](validation.md)运行两种基准 |
+| 场景音频 | `cargo test --locked -p engine-audio --features native` | 采样验证使用内存后端。真实设备用[播放探针](modules/engine-audio.md)单独验证 |
+| 图形与窗口 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu` | 读取每个场景的资源、队列、画质和窗口日志，缺设备时记录未覆盖项 |
+| 准备交付 | `pwsh -NoProfile -File scripts/check.ps1 -Suite All` | 确认真机套件实际运行，带 SDK 时加 `-Dlss` |
 
 ## 环境前提与钩子启用
 
@@ -36,10 +44,10 @@ git rev-parse --git-path hooks/pre-push
 
 每轮输出写入独占目录 `target/tmp/checks/<时间>/`（`-ReportName` 可自定义新名，禁止复用旧目录）。窗口验证会短暂弹出 Studio 并自动关闭，期间保持桌面可用且勿手动提前关闭；脚本直接启动 Cargo JSON 返回的本次构建产物，校验时的 FPS 不作性能对照。
 
-## 检查职责与失败定位
+## 根据失败日志定位责任包
 
 - **[架构边界](../crates/engine-runtime/tests/module_boundaries.rs)**：基于离线锁定 Cargo 元数据校验六层拓扑、直接与传递依赖、可选特性转发及后端泄漏，先查报错依赖链再对照[接口契约](contracts-and-interfaces.md)。
-- **[文档一致性](../crates/engine-runtime/tests/documentation.rs)**：校验 36 份手册、分层表、架构图及所有本地链接与源码路径（区分大小写）；外链、锚点与自然语言描述仍需人工复核，UAF 动画图示例由 `engine-uaf` 测试验证。
+- **[文档一致性](../crates/engine-runtime/tests/documentation.rs)**：按 Cargo 元数据核对每个包的手册、分层表与架构图，检查本地链接、源码树和大小写。[结构检查](../crates/engine-runtime/tests/documentation/maintenance.rs)按[文档规范](writing-guide.md)要求四个有正文的章节、本包实现入口及验证命令。外链、锚点与自然语言仍需人工复核。UAF 动画图示例由 `engine-uaf` 测试验证。
 - **[仓库卫生](../crates/engine-runtime/tests/repo_hygiene.rs)**：扫描 `crates/`、`apps/`、`scenes/` 与 `shaders/`，禁止 `#[allow(dead_code/too_many_arguments/warnings)]`，限制 `env::var*` / `env!` 为工具链与 SDK 白名单字面量，校验 `.slang` 位于规范子目录且零孤立，强制生产文件 `<= 700` 行 / 测试文件 `<= 800` 行，强制 `engine-gpu-tests` 全量 `#[ignore]` 并禁止非 GPU 单测滥用 `#[ignore]` 或新增 `VulkanDevice::new`，同时验证 `scripts/check.ps1` 与 `scripts/check-gpu.ps1` 必跑测试名存在。
 - **[安全缓存清理](../scripts/clean-cache.ps1)**：推送核实后运行，默认 dry-run，`-Apply` 执行（`-KeepChecks` 保留报告）。存在活跃 `cargo`/`rustc`/`citadel-studio` 进程或越界/重解析点路径时拒绝执行，仅清理 `target/debug`、`target/release/{deps,build,incremental,.fingerprint,examples}` 与 `target/tmp/checks/*`，并核验 `target/ngx-sdk`、`target/release/citadel-studio.exe` 与 `assets/baked_dag` 完好。
 - **[GPU 验收脚本](../scripts/check-gpu.ps1)**：基准同时启用 `--validate-resources` 与 `--check-queues standard`，要求 `live = 0, faults = 0` 且零溢出/丢弃；晴天 13.5 时 VSM 路线额外核对阴影页命中与体素投影，独立[日间对照](../crates/engine-gpu-tests/tests/gpu_suite/optics/daylight.rs)验证同机位开关与恢复前后的受光差异。

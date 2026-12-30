@@ -1,12 +1,88 @@
-# `engine-harness` — 无头评测、系统图导出、画质门禁与视频录制框架
+# `engine-harness` — 无界面评测、质量门禁与采集
 
-- **所属层级**：Layer 4（无头评测与录制工具层）
-- **Crate 路径**：`crates/engine-harness`
-- **工作区依赖**：`engine-core`、`engine-render-api`、`engine-runtime`、`engine-world`（外部编码与图像处理依赖 `openh264`、`mp4`、`image`；依赖边界见 [契约与接口](../contracts-and-interfaces.md)）。
+- **所属层级**　Layer 4
+- **Crate 路径**　`crates/engine-harness`
+- **实现入口**　[benchmark.rs](../../crates/engine-harness/src/benchmark.rs) · [camera.rs](../../crates/engine-harness/src/camera.rs) · [capture.rs](../../crates/engine-harness/src/capture.rs) · [gpu_report.rs](../../crates/engine-harness/src/gpu_report.rs) · [video.rs](../../crates/engine-harness/src/video.rs)
 
----
+## 职责与边界
 
-## 1. 模块职责与源码布局
+评测框架控制相机路线、预热、时钟与输出文件。运行时负责执行帧，采集端负责把读回数据与正确的帧号配对，并把失败条件返回给调用方。
+
+- **工作区依赖**　`engine-core`、`engine-render-api`、`engine-runtime`、`engine-world`（外部编码与图像处理依赖 `openh264`、`mp4`、`image`；依赖边界见 [契约与接口](../contracts-and-interfaces.md)）。
+
+## 数据流与生命周期
+
+启动时固定输入和采样模式，预热后按场景时钟采样。图像、计时与队列数据在相应帧完成后归档。结束需排空待回读帧，核对连续性再写最终报告。
+
+### 采集不变量、队列验收与画质门禁
+
+#### 帧连续性与目录身份键
+
+- **游戏线程与区块 I/O 峰值统计**　`run_benchmark` 要求至少 1 个测量帧，在 10 帧预热、GPU 清空与缓冲初始化后开始计时。每次 `step_frame` 返回时 `CpuSimAccum` 采样 `World::last_streaming_stats`。`World cell IO` 分别报告 `peak_pending_read_bytes`（在途读取预留峰值）与 `peak_ready_bytes`（排队待发布解码载荷峰值）。两者可能取自不同帧，不可相加视作并发峰值，且不包含预热期、解码临时缓冲、构建中实体与 GPU 纹理池。
+- **渲染帧号严格连续**　`gpu_report::Report::collect` 与 `memory_report::Report::record` 均维护单调期望帧号 `next: u64`，出现丢帧、乱序或窗口帧数不符立即报错。
+- **跨表达逻辑放置键（`stream_report::Catalog`）**　以 `Key = ([i64; 3], [i32; 9], AssetId, AssetId)` 量化平移 $\operatorname{round}(100\,\mathbf{p})$（厘米级）与 $3\times 3$ 线性部 $\operatorname{round}(10^4\,\mathbf{M}_3)$，连同 `(mesh, material)` 唯一标识静态放置。同一物体在 authored ECS、`FastGeoStaticCluster` 与 `StaticScene` HLOD 间切换底层表达时身份键不变，从而区分合法 HLOD 切换与异常视锥内消失/弹出。
+
+#### 对照实验与队列验收（`QueueCheck`）
+
+- 对比画面或耗时须固定机位、分辨率、时钟、光照与重建模式；闪烁审计与像素差分保持 `--hud` 关闭。`--stream-report` 会增加 CPU 扫描开销，应与纯吞吐基准分开执行；`--validate-resources` 独立检查资源生命周期。
+- `BenchmarkOptions::check_queues` 默认关闭：
+  - `--check-queues standard`：排空并输出摘要后，要求测量窗口存在有效实例与主视图几何工作量、DAG 遍历溢出帧数为 0、阴影队列重试与丢弃为 0、动态光追实例丢弃为 0；
+  - `--check-queues vsm`：在 `standard` 基础上额外要求 VSM 页请求、缓存命中、脏页更新与体素投影累计值均为正。刻意压低队列容量的降级实验使用普通基准模式。
+
+#### 原生 TAA 画质门禁（`--quality-gate`）
+
+门禁针对默认 `afterlight` / `meadow` 资产与 1280×720 原生 TAA（完整自动化调用见 [自动化手册](../automation.md)）；自定义相机、时钟、HUD 或渲染路径的对照实验使用 `--flicker-audit <dir>`（只报告指标，不按门禁阈值报错）。
+
+两种模式均先按作者顺序遍历场景机位（每机位预热 8 帧、采 16 帧），随后回到首机位依次执行 4 组对照（各预热 32 帧、采 16 帧）。切镜重置显示历史，模拟时间沿路线累积；冻结组时间步长为 0，运动组按 30 FPS 推进。门禁校验场景构建器、机位序列、同步回读帧号、历史起点、相机与样本数：
+
+| 对照组 | 预热投影 | 采样投影 | 验收条件 |
+| :--- | --- | --- | --- |
+| `held_no_jitter` | 固定 | 固定 | 亮度反转 $> 8$ 的像素数为 0 |
+| `held_jitter` | 固定 | 轮换 | 反转 $> 8$ 的像素 $\le 4$，反转 $> 22$ 的为 0 |
+| `steady_jitter` | 轮换 | 轮换 | 同上，独立判定 |
+| `steady_motion` | 轮换 | 轮换 | 每对相邻帧全图亮度平均绝对差 $\ge 0.25$ 且 $\ge 2\times$ 本轮同相位 `steady_jitter`；反转计数仅用于定位运动与遮挡 |
+
+- **亮度与反转定义**　按 RGBA8 的 RGB 通道计算 Rec.709 亮度（0–255）。连续 3 帧中仅两次变化方向相反时计入反转，振幅取两次变化绝对值的较小者，每像素取最强一次（8 / 22 分档依据见 [验证记录](../validation.md)）。
+- **曝光、对比度与几何覆盖**　所有组每帧须至少 10% 像素具有有效几何深度。冻结组须满足参考机位均值与标准差。运动组与作者机位采用宽范围（均值 10–245，标准差 15–128）：
+
+| 冻结参考机位 | 平均亮度 | 亮度标准差 |
+| :--- | ---: | ---: |
+| Afterlight `market` | 48–72 | 45–70 |
+| Meadow `summer_hero` | 148–172 | 55–78 |
+
+- **投影抖动与防停帧验证**　固定投影与轮换投影分别要求 0 个和 8 个不同非零采样偏移。冻结组比较相邻帧 reverse-Z 深度变化比例 `depth_change_fraction`（忽略相邻正深度仅 1 ULP 的舍入差异，保留零深度与几何间变化，不计绘制槽重排。原始位变化记录于 `depth_bit_change_fraction`）：固定投影须 $< 1\%$，轮换投影须 $\ge 1\%$。`held_jitter` 与 `steady_jitter` 同时要求每对相邻颜色帧亮度平均绝对差 $> 0$，防止颜色回读停滞。
+- **报告与纯 CPU 负例验证**　门禁在判定失败前写出 `quality.json`（含 `passed`、`failures`、`limits` 与按机位索引的 `cases`）及 `frame8_*.png`、`frame9_*.png`、`heatmap_*.png`、`visibility_*.csv`。`cargo test -p engine-harness capture::quality` 在纯 CPU 上验证单像素反转、黑屏、空深度、深度舍入、伪抖动、重复帧、静止运动组与遗漏对照组等失败条件。
+
+### 计算方法与适用条件
+
+#### 解析视锥球面距离与可见 HLOD 像素误差（`src/stream_report.rs`）
+
+设相机视点 $\mathbf{e}$，正交标架 $(\mathbf{R}, \mathbf{U}, \mathbf{F})$（$\mathbf{F} = \operatorname{normalize\_or}(\mathbf{t} - \mathbf{e}, -\hat{\mathbf{z}})$；当 $|F_y| > 0.999$ 时自动将参考上向量由 $+\hat{\mathbf{y}}$ 切为 $+\hat{\mathbf{z}}$ 避免极点奇异），半视场切线 $t_y = \tan(\text{fov}_y / 2)$、$t_x = t_y \cdot \text{aspect}$，像素焦距 $f_{\text{px}} = \frac{H}{2 t_y}$。对包围球 $(\mathbf{c}, r)$，记 $\boldsymbol{\Delta} = \mathbf{c} - \mathbf{e}$、轴向深度 $z = \boldsymbol{\Delta}\cdot\mathbf{F}$，保守球-视锥相交判据为：
+
+$$
+z + r \ge z_{\text{near}} \;\land\; |\boldsymbol{\Delta}\cdot\mathbf{R}| \le z t_x + r\sqrt{1 + t_x^2} \;\land\; |\boldsymbol{\Delta}\cdot\mathbf{U}| \le z t_y + r\sqrt{1 + t_y^2}
+$$
+
+命中时取最近球面距离 $d_{\text{surf}} = \max(0, \|\boldsymbol{\Delta}\|_2 - r)$。跨帧差分 `(current, previous)` 与 `(previous, current)` 统一以当前帧视锥过滤，排除正常相机平移移出画面造成的误报。对有损简化 HLOD 节点（AABB $[\mathbf{b}_{\min}, \mathbf{b}_{\max}]$，几何误差 $e$ 米），最大屏幕像素误差为：
+
+$$
+d_{\min} = \bigl\|\mathbf{e} - \operatorname{clamp}(\mathbf{e}, \mathbf{b}_{\min}, \mathbf{b}_{\max})\bigr\|_2, \qquad
+\varepsilon_{\text{px},\max} = \max \frac{e \cdot f_{\text{px}}}{\max(d_{\min}, \varepsilon)}
+$$
+
+#### 系统图停用节点穿透投影与传递约简（`src/graphs.html`）
+
+当交互前端隐藏本帧跳过节点（`skipped == true`）时，`project(g, ids)` 沿帧内边（`!e.next_frame`）反向 DFS 穿透非活跃中间节点，收集各活跃节点的最近活跃前驱集合 `sources` 保持因果不断链，再基于记忆化可达集 `ancestors(q)` 删去满足 $\exists q \in \text{sources}: u \in \text{ancestors}(q)$ 的冗余传递边（Transitive Reduction）。
+
+#### OpenH264 NAL 单元与流式 AVCC MP4 封装（`src/video.rs`）
+
+编码器逐帧读取 OpenH264 输出图层与 `nal_unit` 切片，剥离 3/4 字节 Annex-B 起始码：SPS/PPS 写入 `avcC`，AUD 跳过，IDR 标记同步样本，图像单元前置 4 字节大端长度后直接写入 `Mp4Writer<BufWriter<File>>`（参数集到达前暂存的样本与实时样本共用 `write_frame`）。视频轨时基为 `fps × 1000`，单帧时长 `1000`；`finish` 写出 `moov` 并显式刷新缓冲、向上传播最终写盘错误。
+
+## 修改与扩展
+
+新增指标时写清采样端、单位、预热剔除规则与缺样处理。新增质量阈值需先保留可复跑的正反例，再把失败信息写入机器可读报告，避免只输出日志。
+
+### 采集路径与实现文件
 
 `engine-harness` 承载全部无窗口自动化评测、诊断报表导出与原生 H.264 MP4 录制能力，统一通过 `engine-runtime` 与 `engine-render-api` 采集指标：
 
@@ -24,77 +100,13 @@
 | [`src/stream_report.rs`](../../crates/engine-harness/src/stream_report.rs) + [`stream_report/catalog.rs`](../../crates/engine-harness/src/stream_report/catalog.rs) | `stream_report::Report`、`VideoSample` | 解析视锥球面距离裁剪、三源统一量化目录 `Catalog` 与跨帧覆盖率对称差分 |
 | [`src/video.rs`](../../crates/engine-harness/src/video.rs) | `Mp4VideoRecorder` | 偶数 16 位分辨率校验、OpenH264 编码与流式 AVCC ISO-BMFF 封装 |
 
----
+## 验证与排障
 
-## 2. 采集不变量、队列验收与画质门禁
+在仓库根目录运行 `cargo test --locked -p engine-harness`。
 
-### 2.1 帧连续性与目录身份键
+运行 CPU 测试后用 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu` 核对报告中的场景、分辨率和失败项。吞吐、校验、录制和 GPU 时间戳分次采集。
 
-- **游戏线程与区块 I/O 峰值统计**：`run_benchmark` 要求至少 1 个测量帧，在 10 帧预热、GPU 清空与缓冲初始化后开始计时。每次 `step_frame` 返回时 `CpuSimAccum` 采样 `World::last_streaming_stats`；`World cell IO` 分别报告 `peak_pending_read_bytes`（在途读取预留峰值）与 `peak_ready_bytes`（排队待发布解码载荷峰值）。两者可能取自不同帧，不可相加视作并发峰值，且不包含预热期、解码临时缓冲、构建中实体与 GPU 纹理池。
-- **渲染帧号严格连续**：`gpu_report::Report::collect` 与 `memory_report::Report::record` 均维护单调期望帧号 `next: u64`，出现丢帧、乱序或窗口帧数不符立即报错。
-- **跨表达逻辑放置键（`stream_report::Catalog`）**：以 `Key = ([i64; 3], [i32; 9], AssetId, AssetId)` 量化平移 $\operatorname{round}(100\,\mathbf{p})$（厘米级）与 $3\times 3$ 线性部 $\operatorname{round}(10^4\,\mathbf{M}_3)$，连同 `(mesh, material)` 唯一标识静态放置。同一物体在 authored ECS、`FastGeoStaticCluster` 与 `StaticScene` HLOD 间切换底层表达时身份键不变，从而区分合法 HLOD 切换与异常视锥内消失/弹出。
-
-### 2.2 对照实验与队列验收（`QueueCheck`）
-
-- 对比画面或耗时须固定机位、分辨率、时钟、光照与重建模式；闪烁审计与像素差分保持 `--hud` 关闭。`--stream-report` 会增加 CPU 扫描开销，应与纯吞吐基准分开执行；`--validate-resources` 独立检查资源生命周期。
-- `BenchmarkOptions::check_queues` 默认关闭：
-  - `--check-queues standard`：排空并输出摘要后，要求测量窗口存在有效实例与主视图几何工作量、DAG 遍历溢出帧数为 0、阴影队列重试与丢弃为 0、动态光追实例丢弃为 0；
-  - `--check-queues vsm`：在 `standard` 基础上额外要求 VSM 页请求、缓存命中、脏页更新与体素投影累计值均为正。刻意压低队列容量的降级实验使用普通基准模式。
-
-### 2.3 原生 TAA 画质门禁（`--quality-gate`）
-
-门禁针对默认 `afterlight` / `meadow` 资产与 1280×720 原生 TAA（完整自动化调用见 [自动化手册](../automation.md)）；自定义相机、时钟、HUD 或渲染路径的对照实验使用 `--flicker-audit <dir>`（只报告指标，不按门禁阈值报错）。
-
-两种模式均先按作者顺序遍历场景机位（每机位预热 8 帧、采 16 帧），随后回到首机位依次执行 4 组对照（各预热 32 帧、采 16 帧）。切镜重置显示历史，模拟时间沿路线累积；冻结组时间步长为 0，运动组按 30 FPS 推进。门禁校验场景构建器、机位序列、同步回读帧号、历史起点、相机与样本数：
-
-| 对照组 | 预热投影 | 采样投影 | 验收条件 |
-| :--- | --- | --- | --- |
-| `held_no_jitter` | 固定 | 固定 | 亮度反转 $> 8$ 的像素数为 0 |
-| `held_jitter` | 固定 | 轮换 | 反转 $> 8$ 的像素 $\le 4$，反转 $> 22$ 的为 0 |
-| `steady_jitter` | 轮换 | 轮换 | 同上，独立判定 |
-| `steady_motion` | 轮换 | 轮换 | 每对相邻帧全图亮度平均绝对差 $\ge 0.25$ 且 $\ge 2\times$ 本轮同相位 `steady_jitter`；反转计数仅用于定位运动与遮挡 |
-
-- **亮度与反转定义**：按 RGBA8 的 RGB 通道计算 Rec.709 亮度（0–255）。连续 3 帧中仅两次变化方向相反时计入反转，振幅取两次变化绝对值的较小者，每像素取最强一次（8 / 22 分档依据见 [验证记录](../validation.md)）。
-- **曝光、对比度与几何覆盖**：所有组每帧须至少 10% 像素具有有效几何深度。冻结组须满足参考机位均值与标准差；运动组与作者机位采用宽范围（均值 10–245，标准差 15–128）：
-
-| 冻结参考机位 | 平均亮度 | 亮度标准差 |
-| :--- | ---: | ---: |
-| Afterlight `market` | 48–72 | 45–70 |
-| Meadow `summer_hero` | 148–172 | 55–78 |
-
-- **投影抖动与防停帧验证**：固定投影与轮换投影分别要求 0 个和 8 个不同非零采样偏移。冻结组比较相邻帧 reverse-Z 深度变化比例 `depth_change_fraction`（忽略相邻正深度仅 1 ULP 的舍入差异，保留零深度与几何间变化，不计绘制槽重排；原始位变化记录于 `depth_bit_change_fraction`）：固定投影须 $< 1\%$，轮换投影须 $\ge 1\%$。`held_jitter` 与 `steady_jitter` 同时要求每对相邻颜色帧亮度平均绝对差 $> 0$，防止颜色回读停滞。
-- **报告与纯 CPU 负例验证**：门禁在判定失败前写出 `quality.json`（含 `passed`、`failures`、`limits` 与按机位索引的 `cases`）及 `frame8_*.png`、`frame9_*.png`、`heatmap_*.png`、`visibility_*.csv`。`cargo test -p engine-harness capture::quality` 在纯 CPU 上验证单像素反转、黑屏、空深度、深度舍入、伪抖动、重复帧、静止运动组与遗漏对照组等失败条件。
-
----
-
-## 3. 核心算法与数学公式
-
-### 3.1 解析视锥球面距离与可见 HLOD 像素误差（`src/stream_report.rs`）
-
-设相机视点 $\mathbf{e}$，正交标架 $(\mathbf{R}, \mathbf{U}, \mathbf{F})$（$\mathbf{F} = \operatorname{normalize\_or}(\mathbf{t} - \mathbf{e}, -\hat{\mathbf{z}})$；当 $|F_y| > 0.999$ 时自动将参考上向量由 $+\hat{\mathbf{y}}$ 切为 $+\hat{\mathbf{z}}$ 避免极点奇异），半视场切线 $t_y = \tan(\text{fov}_y / 2)$、$t_x = t_y \cdot \text{aspect}$，像素焦距 $f_{\text{px}} = \frac{H}{2 t_y}$。对包围球 $(\mathbf{c}, r)$，记 $\boldsymbol{\Delta} = \mathbf{c} - \mathbf{e}$、轴向深度 $z = \boldsymbol{\Delta}\cdot\mathbf{F}$，保守球-视锥相交判据为：
-
-$$
-z + r \ge z_{\text{near}} \;\land\; |\boldsymbol{\Delta}\cdot\mathbf{R}| \le z t_x + r\sqrt{1 + t_x^2} \;\land\; |\boldsymbol{\Delta}\cdot\mathbf{U}| \le z t_y + r\sqrt{1 + t_y^2}
-$$
-
-命中时取最近球面距离 $d_{\text{surf}} = \max(0, \|\boldsymbol{\Delta}\|_2 - r)$。跨帧差分 `(current, previous)` 与 `(previous, current)` 统一以当前帧视锥过滤，排除正常相机平移移出画面造成的误报。对有损简化 HLOD 节点（AABB $[\mathbf{b}_{\min}, \mathbf{b}_{\max}]$，几何误差 $e$ 米），最大屏幕像素误差为：
-
-$$
-d_{\min} = \bigl\|\mathbf{e} - \operatorname{clamp}(\mathbf{e}, \mathbf{b}_{\min}, \mathbf{b}_{\max})\bigr\|_2, \qquad
-\varepsilon_{\text{px},\max} = \max \frac{e \cdot f_{\text{px}}}{\max(d_{\min}, \varepsilon)}
-$$
-
-### 3.2 系统图停用节点穿透投影与传递约简（`src/graphs.html`）
-
-当交互前端隐藏本帧跳过节点（`skipped == true`）时，`project(g, ids)` 沿帧内边（`!e.next_frame`）反向 DFS 穿透非活跃中间节点，收集各活跃节点的最近活跃前驱集合 `sources` 保持因果不断链，再基于记忆化可达集 `ancestors(q)` 删去满足 $\exists q \in \text{sources}: u \in \text{ancestors}(q)$ 的冗余传递边（Transitive Reduction）。
-
-### 3.3 OpenH264 NAL 单元与流式 AVCC MP4 封装（`src/video.rs`）
-
-编码器逐帧读取 OpenH264 输出图层与 `nal_unit` 切片，剥离 3/4 字节 Annex-B 起始码：SPS/PPS 写入 `avcC`，AUD 跳过，IDR 标记同步样本，图像单元前置 4 字节大端长度后直接写入 `Mp4Writer<BufWriter<File>>`（参数集到达前暂存的样本与实时样本共用 `write_frame`）。视频轨时基为 `fps × 1000`，单帧时长 `1000`；`finish` 写出 `moov` 并显式刷新缓冲、向上传播最终写盘错误。
-
----
-
-## 4. 相关文档
+### 关联文档
 
 - CLI 评测与录制入口：[citadel-studio.md](citadel-studio.md)
 - 本地门禁编排与验证流程：[../automation.md](../automation.md)、[../validation.md](../validation.md)

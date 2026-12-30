@@ -1,50 +1,18 @@
-# `engine-hud` 画面叠加层
+# `engine-hud` — 场景叠加图元与瓦片批次
 
-[`engine-hud`](../../crates/engine-hud/) 负责在 CPU 上生成有序图元和分块索引。宿主提供输出分辨率和本帧的读数。模块只依赖 `engine-gpu-abi` 和 `bytemuck`，无需访问世界、窗口、字体服务或渲染设备。自定义提取器可以直接创建 `HudFrame`。
+- **所属层级**　Layer 0
+- **Crate 路径**　`crates/engine-hud`
+- **实现入口**　[lib.rs](../../crates/engine-hud/src/lib.rs) · [batch.rs](../../crates/engine-hud/src/batch.rs) · [diagnostics.rs](../../crates/engine-hud/src/diagnostics.rs)
 
-## 在场景中接入
+## 职责与边界
 
-运行 `citadel-studio --scene afterlight --hud` 即可在启动时显示帧统计和准星。交互窗口内输入 `hud ecs on`、`hud stream on` 开启其他读数，`hud off` 仅关闭内置诊断。无头抓帧和录屏也可显式开启 `--hud`。
+场景与内置仪表写入同一份 `HudFrame`。本包记录有序图元并建立覆盖索引，实际叠加由 `render-post` 执行，输入命中测试由宿主或场景处理。
 
-场景包可使用 `engine_sim::HudFrame`，由 `SceneBuilder::add_extractor` 注册提取器，无需额外的工作区依赖。插件可使用 `engine_runtime::HudFrame` 与 `PluginApp::add_extractor`。两者指向同一帧类型。若有多个提取器写入，按注册顺序取出旧包、追加图元、再放回，保留前一个生产者的内容。
+## 数据流与生命周期
 
-下面的场景提取器示例从世界资源读取体力比例。场景构建函数调用 `install_stamina_hud(builder)` 一次，之后由游戏逻辑更新 `Stamina`。示例只依赖场景包已有的 `engine-sim` 和 `anyhow`。
+提取器按注册顺序追加图元，帧快照带走本帧列表。渲染端按输出尺寸分桶并在最终画面上合成，刷新时清空旧列表并复用容量。内部渲染分辨率改变时仍按输出像素定位。
 
-```rust
-use engine_sim::{ExtractContext, HudFrame, SceneBuilder, WorldExtractor, authoring::World};
-use std::sync::Arc;
-
-struct Stamina(f32);
-struct StaminaHud;
-
-impl WorldExtractor for StaminaHud {
-    fn name(&self) -> &'static str {
-        "StaminaHud"
-    }
-
-    fn extract(&mut self, world: &mut World, ctx: &mut ExtractContext<'_>) -> anyhow::Result<()> {
-        let stamina = world.resource::<Stamina>().expect("Stamina installed with HUD");
-        let mut hud = ctx.extensions.remove::<HudFrame>().unwrap_or_default();
-        Arc::make_mut(&mut hud).bar(
-            [24, 248], [180, 8], stamina.0,
-            [10, 19, 27, 212], [79, 231, 193, 255],
-        );
-        ctx.extensions.insert_arc(hud);
-        Ok(())
-    }
-}
-
-fn install_stamina_hud(builder: &mut SceneBuilder<'_>) {
-    builder.world().insert_resource(Stamina(0.68));
-    builder.add_extractor(StaminaHud);
-}
-```
-
-开启内置诊断时，运行时按输出尺寸追加仪表。注意给左上角仪表预留空间。渲染器在调试视图之后合成 HUD，不将图元写入场景时域历史。像素格式、GPU 上传与调度见 [render-post](render-post.md)。
-
-用 `cargo test --doc -p engine-sim` 编译本页的场景提取器并运行下方绘制示例。
-
-## 绘制与复用
+### 绘制与复用
 
 坐标原点在最终画面左上角，向右为正 X，向下为正 Y。宽高均为输出像素，矩形不包含右边和下边。分辨率重建开启时使用重建后的尺寸。颜色按 `[R, G, B, A]` 传入，通道范围为 0 到 255，使用非预乘透明度。后追加的图元覆盖先追加的图元。
 
@@ -87,7 +55,7 @@ assert!(!batch.tiles.is_empty());
 | `crosshair(center, scale, rgba)` | 绘制四个短刻度和一像素暗色轮廓，留空中心。文字和准星的倍率为零时跳过。 |
 | `draw_diagnostics(extent, settings, data)` | 追加内置仪表和准星。关闭仪表不会清除已有的自定义图元。 |
 
-## 内置仪表
+### 内置仪表
 
 `HudSettings::default()` 关闭总开关 `visible`。只打开总开关时显示左上角帧率、帧耗时和中央准星。`stats`、`ecs`、`streaming`、`crosshair` 四个开关可独立组合。仪表只格式化传入的 `HudReadout`，不自行计时、查询实体或触发流送。
 
@@ -103,7 +71,7 @@ assert!(!batch.tiles.is_empty());
 
 成组计数最多显示五格，较大数值按十进制 K、M 截断。字节数使用二进制单位 KiB 至 EiB。画面宽高同时达到 960×540、2560×1440、3840×2160 时分别使用 2、3、4 倍整数缩放，更小的画面使用原始倍率。完整面板放不下或会遮挡准星时，按帧率、实体数、在途读取数的优先级选取已启用的一项。空间不足时隐藏读数，最短边不足 15 像素时也隐藏内置准星。
 
-## 数据布局与分块契约
+### 数据布局与分块契约
 
 [`lib.rs`](../../crates/engine-hud/src/lib.rs) 对两个 `#[repr(C)]`、`Pod`、`Zeroable` 类型执行编译期尺寸和字段偏移检查。字段均为连续的 `u32`。
 
@@ -119,7 +87,59 @@ assert!(!batch.tiles.is_empty());
 
 共有 P 个图元、T 个命中分块和 I 对图元与分块交集时，两遍构建的期望时间为 O(P + T + I)，索引与稀疏查找表使用 O(T + I) 空间。单批图元数和索引数必须分别能用 `u32` 表示。超限时在 CPU 端明确报错，避免写出回绕索引。
 
-## 源码与验证
+## 修改与扩展
+
+新增图元先定义坐标、裁剪、半透明叠放和瓦片覆盖，再迁移共享布局、生成头及 GPU 绘制分支。场景特有的血条等组合图形优先复用现有图元。
+
+### 在场景中接入
+
+运行 `citadel-studio --scene afterlight --hud` 即可在启动时显示帧统计和准星。交互窗口内输入 `hud ecs on`、`hud stream on` 开启其他读数，`hud off` 仅关闭内置诊断。无头抓帧和录屏也可显式开启 `--hud`。
+
+场景包可使用 `engine_sim::HudFrame`，由 `SceneBuilder::add_extractor` 注册提取器，无需额外的工作区依赖。插件可使用 `engine_runtime::HudFrame` 与 `PluginApp::add_extractor`。两者指向同一帧类型。若有多个提取器写入，按注册顺序取出旧包、追加图元、再放回，保留前一个生产者的内容。
+
+下面的场景提取器示例从世界资源读取体力比例。场景构建函数调用 `install_stamina_hud(builder)` 一次，之后由游戏逻辑更新 `Stamina`。示例只依赖场景包已有的 `engine-sim` 和 `anyhow`。
+
+```rust
+use engine_sim::{ExtractContext, HudFrame, SceneBuilder, WorldExtractor, authoring::World};
+use std::sync::Arc;
+
+struct Stamina(f32);
+struct StaminaHud;
+
+impl WorldExtractor for StaminaHud {
+    fn name(&self) -> &'static str {
+        "StaminaHud"
+    }
+
+    fn extract(&mut self, world: &mut World, ctx: &mut ExtractContext<'_>) -> anyhow::Result<()> {
+        let stamina = world.resource::<Stamina>().expect("Stamina installed with HUD");
+        let mut hud = ctx.extensions.remove::<HudFrame>().unwrap_or_default();
+        Arc::make_mut(&mut hud).bar(
+            [24, 248], [180, 8], stamina.0,
+            [10, 19, 27, 212], [79, 231, 193, 255],
+        );
+        ctx.extensions.insert_arc(hud);
+        Ok(())
+    }
+}
+
+fn install_stamina_hud(builder: &mut SceneBuilder<'_>) {
+    builder.world().insert_resource(Stamina(0.68));
+    builder.add_extractor(StaminaHud);
+}
+```
+
+开启内置诊断时，运行时按输出尺寸追加仪表。注意给左上角仪表预留空间。渲染器在调试视图之后合成 HUD，不将图元写入场景时域历史。像素格式、GPU 上传与调度见 [render-post](render-post.md)。
+
+用 `cargo test --doc -p engine-sim` 编译本页的场景提取器并运行下方绘制示例。
+
+## 验证与排障
+
+在仓库根目录运行 `cargo test --locked -p engine-hud`。
+
+用非整瓦片尺寸、负坐标和重叠半透明图元检查边缘。CPU 测试通过后执行 `cargo test --locked -p engine-hud -p engine-sim --doc`，再用真机验证最终合成顺序。
+
+### 源码与验证
 
 - [`diagnostics.rs`](../../crates/engine-hud/src/diagnostics.rs) 组织内置布局、输入快照与显示单位。
 - [`font.rs`](../../crates/engine-hud/src/font.rs) 提供 94 个可见字符的字形和缺字处理。

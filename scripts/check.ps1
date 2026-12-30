@@ -32,7 +32,8 @@ function Invoke-ContractChecks {
         'render_features_and_reconstruction_have_zero_vulkan_leaks'
     )
     Invoke-CargoCheck 'documentation' @('test', '--locked', '-p', 'engine-runtime', '--test', 'documentation') @(
-        'manuals_and_layers_match_workspace', 'local_links_and_source_references_resolve'
+        'manuals_and_layers_match_workspace', 'local_links_and_source_references_resolve',
+        'module_manuals_follow_maintenance_guide'
     )
     Invoke-CargoCheck 'hygiene' @('test', '--locked', '-p', 'engine-runtime', '--test', 'repo_hygiene') @(
         'no_forbidden_allow_attributes', 'env_vars_restricted_to_toolchain_allowlist',

@@ -1,8 +1,15 @@
-# 核心数据结构、二进制归档与跨语言 GPU ABI 规范（Data Structures & ABI）
+# 数据布局、归档版本与共享 ABI
 
-本文规定引擎的 CPU 内存池布局、三种流式磁盘归档格式、核心屏幕/间接调度缓冲以及跨 Rust/Slang 与 C++ FFI 的精确字节 ABI。共享着色器结构体由构建期 `size_of` 与 `offset_of!` 断言按 Vulkan Scalar Layout 强制校验。
+先区分内存中的行、持久归档和设备可见字段。相同名称不保证相同的单位、对齐方式或有效期。下面按修改对象给出最低限度的联动检查，后文保留布局表和计算方法。
 
----
+| 改动对象 | 必须核对 | 失败时的处理 |
+| --- | --- | --- |
+| 实体与空间块 | 代次、原型页、空间行、局部坐标、块版本 | 拒绝旧代次，目标分配失败保持原行，归还尾块前修正索引 |
+| 场景或流送数据 | 清单键、字节序、文件版本、校验和、缓存键 | 缺失可选字段使用约定默认值。未知格式或越界数据在发布前拒绝 |
+| 跨语言布局 | CPU 定义、Slang 生成器、标量对齐、大小、偏移、槽位与单位 | 重新生成全部引用方，检查推送常量与 ABI 断言 |
+| 跨帧缓存 | 帧号、视口、原点、上一帧与本帧内容、GPU 完成值 | 历史无效时走当前帧完整路径，设备引用结束后再解绑 |
+
+涉及接口行为的约定见[跨包契约](contracts-and-interfaces.md)。计量口径和旧基线见[验证记录](validation.md)。
 
 ## 1. 基础句柄与空间内存池布局
 
@@ -57,7 +64,7 @@ Offset 65344  [ Tail Padding        (   192 B) — 对齐补齐至 65,536 B     
 
 场景清单 `chunks[].info` 保存 `CellFileInfo { file_bytes: u64, decoded_bytes: u64, content_bounds: Option<[DVec3; 2]> }`（包围盒各轴有序且有限；清单缺省 `info` 时注册阶段回退查询文件长度）。打开文件时校验长度与区块坐标。
 
-运行时按 `max(file_bytes, decoded_bytes)` 预留异步队列预算，I/O 线程解码后回传实际逻辑载荷字节 `(CellRows, u64)`（内存蓝图仅计复制的行与名称，共享 `Arc<FastGeoPage>` 不重复计费）。`StreamingStats.pending_read_bytes` 与 `ready_bytes` 分别记录在途和待接收的逻辑载荷字节（不含分配器余量）；32 项与 512 MiB 为队列准入限额，并非进程峰值内存上限。
+运行时按 `max(file_bytes, decoded_bytes)` 预留异步队列预算，I/O 线程解码后回传实际逻辑载荷字节 `(CellRows, u64)`（内存蓝图仅计复制的行与名称，共享 `Arc<FastGeoPage>` 不重复计费）。`StreamingStats.pending_read_bytes` 与 `ready_bytes` 分别记录在途预留和解码后的逻辑载荷。后者包括分帧构建正在持有的原始载荷，直到取消或发布。32 项限制针对异步待取队列，512 MiB 是计入构建载荷的准入预算，目标列、临时缓冲及分配器余量需要另计。
 
 ### 2.2 `.ndag` v13 虚拟几何与稀疏体素归档（`engine-assets/src/dag_paging/`）
 

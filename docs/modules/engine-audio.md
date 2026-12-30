@@ -77,6 +77,6 @@ fn enter(world: &mut World) -> anyhow::Result<()> {
 
 ## 验证与排障
 
-- `cargo test --locked -p engine-audio --features native` 通过内存输出检查采样值、跳转静音区、循环、并发上限和暂停时停止流。`cargo test --locked -p engine-sim` 覆盖旧清单、烘焙、暂停、单步和切镜。
+- `cargo test --locked -p engine-audio --features native` 通过内存输出检查采样值、跳转静音区、循环、并发上限和暂停时停止流。`cargo test --locked -p engine-sim` 使用本页的示例清单测试烘焙与重载，验证游戏时钟和上面的 Rust 示例。
 - 在有输出设备的机器上，用自己的短测试片段执行 `cargo run --locked -p engine-audio --features native --example audio_probe -- path/to/short.wav`。探针以 −36 dB 播放两次，各自在 0.25 秒触发，要求 15 秒内自然结束。两次均须 `starts=1`、`playing_or_paused=0`、`errors=0`。
 - 听不到声音时先检查 `audio list`，再用 `audio status` 核对游戏时间、是否暂停和解码错误。若更换输出设备，重载场景重新打开默认设备。参见[实测记录](../validation.md)和[仿真手册](engine-sim.md)。

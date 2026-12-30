@@ -1,30 +1,22 @@
-# NewRustEngine 技术文档中心（Documentation Index）
+# NewRustEngine 维护手册
 
-工作区含 **37 个 Crate** 和 **187 个 Slang 源文件**，后者包括头文件与契约测试。源文件数与实际编译的着色器目标数分开统计。
+工作区含 **37 个 Crate** 和 **187 个 Slang 源文件**。Slang 统计包含公共头与契约测试，编译目标另按各包构建脚本登记。
 
-- [工程与交付规范](../AGENTS.md) 汇总模块边界、扩展入口、测试规范、回归定位、验证要求与交付清单。
+## 按改动查入口
 
----
+| 想做的改动 | 先看 | 接着核对 |
+| --- | --- | --- |
+| 首次运行、增加控制台命令或面板 | [启动说明](../README.md) · [工作台](modules/engine-ui.md) | [命令和遥测](modules/engine-telemetry.md) · [宿主](modules/citadel-studio.md) |
+| 修改流送预算、区块卸载或高频迁移 | [世界与 ECS](modules/engine-world.md) · [任务池](modules/engine-jobs.md) | [仿真](modules/engine-sim.md) · [基准与边界](validation.md) |
+| 新增场景行为、定时音效和叠加 | [场景作者入口](modules/engine-sim.md) · [音频](modules/engine-audio.md) | [输入](modules/engine-input.md) · [HUD](modules/engine-hud.md) |
+| 修改运动或动画 | [角色移动](modules/engine-mover.md) · [骨架求值](modules/engine-uaf.md) | [物理查询](modules/engine-physics.md) · [共享时钟](modules/engine-core.md) |
+| 改材质、着色器或渲染阶段 | [渲染接口](modules/engine-render-api.md) · [渲染内核](modules/engine-render-core.md) | [布局与 ABI](data-structures-and-abi.md) · [构建器](modules/engine-shader-build.md) · [渲染图](modules/engine-rdg.md) |
+| 排查画质或性能回归 | [评测工具](modules/engine-harness.md) · [验收数据](validation.md) | [真机夹具](modules/engine-gpu-tests.md) · [自动化](automation.md) |
+| 拆包、重构或交接维护 | [架构与线程](architecture.md) · [跨包契约](contracts-and-interfaces.md) | [逐包审查](module-review.md) · [架构审计](architecture-audit.md) |
 
-## 一、顶层文档
+[文档规范](writing-guide.md)给出手册结构、信息归属和示例维护方法。[工程约定](../AGENTS.md)说明基线、测试、提交与交付要求。在仓库根目录执行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts` 可复查索引、分层、源码引用和全部手册。
 
-1. [**系统架构全景（`architecture.md`）**](architecture.md)：六层无环依赖拓扑、五主线程 + 双池并发模型，以及从纯 CPU `engine-sim` 到四阶段 RDG 编译与 Vulkan 1.4/1.3 时间线提交的单帧数据流。
-2. [**数据结构、二进制归档与 GPU ABI（`data-structures-and-abi.md`）**](data-structures-and-abi.md)：代次句柄、64 KiB 空间块、32 KiB ECS 组件页、`FastGeo`、三种磁盘格式、核心像素/间接缓冲及 31 个跨语言共享结构体字节规范。
-3. [**跨模块接口契约与依赖边界（`contracts-and-interfaces.md`）**](contracts-and-interfaces.md)：ECS 钩子/关系/消息、物理-移动-UAF 解耦协议、RHI/RDG/`RenderSystem`/`BlackboardSlot`/`WorldExtractor` 契约、开放注册表与 `module_boundaries` 检查规则。
-4. [**推送前的本地检查（`automation.md`）**](automation.md)：Git 钩子启用方法、工作区检查、GPU 画质门禁及失败定位。
-5. [**真机验证与性能对照（`validation.md`）**](validation.md)：构建配置、吞吐、帧时间、显存和光影回归实测记录。
-6. [**逐模块审查与后续验证（`module-review.md`）**](module-review.md)：按包汇总关键行为与后续验证条件。
-7. [**架构审计摘要（`architecture-audit.md`）**](architecture-audit.md)：全工作区当前架构不变量、可重复验证入口与已知演进权衡。
-
-### 维护手册
-
-运行 `cargo test -p engine-runtime --test documentation` 可独立执行[文档检查](../crates/engine-runtime/tests/documentation.rs)。新增或调整包时，按 Cargo 包名维护手册文件名与一级标题，并同步更新本页、[根目录概览](../README.md)、[架构表和分层图](architecture.md)、[逐模块审查](module-review.md)及[分层规则](../crates/engine-runtime/tests/module_boundaries/layers.rs)。
-
-本地链接和图片相对于所在文档解析并逐级检查大小写；模块手册中的 `src/` 路径从对应包目录起算，`shaders/` 从仓库根目录起算。标为 `text` 的源码树须以包目录或其子目录开头，使用四字符缩进，同级并列文件以 ` & ` 分隔。
-
----
-
-## 二、工作区模块手册
+## 六层模块目录
 
 ### Layer 0 — 基础原语、输入、音频、HUD、任务调度与构建底座（8 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |

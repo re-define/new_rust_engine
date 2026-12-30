@@ -1,26 +1,62 @@
-# `scene-meadow` — 风格化三季流转、RVT 步道与 3D 曲面细分雪印场景包
+# `scene-meadow` — 草甸季节变化、地形与足迹
 
-- **所属层级**：Layer 5（场景包层）
-- **Crate 路径**：`scenes/meadow`
-- **工作区依赖**：仅 `engine-sim` 与 `engine-render-api`（通过 `engine_sim::authoring` 访问构建类型，渲染参数与 RVT 印记来自 `engine_render_api`；依赖边界见 [契约与接口](../contracts-and-interfaces.md)）。
+- **所属层级**　Layer 5
+- **Crate 路径**　`scenes/meadow`
+- **实现入口**　[lib.rs](../../scenes/meadow/src/lib.rs) · [terrain.rs](../../scenes/meadow/src/terrain.rs) · [higen.rs](../../scenes/meadow/src/higen.rs) · [materials.rs](../../scenes/meadow/src/materials.rs)
 
----
+## 职责与边界
 
-## 1. 模块职责与场景技术架构
+草甸包负责地形、季节参数、植被分布和场景交互。通用散布算法、虚拟纹理、细分与 GPU 调度由引擎处理。
+
+- **工作区依赖**　仅 `engine-sim` 与 `engine-render-api`（通过 `engine_sim::authoring` 访问构建类型，渲染参数与 RVT 印记来自 `engine_render_api`；依赖边界见 [契约与接口](../contracts-and-interfaces.md)）。
+
+## 数据流与生命周期
+
+载入时建立地形与共享材质，运行时按游戏时间改变季节并随视野更新生成区域。路径与足迹影响材质及几何表现。区域清退时移除旧的生成内容，重访应可重建。
+
+### 场景构建与季节控制
 
 `scene-meadow`（`scenes/meadow/scene.json`）在 18 秒循环中演绎**盛夏 $\to$ 金秋 $\to$ 寒冬**三季流转，集中驱动风格化渲染、运行时虚拟纹理（RVT）与 Nanite 曲面细分三条管线：
 
-1. **起伏丘陵、RVT 与 3D 立体雪印**：$64\times 64$ 地形基底含 8,192 个三角形；`SurfaceAndHeight` RVT 卷覆盖 $256\text{ m}\times 256\text{ m}$、虚拟分辨率 $8192^2$（每纹素 3.125 cm）。泥土步道作为 `ColorDecal` 静态印记烘焙至干地底层；入冬后角色每奔跑 $0.48\text{ m}$ 写入 `GpuRvtStamp::snow_footprint`，由 `ClusterTessRast` 与 `TessPatchSplit` 细分为约 2 px 微三角形形成凹坑与隆起雪堤，Niagara 同步发射踏雪烟尘。
-2. **球面法线传递叶簇与三级渐进落叶**：交叉叶簇从外包树冠球体解析传递光滑法线并配合九瓣扇形 SDF Alpha Cutout 纹理；入秋至入冬分 `30% / 35% / 35%` 三批渐进凋落直至显露覆雪枯枝。
-3. **风格化材质与零实体散布最佳实践**：
+1. **起伏丘陵、RVT 与 3D 立体雪印**　$64\times 64$ 地形基底含 8,192 个三角形；`SurfaceAndHeight` RVT 卷覆盖 $256\text{ m}\times 256\text{ m}$、虚拟分辨率 $8192^2$（每纹素 3.125 cm）。泥土步道作为 `ColorDecal` 静态印记烘焙至干地底层；入冬后角色每奔跑 $0.48\text{ m}$ 写入 `GpuRvtStamp::snow_footprint`，由 `ClusterTessRast` 与 `TessPatchSplit` 细分为约 2 px 微三角形形成凹坑与隆起雪堤，Niagara 同步发射踏雪烟尘。
+2. **球面法线传递叶簇与三级渐进落叶**　交叉叶簇从外包树冠球体解析传递光滑法线并配合九瓣扇形 SDF Alpha Cutout 纹理；入秋至入冬分 `30% / 35% / 35%` 三批渐进凋落直至显露覆雪枯枝。
+3. **风格化材质与零实体散布最佳实践**
    - 岩石采用 4D 无缝位移曲面细分，后处理叠加高饱和明暗交界线（`M_PP_SaturatedPenumbra`）；
    - 641 株草丛压缩至单个 `FastGeoPage` 并挂载至 Data Layer `MEADOW_GRASS_LAYER = DataLayerId(1)`（`"MeadowGrass"`），CPU 零逐帧草丛变换更新；
    - 潜水钟本体、告示牌、栅栏与灌木枝干等静止地标以无 `MOVABLE` 标记的 `spawn_prop(..., false)` 挂载；远景丘陵碎石微散布由 `engine-procgen` + `HiGenRuntime` 按相机增量挂载零实体 `FastGeoPage`；
    - `MeshAcc::finish` 为程序化网格请求 `MeshCpuRetention::ReleaseAfterGpuUpload`（仅带匹配磁盘归档且完成上传/光追构建的静态非体素 DAG 网格回收 CPU 几何，风动蒙皮与 RVT 基底保留 CPU 数据）；季节道具统一使用 `World::set_visible` 切换可见性。
 
----
+### 计算方法与适用条件
 
-## 2. 源码目录结构
+#### 树冠外包球面法线传递（`src/assets/foliage.rs`）
+
+为消除交叉植物面片的几何折痕，叶簇顶点 $\mathbf{p}_i$ 的法线由树冠外包球心 $\mathbf{c}_{\text{dome}}$ 向上偏置解析导出：
+$$\mathbf{n}_i = \operatorname{normalize}\!\left(\frac{\mathbf{p}_i - \mathbf{c}_{\text{dome}}}{\max\!\big(\|\mathbf{p}_i - \mathbf{c}_{\text{dome}}\|,\ 0.05\big)} + (0,\ 0.22,\ 0)\right)$$
+
+#### 三季时间线、无重烘调色/积雪与 GPU 草地交互（`src/season/mod.rs`）
+
+- **三季平滑权重**（$t \in [0, 18)\text{ s}$）：
+  $$w_{\text{aut}} = \operatorname{smoothstep}(5.4,\ 6.8,\ t), \qquad w_{\text{win}} = \operatorname{smoothstep}(11.2,\ 12.6,\ t)$$
+  `GpuStylizedParams` 驱动天空、云层与半影；物理大气仅在装配时初始化一次（夜间地平线辉光强度为 0），避免逐帧变更大气版本号导致显示与间接光历史重置。夏花粉、秋落叶、冬飞雪分别由 Niagara 发射器生成；原生 TAA 在同抖动位置对齐照明与材质，明暗交界着色纳入时域积累。
+- **夏秋线性调色与入冬覆雪**　`palette.rs` 在装配期以夏季主色、副色与步道色构成列矩阵 $S$，秋季主色、副色与同一步道色构成列矩阵 $A$，将 $A S^{-1}$ 三行写入 `GpuWorldSurfaceParams` 并逐帧更新 `palette_weight = w_aut`（满遮罩下将地色平滑映射至秋色并保持步道色不变，草叶同步继承）。树冠与灌木仅在权重变化时写入少量 `TintComponent`（基色中性灰 $255/300$，8 位每级 $1/300$ 精确表示两位小数夏秋端点）。入冬将 `coat_altitude.z` 设为 $w_{\text{win}}^2$ 使初期积雪平缓浮现，五枚固定步道贴花在积雪下淡出，循环回盛夏时两项权重归零。
+- **零重烘分页预算**　Meadow RVT 含 $16^2 = 256$ 物理页（常规每帧烘焙上限 16 页，脏页积压时 32 页）。通过每帧 `GpuWorldSurfaceParams` 统一驱动地表/草叶/岩石接触带调色与积雪，无需重烘页池或重置时域历史。脚印、踩踏与印记清理仍按世界空间脏区增量刷新。
+- **GPU 草丛风浪**　草丛经 `engine_sim::authoring::skin_foliage_mesh` 绑定 12 骨植物骨架，`FastGeoInstance` 携带 `EntityTags::WIND_ANIMATED`，由共享 32 变体风场调色板在 GPU 蒙皮摆动（零 WPO、精确运动矢量）。
+- **GPU RVT 踩踏倒伏**　夏秋两季角色每移动 $0.32\text{ m}$ 写入 `GpuRvtStamp::grass_trample`（复用 `HeightSculpt`，`disp_delta = 0`，仅降低 `HeightDisp.z` cavity AO，强度 $0.62$、半径 $0.95\text{ m}$）。草材质启用 `RVT_SAMPLE_HEIGHT | VERTEX_PALETTE` 且非 `RVT_WRITER`，顶点阶段 `rvtSampleFoliageTrample` 读取踩踏量 $\tau = \operatorname{saturate}(1.45(1 - \text{ao}))$ 与 AO 四邻差分梯度方向 $\hat{\mathbf{g}}$，按叶片高度 $v = \text{uv}.y$ 令 $b = \tau v$：
+  $$y' = y\,(1 - 0.72\,b), \qquad \mathbf{p}' = \mathbf{p} + 0.28\,b\,\mathbf{M}^{-1}(\hat g_x, 0, \hat g_z)$$
+  `shaders/geometry/cluster_mesh.slang`、`shaders/geometry/cluster_soft_rast.slang`、`shaders/geometry/geometry_vis.slang` 与 `shaders/material/material_resolve.slang` 共用同一公式（`applyClusterRvtFoliageTrample` / `rvtSampleFoliageTrample`，前后帧同偏移），全场景所有道具、角色与 641 株草丛统一运行在 Cluster DAG 下保持可见性与材质重建一致。夏秋踩踏与冬季雪印切换时清空动态图章。
+- **冬季草地 O(1) 卸载**　$w_{\text{win}} > 0.65$ 时 `MEADOW_GRASS_LAYER` 切至 `DataLayerState::Loaded` 卸载 FastGeo 页，否则保持 `Activated`。
+
+#### 季节系统更新契约
+
+- `MeadowClock` 经 `OnceLock<f64>` 让跑者与季节控制器共享同一起点；`SeasonControllerDesc` 保存静态场景绑定，控制器独立维护轨迹、印记模式与五组渐显权重。
+- 三组树叶、野花与冬季道具（灌木与首末两组落叶共享权重）比例稳定时跳过整组 ECS 遍历，跨越 `0.02` 阈值才切换可见性，渐显终点恢复完整基础缩放；随风摆动衣物独立更新。
+- 跑者通过 `World::spatial_sample` 单次取得高精度位置与朝向；天气系统仅在存在飘落或脚步事件时借用可变特效资源。角色骨架须包含 `spine` 挂点（缺失时加载报错），晾衣绳几何与衣物锚点共用 `clothesline_point`，地标与散布系统共享排除区坐标。
+
+## 修改与扩展
+
+增加季节状态时同时定义过渡时刻、调色、材质和位移响应。修改植被分布要保留种子和相邻区块的一致性。调整足迹时核对世界坐标到纹理坐标的映射。
+
+### 源码导览
 
 ```text
 scenes/meadow/
@@ -41,37 +77,13 @@ scenes/meadow/
         └── trail.rs       # 步态追踪与 RVT 步道
 ```
 
----
+## 验证与排障
 
-## 3. 核心算法与数学公式
+在仓库根目录运行 `cargo test --locked -p scene-meadow`。
 
-### 3.1 树冠外包球面法线传递（`src/assets/foliage.rs`）
+同一路径跨季节往返检查边界、色彩和雪印位置。用 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu` 验证远景切换和资产预览窗口，保留路线及季节时间。
 
-为消除交叉植物面片的几何折痕，叶簇顶点 $\mathbf{p}_i$ 的法线由树冠外包球心 $\mathbf{c}_{\text{dome}}$ 向上偏置解析导出：
-$$\mathbf{n}_i = \operatorname{normalize}\!\left(\frac{\mathbf{p}_i - \mathbf{c}_{\text{dome}}}{\max\!\big(\|\mathbf{p}_i - \mathbf{c}_{\text{dome}}\|,\ 0.05\big)} + (0,\ 0.22,\ 0)\right)$$
-
-### 3.2 三季时间线、无重烘调色/积雪与 GPU 草地交互（`src/season/mod.rs`）
-
-- **三季平滑权重**（$t \in [0, 18)\text{ s}$）：
-  $$w_{\text{aut}} = \operatorname{smoothstep}(5.4,\ 6.8,\ t), \qquad w_{\text{win}} = \operatorname{smoothstep}(11.2,\ 12.6,\ t)$$
-  `GpuStylizedParams` 驱动天空、云层与半影；物理大气仅在装配时初始化一次（夜间地平线辉光强度为 0），避免逐帧变更大气版本号导致显示与间接光历史重置。夏花粉、秋落叶、冬飞雪分别由 Niagara 发射器生成；原生 TAA 在同抖动位置对齐照明与材质，明暗交界着色纳入时域积累。
-- **夏秋线性调色与入冬覆雪**：`palette.rs` 在装配期以夏季主色、副色与步道色构成列矩阵 $S$，秋季主色、副色与同一步道色构成列矩阵 $A$，将 $A S^{-1}$ 三行写入 `GpuWorldSurfaceParams` 并逐帧更新 `palette_weight = w_aut`（满遮罩下将地色平滑映射至秋色并保持步道色不变，草叶同步继承）。树冠与灌木仅在权重变化时写入少量 `TintComponent`（基色中性灰 $255/300$，8 位每级 $1/300$ 精确表示两位小数夏秋端点）。入冬将 `coat_altitude.z` 设为 $w_{\text{win}}^2$ 使初期积雪平缓浮现，五枚固定步道贴花在积雪下淡出，循环回盛夏时两项权重归零。
-- **零重烘分页预算**：Meadow RVT 含 $16^2 = 256$ 物理页（常规每帧烘焙上限 16 页，脏页积压时 32 页）。通过每帧 `GpuWorldSurfaceParams` 统一驱动地表/草叶/岩石接触带调色与积雪，无需重烘页池或重置时域历史；脚印、踩踏与印记清理仍按世界空间脏区增量刷新。
-- **GPU 草丛风浪**：草丛经 `engine_sim::authoring::skin_foliage_mesh` 绑定 12 骨植物骨架，`FastGeoInstance` 携带 `EntityTags::WIND_ANIMATED`，由共享 32 变体风场调色板在 GPU 蒙皮摆动（零 WPO、精确运动矢量）。
-- **GPU RVT 踩踏倒伏**：夏秋两季角色每移动 $0.32\text{ m}$ 写入 `GpuRvtStamp::grass_trample`（复用 `HeightSculpt`，`disp_delta = 0`，仅降低 `HeightDisp.z` cavity AO，强度 $0.62$、半径 $0.95\text{ m}$）。草材质启用 `RVT_SAMPLE_HEIGHT | VERTEX_PALETTE` 且非 `RVT_WRITER`，顶点阶段 `rvtSampleFoliageTrample` 读取踩踏量 $\tau = \operatorname{saturate}(1.45(1 - \text{ao}))$ 与 AO 四邻差分梯度方向 $\hat{\mathbf{g}}$，按叶片高度 $v = \text{uv}.y$ 令 $b = \tau v$：
-  $$y' = y\,(1 - 0.72\,b), \qquad \mathbf{p}' = \mathbf{p} + 0.28\,b\,\mathbf{M}^{-1}(\hat g_x, 0, \hat g_z)$$
-  `shaders/geometry/cluster_mesh.slang`、`shaders/geometry/cluster_soft_rast.slang`、`shaders/geometry/geometry_vis.slang` 与 `shaders/material/material_resolve.slang` 共用同一公式（`applyClusterRvtFoliageTrample` / `rvtSampleFoliageTrample`，前后帧同偏移），全场景所有道具、角色与 641 株草丛统一运行在 Cluster DAG 下保持可见性与材质重建一致。夏秋踩踏与冬季雪印切换时清空动态图章。
-- **冬季草地 O(1) 卸载**：$w_{\text{win}} > 0.65$ 时 `MEADOW_GRASS_LAYER` 切至 `DataLayerState::Loaded` 卸载 FastGeo 页，否则保持 `Activated`。
-
-### 3.3 季节系统更新契约
-
-- `MeadowClock` 经 `OnceLock<f64>` 让跑者与季节控制器共享同一起点；`SeasonControllerDesc` 保存静态场景绑定，控制器独立维护轨迹、印记模式与五组渐显权重。
-- 三组树叶、野花与冬季道具（灌木与首末两组落叶共享权重）比例稳定时跳过整组 ECS 遍历，跨越 `0.02` 阈值才切换可见性，渐显终点恢复完整基础缩放；随风摆动衣物独立更新。
-- 跑者通过 `World::spatial_sample` 单次取得高精度位置与朝向；天气系统仅在存在飘落或脚步事件时借用可变特效资源。角色骨架须包含 `spine` 挂点（缺失时加载报错），晾衣绳几何与衣物锚点共用 `clothesline_point`，地标与散布系统共享排除区坐标。
-
----
-
-## 4. 相关文档
+### 关联文档
 
 - 纯 CPU 场景构建契约：[engine-sim.md](engine-sim.md)
 - 零 Vulkan 渲染配置与 RVT API：[engine-render-api.md](engine-render-api.md)
