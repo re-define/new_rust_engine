@@ -8,6 +8,16 @@ use std::time::Instant;
 
 fn main() -> Result<()> {
     const BLOCKS: usize = 24;
+    let mut args = std::env::args().skip(1);
+    let samples = args
+        .next()
+        .map(|s| s.parse::<usize>())
+        .transpose()?
+        .unwrap_or(40);
+    ensure!(
+        (1..=100_000).contains(&samples) && args.next().is_none(),
+        "usage: migration_bench [samples: 1..=100000]"
+    );
     let mut w = World::new(Default::default(), 4)?;
     let tags = EntityTags::MOVABLE | EntityTags::SPATIALLY_LOADED;
     let mut handles = Vec::new();
@@ -24,10 +34,10 @@ fn main() -> Result<()> {
             i % BLOCK_ENTITY_CAPACITY != 0,
         ));
     }
-    let mut times = Vec::new();
-    let mut whole = Vec::new();
+    let mut times = Vec::with_capacity(samples);
+    let mut whole = Vec::with_capacity(samples);
     let mut peak = 0;
-    for step in 0..44 {
+    for step in 0..(4 + samples) {
         let far = step % 2 == 0;
         let pos = DVec3::ONE + DVec3::X * if far { 128.0 + 8.0 } else { 0.0 };
         let frame = Instant::now();
@@ -56,13 +66,14 @@ fn main() -> Result<()> {
     }
     times.sort_by(f64::total_cmp);
     whole.sort_by(f64::total_cmp);
+    let median = |v: &[f64]| (v[(samples - 1) / 2] + v[samples / 2]) * 0.5;
     println!(
         "actors={} moved={} peak_blocks={peak} barrier_us={:.2} p95_us={:.2} with_writes_us={:.2}",
         handles.len(),
         handles.len() - BLOCKS,
-        (times[19] + times[20]) * 0.5,
-        times[37],
-        (whole[19] + whole[20]) * 0.5
+        median(&times),
+        times[(samples * 95).div_ceil(100) - 1],
+        median(&whole)
     );
     Ok(())
 }

@@ -179,9 +179,9 @@ impl World {
         if !self.spatial_grid.is_empty() {
             self.spatial_grid.remove(id);
         }
+        self.spatial.migration_dirty.remove(id);
         self.registry.retire(id);
         self.activity.entity_count -= 1;
-        self.spatial.migration_dirty.remove(id);
         self.hierarchy.remove_entity(id);
         self.emit_structural(crate::StructuralEvent::Despawned {
             entity: id,

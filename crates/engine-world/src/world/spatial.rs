@@ -3,6 +3,8 @@
 use super::*;
 
 mod dirty;
+mod exchange;
+mod slots;
 use dirty::DirtyRows;
 
 // Include runtime-only chunks. The streaming index covers authored cells only.
@@ -29,7 +31,7 @@ pub(super) struct SpatialStore {
     pub(super) persistent_positions: HashMap<EntityId, DVec3>,
     pub(super) migration_dirty: DirtyRows,
     requests: Vec<MigrationRequest>,
-    next_chunk_slot: u32,
+    vacant: slots::Vacancies,
 }
 impl SpatialStore {
     pub(super) fn new(arena_mib: u32) -> Result<Self> {
@@ -45,7 +47,7 @@ impl SpatialStore {
             migration_dirty: DirtyRows::default(),
             requests: Vec::new(),
             persistent_positions: HashMap::new(),
-            next_chunk_slot: 1,
+            vacant: slots::Vacancies::default(),
         })
     }
     pub(super) fn take_chunk(&mut self, coord: IVec3) -> SpatialChunk {
@@ -55,16 +57,25 @@ impl SpatialStore {
         chunk
     }
 
+    pub(super) fn retire_chunk(&mut self, mut chunk: SpatialChunk) {
+        if chunk.blocks.is_empty() {
+            self.vacant.release(chunk);
+        } else {
+            // A blueprint replacement must not free a live runtime owner's slot.
+            chunk.residency = ChunkResidency::Unloaded;
+            self.chunks.insert(chunk.coord, chunk);
+        }
+    }
+
     pub(super) fn set_residency(
         &mut self,
         coord: IVec3,
         desired: ChunkResidency,
     ) -> (ChunkResidency, &mut SpatialChunk) {
-        let chunk = self.chunks.entry(coord).or_insert_with(|| {
-            let slot = self.next_chunk_slot;
-            self.next_chunk_slot += 1;
-            SpatialChunk::new(coord, slot, ChunkResidency::Unloaded)
-        });
+        let chunk = self
+            .chunks
+            .entry(coord)
+            .or_insert_with(|| self.vacant.acquire(coord, ChunkResidency::Unloaded));
         let prev = std::mem::replace(&mut chunk.residency, desired);
         self.counts.transition(prev, desired);
         (prev, chunk)
@@ -126,15 +137,20 @@ impl World {
                 } else {
                     ChunkResidency::Activated
                 };
-                let mut chunk = SpatialChunk::new(coord, self.spatial.next_chunk_slot, initial);
+                let mut chunk = self.spatial.vacant.acquire(coord, initial);
                 // Do not publish a phantom cell when the arena is exhausted.
-                let location = Self::insert_into_chunk_blocks(
+                let location = match Self::insert_into_chunk_blocks(
                     &mut self.spatial.arena,
                     &mut chunk,
                     row,
                     owner,
-                )?;
-                self.spatial.next_chunk_slot += 1;
+                ) {
+                    Ok(location) => location,
+                    Err(error) => {
+                        self.spatial.vacant.release(chunk);
+                        return Err(error);
+                    }
+                };
                 self.spatial
                     .counts
                     .transition(ChunkResidency::Unloaded, initial);
@@ -195,7 +211,8 @@ impl World {
                 && (chunk.residency == ChunkResidency::Unloaded
                     || !self.partition.blueprints.contains_key(&coord))
             {
-                self.spatial.take_chunk(coord);
+                let vacant = self.spatial.take_chunk(coord);
+                self.spatial.retire_chunk(vacant);
             }
         }
         self.spatial.arena.free_block(tail);
@@ -295,11 +312,18 @@ impl World {
         self.apply_crossings_checked::<true>(requests)
     }
 
+    fn current_crossing(&self, req: &MigrationRequest, from: &EntityLocation) -> bool {
+        self.crossing(req.entity, from).is_some_and(|now| {
+            now.to_chunk == req.to_chunk && now.new_local_pos == req.new_local_pos
+        })
+    }
+
     fn apply_crossings_checked<const REVALIDATE: bool>(
         &mut self,
         requests: &[MigrationRequest],
     ) -> Result<u32> {
-        let mut migrated = 0u32;
+        self.last_streaming_stats.migrations_this_frame = 0;
+        let mut reverse = exchange::ReturnTrips::default();
         for req in requests {
             let Some(&src_loc) = self.registry.location(req.entity) else {
                 continue;
@@ -307,11 +331,7 @@ impl World {
             if src_loc.is_persistent() || src_loc.chunk_coord() != req.from_chunk {
                 continue;
             }
-            if REVALIDATE
-                && self.crossing(req.entity, &src_loc).is_none_or(|now| {
-                    now.to_chunk != req.to_chunk || now.new_local_pos != req.new_local_pos
-                })
-            {
+            if REVALIDATE && !self.current_crossing(req, &src_loc) {
                 continue;
             }
             anyhow::ensure!(
@@ -325,7 +345,14 @@ impl World {
             );
 
             if self.rehome_singleton(req, &src_loc) {
-                migrated += 1;
+                self.last_streaming_stats.migrations_this_frame += 1;
+                continue;
+            }
+            if self.spatial.arena.free_blocks_count() == 0
+                && !src_loc.is_authored()
+                && reverse.exchange(self, requests, req, src_loc)
+            {
+                self.last_streaming_stats.migrations_this_frame += 2;
                 continue;
             }
             let mut row = block_soa::read_row(
@@ -363,10 +390,9 @@ impl World {
             loc.set_chunk_coord(req.to_chunk);
             loc.block_id = dst_bid;
             loc.row_index = dst_row;
-            migrated += 1;
+            self.last_streaming_stats.migrations_this_frame += 1;
         }
-        self.last_streaming_stats.migrations_this_frame = migrated;
-        Ok(migrated)
+        Ok(self.last_streaming_stats.migrations_this_frame)
     }
 }
 

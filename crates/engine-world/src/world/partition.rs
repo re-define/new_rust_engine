@@ -249,10 +249,7 @@ impl World {
             self.spatial.arena.free_block(bid);
             false
         });
-        if !chunk.blocks.is_empty() {
-            chunk.residency = ChunkResidency::Unloaded;
-            self.spatial.chunks.insert(coord, chunk);
-        }
+        self.spatial.retire_chunk(chunk);
         self.end_structural_scope();
     }
 

@@ -44,7 +44,7 @@ Offset 65344  [ Tail Padding        (   192 B) — 对齐补齐至 65,536 B     
 
 ### 1.4 32 KiB 分页 `Archetype` 与 `FastGeo` 自适应压缩簇（`engine-world`）
 
-- **32 KiB 原型页**：每个原型内按列存储实体、组件与变更标记，单页最多 512 行。流送区块页与动态运行时页物理隔离，`query_activated` 按页排除未激活区块数据。每个原型把稳定页目录和空载荷池分离，缓存上限为 8 页。`PageStats.page_slots` 统计目录长度，`cached_pages` 统计已清空的可复用页。64 KiB 块的物理行会因迁移或回填改变，跨帧只保存 `EntityId`。
+- **32 KiB 原型页**：每个原型内按列存储实体、组件与变更标记，单页最多 512 行。流送区块页与动态运行时页物理隔离，`query_activated` 按页排除未激活区块数据。每个原型把稳定页目录和空载荷池分离，缓存上限为 8 页。`PageStats.page_slots` 统计目录长度，`cached_pages` 统计已清空的可复用页。64 KiB 块的物理行会因迁移或回填改变，跨帧只保存 `EntityId`。区块槽号复用后需要重新核对物理块的 `version`，`chunk_slot=0` 用于未发布的隐藏块，`u32::MAX` 保留给常驻层。
 - **`FastGeoStaticCluster` 零实体静态簇**：
   - `FastGeoCompressedInstance`（**44 B**）：相对区块水平中心的局部 `pos:[f32;3]`（12 B）+ `rot:[f32;4]`（16 B）+ `scale:[f32;3]`（12 B）+ `bounds_radius:f32`（4 B）。
   - 当任一实例往返重建位置误差 $> 0.05\text{ cm}$ 时，`FastGeoTransformMode::Auto` 自动将整簇升级为 **64 B** FP64 `FastGeoUncompressedInstance`。
