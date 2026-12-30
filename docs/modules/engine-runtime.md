@@ -14,6 +14,8 @@
 
 [独立游戏宿主](engine-player.md)和 [Studio](citadel-studio.md) 复用带表面的场景装载、`step_frame` 和设备排空。独立游戏禁用诊断 HUD 与遥测桥，保留场景自己的 `HudFrame` 和跟随相机。场景后期切镜使用仿真回复中的最终历史代次。
 
+[表面创建](../../crates/engine-runtime/src/runtime.rs)分两步。窗口所有者线程调用 `EngineRuntime::prepare_surface`，只把可转移的 `PreparedSurface` 交给游戏线程。加载器调用 `new_with_prepared_surface` 创建运行时。不要跨线程传递数字化的 HWND，也不要在图形队列排空前销毁窗口。
+
 每帧先消费可用回执，再推进仿真并提交快照。渲染线程发布 GPU 工作和带帧身份的结果。视口重建或场景切换时要分清可移交的表面与应销毁的场景资源，失败时使用已回收表面重建。
 
 `StudioState::reply` 将音频或手柄的控制台回复写入带序号的遥测快照。运行时保持音频设备无关，原生播放交给交互宿主。 详见[音频手册](engine-audio.md)。

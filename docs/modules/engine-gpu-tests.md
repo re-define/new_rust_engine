@@ -14,6 +14,8 @@
 
 ## 数据流与生命周期
 
+[DLSS 交换链夹具](../../crates/engine-gpu-tests/tests/gpu_suite/optics/reconstruction/present.rs)由隐藏窗口的创建线程准备表面并处理消息。游戏线程消费 `PreparedSurface`，检查完整输出尺寸和读回字节数，八帧评价结束后先释放运行时，再通知关窗并完成资源校验。该用例覆盖图像交付，不代表前台键鼠验收。
+
 场景取景、初始流送覆盖和 TAA 抖动通过 `engine_runtime::camera` 使用[共享实现](../../crates/engine-sim/src/camera/view.rs)。保留独立合成夹具，避免为了相机工具额外加载完整游戏。
 
 建立满足用例的最小场景，固定视口和时钟，提交目标帧并按帧号读取结果。多阶段用例共用设备，阶段间恢复配置、清理临时实体并按需切镜。最后核对资源释放。

@@ -158,21 +158,6 @@ impl EngineRuntime {
         ))
     }
 
-    /// Create an interactive `EngineRuntime` bound to a live native `ViewportSurface` (`VulkanSwapchain`).
-    pub fn new_with_surface(
-        cfg: EngineConfig,
-        window_handle: RawWindowHandle,
-        display_handle: RawDisplayHandle,
-    ) -> Result<Self> {
-        let surface = Self::prepare_surface(
-            &cfg,
-            window_handle,
-            display_handle,
-            SwapchainConfig::default(),
-        )?;
-        Self::new_with_prepared_surface(cfg, surface)
-    }
-
     fn new_with_device(
         mut cfg: EngineConfig,
         device: Arc<VulkanDevice>,
