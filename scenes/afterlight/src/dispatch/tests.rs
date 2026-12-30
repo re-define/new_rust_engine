@@ -84,6 +84,8 @@ fn urban_pedestrians_cross_road_and_climb_opposite_sidewalk_curb_without_stickin
 
     let mut clock = EngineClock::default();
     let mut reached_sidewalk = false;
+    let mut sidewalk_walk_frames = 0u32;
+    let mut road_samples = 0u32;
     for _ in 0..720 {
         let time: FrameTime = clock.advance(FrameInput::BENCHMARK);
         board.begin_crosswalk_frame(time.frame_id);
@@ -99,25 +101,43 @@ fn urban_pedestrians_cross_road_and_climb_opposite_sidewalk_curb_without_stickin
             mover.set_speeds(w, r);
         }
         mover.simulate_frame(&motion.input, Some(&view), time.steps);
+        let pos = mover.state.position;
         assert!(
             ped.stuck_s < 0.6,
-            "pedestrian stuck on curb! stuck_s={} pos={:?} mode={:?}",
+            "pedestrian stuck on curb! stuck_s={} pos={pos:?} mode={:?}",
             ped.stuck_s,
-            mover.state.position,
             ped.mode
         );
-        if matches!(ped.mode, PedMode::Sidewalk(_)) && mover.state.position.x > 5.4 {
+        // Well inside the 640 m asphalt roadway (away from the ±5.16 m curbs): exact y = 0.0.
+        if pos.x.abs() < 4.5 {
+            road_samples += 1;
+            assert!(
+                pos.y.abs() < 1e-4,
+                "vertical jitter on 640 m asphalt crosswalk: pos={pos:?}"
+            );
+        }
+        // Well inside the 42.84 m sidewalk slab (away from the ±5.16 m curbs): exact y = SIDEWALK_Y.
+        if pos.x.abs() > 5.8 {
+            assert!(
+                (pos.y - SIDEWALK_Y).abs() < 1e-4,
+                "vertical jitter on 42.84 m sidewalk slab: pos={pos:?}"
+            );
+        }
+        if matches!(ped.mode, PedMode::Sidewalk(_)) && pos.x > 6.0 {
             reached_sidewalk = true;
-            break;
+            sidewalk_walk_frames += 1;
+            if sidewalk_walk_frames >= 60 {
+                break;
+            }
         }
     }
     assert!(
-        reached_sidewalk,
-        "pedestrian failed to cross and mount opposite sidewalk: pos={:?}",
+        reached_sidewalk && sidewalk_walk_frames >= 60 && road_samples > 20,
+        "pedestrian failed full road crossing + opposite sidewalk walk: pos={:?} road={road_samples} sw={sidewalk_walk_frames}",
         mover.state.position
     );
     assert!(
-        (mover.state.position.y - SIDEWALK_Y).abs() < 0.02,
+        (mover.state.position.y - SIDEWALK_Y).abs() < 1e-4,
         "pedestrian must stand cleanly atop 0.161 m sidewalk, got y={}",
         mover.state.position.y
     );

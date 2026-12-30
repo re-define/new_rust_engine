@@ -119,6 +119,8 @@ pub struct PhysicsInputBuffer {
     pub collision_filters: Vec<(EntityId, u32, u32)>,
     /// Optional generic trigger impulse zones `(trigger_entity, velocity_impulse)`.
     pub trigger_zones: Vec<(EntityId, Vec3)>,
+    /// Bodies excluded from walkable floor and step-up queries (e.g. character capsules, bones).
+    pub non_walkable: Vec<EntityId>,
     /// Optional LWC viewer world position to drive chunk-quantized Floating Origin rebasing (`128 m` grid).
     pub viewer_origin: Option<DVec3>,
 }
@@ -137,6 +139,7 @@ impl PhysicsInputBuffer {
         self.bone_owners.clear();
         self.collision_filters.clear();
         self.trigger_zones.clear();
+        self.non_walkable.clear();
         self.viewer_origin = None;
     }
 }

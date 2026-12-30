@@ -3,6 +3,7 @@
 //! origins so moving bodies and 128 m boundary crossings never trigger refits or rebalances across
 //! static world geometry.
 
+mod exact_cast;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -34,6 +35,7 @@ struct Proxy {
     owner: Option<EntityId>,
     memberships: u32,
     filter: u32,
+    walkable: bool,
     surface: Option<Vec3>,
     shape: PhysicsShape,
     /// Authoritative world position (completed solver pose for `Dynamic`, target for `Kinematic`/`Static`).

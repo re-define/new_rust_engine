@@ -1,3 +1,4 @@
+use super::exact_cast::ExactCuboidQueryDispatcher;
 use super::{Proxy, ProxyPartition, ProxySlot, QueryWorld};
 use crate::geometry::{
     local_to_world, na_to_quat, na_to_vec3, resolve_surface_normal, try_world_to_local_vec3,
@@ -9,7 +10,7 @@ use glam::{DVec3, Vec3};
 use rapier3d::parry::{
     partitioning::Qbvh,
     query::{
-        DefaultQueryDispatcher, ShapeCastStatus,
+        ShapeCastStatus,
         details::{
             NormalConstraints, RayCompositeShapeToiAndNormalBestFirstVisitor, ShapeCastOptions,
             TOICompositeShapeShapeBestFirstVisitor,
@@ -117,6 +118,7 @@ impl<'a> QueryView<'a> {
             ignore: filter.ignore,
             ignore_owner,
             step,
+            walkable_only: filter.walkable_only,
         }
     }
 }
@@ -128,11 +130,15 @@ struct ResolvedFilter {
     ignore: Option<EntityId>,
     ignore_owner: Option<EntityId>,
     step: Option<usize>,
+    walkable_only: bool,
 }
 
 impl ResolvedFilter {
     #[inline]
     fn allows(&self, p: &Proxy) -> bool {
+        if self.walkable_only && !p.walkable {
+            return false;
+        }
         if let Some(id) = self.ignore
             && (p.id == id || p.owner == Some(id))
         {
@@ -194,6 +200,13 @@ impl TypedSimdCompositeShape for PartitionParts<'_> {
 impl PhysicsSceneQuery for QueryView<'_> {
     fn body_kind(&self, id: EntityId) -> Option<BodyKind> {
         Some(self.world.proxy(*self.world.by_entity.get(&id)?).kind)
+    }
+
+    fn can_step_up(&self, id: EntityId) -> bool {
+        self.world
+            .by_entity
+            .get(&id)
+            .is_none_or(|&loc| self.world.proxy(loc).walkable)
     }
 
     fn surface_impulse(&self, id: EntityId) -> Option<Vec3> {
@@ -388,7 +401,7 @@ impl PhysicsSceneQuery for QueryView<'_> {
                     compute_impact_geometry_on_penetration: true,
                 };
                 let mut visitor = TOICompositeShapeShapeBestFirstVisitor::new(
-                    &DefaultQueryDispatcher,
+                    &ExactCuboidQueryDispatcher,
                     &pose,
                     &velocity,
                     parts,

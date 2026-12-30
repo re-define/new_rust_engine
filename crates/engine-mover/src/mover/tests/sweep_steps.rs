@@ -240,3 +240,117 @@ fn unwalkable_steep_slope_is_rejected_and_cliff_edge_drops_past_perch() {
         mover.state.position
     );
 }
+
+#[test]
+fn wide_flat_sidewalk_over_asphalt_and_passing_pedestrian_capsules_have_zero_vertical_jitter() {
+    use engine_physics::{PhysicsSceneQuery, QueryFilter};
+    let sidewalk_y = 0.161f64;
+    let walker_a = EntityId::new(1, 1);
+    let walker_b = EntityId::new(2, 1);
+    let asphalt = EntityId::new(1000, 1);
+    let sidewalk = EntityId::new(1001, 1);
+
+    let mut world = QueryWorld::default();
+    let mut input = PhysicsInputBuffer::default();
+    input.spawn_bodies.extend([
+        static_cuboid(1000, DVec3::new(0.0, -0.25, 0.0), [640.0, 0.25, 640.0]),
+        static_cuboid(
+            1001,
+            DVec3::new(48.0, sidewalk_y * 0.5, 12.0),
+            [42.84, (sidewalk_y * 0.5) as f32, 42.84],
+        ),
+        // Overlapping/passing neighboring pedestrian capsule `0.30 m` ahead along the sidewalk.
+        PhysicsBodySpawn {
+            entity: walker_b,
+            position: DVec3::new(8.12, sidewalk_y + 0.79, 0.30),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Kinematic,
+            shape: PhysicsShape::capsule_y(0.45, 0.34),
+            mass: 0.0,
+            friction: 0.3,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        },
+    ]);
+    input.non_walkable.push(walker_b);
+    world.sync_inputs(&input, 1);
+
+    let mut mover =
+        MoverComponent::new(walker_a, DVec3::new(8.12, sidewalk_y, 0.0), Quat::IDENTITY);
+    mover.capsule_radius = 0.34;
+    mover.capsule_half_height = 0.45;
+    mover.max_step_height = 0.28;
+    mover.set_speeds(1.2, 2.5);
+    let mut clock = EngineClock::default();
+
+    let floor_filter = QueryFilter::ignoring(Some(walker_a)).walkable_only();
+    for frame in 0..180 {
+        // Place neighbor directly overlapping walker_a for the first 30 frames (d = 0.30 m),
+        // grazing at d = 0.50 m for frames 30..60, then clear on the wide flat slab.
+        let mut mover_pos = mover.state.position;
+        if frame == 30 || frame == 60 {
+            let offset_z = if frame == 30 { 0.50 } else { 10.0 };
+            world.sync_edits(
+                &[(
+                    walker_b,
+                    DVec3::new(mover_pos.x, sidewalk_y + 0.79, mover_pos.z + offset_z),
+                    Quat::IDENTITY,
+                )],
+                &[],
+                &[],
+            );
+        }
+        let view = world.view();
+        mover.simulate_frame(
+            &MoverInputCmd {
+                move_intent: Vec3::Z,
+                look_dir: Vec3::Z,
+                ..Default::default()
+            },
+            Some(&view),
+            clock.advance(FrameInput::BENCHMARK).steps,
+        );
+        mover_pos = mover.state.position;
+        assert!(
+            mover.state.grounded,
+            "walker lost grounded on flat sidewalk at frame={frame} pos={mover_pos:?}"
+        );
+        assert_eq!(
+            mover.state.support,
+            Some(sidewalk),
+            "walker support switched away from sidewalk (e.g. asphalt {asphalt:?}) at frame={frame}: {:?}",
+            mover.state.support
+        );
+        assert!(
+            (mover_pos.y - sidewalk_y).abs() < 1e-4,
+            "vertical jitter on flat 42.84 m sidewalk at frame={frame}: y={:.6} (expected {sidewalk_y})",
+            mover_pos.y
+        );
+        let ik_floor = view
+            .support_filtered(mover_pos, 0.28, 0.35, floor_filter)
+            .expect("walkable FootIK ground support");
+        assert!(
+            (ik_floor.point.y - sidewalk_y).abs() < 1e-4,
+            "FootIK ground support spiked at frame={frame}: y={:.6}",
+            ik_floor.point.y
+        );
+    }
+    // Also verify unfiltered `support()` rejects solid-interior hits (`started_penetrating`).
+    let inside_b = DVec3::new(8.12, sidewalk_y, 0.30);
+    world.sync_edits(
+        &[(
+            walker_b,
+            DVec3::new(8.12, sidewalk_y + 0.79, 0.30),
+            Quat::IDENTITY,
+        )],
+        &[],
+        &[],
+    );
+    let view = world.view();
+    assert!(
+        view.support(inside_b, 0.28, 0.35, walker_a)
+            .is_none_or(|h| (h.point.y - sidewalk_y).abs() < 1e-4),
+        "support() must never report a fake +28 cm solid-interior roof hit"
+    );
+}

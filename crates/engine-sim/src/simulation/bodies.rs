@@ -273,8 +273,12 @@ impl BodyBindings {
             input.trigger_zones.push((id, t.0));
         }
         self.waiting.remove(&id);
-        if let Some(bone) = world.component::<crate::BoneCollider>(id) {
+        let is_bone = world.component::<crate::BoneCollider>(id);
+        if let Some(bone) = is_bone {
             input.bone_owners.push((id, bone.owner));
+        }
+        if row.tags.contains(EntityTags::MOVER_ENABLED) || is_bone.is_some() {
+            input.non_walkable.push(id);
         }
         self.live.insert(id, source);
         self.body_events.push(id);

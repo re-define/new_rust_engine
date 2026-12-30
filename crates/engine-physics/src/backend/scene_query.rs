@@ -29,6 +29,8 @@ pub struct QueryFilter {
     pub ignore: Option<EntityId>,
     /// Optional zero-based fixed substep index within the current frame for interpolated kinematics.
     pub substep: Option<u32>,
+    /// Exclude non-walkable proxies (e.g. character capsules and physical bones) when probing floors.
+    pub walkable_only: bool,
 }
 
 impl Default for QueryFilter {
@@ -44,6 +46,7 @@ impl QueryFilter {
             filter: u32::MAX,
             ignore: None,
             substep: None,
+            walkable_only: false,
         }
     }
 
@@ -52,6 +55,11 @@ impl QueryFilter {
             ignore,
             ..Self::all()
         }
+    }
+
+    pub const fn walkable_only(mut self) -> Self {
+        self.walkable_only = true;
+        self
     }
 
     pub const fn with_groups(mut self, memberships: u32, filter: u32) -> Self {
@@ -113,6 +121,10 @@ pub trait PhysicsSceneQuery: Send + Sync {
     fn body_kind(&self, _entity: EntityId) -> Option<BodyKind> {
         None
     }
+    /// Whether characters may stand on or step up onto `_entity` (`CanCharacterStepUpOn`).
+    fn can_step_up(&self, _entity: EntityId) -> bool {
+        true
+    }
     /// Support and spring surfaces are queried by character controllers.
     fn surface_impulse(&self, _entity: EntityId) -> Option<Vec3> {
         None
@@ -137,12 +149,27 @@ pub trait PhysicsSceneQuery: Send + Sync {
         step_down: f32,
         ignore: EntityId,
     ) -> Option<SweepHit> {
-        self.raycast_down(
-            feet + DVec3::Y * f64::from(step_up),
-            step_up + step_down,
-            Some(ignore),
+        self.support_filtered(
+            feet,
+            step_up,
+            step_down,
+            QueryFilter::ignoring(Some(ignore)),
         )
-        .filter(|h| h.normal.y >= 0.65)
+    }
+    fn support_filtered(
+        &self,
+        feet: DVec3,
+        step_up: f32,
+        step_down: f32,
+        filter: QueryFilter,
+    ) -> Option<SweepHit> {
+        self.raycast_filtered(
+            feet + DVec3::Y * f64::from(step_up),
+            Vec3::NEG_Y,
+            step_up + step_down,
+            filter,
+        )
+        .filter(|h| !h.started_penetrating && h.normal.y >= 0.65)
     }
     fn raycast_down(
         &self,
@@ -247,6 +274,10 @@ impl PhysicsSceneQuery for SubstepQuery<'_> {
 
     fn body_kind(&self, entity: EntityId) -> Option<BodyKind> {
         self.inner.body_kind(entity)
+    }
+
+    fn can_step_up(&self, entity: EntityId) -> bool {
+        self.inner.can_step_up(entity)
     }
 
     fn surface_impulse(&self, entity: EntityId) -> Option<Vec3> {

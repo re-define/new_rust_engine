@@ -155,6 +155,7 @@ impl QueryWorld {
                 owner: None,
                 memberships: u32::MAX,
                 filter: u32::MAX,
+                walkable: true,
                 surface: None,
                 shape: spawn.shape.clone(),
                 position: spawn.position,
@@ -185,6 +186,11 @@ impl QueryWorld {
         for &(id, impulse) in &input.trigger_zones {
             if let Some(&loc) = self.by_entity.get(&id) {
                 self.proxy_mut(loc).surface = Some(impulse);
+            }
+        }
+        for &id in &input.non_walkable {
+            if let Some(&loc) = self.by_entity.get(&id) {
+                self.proxy_mut(loc).walkable = false;
             }
         }
     }

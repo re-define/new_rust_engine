@@ -5,7 +5,7 @@ use super::sweep::{CAPSULE_SWEEP_HOVER_M, SHAPE_CAST_TARGET_DIST_M, SweepCapsule
 use super::{MoverComponent, WALKABLE_FLOOR_NORMAL_Y};
 use crate::modes::ModeId;
 use engine_core::EntityId;
-use engine_physics::{BodyKind, PhysicsSceneQuery, SweepHit};
+use engine_physics::{BodyKind, PhysicsSceneQuery, QueryFilter, SweepHit};
 use glam::{DVec3, Vec3};
 
 /// Radius reduction for adjacent-wall rejection during downward floor sweeps (`UFloorQueryUtils`).
@@ -52,7 +52,7 @@ pub(super) fn probe_walkable_tread(
     capsule_center: DVec3,
     hit: &SweepHit,
     fallback_horiz_dir: Vec3,
-    ignore: EntityId,
+    filter: QueryFilter,
 ) -> Option<SweepHit> {
     if let Some(normal) = walkable_hit_normal(hit) {
         let mut resolved = *hit;
@@ -72,8 +72,10 @@ pub(super) fn probe_walkable_tread(
         .or_else(|| fallback_horiz_dir.with_y(0.0).try_normalize())?;
     let probe_origin =
         hit.point + DVec3::new(f64::from(dir.x) * 0.015, 0.025, f64::from(dir.z) * 0.015);
-    let tread = q.raycast_down(probe_origin, 0.06, Some(ignore))?;
-    (tread.normal.y >= WALKABLE_FLOOR_NORMAL_Y && (tread.point.y - hit.point.y).abs() <= 0.03)
+    let tread = q.raycast_filtered(probe_origin, Vec3::NEG_Y, 0.06, filter)?;
+    (!tread.started_penetrating
+        && tread.normal.y >= WALKABLE_FLOOR_NORMAL_Y
+        && (tread.point.y - hit.point.y).abs() <= 0.03)
         .then_some(tread)
 }
 
@@ -85,16 +87,17 @@ impl MoverComponent {
         let origin = capsule.hover_origin(self.state.position);
         let sweep_dist = down + CAPSULE_SWEEP_HOVER_M + SHAPE_CAST_TARGET_DIST_M;
         let perch_rad = (capsule.rad * 0.60).clamp(0.08, capsule.rad);
+        let floor_filter = QueryFilter::ignoring(Some(self.entity)).walkable_only();
 
-        let full_hit = q.sweep_capsule(
+        let full_hit = q.sweep_capsule_filtered(
             origin,
             capsule.hh,
             capsule.rad,
             -Vec3::Y * sweep_dist,
-            Some(self.entity),
+            floor_filter,
         )?;
         if (full_hit.started_penetrating || full_hit.toi == 0.0)
-            && let Some(pop) = q.support(self.state.position, 0.20, 0.02, self.entity)
+            && let Some(pop) = q.support_filtered(self.state.position, 0.20, 0.02, floor_filter)
             && pop.point.y > self.state.position.y
         {
             // Depenetrate upward if a rising floor or spawn embedded the feet slightly.
@@ -104,7 +107,7 @@ impl MoverComponent {
                 entity: pop.hit_entity,
             });
         }
-        if let Some(tread) = probe_walkable_tread(q, origin, &full_hit, Vec3::ZERO, self.entity) {
+        if let Some(tread) = probe_walkable_tread(q, origin, &full_hit, Vec3::ZERO, floor_filter) {
             let floor_y =
                 feet_y_from_down_sweep(origin.y, capsule.hh, capsule.rad, sweep_dist, full_hit.toi);
             let horiz_dist_sq = ((full_hit.point.x - origin.x).powi(2)
@@ -116,14 +119,14 @@ impl MoverComponent {
                 // a lower stair tread/road within `max_step_height` (straddling a step),
                 // otherwise reject so characters cleanly fall off tall cliffs.
                 let perch_dist = self.max_step_height.max(0.22) + 0.08 + CAPSULE_SWEEP_HOVER_M;
-                q.sweep_capsule(
+                q.sweep_capsule_filtered(
                     origin,
                     capsule.hh,
                     perch_rad,
                     -Vec3::Y * perch_dist,
-                    Some(self.entity),
+                    floor_filter,
                 )
-                .and_then(|ph| probe_walkable_tread(q, origin, &ph, Vec3::ZERO, self.entity))
+                .and_then(|ph| probe_walkable_tread(q, origin, &ph, Vec3::ZERO, floor_filter))
                 .is_some()
             };
             return valid_perch.then_some(FloorSupport {
@@ -137,15 +140,15 @@ impl MoverComponent {
         // retry with a slightly narrower capsule (`SWEEP_EDGE_REJECT_DISTANCE`).
         let inner_rad = (capsule.rad - FLOOR_EDGE_REJECT_M).max(0.08);
         if inner_rad < capsule.rad
-            && let Some(inner_hit) = q.sweep_capsule(
+            && let Some(inner_hit) = q.sweep_capsule_filtered(
                 origin,
                 capsule.hh,
                 inner_rad,
                 -Vec3::Y * sweep_dist,
-                Some(self.entity),
+                floor_filter,
             )
             && let Some(tread) =
-                probe_walkable_tread(q, origin, &inner_hit, Vec3::ZERO, self.entity)
+                probe_walkable_tread(q, origin, &inner_hit, Vec3::ZERO, floor_filter)
         {
             return Some(FloorSupport {
                 y: feet_y_from_down_sweep(
@@ -159,7 +162,21 @@ impl MoverComponent {
                 entity: tread.hit_entity.or(inner_hit.hit_entity),
             });
         }
-        None
+
+        // Center line-trace fallback (`UFloorQueryUtils::ComputeFloorDist`): if both capsule
+        // sweeps were blocked by an adjacent unwalkable vertical obstacle, still accept a true
+        // walkable floor directly beneath the character center.
+        q.support_filtered(
+            self.state.position,
+            CAPSULE_SWEEP_HOVER_M,
+            down,
+            floor_filter,
+        )
+        .map(|line_hit| FloorSupport {
+            y: line_hit.point.y,
+            normal: line_hit.normal,
+            entity: line_hit.hit_entity,
+        })
     }
 
     /// Optional ChaosMover-inspired downward gravitational reaction on dynamic floors.

@@ -472,3 +472,94 @@ fn staged_snapshot_and_teleport_discard_predicted_rotation() {
         assert_eq!(view.support_delta(id, destination), Some((DVec3::ZERO, 0.)));
     }
 }
+
+#[test]
+fn exact_cuboid_capsule_cast_and_walkable_filter_are_accurate_on_wide_slabs_and_ramps() {
+    let asphalt = EntityId::new(800, 1);
+    let sidewalk = EntityId::new(801, 1);
+    let ramp = EntityId::new(802, 1);
+    let actor_a = EntityId::new(810, 1);
+    let actor_b = EntityId::new(811, 1);
+
+    let mut input = PhysicsInputBuffer::default();
+    input.spawn_bodies.extend([
+        // Wide 640 m asphalt slab under a 42.84 m raised sidewalk (exact Afterlight layout).
+        PhysicsBodySpawn {
+            shape: PhysicsShape::cuboid([640.0, 0.25, 640.0]),
+            ..body(asphalt, BodyKind::Static, DVec3::new(0.0, -0.25, 0.0))
+        },
+        PhysicsBodySpawn {
+            shape: PhysicsShape::cuboid([42.84, 0.0805, 42.84]),
+            ..body(sidewalk, BodyKind::Static, DVec3::new(48.0, 0.0805, 12.0))
+        },
+        // 30-degree tilted ramp far from the sidewalk.
+        PhysicsBodySpawn {
+            rotation: Quat::from_rotation_z(30.0f32.to_radians()),
+            shape: PhysicsShape::cuboid([12.0, 0.10, 4.0]),
+            ..body(ramp, BodyKind::Static, DVec3::new(-40.0, 1.0, 0.0))
+        },
+        // Passing character capsule marked non-walkable right at the sidewalk probe point.
+        PhysicsBodySpawn {
+            shape: PhysicsShape::capsule_y(0.45, 0.34),
+            ..body(
+                actor_b,
+                BodyKind::Kinematic,
+                DVec3::new(8.12, 0.161 + 0.79, 0.0),
+            )
+        },
+    ]);
+    input.non_walkable.push(actor_b);
+
+    let mut world = QueryWorld::default();
+    world.sync_inputs(&input, 1);
+    let view = world.view();
+    assert!(!view.can_step_up(actor_b));
+    assert!(view.can_step_up(sidewalk));
+
+    // Downward capsule sweep across 50 positions on the 42.84 m slab over the 640 m asphalt:
+    // exact distance to `target_distance = 0.005 m` from `0.010 m` hover is strictly `0.005 m`.
+    let floor_filter = QueryFilter::ignoring(Some(actor_a)).walkable_only();
+    let sweep_dist = 0.315f32;
+    for i in 0..50 {
+        let z = i as f64 * 0.037 - 1.0;
+        let origin = DVec3::new(8.12, 0.161 + 0.45 + 0.34 + 0.01, z);
+        let hit = view
+            .sweep_capsule_filtered(origin, 0.45, 0.34, -Vec3::Y * sweep_dist, floor_filter)
+            .expect("sidewalk hit");
+        assert_eq!(hit.hit_entity, Some(sidewalk));
+        let dist = hit.toi * sweep_dist;
+        assert!(
+            (dist - 0.005).abs() < 1e-4,
+            "wide-slab sweep distance jitter at z={z}: {dist:.6} (expected 0.005)"
+        );
+        assert!((hit.point.y - 0.161).abs() < 1e-4);
+    }
+
+    // `support()` rejects solid-interior `started_penetrating` hits, while `support_filtered`
+    // with `walkable_only` ignores `actor_b` and returns the true sidewalk underneath.
+    let feet = DVec3::new(8.12, 0.161, 0.0);
+    assert!(view.support(feet, 0.28, 0.35, actor_a).is_none());
+    let floor = view
+        .support_filtered(feet, 0.28, 0.35, floor_filter)
+        .expect("walkable sidewalk underneath overlapping character");
+    assert_eq!(floor.hit_entity, Some(sidewalk));
+    assert!((floor.point.y - 0.161).abs() < 1e-4);
+
+    // Tilted 30-degree cuboid vs vertical capsule returns exact sloped surface contact & normal.
+    let ramp_hit = view
+        .sweep_capsule(
+            DVec3::new(-40.0, 3.0, 0.0),
+            0.45,
+            0.34,
+            -Vec3::Y * 3.0,
+            None,
+        )
+        .expect("tilted ramp hit");
+    assert_eq!(ramp_hit.hit_entity, Some(ramp));
+    let expected_ny = 30.0f32.to_radians().cos();
+    assert!(
+        (ramp_hit.normal.y - expected_ny).abs() < 1e-3,
+        "expected tilted ramp normal.y={expected_ny}, got {:?}",
+        ramp_hit.normal
+    );
+}

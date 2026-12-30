@@ -3,7 +3,7 @@
 
 use super::ground::{feet_y_from_down_sweep, probe_walkable_tread, walkable_hit_normal};
 use super::{MoverComponent, WALKABLE_FLOOR_NORMAL_Y};
-use engine_physics::{BodyKind, PhysicsSceneQuery, SweepHit};
+use engine_physics::{BodyKind, PhysicsSceneQuery, QueryFilter, SweepHit};
 use glam::{DVec3, Vec3};
 
 /// Vertical hover offset used when starting horizontal capsule sweeps above a walkable floor.
@@ -212,6 +212,7 @@ impl MoverComponent {
             if was_grounded
                 && !traversing
                 && self.max_step_height > 0.01
+                && hit.hit_entity.is_none_or(|e| q.can_step_up(e))
                 && hit.point.y > current_feet_y + 0.002
                 && hit.point.y <= upper_cyl_top_y
                 && let Some(step) = self.try_step_up(q, capsule, origin, safe, remaining - safe)
@@ -339,14 +340,15 @@ impl MoverComponent {
         }
         let settled_top = lifted_origin + step_fwd.as_dvec3();
         let drop_dist = lift + CAPSULE_SWEEP_HOVER_M + 0.02;
-        let down = q.sweep_capsule(
+        let floor_filter = QueryFilter::ignoring(Some(self.entity)).walkable_only();
+        let down = q.sweep_capsule_filtered(
             settled_top,
             capsule.hh,
             capsule.rad,
             -Vec3::Y * drop_dist,
-            Some(self.entity),
+            floor_filter,
         )?;
-        let tread = probe_walkable_tread(q, settled_top, &down, step_fwd, self.entity)?;
+        let tread = probe_walkable_tread(q, settled_top, &down, step_fwd, floor_filter)?;
         let current_feet_y = origin.y - capsule.hover_offset;
         let tread_step = (tread.point.y - current_feet_y) as f32;
         let new_feet_y =

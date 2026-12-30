@@ -107,10 +107,12 @@ impl<'a> ControllerJob<'a> {
         job.reactions.clear();
         job.reactions.extend(mover.drain_reactions());
         let pos = mover.state.position;
+        let floor_filter =
+            engine_physics::QueryFilter::ignoring(Some(mover.entity)).walkable_only();
         job.ground_offset = mover
             .state
             .grounded
-            .then(|| query.support(pos, 0.28, 0.35, mover.entity))
+            .then(|| query.support_filtered(pos, 0.28, 0.35, floor_filter))
             .flatten()
             .map_or(0., |h| {
                 let raw = (h.point.y - pos.y).clamp(-0.35, 0.35) as f32;
