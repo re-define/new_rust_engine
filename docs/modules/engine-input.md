@@ -61,4 +61,4 @@
 | `src/unsupported.rs` | 非 Windows 原生接口的可用性报告 |
 | `src/tests.rs`、`src/native/window/tests.rs` | 输入状态与隐藏窗口集成测试 |
 
-`cargo test -p engine-input --features native` 在 Windows 上运行真实隐藏窗口的消息路由与销毁测试。手柄测试仅替代两个硬件驱动调用，覆盖槽位稀疏、断开、重连、截止归零和失焦停止。实体手柄的握持手感和电机表现仍需连接设备体验。
+`cargo test -p engine-input --features native` 在 Windows 上运行真实隐藏窗口的消息路由与销毁测试。手柄测试仅替代两个硬件驱动调用，覆盖槽位稀疏、断开、重连、截止归零和失焦停止；物理手柄输出需连接实体设备验证。

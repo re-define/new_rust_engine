@@ -6,14 +6,14 @@
 
 - `engine-assets` 通过 `dag_bvh` 重导出 `dag_limits`，每个网格簇最多 128 个顶点和 128 个三角形，BVH 分支数上限为 8。`engine-world` 使用 `GPU_MAX_MESHES` 控制合并资源数量。
 - `engine-render-api` 和 `engine-render-core` 将本包重导出为 `layout`。渲染特性通过这些接口访问常量。渲染内核的构建脚本也直接使用噪声尺寸生成 1024 × 1024 的 STBN 图集，其中有 8 × 8 张 128 × 128 的切片。
-- [engine-shader-build 的 write_engine_layout](../../crates/engine-shader-build/src/lib.rs) 按 `ALL_SLANG_TABLES` 的顺序遍历顶层 `TOP_LEVEL_SLANG` 和各领域的 `SLANG` 表，共从 14 张表中将 345 个数值常量写入 `OUT_DIR/engine_layout.slang`。`layout_word` 和 `shared_constants!` 在编译期检查主机常量能否用 32 位无符号数表示。共享结构定义与布局断言由 [structs.rs](../../crates/engine-shader-build/src/structs.rs) 生成。
+- [engine-shader-build 的 write_engine_layout](../../crates/engine-shader-build/src/lib.rs) 按 `ALL_SLANG_TABLES` 的顺序遍历顶层 `TOP_LEVEL_SLANG` 和各领域 `SLANG` 表（共 14 张表），将数值常量写入 `OUT_DIR/engine_layout.slang`。`layout_word` 和 `shared_constants!` 在编译期检查主机常量能否用 32 位无符号数表示。共享结构定义与布局断言由 [structs.rs](../../crates/engine-shader-build/src/structs.rs) 生成。
 
 ## 2. 关键布局契约
 
 | 数据 | 约束与使用方式 |
 | --- | --- |
 | GPU 场景 | `GPU_MAX_INSTANCES` 为 131,072。动态实例从低端增长，静态实例从高端增长。 |
-| 地表参数 | `WORLD_SURFACE_BYTES` 为 168 B，供 `engine-assets` 和 `engine-shader-build` 共同校验 `GpuWorldSurfaceParams`。原有八组四分量参数后连续存放三行 RGB 调色矩阵与一个混合权重。 |
+| 地表参数 | `WORLD_SURFACE_BYTES` 为 168 B，供 `engine-assets` 和 `engine-shader-build` 共同校验 `GpuWorldSurfaceParams`（8 组四分量参数、3 行线性 RGB 调色矩阵与 1 个混合权重）。 |
 | 几何流送 | 根页每组 512 页，流送页每组 256 页，最多 2,048 个流送页。 |
 | 光照与材质 | 光源网格为 16 × 10 × 24，光源索引使用 11 位，最多 2,048 盏灯。材质按 6 个模型桶与 1 个扩展桶分箱。 |
 | `cluster_args` | 间接参数占 324 个 `u32`，共 1,296 B。两次光栅阶段各有独立的 PatchSplit 参数区。每区含 6 级分裂和 1 条终止记录，每条记录包含分派维度 XYZ、数量和起始位置，共 35 个字。 |

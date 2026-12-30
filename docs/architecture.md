@@ -1,23 +1,23 @@
 # NewRustEngine 系统架构全景（System Architecture）
 
-本文描述 Rust 2024 工作区的六层依赖、运行线程与单帧数据流。原有 34 个包维持原分层，视口输入与 HUD 各自独立成包，现有 36 个包。
+本文描述 NewRustEngine（Rust 2024 工作区，36 个 Crate）的六层单向依赖拓扑、跨线程并发流水线与单帧端到端数据流。
 
 ---
 
 ## 1. 六层 36-Crate 单向依赖拓扑
 
-引擎严格遵循自底向上的六层无环依赖架构，由 `crates/engine-runtime/tests/module_boundaries.rs` 在每次测试时以传递依赖闭包与源码扫描强制校验：
+引擎遵循自底向上的六层无环依赖架构，由 `crates/engine-runtime/tests/module_boundaries.rs` 基于离线 Cargo 元数据与源码扫描强制校验（完整依赖策略见[跨模块接口契约](contracts-and-interfaces.md)）：
 
 ```mermaid
 flowchart TD
     L5["Layer 5 — 场景包与宿主应用 (3 Crates)<br/>citadel-studio · scene-afterlight · scene-meadow"]
-    L4B["Layer 4B — GPU 总装与评测/编辑器/测试 (5 Crates)<br/>engine-runtime · engine-ui · engine-harness · engine-baker · engine-gpu-tests"]
-    L4A["Layer 4A — 纯 CPU 仿真与场景契约 (1 Crate, 零 GPU)<br/>engine-sim"]
-    L3["Layer 3 — 去中心化渲染特性层 (8 Crates, 互不依赖)<br/>render-geometry · render-material · render-shadow · render-lighting<br/>render-denoise · render-effects · render-post · render-ngx"]
+    L4B["Layer 4B — GPU 总装、编辑器与工具 (5 Crates)<br/>engine-runtime · engine-ui · engine-harness · engine-baker · engine-gpu-tests"]
+    L4A["Layer 4A — 纯 CPU 仿真与场景契约 (1 Crate)<br/>engine-sim"]
+    L3["Layer 3 — 去中心化渲染特性层 (8 Crates)<br/>render-geometry · render-material · render-shadow · render-lighting<br/>render-denoise · render-effects · render-post · render-ngx"]
     L2B["Layer 2B — 渲染内核与 Vulkan 后端 (3 Crates)<br/>engine-render-core · engine-rdg · engine-rhi-vulkan"]
-    L2A["Layer 2A — 零 Vulkan 渲染与 RHI 契约 (2 Crates)<br/>engine-render-api · engine-rhi"]
-    L1["Layer 1 — 资产与模拟领域层 (7 Crates)<br/>engine-assets · engine-procgen · engine-world (含 StaticScene + FastGeo)<br/>engine-physics · engine-mover · engine-uaf · engine-vfx"]
-    L0["Layer 0 — 基础原语、输入、HUD、任务调度与构建底座 (7 Crates)<br/>engine-core · engine-gpu-abi · engine-jobs · engine-telemetry<br/>engine-input · engine-hud · engine-shader-build"]
+    L2A["Layer 2A — 渲染与 RHI 抽象契约 (2 Crates)<br/>engine-render-api · engine-rhi"]
+    L1["Layer 1 — 资产与模拟领域层 (7 Crates)<br/>engine-assets · engine-procgen · engine-world<br/>engine-physics · engine-mover · engine-uaf · engine-vfx"]
+    L0["Layer 0 — 基础原语、输入、HUD 与构建底座 (7 Crates)<br/>engine-core · engine-gpu-abi · engine-jobs · engine-telemetry<br/>engine-input · engine-hud · engine-shader-build"]
     L5 --> L0
     L4A --> L0
     L4B --> L0
@@ -40,20 +40,20 @@ flowchart TD
 
 ### 六层职责速览
 
-| 层级 | Crate 数量 | 包含模块 | 核心职责与架构隔离铁律 |
+| 层级 | Crate 数量 | 包含模块 | 核心职责与关键边界 |
 | :--- | :---: | :--- | :--- |
-| **Layer 0** | **7** | `engine-core`, `engine-gpu-abi`, `engine-jobs`, `engine-telemetry`, `engine-shader-build`, `engine-input`, `engine-hud` | 内存、调度、目录和遥测、原生视口事件与震动、显示列表、Slang 编译及核心、VFX、HUD 共享布局。 |
-| **Layer 1** | **7** | `engine-assets`, `engine-procgen`, `engine-world`, `engine-physics`, `engine-mover`, `engine-uaf`, `engine-vfx` | 开放资产注册表、`.ndag` v13 / `.vtex` v5 烘焙、纯数据多尺度 `HiGen`、三态 World Partition + 统一 `StaticScene`/`FastGeo` + 32 KiB 分页并行 ECS、同步双 `Qbvh` 查询 + 异步 Rapier 刚体、Mover 2.0 运动学、UE6 UAF 动画 VM、Niagara 特效帧包编译。**零渲染器 / 零 Vulkan 依赖；`engine-uaf` 与 `engine-mover`/`engine-physics` 零直接依赖**。 |
-| **Layer 2** | **5** | `engine-rhi`, `engine-render-api`, `engine-rhi-vulkan`, `engine-rdg`, `engine-render-core` | 零后端依赖的 `engine-rhi`（`RhiDevice`/`RhiBuffer`/`RhiImage`）、**零 Vulkan/零 World 渲染公共接口包 `engine-render-api`**（`RenderSnapshot`/`RenderColumns`/`FrameColumn`/配置/物理曝光/大气/SVT/RVT/`BlackboardSlot`/`SnapshotExtensions`/`DynamicLightPacket`）与 `engine-rdg` 四阶段多队列图编译器；Vulkan 1.3 单 Bindless + 64-bit BDA + `VulkanRhiDevice` + 3 队列/4 Timeline + NV CLAS rev 4 + PTLAS rev 1 后端；**零 `engine-world`/零 `engine-vfx` 依赖**的 `engine-render-core` 持久双端 `GPUScene`、全统一 `.ndag` MegaGeometry + PTLAS 128 m 分区与 KHR 双级回退 `RayScene`、全 9 跨特性信号 `BlackboardSlot` 写审计、共享 `RootPage` NDAG/SVT/RVT 流式与去中心化特性宿主（`resources`/`signals`/`blackboard`/`reconstruction` 零 Vulkan 导入）。 |
-| **Layer 3** | **8** | `render-geometry`, `render-material`, `render-shadow`, `render-lighting`, `render-denoise`, `render-effects`, `render-post`, `render-ngx` | 每个渲染特性包各自编译私有 SPIR-V、通过 `PipelineRegistry` / `FeatureStorage` 自治管线与显存，仅通过 `RenderBlackboard`（含强类型 `BlackboardSlot`）与 `prod::*` 令牌交互。**全部 8 个特性包传递零 `engine-world` 依赖且彼此禁止互相依赖；除原生 C++ SDK 桥接器 `render-ngx` 外，其余 7 个特性包禁止依赖 `engine-rhi-vulkan` 或 `ash`**。 |
-| **Layer 4** | **6** | `engine-sim`, `engine-baker`, `engine-harness`, `engine-ui`, `engine-runtime`, `engine-gpu-tests` | **完整纯 CPU 零 GPU 仿真与提取运行时 `engine-sim`**（`SimRuntime` 单帧闭环、`ExtractionCache`/`RenderWorld`、`SceneHost`/`SceneBuilder`/`CpuSceneContext`/`WorldSystemGraph`/`WorldExtractor`/`HiGenRuntime`）、纯 CPU 无头烘焙器 `engine-baker`、无头评测/录屏包 `engine-harness`（仅经 `engine-runtime` + `engine-render-api` 门面，零 `engine-ui`/`gpui`/`engine-uaf`/`engine-assets`/`engine-render-core`）、**仅依赖 `engine-telemetry`** 的 GPUI 桌面工作台 `engine-ui`、瘦身组合式 GPU 四线程总装根 `engine-runtime`（`SimRuntime` + `RenderThread` + `StudioState` + 全生命周期 `EnginePlugin`），以及独立零生产依赖的 GPU 集成与光学契约测试包 `engine-gpu-tests`。 |
-| **Layer 5** | **3** | `scene-afterlight`, `scene-meadow`, `citadel-studio` | 声明式 `ScenePackage` 场景内容包仅依赖 `engine-sim`（+ `engine-render-api`），传递依赖可经渲染 API 到达抽象 RDG 和 RHI，禁止引入 `engine-runtime`、渲染内核、Vulkan、渲染特性和 UI；`citadel-studio` 为唯一瘦身顶层宿主（`ui` 为可选 Cargo Feature，`--no-default-features` 可零 `gpui` 纯无头编译）。任何 `engine-*` 或 `render-*` 严禁反向依赖 `scene-*`。 |
+| **Layer 0** | **7** | `engine-core`, `engine-gpu-abi`, `engine-jobs`, `engine-telemetry`, `engine-shader-build`, `engine-input`, `engine-hud` | 内存池与代次句柄、GPU 常量单一真相源、任务/I/O 池、遥测协议、Slang 编译与布局断言、原生视口输入和 HUD 绘制列表。 |
+| **Layer 1** | **7** | `engine-assets`, `engine-procgen`, `engine-world`, `engine-physics`, `engine-mover`, `engine-uaf`, `engine-vfx` | 资产注册表与 `.ndag`/`.vtex` 烘焙、纯数据 `HiGen`、三态 World Partition + `StaticScene`/`FastGeo` + 分页并行 ECS、双轨物理、Mover 2.0、UAF 动画 VM 与 Niagara 特效编译。无渲染器/Vulkan 依赖；`engine-uaf` 不直接依赖 `engine-mover`/`engine-physics`。 |
+| **Layer 2** | **5** | `engine-rhi`, `engine-render-api`, `engine-rhi-vulkan`, `engine-rdg`, `engine-render-core` | 后端无关 `engine-rhi`、渲染公共契约 `engine-render-api`、四阶段多队列图编译器 `engine-rdg`、Vulkan 1.4/1.3 Bindless/BDA/CLAS/PTLAS 后端 `engine-rhi-vulkan`，以及无 `engine-world`/`engine-vfx` 依赖的 `engine-render-core`（持久 `GPUScene`、MegaGeometry `RayScene`、NDAG/SVT/RVT 流式与特性宿主）。 |
+| **Layer 3** | **8** | `render-geometry`, `render-material`, `render-shadow`, `render-lighting`, `render-denoise`, `render-effects`, `render-post`, `render-ngx` | 互不依赖的自治 `RenderSystem` 插件，各自管理私有管线与 `FeatureStorage`，仅经 `RenderBlackboard` 与 `prod::*` 令牌协作。全部 8 包无 `engine-world` 依赖；除原生 SDK 桥接器 `render-ngx` 外均无 `engine-rhi-vulkan`/`ash` 依赖。 |
+| **Layer 4** | **6** | `engine-sim`, `engine-baker`, `engine-harness`, `engine-ui`, `engine-runtime`, `engine-gpu-tests` | 纯 CPU 仿真与提取运行时 `engine-sim`、离线烘焙器 `engine-baker`、无头评测/录屏包 `engine-harness`、仅经 `engine-telemetry` 接入的 GPUI 工作台 `engine-ui`、组合式四线程 GPU 总装根 `engine-runtime`，以及独立开发依赖测试包 `engine-gpu-tests`。 |
+| **Layer 5** | **3** | `scene-afterlight`, `scene-meadow`, `citadel-studio` | 声明式场景包仅依赖 `engine-sim` 与 `engine-render-api`，禁止引入运行时、渲染内核、Vulkan 或 UI；`citadel-studio` 为唯一顶层宿主，`ui` 为可选特性（`--no-default-features` 可无 `gpui` 编译）。 |
 
 ---
 
 ## 2. 跨线程并发与双线程池执行模型
 
-交互模式有窗口、游戏、物理、渲染、RHI 五条主线程。模拟和渲染任务共享一个 `WorkerPool`，后台读取进入 `IoPool`。无头运行省去 GPUI 窗口线程。资产预览按需使用独立工作线程。GPU 同时在途的帧数上限为 2。
+交互模式由窗口（UI）、游戏（GT）、物理（PT）、渲染（RT）、RHI 五条主线程协作；GT 与 RT 共享统一的引擎级 `WorkerPool`，后台磁盘读取与解压进入 `IoPool`。无头模式省去 GPUI 窗口线程；资产预览按需使用独立工作线程。GPU 同时在途帧数上限 `MAX_FRAMES_IN_FLIGHT = 2`。
 
 ```mermaid
 sequenceDiagram
@@ -86,11 +86,10 @@ sequenceDiagram
 
 ### 并发隔离与防死锁不变量
 
-1. **统一引擎级 Chase-Lev 工作窃取 `WorkerPool`**：GT 模拟侧（`NpcMover`、UAF `evaluate_pose_jobs`、ECS `Schedule` 带 `WaveCost` 自适应门控）与 RT 渲染侧（`PipelineRegistry` 并行编译、并行次级命令缓冲录制与光追任务）共享统一 `WorkerPool`，消除 8 核机器上的双池线程超配；Worker 线程派生的子任务与 `ScopedJobGraph` 解锁后继通过线程局部 `ActiveWorker` 直推 Chase-Lev 本地 LIFO 双端队列（其他空闲 Worker 经 `Stealer` 偷取），`parallel_for` 基于栈上 `AtomicUsize` 区间游标实现零装箱负载均衡；`IoPool` 强制累计字节配额防超读。
-2. **背压有界单步通道（`bounded(1)`）**：`GT -> PT`、`GT -> RT` 与 `RT -> RHI` 均采用有界深度控制（GPU 端严格限制 `MAX_FRAMES_IN_FLIGHT = 2`），既实现 CPU-GPU 全重叠吞吐，又防止输入到显示的帧延迟失控累积。
-3. Win32 窗口子类过程只收集视口键鼠事件。`engine-input` 使用两个可容纳 128 项事件的数组，短暂加锁交换后在锁外分发。游戏线程采样手柄、处理震动，在切场景重建前后各重置一次输入。控制台与视口共享焦点标志，失焦和溢出会释放持续状态。
-4. 默认画面下无侧栏。GPUI 管理控制台、面板与预览窗口，`UiCommand` 负责工具指令。`TelemetrySections` 按订阅生成分区、环境、控制、GPU 和时间线数据。基本帧统计和工程变更通知保持可用。打开时间线后，下一次异步渲染回执才含资源名称。显式抓图表时不依赖面板。 项目命令绑定签发时的会话，在同一批次和异步文件选择中都校验代次。切换有未保存改动的项目时由用户选择如何处理清单。
-5. 工作台通过 GPUI 前台任务每隔约 16 ms 读取一次遥测和预览。主窗最小化时继续处理消息，Vulkan 提交独立于该任务。关闭时先发 `Shutdown`，等游戏线程释放运行时和交换链、断开遥测桥，再销毁 HWND。RHI 工作线程另有一条独立的退出通知，防止错误退出后仍由队列持有发送端而使等待方卡住。
+1. **统一 Chase-Lev 工作窃取 `WorkerPool` 与限额 `IoPool`**：GT 模拟侧（`NpcMover`、UAF 姿态求值、带 `WaveCost` 门控的 ECS `Schedule`）与 RT 渲染侧（并行管线编译、并行次级命令录制）共享同一 `WorkerPool`，避免线程超配；Worker 派生子任务经线程局部 `ActiveWorker` 直推本地 LIFO 队列，空闲线程经 `Stealer` 偷取；`parallel_for` 通过栈上 `AtomicUsize` 区间游标实现零装箱负载均衡；`IoPool` 按累计字节配额流控防超读。
+2. **有界单步背压通道（`bounded(1)`）**：`GT -> PT`、`GT -> RT` 与 `RT -> RHI` 均采用 `bounded(1)` 背压控制并配合 GPU `MAX_FRAMES_IN_FLIGHT = 2`，兼顾 CPU-GPU 流水重叠与端到端输入延迟有界。
+3. **无阻塞输入交换与焦点隔离**：Win32 子类过程仅向 `engine-input` 双 128 槽数组写入视口键鼠事件，短暂加锁交换后在锁外分发；游戏线程采样 XInput 手柄与震动，控制台与视口共享焦点标志（完整契约见[跨模块接口契约](contracts-and-interfaces.md)）。
+4. **按需遥测轮询与有序关停**：工作台前台任务每约 16 ms 读取三缓冲遥测与预览，Vulkan 提交独立于 UI 轮询；关闭时先发 `Shutdown`，待游戏线程释放运行时与交换链并断开桥接后再销毁 HWND，RHI 线程另配独立退出通知通道防止异常退出阻塞等待方。
 
 ---
 
@@ -98,55 +97,47 @@ sequenceDiagram
 
 ### 3.1 游戏主线程（[`WorldSystemGraph` 默认节点](../crates/engine-sim/src/graph/builtin.rs) + `engine_world::Schedule`）
 
-1. **异步物理回收（`PhysicsReceive -> PhysicsFeedback / PhysicsWriteback`）**：取回上一帧完成的动态刚体位姿、接触冲量峰值（`StepImpulses`）与触发器事件，更新 `QueryWorld` 动态 `Qbvh` 分区。
+1. **异步物理回收（`PhysicsReceive -> PhysicsFeedback / PhysicsWriteback`）**：取回上一帧动态刚体位姿、接触冲量峰值（`StepImpulses`）与触发器事件，刷新 `QueryWorld` 动态 `Qbvh` 分区。
 2. **三态空间流式与程序化生态（`WorldStreaming`）**：
-   - `WorldPartition` 根据 `StreamView`、速度和来源优先级选择 `Unloaded / Loaded / Activated`。`Loaded` 可分帧隐式构建，激活时复用已有页和实体，仍需按行发送驻留通知和维护仿真掩码。
-   - 异步区块队列最多保留 32 个请求，按 512 MiB 预算准入。工人线程解码后回传实际逻辑字节。严格碰撞需求复用在途请求与部分构建。空间存储在插入、移除和状态变更时维护驻留数，访问候选时记录是否有滞留计时。稳定视角无需再次扫描全部驻留区块。
-   - `HiGenRuntime` 推进多层级 `HiGenScheduler`，将新生成的植被/岩体挂载为零 ECS 实体的 `FastGeoPage`。
-3. **四域独立迟滞激活与 250 桶背景仿真（`AgentActivity`）**：所有代理实体句柄统一托管于 `World` 原生 `AgentRoster` 资源；Physics、Animation、Mover、AI 各自按独立的 `enter_m / exit_m` 水平滞回圈激活 `SystemActivity` 位掩码；远景非活跃个体由 `LodBucketScheduler` 按 250 桶硬数量配额与 $\pm 10\%$ 抖动周期错峰轮询。
-   - 名单只读时由多个系统共享，结构发生变更才复制。休眠代理通过空间候选或事件唤醒。按页过滤 `query_activated` 与按仿真域过滤 `query_domain` 分别控制世界可见性和具体系统的工作集。
-4. **同步空间查询与并行运动学（`SceneQuery -> NpcMover`）**：构建三维 128 m 动态原点与 4 km 宽容静态原点分离的只读 `QueryView`（含多子步运动学平台轨迹、高速动态刚体速度外推包络与 `SweepHit::{surface_normal, started_penetrating}`），在 `WorkerPool` 中并行执行移动平台基底刚体跟随（`support_delta` + 离地切向/抬升动量继承）、可插拔 `MovementTransition` 与步内 `RemainingMs` 时间退还、`InstantMovementEffect` / `MovementModifier`（含层级 `GameplayTag` 取消与 `StanceModifier`）/ `SimBlackboard`、胶囊体 4 次迭代 Sweep & Slide、自动上台阶、可选 `GroundReactionConfig` 动态刚体反作用冲量注入、四阶段 Vault/Mantle 探测、2.0 s 过去+模式推演未来轨迹预测以及经全 3D `mesh_root_rot` 共轭变换的 `StepGraph` 固定步 UAF 根运动握手。
-5. **屏幕像素高度自适应动画求值与 `UAFMass` 远景人群切片复用（`EvaluateAnimation -> PhysicalPose`）**：
-   - 按角色投影像素高度迟滞分级：`Full (> 42/48 px)`、`30 Hz (> 16/20 px)`、`15 Hz`（自动切换至深度 $\le 2$ 的 16 骨轮廓 `distant_lod`）；
-   - `RigConsumers` 自动识别无需挂件插槽或物理骨骼的角色并裁剪手指等末端骨骼 FK；
-   - 对 `> 80 m`、`15 Hz` 无插槽/物理骨骼/扭曲/模拟图的远景人群按 `(skeleton, clip_range, 16 相位桶, mirrored)` 仅求值 1 个桶代表，其余角色直接零拷贝别名共享其 `SkinMatrices` 切片；
-   - `WorkerPool` 通过 `thread_local!` 栈式 `EvaluationVm` 无锁并行求值动画图、三次 Hermite 惯性化、有界 `BlendStack`（`N=4` 溢出 DeadBlend 折叠）、命名运行时 `InjectionSite`、`OffsetRootBone`/`Steering`/`StrafeWarping` 三件套、对称双人 `InteractionAlignment`、多列 `ChooserTable` 与 8 次迭代全身接触 IK。
-6. **异步物理分叉与渲染快照提取（`PhysicsSimulation || AnimationPostPhysics -> BoneSockets -> Migration -> ExtractSnapshot`）**：
-   - 将封存的 `PhysicsInputBuffer` 送入后台 `PhysicsThread`；
-   - 主线程并行完成 N-1 物理骨骼融合、插槽层级变换传播、跨 128 m 区块空间行滞回搬移、`VfxWorld` 相机相对帧包编译、`RvtWorld` 图章推进，最终提取列式 `FrameColumn<T>` 不可变 `RenderSnapshot`（并消费渲染线程回传的静态页驻留差集闭合 5 帧 HLOD 预热门控）。
-   - 场景通过 `WorldExtractor` 将 `engine_sim::HudFrame` 放进 `SnapshotExtensions`。若用户打开内置诊断，运行时在同一个列表后追加信息，保留生产者持有的共享数据。
+   - `WorldPartition` 依据 `StreamView`、速度与优先级在 `Unloaded / Loaded / Activated` 间迁移；`Loaded` 可分帧构建，激活时复用已有页与实体并发送驻留通知、更新仿真掩码。
+   - 异步区块队列受 32 项与 512 MiB 逻辑载荷预算约束，严格碰撞需求可接管在途请求与部分构建；`HiGenRuntime` 推进多尺度 `HiGenScheduler` 并将生态散布挂载为零实体的 `FastGeoPage`。
+3. **四域独立迟滞激活与 250 桶背景仿真（`AgentActivity`）**：代理句柄集中托管于只读共享的 `AgentRoster`；Physics、Animation、Mover、AI 按各自 `enter_m / exit_m` 滞回圈更新 `SystemActivity` 位掩码；远景个体由 `LodBucketScheduler` 按 250 桶数量配额与 $\pm 10\%$ 抖动周期错峰轮询，休眠代理通过空间候选或事件唤醒。
+4. **同步空间查询与并行运动学（`SceneQuery -> NpcMover`）**：构建静态（4 km 原点阈值）与动态（128 m 量化原点）分离的只读 `QueryView`（含多子步平台轨迹与高速刚体速度外推包络），在 `WorkerPool` 并行执行平台跟随（`support_delta` + 离地动量继承）、可插拔模式转换与步内 `RemainingMs` 退还、`MovementModifier`/`SimBlackboard`、4 次迭代 Sweep & Slide、自动上台阶、反作用冲量注入、四阶段翻越探测、2.0 s 轨迹预测及 `StepGraph` 根运动握手。
+5. **自适应动画求值与 `UAFMass` 远景切片共享（`EvaluateAnimation -> PhysicalPose`）**：
+   - 按屏幕投影像素高度迟滞分级：`Full (> 42/48 px)`、`30 Hz (> 16/20 px)`、`15 Hz`（切换至 16 骨 `distant_lod`），`RigConsumers` 自动裁剪无插槽/物理骨骼角色的末端骨骼 FK。
+   - 远景 `> 80 m`、`15 Hz` 且无插槽/物理骨骼/扭曲/模拟图的个体按 `(skeleton, clip_range, 16 相位桶, mirrored)` 共享同一代表求值的 `SkinMatrices` 切片。
+   - `WorkerPool` 通过 `thread_local!` `EvaluationVm` 并行执行动画图、三次 Hermite 惯性化、`BlendStack(N=4)`、命名 `InjectionSite`、`OffsetRootBone`/`Steering`/`StrafeWarping`、`InteractionAlignment`、多列 `ChooserTable` 与 8 迭代全身接触 IK。
+6. **异步物理分叉与快照提取（`PhysicsSimulation || AnimationPostPhysics -> BoneSockets -> Migration -> ExtractSnapshot`）**：
+   - 提交 `PhysicsInputBuffer` 至后台 `PhysicsThread`，主线程并发完成 N-1 物理骨骼融合、插槽变换传播、跨 128 m 区块滞回搬移、`VfxWorld` 帧包编译与 `RvtWorld` 图章推进。
+   - 通过 `WorldExtractor` 链组装列式不可变 `RenderSnapshot`（含 `SnapshotExtensions` 与可选 `HudFrame`），并消费渲染线程回传的静态页驻留差集闭合 5 帧 HLOD 预热门控。
 
 ### 3.2 渲染线程（`RenderSystemGraph` $\to$ `engine-rdg` 四阶段编译）
 
 1. **反馈消费与持久 `GPUScene` 增量同步（`FeedbackReceive -> Upload -> SceneSync`）**：
-   - 首次加载多个静态网格时由工作线程分批准备 CPU 数据，渲染线程按静态页、预热页的原有顺序发布槽位。`SceneTransfer` 准备网格表和基础缓冲。`GeometryStreaming` 先把首帧驻留链接合入新组表，再把 BVH、簇组、描述符和页数据放进同一个帧传输批次。每个目标范围只写一次，不再逐资产等待独立传输。
-   - 解析 GPU 回传的开放寻址请求表（`32,776 B`），在同一 Staging 批次内原子安装就绪的 `.ndag` 128 KiB 几何页（同步修补 `resident_page_cluster` 与父集群 `STREAMING_LEAF` 位）及 `.vtex` `136×136` SVT 瓦片（开启 8 步三线性跨 Mip 渐变）；
-   - 在 `1024 m` 量化浮动原点下，仅将本帧变动的动态实体打包为 100 B 零填充 `GpuInstancePatch` 散射更新，静态/FastGeo 常驻块零重传；
-   - `RayScene` 与 `GeometryStreamingSystem` 共享同一套 `.ndag` 物理页与全统一 **MegaGeometry** 流水线：页安装时由 `ClasPagePool` 直接构建并紧缩 Per-Page NV CLAS 与蒙皮/风场 `TriangleClusterTemplate`；静态网格（含小道具、体素树保底粗三角常驻切面与 `PROXY_HLOD | DAG_ELIGIBLE` 远景 HLOD 代理）经 `DagBlasPool` 维护 3 档 GPU-Driven CLOD Cluster-BLAS；所有蒙皮角色（含 `UAFMass` 共享骨骼切片的人群 NPC，每名角色仅 1 个 TLAS 实例）与近场风场植被经 `DeformedMegaPool` 统一在 GPU 上直读 `.ndag` 变形实例化；顶层在支持硬件上经 `cs_ptlas_emit` 写入单份常驻原地 **PTLAS**（静态 128 m World Partition 空间分区 + 动态 `PTLAS_PARTITION_GLOBAL`），非 PTLAS 硬件或类型化运行时配置 `RayAccelBackend::{KhrTlas, StandardKhr}`（CLI `--ray-backend khr-tlas` / `--ray-backend khr`）无缝回退至共享 `PersistentRayPool` KHR TLAS Refit 或全量厂商无关 KHR BLAS+TLAS。
-   - 光追实例池将静态页和动态实例分开计数。静态页上限为 131,072 个实例，动态全局区保留 65,536 个槽。两者共享稳定的自定义实例 ID 和绑定表。PTLAS 按实际高水位增长，扩容时重发所有常驻槽。
-   - 光追加速后端在创建 GPU 场景时决定。变更后端需重新创建场景。自动模式和 KHR TLAS 搭配 NV CLAS 时，22 m 内符合条件的行才使用风动姿态。其他行保留静态几何，共用相位的远景不会跟随近景更新。
+   - 工作线程并行准备新注册静态网格数据，渲染线程按静态页与预热页顺序发布槽位；`GeometryStreaming` 将首帧驻留链接合入组表，连同 BVH、簇组、描述符与几何页在单次传输批次中以互不重叠的目标范围提交。
+   - 解析 GPU 回传请求表，在同一 Staging 批次内原子安装就绪的 `.ndag` 128 KiB 几何页与 `.vtex` `136×136` SVT 瓦片（8 步三线性跨 Mip 淡入）；在 1024 m 量化浮动原点下仅以 100 B `GpuInstancePatch` 散射更新当帧变动动态实体，静态/FastGeo 常驻块零重传。
+   - `RayScene` 复用驻留 `.ndag` 物理页构建统一 MegaGeometry 流水线：页安装时由 `ClasPagePool` 构建紧缩 Per-Page NV CLAS 与变形模板，`DagBlasPool` 维护 3 档 GPU-Driven CLOD Cluster-BLAS，`DeformedMegaPool` 统一在 GPU 变形所有蒙皮角色（每名角色 1 个 TLAS 实例）与 22 m 内符合条件的风动植被。顶层在支持硬件上经 `cs_ptlas_emit` 原地更新 128 m 空间分区 PTLAS（按高水位增长，静态页 131,072 槽 + 动态全局区 65,536 槽），或按初始化选定的 `RayAccelBackend::{KhrTlas, StandardKhr}` 回退至 KHR TLAS Refit / 全厂商 KHR BLAS+TLAS。
 2. **去中心化特性图录制（15 组内置特性包）**：
-   - **可见性与 RVT**：`RvtBakeStage` 增量重绘脏地形页 $\to$ `render-geometry` 双遍 Reverse-Z Hi-Z + 8 叉双层融合 BVH + 硬件三分箱 Mesh Shader + 24.8 定点软光栅 + 双路径 Nanite 曲面细分 + 64 桶 SGGX 体素 3D DDA $\to$ 输出单一 64-bit `VisBuffer64`。静态图集保存干燥底色和覆雪遮罩，材质采样时再应用当帧调色、覆雪及局部脚印。
+   - **可见性与 RVT**：`RvtBakeStage` 增量重绘脏地形页 $\to$ `render-geometry` 双遍 Reverse-Z Hi-Z + 8 叉融合 BVH + 硬件三分箱 Mesh Shader + 24.8 定点软光栅 + 双路径 Nanite 曲面细分 + 64 桶 SGGX 体素 3D DDA $\to$ 输出 64-bit `VisBuffer64`。RVT 静态图集保存干燥底色与静态覆雪遮罩，材质采样时叠加实时调色、积雪与脚印。
    - **延迟材质解析**：`render-material` 8×8 Morton Z 序 7 分箱 $\to$ 解析重心微分 / 2 次迭代位移重心逆解 $\to$ 16 寄存器 SSA 材质 VM $\to$ 16 B/px Slim GBuffer + 运动矢量。
-   - **阴影与全局光照**：`render-shadow`（硬件 `RayShadow` 或 15 阶段 5 级联双切片 VSM + SMRT）+ `render-lighting`（`AsyncCompute` 物理天空 LUT / HZB GTAO / 两级 Froxel 光源网格 $\to$ MegaLights 随机多光源直接光 $\to$ 24 级联空间哈希 `WorldCache` + 三段式波前方向 `RadianceCache` + `Gi12` 屏幕探针与二次弹射）+ `render-denoise`（阴影时间滤波、漫反射 À-Trous、镜面虚像点视差时间滤波）。
-   - **光学、天空、特效与后处理**。`render-effects` 默认先查屏幕空间反射，置信度不足时用硬件光追补查。该模块还处理电介质透射、积云天穹、环境粒子、Niagara 特效与刀光。`render-post` 负责 GCS 5 点 Catmull-Rom TAA，或交给 `render-ngx` 执行 DLAA、DLSS-SR 和 DLSS-RR。开启原生 TAA 时，半影调色先与同一位置的材质采样对齐，再进入时域重构、64 桶测光与六层 Bloom。其他重构模式在色调映射阶段执行半影调色。最后输出 ACES 色调映射结果。
-   - `render-post` 的 `HudComposite` 在重构、色调映射和调试视图之后读写 LDR 输出，随后交给 `FrameOutput` 呈现或读回。覆盖区域按 16×16 像素分块。没有图元时不分发合成任务。HUD 不进入曝光、降噪或 TAA 历史。
+   - **阴影与全局光照**：`render-shadow`（硬件 `RayShadow` 或 15 阶段 5 级联双切片 VSM + SMRT）+ `render-lighting`（`AsyncCompute` 物理天空 LUT / HZB GTAO / 两级 Froxel 光源网格 $\to$ MegaLights 随机多光源 $\to$ 24 级联 `WorldCache` + 波前方向 `RadianceCache` + `Gi12` 屏幕探针二次弹射）+ `render-denoise`（阴影时间滤波、漫反射 À-Trous、镜面虚像点视差时间滤波）。
+   - **光学、天空、特效与后处理**：`render-effects` 执行屏幕优先硬件补查混合反射、Snell 电介质透射、积云天穹、环境粒子与 65K Niagara 特效/刀光；`render-post` 执行原生 GCS 5 点 Catmull-Rom TAA（半影调色先与材质对齐）或转交 `render-ngx` 执行 DLAA / DLSS-SR / DLSS-RR，随后完成 64 桶自动曝光、六层 Bloom、ACES 色调映射与调试视图。
+   - **画面内叠加**：`HudComposite` 在调试视图之后、`FrameOutput` 之前按 16×16 像素块将 HUD 合成到 LDR 输出（无图元时跳过，不进入曝光、降噪或 TAA 历史）。
 3. **四阶段 RDG 编译**：
    - 阶段 1：二维子资源/字节子区间覆盖感知反向死 Pass 剔除（被剔除特性的 `Deferred` 闭包零执行）；
-   - 阶段 2：双趟窗口收紧 + EDF 单调多波次 3 队列（`Graphics / AsyncCompute / Transfer`）Fork/Join 调度 + **3D 向量时钟因果完备性证明**；
-   - 阶段 3 采样资源寿命并计算图像、缓冲两类瞬态堆的放置和别名。已录制的命令继续引用本帧资源。更新后的布局在下一帧绑定目标前应用，配置变化会使旧布局失效。
-   - 阶段 4：32 槽 Split-Barrier 提升 + `MergeRenderPasses`（序言屏障上提 / 尾声事件下沉）+ `WorkerPool` 并行录制连续 Compute 次级命令缓冲，产出 `RhiFramePacket`。
+   - 阶段 2：双趟窗口收紧 + EDF 单调多波次 3 队列（`Graphics / AsyncCompute / Transfer`）Fork/Join 调度 + 3D 向量时钟因果完备性证明；
+   - 阶段 3：记录资源寿命并计算图像/缓冲双轨瞬态堆的放置与别名（已录制命令保持当帧地址有效，重排后的布局在下帧绑定目标前生效，配置变更时失效重算）；
+   - 阶段 4：32 槽 Split-Barrier 提升 + `MergeRenderPasses` + `WorkerPool` 并行录制连续 Compute 次级命令缓冲，产出 `RhiFramePacket`。
 
-### 3.3 RHI 提交线程（`RhiThread` Vulkan 1.3 执行）
+### 3.3 RHI 提交线程（`RhiThread` Vulkan 1.4/1.3 执行）
 
-- 将同批所有内存屏障、Buffer 屏障与同布局图像屏障按位或**折叠为单条全局 `VkMemoryBarrier2`**；
+- 将同批所有内存屏障、Buffer 屏障与同布局图像屏障按位或折叠为单条全局 `VkMemoryBarrier2`；
 - 按 4-Timeline 协议（中间 Graphics 分叉走专用 `fork_timeline`，仅最末 Graphics 批次 Signal 单调帧号 `graphics_timeline`）执行 `vkQueueSubmit2` 与 `vkQueuePresentKHR`，并按已完成时间线无阻塞回收延迟销毁资源、Bindless 槽位与 `StagingRingBuffer` 空间。
 
 ---
 
 ## 4. 延伸阅读
 
-- [核心、VFX 和 HUD 的跨语言布局与磁盘格式](data-structures-and-abi.md)
-- [跨模块 Trait、消息与本地边界检查](contracts-and-interfaces.md)
-- 架构、数据结构与接口深度重构审计报告：[architecture-audit.md](architecture-audit.md)
-- [36 个模块手册](README.md)、[逐模块审查](module-review.md) 与 [验证数据](validation.md)
+- [核心、VFX 与 HUD 的跨语言布局与磁盘格式](data-structures-and-abi.md)
+- [跨模块 Trait、开放注册表与本地边界检查](contracts-and-interfaces.md)
+- [36 个模块手册](README.md) · [逐模块审查](module-review.md) · [验证数据](validation.md) · [架构审计记录](architecture-audit.md)
