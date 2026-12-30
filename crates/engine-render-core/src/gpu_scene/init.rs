@@ -137,7 +137,7 @@ pub struct GpuSceneInit<'a> {
     pub bindless: Arc<BindlessHeap>,
     pub deletions: Arc<DeferredDeletionQueue>,
     pub reconstruction: crate::reconstruction::Reconstruction,
-    pub dag_cache_dir: Option<PathBuf>,
+    pub dag_dirs: engine_assets::ArchiveDirs,
     pub io: &'a engine_jobs::io::IoPool,
     pub transient_plan: Option<&'a crate::TransientLifetimePlan>,
     pub ray_backend: crate::RayAccelBackend,
@@ -150,12 +150,13 @@ impl GpuSceneCache {
             bindless,
             deletions,
             reconstruction,
-            dag_cache_dir,
+            dag_dirs,
             io,
             transient_plan,
             ray_backend,
         } = init;
-        let pipeline_cache_dir = dag_cache_dir
+        let pipeline_cache_dir = dag_dirs
+            .writable
             .as_ref()
             .and_then(|d| d.parent().map(|p| p.join("pipeline_cache")));
         let pipeline_registry = crate::PipelineRegistry::new(
@@ -171,14 +172,12 @@ impl GpuSceneCache {
             reconstruction,
             transient_plan,
         )?;
-        let vtex_cache_dir = dag_cache_dir
-            .as_ref()
-            .and_then(|d| d.parent().map(|p| p.join("baked_vtex")));
+        let vtex_dirs = dag_dirs.sibling("baked_vtex");
         let vt = VirtualTextureSystem::new(
             Arc::clone(&device),
             Arc::clone(&bindless),
             Arc::clone(&deletions),
-            vtex_cache_dir,
+            vtex_dirs,
             io,
         )?;
         let geom_streaming =
@@ -208,7 +207,7 @@ impl GpuSceneCache {
                 memory: Default::default(),
                 tess_table,
                 lighting_luts,
-                dag_cache_dir,
+                dag_dirs,
             },
             world,
             slots: InFlightSlotPool::new(frame_bufs),

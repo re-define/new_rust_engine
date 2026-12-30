@@ -16,6 +16,8 @@
 4. 原生关闭、退出动作或测试帧数上限结束循环。先停止输入反馈并排空 GPU，游戏线程退出后再销毁 HWND。开启资源校验时在设备释放后核对生命周期。
 5. [帧报告](../../crates/engine-player/src/report.rs)仅在指定输出目录时启用。渲染、反馈和提交各有帧号。一次同步取图可以跳过上个异步回复的展示，资源校验在读回前单独检查该回复。
 
+[运行入口](../../crates/engine-player/src/lib.rs)为安装包配置只读几何目录。可写目录通过创建并删除临时文件检查。默认用户缓存不可用时保留安装包读取，禁用派生文件和管线缓存写入。开发运行或显式指定的目录失败时返回错误。报告头用 `packaged` 和 `writable_cache` 标记实际设置。
+
 ## 修改与扩展
 
 - 清单、索引、回放各自带版本。新增字段同步[格式表](../data-structures-and-abi.md)、[发布脚本](../../scripts/export-game.ps1)及旧版本处理。输入设备映射归 [engine-input](engine-input.md)，动作与时间语义归 [engine-sim](engine-sim.md)。
@@ -29,4 +31,4 @@ cargo test --locked -p engine-player --lib
 cargo tree --locked -p engine-player -e normal
 ```
 
-用[发布与独立启动步骤](../game-projects.md)复验只读目录、无工具链环境和缓存损坏修复。项目找不到时区分开发清单路径与安装目录，文件哈希不符时重新发布完整目录。首帧慢先分离驱动管线编译、缓存初始化与逐帧时间。实测范围见[游戏验收](../game-validation.md)。
+用[发布与独立启动步骤](../game-projects.md)复验只读目录、无工具链环境、无缓存启动及显式输出错误。项目找不到时区分开发清单路径与安装目录，文件哈希不符时重新发布完整目录。首帧慢先分离驱动管线编译、缓存初始化与逐帧时间。实测范围见[游戏验收](../game-validation.md)。

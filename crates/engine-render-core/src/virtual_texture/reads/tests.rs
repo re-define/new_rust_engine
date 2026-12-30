@@ -7,12 +7,15 @@ use std::{
 
 fn cook(dir: &Path, width: u32, base: u8) -> Result<SvtTiledData> {
     let tex = TextureAsset::new("io", width, 32, false, vec![base; width as usize * 32 * 4]);
-    Ok(
-        load_or_compress_texture(&tex, TextureUsage::LinearData, false, Some(dir))?
-            .0
-            .tiled_svt
-            .unwrap(),
-    )
+    Ok(load_or_compress_texture(
+        &tex,
+        TextureUsage::LinearData,
+        false,
+        &engine_assets::ArchiveDirs::cache(dir),
+    )?
+    .0
+    .tiled_svt
+    .unwrap())
 }
 
 fn wait(r: &mut TileReads, frame: u64) -> Vec<(u32, u64)> {

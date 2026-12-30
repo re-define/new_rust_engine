@@ -42,7 +42,6 @@ use pool::{
 };
 use reads::TileReads;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Render-thread owner of descriptors, physical leases and upload publication.
@@ -56,7 +55,7 @@ pub struct VirtualTextureSystem {
     pending_direct: VecDeque<PendingDirectUpload>,
     /// Pinned roots, runtime invalidations and optional coarse prefetch.
     priority_svt_tiles: VecDeque<u32>,
-    vtex_cache_dir: Option<PathBuf>,
+    vtex_dirs: engine_assets::ArchiveDirs,
     pools: [SvtPhysicalPool; 3],
     _placeholder_white: GpuImage,
     _placeholder_normal: GpuImage,
@@ -89,7 +88,7 @@ impl VirtualTextureSystem {
         device: Arc<VulkanDevice>,
         bindless: Arc<BindlessHeap>,
         deletions: Arc<DeferredDeletionQueue>,
-        vtex_cache_dir: Option<PathBuf>,
+        vtex_dirs: engine_assets::ArchiveDirs,
         io: &engine_jobs::io::IoPool,
     ) -> Result<Self> {
         let table_bytes =
@@ -154,7 +153,7 @@ impl VirtualTextureSystem {
             free_vt_ids: Vec::new(),
             pending_direct: VecDeque::new(),
             priority_svt_tiles: VecDeque::new(),
-            vtex_cache_dir,
+            vtex_dirs,
             reads: TileReads::new(io),
             pools: [pool_color, pool_normal, pool_linear],
             _placeholder_white: placeholder_white,

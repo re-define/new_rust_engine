@@ -190,7 +190,7 @@ impl EngineRuntime {
             world_arena_mib: cfg.world_arena_mib,
             streaming: cfg.streaming,
             simulation: cfg.simulation,
-            dag_cache_dir: cfg.dag_cache_dir.clone(),
+            dag_cache_dir: cfg.dag_dirs.writable.clone(),
         };
         let sim = SimRuntime::new_with_shared(
             sim_cfg,

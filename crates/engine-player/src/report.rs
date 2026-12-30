@@ -1,7 +1,7 @@
 //! Optional machine-readable evidence. GT, RT, RHI, timestamp and feedback
 //! producers keep their own frame ids. They can refer to different frames.
 use crate::{cli::Args, project::Profile};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use engine_runtime::{EngineRuntime, FrameOutcome, GpuProfiler, RenderThreadMetrics};
 use engine_sim::game::{GameFlow, GameProject};
 use serde_json::{Value, json};
@@ -23,16 +23,18 @@ impl Report {
         profile: Profile,
         engine: &EngineRuntime,
         extent: [u32; 2],
+        writable_cache: bool,
     ) -> Result<Option<Self>> {
         let Some(dir) = args.report.clone() else {
             return Ok(None);
         };
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&dir).with_context(|| format!("create report {}", dir.display()))?;
         let config = engine.world.config();
         let header = json!({
             "version":1,"device":engine.render_thread.device_name, "extent":extent,
             "profile":profile, "ray_backend":format!("{:?}",args.backend),
             "fixed_hz":args.fixed_hz,"replay":args.replay.is_some(), "validation":args.validate,
+            "packaged":args.project.is_none(), "writable_cache":writable_cache,
             "gpu_stride":args.gpu_stride, "captures":args.captures, "streaming":config
         });
         serde_json::to_writer_pretty(File::create_new(dir.join("run.json"))?, &header)?;

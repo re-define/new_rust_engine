@@ -57,7 +57,7 @@ fn verify_disk_svt_and_stale_generation(
         device.clone(),
         heap.clone(),
         Default::default(),
-        Some(dir.path().to_owned()),
+        engine_assets::ArchiveDirs::cache(dir.path()),
         &io,
     )?;
     assert!(vt.is_empty());
@@ -139,7 +139,8 @@ fn verify_runtime_svt_and_in_place_refresh(
     staging: &mut StagingRingBuffer,
 ) -> Result<()> {
     let io = engine_jobs::io::IoPool::new(1, Default::default())?;
-    let mut vt = VirtualTextureSystem::new(device, heap, Default::default(), None, &io)?;
+    let mut vt =
+        VirtualTextureSystem::new(device, heap, Default::default(), Default::default(), &io)?;
     let id = AssetId::from_path("test/runtime");
     let usage = TextureUsage::LinearData;
     let slot = vt.register_runtime_texture(

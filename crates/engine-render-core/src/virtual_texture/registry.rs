@@ -162,7 +162,7 @@ impl VirtualTextureSystem {
             &tex,
             usage,
             self.device.supports_bc_compression,
-            self.vtex_cache_dir.as_deref(),
+            &self.vtex_dirs,
         )?;
         let Some(vt_id) = self.allocate_id() else {
             return Ok(u32::MAX);

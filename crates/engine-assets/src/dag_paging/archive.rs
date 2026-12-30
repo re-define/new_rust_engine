@@ -295,29 +295,39 @@ impl PagedDagMetadata {
 }
 
 /// Canonical runtime loader: reads ONLY metadata + pinned Root Pages from `.ndag` v13 on disk
-/// (zero multi-MiB streaming page read!), or bakes & writes `.ndag` v13 on cache miss.
+/// (zero multi-MiB streaming page read!), or bakes in memory and optionally publishes to the writable cache.
 /// Returns `(PagedDagMetadata, cache_hit)`.
 pub fn load_or_bake_paged_dag_metadata(
     mesh: &MeshAsset,
     allow_voxels: bool,
-    cache_dir: Option<&Path>,
+    dirs: &crate::ArchiveDirs,
 ) -> Option<(PagedDagMetadata, bool)> {
-    let path = cache_dir.map(|dir| {
-        let hash = compute_paged_dag_hash(mesh, allow_voxels);
-        dir.join(paged_dag_cache_filename(hash))
-    });
-    if let Some(path) = &path
-        && let Some(meta) = PagedDagMetadata::load_from_file(path)
+    let name = (!dirs.is_empty())
+        .then(|| paged_dag_cache_filename(compute_paged_dag_hash(mesh, allow_voxels)));
+    if let Some(name) = &name
+        && let Some(meta) = dirs.load(name, PagedDagMetadata::load_from_file)
     {
         return Some((meta, true));
     }
     let dag = bake_mesh_dag_bvh(mesh, allow_voxels)?;
     let paged = pack_dag_into_pages(mesh, &dag);
-    if let Some(path) = &path
-        && paged.write_to_file(path).is_ok()
-        && let Some(meta) = PagedDagMetadata::load_from_file(path)
-    {
-        return Some((meta, false));
+    if let (Some(dir), Some(name)) = (&dirs.writable, name) {
+        let path = dir.join(name);
+        match paged.write_to_file(&path) {
+            Ok(_) => {
+                if let Some(meta) = PagedDagMetadata::load_from_file(&path) {
+                    return Some((meta, false));
+                }
+                eprintln!(
+                    "DAG verification failed for {}, keeping pages in memory",
+                    path.display()
+                );
+            }
+            Err(err) => eprintln!(
+                "DAG cache {} unavailable, keeping pages in memory: {err}",
+                path.display()
+            ),
+        }
     }
     Some((paged.into_in_memory_metadata(), false))
 }

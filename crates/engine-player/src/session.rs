@@ -18,12 +18,15 @@ use engine_sim::{
 use engine_world::MessageCursor;
 use std::{
     fs::File,
-    path::PathBuf,
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
-pub(crate) fn run<P: GameProject>(project: Project, mut args: Args, cache: PathBuf) -> Result<()> {
+pub(crate) fn run<P: GameProject>(
+    project: Project,
+    mut args: Args,
+    dag_dirs: engine_assets::ArchiveDirs,
+) -> Result<()> {
     let mut replay = if let Some(file) = &args.replay {
         ensure!(
             file.metadata()?.len() <= 16 * 1024 * 1024,
@@ -49,10 +52,11 @@ pub(crate) fn run<P: GameProject>(project: Project, mut args: Args, cache: PathB
     } else {
         ResourceValidation::default()
     };
+    let writable_cache = dag_dirs.writable.is_some();
     let config = EngineConfig {
         width: extent[0],
         height: extent[1],
-        dag_cache_dir: Some(cache.join("baked_dags")),
+        dag_dirs,
         render: profile.options(args.backend),
         validation: validation.clone(),
         ..Default::default()
@@ -79,7 +83,8 @@ pub(crate) fn run<P: GameProject>(project: Project, mut args: Args, cache: PathB
             }
             let view = scene_view(&project.scene, &engine, 0.);
             prime_view(&mut engine.world, project.scene.camera(), view, extent)?;
-            let mut report = Report::open(&args, profile, &engine, extent)?;
+            let mut report = Report::open(&args, profile, &engine, extent, writable_cache)
+                .context("open requested game report")?;
             if args.gpu_stride != 0 {
                 engine
                     .render_thread

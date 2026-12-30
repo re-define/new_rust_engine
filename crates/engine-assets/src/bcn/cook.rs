@@ -45,10 +45,10 @@ pub fn load_or_compress_texture(
     tex: &TextureAsset,
     usage: TextureUsage,
     allow_bc: bool,
-    cache_dir: Option<&Path>,
+    dirs: &crate::ArchiveDirs,
 ) -> anyhow::Result<(CompressedTexture, bool)> {
     let layout = TextureLayout::new(tex, usage, allow_bc);
-    let cache = cache_dir.map(|dir| (dir, layout.key(tex)));
+    let cache = (!dirs.is_empty()).then(|| (dirs, layout.key(tex)));
     load_texture(tex, layout, cache, false)
 }
 
@@ -73,7 +73,13 @@ impl TextureBake {
 
     /// Audit all blocks, repair corrupt hits and report persistence errors.
     pub fn bake(&self, dir: &Path) -> anyhow::Result<bool> {
-        load_texture(&self.tex, self.layout, Some((dir, self.key)), true).map(|(_, hit)| hit)
+        load_texture(
+            &self.tex,
+            self.layout,
+            Some((&crate::ArchiveDirs::cache(dir), self.key)),
+            true,
+        )
+        .map(|(_, hit)| hit)
     }
 }
 
@@ -152,7 +158,7 @@ fn encode_direct_mips(
 fn load_texture(
     tex: &TextureAsset,
     layout: TextureLayout,
-    cache: Option<(&Path, u128)>,
+    cache: Option<(&crate::ArchiveDirs, u128)>,
     audit: bool,
 ) -> anyhow::Result<(CompressedTexture, bool)> {
     let pixels = u64::from(tex.width) * u64::from(tex.height);
@@ -175,7 +181,7 @@ fn load_texture(
     let tiled_layout = use_svt
         .then(|| SvtMipDesc::pyramid(tex.width, tex.height))
         .transpose()?;
-    let cache = cache.map(|(dir, key)| (dir.join(format!("vtex_{key:032x}.vtex")), key));
+    let cache = cache.map(|(dirs, key)| (dirs, format!("vtex_{key:032x}.vtex"), key));
     let open = |path: &Path, key| {
         archive::open(
             path,
@@ -187,8 +193,8 @@ fn load_texture(
             audit,
         )
     };
-    if let Some((path, key)) = &cache
-        && let Some(cached) = open(path, *key)
+    if let Some((dirs, name, key)) = &cache
+        && let Some(cached) = dirs.load(name, |path| open(path, *key))
     {
         return Ok((cached, true));
     }
@@ -212,7 +218,10 @@ fn load_texture(
     if let TextureUsage::Cutout(threshold) = usage {
         coverage::calibrate(&mut compressed, &tex.rgba8, threshold);
     }
-    if let Some((path, key)) = cache {
+    if let Some((dirs, name, key)) = cache
+        && let Some(dir) = &dirs.writable
+    {
+        let path = dir.join(name);
         match archive::save(&path, key, &compressed) {
             Ok(()) => {
                 if let Some(saved) = open(&path, key) {
@@ -223,9 +232,16 @@ fn load_texture(
                     "VTEX verification failed after writing {}",
                     path.display()
                 );
+                eprintln!(
+                    "VTEX verification failed for {}, keeping texture in memory",
+                    path.display()
+                );
             }
             Err(e) if audit => return Err(e.into()),
-            Err(_) => {}
+            Err(err) => eprintln!(
+                "VTEX cache {} unavailable, keeping texture in memory: {err}",
+                path.display()
+            ),
         }
     }
     Ok((compressed, false))

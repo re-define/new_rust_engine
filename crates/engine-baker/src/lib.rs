@@ -219,8 +219,9 @@ struct MeshCost {
 /// Inspect the exact paged cut that the runtime loads. In-memory fallback is fine
 /// for interactive use but must never turn a failed offline bake into a success.
 fn bake_mesh(mesh: &MeshAsset, voxels: bool, dir: &Path) -> Result<MeshCost> {
-    let (dag, hit) = load_or_bake_paged_dag_metadata(mesh, voxels, Some(dir))
-        .with_context(|| format!("invalid cluster geometry for {}", mesh.name))?;
+    let (dag, hit) =
+        load_or_bake_paged_dag_metadata(mesh, voxels, &engine_assets::ArchiveDirs::cache(dir))
+            .with_context(|| format!("invalid cluster geometry for {}", mesh.name))?;
     let file = dag.file_path.as_ref().with_context(|| {
         format!(
             "could not persist and verify {} in {}",

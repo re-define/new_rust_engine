@@ -138,6 +138,7 @@ fn reject_incompatible_projects_and_conflicting_cli_modes_before_loading() -> Re
         "--capture 2",
         "--report x --capture 3 --frames 2",
         "--verify --verify",
+        "--cache path --no-cache",
         "--replay route --fixed-hz 30",
         "--report out --gpu-stride 0",
     ] {
@@ -150,7 +151,7 @@ fn reject_incompatible_projects_and_conflicting_cli_modes_before_loading() -> Re
 }
 
 #[test]
-fn portable_closure_rejects_missing_modified_or_extra_payload_and_repairs_cache() -> Result<()> {
+fn portable_closure_rejects_missing_modified_or_extra_payload_and_isolates_cache() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("Install with spaces");
     let data = root.join("data");
@@ -183,20 +184,30 @@ fn portable_closure_rejects_missing_modified_or_extra_payload_and_repairs_cache(
     fs::write(root.join(INDEX), serde_json::to_vec(&index)?)?;
     #[cfg(windows)]
     installed::<EmptyProject>(&root.join("sandbox.exe"))?;
+    assert!(Index::read(&root.join("Renamed.exe")).is_err());
     #[cfg(windows)]
     {
         let install = root.canonicalize()?;
         assert!(crate::check_output(&data.join("uncreated/cache"), Some(&install)).is_err());
         assert!(!data.join("uncreated").exists());
-        crate::check_output(&fixture.path().join("scratch"), Some(&install))?;
+        let cache = fixture.path().join("scratch");
+        let mut args = Args::read(["--cache".into(), cache.clone().into_os_string()].into_iter())?;
+        let dirs = crate::archive_dirs("sandbox", &args, Some(&install))?;
+        assert_eq!(dirs.installed.unwrap(), install.join("data/baked_dags"));
+        assert_eq!(
+            dirs.writable.unwrap(),
+            cache.canonicalize()?.join("baked_dags")
+        );
+        assert_eq!(fs::read_dir(&cache)?.count(), 0);
+        args.cache = Some(data.join("cache"));
+        assert!(crate::archive_dirs("sandbox", &args, Some(&install)).is_err());
+        args.cache = Some(exe.clone());
+        assert!(crate::archive_dirs("sandbox", &args, None).is_err());
+        let args = Args::read(["--no-cache".into()].into_iter())?;
+        let dirs = crate::archive_dirs("sandbox", &args, Some(&install))?;
+        assert!(dirs.writable.is_none());
+        assert_eq!(fs::read(dirs.installed.unwrap().join("x.ndag"))?, b"cooked");
     }
-    let cache = fixture.path().join("cache");
-    let file = cache.join("baked_dags/x.ndag");
-    index.seed_cache(&root, &cache)?;
-    fs::write(&file, b"broken")?;
-    index.seed_cache(&root, &cache)?;
-    assert_eq!(fs::read(file)?, b"cooked");
-    assert!(!cache.join("assets").exists());
     let extra = data.join("new.bin");
     fs::write(&extra, b"?")?;
     assert!(Index::read(&exe).is_err());
@@ -206,7 +217,7 @@ fn portable_closure_rejects_missing_modified_or_extra_payload_and_repairs_cache(
     fs::remove_file(&buffer)?;
     assert!(Index::read(&exe).is_err());
     fs::write(&buffer, b"mesh")?;
-    verify(&installed::<EmptyProject>(&exe)?.0)?;
+    verify(&installed::<EmptyProject>(&exe)?)?;
     fs::write(&exe, b"modified")?;
     assert!(installed::<EmptyProject>(&exe).is_err());
     Ok(())

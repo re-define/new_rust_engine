@@ -26,7 +26,6 @@ use engine_rhi_vulkan::{
 };
 use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Traditional meshes own base vertex, skin (optional) and index buffers.
@@ -160,8 +159,8 @@ pub struct RenderDeviceShared {
     /// Persistent UE6-modeled crack-free Nanite Tessellation lookup tables (560 regular + 120 immediate patterns).
     pub tess_table: crate::GpuTessellationTable,
     pub lighting_luts: LightingLuts,
-    /// Optional offline `.ndag` disk cache directory (zero runtime re-baking when populated!).
-    pub dag_cache_dir: Option<PathBuf>,
+    /// Read packaged DAGs before checking the writable cache.
+    pub dag_dirs: engine_assets::ArchiveDirs,
 }
 
 /// World-lifetime persistent GPU scene pools & streaming caches (`gpu_scene.world`).

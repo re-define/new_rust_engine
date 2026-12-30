@@ -134,7 +134,8 @@ fn uniform_mip_preserves_coverage_after_quantization() {
         let t = TextureAsset::new("quarter", size, size, true, pixels);
         for bc in [true, false] {
             let (tex, _) =
-                load_or_compress_texture(&t, TextureUsage::Cutout(128), bc, None).unwrap();
+                load_or_compress_texture(&t, TextureUsage::Cutout(128), bc, &Default::default())
+                    .unwrap();
             let mips = tex
                 .tiled_svt
                 .as_ref()

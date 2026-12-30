@@ -5,7 +5,6 @@ use engine_rhi_vulkan::{VulkanDevice, VulkanSwapchain};
 use engine_sim::QueryStamp;
 use engine_world::StreamingConfig;
 use glam::DVec3;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use engine_sim::NpcMoverSystem;
@@ -33,8 +32,8 @@ pub struct EngineConfig {
     pub streaming: StreamingConfig,
     /// Independent per-module activation bands for Physics, UAF Animation, Mover, and AI.
     pub simulation: crate::SimulationActivationConfig,
-    /// Optional offline `.ndag` disk cache directory for instant zero-bake SGGX Cluster DAG loading.
-    pub dag_cache_dir: Option<PathBuf>,
+    /// Read-only packaged DAGs and optional user writes. Textures use sibling directories.
+    pub dag_dirs: engine_assets::ArchiveDirs,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -52,7 +51,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("rdg", &self.rdg)
             .field("streaming", &self.streaming)
             .field("simulation", &self.simulation)
-            .field("dag_cache_dir", &self.dag_cache_dir)
+            .field("dag_dirs", &self.dag_dirs)
             .finish()
     }
 }
@@ -84,7 +83,7 @@ impl Default for EngineConfig {
             world_arena_mib: 128,
             streaming: StreamingConfig::default(),
             simulation: crate::SimulationActivationConfig::default(),
-            dag_cache_dir: None,
+            dag_dirs: Default::default(),
         }
     }
 }

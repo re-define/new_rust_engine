@@ -47,7 +47,7 @@ fn fingerprint(path: &Path) -> Result<Fingerprint> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Index {
+struct Index {
     version: u32,
     executable: String,
     files: BTreeMap<String, Fingerprint>,
@@ -121,36 +121,16 @@ impl Index {
         );
         Ok(expected)
     }
-
-    /// The renderer's content-addressed directories also accept newly
-    /// derived pages. Seed only missing or damaged entries in writable space.
-    pub(crate) fn seed_cache(&self, root: &Path, cache: &Path) -> Result<()> {
-        for (key, record) in &self.files {
-            if !key.starts_with("data/baked_dags/") && !key.starts_with("data/baked_vtex/") {
-                continue;
-            }
-            let dst = cache.join(key.strip_prefix("data/").unwrap());
-            if dst.try_exists()? && fingerprint(&dst)? == *record {
-                continue;
-            }
-            let dir = dst.parent().unwrap();
-            fs::create_dir_all(dir)?;
-            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-            io::copy(&mut fs::File::open(root.join(key))?, &mut temp)?;
-            temp.persist(dst)?;
-        }
-        Ok(())
-    }
 }
 
-pub(crate) fn installed<P: GameProject>(exe: &Path) -> Result<(Project, Index)> {
+pub(crate) fn installed<P: GameProject>(exe: &Path) -> Result<Project> {
     let index = Index::read(exe)?;
     let project = Project::open::<P>(&exe.parent().unwrap().join(MANIFEST), None)?;
     ensure!(
         project.manifest.export.executable == index.executable,
         "project and package executable differ"
     );
-    Ok((project, index))
+    Ok(project)
 }
 
 #[derive(Default)]

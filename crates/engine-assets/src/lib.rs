@@ -32,6 +32,7 @@ pub use bcn::{
     encode_bc5_block, encode_bc7_mode6_block, generate_rgba8_mip_chain, linear_to_srgb_u8,
     load_or_compress_texture,
 };
+pub use cache::ArchiveDirs;
 pub use crc32fast::hash as crc32;
 pub use dag_bvh::{
     BakedClusterDag, DAG_BINARY_MAGIC, GpuBvhNode, GpuClusterGroup, GpuMeshlet, GpuVoxelBrick,

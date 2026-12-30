@@ -32,14 +32,10 @@ pub fn run<P: GameProject>() -> ExitCode {
 fn start<P: GameProject>() -> Result<()> {
     let args = cli::Args::read(env::args_os().skip(1))?;
     let exe = env::current_exe().context("resolve executable location")?;
-    let (project, index) = if let Some(file) = &args.project {
-        (
-            project::Project::open::<P>(file, args.assets.clone())?,
-            None,
-        )
+    let project = if let Some(file) = &args.project {
+        project::Project::open::<P>(file, args.assets.clone())?
     } else {
-        let (project, index) = package::installed::<P>(&exe)?;
-        (project, Some(index))
+        package::installed::<P>(&exe)?
     };
     if let Some(out) = &args.export {
         return package::export::<P>(project, &exe, out);
@@ -52,8 +48,11 @@ fn start<P: GameProject>() -> Result<()> {
     #[cfg(windows)]
     {
         let root = exe.parent().context("missing player directory")?;
-        let install = index.as_ref().map(|_| root.canonicalize()).transpose()?;
-        let cache = desktop::cache_dir(&project.manifest.id, args.cache.as_deref())?;
+        let install = args
+            .project
+            .is_none()
+            .then(|| root.canonicalize())
+            .transpose()?;
         if let Some(dir) = &args.report {
             anyhow::ensure!(
                 !dir.try_exists()?,
@@ -62,17 +61,50 @@ fn start<P: GameProject>() -> Result<()> {
             );
             check_output(dir, install.as_deref())?;
         }
-        check_output(&cache, install.as_deref())?;
-        std::fs::create_dir_all(&cache)
-            .with_context(|| format!("create cache {}", cache.display()))?;
-        let cache = cache.canonicalize()?;
-        if let Some(index) = index {
-            index.seed_cache(root, &cache)?;
-        }
-        session::run::<P>(project, args, cache)
+        let dirs = archive_dirs(&project.manifest.id, &args, install.as_deref())?;
+        session::run::<P>(project, args, dirs)
     }
     #[cfg(not(windows))]
     anyhow::bail!("the interactive player currently requires Windows")
+}
+
+/// Installed payloads are always opened in place. A missing default cache
+/// costs persistence only. Explicit paths must succeed or report their error.
+#[cfg(windows)]
+fn archive_dirs(
+    id: &str,
+    args: &cli::Args,
+    install: Option<&std::path::Path>,
+) -> Result<engine_assets::ArchiveDirs> {
+    let writable = if args.no_cache {
+        None
+    } else {
+        let result = desktop::cache_dir(id, args.cache.as_deref()).and_then(|dir| {
+            check_output(&dir, install)?;
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("create cache {}", dir.display()))?;
+            // Existing directories may be readable but not writable. Check
+            // once before starting any workers or assembling Vulkan pipelines.
+            tempfile::NamedTempFile::new_in(&dir)
+                .and_then(|probe| probe.close())
+                .with_context(|| format!("write cache {}", dir.display()))?;
+            Ok(dir.canonicalize()?.join("baked_dags"))
+        });
+        match result {
+            Ok(dir) => Some(dir),
+            Err(error) if args.cache.is_none() && install.is_some() => {
+                eprintln!(
+                    "User cache unavailable, using packaged archives and memory only: {error:#}"
+                );
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    Ok(engine_assets::ArchiveDirs {
+        installed: install.map(|dir| dir.join("data/baked_dags")),
+        writable,
+    })
 }
 
 #[cfg(windows)]

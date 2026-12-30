@@ -122,7 +122,7 @@ pub fn config(assets: &Path, run: &StudioRun) -> EngineConfig {
         validation: run.validation.clone(),
         width,
         height,
-        dag_cache_dir: Some(assets.join("baked_dag")),
+        dag_dirs: engine_runtime::assets::ArchiveDirs::cache(assets.join("baked_dag")),
         ..Default::default()
     }
 }

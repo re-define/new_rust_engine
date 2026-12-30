@@ -30,10 +30,11 @@ fn warm_and_fresh_cooks_keep_only_the_root_and_read_every_tile_exactly() -> anyh
         (TextureUsage::Cutout(127), true),
         (TextureUsage::LinearData, false),
     ] {
-        let (mem, _) = load_or_compress_texture(&tex, usage, bc, None)?;
+        let (mem, _) = load_or_compress_texture(&tex, usage, bc, &Default::default())?;
         let full = mem.tiled_svt.unwrap();
         for expected in [false, true] {
-            let (c, hit) = load_or_compress_texture(&tex, usage, bc, Some(dir.path()))?;
+            let (c, hit) =
+                load_or_compress_texture(&tex, usage, bc, &crate::ArchiveDirs::cache(dir.path()))?;
             assert_eq!(hit, expected);
             assert_eq!(c.format, mem.format);
             assert_eq!(c.response, mem.response);
@@ -77,12 +78,45 @@ fn repair_bad_headers_roots_and_detail_blocks_at_their_validation_boundary() -> 
     let dir = tempfile::tempdir()?;
     let mut tex = pattern(257, 259);
     tex.rgba8.fill(140);
-    let load = || load_or_compress_texture(&tex, TextureUsage::Color, true, Some(dir.path()));
+    let load = || {
+        load_or_compress_texture(
+            &tex,
+            TextureUsage::Color,
+            true,
+            &crate::ArchiveDirs::cache(dir.path()),
+        )
+    };
     let (first, _) = load()?;
     let tiled = first.tiled_svt.unwrap();
     let (path, b) = tiled.file_block(0, 0, 0).unwrap();
     assert!(b.stored_bytes() < b.expanded_bytes());
     let raw = fs::read(path)?;
+    let user = tempfile::tempdir()?;
+    let installed = crate::ArchiveDirs {
+        installed: Some(dir.path().to_owned()),
+        writable: Some(user.path().to_owned()),
+    };
+    let duplicate = user.path().join(path.file_name().unwrap());
+    fs::write(&duplicate, &raw)?;
+    let (shipped, hit) = load_or_compress_texture(&tex, TextureUsage::Color, true, &installed)?;
+    assert!(hit);
+    assert_eq!(
+        shipped.tiled_svt.unwrap().file_block(0, 0, 0).unwrap().0,
+        path
+    );
+    // A device unable to use BC requires a separate uncompressed variant.
+    let (fallback, hit) = load_or_compress_texture(&tex, TextureUsage::Color, false, &installed)?;
+    assert!(!hit);
+    assert!(
+        fallback
+            .tiled_svt
+            .unwrap()
+            .file_block(0, 0, 0)
+            .unwrap()
+            .0
+            .starts_with(user.path())
+    );
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
     for offset in [0, 24, 57, size_of::<Header>(), b.offset() as usize - 1] {
         let mut invalid = raw.clone();
         invalid[offset] ^= 1;
@@ -114,9 +148,10 @@ fn direct_images_preserve_aligned_mips_and_luts_and_cache_failures_are_explicit(
         (257, 2, TextureUsage::LutPalette, true),
     ] {
         let tex = std::sync::Arc::new(pattern(w, h));
-        let (expected, _) = load_or_compress_texture(&tex, usage, bc, None)?;
+        let (expected, _) = load_or_compress_texture(&tex, usage, bc, &Default::default())?;
         assert!(!TextureBake::new(tex.clone(), usage, bc).bake(dir.path())?);
-        let (disk, hit) = load_or_compress_texture(&tex, usage, bc, Some(dir.path()))?;
+        let (disk, hit) =
+            load_or_compress_texture(&tex, usage, bc, &crate::ArchiveDirs::cache(dir.path()))?;
         assert!(hit && disk.tiled_svt.is_none());
         assert_eq!(disk.data, expected.data);
         assert_eq!(disk.mips.len(), expected.mips.len());
@@ -128,7 +163,12 @@ fn direct_images_preserve_aligned_mips_and_luts_and_cache_failures_are_explicit(
     let file = dir.path().join("file");
     fs::write(&file, b"do not overwrite")?;
     let tex = pattern(257, 12);
-    let (fallback, hit) = load_or_compress_texture(&tex, TextureUsage::Color, false, Some(&file))?;
+    let (fallback, hit) = load_or_compress_texture(
+        &tex,
+        TextureUsage::Color,
+        false,
+        &crate::ArchiveDirs::cache(&file),
+    )?;
     assert!(!hit && fallback.tiled_svt.unwrap().tile_bytes(0, 1, 0).is_some());
     assert!(
         TextureBake::new(tex.into(), TextureUsage::Color, false)
@@ -144,7 +184,9 @@ fn short_pixel_payload_is_rejected_before_encoding_or_publication() -> anyhow::R
     let dir = tempfile::tempdir()?;
     let mut tex = pattern(31, 17);
     tex.rgba8.pop();
-    assert!(load_or_compress_texture(&tex, TextureUsage::NormalMap, true, None).is_err());
+    assert!(
+        load_or_compress_texture(&tex, TextureUsage::NormalMap, true, &Default::default()).is_err()
+    );
     let bake = TextureBake::new(tex.into(), TextureUsage::NormalMap, true);
     assert!(bake.bake(dir.path()).is_err());
     assert_eq!(fs::read_dir(dir.path())?.count(), 0);

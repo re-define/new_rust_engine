@@ -14,7 +14,6 @@ use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuProfiler, MAX_FRAMES_IN_FLIGHT, RhiStats, RhiThread,
     VulkanDevice, VulkanSwapchain, WorkerCommandPools,
 };
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -27,7 +26,7 @@ pub(super) struct WorkerInit {
     pub swapchain: Option<VulkanSwapchain>,
     pub io: IoPool,
     pub reconstruction: Reconstruction,
-    pub dag_cache_dir: Option<PathBuf>,
+    pub dag_dirs: engine_assets::ArchiveDirs,
     pub ray_backend: RayAccelBackend,
     pub initial_extent: [u32; 2],
     pub desired_extent: Arc<AtomicU64>,
@@ -99,7 +98,7 @@ impl RenderWorker {
             bindless: Arc::clone(&bindless),
             deletions: Arc::clone(&deletions),
             reconstruction: init.reconstruction,
-            dag_cache_dir: init.dag_cache_dir,
+            dag_dirs: init.dag_dirs,
             io: &init.io,
             transient_plan: Some(&transient_plan),
             ray_backend: init.ray_backend,

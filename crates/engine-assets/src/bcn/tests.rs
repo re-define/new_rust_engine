@@ -193,7 +193,8 @@ fn long_strip_has_a_single_svt_root_and_matching_pool_format() {
             true,
             vec![255; (width * height * 4) as usize],
         );
-        let (c, _) = load_or_compress_texture(&t, TextureUsage::Color, true, None).unwrap();
+        let (c, _) =
+            load_or_compress_texture(&t, TextureUsage::Color, true, &Default::default()).unwrap();
         let pages = c.tiled_svt.unwrap();
         let root = pages.mips.last().unwrap();
         assert_eq!((root.tiles_x, root.tiles_y), (1, 1));

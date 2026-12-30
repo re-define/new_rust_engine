@@ -124,7 +124,7 @@ impl RenderThread {
             swapchain,
             io,
             reconstruction,
-            dag_cache_dir: cfg.dag_cache_dir.clone(),
+            dag_dirs: cfg.dag_dirs.clone(),
             ray_backend: cfg.render.ray_backend,
             initial_extent,
             desired_extent: Arc::clone(&desired_extent),

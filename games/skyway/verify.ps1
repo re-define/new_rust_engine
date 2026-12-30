@@ -11,6 +11,7 @@ param(
     [ValidateSet('hybrid','vsm','screen','hardware')][string]$Profile = 'hybrid',
     [ValidateSet('auto','khr-tlas','khr')][string]$RayBackend = 'auto',
     [string]$Cache,
+    [switch]$NoCache,
     [ValidateRange(0,240)][int]$GpuStride = 0,
     [switch]$Validate,
     [switch]$Capture
@@ -72,16 +73,21 @@ $exe = (Get-Item -LiteralPath (Join-Path $Game 'SkywayRelay.exe')).FullName
 $Report = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Report)
 Assert-Condition (-not (Test-Path -LiteralPath $Report)) "Choose a new report directory $Report"
 Assert-Condition (-not $Report.StartsWith("$Game\", [StringComparison]::OrdinalIgnoreCase)) 'Keep reports outside the installation'
-if (-not $Cache) { $Cache = Join-Path $Report 'cache' }
-$Cache = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Cache)
-$coldCache = -not (Test-Path -LiteralPath $Cache)
+Assert-Condition (-not ($Cache -and $NoCache)) 'Use either -Cache or -NoCache'
+$coldCache = $false
+if (-not $NoCache) {
+    if (-not $Cache) { $Cache = Join-Path $Report 'cache' }
+    $Cache = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Cache)
+    $coldCache = -not (Test-Path -LiteralPath $Cache)
+}
 $trace = Join-Path $Report 'trace'
 $tape = Join-Path $Report 'input.json'
 [void][IO.Directory]::CreateDirectory($Report)
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'route-input.json') -Destination $tape
 $before = Get-Installation
 Invoke-Player 'verify' @('--verify')
-$options = @('--profile',$Profile,'--ray-backend',$RayBackend,'--cache',$Cache,'--report',$trace,'--replay',$tape)
+$options = @('--profile',$Profile,'--ray-backend',$RayBackend,'--report',$trace,'--replay',$tape)
+if ($NoCache) { $options += '--no-cache' } else { $options += @('--cache',$Cache) }
 if ($Validate) { $options += '--validate' }
 if ($GpuStride) { $options += @('--gpu-stride',[string]$GpuStride) }
 if ($Capture) { $options += @('--capture','25,49,123,160,286,487,514,520,700,1082,1083,1102,1529,1632,1805,1855,1885') }
@@ -95,6 +101,13 @@ $run = Get-Content -LiteralPath "$trace/run.json" -Raw | ConvertFrom-Json -AsHas
 $frames = @(Get-Content -LiteralPath "$trace/frames.jsonl" | ConvertFrom-Json -AsHashtable)
 $first = $frames[0].game
 $last = $frames[-1]
+Assert-Condition ($run.packaged -and $run.writable_cache -eq (-not $NoCache)) 'Unexpected package or cache selection'
+if ($coldCache) {
+    foreach ($file in Get-ChildItem -LiteralPath "$Game/data/baked_dags","$Game/data/baked_vtex" -File) {
+        $local = Join-Path $Cache ([IO.Path]::GetRelativePath("$Game/data",$file.FullName))
+        Assert-Condition (-not (Test-Path -LiteralPath $local)) "Copied a shipped archive into the user cache: $local"
+    }
+}
 Assert-Condition ($run.replay -and $run.fixed_hz -eq 60 -and $run.profile -eq $Profile) 'Unexpected presentation parameters'
 Assert-Condition ($frames.Count -eq 1918 -and $last.exit -and $last.game.restarts -eq 1) 'Expected quit action after restart before tape timeout'
 Assert-Condition ($frames[39].game.blocked -and $frames[39].game.arm -lt 3 -and $frames[102].game.arm -gt 5) 'Camera did not retract from pillar and recover'
@@ -294,7 +307,7 @@ if ($Capture) {
 }
 
 $summary = [ordered]@{
-    device=$run.device; profile=$run.profile; backend=$run.ray_backend; new_cache=$coldCache; gpu_stride=$GpuStride
+    device=$run.device; profile=$run.profile; backend=$run.ray_backend; new_cache=$coldCache; writable_cache=$run.writable_cache; gpu_stride=$GpuStride
     route_s=$watch.Elapsed.TotalSeconds; frames=$frames.Count; present_samples=$presents; sampled_gpu_passes=@($passes | Sort-Object)
     validated=$validation; screenshots=$images; checkpoints=$gates; start_residency=$residency; milestones=$hits
     actor=$first.player; distinct_samples=$samples.Count; migration_frames=$migrations; hlod_switch_frames=$switchFrames

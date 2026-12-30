@@ -38,7 +38,7 @@ pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -A
 | 开发目录 | Rust 项目、场景清单、素材和测试录像 | 项目开发者 |
 | 安装目录根 | `SkywayRelay.exe` 和 `package.json` 文件清单 | 发布时一次生成 |
 | 安装目录下的 `data` | 游戏清单、区块、静态渲染归档、声明的模型和动作库、几何与虚拟纹理预烘焙数据 | 发布时生成，游戏只读 |
-| 本机用户缓存 | LocalAppData 下的 `NewRustEngine`、项目 ID、`cache` 三级目录，含几何、虚拟纹理和管线缓存 | 运行时按内容补齐，可在退出后重建 |
+| 本机用户缓存 | LocalAppData 下的 `NewRustEngine`、项目 ID、`cache` 三级目录。存放管线及安装包未包含的派生资源 | 可写时按需生成。安装包已有的几何和纹理直接读取 |
 | 测试报告 | 独立的新目录，含参数、帧序列、可选 GPU 时间戳、截图和校验计数 | 仅显式测试时写入 |
 
 把**整个安装目录**复制到其他位置。运行机需要 Windows x64 和[满足能力要求的 Vulkan 驱动](modules/engine-rhi-vulkan.md)。双击 EXE 使用项目默认值。无需工作区、Rust、GPUI、Slang 编译器或开发资产目录。`--verify` 可以在无渲染设备的环境检查文件和 CPU 装载。PowerShell 下让图形子系统程序经过管道并检查退出码。
@@ -50,7 +50,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Game verification failed' }
 
 开发二进制也能用 `--project` 配合 `--export` 发布，但普通的动态 MSVC 构建可能依赖额外的运行库。正式交付使用上面的脚本。安装清单检查丢失和改写，不承担发行签名责任。
 
-`--verify` 不创建运行缓存。把程序移到另一台机器或目录后，应从目标目录再启动一次并确认缓存可写。若报 `create cache` 或“拒绝访问”，先检查用户可写路径和该程序所在位置的系统策略。可用 `--cache` 指向一个新的用户目录。发布脚本不会修改目录访问权限。
+`--verify` 不创建运行缓存。发布版直接从安装包读取烘焙数据。默认缓存不可写时，程序输出诊断并只使用包内归档和内存，下一次启动可能需要重建管线。开发模式没有已验证的安装包，默认缓存失败会报错。
+
+手动提供 `--cache` 时程序会检查目录能否创建、写入并清理临时文件。若报错，检查当前账户的可写路径。`--no-cache` 可单独关闭派生缓存的写入。显式指定的 `--report` 仍需可写目录。两种输出均须位于安装目录之外。
 
 ## 从样例派生自己的项目
 
@@ -90,7 +92,8 @@ pwsh -NoProfile -File ../new_rust_engine/scripts/export-game.ps1 -Project ./game
 | `--profile hardware` | 要求硬件交点及主光、局部光硬件阴影。命中后仍可复用通过验证的屏幕照明 |
 | `--ray-backend auto/khr-tlas/khr` | 分别选择设备自动决策、CLAS 配 KHR TLAS、标准 KHR BLAS 与 TLAS。参数值三选一 |
 | `--report`、`--capture`、`--gpu-stride` | 新报告目录、逗号分隔的从 1 开始的帧号、采样间隔。后两项需要报告目录 |
-| `--validate`、`--cache` | 开启引用和容量检查，或单独指定可写缓存位置 |
+| `--validate` | 开启引用和容量检查，退出时检查资源退役 |
+| `--cache`、`--no-cache` | 指定可写缓存，或只用包内归档与内存。两者互斥 |
 | `--frames`、`--fixed-hz`、`--replay` | 限制时长、指定固定频率，或使用独立的逻辑输入录像。录像自带帧率和结束上限 |
 
 独立导出验收命令、各渲染路径的实测证据、已知限制与优先级集中在[游戏验收](game-validation.md)。不要把命令行选择当作硬件分支已经执行的证据。

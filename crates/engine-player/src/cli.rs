@@ -8,6 +8,7 @@ pub(crate) struct Args {
     pub project: Option<PathBuf>,
     pub assets: Option<PathBuf>,
     pub cache: Option<PathBuf>,
+    pub no_cache: bool,
     pub export: Option<PathBuf>,
     pub verify: bool,
     pub report: Option<PathBuf>,
@@ -38,6 +39,7 @@ impl Args {
                 "--project" => args.project = Some(next()?.into()),
                 "--assets" => args.assets = Some(next()?.into()),
                 "--cache" => args.cache = Some(next()?.into()),
+                "--no-cache" => args.no_cache = true,
                 "--export" => args.export = Some(next()?.into()),
                 "--verify" => args.verify = true,
                 "--replay" => args.replay = Some(next()?.into()),
@@ -111,6 +113,10 @@ impl Args {
                 "runtime options cannot be used with --export or --verify"
             );
         }
+        ensure!(
+            !args.no_cache || args.cache.is_none(),
+            "--cache and --no-cache are mutually exclusive"
+        );
         Ok(args)
     }
 }

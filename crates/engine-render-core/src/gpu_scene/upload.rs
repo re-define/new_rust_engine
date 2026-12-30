@@ -30,7 +30,7 @@ impl MeshSource {
     fn load(
         key: MeshKey,
         assets: &AssetRegistry,
-        cache: Option<&std::path::Path>,
+        cache: &engine_assets::ArchiveDirs,
     ) -> Result<Option<Self>> {
         let Some(snapshot) = assets.mesh_snapshot(key.0) else {
             return Ok(None);
@@ -41,7 +41,7 @@ impl MeshSource {
     fn resolve(
         key: MeshKey,
         snapshot: &engine_assets::MeshSnapshot,
-        cache: Option<&std::path::Path>,
+        cache: &engine_assets::ArchiveDirs,
     ) -> Result<Option<Self>> {
         let mesh = &snapshot.mesh;
         let (id, dag, voxels) = key;
@@ -58,12 +58,12 @@ impl MeshSource {
                 .as_ref()
                 .context("missing compact mesh record")?;
             let hash = record.dag_hash.context("missing compact mesh DAG hash")?;
-            let path = cache
-                .context("missing compact mesh cache")?
-                .join(paged_dag_cache_filename(hash));
-            let meta = PagedDagMetadata::load_from_file(&path).with_context(|| {
-                format!("cannot reload compact mesh {id:?} from {}", path.display())
-            })?;
+            let name = paged_dag_cache_filename(hash);
+            let meta = cache
+                .load(&name, PagedDagMetadata::load_from_file)
+                .with_context(|| {
+                    format!("cannot reload compact mesh {id:?} from {name} in {cache:?}")
+                })?;
             return Ok(Some(Self {
                 mesh: Arc::clone(mesh),
                 backface_cullable: mesh.is_backface_cullable(),
@@ -113,8 +113,7 @@ impl GpuSceneCache {
             m.touched = self.world.frame_stamp;
             return Ok(Some(m.draw_info()));
         }
-        let Some(source) = MeshSource::load(key, assets, self.shared.dag_cache_dir.as_deref())?
-        else {
+        let Some(source) = MeshSource::load(key, assets, &self.shared.dag_dirs)? else {
             return Ok(None);
         };
         self.upload_mesh_source(key, source).map(Some)
@@ -150,7 +149,7 @@ impl GpuSceneCache {
         }
         // Bound decoded pages and simultaneous bakes by the existing worker count.
         for batch in keys.chunks_mut(workers.total_slots()) {
-            let cache = self.shared.dag_cache_dir.as_deref();
+            let cache = &self.shared.dag_dirs;
             let sources =
                 workers.try_map_mut(batch, |key, _| MeshSource::load(*key, assets, cache))?;
             for (&key, source) in batch.iter().zip(sources) {
