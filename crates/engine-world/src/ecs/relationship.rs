@@ -259,7 +259,7 @@ fn would_create_cycle<R: Relationship>(world: &World, source: EntityId, target: 
 struct RelationshipOps<R, T> {
     target_of: fn(&R) -> EntityId,
     add_source: fn(&mut T, EntityId),
-    remove_source: fn(&mut T, EntityId) -> bool,
+    unlink: fn(&mut World, EntityId, EntityId),
     sources: fn(&T) -> &[EntityId],
     cascade_despawn: bool,
     acyclic: bool,
@@ -272,18 +272,19 @@ impl<R, T> Clone for RelationshipOps<R, T> {
 }
 impl<R, T> Copy for RelationshipOps<R, T> {}
 
-fn unlink_target<R: Component, T: Component>(
+fn unlink_target<T: Component>(
     world: &mut World,
     source: EntityId,
     target: EntityId,
-    ops: RelationshipOps<R, T>,
+    remove_source: fn(&mut T, EntityId) -> bool,
+    sources: fn(&T) -> &[EntityId],
 ) {
     if source == target || !world.is_alive(target) {
         return;
     }
     let became_empty = if let Some(list) = world.component_mut::<T>(target) {
-        (ops.remove_source)(list, source);
-        (ops.sources)(list).is_empty()
+        remove_source(list, source);
+        sources(list).is_empty()
     } else {
         false
     };
@@ -343,7 +344,7 @@ impl World {
                     queue.enqueue(move |w| {
                         // Only unlink if the relationship actually moved away from `old_target`.
                         if w.component::<R>(source).map(ops.target_of) != Some(old_target) {
-                            unlink_target::<R, T>(w, source, old_target, ops);
+                            (ops.unlink)(w, source, old_target);
                         }
                     });
                 }
@@ -361,9 +362,7 @@ impl World {
                 if let Some(old) = world.component::<R>(ctx.entity) {
                     let old_target = (ops.target_of)(old);
                     let source = ctx.entity;
-                    queue.enqueue(move |w| {
-                        unlink_target::<R, T>(w, source, old_target, ops);
-                    });
+                    queue.for_edge(source, old_target, ops.unlink);
                 }
             });
 
@@ -406,7 +405,9 @@ impl World {
             RelationshipOps {
                 target_of,
                 add_source: T::add_source,
-                remove_source: T::remove_source,
+                unlink: |w, source, target| {
+                    unlink_target(w, source, target, T::remove_source, T::sources)
+                },
                 sources: T::sources,
                 cascade_despawn: spec.cascade_despawn,
                 acyclic: false,
@@ -432,7 +433,15 @@ impl World {
             RelationshipOps {
                 target_of: R::target,
                 add_source: <R::Target as RelationshipTarget>::add_source,
-                remove_source: <R::Target as RelationshipTarget>::remove_source,
+                unlink: |w, source, target| {
+                    unlink_target(
+                        w,
+                        source,
+                        target,
+                        <R::Target as RelationshipTarget>::remove_source,
+                        <R::Target as RelationshipTarget>::sources,
+                    )
+                },
                 sources: <R::Target as RelationshipTarget>::sources,
                 cascade_despawn: R::CASCADE_DESPAWN,
                 acyclic: R::ACYCLIC,
@@ -451,8 +460,7 @@ impl World {
                 let Some(&ChildOf(parent)) = world.component::<ChildOf>(ctx.entity) else {
                     return;
                 };
-                let child = ctx.entity;
-                queue.enqueue(move |w| {
+                queue.for_edge(ctx.entity, parent, |w, child, parent| {
                     if !w.is_alive(child) || w.component::<ChildOf>(child) != Some(&ChildOf(parent))
                     {
                         return;
@@ -475,12 +483,11 @@ impl World {
                 });
             })
             .on_remove(|_world, ctx, queue| {
-                let child = ctx.entity;
-                queue.enqueue(move |w| {
-                    if w.component::<ChildOf>(child).is_none() {
+                queue.for_entity(ctx.entity, |w, child| {
+                    // A retired child has already left the graph in retire_entity.
+                    if w.is_alive(child) && w.component::<ChildOf>(child).is_none() {
                         w.hierarchy.detach(child);
-                        if w.is_alive(child) && w.component::<BoneSocketAttachment>(child).is_some()
-                        {
+                        if w.component::<BoneSocketAttachment>(child).is_some() {
                             w.remove_component::<BoneSocketAttachment>(child);
                         }
                     }
@@ -500,25 +507,24 @@ impl World {
                 let Some(&att) = world.component::<BoneSocketAttachment>(ctx.entity) else {
                     return;
                 };
-                let child = ctx.entity;
-                queue.enqueue(move |w| {
+                queue.for_edge(ctx.entity, att.parent, |w, child, parent| {
                     if !w.is_alive(child) {
                         return;
                     }
                     if w.component::<BoneSocketAttachment>(child)
-                        .is_none_or(|cur| cur.parent != att.parent)
+                        .is_none_or(|cur| cur.parent != parent)
                     {
                         return;
                     }
-                    if !w.is_alive(att.parent)
-                        || att.parent == child
-                        || would_create_cycle::<ChildOf>(w, child, att.parent)
+                    if !w.is_alive(parent)
+                        || parent == child
+                        || would_create_cycle::<ChildOf>(w, child, parent)
                     {
                         w.remove_component::<BoneSocketAttachment>(child);
                         return;
                     }
-                    if w.component::<ChildOf>(child) != Some(&ChildOf(att.parent)) {
-                        w.insert_component(child, ChildOf(att.parent));
+                    if w.component::<ChildOf>(child) != Some(&ChildOf(parent)) {
+                        w.insert_component(child, ChildOf(parent));
                     }
                 });
             });

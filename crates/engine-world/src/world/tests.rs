@@ -154,6 +154,8 @@ fn retiring_a_wide_sibling_set_keeps_the_survivors_and_no_stale_inverse_edges() 
         }
     }
     w.unload_chunk(IVec3::ZERO);
+    // A single large retirement should not pin its command buffer forever.
+    assert!(w.events.hook_queue.actions.capacity() <= 8192);
     assert!(w.children(root).eq(survivors.iter().rev().copied()));
     let mut remaining = w.component::<Children>(root).unwrap().sources().to_vec();
     remaining.sort_unstable();

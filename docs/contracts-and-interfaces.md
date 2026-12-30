@@ -27,7 +27,7 @@
   ```rust
   Fn(&World, HookContext, &mut HookQueue) + Send + Sync + 'static
   ```
-- 钩子只读取 `&World`，派生结构操作入 `HookQueue`。最外层结构作用域退出后先按 FIFO 排空钩子，再按 FIFO 排空观察者，直至双方均无待办。每轮冻结队列长度，允许单批退役超过 65,536 条边；超过 65,536 轮仍有派生任务时显式报错以阻断死循环。
+- 钩子只读取 `&World`，派生结构操作入 `HookQueue`。最外层结构作用域退出后先按 FIFO 排空钩子，再按 FIFO 排空观察者，直至双方均无待办。每轮冻结队列长度，允许单批退役超过 65,536 条边；超过 65,536 轮仍有派生任务时显式报错以阻断死循环。内置关系操作与外部回调共享原顺序，外部回调可观察到逐条解除的反向边。8,192 项仅约束排空后保留的容量。
 
 ### 1.3 泛型双向关系与多消费者消息总线
 - **`Relationship` / `RelationshipTarget`**：通过自动注册 `OnReplace / OnInsert / OnRemove` 钩子维护双向一致性，支持 `CASCADE_DESPAWN`（父销毁级联销毁子树）与 `ACYCLIC`（4,096 跳祖先环路拒绝）；跨 Crate 类型经 `register_foreign_relationship` 接入同一机制。

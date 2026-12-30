@@ -441,3 +441,51 @@ fn revisiting_and_cancelling_a_mixed_cell_reuses_slots_without_retaining_values(
     }
     Ok(())
 }
+
+#[test]
+fn relationship_retirement_interleaves_custom_actions_without_reordering_edges() -> Result<()> {
+    use crate::{ChildOf, Children, MeshComponent, RelationshipTarget};
+    let mut w = World::new(Default::default(), 1)?;
+    let root = w.spawn(EntitySpawnDesc {
+        tags: EntityTags::PERSISTENT,
+        ..Default::default()
+    })?;
+    w.insert_resource(Vec::<(EntityId, usize)>::new());
+    w.register_component::<ChildOf>()
+        .on_remove(move |_, ctx, queue| {
+            let child = ctx.entity;
+            queue.enqueue(move |world| {
+                let count = world
+                    .component::<Children>(root)
+                    .map_or(0, |children| children.sources().len());
+                world
+                    .resource_mut::<Vec<(EntityId, usize)>>()
+                    .unwrap()
+                    .push((child, count));
+            });
+        });
+    w.register_chunk_blueprint(ChunkBlueprint {
+        detail_entities: vec![
+            EntitySpawnDesc {
+                mesh: engine_core::AssetId(17),
+                ..Default::default()
+            };
+            4
+        ],
+        ..Default::default()
+    });
+    w.stream_sync(StreamSources::camera(DVec3::ZERO))?;
+    let ids: Vec<_> = w.query::<MeshComponent>().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 4);
+    for &id in &ids {
+        assert!(w.attach(id, root));
+    }
+    w.unload_chunk(IVec3::ZERO);
+    let history = w.resource::<Vec<(EntityId, usize)>>().unwrap();
+    assert_eq!(
+        *history,
+        vec![(ids[0], 3), (ids[1], 2), (ids[2], 1), (ids[3], 0)]
+    );
+    assert!(w.component::<Children>(root).is_none());
+    Ok(())
+}

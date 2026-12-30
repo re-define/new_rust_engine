@@ -226,7 +226,8 @@ impl World {
                 block_soa::ids(self.spatial.arena.block_bytes(bid)),
             ))
         });
-        let queue = self.collect_cell_remove_hooks(coord, blocks, tick);
+        let mut queue = self.events.take_hook_buffer();
+        self.collect_cell_remove_hooks(coord, blocks, tick, &mut queue);
         self.begin_structural_scope();
         self.events.enqueue_hooks(queue);
         let mut chunk = self.spatial.take_chunk(coord);

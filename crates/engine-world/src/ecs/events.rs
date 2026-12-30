@@ -104,10 +104,26 @@ pub(crate) struct StructuralEventBus {
 
 const STRUCTURAL_JOURNAL_LIMIT: usize = 8192;
 const MAX_DEFERRED_WAVES: usize = 65_536;
+const RETAINED_HOOK_ACTIONS: usize = 8192;
 
 impl StructuralEventBus {
+    /// Each collection starts empty. Nested edits cannot observe or consume
+    /// commands that were already pending in the current wave.
+    pub(crate) fn take_hook_buffer(&mut self) -> HookQueue {
+        if self.hook_queue.is_empty() {
+            std::mem::take(&mut self.hook_queue)
+        } else {
+            HookQueue::default()
+        }
+    }
+
     pub(crate) fn enqueue_hooks(&mut self, mut queue: HookQueue) {
-        self.hook_queue.actions.append(&mut queue.actions);
+        if self.hook_queue.is_empty() {
+            // Adopt a bulk retirement without a second allocation or copy.
+            self.hook_queue = queue;
+        } else {
+            self.hook_queue.actions.append(&mut queue.actions);
+        }
     }
 
     pub(crate) fn push_journal(&mut self, event: StructuralEvent) {
@@ -183,7 +199,7 @@ impl World {
                 advance();
                 for _ in 0..self.events.hook_queue.actions.len() {
                     let action = self.events.hook_queue.actions.pop_front().unwrap();
-                    action(self);
+                    action.execute(self);
                 }
             }
             // Preserve observer FIFO before returning to observer-generated hooks.
@@ -194,6 +210,11 @@ impl World {
             if self.events.hook_queue.is_empty() {
                 break;
             }
+        }
+        // Retain small buffers across waves. This is a cache bound only,
+        // never a limit on the number of actions a cell may enqueue.
+        if self.events.hook_queue.actions.capacity() > RETAINED_HOOK_ACTIONS {
+            self.events.hook_queue = HookQueue::default();
         }
         self.events.flush_depth -= 1;
     }

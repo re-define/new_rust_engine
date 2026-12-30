@@ -45,7 +45,24 @@ pub struct HookContext {
     pub tick: u64,
 }
 
-pub(crate) type HookAction = Box<dyn FnOnce(&mut World) + Send + Sync>;
+// Keep the frequent relationship commands inline. A shared FIFO preserves
+// ordering even when arbitrary user hooks interleave with built-in actions.
+pub(crate) enum HookAction {
+    Custom(Box<dyn FnOnce(&mut World) + Send + Sync>),
+    Entity(EntityId, fn(&mut World, EntityId)),
+    Edge(EntityId, EntityId, fn(&mut World, EntityId, EntityId)),
+}
+
+impl HookAction {
+    pub(super) fn execute(self, world: &mut World) {
+        match self {
+            Self::Custom(action) => action(world),
+            Self::Entity(id, action) => action(world, id),
+            Self::Edge(source, target, action) => action(world, source, target),
+        }
+    }
+}
+
 pub type ComponentHookFn = Arc<dyn Fn(&World, HookContext, &mut HookQueue) + Send + Sync>;
 
 /// Strictly-deferred queue handed to component lifecycle hooks.
@@ -69,7 +86,21 @@ impl HookQueue {
 
     /// Enqueue an arbitrary deferred world edit executed after the active structural mutation completes.
     pub fn enqueue(&mut self, action: impl FnOnce(&mut World) + Send + Sync + 'static) {
-        self.actions.push_back(Box::new(action));
+        self.actions.push_back(HookAction::Custom(Box::new(action)));
+    }
+
+    pub(super) fn for_entity(&mut self, id: EntityId, action: fn(&mut World, EntityId)) {
+        self.actions.push_back(HookAction::Entity(id, action));
+    }
+
+    pub(super) fn for_edge(
+        &mut self,
+        source: EntityId,
+        target: EntityId,
+        action: fn(&mut World, EntityId, EntityId),
+    ) {
+        self.actions
+            .push_back(HookAction::Edge(source, target, action));
     }
 
     /// Enqueue inserting component `T` on `entity` (skipped if `entity` is no longer alive).
@@ -83,7 +114,7 @@ impl HookQueue {
 
     /// Enqueue removing component `T` from `entity`.
     pub fn remove<T: Component>(&mut self, entity: EntityId) {
-        self.enqueue(move |world| {
+        self.for_entity(entity, |world, entity| {
             if world.is_alive(entity) {
                 world.remove_component::<T>(entity);
             }
@@ -92,7 +123,7 @@ impl HookQueue {
 
     /// Enqueue despawning `entity`.
     pub fn despawn(&mut self, entity: EntityId) {
-        self.enqueue(move |world| {
+        self.for_entity(entity, |world, entity| {
             if world.is_alive(entity) {
                 world.despawn(entity);
             }
@@ -467,7 +498,7 @@ impl World {
         if !self.meta.has_hooks(ty) {
             return;
         }
-        let mut queue = HookQueue::default();
+        let mut queue = self.events.take_hook_buffer();
         self.collect_hooks(entity, ty, kind, tick, &mut queue);
         self.events.enqueue_hooks(queue);
     }
@@ -499,8 +530,8 @@ impl World {
         cell: glam::IVec3,
         blocks: impl Iterator<Item = (bool, &'a [EntityId])>,
         tick: u64,
-    ) -> HookQueue {
-        let mut queue = HookQueue::default();
+        queue: &mut HookQueue,
+    ) {
         let mut tables = Vec::new();
         let (mut authored, mut runtime) = (false, false);
         for (i, table) in self.components.tables.iter().enumerate() {
@@ -538,19 +569,18 @@ impl World {
                     let index = self.registry.locations[id.index as usize].table as usize;
                     if let Some(types) = tables.get(index) {
                         for &ty in types {
-                            self.collect_hooks(id, ty, HookKind::OnRemove, tick, &mut queue);
+                            self.collect_hooks(id, ty, HookKind::OnRemove, tick, queue);
                         }
                     }
                 }
                 if !sparse.is_empty() && self.sparse.has_attachments(id) {
                     for &(&ty, set) in &sparse {
                         if set.contains_erased(id) {
-                            self.collect_hooks(id, ty, HookKind::OnRemove, tick, &mut queue);
+                            self.collect_hooks(id, ty, HookKind::OnRemove, tick, queue);
                         }
                     }
                 }
             }
         }
-        queue
     }
 }

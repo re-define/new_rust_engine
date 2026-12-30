@@ -119,7 +119,7 @@ impl World {
         self.begin_structural_scope();
         let was_activated = self.is_entity_activated(id);
         let tick = self.components.changes.advance();
-        let mut queue = crate::HookQueue::default();
+        let mut queue = self.events.take_hook_buffer();
         self.collect_remove_hooks(id, tick, &mut queue);
         self.events.enqueue_hooks(queue);
         let tags =
