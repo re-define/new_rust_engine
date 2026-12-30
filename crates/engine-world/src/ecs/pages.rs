@@ -110,6 +110,8 @@ pub struct PageStats {
     pub runtime_pages: usize,
     pub cell_pages: usize,
     pub cached_pages: usize,
+    /// Live page directory length, including holes reserved to keep neighbors stable.
+    pub page_slots: usize,
 }
 #[derive(Default)]
 struct Owner {
@@ -127,6 +129,9 @@ pub(super) struct Archetype {
     cells: HashMap<IVec3, Owner>,
     runtime: Owner,
     free: Vec<usize>,
+    // Payloads are separate from stable page indices. A staging cell can
+    // borrow a cleared page without exposing a row to any world query.
+    cache: Vec<Table>,
 }
 impl Archetype {
     pub fn new(layout: Vec<ColumnSpec>) -> Self {
@@ -161,48 +166,72 @@ impl Archetype {
     pub fn live_pages_mut(&mut self) -> impl Iterator<Item = &mut Table> {
         self.pages.iter_mut().filter(|p| !p.ids.is_empty())
     }
-    pub fn allocate(&mut self, loc: &EntityLocation) -> (usize, usize) {
-        let cell = loc.is_authored().then_some(loc.chunk_coord());
-        let owner = match cell {
+    fn take_page(&mut self, cell: Option<IVec3>, full: bool) -> Table {
+        let reserve = if full { self.capacity } else { 0 };
+        let mut page = self.cache.pop().unwrap_or_else(|| {
+            let mut p = Table {
+                ids: Vec::with_capacity(reserve),
+                ..Default::default()
+            };
+            p.cols.keys = self.keys.clone();
+            p.cols.data = self
+                .layout
+                .iter()
+                .map(|&(_, create, _)| Packed::new(create(reserve), reserve))
+                .collect();
+            p
+        });
+        page.owner = cell;
+        page
+    }
+    pub fn staging_page(&mut self, cell: IVec3, full: bool) -> Table {
+        self.take_page(Some(cell), full)
+    }
+    pub fn page_capacity(&self) -> usize {
+        self.capacity
+    }
+    fn install(&mut self, page: Table, pending_rows: usize) -> usize {
+        let owner = match page.owner {
             Some(k) => self.cells.entry(k).or_default(),
             None => &mut self.runtime,
         };
-        let index = if let Some(&page) = owner.space.last() {
-            page
+        let open = page.ids.len() + pending_rows < self.capacity;
+        let index = if let Some(i) = self.free.pop() {
+            self.pages[i] = page;
+            i
         } else {
-            let page = self.free.pop().unwrap_or_else(|| {
-                let index = self.pages.len();
-                self.pages.push(Table::default());
-                index
-            });
-            let t = &mut self.pages[page];
-            if t.cols.data.is_empty() {
-                // Keep the first page of a sparse cell lazy. Once the owner
-                // fills a page, size the following columns in one allocation.
-                let reserve = if owner.pages.is_empty() {
-                    0
-                } else {
-                    self.capacity
-                };
-                t.ids = Vec::with_capacity(reserve);
-                t.cols.keys = self.keys.clone();
-                t.cols.data = self
-                    .layout
-                    .iter()
-                    .map(|&(_, create, _)| Packed::new(create(reserve), reserve))
-                    .collect();
-            }
-            t.owner = cell;
-            owner.pages.push(page);
-            owner.space.push(page);
-            page
+            self.pages.push(page);
+            self.pages.len() - 1
         };
-        let row = self.pages[index].ids.len();
-        debug_assert!(row < self.capacity);
-        if row + 1 == self.capacity {
-            owner.space.pop();
+        owner.pages.push(index);
+        if open {
+            owner.space.push(index);
         }
-        (index, row)
+        index
+    }
+    pub fn allocate(&mut self, loc: &EntityLocation) -> (usize, usize) {
+        let cell = loc.is_authored().then_some(loc.chunk_coord());
+        let owner = match cell {
+            Some(k) => self.cells.get_mut(&k),
+            None => Some(&mut self.runtime),
+        };
+        if let Some(owner) = owner
+            && let Some(&index) = owner.space.last()
+        {
+            let row = self.pages[index].ids.len();
+            debug_assert!(row < self.capacity);
+            if row + 1 == self.capacity {
+                owner.space.pop();
+            }
+            return (index, row);
+        }
+        let full = match cell {
+            Some(k) => self.cells.contains_key(&k),
+            None => !self.runtime.pages.is_empty(),
+        };
+        let page = self.take_page(cell, full);
+        let index = self.install(page, 1);
+        (index, 0)
     }
     pub fn publish(
         &mut self,
@@ -212,31 +241,19 @@ impl Archetype {
         tick: u64,
     ) {
         self.entered = tick;
-        let coord = page.owner.expect("staged cells always own their pages");
-        let owner = self.cells.entry(coord).or_default();
-        let index = self.free.pop().unwrap_or_else(|| {
-            self.pages.push(Table::default());
-            self.pages.len() - 1
-        });
-        owner.pages.push(index);
-        if page.ids.len() < self.capacity {
-            owner.space.push(index);
-        }
-        for id in &page.ids {
-            let loc = &mut registry.locations[id.index as usize];
-            loc.table = u16::try_from(table).expect("archetype count fits in u16");
-            loc.page = index as u32;
-        }
+        debug_assert!(page.owner.is_some() && !page.ids.is_empty());
         debug_assert_eq!(page.cols.keys, self.keys);
-        page.cols.keys = self.keys.clone();
+        let table = u16::try_from(table).expect("archetype count fits in u16");
         for c in &mut page.cols.data {
-            c.write_all(tick);
-            c.last_added = tick;
-            for t in &mut c.ticks {
-                t.added = tick;
-            }
+            c.publish(page.ids.len(), tick);
         }
-        self.pages[index] = page;
+        let index = self.install(page, 0);
+        for (row, id) in self.pages[index].ids.iter().enumerate() {
+            let loc = &mut registry.locations[id.index as usize];
+            loc.table = table;
+            loc.page = index as u32;
+            loc.table_row = row as u16;
+        }
     }
     pub fn remove_id(&mut self, loc: &EntityLocation, registry: &mut EntityRegistry) {
         let id = loc.page as usize;
@@ -262,25 +279,34 @@ impl Archetype {
             owner.space.push(id);
         }
     }
-    fn recycle(&mut self, index: usize) {
-        let t = &mut self.pages[index];
-        if self.free.len() >= KEEP_EMPTY {
-            *t = Table::default();
-        } else {
-            // Only retained pages need explicit clearing. Single-row
-            // removals have already erased the last entry at this point.
-            for col in &mut t.cols.data {
-                col.data.clear_rows();
-                col.ticks.clear();
-                col.last = 0;
-                col.last_added = 0;
-            }
-            t.active = ActivityMasks::default();
-            t.owner = None;
-            t.fragments.clear();
-            t.contention_mask.reset();
+    pub fn cache_empty(&mut self, mut page: Table) {
+        if self.capacity == 1 || self.cache.len() == KEEP_EMPTY {
+            return;
         }
+        page.ids.clear();
+        for col in &mut page.cols.data {
+            col.reset();
+        }
+        page.active = ActivityMasks::default();
+        page.owner = None;
+        page.fragments = HashMap::new();
+        page.contention_mask.reset();
+        self.cache.push(page);
+    }
+    fn recycle(&mut self, index: usize) {
+        let page = std::mem::take(&mut self.pages[index]);
+        self.cache_empty(page);
         self.free.push(index);
+        // A complete unload must not keep scanning a directory sized to the
+        // largest past cell. Never move live slots held by neighbors.
+        if self.free.len() == self.pages.len() {
+            self.free.clear();
+            self.pages.clear();
+            if self.pages.capacity() > KEEP_EMPTY * 4 {
+                self.pages.shrink_to(KEEP_EMPTY);
+                self.free.shrink_to(KEEP_EMPTY);
+            }
+        }
     }
     pub fn retire(&mut self, cell: IVec3, registry: &mut EntityRegistry, changes: &mut Changes) {
         let Some(owner) = self.cells.remove(&cell) else {
@@ -301,12 +327,28 @@ impl Archetype {
             }
             self.recycle(index);
         }
+        // A persistent actor can outlive a large streamed population.
+        // Release unused tail slots without moving any still-referenced page.
+        if self.free.len() > KEEP_EMPTY * 4 && self.free.len() > self.pages.len() / 2 {
+            let end = self
+                .pages
+                .iter()
+                .rposition(|p| !p.ids.is_empty())
+                .map_or(0, |i| i + 1);
+            if end <= self.pages.len() / 2 {
+                self.pages.truncate(end);
+                self.pages.shrink_to(end.max(KEEP_EMPTY));
+                self.free.retain(|&i| i < end);
+                self.free.shrink_to(end.max(KEEP_EMPTY));
+            }
+        }
     }
     pub fn add_stats(&self, out: &mut PageStats) {
         out.runtime_pages += self.runtime.pages.len();
         out.cell_pages += self.cells.values().map(|o| o.pages.len()).sum::<usize>();
-        for p in &self.pages {
-            out.cached_pages += usize::from(p.ids.is_empty() && !p.cols.data.is_empty());
+        out.cached_pages += self.cache.len();
+        out.page_slots += self.pages.len();
+        for p in self.live_pages() {
             out.rows += p.ids.len();
             out.active += p
                 .active

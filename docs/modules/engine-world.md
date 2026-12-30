@@ -34,7 +34,7 @@ crates/engine-world/src/
 ├── world.rs                    # World 主门面与核心构造/状态访问
 │   ├── entity_ops.rs           # spawn/despawn/retire_entity、世界变换、可见性 set_visible/is_visible、仿真域活跃与标签写入
 │   ├── registry.rs             # 32 B EntityLocation 与代际 EntityRegistry
-│   ├── spatial.rs              # SpatialStore 增量驻留计数、64 KiB 块分配、滞回迁移与 PromotedActor 晋升
+│   ├── spatial.rs & spatial/   # SpatialStore 增量驻留计数、64 KiB 块分配、滞回迁移与 PromotedActor 晋升
 │   ├── hierarchy.rs            # ChildOf / BoneSocketAttachment 挂载与单趟拓扑深度变换传播
 │   ├── inspect.rs              # 块/实体遍历器与 Studio UI 区块网格摘要
 │   └── partition.rs & partition/ # WorldPartition、SourceRows、build.rs (含 build/tests.rs) 多帧暂存、stream.rs 驻留状态与 HLOD 交接
@@ -88,6 +88,20 @@ crates/engine-world/src/
 
 ## 3. 公共接口与流送契约
 
+### 高频跨区的处理顺序
+
+1. 写坐标时在两级位图标记实体槽。相同实体在屏障前写多次只检查最后位置。`migrate_dirty` 按槽号升序枚举，跳过空的 4,096 槽组，复用请求数组。销毁时先清位再归还槽。
+2. 在 X/Z 和可选 Y 上保留滞回区间。外部若拆用 `collect_migrations` 和 `flush_migrations`，提交时会重验代次、来源、目标和局部坐标，无法覆盖后写入的姿态。
+3. 首次晋升离开源区块组件页。随后跨区保留组件页位置与实体关系，运行时块的空位由同区块同归属尾行补齐，修正被移动行的位置索引，归还空块。蓝图层、共享层与常驻层互不借行。
+4. 空目标与源均无蓝图、源只有一个运行时实体时，直接重定位整块并推进版本。其余情况先获得目标行才删除源行。容量不足时本实体保留，已成功迁移的不回滚。释放容量后再次调用 `migrate_dirty`，已到达的实体会跳过。
+
+[迁移基准](../../crates/engine-world/examples/migration_bench.rs)故意在每块留下一个实体，检验回填效果与组件位置。块内物理行序可能变化，长期引用请保存代次句柄。
+
+### 查询与回收
+
+`query_activated_batches<T>` 仅返回表列的连续实体与值切片，在单次只读遍历中复用相邻同坐标页的驻留判定。需要兼容稀疏组件时使用 `query_activated<T>`。构建阶段按内置签名把列写入私有页，发布才赋变更刻度和位置索引。取消与卸载都会释放组件值，每种签名最多缓存 8 个清空的载荷页，单行页不缓存。`PageStats.page_slots` 包含保留稳定行址的目录空洞。稀疏叶最后一个槽清空即释放，目录收回空尾。详见[实测与限制](../validation.md)。
+
+
 ECS 存储策略、关系、钩子与多消费者消息的跨模块协议总览见[接口契约](../contracts-and-interfaces.md)；本模块关键运行不变量如下：
 
 - **实体空间迁移与原位可见性**：流式行首次跨区块时经 `PromotedActor` 转入运行时组件页，后续迁移只搬移空间行（启用 `chunk_height_m` 时 Y 轴同样按迁移滞回距离判断越界）。`World::set_visible(id, visible) -> bool` 与 `World::is_visible(id)` 直接读写 `VisibilityComponent`，状态未变时提前返回不触发 ECS 变更刻度，渲染提取据此剔除实体。
@@ -108,11 +122,11 @@ ECS 存储策略、关系、钩子与多消费者消息的跨模块协议总览�
   - `Children`、`BoneSocketChildren`、`SkinChildren` 32 项以内用短向量查重，第 33 项起建立带完整 `EntityId` 的槽位索引，缩至 16 项释放（`World::children` 仍按 `SceneGraph` 双向兄弟链遍历）。
 - **多消费者消息与自适应并行门控（`WaveCost`）**：`MessageCursor<M>` 支持多消费者独立推进与 `messages_missed` 溢出检测；`WaveCost` 为 `Schedule::run_typed_region`（及 `engine-sim` 的 `WorldSystemGraph`）提供 EMA 并行门控，少于两个工作槽时就地执行，前 3 次及此后每 64 次采样探测并行成本，其余轮次按估计收益与派发开销决策。
 
-### 3.1 流送成本与预算边界
+### 流送成本与预算边界
 
 `cargo run --release -p engine-world --example partition_bench -- 100000 4 wcell linked` 将十万实体挂至同一常驻父级后逐块回收并校验子链，与同参数 `mesh` 对照 `retirement_ms` 与 `slowest_cell_ms` 可分离密集关系的退场成本。
 
-- **异步读队列与载荷计量（`StreamQueue`）**：`World::register_chunk_file(coord, file, info)` 接收可选 `CellFileInfo`。异步队列仅服务冷来源，上限 32 项、预留 512 MiB（单项超限拒绝异步调度），文件按 `max(file_bytes, decoded_bytes)` 预留（无 `chunks[].info` 时回退文件长度）；入队前按总预留和数量优先取消本轮未申请且优先级更低的任务。I/O 工作线程解码后通过 `IoTicket<(CellRows, u64)>` 回传实际逻辑载荷字节（内存蓝图仅计复制行与名称，共享几何不重复计费），游戏线程分别在 `pending_read_bytes` 和 `ready_bytes` 记账（不含分配器余量、临时缓冲或已进入 `Build` 阶段的数据）。
+- **异步读队列与载荷计量（`StreamQueue`）**：`World::register_chunk_file(coord, file, info)` 接收可选 `CellFileInfo`。异步队列仅服务冷来源，上限 32 项、预留 512 MiB（单项超限拒绝异步调度），文件按 `max(file_bytes, decoded_bytes)` 预留（无 `chunks[].info` 时回退文件长度）；入队前按总预留和数量优先取消本轮未申请且优先级更低的任务。I/O 工作线程解码后通过 `IoTicket<(CellRows, u64)>` 回传实际逻辑载荷字节（内存蓝图仅计复制行与名称，共享几何不重复计费），游戏线程分别在 `pending_read_bytes` 和 `ready_bytes` 记账。已进入 `Build` 的原始载荷继续计入 `ready_bytes` 与新请求准入预算，发布或取消才释放。32 项限制针对待取的异步队列，另有至多一个分帧构建。无精确元数据时，解码后修正估算，超出单项上限返回错误。分配器余量、临时缓冲和目标列页另计。
 - **帧提交与同步刷新**：每帧依次收集候选、调整优先级并按预算提交（多层世界按内容包围盒算距离）；`Build::step` 将新实体留在未发布块与页内，每 32 个源行检查一次时间，达到 `max_spawns_per_frame` 或 `commit_budget_ms` 后转入后续帧，`Build::publish` 一次性完成句柄发布、页挂接与通知。同步刷新复用在途请求与部分构建结果，碰撞阻塞加载会越过普通帧预算。
 - **稳定视角早退与计数语义**：跳过候选重算需同时满足连续预算帧、无延迟转换、无在途/待提交请求、无暂存构建、无保留倒计时与无待推进 HLOD 交接；`StreamIndex::visit` 归并 `retention_active`，仅当计时器抬高需求驻留等级时继续推进。`SpatialStore` 增量维护 `activated` 与 `loaded`（含纯运行时区块），`StreamIndex::unloaded` 为蓝图总数减已驻留蓝图数，三项之和未必等于蓝图总数。
 

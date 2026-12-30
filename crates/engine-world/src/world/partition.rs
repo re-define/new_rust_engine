@@ -499,7 +499,7 @@ impl World {
                 }
                 return Ok(true);
             }
-            let Some(total) = self.partition.stream_queue.ready(coord) else {
+            let Some((total, payload_bytes)) = self.partition.stream_queue.ready(coord) else {
                 return Ok(false);
             };
             let count = self.spawn_count(coord, total);
@@ -522,7 +522,14 @@ impl World {
                 receipt.finish("CellPublished", self.partition.stream_queue.frame);
                 return Ok(true);
             }
-            self.partition.building = Some(build::Build::new(self, change, rows, count, receipt)?);
+            self.partition.building = Some(build::Build::new(
+                self,
+                change,
+                rows,
+                count,
+                payload_bytes,
+                receipt,
+            )?);
         }
         let mut building = self.partition.building.take().unwrap();
         building.change.desired = change.desired;

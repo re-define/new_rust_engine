@@ -9,7 +9,8 @@
 ### 1.1 组件元数据与传递依赖（`ComponentRegistry`）
 - **存储策略（`StoragePolicy`）**：
   - `StoragePolicy::Table`（默认）：存入 32 KiB `Archetype` 连续列页，优先批量遍历局部性；
-  - `StoragePolicy::Sparse`：存入二级 256 槽分页 `SparseSet<T>`，高频动态增删无原型搬移，避免高实体索引稀疏空洞分配。
+  - `StoragePolicy::Sparse`：存入二级 256 槽分页 `SparseSet<T>`，高频动态增删无原型搬移，避免高实体索引稀疏空洞分配。清空一个叶的最后一项即回收该叶。
+  - `query_activated_batches<T>` 只覆盖稠密表页，通用调用方用 `query_activated<T>`。外部迁移请求在提交时重验代次与最新姿态，空间不足允许部分完成并保留未完成实体，详见[跨区迁移](modules/engine-world.md)。
 - **争用追踪、行级过滤与对称查询**：每个 32 KiB 页维护 256-bit + 原子活跃计数的 `PageContentionMask`（超过 64 个系统无槽位别名）；`QueryBuilder::{with, without, changed, added}`、`World::column_reader` 以及 `World::{select_mut, select_pair_mut, select_pair_with_mut}` 对 `Table` 与 `Sparse` 透明对称；`Commands` 基于 16 B 对齐线性字节带（`TapeChunk([MaybeUninit<u8>; 16])`）实现标准对齐命令零 `Box` 分配与跨帧容量复用。
 - **传递 `requires`**：注册 `meta.require::<R>(Default::default)` 后，插入源组件时经带环路保护的 DFS 自动补齐缺失依赖组件（不覆盖实体上已存在的实例）。
 

@@ -55,6 +55,28 @@ impl Packed {
             dirty: RowMask::default(),
         }
     }
+    pub(super) fn reset(&mut self) {
+        self.data.clear_rows();
+        self.ticks.clear();
+        self.last = 0;
+        self.last_added = 0;
+        self.dirty = RowMask::default();
+        self.since = 0;
+    }
+    pub(super) fn publish(&mut self, rows: usize, tick: u64) {
+        debug_assert!(self.ticks.is_empty());
+        self.ticks.resize(
+            rows,
+            ComponentTicks {
+                added: tick,
+                changed: tick,
+            },
+        );
+        self.last = tick;
+        self.last_added = tick;
+        self.since = tick - 1;
+        self.dirty = RowMask::all();
+    }
     pub(super) fn mark(&mut self, row: usize, tick: u64) {
         if tick.saturating_sub(self.since) > 512 {
             self.dirty = RowMask::default();

@@ -94,6 +94,17 @@ pub fn read_row(block: &[u8; CHUNK_BLOCK_BYTES], row: usize) -> EntityRowData {
     }
 }
 
+/// Fill a hole with a row taken from another block of the same spatial owner.
+pub(crate) fn replace_row(block: &mut [u8; CHUNK_BLOCK_BYTES], row: usize, data: EntityRowData) {
+    let n = block_count(block);
+    col_mut::<EntityId>(block, OFF_IDS, n)[row] = data.id;
+    col_mut::<EntityTags>(block, OFF_TAGS, n)[row] = data.tags;
+    col_mut::<Transform>(block, OFF_TRANSFORMS, n)[row] = data.transform;
+    col_mut::<[f32; 4]>(block, OFF_BOUNDS, n)[row] = data.bounds;
+    let header: &mut BlockHeader = bytemuck::from_bytes_mut(&mut block[..64]);
+    header.version = header.version.wrapping_add(1);
+}
+
 /// Append a row at the tail of a 64 KiB SoA block, returning its row index or `None` if full.
 pub fn push_row(block: &mut [u8; CHUNK_BLOCK_BYTES], row: EntityRowData) -> Option<u16> {
     let cur = block_count(block);

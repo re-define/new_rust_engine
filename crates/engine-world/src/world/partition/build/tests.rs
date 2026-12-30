@@ -365,3 +365,79 @@ fn staging_reclaims_unloaded_blocks_without_leaking_on_oom() -> Result<()> {
     assert_eq!(w.arena().free_blocks_count(), 0);
     Ok(())
 }
+
+#[test]
+fn revisiting_and_cancelling_a_mixed_cell_reuses_slots_without_retaining_values() -> Result<()> {
+    let mut w = World::new(
+        StreamingConfig {
+            max_spawns_per_frame: 91,
+            ..Default::default()
+        },
+        4,
+    )?;
+    let near = StreamSources::camera(DVec3::ZERO);
+    let free = w.arena().free_blocks_count();
+    let rows = (0..1024)
+        .map(|i| EntitySpawnDesc {
+            name: format!("actor-{i}"),
+            mesh: AssetId(1),
+            light: (i % 3 == 0).then(|| LightComponent::point([1.; 3], 1., 1., 0.)),
+            ..Default::default()
+        })
+        .collect();
+    w.register_chunk_blueprint(ChunkBlueprint {
+        detail_entities: rows,
+        ..Default::default()
+    });
+    let owner = std::sync::Arc::new(());
+    let mut slots = 0;
+    for pass in 0..8 {
+        let tick = w.change_tick();
+        let staging = wait(&mut w, near, |s| s.pending_builds == 1)?;
+        assert_eq!(staging.total_entities, 0);
+        assert!(w.query::<crate::NameComponent>().next().is_none());
+        if pass % 2 == 0 {
+            w.unload_chunk(IVec3::ZERO);
+            assert_eq!(w.arena().free_blocks_count(), free);
+            assert_eq!(
+                w.stream_frame(StreamSources::camera(DVec3::X * 5000.))?
+                    .ready_bytes,
+                0
+            );
+            continue;
+        }
+        wait(&mut w, near, |s| s.deferred_transitions == 0)?;
+        let ids: Vec<_> = w
+            .query_activated::<crate::NameComponent>()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids.len(), 1024);
+        assert!(
+            w.query_added::<crate::NameComponent>(tick)
+                .map(|(id, _)| id)
+                .eq(ids.iter().copied())
+        );
+        for &id in &ids {
+            w.insert_sparse(id, owner.clone());
+        }
+        w.set_page_fragment(ids[0], owner.clone());
+        assert_eq!(w.query_activated::<LightComponent>().count(), 342);
+        if slots == 0 {
+            slots = w.registry.slots().len();
+        }
+        assert_eq!(w.registry.slots().len(), slots);
+        w.unload_chunk(IVec3::ZERO);
+        assert_eq!(w.arena().free_blocks_count(), free);
+        assert_eq!(std::sync::Arc::strong_count(&owner), 1);
+        assert_eq!(
+            w.sparse_set::<std::sync::Arc<()>>()
+                .unwrap()
+                .allocated_sparse_pages(),
+            0
+        );
+        assert!(ids.iter().all(|&id| !w.is_alive(id)));
+        assert!(w.component_page_stats().cached_pages <= 16);
+        assert_eq!(w.component_page_stats().page_slots, 0);
+    }
+    Ok(())
+}

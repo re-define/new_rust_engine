@@ -124,14 +124,7 @@ impl World {
         self.events.enqueue_hooks(queue);
         let tags =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
-        let moved = block_soa::swap_remove_row(
-            self.spatial.arena.block_bytes_mut(loc.block_id),
-            loc.row_index as usize,
-        );
-        if let Some(moved_id) = moved {
-            self.registry.locations[moved_id.index as usize].row_index = loc.row_index;
-        }
-        self.release_empty_block(loc);
+        self.remove_spatial_row(loc);
         self.retire_entity(id, tags, was_activated);
         self.end_structural_scope();
     }
@@ -177,19 +170,18 @@ impl World {
         }
 
         self.components.clear_entity(id, &mut self.registry);
-        let removed_sparse = self.sparse.clear_entity(id);
-        if !removed_sparse.is_empty() {
-            let tick = self.components.changes.advance();
-            for ty in removed_sparse {
-                self.components.changes.remove(ty, id, tick);
-            }
-        }
+        let changes = &mut self.components.changes;
+        let mut removal_tick = None;
+        self.sparse.clear_entity(id, |ty| {
+            let tick = *removal_tick.get_or_insert_with(|| changes.advance());
+            changes.remove(ty, id, tick);
+        });
         if !self.spatial_grid.is_empty() {
             self.spatial_grid.remove(id);
         }
         self.registry.retire(id);
         self.activity.entity_count -= 1;
-        self.spatial.migration_dirty.remove(&id);
+        self.spatial.migration_dirty.remove(id);
         self.hierarchy.remove_entity(id);
         self.emit_structural(crate::StructuralEvent::Despawned {
             entity: id,

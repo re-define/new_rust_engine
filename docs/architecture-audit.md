@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | 分层与边界隔离 | 六层单向无环依赖；`engine-sim` 及场景包经 `engine_sim::authoring` 保持传递零 GPU/Vulkan；`engine-rdg` 与所有 `render-*`（`render-ngx` 可选 `sdk` 特性除外）零 Vulkan 泄漏；`engine-render-core` 零 `engine-world` / `engine-vfx` 依赖。 | `module_boundaries`（`scripts/check.ps1 -Suite Contracts`） |
 | 跨语言 ABI 与着色器 | `engine-gpu-abi` 为核心 25 项、VFX 4 项、HUD 2 项共享布局与常量唯一真源；`engine-shader-build` 统一编译期反射 Push Constant（`<= 128 B`）并生成字段偏移断言；187 个 `.slang` 归入规范功能子目录且零孤立。 | `engine-shader-build` 单测、`repo_hygiene`、`optical_shader_contracts` |
-| ECS 与分区流送 | 主区块与叠加层按标签隔离，区块目录携带真实内容边界，严格刷新接管在途请求与分批构建；按页驻留过滤与 `SpatialHashSceneIndex` 增量同步驱动 `.ndag` 预取；大反向关系表按完整代际实体 ID 索引，I/O 线程回传逻辑字节，后台 LOD 跳过休眠角色。 | `partition_bench`（2,048 行上限与两轮查询 ID 顺序核对）、`engine-world` / `engine-sim` 单测 |
+| ECS 与分区流送 | 主区块与叠加层按标签隔离，区块目录携带真实内容边界，严格刷新接管在途请求与分批构建；按页驻留过滤与 `SpatialHashSceneIndex` 增量同步驱动 `.ndag` 预取；大反向关系表按完整代际实体 ID 索引，I/O 线程回传逻辑字节，后台 LOD 跳过休眠角色。 | `partition_bench`（2,048 行上限与两轮查询 ID 顺序核对）、`engine-world` / `engine-sim` 单测、`migration_bench` 的往返行址与块数校验 |
 | 物理、移动与动画 | `QueryWorld` 拆分动静 QBVH 原点（4 km 宽容阈值避免跨 128 m 静态重平衡尖峰），为高速刚体提供子步外推包络与移动平台跟随；`Mover` 支持步内时间退还与保序修饰器回收；`UAF` 采用扁平连续 `MotionBank`、单位化最短弧插值与远景相位桶蒙皮共享。 | `engine-physics`、`engine-mover`、`engine-uaf`（含文档内嵌 JSON 校验） |
 | 资产与离线烘焙 | 跨场景材质按含位移槽的完整纹理归档键去重；冷 CPU 几何回收同锁校验实例与磁盘可恢复性；`.ndag` v13 与 `.vtex` v5 支持纯 CPU 并行离线烘焙，损坏页校验失败保留重试能力。 | `engine-assets`、`engine-baker`、`engine-render-core` 重载恢复测试 |
 | RHI 与 RDG 编译 | `RhiFramePacket` 提交前校验拆分屏障配对、Push Constant 边界与未汇合队列尾部；暂存环回绕按物理偏移对齐；RDG 合并通道保持读后写屏障偏序，并行次级录制逐 Pass 执行资源审计；瞬态池延迟至下帧视口绑定前按观察周期重排。 | `engine-rhi`、`engine-rhi-vulkan`、`engine-rdg` 单测与 `--validate-resources` |

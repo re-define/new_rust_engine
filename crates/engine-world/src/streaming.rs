@@ -371,6 +371,7 @@ pub struct StreamingStats {
     pub pending_reads: u32,
     /// Estimated bytes for in-flight reads, and decoded payloads awaiting commit.
     pub pending_read_bytes: u64,
+    /// Decoded cell payloads, including the current private build until publication or cancellation.
     pub ready_bytes: u64,
     pub fast_geo_pages: u32,
     pub fast_geo_instances: u32,

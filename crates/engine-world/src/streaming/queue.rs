@@ -68,6 +68,7 @@ impl StreamQueue {
         change: super::Transition,
         source: &ChunkSource,
         workers: usize,
+        staging_bytes: u64,
     ) -> Result<()> {
         let coord = change.coord;
         let priority = change.priority;
@@ -86,7 +87,7 @@ impl StreamQueue {
             estimated_bytes <= MAX_PAYLOAD_BYTES,
             "cell {coord:?} exceeds the streaming queue budget"
         );
-        let mut used = self.pending.values().map(|p| p.bytes).sum::<u64>();
+        let mut used = staging_bytes + self.pending.values().map(|p| p.bytes).sum::<u64>();
         while self.pending.len() >= MAX_PENDING || used + estimated_bytes > MAX_PAYLOAD_BYTES {
             let Some((&victim, entry)) = self
                 .pending
@@ -130,6 +131,10 @@ impl StreamQueue {
                     rows.fast_geo.as_deref(),
                 ),
             };
+            anyhow::ensure!(
+                bytes <= MAX_PAYLOAD_BYTES,
+                "decoded cell {coord:?} exceeds the streaming queue budget"
+            );
             Ok((rows, bytes))
         })?;
         if let Some(ticket) = ticket {
@@ -180,10 +185,13 @@ impl StreamQueue {
         Ok(Some((rows, receipt)))
     }
 
-    pub fn ready(&self, coord: IVec3) -> Option<CellCounts> {
-        self.pending.get(&coord)?.rows.as_ref().map(|r| {
-            r.as_ref()
-                .map_or_else(|_| CellCounts::default(), CellRows::counts)
-        })
+    pub fn ready(&self, coord: IVec3) -> Option<(CellCounts, u64)> {
+        let pending = self.pending.get(&coord)?;
+        let rows = pending.rows.as_ref()?;
+        Some((
+            rows.as_ref()
+                .map_or_else(|_| CellCounts::default(), CellRows::counts),
+            pending.bytes,
+        ))
     }
 }

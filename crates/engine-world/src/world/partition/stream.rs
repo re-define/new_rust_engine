@@ -99,6 +99,9 @@ impl World {
         stats.unloaded_blueprints = self.partition.stream_index.unloaded();
         stats.pending_builds = u32::from(self.partition.building.is_some());
         self.partition.stream_queue.collect_stats(stats);
+        if let Some(build) = &self.partition.building {
+            stats.ready_bytes += build.payload_bytes;
+        }
         stats.total_entities = self.activity.entity_count;
         stats.fast_geo_pages = self.fast_geo.page_count() as u32;
         stats.fast_geo_instances = self.fast_geo.instance_count() as u32;
@@ -255,6 +258,11 @@ impl World {
                     .then_with(|| a.distance.total_cmp(&b.distance))
                     .then_with(|| a.index.cmp(&b.index))
             });
+            let staging_bytes = self
+                .partition
+                .building
+                .as_ref()
+                .map_or(0, |b| b.payload_bytes);
             for &change in changes.iter() {
                 if !change.cold() {
                     continue;
@@ -267,9 +275,12 @@ impl World {
                         .as_ref()
                         .is_none_or(|b| b.change.coord != change.coord)
                 {
-                    self.partition
-                        .stream_queue
-                        .request(change, source, cfg.io_workers)?;
+                    self.partition.stream_queue.request(
+                        change,
+                        source,
+                        cfg.io_workers,
+                        staging_bytes,
+                    )?;
                 }
             }
         } else {

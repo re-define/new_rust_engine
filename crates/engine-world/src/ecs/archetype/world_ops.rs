@@ -30,17 +30,31 @@ impl World {
         true
     }
 
+    /// Dense activated pages in query order. An immutable borrow freezes residency,
+    /// so consecutive pages owned by one cell can share a single lookup.
+    pub fn query_activated_batches<T: Component>(
+        &self,
+    ) -> impl Iterator<Item = (&[EntityId], &[T])> {
+        let mut last = None;
+        let mut active = true;
+        self.matching_pages(TypeId::of::<T>())
+            .filter_map(move |page| {
+                if last != page.owner {
+                    last = page.owner;
+                    active = last.is_none_or(|c| {
+                        self.chunk_residency(c) == crate::ChunkResidency::Activated
+                    });
+                }
+                active.then(|| (page.ids.as_slice(), page.get::<T>().unwrap().as_slice()))
+            })
+    }
+
     /// Components present in the live world, independent of the simulation domains.
-    /// Whole pages owned by staged cells are skipped before touching their columns.
     /// Sparse pools can mix owners, so their rows need individual residency checks.
     pub fn query_activated<T: Component>(&self) -> impl Iterator<Item = (EntityId, &T)> {
         let dense = self
-            .matching_pages(TypeId::of::<T>())
-            .filter(|page| {
-                page.owner
-                    .is_none_or(|c| self.chunk_residency(c) == crate::ChunkResidency::Activated)
-            })
-            .flat_map(|page| page.ids.iter().copied().zip(page.get::<T>().unwrap()));
+            .query_activated_batches::<T>()
+            .flat_map(|(ids, values)| ids.iter().copied().zip(values));
         dense.chain(
             self.query_sparse::<T>()
                 .filter(|&(id, _)| self.is_entity_activated(id)),

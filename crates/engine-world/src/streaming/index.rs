@@ -69,8 +69,8 @@ impl StreamIndex {
     }
 
     pub fn update_bounds(&mut self, coord: IVec3, content_bounds: Option<[DVec3; 2]>) {
-        if let Some(cell) = self.cells.iter_mut().find(|c| c.coord == coord) {
-            cell.content_bounds = content_bounds;
+        if let Some(i) = self.find_cell(coord) {
+            self.cells[i].content_bounds = content_bounds;
         }
         if let Some([bmin, bmax]) = content_bounds {
             self.lh_grid.insert(coord, bmin, bmax);
@@ -79,12 +79,22 @@ impl StreamIndex {
         }
     }
 
+    fn find_cell(&self, coord: IVec3) -> Option<usize> {
+        // Do not reorder an active transition list while registering new cells.
+        if self.dirty {
+            self.cells.iter().position(|c| c.coord == coord)
+        } else {
+            self.cells
+                .binary_search_by_key(&(coord.z, coord.x, coord.y), |c| {
+                    (c.coord.z, c.coord.x, c.coord.y)
+                })
+                .ok()
+        }
+    }
+
     pub fn reset(&mut self, coord: IVec3) {
-        if let Some(i) = self
-            .resident
-            .iter()
-            .copied()
-            .find(|&i| self.cells[i].coord == coord)
+        if !self.resident.is_empty()
+            && let Some(i) = self.find_cell(coord)
         {
             self.set(i, ChunkResidency::Unloaded);
         }
@@ -187,7 +197,11 @@ impl StreamIndex {
                 };
                 (cfg.chunk_coord(s.position), radius(rad_m))
             }));
-        for (c, rad) in windows.into_iter().chain(extra_windows) {
+        let distinct = windows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &entry)| (!windows[..i].contains(&entry)).then_some(entry));
+        for (c, rad) in distinct.chain(extra_windows) {
             let left = c.x.saturating_sub(rad);
             let right = c.x.saturating_add(rad);
             for z in c.z.saturating_sub(rad)..=c.z.saturating_add(rad) {
@@ -202,7 +216,11 @@ impl StreamIndex {
         if !self.lh_grid.is_empty() {
             let search_r = f64::from(plan.search_radius());
             let anchors = [sources.view, sources.predicted, sources.authority];
-            for anchor in anchors.into_iter().chain(extra.iter().copied()) {
+            let distinct = anchors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &pos)| (!anchors[..i].contains(&pos)).then_some(pos));
+            for anchor in distinct.chain(extra.iter().copied()) {
                 collect_lh_candidates(
                     &self.lh_grid,
                     &self.cells,
@@ -246,7 +264,21 @@ impl StreamIndex {
         // signal into the visit so a stationary view needs no resident scan.
         self.retention_active = false;
         let r = (f64::from(plan.search_radius()) / f64::from(cfg.chunk_size_m)).ceil() as i32;
-        let width = (r as usize).saturating_mul(2).saturating_add(1);
+        // Extreme explicit radii should visit the directory once, not walk
+        // billions of empty grid rows or overflow the integer search range.
+        let largest = weighted_sources
+            .iter()
+            .filter(|s| s.radius_override_m > 0.)
+            .map(|s| {
+                ((s.radius_override_m
+                    + cfg.preload_margin_m
+                    + cfg.ring_hysteresis_m
+                    + cfg.chunk_size_m)
+                    / cfg.chunk_size_m)
+                    .ceil() as usize
+            })
+            .fold(r as usize, usize::max);
+        let width = largest.saturating_mul(2).saturating_add(1);
         let dense = self.cells.len() <= width.saturating_mul(width).saturating_mul(4).max(4096);
         if !dense {
             self.collect_candidates(plan, extra, weighted_sources, r);

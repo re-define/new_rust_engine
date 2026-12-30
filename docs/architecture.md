@@ -99,7 +99,7 @@ sequenceDiagram
 
 1. **异步物理回收（`PhysicsReceive -> PhysicsFeedback / PhysicsWriteback`）**：取回上一帧动态刚体位姿、接触冲量峰值（`StepImpulses`）与触发器事件，刷新 `QueryWorld` 动态 `Qbvh` 分区。
 2. **三态空间流式与程序化生态（`WorldStreaming`）**：
-   - `WorldPartition` 依据 `StreamView`、速度与优先级在 `Unloaded / Loaded / Activated` 间迁移；`Loaded` 可分帧构建，激活时复用已有页与实体并发送驻留通知、更新仿真掩码。
+   - `WorldPartition` 依据 `StreamView`、速度与优先级在 `Unloaded / Loaded / Activated` 间迁移；`Loaded` 可分帧构建，激活时复用已有页与实体并发送驻留通知、更新仿真掩码。分帧构建将组件写入未发布的列页，原始载荷持续占用流送预算。移动实体首次离开蓝图块后只迁移空间行，按同一归属回填并回收空块。
    - 异步区块队列受 32 项与 512 MiB 逻辑载荷预算约束，严格碰撞需求可接管在途请求与部分构建；`HiGenRuntime` 推进多尺度 `HiGenScheduler` 并将生态散布挂载为零实体的 `FastGeoPage`。
 3. **四域独立迟滞激活与 250 桶背景仿真（`AgentActivity`）**：代理句柄集中托管于只读共享的 `AgentRoster`；Physics、Animation、Mover、AI 按各自 `enter_m / exit_m` 滞回圈更新 `SystemActivity` 位掩码；远景个体由 `LodBucketScheduler` 按 250 桶数量配额与 $\pm 10\%$ 抖动周期错峰轮询，休眠代理通过空间候选或事件唤醒。
 4. **同步空间查询与并行运动学（`SceneQuery -> NpcMover`）**：构建静态（4 km 原点阈值）与动态（128 m 量化原点）分离的只读 `QueryView`（含多子步平台轨迹与高速刚体速度外推包络），在 `WorkerPool` 并行执行平台跟随（`support_delta` + 离地动量继承）、可插拔模式转换与步内 `RemainingMs` 退还、`MovementModifier`/`SimBlackboard`、4 次迭代 Sweep & Slide、自动上台阶、反作用冲量注入、四阶段翻越探测、2.0 s 轨迹预测及 `StepGraph` 根运动握手。

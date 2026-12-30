@@ -7,7 +7,7 @@ use crate::streaming::{ChunkSource, StreamQueue, StreamSources, SystemActivity};
 use anyhow::Result;
 use engine_core::{AssetId, BlockId, EntityId, EntityTags, Transform, WorldMemoryArena};
 use glam::{DVec3, IVec3, Quat, Vec3};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Arena blocks with this owner are replaced by streaming. Live actors use separate blocks.
 const AUTHORED: u32 = 1;

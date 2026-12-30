@@ -8,6 +8,8 @@ use std::sync::Weak;
 pub(super) struct Build {
     receipt: engine_jobs::io::IoReceipt,
     pub change: Transition,
+    /// Logical decoded payload stays charged until publication or cancellation.
+    pub payload_bytes: u64,
     total: CellCounts,
     count: CellCounts,
     delta: Option<Weak<crate::ChunkDelta>>,
@@ -17,7 +19,7 @@ pub(super) struct Build {
     extra: Option<WorldMemoryArena>,
     extra_blocks: Vec<BlockId>,
     ids: Vec<(EntityId, u32, u8)>,
-    components: crate::ecs::Components,
+    components: crate::ecs::StagedColumns,
     foliage: u32,
     fast_geo: Option<std::sync::Arc<crate::FastGeoPage>>,
 }
@@ -34,6 +36,7 @@ impl Build {
         change: Transition,
         mut rows: CellRows,
         count: CellCounts,
+        payload_bytes: u64,
         receipt: engine_jobs::io::IoReceipt,
     ) -> Result<Self> {
         let fast_geo = rows.fast_geo.take();
@@ -54,6 +57,7 @@ impl Build {
         let total = rows.counts();
         Ok(Self {
             receipt,
+            payload_bytes,
             change,
             total,
             count,
@@ -84,11 +88,8 @@ impl Build {
     pub fn cancel(self, w: &mut World) {
         self.receipt
             .finish("CellDiscard", w.partition.stream_queue.frame);
+        self.components.cancel(&mut w.components);
         for (id, _, _) in self.ids {
-            let loc = &mut w.registry.locations[id.index as usize];
-            loc.table = 0;
-            loc.page = 0;
-            loc.table_row = 0;
             w.registry.cancel_reserved(id);
         }
         w.spatial.arena.free_blocks(&self.blocks);
@@ -130,12 +131,8 @@ impl Build {
             };
             block_soa::push_row(bytes, World::make_row(id, &desc, origin)).expect("reserved row");
             self.ids.push((id, slot.1 as u32, slot.0 as u8));
-            let loc = &mut w.registry.locations[id.index as usize];
-            loc.set_authored(true);
-            loc.set_chunk_coord(self.change.coord);
-            loc.set_activity(SystemActivity::NONE);
             self.components
-                .spawn_columns(&mut w.registry, id, &mut desc);
+                .push(&mut w.components, self.change.coord, id, &mut desc);
             self.foliage += u32::from(is_foliage_entity(desc.tags));
             stats.committed_entities += 1;
             stats.staged_entities += 1;
@@ -186,8 +183,7 @@ impl Build {
             .unwrap()
             .blocks
             .extend(self.blocks);
-        w.components
-            .publish_columns(self.components, &mut w.registry);
+        self.components.publish(&mut w.components, &mut w.registry);
         if desired == ChunkResidency::Activated {
             w.notify_residency(coord, true);
         }

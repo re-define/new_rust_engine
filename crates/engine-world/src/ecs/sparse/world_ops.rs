@@ -34,8 +34,15 @@ impl SparseStorage {
     ) -> (bool, Option<T>) {
         let (is_new, prev) = self.ensure_set::<T>().insert_at_tick(id, value, tick);
         if is_new {
-            let slot = self.attached_counts.entry_mut(id.index as usize, 0);
-            *slot = slot.saturating_add(1);
+            let idx = id.index as usize;
+            let count = self.attached_counts.get_or(idx, 0);
+            self.attached_counts.set(
+                idx,
+                count
+                    .checked_add(1)
+                    .expect("sparse attachment count overflow"),
+                0,
+            );
         }
         (is_new, prev)
     }
@@ -47,9 +54,10 @@ impl SparseStorage {
             .as_any_mut()
             .downcast_mut::<SparseSet<T>>()?;
         let removed = set.remove(id)?;
-        if let Some(slot) = self.attached_counts.get_mut(id.index as usize) {
-            *slot = slot.saturating_sub(1);
-        }
+        let idx = id.index as usize;
+        let count = self.attached_counts.get_or(idx, 0);
+        debug_assert!(count > 0);
+        self.attached_counts.set(idx, count.saturating_sub(1), 0);
         Some(removed)
     }
 
@@ -127,27 +135,24 @@ impl SparseStorage {
             .take(self.attached_counts.get_or(id.index as usize, 0) as usize)
     }
 
-    /// Remove all sparse components belonging to `id` and return removed `TypeId`s.
-    /// O(1) fast-path when `id` has none.
-    pub(crate) fn clear_entity(&mut self, id: EntityId) -> Vec<TypeId> {
-        let mut remaining = self
-            .attached_counts
-            .get_mut(id.index as usize)
-            .map_or(0, std::mem::take);
+    /// Stream removals into the journal without allocating a vector for each despawn.
+    pub(crate) fn clear_entity(&mut self, id: EntityId, mut removed: impl FnMut(TypeId)) {
+        let idx = id.index as usize;
+        let mut remaining = self.attached_counts.get_or(idx, 0);
         if remaining == 0 {
-            return Vec::new();
+            return;
         }
-        let mut removed = Vec::with_capacity(remaining as usize);
+        self.attached_counts.set(idx, 0, 0);
         for (&ty, set) in &mut self.sets {
             if set.remove_erased(id) {
-                removed.push(ty);
-                remaining = remaining.saturating_sub(1);
+                removed(ty);
+                remaining -= 1;
                 if remaining == 0 {
-                    break;
+                    return;
                 }
             }
         }
-        removed
+        debug_assert_eq!(remaining, 0);
     }
 
     pub(crate) fn total_entries(&self) -> usize {

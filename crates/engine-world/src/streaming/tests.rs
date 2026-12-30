@@ -218,6 +218,10 @@ fn strict_stream_reuses_partial_build_and_propagates_bad_payloads() -> Result<()
         let s = world.stream_frame(near)?;
         assert!(s.committed_entities <= 2 && s.total_entities == 0);
         if s.pending_builds == 1 {
+            assert_eq!(
+                s.ready_bytes, info.decoded_bytes,
+                "a staged cell still owns its payload"
+            );
             break;
         }
         assert!(std::time::Instant::now() < deadline);

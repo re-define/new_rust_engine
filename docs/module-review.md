@@ -72,6 +72,8 @@
 
 ## ECS 与流送收益判断方法
 
+跨区时用[迁移基准](../crates/engine-world/examples/migration_bench.rs)将变换写入与迁移屏障拆开测。检查代次、位置、组件行址和屏障后的占用块峰值。流送预算以载荷计，内存还需分别看页目录、缓存和稀疏叶。
+
 1. **查询微基准**：用[分区基准](../crates/engine-world/examples/partition_bench.rs)校验按页过滤与逐行过滤返回相同实体 ID 及顺序，再比较 `page_us` 与 `row_us` 中位数（稀疏组件仍逐行判定，FastGeo 不计入 ECS 行）。复现命令与参考数据见[真机验证](validation.md)。
 2. **发布与等待拆解**：分开排查 `pending_read_bytes`、`ready_bytes`、`pending_builds`、`deferred_transitions` 与 `blocking_flushes`——在途读取积压查 I/O 与解码，就绪字节积压查提交预算、钩子与大区块发布。
 3. **整帧对照**：在相同路线、帧数、硬件与预热缓存下交替跑基线与修改版，联合对照墙钟吞吐、GT/RT 耗时、GPU 时间戳、显存峰值与长帧分位数；若仅查询变快而整帧无变化，转向排查渲染、物理或同步等待。

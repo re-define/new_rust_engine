@@ -70,3 +70,42 @@ fn wide_pages_share_one_directory_and_preserve_columns_across_transitions() -> a
     assert_eq!(world.query_changed::<Field<0>>(since).count(), 0);
     Ok(())
 }
+
+#[test]
+fn peak_cell_does_not_leave_a_directory_of_empty_pages() -> anyhow::Result<()> {
+    let mut world = World::new(Default::default(), 8)?;
+    let coord = IVec3::ZERO;
+    let mobile = world.spawn(EntitySpawnDesc {
+        tags: EntityTags::PERSISTENT,
+        mesh: engine_core::AssetId(11),
+        ..Default::default()
+    })?;
+    let stable = world.location(mobile).unwrap().archetype_row();
+    world.register_chunk_blueprint(crate::ChunkBlueprint {
+        coord,
+        detail_entities: vec![
+            EntitySpawnDesc {
+                mesh: engine_core::AssetId(11),
+                ..Default::default()
+            };
+            5000
+        ],
+        ..Default::default()
+    });
+    world.update_streaming(DVec3::ZERO)?;
+    let old = world
+        .query::<MeshComponent>()
+        .find(|(id, _)| *id != mobile)
+        .unwrap()
+        .0;
+    let table = world.location(old).unwrap().archetype_row().unwrap().0 as usize;
+    assert!(world.components.tables[table].pages.len() > 32);
+    world.unload_chunk(coord);
+    assert!(world.components.tables[table].pages.len() <= 8);
+    assert!(!world.is_alive(old));
+    world.update_streaming(DVec3::ZERO)?;
+    assert_eq!(world.query_activated::<MeshComponent>().count(), 5001);
+    assert_eq!(world.location(mobile).unwrap().archetype_row(), stable);
+    assert!(world.component::<MeshComponent>(old).is_none());
+    Ok(())
+}

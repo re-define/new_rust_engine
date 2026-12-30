@@ -73,15 +73,6 @@ pub struct ShadowComponent {
     pub cast: bool,
 }
 pub use engine_assets::{ClusterGeometryComponent, GeometryMode};
-impl Table {
-    fn init<T: Component>(&mut self, row: usize, v: T, tick: u64) {
-        self.cols
-            .get_mut(TypeId::of::<T>())
-            .unwrap()
-            .put(row, v, tick);
-    }
-}
-
 // Serialized rows populate these columns directly, including invisible staged tables.
 // The same descriptor guards storage policy selection before the first spawn.
 pub(super) fn spawn_columns_for(key: usize) -> impl Iterator<Item = ColumnSpec> {
@@ -105,87 +96,179 @@ pub(super) fn spawn_columns_for(key: usize) -> impl Iterator<Item = ColumnSpec> 
         .filter_map(move |&(mask, column)| (key & mask != 0).then(column))
 }
 
-impl Components {
-    /// Cache the union signature. Publishing a row never creates intermediate
-    /// archetypes and a staged layer uses its own invisible component pages.
-    pub(crate) fn spawn_columns(
+/// One key per serialized signature. Slot zero means no component columns.
+fn spawn_key(d: &EntitySpawnDesc) -> usize {
+    let assembly = d.assembly.is_valid();
+    let mesh = d.mesh.is_valid() && !assembly;
+    let draw = mesh || assembly;
+    let material = draw || d.material.is_valid() || d.tint != [1.; 4];
+    let skeleton = d.skeleton.is_valid();
+    let proxy = d.physics_proxy.is_valid();
+    let light = d.light.is_some();
+    let named = !d.name.is_empty();
+    usize::from(mesh)
+        | usize::from(assembly) << 1
+        | usize::from(material) << 2
+        | usize::from(skeleton) << 3
+        | usize::from(proxy) << 4
+        | usize::from(light) << 5
+        | usize::from(named) << 6
+}
+
+impl Table {
+    fn init<const STAGED: bool, T: Component>(&mut self, row: usize, value: T, tick: u64) {
+        let col = self.cols.get_mut(TypeId::of::<T>()).unwrap();
+        if STAGED {
+            let values = super::archetype::values_mut::<T>(&mut *col.data);
+            debug_assert_eq!(values.len(), row);
+            values.push(value);
+        } else {
+            col.put(row, value, tick);
+        }
+    }
+
+    fn populate<const STAGED: bool>(
         &mut self,
-        registry: &mut EntityRegistry,
+        key: usize,
+        row: usize,
         id: EntityId,
         d: &mut EntitySpawnDesc,
+        tick: u64,
     ) {
-        let assembly = d.assembly.is_valid();
-        let mesh = d.mesh.is_valid() && !assembly;
+        let mesh = key & 1 != 0;
+        let assembly = key & 2 != 0;
         let draw = mesh || assembly;
-        let material = draw || d.material.is_valid() || d.tint != [1.; 4];
-        let skeleton = d.skeleton.is_valid();
-        let proxy = d.physics_proxy.is_valid();
-        let light = d.light.is_some();
-        let named = !d.name.is_empty();
-        let key = usize::from(mesh)
-            | usize::from(assembly) << 1
-            | usize::from(material) << 2
-            | usize::from(skeleton) << 3
-            | usize::from(proxy) << 4
-            | usize::from(light) << 5
-            | usize::from(named) << 6;
-        if key == 0 {
-            return;
-        }
-        let mut to = self.spawn_tables[key];
-        if to == 0 {
-            let columns: Vec<_> = spawn_columns_for(key).collect();
-            to = self.target(0, &columns, None);
-            self.spawn_tables[key] = to;
-        }
-        let tick = self.changes.advance();
-        let (page, row) = self.relocate(registry, id, to);
-        let t = &mut self.tables[to].pages[page];
+        let material = key & 4 != 0;
+        let skeleton = key & 8 != 0;
+        let proxy = key & 16 != 0;
+        let named = key & 64 != 0;
         if mesh {
-            t.init(row, MeshComponent(d.mesh), tick);
+            self.init::<STAGED, _>(row, MeshComponent(d.mesh), tick);
         }
         if assembly {
-            t.init(row, AssemblyComponent(d.assembly), tick);
+            self.init::<STAGED, _>(row, AssemblyComponent(d.assembly), tick);
         }
         if draw {
-            t.init(
+            self.init::<STAGED, _>(
                 row,
                 VisibilityComponent(d.tags.contains(EntityTags::VISIBLE)),
                 tick,
             );
-            t.init(
+            self.init::<STAGED, _>(
                 row,
                 ShadowComponent {
                     cast: d.tags.contains(EntityTags::CAST_SHADOW),
                 },
                 tick,
             );
-            t.init(row, ClusterGeometryComponent::from_tags(d.tags), tick);
+            self.init::<STAGED, _>(row, ClusterGeometryComponent::from_tags(d.tags), tick);
         }
         if material {
-            t.init(row, MaterialComponent(d.material), tick);
-            t.init(row, TintComponent(d.tint), tick);
+            self.init::<STAGED, _>(row, MaterialComponent(d.material), tick);
+            self.init::<STAGED, _>(row, TintComponent(d.tint), tick);
         }
         if skeleton {
-            t.init(row, SkeletonComponent(d.skeleton), tick);
-            t.init(row, SkinComponent { pose_source: id }, tick);
+            self.init::<STAGED, _>(row, SkeletonComponent(d.skeleton), tick);
+            self.init::<STAGED, _>(row, SkinComponent { pose_source: id }, tick);
         }
         if proxy {
-            t.init(row, PhysicsProxyComponent(d.physics_proxy), tick);
+            self.init::<STAGED, _>(row, PhysicsProxyComponent(d.physics_proxy), tick);
         }
         if named {
-            t.init(row, NameComponent(std::mem::take(&mut d.name)), tick);
+            self.init::<STAGED, _>(row, NameComponent(std::mem::take(&mut d.name)), tick);
         }
         if let Some(light) = d.light {
-            t.init(row, light, tick);
+            self.init::<STAGED, _>(row, light, tick);
         }
     }
-    pub(crate) fn publish_columns(&mut self, source: Components, registry: &mut EntityRegistry) {
+}
+
+impl Components {
+    fn spawn_table(&mut self, key: usize) -> usize {
+        let mut to = self.spawn_tables[key];
+        if to == 0 {
+            let columns: Vec<_> = spawn_columns_for(key).collect();
+            to = self.target(0, &columns, None);
+            self.spawn_tables[key] = to;
+        }
+        to
+    }
+
+    pub(crate) fn spawn_columns(
+        &mut self,
+        registry: &mut EntityRegistry,
+        id: EntityId,
+        d: &mut EntitySpawnDesc,
+    ) {
+        let key = spawn_key(d);
+        if key == 0 {
+            return;
+        }
+        let to = self.spawn_table(key);
         let tick = self.changes.advance();
-        for archetype in source.tables.into_iter().skip(1) {
-            let to = self.target(0, &archetype.layout, None);
-            for page in archetype.pages.into_iter().filter(|p| !p.ids.is_empty()) {
-                self.tables[to].publish(page, to, registry, tick);
+        let (page, row) = self.relocate(registry, id, to);
+        self.tables[to].pages[page].populate::<false>(key, row, id, d, tick);
+    }
+}
+
+/// A single unpublished cell. Only the signature directory is shared with
+/// the world. No temporary registry, tick journal, or cell hash per row.
+pub(crate) struct StagedColumns {
+    groups: Vec<(usize, Vec<Table>)>,
+    by_key: [u8; 128],
+}
+impl Default for StagedColumns {
+    fn default() -> Self {
+        Self {
+            groups: Vec::new(),
+            by_key: [u8::MAX; 128],
+        }
+    }
+}
+impl StagedColumns {
+    pub(crate) fn push(
+        &mut self,
+        c: &mut Components,
+        coord: glam::IVec3,
+        id: EntityId,
+        d: &mut EntitySpawnDesc,
+    ) {
+        let key = spawn_key(d);
+        if key == 0 {
+            return;
+        }
+        let group = &mut self.by_key[key];
+        if *group == u8::MAX {
+            *group = self.groups.len() as u8;
+            self.groups.push((c.spawn_table(key), Vec::new()));
+        }
+        let (index, pages) = &mut self.groups[*group as usize];
+        let arch = &mut c.tables[*index];
+        if pages
+            .last()
+            .is_none_or(|p| p.ids.len() == arch.page_capacity())
+        {
+            pages.push(arch.staging_page(coord, !pages.is_empty()));
+        }
+        let page = pages.last_mut().unwrap();
+        let row = page.ids.len();
+        page.ids.push(id);
+        page.populate::<true>(key, row, id, d, 0);
+    }
+
+    pub(crate) fn cancel(self, c: &mut Components) {
+        for (index, pages) in self.groups {
+            for page in pages {
+                c.tables[index].cache_empty(page);
+            }
+        }
+    }
+
+    pub(crate) fn publish(self, c: &mut Components, registry: &mut EntityRegistry) {
+        let tick = c.changes.advance();
+        for (index, pages) in self.groups {
+            for page in pages {
+                c.tables[index].publish(page, index, registry, tick);
             }
         }
     }

@@ -20,7 +20,12 @@ const SPARSE_PAGE_MASK: usize = SPARSE_PAGE_SIZE - 1;
 /// Two-level paged slot array (`256` entries per lazily allocated leaf page).
 /// Prevents sparse high `EntityId::index` values from allocating megabytes of empty holes.
 struct PagedSlots<T> {
-    pages: Vec<Option<Box<[T; SPARSE_PAGE_SIZE]>>>,
+    pages: Vec<Option<Box<Leaf<T>>>>,
+}
+
+struct Leaf<T> {
+    slots: [T; SPARSE_PAGE_SIZE],
+    occupied: u16,
 }
 
 impl<T> Default for PagedSlots<T> {
@@ -29,32 +34,53 @@ impl<T> Default for PagedSlots<T> {
     }
 }
 
-impl<T: Copy> PagedSlots<T> {
+impl<T: Copy + Eq> PagedSlots<T> {
     #[inline]
     fn get_or(&self, idx: usize, default: T) -> T {
         let page_idx = idx >> SPARSE_PAGE_SHIFT;
         let Some(Some(page)) = self.pages.get(page_idx) else {
             return default;
         };
-        page[idx & SPARSE_PAGE_MASK]
+        page.slots[idx & SPARSE_PAGE_MASK]
     }
 
-    #[inline]
-    fn get_mut(&mut self, idx: usize) -> Option<&mut T> {
-        let page_idx = idx >> SPARSE_PAGE_SHIFT;
-        let page = self.pages.get_mut(page_idx)?.as_mut()?;
-        Some(&mut page[idx & SPARSE_PAGE_MASK])
-    }
-
-    #[inline]
-    fn entry_mut(&mut self, idx: usize, default: T) -> &mut T {
-        let page_idx = idx >> SPARSE_PAGE_SHIFT;
-        if page_idx >= self.pages.len() {
-            self.pages.resize_with(page_idx + 1, || None);
+    // Keep occupancy with the allocation. Removing a cell's final index frees
+    // its leaf even if unrelated entities keep this component type alive.
+    fn set(&mut self, idx: usize, value: T, empty: T) {
+        let i = idx >> SPARSE_PAGE_SHIFT;
+        if self.pages.len() <= i {
+            if value == empty {
+                return;
+            }
+            self.pages.resize_with(i + 1, || None);
         }
-        let page =
-            self.pages[page_idx].get_or_insert_with(|| Box::new([default; SPARSE_PAGE_SIZE]));
-        &mut page[idx & SPARSE_PAGE_MASK]
+        if value == empty && self.pages[i].is_none() {
+            return;
+        }
+        let leaf = self.pages[i].get_or_insert_with(|| {
+            Box::new(Leaf {
+                slots: [empty; SPARSE_PAGE_SIZE],
+                occupied: 0,
+            })
+        });
+        let previous = std::mem::replace(&mut leaf.slots[idx & SPARSE_PAGE_MASK], value);
+        match (previous == empty, value == empty) {
+            (true, false) => leaf.occupied += 1,
+            (false, true) => {
+                leaf.occupied -= 1;
+                if leaf.occupied == 0 {
+                    self.pages[i] = None;
+                    while self.pages.last().is_some_and(Option::is_none) {
+                        self.pages.pop();
+                    }
+                    // Hysteresis avoids reallocating the directory on every boundary.
+                    if self.pages.capacity() > self.pages.len().saturating_mul(4).max(64) {
+                        self.pages.shrink_to(self.pages.len().max(16));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     #[inline]
@@ -179,7 +205,7 @@ impl<T: Component> SparseSet<T> {
             return (true, None);
         }
         let dense = self.ids.len();
-        *self.sparse.entry_mut(idx, EMPTY_SLOT) = dense as u32;
+        self.sparse.set(idx, dense as u32, EMPTY_SLOT);
         self.ids.push(id);
         self.values.push(value);
         self.ticks.push(ComponentTicks {
@@ -193,14 +219,13 @@ impl<T: Component> SparseSet<T> {
     pub fn remove(&mut self, id: EntityId) -> Option<T> {
         let dense = self.dense_index(id)?;
         let idx = id.index as usize;
-        if let Some(slot) = self.sparse.get_mut(idx) {
-            *slot = EMPTY_SLOT;
-        }
+        self.sparse.set(idx, EMPTY_SLOT, EMPTY_SLOT);
         self.ids.swap_remove(dense);
         let removed = self.values.swap_remove(dense);
         self.ticks.swap_remove(dense);
         if let Some(&moved) = self.ids.get(dense) {
-            *self.sparse.entry_mut(moved.index as usize, EMPTY_SLOT) = dense as u32;
+            self.sparse
+                .set(moved.index as usize, dense as u32, EMPTY_SLOT);
         }
         Some(removed)
     }
@@ -348,5 +373,9 @@ mod tests {
         assert_eq!(set.remove(hi), Some(42));
         assert_eq!(set.get(hi), None);
         assert_eq!(set.get(lo), Some(&7));
+        assert_eq!(set.allocated_sparse_pages(), 1);
+        assert_eq!(set.remove(lo), Some(7));
+        assert_eq!(set.allocated_sparse_pages(), 0);
+        assert!(set.sparse.pages.is_empty());
     }
 }
