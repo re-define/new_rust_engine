@@ -74,16 +74,16 @@ pub struct UafModule {
     variables: ModuleVariableLayout,
 }
 
-impl UafModule {
+impl UafModuleSpec {
     /// Standard UE6-aligned character animation module:
     /// - `ExecuteBindings_GT` (game-thread proxy/input binding snapshot)
-    /// - `Initialize` + `ExecuteBindings_WT` (bound to first user event)
+    /// - `ExecuteBindings_WT` + `Initialize` (bound to first user event)
     /// - `PrePhysics` (`After("CharacterQueries")`, `Before("PhysicsSimulation")`):
     ///   graph Update/Evaluate + bone kinematic/motor targets
     /// - `PostPhysics` (`After("PhysicsWriteback")`, `Before("BoneSockets")`):
     ///   physical pose blending, `Published` history update, and `EndTick`
     pub fn default_character() -> Self {
-        Self::compile(UafModuleSpec {
+        Self {
             name: "DefaultCharacterUAF".into(),
             has_initialize: true,
             has_gt_bindings: true,
@@ -132,8 +132,14 @@ impl UafModule {
                 ),
             ],
             variables: BTreeMap::new(),
-        })
-        .expect("default character UAF module is valid")
+        }
+    }
+}
+
+impl UafModule {
+    pub fn default_character() -> Self {
+        Self::compile(UafModuleSpec::default_character())
+            .expect("default character UAF module is valid")
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
@@ -146,7 +152,7 @@ impl UafModule {
     /// 2. Sorts task events by `(ScriptEventPhase, TickGroup, sort_order, declaration_index)`
     ///    while honoring intra-module `ModuleEvent` dependencies via topological sort;
     /// 3. Links the linear prerequisite chain (`prev_task`) and marks `first_user_event`
-    ///    (which runs `Initialize` and `ExecuteBindings_WT`) and `last_user_event` (which runs `EndTick`).
+    ///    (which runs `ExecuteBindings_WT` before `Initialize`) and `last_user_event` (which runs `EndTick`).
     pub fn compile(spec: UafModuleSpec) -> Result<Self> {
         static NEXT_MODULE_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed);
@@ -311,6 +317,14 @@ fn linearize_events(
                 EventDependencyOrdering::Before => (other_idx, ev_idx),
                 EventDependencyOrdering::After => (ev_idx, other_idx),
             };
+            let from = &raw_events[earlier].0;
+            let to = &raw_events[later].0;
+            ensure!(
+                (from.tick_group(), from.phase()) <= (to.tick_group(), to.phase()),
+                "module '{module_name}' dependency '{}' -> '{}' reverses a tick group or binding phase",
+                from.name(),
+                to.name()
+            );
             if !adj[earlier].contains(&later) {
                 adj[earlier].push(later);
                 indegree[later] += 1;

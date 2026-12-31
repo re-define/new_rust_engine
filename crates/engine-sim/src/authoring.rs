@@ -19,7 +19,9 @@ pub use engine_mover::{
 pub use engine_physics::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, QueryWorld};
 pub use engine_procgen::{BiomeEvaluationOptions, BiomeLayerRule, HiGenConfig, HiGenTier};
 pub use engine_uaf::{
-    EvaluationGraph, GraphDrive, MotionBank, MotionPose, TraitStack, UafInstance,
+    EvaluationGraph, GraphDrive, ModuleEventKind, ModuleInitMethod, MotionBank, MotionPose,
+    TraitStack, UafInstance, UafModule, UafModuleInstance, UafModuleSpec, VariableHandle,
+    VariableScope, VariableSpec, VariableValue,
 };
 pub use engine_vfx::{
     ColorCurve4, EmitterSpawn, ForceModules, InitialVelocity, LightRendererSpec, ShapeLocation,

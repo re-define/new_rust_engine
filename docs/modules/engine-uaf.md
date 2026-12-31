@@ -52,7 +52,7 @@
 `engine-uaf` 采用 Unreal Animation Framework（AnimNext）架构，将角色动画解耦为五大正交子系统：
 
 1. **骨架无关抽象骨骼层**　通过 128 位语义 GUID（`LabelGuid` / `SetGuid`）、5 种位移重定向模式（`TranslationRetargetMode`）、多 LOD 扁平烘焙 `AttributeSchema`、拓扑继承 `AbstractBlendMask` 与网格旋转空间 `BoneSpace`，使同一套动作库与求值图可跨异构骨架运行。
-2. **模块事件与三缓冲变量编排**　编译期注入 `ExecuteBindings_GT` / `ExecuteBindings_WT` / `Initialize` / `EndTick`，通过优先级 Kahn 算法线性化模块内事件并由 `schedule_module_waves` 生成跨实例并行波次；依托 `ModuleVariableContainer` 三缓冲隔离主线程输入、Worker 工作区与已发布输出。
+2. **模块事件与变量发布**　[模块定义](../../crates/engine-uaf/src/module/definition.rs)维护事件顺序，跨实例依赖由 `schedule_module_waves` 分波次。`ExecuteBindings_GT` 冻结已暂存的输入，`ExecuteBindings_WT` 写入工作区，初始化事件据此运行。冻结后新写的输入留到下一轮。`EndTick` 才发布输出并递增版本。[仿真接入](engine-sim.md)说明事件相对物理和姿态发布的位置。
 3. **姿态搜索与多列选择表**　动作库（`MotionBank`）以小端 4 字节块解码浮点数据、按 XYZW 四元组归一化旋转并平铺存储于单分配 `pose_rotations: Box<[Quat]>`；支持 Welford 共享方差 Z-Score 归一化、`PcaKdTreeIndex`（$K \le 8$）、`VpTreeIndex`、`ContinuingPoseBiasCurve`，以及在 `PoseSearch` 之前基于层级 `GameplayTag`、速度区间、夹角扇区与权重的泛型 `ChooserTable<T>`。
 4. **Update / Evaluate 分离的求值图与虚拟机**　支持子图宏展开、层级 `StateTree` / `StateMachine`、多列 `Chooser`、`ProxyTable`、有界 `BlendStack`（默认 `MAX_BLEND_STACK_LAYERS = 4`，溢出自动折叠进指数 `DeadBlend` 残差）、运行时命名 `InjectionSite`（`op: "injection_site"`）、Leader-Follower 标记相位同步组与写时复制 `PoseValues`；`Update` 锁定相关性边快照 `Walk`，`Evaluate` 在 `WorkerPool` 的 `thread_local!` 栈式 `EvaluationVm` 中无锁并行求值。
 5. **过渡混合、运动扭曲、全身 IK 与人群 LOD**　集成三次 Hermite 惯性化、指数 `DeadBlend`、`SkewWarp`、`OffsetRootBone` / `Steering` / `StrafeWarping`、双人对称对齐 `solve_two_actor_interaction_alignment`、8 次迭代躯干松弛 + 解析双骨 `FullBodyRig` + LWC `DVec3` 脚部锁定，以及黄金比例错峰节流器 `PoseCadence` 与远景祖先闭包关节裁剪 `JointPlan`（`UafActivationConfig` 默认激活 `128/144 m`、降频 `64 m`）。

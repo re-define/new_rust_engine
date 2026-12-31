@@ -115,6 +115,15 @@ impl Game {
         );
         assert!(frame.stream.committed_entities <= world.config().max_spawns_per_frame as u32);
         let state = Skyway::inspect(world);
+        let animation = &state["animation"];
+        // A restart into a cold cell retains the visible player but suspends
+        // animation until the destination is available.
+        if frame.time.input.dt() > 0. && state["active"] == true && state["waiting"] == false {
+            assert_eq!(animation["published_frame"], frame.time.frame_id, "{state}");
+            assert!(animation["module_ticks"].as_u64().is_some_and(|n| n > 0));
+        } else if paused {
+            assert_ne!(animation["published_frame"], frame.time.frame_id, "{state}");
+        }
         if frame.time.resets_history() || state["paused"] == true {
             check_runner_publication(world, &frame.snapshot, &state);
         }

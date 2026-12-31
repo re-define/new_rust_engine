@@ -48,6 +48,9 @@ function Test-RunnerMotion($Frames) {
         $left = $right = 0
         foreach ($tick in $window[0]..$window[1]) {
             $pose = $Frames[$tick-1].game.animation
+            $previousPose = $Frames[$tick-2].game.animation
+            Assert-Condition ($pose.module_ticks -gt 0 -and $pose.module_ticks -eq ($previousPose.module_ticks + 1) -and
+                $pose.published_frame -eq ($previousPose.published_frame + 1)) "Animation module did not publish exactly once at $tick"
             Assert-Condition ($pose.state -eq 'run' -and $pose.base_clip -eq 'run_01') "Missing run at $tick"
             if ($pose.feet_dz_m -gt 0.35 -and $pose.hands_dz_m -lt -0.2) { $left++ }
             if ($pose.feet_dz_m -lt -0.35 -and $pose.hands_dz_m -gt 0.2) { $right++ }

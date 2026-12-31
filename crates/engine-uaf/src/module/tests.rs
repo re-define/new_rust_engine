@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 #[test]
-fn default_character_module_linearizes_gt_bindings_init_wt_pre_and_post_physics() {
+fn default_character_module_applies_worker_bindings_before_initialization() {
     let module = Arc::new(UafModule::default_character());
     let names: Vec<&str> = module.events().iter().map(|e| e.kind.name()).collect();
     assert_eq!(names, ["ExecuteBindings_GT", "PrePhysics", "PostPhysics"]);
@@ -34,8 +34,8 @@ fn default_character_module_linearizes_gt_bindings_init_wt_pre_and_post_physics(
             .collect::<Vec<_>>(),
         [
             "ExecuteBindings_GT",
-            "Initialize",
             "ExecuteBindings_WT",
+            "Initialize",
             "PrePhysics"
         ]
     );
@@ -134,21 +134,35 @@ fn module_tasks_trait_event_lifetimes_actions_and_published_outputs() {
     let wt_c = wt_action.clone();
     let gt_c = gt_action.clone();
     let o3 = order.clone();
-    inst.run_tick_group(TickGroup::PrePhysics, 1.0 / 60.0, |name, ctx| {
-        if name == "PrePhysics" {
-            o3.lock().unwrap().push("event");
-            assert_eq!(ctx.get_var(speed), Some(&VariableValue::Float(4.5)));
-            ctx.set_var(planted, VariableValue::Bool(true)).unwrap();
-            let wt = wt_c.clone();
-            ctx.queue_action(ModuleActionEvent::any_thread("wt", move || {
-                wt.fetch_add(1, Ordering::Relaxed);
-            }));
-            let gt = gt_c.clone();
-            ctx.queue_action(ModuleActionEvent::game_thread("gt", move || {
-                gt.fetch_add(1, Ordering::Relaxed);
-            }));
-        }
-    });
+    // A later gameplay write must not replace this frame's captured input.
+    inst.run_tick_group_phase(
+        TickGroup::PrePhysics,
+        ScriptEventPhase::PreExecute,
+        1.0 / 60.0,
+        |_, _| {},
+    );
+    inst.set_input_variable(speed, VariableValue::Float(7.))
+        .unwrap();
+    inst.run_tick_group_phase(
+        TickGroup::PrePhysics,
+        ScriptEventPhase::Execute,
+        1.0 / 60.0,
+        |name, ctx| {
+            if name == "PrePhysics" {
+                o3.lock().unwrap().push("event");
+                assert_eq!(ctx.get_var(speed), Some(&VariableValue::Float(4.5)));
+                ctx.set_var(planted, VariableValue::Bool(true)).unwrap();
+                let wt = wt_c.clone();
+                ctx.queue_action(ModuleActionEvent::any_thread("wt", move || {
+                    wt.fetch_add(1, Ordering::Relaxed);
+                }));
+                let gt = gt_c.clone();
+                ctx.queue_action(ModuleActionEvent::game_thread("gt", move || {
+                    gt.fetch_add(1, Ordering::Relaxed);
+                }));
+            }
+        },
+    );
 
     assert_eq!(*order.lock().unwrap(), ["before", "event", "after"]);
     // Thread-safe action ran immediately in EndTick; game-thread action stayed deferred.
@@ -173,8 +187,9 @@ fn module_tasks_trait_event_lifetimes_actions_and_published_outputs() {
         .collect();
     assert_eq!(remaining, ["two_ticks", "sticky"]);
 
-    // Second tick expires two_ticks, leaving only sticky.
+    // Second tick applies the newer input and expires two_ticks.
     inst.run_tick_group(TickGroup::PrePhysics, 1.0 / 60.0, |_, _| {});
+    assert_eq!(inst.variables().get(speed), Some(&VariableValue::Float(7.)));
     let remaining: Vec<&str> = inst
         .input_events()
         .iter()
@@ -282,4 +297,40 @@ fn cross_module_waves_order_prerequisites_and_detect_cycles() {
         )
         .unwrap();
     assert!(schedule_module_waves(&[&a_cycle, &b], TickGroup::PrePhysics).is_err());
+}
+
+#[test]
+fn waves_reject_duplicate_owners_missing_live_events_and_reverse_boundaries() -> anyhow::Result<()>
+{
+    let base = Arc::new(UafModule::default_character());
+    let a = UafModuleInstance::new(
+        EntityId::new(0, 3),
+        base.clone(),
+        ModuleInitMethod::InitializeAndRun,
+    );
+    let mut b = UafModuleInstance::new(
+        EntityId::new(1, 1),
+        base,
+        ModuleInitMethod::InitializeAndRun,
+    );
+    assert!(schedule_module_waves(&[&a, &a], TickGroup::PrePhysics).is_err());
+    for bad in ["Renamed", "PostPhysics"] {
+        b.initialize();
+        b.add_system_dependency(
+            "PrePhysics",
+            a.entity(),
+            bad,
+            SystemDependency::Prerequisite,
+        )?;
+        // A sleeping or unloaded prerequisite is weak. A live one must bind exactly.
+        schedule_module_waves(&[&b], TickGroup::PrePhysics)?;
+        let error = schedule_module_waves(&[&b, &a], TickGroup::PrePhysics).unwrap_err();
+        assert!(error.to_string().contains(bad), "{error}");
+    }
+    let invalid = UafModule::from_json(br#"{
+        "events":[{"name":"Read","tick_group":"pre_physics"},{"name":"Write","tick_group":"post_physics"}],
+        "dependencies":[{"event_name":"Read","ordering":"before","target":{"kind":"module_event","event":"Write"}}]
+    }"#);
+    assert!(invalid.unwrap_err().to_string().contains("Write"));
+    Ok(())
 }

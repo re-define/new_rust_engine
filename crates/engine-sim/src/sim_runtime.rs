@@ -6,6 +6,8 @@
 mod animation;
 pub use animation::PosePublicationStats;
 mod frame;
+mod modules;
+pub use modules::{AnimationModule, AnimationModuleFrame};
 mod movement;
 mod physics;
 #[cfg(test)]
@@ -144,6 +146,7 @@ pub struct SimRuntime {
     pub world_graph: WorldSystemGraph,
     contact_scratch: HashMap<EntityId, engine_physics::StepImpulses>,
     animation: AnimationScratch,
+    modules: modules::ModuleDispatch,
     pub locomotion_sets: HashMap<AssetId, (Arc<MotionBank>, TraitStack)>,
     /// Actual graph evaluations across simulation and presentation this frame.
     pub evaluated_poses: usize,
@@ -234,6 +237,7 @@ impl SimRuntime {
             contact_scratch: Default::default(),
             systems: Schedule::default(),
             animation: AnimationScratch::default(),
+            modules: modules::ModuleDispatch::default(),
             locomotion_sets: HashMap::new(),
             evaluated_poses: 0,
             uaf_stack: TraitStack::default(),

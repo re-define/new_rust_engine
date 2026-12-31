@@ -27,6 +27,18 @@
 
 [骨骼调色板](../../crates/engine-sim/src/sim_runtime/animation/publication.rs)只复用最近两次同布局提交的缓冲。远处跟随者共享领队姿态时，其独立槽没有写入。跟随者进入休眠后，首次恢复独立槽还需保留一次修复机会，以覆盖第二块稍晚归还的缓冲。随后休眠帧直接复用该槽。布局变化和更早的回执仍需完整回填。
 
+### 动画模块的执行时机
+
+可选的 [AnimationModule](../../crates/engine-sim/src/sim_runtime/modules.rs) 与同一实体的 `UafInstance` 配对。未安装模块的角色直接走原有批处理。成员、依赖或世界图变化时重排，所有阶段先校验所有者、世界锚点、依赖方向和环路。暂停、休眠或禁用时不执行，已卸载的跨实例目标不阻止其余角色推进。
+
+| 阶段 | 仿真位置与可读写数据 |
+| --- | --- |
+| PrePhysics | 调色板规划之后、图更新之前。展示图从 `presentation_inputs()` 修改输入，固定步图由 `AgentBehavior::animation_step` 驱动 |
+| StartPhysics / DuringPhysics | 分别在物理提交前后。提交异步时不额外等待求解 |
+| EndPhysics / PostPhysics | 分别在物理混合前后。后者可读供挂点使用的最终矩阵。`EndTick` 发布后可查 `last_frame()` |
+
+回调不能保留帧引用。主线程事件按序执行，独立工作事件可并行。只读阶段不标记角色姿态已修改，避免使休眠缓存失效。单个事件失败向上传播，已完成的同波任务不重放。
+
 ### 协作契约
 
 #### 角色名册、四域迟滞激活与刚体绑定

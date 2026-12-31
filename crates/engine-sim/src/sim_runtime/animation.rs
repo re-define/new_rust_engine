@@ -241,6 +241,9 @@ impl SimRuntime {
         let roster = simulation::AgentRoster::snapshot(&self.world);
         let resize = self.refresh_animation_rigs(roster.ids())?;
         let mut skin_matrices = self.prepare_animation_palettes(frame, roster.ids(), resize)?;
+        // Input bindings belong to this frame's pose writes. Check for external
+        // restores first, and take the publication cursor after the workers.
+        self.prepare_animation_modules(frame)?;
 
         // Copy the last displayed palettes directly into the immutable frame before
         // workers overwrite the actors' persistent palettes. Sleepers alias the resident slice.

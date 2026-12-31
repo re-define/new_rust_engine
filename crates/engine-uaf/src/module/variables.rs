@@ -81,7 +81,7 @@ pub struct ModuleVariableLayout {
 }
 
 impl ModuleVariableLayout {
-    pub fn compile(module_id: u64, specs: BTreeMap<String, VariableSpec>) -> Result<Self> {
+    pub(super) fn compile(module_id: u64, specs: BTreeMap<String, VariableSpec>) -> Result<Self> {
         let mut slots = Vec::with_capacity(specs.len());
         let mut by_name = BTreeMap::new();
         for (name, spec) in specs {
@@ -127,6 +127,8 @@ pub struct ModuleVariableContainer {
     module_id: u64,
     /// Live working values during module execution.
     working: Vec<VariableValue>,
+    /// Values written after GT capture wait for the next tick.
+    pending_inputs: Vec<Option<VariableValue>>,
     /// Staged game-thread proxy snapshot copied in `ExecuteBindings_GT` and applied in `ExecuteBindings_WT`.
     proxy_snapshot: Vec<Option<VariableValue>>,
     /// Published output values visible to external readers after `EndTick`.
@@ -140,6 +142,7 @@ impl ModuleVariableContainer {
         let defaults: Vec<VariableValue> = layout.slots.iter().map(|s| s.default.clone()).collect();
         Self {
             module_id: layout.module_id,
+            pending_inputs: vec![None; defaults.len()],
             proxy_snapshot: vec![None; defaults.len()],
             published: defaults.clone(),
             working: defaults,
@@ -167,7 +170,7 @@ impl ModuleVariableContainer {
             "invalid type or non-finite value for '{}'",
             layout.slots[handle.index].name
         );
-        self.proxy_snapshot[handle.index] = Some(value);
+        self.pending_inputs[handle.index] = Some(value);
         Ok(())
     }
 
@@ -190,9 +193,19 @@ impl ModuleVariableContainer {
         Ok(())
     }
 
+    pub(super) fn capture_inputs(&mut self) {
+        // Only transfer dirty slots. Inputs staged after this boundary cannot
+        // affect a worker which starts later in this frame.
+        for (src, dst) in self.pending_inputs.iter_mut().zip(&mut self.proxy_snapshot) {
+            if src.is_some() {
+                *dst = src.take();
+            }
+        }
+    }
+
     /// Commits game-thread staged input bindings into the worker-visible working buffer
     /// (mirrors `ExecuteBindings_GT` -> `ExecuteBindings_WT`).
-    pub fn apply_staged_bindings(&mut self) {
+    pub(super) fn apply_staged_bindings(&mut self) {
         for (slot, staged) in self.working.iter_mut().zip(&mut self.proxy_snapshot) {
             if let Some(value) = staged.take() {
                 *slot = value;
@@ -208,13 +221,13 @@ impl ModuleVariableContainer {
 
     /// Reads the last `EndTick`-published value (`FUAFOutputVariableContext`).
     pub fn get_published(&self, handle: VariableHandle) -> Option<&VariableValue> {
-        (handle.module_id == self.module_id)
+        (handle.module_id == self.module_id && handle.scope == VariableScope::Output)
             .then(|| self.published.get(handle.index))
             .flatten()
     }
 
     /// Atomically publishes all `Output`-scoped working values on `EndTick`.
-    pub fn publish_outputs(&mut self, layout: &ModuleVariableLayout) {
+    pub(super) fn publish_outputs(&mut self, layout: &ModuleVariableLayout) {
         for (i, slot) in layout.slots.iter().enumerate() {
             if slot.scope == VariableScope::Output {
                 self.published[i] = self.working[i].clone();

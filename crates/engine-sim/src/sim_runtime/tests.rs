@@ -489,7 +489,7 @@ fn shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
     Ok(())
 }
 
-fn mixed_actor_scene() -> Result<(SimRuntime, CameraSnapshot)> {
+pub(super) fn mixed_actor_scene() -> Result<(SimRuntime, CameraSnapshot)> {
     struct Patrol;
     impl AgentBehavior for Patrol {
         fn update(&mut self, _: AgentUpdate<'_>) -> AgentMotion {

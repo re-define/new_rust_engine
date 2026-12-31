@@ -4,8 +4,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use engine_sim::{
-    AgentBehavior, AgentMotion, AgentPart, AgentUpdate, NpcAgent, SceneBuilder, SceneControls,
-    authoring::*,
+    AgentBehavior, AgentMotion, AgentPart, AgentUpdate, AnimationModule, NpcAgent, SceneBuilder,
+    SceneControls, authoring::*,
 };
 use glam::{Quat, Vec3};
 use std::{path::Path, sync::Arc};
@@ -36,11 +36,30 @@ impl AgentBehavior for Controller {
 /// cursor alone cannot distinguish a successful run from a looping idle clip.
 pub(super) struct RunnerRig {
     bank: Arc<MotionBank>,
-    joints: [(usize, Vec3); 4],
+    joints: [VariableHandle; 4],
 }
 
 impl RunnerRig {
-    fn bind(bank: Arc<MotionBank>, rig: &SkeletonAsset) -> Result<Self> {
+    fn bind(
+        bank: Arc<MotionBank>,
+        rig: &SkeletonAsset,
+        entity: EntityId,
+    ) -> Result<(Self, AnimationModule)> {
+        let names = ["foot_l", "foot_r", "hand_l", "hand_r"];
+        let mut spec = UafModuleSpec::default_character();
+        spec.name = "Runner".into();
+        for name in names {
+            spec.variables.insert(
+                name.into(),
+                VariableSpec {
+                    scope: VariableScope::Output,
+                    default: VariableValue::Vec3(Vec3::ZERO),
+                },
+            );
+        }
+        let module = Arc::new(UafModule::compile(spec)?);
+        let joints = names.map(|name| module.variables().handle(name).expect("declared joint"));
+
         let joint = |name: &str| -> Result<_> {
             let id = rig
                 .joint_names
@@ -51,28 +70,53 @@ impl RunnerRig {
             ensure!(bind.is_finite(), "runner has invalid bind pose for {name}");
             Ok((id, bind))
         };
-        Ok(Self {
-            bank,
-            joints: [
-                joint("foot_l")?,
-                joint("foot_r")?,
-                joint("hand_l")?,
-                joint("hand_r")?,
-            ],
-        })
+        let [lf, rf, lh, rh] = names.map(joint);
+        let sources = [lf?, rf?, lh?, rh?];
+        let instance = UafModuleInstance::new(entity, module, ModuleInitMethod::InitializeAndRun);
+        let tick = AnimationModule::new(instance, move |ctx, mut frame| {
+            match ctx.event_name {
+                ModuleEventKind::INITIALIZE => {
+                    // Scale the baked stride to partial analogue stick input.
+                    frame
+                        .presentation_inputs()
+                        .context("runner needs a presentation graph")?
+                        .wanted_play_rate = Some((0.45, 1.65));
+                }
+                ModuleEventKind::POST_PHYSICS => {
+                    let skin = frame.palette.context("runner needs a published skin")?;
+                    for ((id, bind), handle) in sources.into_iter().zip(joints) {
+                        let matrix = skin
+                            .get(id)
+                            .context("runner joint outside published skin")?;
+                        ctx.set_var(handle, VariableValue::Vec3(matrix.transform_point3(bind)))?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        Ok((Self { bank, joints }, tick))
     }
 
-    pub(super) fn inspect(&self, uaf: &UafInstance) -> serde_json::Value {
+    pub(super) fn inspect(&self, uaf: &UafInstance, tick: &AnimationModule) -> serde_json::Value {
         let clip = self
             .bank
             .clips()
             .iter()
             .find(|(range, _)| range.contains(&uaf.current_sample))
             .map(|(_, name)| name);
-        let [left, right, lh, rh] = self
-            .joints
-            .map(|(id, bind)| uaf.palette.get(id).map(|skin| skin.transform_point3(bind)));
+        let vars = tick.instance().variables();
+        let [left, right, lh, rh] = self.joints.map(|handle| {
+            tick.last_frame()?;
+            if let VariableValue::Vec3(point) = vars.get_published(handle)? {
+                Some(*point)
+            } else {
+                None
+            }
+        });
         serde_json::json!({
+            "published_frame": tick.last_frame(),
+            "module_ticks": vars.output_revision(),
             "state": uaf.graph.state,
             "base_clip": clip,
             "feet_dz_m": left.zip(right).map(|(l, r)| l.z - r.z),
@@ -132,11 +176,6 @@ pub fn spawn(builder: &mut SceneBuilder<'_>, root: &Path) -> Result<EntityId> {
                 .all(|n| skeleton.joint_names.contains(n)),
         "runner skeleton does not match motion bank"
     );
-    builder
-        .world()
-        .insert_resource(RunnerRig::bind(Arc::clone(&bank), &skeleton)?);
-    builder.set_locomotion_for_skeleton(rig, bank, TraitStack::default());
-
     let feet = course::center(0);
     let mut actor = None;
     for part in model.instances {
@@ -172,14 +211,18 @@ pub fn spawn(builder: &mut SceneBuilder<'_>, root: &Path) -> Result<EntityId> {
     }
     let entity = actor.context("empty runner model")?;
     let mover = movement_controller(entity, feet);
-    let mut uaf = UafInstance::new(entity, bones, 0., false);
-    // Scale the baked stride to the mover, including partial analogue stick input.
-    uaf.wanted_play_rate = Some((0.45, 1.65));
+    let (outputs, tick) = RunnerRig::bind(Arc::clone(&bank), &skeleton, entity)?;
+    builder.set_locomotion_for_skeleton(rig, bank, TraitStack::default());
+    builder.world().insert_resource(outputs);
+    ensure!(
+        builder.world().insert_component(entity, tick),
+        "cannot install runner animation module"
+    );
     builder.add_agent(NpcAgent {
         entity,
         mover,
         mesh_root_rot: Quat::IDENTITY,
-        uaf,
+        uaf: UafInstance::new(entity, bones, 0., false),
         warp_targets: vec![],
         behavior: Box::new(Controller),
     });

@@ -57,8 +57,8 @@ pub use scene::{
     load_declared_asset, normalize_manifest_path, register_project_builder, resolve_asset_path,
 };
 pub use sim_runtime::{
-    NpcMoverSystem, PosePublicationStats, SimConfig, SimFrameOutcome, SimRuntime, SimStepOptions,
-    create_default_pools, format_visited_anim_states,
+    AnimationModule, AnimationModuleFrame, NpcMoverSystem, PosePublicationStats, SimConfig,
+    SimFrameOutcome, SimRuntime, SimStepOptions, create_default_pools, format_visited_anim_states,
 };
 pub use simulation::{
     AgentActivity, AgentCounts, AgentPart, AgentParts, AgentPolicy, AgentRoster, AgentSets,

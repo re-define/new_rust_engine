@@ -118,10 +118,18 @@ impl SimRuntime {
                     BuiltinStep::CharacterQueries => self.sync_query_edits(frame),
                     BuiltinStep::EvaluateAnimation => self.evaluate_animation(frame),
                     BuiltinStep::PhysicalPose => self.publish_poses(frame),
-                    BuiltinStep::PhysicsSimulation => self.submit_physics(frame),
-                    BuiltinStep::AnimationPostPhysics => {
-                        self.finalize_post_physics_animation(frame)
-                    }
+                    BuiltinStep::PhysicsSimulation => self
+                        .run_animation_modules(frame, engine_uaf::TickGroup::StartPhysics)
+                        .and_then(|()| self.submit_physics(frame))
+                        .and_then(|()| {
+                            self.run_animation_modules(frame, engine_uaf::TickGroup::DuringPhysics)
+                        }),
+                    BuiltinStep::AnimationPostPhysics => self
+                        .run_animation_modules(frame, engine_uaf::TickGroup::EndPhysics)
+                        .and_then(|()| self.finalize_post_physics_animation(frame))
+                        .and_then(|()| {
+                            self.run_animation_modules(frame, engine_uaf::TickGroup::PostPhysics)
+                        }),
                     BuiltinStep::BoneSockets => self.attach_sockets(frame),
                     BuiltinStep::Migration => self.migrate(frame),
                     BuiltinStep::ExtractSnapshot => self.extract_render_snapshot(frame),

@@ -88,6 +88,7 @@ pub mod wprod {
         BoneCollider        => "BoneCollider";
         Poses               => "Poses";
         AnimationEvents     => "AnimationEvents";
+        AnimationModule     => "AnimationModule";
         SkinPalette         => "SkinPalette";
         SpatialIndex        => "SpatialIndex";
         RenderSnapshot      => "RenderSnapshot";
@@ -251,6 +252,7 @@ impl Default for WorldSystemGraph {
                     wprod::Poses::NAME,
                     wprod::UafInstance::NAME,
                     wprod::AnimationEvents::NAME,
+                    wprod::AnimationModule::NAME,
                 ]),
             Animation,
             Engine(BuiltinStep::EvaluateAnimation),
@@ -283,6 +285,7 @@ impl Default for WorldSystemGraph {
                 .reads(&[wprod::PhysicsInput::NAME])
                 // A debugger single step also joins the solver and publishes its state.
                 .writes(&[
+                    wprod::AnimationModule::NAME,
                     wprod::NextPhysicsOutput::NAME,
                     wprod::PhysicsOutput::NAME,
                     wprod::Queries::NAME,
@@ -297,7 +300,11 @@ impl Default for WorldSystemGraph {
             S::new(wsys::AnimationPostPhysics::NAME)
                 .after(&[wsys::PhysicalPose::NAME])
                 .reads(&[wprod::Poses::NAME, wprod::PhysicsOutput::NAME])
-                .writes(&[wprod::SkinPalette::NAME, wprod::UafInstance::NAME]),
+                .writes(&[
+                    wprod::SkinPalette::NAME,
+                    wprod::UafInstance::NAME,
+                    wprod::AnimationModule::NAME,
+                ]),
             Animation,
             Engine(BuiltinStep::AnimationPostPhysics),
         );

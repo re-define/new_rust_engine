@@ -375,7 +375,12 @@ pub fn inspect(world: &World) -> serde_json::Value {
     let animation = world
         .resource::<crate::runner::RunnerRig>()
         .unwrap()
-        .inspect(uaf);
+        .inspect(
+            uaf,
+            world
+                .component::<engine_sim::AnimationModule>(id)
+                .expect("runner module"),
+        );
     let active = world
         .query_activated::<Platform>()
         .map(|(_, p)| 1u32 << p.0)

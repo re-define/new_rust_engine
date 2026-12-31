@@ -6,7 +6,7 @@ use super::{
     ModuleVariableContainer, ModuleVariableLayout, ScriptEventPhase, SystemDependency,
     TaskRunLocation, TickGroup, TraitEvent, UafModule, VariableHandle, VariableValue,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use engine_core::EntityId;
 use std::{collections::VecDeque, sync::Arc};
 
@@ -36,7 +36,15 @@ impl ModuleTaskContext<'_> {
     }
 
     pub fn set_var(&mut self, handle: VariableHandle, value: VariableValue) -> Result<()> {
-        self.variables.set_working(self.layout, handle, value)
+        if handle.scope == super::VariableScope::Input {
+            ensure!(
+                self.event_name == ModuleEventKind::EXECUTE_BINDINGS_GT,
+                "module inputs can only be captured on the game thread"
+            );
+            self.variables.set_input(self.layout, handle, value)
+        } else {
+            self.variables.set_working(self.layout, handle, value)
+        }
     }
 }
 
@@ -87,6 +95,7 @@ impl std::fmt::Debug for ModuleEventTickFunction {
 /// Per-actor runtime UAF module instance (`FAnimNextModuleInstance`).
 pub struct UafModuleInstance {
     entity: EntityId,
+    schedule_id: u64,
     module: Arc<UafModule>,
     init_method: ModuleInitMethod,
     init_state: ModuleInitState,
@@ -104,6 +113,7 @@ impl Clone for UafModuleInstance {
     fn clone(&self) -> Self {
         Self {
             entity: self.entity,
+            schedule_id: next_schedule_id(),
             module: self.module.clone(),
             init_method: self.init_method,
             init_state: self.init_state,
@@ -136,10 +146,17 @@ impl std::fmt::Debug for UafModuleInstance {
     }
 }
 
+fn next_schedule_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl UafModuleInstance {
     pub fn new(entity: EntityId, module: Arc<UafModule>, init_method: ModuleInitMethod) -> Self {
         let mut instance = Self {
             entity,
+            schedule_id: 0,
             variables: ModuleVariableContainer::new(module.variables()),
             tick_functions: Vec::new(),
             module,
@@ -159,6 +176,7 @@ impl UafModuleInstance {
     /// Initializes tick functions and transitions through UE6 `EInitState`:
     /// `NotInitialized -> CreatingTasks -> BindingTasks -> FirstUpdate`.
     pub fn initialize(&mut self) {
+        self.schedule_id = next_schedule_id();
         self.init_state = ModuleInitState::CreatingTasks;
         self.tick_functions.clear();
         self.tick_functions.reserve(self.module.events().len());
@@ -192,6 +210,20 @@ impl UafModuleInstance {
         self.enabled
     }
 
+    /// Identifies this instance and its current dependency set. Input, queued
+    /// work and published variable changes do not invalidate a cached plan.
+    pub fn schedule_id(&self) -> u64 {
+        self.schedule_id
+    }
+
+    /// Pause or resume at a frame boundary without repeating Initialize.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.schedule_id = next_schedule_id();
+        }
+    }
+
     pub fn variables(&self) -> &ModuleVariableContainer {
         &self.variables
     }
@@ -223,6 +255,9 @@ impl UafModuleInstance {
     }
 
     pub fn begin_frame(&mut self) {
+        // Never carry deferred effects from a tick interrupted before EndTick.
+        self.pending_actions.clear();
+        self.output_events.clear();
         self.frame_trace.clear();
     }
 
@@ -265,8 +300,21 @@ impl UafModuleInstance {
         let list = &mut self.tick_functions[index].system_dependencies;
         if !list.contains(&dep) {
             list.push(dep);
+            self.schedule_id = next_schedule_id();
         }
         Ok(())
+    }
+
+    /// Unlink a retired owner (including its generation) from every event.
+    pub fn remove_system_dependencies(&mut self, owner: EntityId) {
+        for tick in &mut self.tick_functions {
+            let count = tick.system_dependencies.len();
+            tick.system_dependencies
+                .retain(|edge| edge.other_entity != owner);
+            if count != tick.system_dependencies.len() {
+                self.schedule_id = next_schedule_id();
+            }
+        }
     }
 
     /// Executes all enabled events in `tick_group` matching `phase` (e.g. `ScriptEventPhase::PreExecute`
@@ -285,7 +333,7 @@ impl UafModuleInstance {
     /// Mirrors `FModuleEventTickFunction::ExecuteTick`:
     /// 1. Drains `PreExecuteTasks`;
     /// 2. If `ExecuteBindings_GT`, runs binding capture hook;
-    /// 3. If `first_user_event`, runs `Initialize` (once on `FirstUpdate`) and `ExecuteBindings_WT`;
+    /// 3. If `first_user_event`, runs `ExecuteBindings_WT` then `Initialize` (once on `FirstUpdate`);
     /// 4. Runs the event handler itself;
     /// 5. Drains `PostExecuteTasks`;
     /// 6. If `last_user_event`, runs `EndTick`.
@@ -319,10 +367,50 @@ impl UafModuleInstance {
             {
                 continue;
             }
-            self.execute_event_index(idx, compiled, tick_group, dt, &mut handler);
+            self.execute_event_index(idx, compiled, tick_group, dt, &mut |ctx| {
+                handler(ctx.event_name, ctx);
+                Ok(())
+            })
+            .expect("infallible module handler");
             ran += 1;
         }
         ran
+    }
+
+    /// Dispatch exactly one event from an already validated dependency wave.
+    /// A replacement row cannot consume the previous instance's queued work.
+    pub fn run_scheduled(
+        &mut self,
+        event: &super::ScheduledModuleEvent,
+        dt: f32,
+        mut handler: impl FnMut(&mut ModuleTaskContext<'_>) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.enabled && self.entity == event.entity && self.schedule_id == event.schedule_id,
+            "stale module event '{}' for {:?}",
+            event.event_name,
+            event.entity
+        );
+        if event.index == 0 {
+            self.begin_frame();
+        }
+        let module = Arc::clone(&self.module);
+        let compiled = &module.events()[event.index];
+        self.execute_event_index(
+            event.index,
+            compiled,
+            compiled.kind.tick_group(),
+            dt,
+            &mut handler,
+        )
+        .with_context(|| {
+            format!(
+                "module '{}' event '{}' on {:?}",
+                module.name(),
+                event.event_name,
+                self.entity
+            )
+        })
     }
 
     fn execute_event_index(
@@ -331,20 +419,14 @@ impl UafModuleInstance {
         compiled: &CompiledModuleEvent,
         tick_group: TickGroup,
         dt: f32,
-        handler: &mut impl FnMut(&str, &mut ModuleTaskContext<'_>),
-    ) {
+        handler: &mut impl FnMut(&mut ModuleTaskContext<'_>) -> Result<()>,
+    ) -> Result<()> {
         static INIT_TRACE_NAME: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
         static WT_TRACE_NAME: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
 
         self.drain_event_tasks(idx, TaskRunLocation::Before, &compiled.name, tick_group, dt);
 
         if compiled.is_first_user_event {
-            if compiled.runs_initialize && self.init_state == ModuleInitState::FirstUpdate {
-                let name = INIT_TRACE_NAME.get_or_init(|| Arc::from(ModuleEventKind::INITIALIZE));
-                self.frame_trace.push(Arc::clone(name));
-                let mut ctx = self.make_context(ModuleEventKind::INITIALIZE, tick_group, dt);
-                handler(ModuleEventKind::INITIALIZE, &mut ctx);
-            }
             if compiled.runs_wt_bindings {
                 self.variables.apply_staged_bindings();
                 let name =
@@ -352,23 +434,33 @@ impl UafModuleInstance {
                 self.frame_trace.push(Arc::clone(name));
                 let mut ctx =
                     self.make_context(ModuleEventKind::EXECUTE_BINDINGS_WT, tick_group, dt);
-                handler(ModuleEventKind::EXECUTE_BINDINGS_WT, &mut ctx);
+                handler(&mut ctx)?;
+            }
+            if compiled.runs_initialize && self.init_state == ModuleInitState::FirstUpdate {
+                let name = INIT_TRACE_NAME.get_or_init(|| Arc::from(ModuleEventKind::INITIALIZE));
+                self.frame_trace.push(Arc::clone(name));
+                let mut ctx = self.make_context(ModuleEventKind::INITIALIZE, tick_group, dt);
+                handler(&mut ctx)?;
             }
         }
 
         self.frame_trace.push(Arc::clone(&compiled.name));
         {
             let mut ctx = self.make_context(&compiled.name, tick_group, dt);
-            handler(&compiled.name, &mut ctx);
+            handler(&mut ctx)?;
         }
 
         self.drain_event_tasks(idx, TaskRunLocation::After, &compiled.name, tick_group, dt);
 
+        if matches!(compiled.kind, ModuleEventKind::ExecuteBindingsGt) {
+            self.variables.capture_inputs();
+        }
         self.tick_functions[idx].run_count += 1;
 
         if compiled.is_last_user_event {
             self.end_tick();
         }
+        Ok(())
     }
 
     fn drain_event_tasks(
@@ -448,7 +540,7 @@ impl UafModuleInstance {
         if self.init_state == ModuleInitState::FirstUpdate {
             self.init_state = ModuleInitState::Initialized;
             if self.init_method == ModuleInitMethod::InitializeAndPause {
-                self.enabled = false;
+                self.set_enabled(false);
             }
         }
 
