@@ -44,6 +44,7 @@
 
 ## 修改与扩展
 
+- [孤立文件检查](../../crates/engine-runtime/tests/repo_hygiene.rs)从构建脚本的 `ShaderTarget` 及设备测试中的 `engine_shader_build::compile_test_compute` 提取源码参数，再按构建器的依赖规则追踪所有头文件。入口使用不带扩展名的字符串字面量。普通字符串和注释不计入引用。
 - 新增阶段可参考 [render-geometry 的目标表](../../crates/render-geometry/build.rs)。`ShaderTarget::cs("geometry/hiz_build")` 使用 `cs_main`，生成 `HIZ_BUILD_COMP` 和 `hiz_build.comp.spv`。其他入口用 `cs_entry`，顶点、网格和片元阶段用 `raster`。`.output_stem()` 保留计算与光栅目标各自的扩展名。
 - 编译变体用 `.define(key, value)`，要求精确舍入的路径沿用 `.precise()`。在管线注册点使用新字节码，在推送结构旁核对每个变体的反射常量。新增目标构造形式时同步更新[仓库入口识别](../../crates/engine-runtime/tests/repo_hygiene/lexer.rs)。
 - 修改共享字段时同步维护 Rust 定义、布局表和全部读写管线。新增数组和嵌套结构要先登记依赖的常量与元素结构。只修改源表，生成物由构建脚本更新。

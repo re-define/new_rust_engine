@@ -108,17 +108,6 @@ fn inspect(stream: TokenStream, test_scope: bool, owner: Option<usize>, facts: &
             if body {
                 attrs = Attributes::default();
             }
-        } else if let Token::Literal(lit) = token
-            && test_scope
-        {
-            let value = lit.to_string();
-            if let Some(path) = value
-                .strip_prefix("\"../../shaders/")
-                .and_then(|v| v.strip_suffix('"'))
-                && path.ends_with(".slang")
-            {
-                facts.test_shaders.push(path.to_owned());
-            }
         } else if punct(token, ';') {
             attrs = Attributes::default();
         } else if let Token::Ident(word) = token {
@@ -147,19 +136,28 @@ fn inspect(stream: TokenStream, test_scope: bool, owner: Option<usize>, facts: &
                     facts.env.push((line, env_key(args)));
                 } else if test_scope && word == "VulkanDevice" && method == "new" {
                     facts.vulkan.push((line, owner));
-                } else if word == "ShaderTarget" {
-                    // cs(source), cs_entry(name, source, ...), raster(symbol, source, ...)
-                    let index = if method == "cs" {
-                        0
-                    } else if method == "cs_entry" || method == "raster" {
-                        2
+                } else {
+                    // Follow actual compiler calls. Path-like diagnostics and comments
+                    // must not keep otherwise unreachable shaders alive.
+                    let (entries, index) = if word == "ShaderTarget" {
+                        let index = if method == "cs" {
+                            0
+                        } else if method == "cs_entry" || method == "raster" {
+                            2
+                        } else {
+                            continue;
+                        };
+                        (&mut facts.shader_targets, index)
+                    } else if test_scope
+                        && word == "engine_shader_build"
+                        && method == "compile_test_compute"
+                    {
+                        (&mut facts.test_shaders, 0)
                     } else {
                         continue;
                     };
                     if let Some(Token::Literal(path)) = args.stream().into_iter().nth(index) {
-                        facts
-                            .shader_targets
-                            .push(format!("{}.slang", path.to_string().trim_matches('"')));
+                        entries.push(format!("{}.slang", path.to_string().trim_matches('"')));
                     }
                 }
             }
@@ -176,7 +174,7 @@ pub(super) fn scan(src: &str, test_file: bool) -> Result<Facts> {
         "ignore",
         "VulkanDevice",
         "ShaderTarget",
-        ".slang",
+        "compile_test_compute",
     ]
     .iter()
     .any(|s| src.contains(s))

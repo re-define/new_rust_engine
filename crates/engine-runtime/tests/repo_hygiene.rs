@@ -449,4 +449,15 @@ fn shader_entries_use_the_source_argument_and_skip_comments_and_symbol_names() {
             "effects/trace.slang"
         ]
     );
+    let sample = r#"
+        // engine_shader_build::compile_test_compute("tests/orphan", None, &[], 8);
+        let diagnostic = "../../shaders/tests/orphan.slang";
+        other::compile_test_compute("tests/unrelated", None, &[], 8);
+        engine_shader_build::compile_test_compute("tests/optical_contracts", None, &[], 8);
+    "#;
+    assert_eq!(
+        lexer::scan(sample, true).unwrap().test_shaders,
+        ["tests/optical_contracts.slang"]
+    );
+    assert!(lexer::scan(sample, false).unwrap().test_shaders.is_empty());
 }
