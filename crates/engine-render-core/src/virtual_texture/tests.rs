@@ -67,7 +67,13 @@ fn verify_rvt_volume_replacement(
     let mut stamps = new_buffer("RvtStamps", size_of::<rvt::GpuRvtStamp>() as u64)?;
     let deletions = DeferredDeletionQueue::default();
     let mut gpu = RvtGpuRuntime::default();
-    let mut tick = |gpu: &mut RvtGpuRuntime, sides: &[u32], timeline| {
+    let mut tick = |gpu: &mut RvtGpuRuntime,
+                    table: &mut GpuBuffer,
+                    sides: &[u32],
+                    timeline,
+                    staging: &mut StagingRingBuffer|
+     -> Result<Vec<_>> {
+        let mut copies = Vec::new();
         let mut packet = rvt::RvtFramePacket::default();
         for &side in sides {
             let mut volume = rvt::RvtVolumeDesc::default();
@@ -87,32 +93,75 @@ fn verify_rvt_volume_replacement(
             cur_tl: timeline,
             completed_tl: 0,
             rvt_stamps_buf: &mut stamps,
-            rvt_table_buf: &mut table,
-            copies: &mut Vec::new(),
+            rvt_table_buf: table,
+            copies: &mut copies,
         })
+        .inspect_err(|_| {
+            assert!(
+                copies.is_empty(),
+                "RVT published an incomplete upload batch"
+            )
+        })?;
+        Ok(copies)
     };
-    tick(&mut gpu, &[2], 100)?;
+    tick(&mut gpu, &mut table, &[2], 100, staging)?;
     assert_eq!(gpu.pending_bakes().len(), 1);
-    let invalid = tick(&mut gpu, &[3, u32::MAX], 101).unwrap_err();
+    let invalid = tick(&mut gpu, &mut table, &[3, u32::MAX], 101, staging).unwrap_err();
     assert!(
         invalid.to_string().contains("physical_tiles_per_row"),
         "{invalid:#}"
     );
     assert_eq!(gpu.aggregate_stats().physical_capacity, 4);
     assert_eq!(deletions.stats().pending, 0);
-    tick(&mut gpu, &[2], 102)?;
+    tick(&mut gpu, &mut table, &[2], 102, staging)?;
     assert!(
         !gpu.has_pending_bakes(),
         "the valid root must still be resident"
     );
-    tick(&mut gpu, &[3, 2], 103)?;
+    let mut tight = StagingRingBuffer::new(device.clone(), 16)?;
+    let copies = tick(&mut gpu, &mut table, &[3, 2], 103, &mut tight)?;
+    assert_eq!(
+        copies.len(),
+        3,
+        "missing RVT page tables or finalize job upload"
+    );
+    let jobs = gpu.scratch().unwrap().finalize_jobs_buf.handle;
+    assert_eq!(
+        copies.iter().filter(|cmd| cmd.dst_buffer == jobs).count(),
+        1
+    );
+    assert!(
+        copies
+            .iter()
+            .all(|cmd| cmd.src_buffer != tight.buffer.handle)
+    );
+    let pending = deletions.stats().pending;
+    deletions.collect(102);
+    assert_eq!(deletions.stats().pending, pending);
+    deletions.collect(103);
+    assert_eq!(deletions.stats().pending, 0);
     assert_eq!(gpu.aggregate_stats().physical_capacity, 13);
     assert_eq!(gpu.pending_bakes().len(), 2);
-    tick(&mut gpu, &[], 104)?;
+    tick(&mut gpu, &mut table, &[], 104, staging)?;
     assert_eq!(gpu.volume_count(), 0);
     assert!(gpu.scratch().is_none());
-    deletions.collect(104);
-    assert!(bindless.reclaim_completed(104) > 0);
+    // The mapped volume table is written last. Force it to fail after
+    // the page mapping and finalize list have both been staged.
+    let mut short = new_buffer("RvtShort", 4)?;
+    let err = tick(&mut gpu, &mut short, &[2], 105, staging).unwrap_err();
+    assert!(
+        err.to_string().contains("write_mapped out of range"),
+        "{err:#}"
+    );
+    assert_eq!(gpu.volume_count(), 0);
+    assert!(!gpu.has_pending_bakes());
+    let retry = tick(&mut gpu, &mut table, &[2], 106, staging)?;
+    assert_eq!(retry.len(), 2);
+    assert_eq!(gpu.pending_bakes().len(), 1);
+    tick(&mut gpu, &mut table, &[], 107, staging)?;
+    deletions.collect(107);
+    assert_eq!(deletions.stats().pending, 0);
+    assert!(bindless.reclaim_completed(107) > 0);
     Ok(())
 }
 

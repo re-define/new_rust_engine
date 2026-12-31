@@ -36,7 +36,7 @@
 
 [页表调度器](../../crates/engine-render-api/src/rvt/page_table.rs)和[设备提交端](../../crates/engine-render-core/src/virtual_texture/rvt_gpu.rs)共用图形队列时间线。请求、失效、LRU 与烘焙传入本次提交值。游戏帧号可随场景切换重置，不能用于判断 GPU 完成状态。最近 8 次提交内使用的脏页原地重烘。过期页失效时立即撤下映射，物理槽等最后使用值完成后才能重分配。当前提交触及的槽也不能在同批内再次分配。
 
-每卷先选预算内的请求，再按脏页优先、失效时间从早到晚、粗层优先、权重降序和页键升序派发。没有空槽的请求保留到下次。常规预算由 `RvtConfig.max_bakes_per_frame` 指定，脏页积压时可加倍，单卷受 `RVT_MAX_BAKES_PER_VOLUME` 限制。页表物理坐标各占 8 位，设备端在建图集前核对 `RvtConfig::MAX_PHYSICAL_TILES_PER_ROW`。
+每卷先选预算内的请求，再按脏页优先、失效时间从早到晚、粗层优先、权重降序和页键升序派发。没有空槽的请求保留到下次。常规预算由 `RvtConfig.max_bakes_per_frame` 指定，脏页积压时可加倍，单卷受 `RVT_MAX_BAKES_PER_VOLUME` 限制。页表物理坐标各占 8 位，设备端在建图集前核对 `RvtConfig::MAX_PHYSICAL_TILES_PER_ROW`。`take_page_table_dirty` 把本轮变更交给提交端。页表与任务表一起发布，失败按[卷回收约定](engine-render-core.md)撤回整批，不能单独重试页表。
 
 页表先填入驻留页，再从粗到细为缺页复制最近祖先的完整表项，包含第 21 位高度细节标记。原地重烘且标记不变时可复用 GPU 页表。映射或标记变化和上次上传未成功都会保留上传需求。
 

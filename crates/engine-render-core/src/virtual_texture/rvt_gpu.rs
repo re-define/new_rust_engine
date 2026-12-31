@@ -298,10 +298,20 @@ impl RvtGpuRuntime {
             input.cur_tl,
         );
 
-        let table = self.schedule_bakes_and_stage_tables(&mut input, stamp_count)?;
-        input
-            .rvt_table_buf
-            .write_mapped(0, bytemuck::bytes_of(&table))
+        let prior_copies = input.copies.len();
+        self.schedule_bakes_and_stage_tables(&mut input, stamp_count)
+            .and_then(|table| {
+                input
+                    .rvt_table_buf
+                    .write_mapped(0, bytemuck::bytes_of(&table))
+            })
+            .inspect_err(|_| {
+                // No submission will consume this partial batch. The CPU page table
+                // has already reassigned slots, so restart at pinned roots on retry.
+                input.copies.truncate(prior_copies);
+                self.pending_bakes.clear();
+                self.retire_all(input.bindless, input.deletions, input.cur_tl);
+            })
     }
 
     fn retire_all(
@@ -483,17 +493,14 @@ impl RvtGpuRuntime {
             if !height_updates.is_empty() {
                 vol.cpu.update_baked_height_details(&height_updates);
             }
-            if vol.cpu.take_page_table_dirty()
-                && !stage_buffer_copy(
-                    staging,
+            if vol.cpu.take_page_table_dirty() {
+                staging.stage_required(
                     vol.page_table_buf.handle,
                     bytemuck::cast_slice(vol.cpu.page_table_slice()),
                     cur_tl,
+                    input.deletions,
                     copies,
-                )?
-            {
-                // Staging ring saturated this frame: keep dirty so next frame retries upload.
-                vol.cpu.mark_page_table_dirty();
+                )?;
             }
             if table.active_surface_vol == u32::MAX && vol.desc.material_type.has_surface() {
                 table.active_surface_vol = idx as u32;
@@ -503,7 +510,7 @@ impl RvtGpuRuntime {
             }
             table.volumes[idx] = vol.gpu_descriptor(idx, stamps_bda, active_stamps);
         }
-        self.stage_finalize_jobs(staging, cur_tl, copies)?;
+        self.stage_finalize_jobs(staging, cur_tl, input.deletions, copies)?;
         Ok(table)
     }
 
@@ -511,6 +518,7 @@ impl RvtGpuRuntime {
         &self,
         staging: &mut StagingRingBuffer,
         cur_tl: u64,
+        deletions: &DeferredDeletionQueue,
         copies: &mut Vec<StagingCopyCmd>,
     ) -> Result<()> {
         let Some(scratch) = &self.scratch else {
@@ -546,14 +554,13 @@ impl RvtGpuRuntime {
                 }
             })
             .collect();
-        stage_buffer_copy(
-            staging,
+        staging.stage_required(
             scratch.finalize_jobs_buf.handle,
             bytemuck::cast_slice(&gpu_jobs),
             cur_tl,
+            deletions,
             copies,
-        )?;
-        Ok(())
+        )
     }
 }
 
@@ -583,25 +590,4 @@ fn tile_stamp_overlap(stamps: &[GpuRvtStamp], vol_bit: u32, job: &RvtBakeJob) ->
         }
     }
     (any_stamp, any_height)
-}
-
-fn stage_buffer_copy(
-    staging: &mut StagingRingBuffer,
-    dst_buffer: BufferHandle,
-    bytes: &[u8],
-    cur_tl: u64,
-    copies: &mut Vec<StagingCopyCmd>,
-) -> Result<bool> {
-    let Some(alloc) = staging.allocate_and_write(bytes, 16)? else {
-        return Ok(false);
-    };
-    copies.push(StagingCopyCmd {
-        src_buffer: alloc.buffer,
-        src_offset: alloc.offset,
-        dst_buffer,
-        dst_offset: 0,
-        size: alloc.size,
-    });
-    staging.mark_submitted(cur_tl);
-    Ok(true)
 }

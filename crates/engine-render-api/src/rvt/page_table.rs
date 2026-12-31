@@ -175,11 +175,6 @@ impl RuntimeVirtualTexture {
     }
 
     #[inline]
-    pub fn mark_page_table_dirty(&mut self) {
-        self.page_table_dirty = true;
-    }
-
-    #[inline]
     pub fn stats(&self) -> RvtStats {
         self.stats
     }

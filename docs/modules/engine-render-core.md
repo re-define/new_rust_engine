@@ -85,7 +85,7 @@
   $$\text{Entry} = (\text{tx}\ \&\ \text{0xFF}) \mid ((\text{ty}\ \&\ \text{0xFF}) \ll 8) \mid ((\text{mip}\ \&\ \text{0xF}) \ll 16) \mid (1 \ll 20) \mid (\text{from\_mip} \ll 21) \mid (\text{fade\_left} \ll 25)$$
   新精细页装入时置 `fade_left = 7`，在 8 帧内与祖先粗页做三线性时间淡入。
 - **RVT 图集与逐槽地表参数**　完整地表和高度卷含两张 `RGBA8_UNORM` 表面图集与一张 `RGBA16F` 高度图集（编码见 [render-material.md](render-material.md)）。`RvtScratchTargets` 维护 `8×4` 临时烘焙图集（`1088×544`，单批最多 32 个 `136×136` 脏页）与 `finalize_jobs_buf`，最近 8 次图形提交使用过的局部失效页保持映射直至原地重烘。每个帧槽分配 `168 B` `GpuWorldSurfaceParams`（`src/gpu_scene/view.rs` 写入地表参数、SVT 偏移与步长），实时调色/覆雪变化不占用烘焙预算。
-- **RVT 调度与回收**　[世界更新](../../crates/engine-render-core/src/systems/world_tick.rs)把请求、失效和烘焙记在同一条图形完成时间线上，场景帧号重置不改变槽的安全复用时机。[卷替换](../../crates/engine-render-core/src/virtual_texture/rvt_gpu.rs)先核对整批容量与 8 位物理坐标，再创建候选资源。每卷最多处理 32 页，4 卷共用 128 项任务表。无可用槽或超预算的请求保留原优先级，失败时保留原有图集。
+- **RVT 调度与回收**　[世界更新](../../crates/engine-render-core/src/systems/world_tick.rs)把请求、失效和烘焙记在同一条图形完成时间线上，场景帧号重置不改变槽的安全复用时机。[卷替换](../../crates/engine-render-core/src/virtual_texture/rvt_gpu.rs)先核对整批容量与 8 位物理坐标，再创建候选资源。每卷最多处理 32 页，4 卷共用 128 项任务表。无可用槽或超预算的请求保留原优先级。卷描述无效或候选创建失败时保留原图集。页表与烘焙任务必须整批上传，暂存环满时使用按时间线退役的独立缓冲。调度后若上传失败，撤回本批拷贝、清空待烘焙任务并退役卷，下次由固定根页重新建立映射。
 - **着色器特化标志**　`RayScene` 追踪 `fixed_opaque_surfaces()`、`opaque_geometry()`（供纯追踪/阴影光线启用 `RAY_FLAG_FORCE_OPAQUE`）、`has_interpreted_cutout()` 与 `has_interpreted_materials()`，`GpuSceneCache` 同步暴露 `has_interpreted_cutout()` 与 `has_tessellation()` 供各管线选择特化变体。
 
 #### `TessellationTable` 非等边欧氏嵌入与对称边吸附（`src/tessellation/remesh.rs`）
