@@ -401,6 +401,7 @@ pub struct TelemetrySnapshot {
     pub hlod_decoded_bytes: u64,
     pub hlod_over_budget_bytes: u64,
     pub hlod_evictions: u64,
+    pub fast_geo_slots: crate::FastGeoSlotStats,
     pub fast_geo_pages: u32,
     pub fast_geo_clusters: u32,
     pub fast_geo_instances: u32,

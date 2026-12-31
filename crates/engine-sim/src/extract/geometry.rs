@@ -36,9 +36,22 @@ struct Entry {
 }
 impl Entry {
     fn load(source: Source, assets: &AssetRegistry, refreshed: u64) -> Self {
+        let (local, parts) = source.load_bounds(assets);
+        Self {
+            source,
+            users: 1,
+            local,
+            parts,
+            refreshed,
+        }
+    }
+}
+
+impl Source {
+    pub(super) fn load_bounds(self, assets: &AssetRegistry) -> (Option<LocalBounds>, Vec<AssetId>) {
         let mut parts = Vec::new();
         let local =
-            match source {
+            match self {
                 Source::Mesh(id) => {
                     assets
                         .get(AssetHandle::<MeshAsset>::new(id))
@@ -55,13 +68,7 @@ impl Entry {
                         assembly_bounds(&asm, assets)
                     }),
             };
-        Self {
-            source,
-            users: 1,
-            local,
-            parts,
-            refreshed,
-        }
+        (local, parts)
     }
 }
 
@@ -178,8 +185,7 @@ impl BoundsPool {
     pub fn begin_frame(
         &mut self,
         assets: &AssetRegistry,
-        mesh_changes: Option<&[AssetId]>,
-        assembly_changes: Option<&[AssetId]>,
+        updated: Option<&HashSet<Source>>,
         reset: bool,
         mut dirty: impl FnMut(Source),
     ) {
@@ -188,21 +194,12 @@ impl BoundsPool {
         if self.by_key.is_empty() {
             return;
         }
-        let updated = match (mesh_changes, assembly_changes) {
-            (Some(meshes), Some(assemblies)) => {
-                let mut set = HashSet::with_capacity(meshes.len() + assemblies.len());
-                set.extend(meshes.iter().copied().map(Source::Mesh));
-                set.extend(assemblies.iter().copied().map(Source::Assembly));
-                Some(set)
-            }
-            _ => None,
-        };
-        if updated.as_ref().is_some_and(HashSet::is_empty) {
+        if updated.is_some_and(HashSet::is_empty) {
             return;
         }
         for &slot in self.by_key.values() {
             let row = &mut self.rows[slot.index()];
-            if updated.as_ref().is_none_or(|set| {
+            if updated.is_none_or(|set| {
                 set.contains(&row.source)
                     || row.parts.iter().any(|&id| set.contains(&Source::Mesh(id)))
             }) {
@@ -220,7 +217,7 @@ impl BoundsPool {
 fn common_bounds_keep_their_slot_until_the_last_binding_exits() {
     let assets = AssetRegistry::new();
     let mut pool = BoundsPool::default();
-    pool.begin_frame(&assets, Some(&[]), Some(&[]), false, |_| unreachable!());
+    pool.begin_frame(&assets, Some(&HashSet::new()), false, |_| unreachable!());
     let key = Source::Mesh(
         assets
             .insert_named("constant", engine_assets::primitives::unit_cube())

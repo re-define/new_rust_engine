@@ -137,6 +137,7 @@ impl EngineRuntime {
             hlod_decoded_bytes: hlod.decoded_bytes,
             hlod_over_budget_bytes: hlod.over_budget_bytes,
             hlod_evictions: hlod.evictions,
+            fast_geo_slots: self.sim.extraction_cache.fast_geo_slot_stats(),
             fast_geo_pages: stream_stats.fast_geo_pages,
             fast_geo_clusters: stream_stats.fast_geo_clusters,
             fast_geo_instances: stream_stats.fast_geo_instances,

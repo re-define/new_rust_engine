@@ -44,7 +44,7 @@
 默认拓扑由 [`WorldSystemGraph::default`](../../crates/engine-sim/src/graph/builtin.rs) 注册，插件与场景可追加自定义节点并复用内置步骤：
 
 1. **上帧物理回收**　`PhysicsReceive` $\to$ (`PhysicsFeedback`, `PhysicsWriteback`) $\to$ `Phase::PostPhysics`。
-2. **世界分区与生态流送**　`Phase::PreStreaming` $\to$ `WorldStreaming`（推进三态区块加载、按最终切口更新 HLOD 解码缓存，并调用 `HiGenRuntime::tick` 挂载零实体 `FastGeoPage`）$\to$ `Phase::StreamingCommit`。
+2. **世界分区与生态流送**　`Phase::PreStreaming` $\to$ `WorldStreaming`（推进三态区块加载、按最终切口更新 HLOD 解码缓存、在遥测中区分解码字节与 FastGeo 逻辑槽，并调用 `HiGenRuntime::tick` 挂载零实体 `FastGeoPage`）$\to$ `Phase::StreamingCommit`。
 3. **4 域独立激活与 250 桶背景 LOD**　`AgentActivity`（Physics / Animation / Mover / AI 四域迟滞圈、`BodyBindings` 大地基静态刚体保护与 250 桶错峰背景 AI）$\to$ `Phase::PreSimulation`。
 4. **固定步空间查询与并行运动学**　`Phase::FixedSimulation` $\to$ `PhysicsBindings` $\to$ `SceneQuery` $\to$ `Phase::PreMovement` $\to$ `NpcMover`（`WorkerPool` 并行扫掠、`StepGraph` 全 3D `mesh_root_rot` 共轭根运动握手、`GroundReactionConfig` 动态冲量汇聚、跨阶悬挑指数平滑 `ground_offset` 与原子回滚快照 `MoverUafCheckpoint`）$\to$ `CharacterQueries`。
 5. **自适应动画求值与人群相位别名**　`Phase::Animation` $\to$ `EvaluateAnimation`（按屏幕高度迟滞切分：`Full > 42/48 px`、`30 Hz > 16/20 px`、`15 Hz` 远景 16 骨轮廓，`PoseCadence` 连续相位插值与降频唤醒平滑追赶；无插槽/物理骨骼消费者自动裁剪末端 FK；`> 56 m` 且无插槽/物理骨骼/`WarpTarget`/`StepGraph` 的 `<= 30 Hz` 人群按 `(skeleton, clip_range, 半帧投影显示相位, mirrored)` 共享单次 FK 与 `SkinMatrices` 切片并在别名时复位节流历史，由 `PosePublicationStats::crowd_aliased` 统计）$\to$ `PhysicalPose` $\to$ `BoneQueries`（与 `CharacterQueries` 复用同一内置步骤，在物理提交前同步骨骼碰撞体）。

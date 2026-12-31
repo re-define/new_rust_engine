@@ -9,12 +9,12 @@ mod alloc;
 pub(super) use alloc::{FastGeoPageIdAllocator, FastGeoSlotAllocator};
 
 use super::ExtractionCache;
-use super::geometry::Source;
+use super::geometry::{LocalBounds, Source};
 use engine_assets::{
-    AssetRegistry, ClusterGeometryComponent, MaterialKey, MeshAsset, NaniteAssemblyAsset,
+    AssetRegistry, ClusterGeometryComponent, MaterialKey, MeshAsset,
     foliage::{FOLIAGE_BONE_COUNT, foliage_wind_variant},
 };
-use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
+use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_render_api::{
     CameraSnapshot, FAR_SHADOW_MIN_RADIUS_M, RenderBatch, RenderBounds, RenderColumns,
     RenderGeometry, RenderMotion, RenderSkin, RenderSurface, RenderTransform, pack_unorm8x4,
@@ -22,15 +22,11 @@ use engine_render_api::{
 use engine_world::static_scene::{StaticPage, StaticRow};
 use engine_world::{FastGeoPage, FastGeoPageKey, FastGeoStaticCluster, World};
 use glam::{DVec3, Mat4, Quat, Vec3};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(super) struct FastGeoCacheEntry {
-    ptr: usize,
-    asset_revision: u64,
-    foliage_offsets: (Option<u32>, Option<u32>),
-    slot_range: (u32, u32),
-    slot_gen: u32,
+    dependencies: Vec<Source>,
     static_page_ids: Vec<u32>,
     static_pages: Vec<(Arc<StaticPage>, f32)>,
     static_page_rows: usize,
@@ -48,22 +44,13 @@ struct ColumnSourceSpec {
 
 struct FastGeoColumnWriter {
     cols: RenderColumns,
-    slot_start: u32,
-    slot_gen: u32,
-    seq_idx: u32,
     foliage_offsets: (Option<u32>, Option<u32>),
 }
 
 impl FastGeoColumnWriter {
-    fn new(
-        capacity: usize,
-        slot_start: u32,
-        slot_gen: u32,
-        foliage_offsets: (Option<u32>, Option<u32>),
-    ) -> Self {
+    fn new(capacity: usize, foliage_offsets: (Option<u32>, Option<u32>)) -> Self {
         let mut cols = RenderColumns::default();
         if capacity > 0 {
-            cols.entities.reserve(capacity);
             cols.geometry.reserve(capacity);
             cols.surfaces.reserve(capacity);
             cols.transforms.reserve(capacity);
@@ -73,9 +60,6 @@ impl FastGeoColumnWriter {
         }
         Self {
             cols,
-            slot_start,
-            slot_gen,
-            seq_idx: 0,
             foliage_offsets,
         }
     }
@@ -109,13 +93,10 @@ impl FastGeoColumnWriter {
         let bounds_offset_w = rotation_scale.mul_vec3(spec.local_center);
         let bounds_center_world = world_position + bounds_offset_w.as_dvec3();
         let world_radius = (spec.local_radius * max_scl).max(bounds_radius);
-        let surrogate_entity = EntityId::new(self.slot_start + self.seq_idx, self.slot_gen);
-        self.seq_idx += 1;
         let xf = RenderTransform {
             position: world_position,
             rotation_scale,
         };
-        self.cols.entities.push(surrogate_entity);
         self.cols.geometry.push(spec.geom);
         self.cols.surfaces.push(spec.surface);
         self.cols.transforms.push(xf);
@@ -207,77 +188,83 @@ fn compile_static_cluster(
     }))
 }
 
-fn assembly_source_spec(
-    asm_id: AssetId,
-    assets: &AssetRegistry,
-    tags: EntityTags,
-    material: AssetId,
-    tint: [f32; 4],
-) -> Option<ColumnSourceSpec> {
-    let asm = assets.get(AssetHandle::<NaniteAssemblyAsset>::new(asm_id))?;
-    let wind = tags.intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE);
-    Some(ColumnSourceSpec {
-        local_center: Vec3::new(0.0, asm.bounds_radius * 0.5, 0.0),
-        local_radius: asm.bounds_radius.max(1.0),
-        has_joints: asm.placements.iter().any(|p| p.bone_index != u32::MAX),
-        geom: RenderGeometry {
-            mesh: AssetHandle::new(AssetId::INVALID),
-            assembly: asm_id,
-            policy: ClusterGeometryComponent::from_tags(tags),
-            cast_shadow: tags.contains(EntityTags::CAST_SHADOW),
-            coverage: 0,
-            wind,
-        },
-        surface: RenderSurface {
-            material: MaterialKey::new(material),
-            tint,
-        },
-    })
+/// Compiling an assembly records even its currently missing parts. Bindings
+/// removed by a hot edit are unlinked before the new dependency set is published.
+#[derive(Default)]
+struct PageSources {
+    dependencies: HashSet<Source>,
+    bounds: HashMap<Source, Option<LocalBounds>>,
+    wind_columns: bool,
 }
 
-fn instance_source_spec(
-    source: Source,
-    assets: &AssetRegistry,
-    tags: EntityTags,
-    material: AssetId,
-    tint: [f32; 4],
-) -> Option<ColumnSourceSpec> {
-    match source {
-        Source::Mesh(mesh_id) => {
-            let mesh = assets.get(AssetHandle::<MeshAsset>::new(mesh_id))?;
-            let wind = tags.intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE);
-            Some(ColumnSourceSpec {
-                local_center: Vec3::from_array(mesh.bounds_center),
-                local_radius: mesh.bounds_radius,
-                has_joints: !mesh.joints.is_empty(),
-                geom: RenderGeometry {
-                    mesh: AssetHandle::new(mesh_id),
-                    assembly: AssetId::INVALID,
-                    policy: ClusterGeometryComponent::from_tags(tags),
-                    cast_shadow: tags.contains(EntityTags::CAST_SHADOW),
-                    coverage: 0,
-                    wind,
-                },
-                surface: RenderSurface {
-                    material: MaterialKey::new(material),
-                    tint,
-                },
-            })
-        }
-        Source::Assembly(asm_id) => assembly_source_spec(asm_id, assets, tags, material, tint),
+impl PageSources {
+    fn spec(
+        &mut self,
+        source: Source,
+        assets: &AssetRegistry,
+        tags: EntityTags,
+        material: AssetId,
+        tint: [f32; 4],
+    ) -> Option<ColumnSourceSpec> {
+        let bounds = (*self.bounds.entry(source).or_insert_with(|| {
+            self.dependencies.insert(source);
+            let (bounds, parts) = source.load_bounds(assets);
+            self.dependencies
+                .extend(parts.into_iter().map(Source::Mesh));
+            bounds
+        }))?;
+        let wind = tags.intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE);
+        self.wind_columns |= bounds.has_joints && wind;
+        let (mesh, assembly) = match source {
+            Source::Mesh(id) => (id, AssetId::INVALID),
+            Source::Assembly(id) => (AssetId::INVALID, id),
+        };
+        Some(ColumnSourceSpec {
+            local_center: Vec3::from_array(bounds.center),
+            local_radius: bounds.radius,
+            has_joints: bounds.has_joints,
+            geom: RenderGeometry {
+                mesh: AssetHandle::new(mesh),
+                assembly,
+                policy: ClusterGeometryComponent::from_tags(tags),
+                cast_shadow: tags.contains(EntityTags::CAST_SHADOW),
+                coverage: 0,
+                wind,
+            },
+            surface: RenderSurface {
+                material: MaterialKey::new(material),
+                tint,
+            },
+        })
     }
 }
 
 impl ExtractionCache {
     pub(super) fn reset_fast_geo_cache(&mut self) {
         self.fast_geo_cache.clear();
+        self.fast_geo_dependents.clear();
+        self.fast_geo_wind_columns.clear();
         self.fast_geo_slots.reset();
         self.fast_geo_page_ids.reset();
     }
 
+    fn unlink_fast_geo_entry(&mut self, key: &FastGeoPageKey) -> Option<FastGeoCacheEntry> {
+        let entry = self.fast_geo_cache.remove(key)?;
+        for source in &entry.dependencies {
+            if let Some(users) = self.fast_geo_dependents.get_mut(source) {
+                users.remove(key);
+                if users.is_empty() {
+                    self.fast_geo_dependents.remove(source);
+                }
+            }
+        }
+        self.fast_geo_wind_columns.remove(key);
+        Some(entry)
+    }
+
     fn evict_fast_geo_entry(&mut self, key: &FastGeoPageKey) {
-        if let Some(entry) = self.fast_geo_cache.remove(key) {
-            self.fast_geo_slots.free(entry.slot_range);
+        if let Some(entry) = self.unlink_fast_geo_entry(key) {
+            self.fast_geo_slots.free(&entry.columns.entities);
             self.fast_geo_page_ids.free_all(&entry.static_page_ids);
         }
     }
@@ -285,62 +272,69 @@ impl ExtractionCache {
     fn poll_dirty_fast_geo_mounts(
         &mut self,
         world: &World,
-        current_asset_rev: u64,
-        current_foliage: (Option<u32>, Option<u32>),
+        updates: Option<&HashSet<Source>>,
     ) -> Vec<FastGeoPageKey> {
-        let world_switched = self.fast_geo_world != world.world_id();
-        let missed_fg = world.messages_missed(&self.fast_geo_cursor);
-        let stamps_changed = self.fast_geo_asset_revision != current_asset_rev
-            || self.fast_geo_foliage_offsets != current_foliage;
-
-        let mut dirty_mounts = Vec::new();
-        if world_switched || missed_fg {
+        let mut dirty = Vec::new();
+        if self.fast_geo_world != world.world_id() || world.messages_missed(&self.fast_geo_cursor) {
             self.fast_geo_world = world.world_id();
-            let _ = world.read_messages(&mut self.fast_geo_cursor).count();
+            world
+                .read_messages(&mut self.fast_geo_cursor)
+                .for_each(drop);
             self.reset_fast_geo_cache();
-            dirty_mounts.extend(world.fast_geo_pages().map(|p| p.key()));
+            dirty.extend(world.fast_geo_pages().map(|p| p.key()));
         } else {
-            let mut mount_set = HashSet::new();
             let mut cursor = self.fast_geo_cursor;
-            for delta in world.read_messages(&mut cursor) {
-                match delta {
-                    engine_world::FastGeoDelta::Unmounted { key, .. } => {
-                        mount_set.remove(key);
-                        self.evict_fast_geo_entry(key);
+            for event in world.read_messages(&mut cursor) {
+                match *event {
+                    engine_world::FastGeoDelta::Unmounted { key } => {
+                        self.evict_fast_geo_entry(&key)
                     }
-                    engine_world::FastGeoDelta::Mounted { key, .. } => {
-                        mount_set.insert(*key);
-                    }
+                    engine_world::FastGeoDelta::Mounted { key } => dirty.push(key),
                 }
             }
             self.fast_geo_cursor = cursor;
-            if stamps_changed {
-                mount_set.extend(self.fast_geo_cache.keys().copied());
+            if let Some(updates) = updates {
+                for source in updates {
+                    if let Some(users) = self.fast_geo_dependents.get(source) {
+                        dirty.extend(users.iter().copied());
+                    }
+                }
+            } else {
+                dirty.extend(self.fast_geo_cache.keys().copied());
             }
-            dirty_mounts.extend(mount_set);
+            if self.fast_geo_foliage_offsets != self.render_world.foliage_offsets {
+                dirty.extend(self.fast_geo_wind_columns.iter().copied());
+            }
         }
-        self.fast_geo_asset_revision = current_asset_rev;
-        self.fast_geo_foliage_offsets = current_foliage;
-        dirty_mounts
+        self.fast_geo_foliage_offsets = self.render_world.foliage_offsets;
+        dirty.sort_unstable_by_key(|key| (key.coord.z, key.coord.x, key.coord.y, key.page_tag));
+        dirty.dedup();
+        dirty
     }
 
-    fn allocate_page_slots(
-        &mut self,
-        key: FastGeoPageKey,
-        needed: u32,
-    ) -> ((u32, u32), u32, Vec<u32>) {
-        if let Some(old) = self.fast_geo_cache.remove(&key) {
-            let (slot_range, slot_gen) = if old.slot_range.1 >= needed {
-                (old.slot_range, old.slot_gen)
-            } else {
-                self.fast_geo_slots.free(old.slot_range);
-                self.fast_geo_slots.alloc(needed)
-            };
-            (slot_range, slot_gen, old.static_page_ids)
-        } else {
-            let (slot_range, slot_gen) = self.fast_geo_slots.alloc(needed);
-            (slot_range, slot_gen, Vec::new())
+    pub fn fast_geo_slot_stats(&self) -> engine_telemetry::FastGeoSlotStats {
+        self.fast_geo_slots.stats()
+    }
+
+    fn bind_column_slots(&mut self, columns: &mut RenderColumns, old: Option<Arc<RenderColumns>>) {
+        if let Some(old) = old {
+            let same_rows = old.len() == columns.geometry.len()
+                && old
+                    .geometry
+                    .iter()
+                    .zip(&columns.geometry)
+                    .all(|(a, b)| a.mesh.id == b.mesh.id && a.assembly == b.assembly);
+            if same_rows {
+                columns.entities = match Arc::try_unwrap(old) {
+                    Ok(owned) => owned.entities,
+                    Err(shared) => shared.entities.clone(),
+                };
+                return;
+            }
+            self.fast_geo_slots.free(&old.entities);
         }
+        self.fast_geo_slots
+            .allocate(columns.geometry.len(), &mut columns.entities);
     }
 
     fn compile_fast_geo_page(
@@ -348,9 +342,8 @@ impl ExtractionCache {
         world: &World,
         assets: &AssetRegistry,
         key: FastGeoPageKey,
-        page: &Arc<FastGeoPage>,
-        stamp: (usize, u64, (Option<u32>, Option<u32>)),
-    ) {
+        page: &FastGeoPage,
+    ) -> usize {
         let col_needed: usize = page.instances.len()
             + page
                 .clusters
@@ -358,9 +351,12 @@ impl ExtractionCache {
                 .filter(|c| c.assembly.is_valid())
                 .map(|c| c.len())
                 .sum::<usize>();
-        let (slot_range, slot_gen, recycled_ids) = self.allocate_page_slots(key, col_needed as u32);
-
-        let mut writer = FastGeoColumnWriter::new(col_needed, slot_range.0, slot_gen, stamp.2);
+        let (old_columns, recycled_ids) = match self.unlink_fast_geo_entry(&key) {
+            Some(old) => (Some(old.columns), old.static_page_ids),
+            None => (None, Vec::new()),
+        };
+        let mut sources = PageSources::default();
+        let mut writer = FastGeoColumnWriter::new(col_needed, self.fast_geo_foliage_offsets);
         let mut page_static_pages = Vec::with_capacity(page.clusters.len());
         let mut page_static_ids = Vec::with_capacity(page.clusters.len());
         let mut page_static_rows = 0usize;
@@ -380,6 +376,7 @@ impl ExtractionCache {
             };
             match source {
                 Source::Mesh(mesh_id) => {
+                    sources.dependencies.insert(source);
                     let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(mesh_id)) else {
                         continue;
                     };
@@ -399,14 +396,10 @@ impl ExtractionCache {
                         page_static_pages.push((sp, cluster.max_draw_distance_m));
                     }
                 }
-                Source::Assembly(asm_id) => {
-                    let Some(spec) = assembly_source_spec(
-                        asm_id,
-                        assets,
-                        cluster.tags,
-                        cluster.material,
-                        cluster.tint,
-                    ) else {
+                Source::Assembly(_) => {
+                    let Some(spec) =
+                        sources.spec(source, assets, cluster.tags, cluster.material, cluster.tint)
+                    else {
                         continue;
                     };
                     cluster.transforms.for_each_world(
@@ -430,8 +423,7 @@ impl ExtractionCache {
             let Some(source) = Source::new(inst.mesh, inst.assembly) else {
                 continue;
             };
-            let Some(spec) =
-                instance_source_spec(source, assets, inst.tags, inst.material, inst.tint)
+            let Some(spec) = sources.spec(source, assets, inst.tags, inst.material, inst.tint)
             else {
                 continue;
             };
@@ -444,20 +436,28 @@ impl ExtractionCache {
             );
         }
 
+        self.bind_column_slots(&mut writer.cols, old_columns);
+        for &source in &sources.dependencies {
+            self.fast_geo_dependents
+                .entry(source)
+                .or_default()
+                .insert(key);
+        }
+        if sources.wind_columns {
+            self.fast_geo_wind_columns.insert(key);
+        }
+        let compiled = page_static_rows + writer.cols.len();
         self.fast_geo_cache.insert(
             key,
             FastGeoCacheEntry {
-                ptr: stamp.0,
-                asset_revision: stamp.1,
-                foliage_offsets: stamp.2,
-                slot_range,
-                slot_gen,
+                dependencies: sources.dependencies.into_iter().collect(),
                 static_page_ids: page_static_ids,
                 static_pages: page_static_pages,
                 static_page_rows: page_static_rows,
                 columns: Arc::new(writer.cols),
             },
         );
+        compiled
     }
 
     pub(super) fn extract_fast_geo_pages(
@@ -465,16 +465,11 @@ impl ExtractionCache {
         world: &World,
         assets: &AssetRegistry,
         camera: &CameraSnapshot,
+        updates: Option<&HashSet<Source>>,
         batches: &mut Vec<RenderBatch>,
     ) -> (Vec<Arc<StaticPage>>, usize) {
-        let current_asset_rev = self
-            .render_world
-            .mesh_cursor
-            .revision()
-            .wrapping_add(self.render_world.assembly_cursor.revision());
-        let current_foliage = self.render_world.foliage_offsets;
-        let dirty_mounts =
-            self.poll_dirty_fast_geo_mounts(world, current_asset_rev, current_foliage);
+        self.fast_geo_slots.begin_frame();
+        let dirty_mounts = self.poll_dirty_fast_geo_mounts(world, updates);
 
         if world.fast_geo_page_count() == 0 {
             if !self.fast_geo_cache.is_empty() {
@@ -483,32 +478,20 @@ impl ExtractionCache {
             return (Vec::new(), 0);
         }
 
-        let mut freshly_compiled = HashSet::new();
+        let mut compiled = 0;
         for key in dirty_mounts {
             let Some(page) = world.fast_geo_page(key.coord, key.page_tag) else {
                 self.evict_fast_geo_entry(&key);
                 continue;
             };
-            let stamp = (
-                Arc::as_ptr(page) as usize,
-                current_asset_rev,
-                current_foliage,
-            );
-            if let Some(entry) = self.fast_geo_cache.get(&key)
-                && (entry.ptr, entry.asset_revision, entry.foliage_offsets) == stamp
-            {
-                continue;
-            }
-            freshly_compiled.insert(key);
-            self.compile_fast_geo_page(world, assets, key, page, stamp);
+            compiled += self.compile_fast_geo_page(world, assets, key, page);
         }
 
         let mut fast_geo_static_pages = Vec::new();
         let mut fast_geo_static_rows = 0usize;
-        for (key, entry) in &self.fast_geo_cache {
-            if freshly_compiled.is_empty() || !freshly_compiled.contains(key) {
-                self.reused_items += entry.columns.len() + entry.static_page_rows;
-            }
+        let mut cached = 0;
+        for entry in self.fast_geo_cache.values() {
+            cached += entry.columns.len() + entry.static_page_rows;
             for (sp, max_dist) in &entry.static_pages {
                 if *max_dist > 0.0 {
                     let edge_dist = (sp.center - camera.world_pos).length() - f64::from(sp.radius);
@@ -523,6 +506,7 @@ impl ExtractionCache {
                 batches.push(RenderBatch::Shared(entry.columns.clone()));
             }
         }
+        self.reused_items += cached - compiled;
         (fast_geo_static_pages, fast_geo_static_rows)
     }
 }

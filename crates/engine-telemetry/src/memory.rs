@@ -166,6 +166,17 @@ pub struct RenderMemoryStats {
     pub staging_used_bytes: u64,
 }
 
+/// Logical FastGeo column slots. These counters exclude static cluster pages and GPU heaps.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct FastGeoSlotStats {
+    pub live: u32,
+    pub free: u32,
+    pub largest_hole: u32,
+    pub end: u32,
+    pub peak: u32,
+    pub merges_this_frame: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DeviceMemoryBudget as Heaps, MemoryPressure::*};

@@ -151,7 +151,8 @@ pub(super) fn ecs(t: &TelemetrySnapshot) -> String {
     )
 }
 
-pub(super) fn streaming(t: &TelemetrySnapshot) -> [String; 3] {
+pub(super) fn streaming(t: &TelemetrySnapshot) -> [String; 4] {
+    let slots = t.fast_geo_slots;
     [
         format!(
             "Cells   {} activated   {} loaded   {} unloaded  ·  HLOD {:.0} m  ·  FastGeo {} pages / {} clusters / {} instances",
@@ -169,6 +170,15 @@ pub(super) fn streaming(t: &TelemetrySnapshot) -> [String; 3] {
             mib(t.pending_bytes),
             mib(t.ready_bytes),
             t.deferred_transitions,
+        ),
+        format!(
+            "FastGeo columns   {} live   {} free   {} largest gap  ·  {} end   {} peak  ·  {} merges",
+            slots.live,
+            slots.free,
+            slots.largest_hole,
+            slots.end,
+            slots.peak,
+            slots.merges_this_frame,
         ),
         format!(
             "HLOD CPU   {} meshes ({:.2} MiB)  ·  {} pending  ·  {} evicted  ·  {:.2} MiB over budget",

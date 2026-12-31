@@ -74,7 +74,8 @@ pub struct ExtractionCache {
     light_local: Vec<lights::LocalLightEntry>,
     fast_geo_world: u64,
     fast_geo_cursor: engine_world::MessageCursor<engine_world::FastGeoDelta>,
-    fast_geo_asset_revision: u64,
+    fast_geo_dependents: HashMap<Source, HashSet<engine_world::FastGeoPageKey>>,
+    fast_geo_wind_columns: HashSet<engine_world::FastGeoPageKey>,
     fast_geo_foliage_offsets: (Option<u32>, Option<u32>),
     fast_geo_cache: HashMap<engine_world::FastGeoPageKey, FastGeoCacheEntry>,
     fast_geo_slots: FastGeoSlotAllocator,
@@ -160,9 +161,6 @@ impl ExtractionCache {
             self.previous_models.clear();
             self.handoffs = Default::default();
             self.retained_lights.clear();
-            if switched {
-                self.reset_fast_geo_cache();
-            }
         }
     }
 
@@ -236,8 +234,9 @@ impl ExtractionCache {
             extensions,
         } = input;
         self.reset_history_if_needed(world, time);
-        self.render_world
-            .prepare(world, assets, (foliage_skin_base, prev_foliage_skin_base));
+        let changes =
+            self.render_world
+                .prepare(world, assets, (foliage_skin_base, prev_foliage_skin_base));
         self.reused_items = 0;
         self.collect_affected_blocks(world, entity_skin_slices);
         let mut batches = reuse_vec(std::mem::take(&mut self.spare.batches), 0);
@@ -258,7 +257,8 @@ impl ExtractionCache {
 
         // Zero-entity FastGeoPage extraction fast path driven incrementally by `MessageCursor<FastGeoDelta>`:
         // - Non-assembly `FastGeoStaticCluster`s compile ONCE per mount into immutable `Arc<StaticPage>`s
-        let fast_geo = self.extract_fast_geo_pages(world, assets, &camera, &mut batches);
+        let fast_geo =
+            self.extract_fast_geo_pages(world, assets, &camera, changes.as_ref(), &mut batches);
 
         std::mem::swap(&mut self.previous_models, &mut self.current_models);
         let instance_count = batches

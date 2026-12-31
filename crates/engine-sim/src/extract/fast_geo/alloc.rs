@@ -1,78 +1,122 @@
 //! Dense reusable slot & static page ID allocators for zero-entity `FastGeoPage` batches.
 
+use engine_core::EntityId;
 use engine_render_api::snapshot::FAST_GEO_GEN_BIT;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Compact, collision-free surrogate `EntityId` allocator for mounted `FastGeoPage` batches.
-/// Uses `FAST_GEO_GEN_BIT` so indices start at `0` in a dedicated `FrameColumn` namespace,
-/// avoiding both random-hash collisions and huge sparse directory allocations while keeping
-/// GPU instance slots 100% stable across frames.
+use engine_telemetry::FastGeoSlotStats;
+
+/// Index by both start (coalescing) and size (one-span best fit). A batch
+/// can consume several smaller gaps before extending the live directory.
 #[derive(Default)]
 pub(in crate::extract) struct FastGeoSlotAllocator {
-    next_index: u32,
+    end: u32,
     next_gen: u32,
-    free: Vec<(u32, u32)>,
+    by_start: BTreeMap<u32, u32>,
+    by_size: BTreeSet<(u32, u32)>,
+    free: u32,
+    peak: u32,
+    merges: u32,
 }
 
 impl FastGeoSlotAllocator {
     pub(in crate::extract) fn reset(&mut self) {
-        self.next_index = 0;
-        self.free.clear();
-        self.next_gen = self.next_gen.wrapping_add(1);
+        self.by_start.clear();
+        self.by_size.clear();
+        self.free = 0;
+        self.peak = 0;
+        self.end = 0;
+        self.merges = 0;
     }
 
-    pub(super) fn alloc(&mut self, count: u32) -> ((u32, u32), u32) {
-        self.next_gen = self.next_gen.wrapping_add(1);
-        if self.next_gen == 0 || self.next_gen >= engine_core::EntityId::SYNTHETIC_PHYSICS_BIT {
-            self.next_gen = 1;
+    pub(super) fn begin_frame(&mut self) {
+        self.merges = 0;
+    }
+
+    pub(in crate::extract) fn stats(&self) -> FastGeoSlotStats {
+        FastGeoSlotStats {
+            live: self.end - self.free,
+            free: self.free,
+            largest_hole: self.by_size.last().map_or(0, |&(n, _)| n),
+            end: self.end,
+            peak: self.peak,
+            merges_this_frame: self.merges,
         }
-        let gen_id = self.next_gen | FAST_GEO_GEN_BIT;
+    }
+
+    fn add_hole(&mut self, start: u32, len: u32) {
+        debug_assert!(len != 0 && start + len < self.end);
+        self.by_start.insert(start, len);
+        self.by_size.insert((len, start));
+        self.free += len;
+    }
+
+    fn remove_hole(&mut self, start: u32, len: u32) {
+        self.by_start.remove(&start);
+        self.by_size.remove(&(len, start));
+        self.free -= len;
+    }
+
+    pub(super) fn allocate(&mut self, count: usize, ids: &mut Vec<EntityId>) {
+        debug_assert!(ids.is_empty());
         if count == 0 {
-            return ((0, 0), gen_id);
-        }
-        if let Some(pos) = self.free.iter().position(|&(_, len)| len >= count) {
-            let (start, len) = self.free[pos];
-            if len == count {
-                self.free.swap_remove(pos);
-            } else {
-                self.free[pos] = (start + count, len - count);
-            }
-            return ((start, count), gen_id);
-        }
-        let start = self.next_index;
-        self.next_index = self
-            .next_index
-            .checked_add(count)
-            .expect("FastGeo surrogate index space exhausted");
-        ((start, count), gen_id)
-    }
-
-    pub(super) fn free(&mut self, range: (u32, u32)) {
-        let (start, len) = range;
-        if len == 0 {
             return;
         }
-        self.free.push((start, len));
-        self.free.sort_unstable_by_key(|&(s, _)| s);
-        let mut write = 0usize;
-        for read in 0..self.free.len() {
-            let (s, l) = self.free[read];
-            if write > 0 {
-                let (ps, pl) = self.free[write - 1];
-                if ps + pl == s {
-                    self.free[write - 1].1 = pl + l;
-                    continue;
-                }
-            }
-            self.free[write] = (s, l);
-            write += 1;
+        let mut remaining = u32::try_from(count).expect("FastGeo column count overflow");
+        self.end
+            .checked_add(remaining.saturating_sub(self.free))
+            .expect("FastGeo surrogate index space exhausted");
+        self.next_gen += 1;
+        if self.next_gen == EntityId::SYNTHETIC_PHYSICS_BIT {
+            self.next_gen = 1;
         }
-        self.free.truncate(write);
-        while let Some(&(s, l)) = self.free.last() {
-            if s + l == self.next_index {
-                self.next_index = s;
-                self.free.pop();
-            } else {
+        let generation = self.next_gen | FAST_GEO_GEN_BIT;
+        ids.reserve(count);
+        // Choose one fitting span if possible. Otherwise consume holes in
+        // ascending order so the emitted column itself is the retirement list.
+        let single = self.by_size.range((remaining, 0)..).next().copied();
+        while remaining > 0 {
+            let Some((len, start)) = single.or_else(|| {
+                self.by_start
+                    .first_key_value()
+                    .map(|(&start, &len)| (len, start))
+            }) else {
+                let start = self.end;
+                self.end += remaining;
+                self.peak = self.peak.max(self.end);
+                ids.extend((start..self.end).map(|i| EntityId::new(i, generation)));
                 break;
+            };
+            self.remove_hole(start, len);
+            let used = remaining.min(len);
+            ids.extend((start..start + used).map(|i| EntityId::new(i, generation)));
+            if len > used {
+                self.add_hole(start + used, len - used);
+            }
+            remaining -= used;
+        }
+    }
+
+    pub(super) fn free(&mut self, ids: &[EntityId]) {
+        for run in ids.chunk_by(|a, b| b.index == a.index + 1) {
+            let mut start = run[0].index;
+            let mut end = start + run.len() as u32;
+            if let Some((&left, &len)) = self.by_start.range(..start).next_back()
+                && left + len == start
+            {
+                self.remove_hole(left, len);
+                start = left;
+                self.merges += 1;
+            }
+            if let Some(&len) = self.by_start.get(&end) {
+                self.remove_hole(end, len);
+                end += len;
+                self.merges += 1;
+            }
+            if end == self.end {
+                self.end = start;
+            } else {
+                self.add_hole(start, end - start);
             }
         }
     }

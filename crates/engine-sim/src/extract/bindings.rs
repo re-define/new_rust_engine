@@ -113,7 +113,7 @@ impl RenderWorld {
         world: &World,
         assets: &AssetRegistry,
         offsets: (Option<u32>, Option<u32>),
-    ) {
+    ) -> Option<HashSet<Source>> {
         self.stats = Default::default();
         self.dirty.clear();
         self.discontinuities.clear();
@@ -121,7 +121,18 @@ impl RenderWorld {
         let mesh_delta = assets.poll_changes_of::<MeshAsset>(&mut self.mesh_cursor);
         let asm_delta =
             assets.poll_changes_of::<engine_assets::NaniteAssemblyAsset>(&mut self.assembly_cursor);
-        let assets_overflowed = mesh_delta.is_overflowed() || asm_delta.is_overflowed();
+        // One journal poll serves ECS bounds and the FastGeo dependency index.
+        // None denotes overflow of either typed journal.
+        let updates =
+            mesh_delta
+                .as_slice()
+                .zip(asm_delta.as_slice())
+                .map(|(meshes, assemblies)| {
+                    let mut sources = HashSet::with_capacity(meshes.len() + assemblies.len());
+                    sources.extend(meshes.iter().copied().map(Source::Mesh));
+                    sources.extend(assemblies.iter().copied().map(Source::Assembly));
+                    sources
+                });
         macro_rules! overflowed { ($($ty:ty),*) => { $(world.delta::<$ty>(self.tick).is_overflowed())||* }; }
         let rebuild = switched
             || overflowed!(
@@ -139,7 +150,7 @@ impl RenderWorld {
                 BoneSocketAttachment,
                 SkeletonComponent
             );
-        if rebuild || assets_overflowed || self.foliage_offsets != offsets {
+        if rebuild || updates.is_none() || self.foliage_offsets != offsets {
             self.stats.retired = self.blocks.len();
             self.blocks.clear();
             self.dependents.clear();
@@ -149,8 +160,7 @@ impl RenderWorld {
         }
         self.bounds.begin_frame(
             assets,
-            mesh_delta.as_slice(),
-            asm_delta.as_slice(),
+            updates.as_ref(),
             rebuild && self.source != 0,
             |source| {
                 if let Some(blocks) = self.dependents.get(&source) {
@@ -165,7 +175,7 @@ impl RenderWorld {
             self.bindings.clear();
         }
         if self.tick == world.change_tick() {
-            return;
+            return updates;
         }
         macro_rules! field {
             ($ty:ty,$cut:expr,$($field:ident).+,$value:expr) => {
@@ -193,5 +203,6 @@ impl RenderWorld {
             x.bone_index
         )));
         self.tick = world.change_tick();
+        updates
     }
 }

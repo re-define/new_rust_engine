@@ -216,3 +216,164 @@ fn fast_geo_zero_entity_extraction_reuses_shared_batch_and_unmounts_cleanly() ->
     assert_eq!(c3.scene.instance_count(), 0);
     Ok(())
 }
+
+#[test]
+fn fast_geo_refreshes_only_dependencies_including_late_parts_and_overflow() -> anyhow::Result<()> {
+    use engine_core::AssetHandle;
+    use engine_world::{FastGeoInstance, FastGeoPage, FastGeoTransformMode};
+    use glam::IVec3;
+
+    let assets = AssetRegistry::with_journal_capacity(4);
+    let mut world = World::new(Default::default(), 1)?;
+    let cube = assets.insert_named("fixed", primitives::unit_cube());
+    let mut fixed = FastGeoPage::new(IVec3::ZERO, 0);
+    fixed.instances.push(FastGeoInstance {
+        mesh: cube.id,
+        ..Default::default()
+    });
+    fixed.compact_clusters(128., FastGeoTransformMode::Auto);
+    world.mount_fast_geo_page(Arc::new(fixed));
+    let mut overlay = FastGeoPage::new(IVec3::X, 1);
+    let assembly = AssetId::from_path("assembly");
+    overlay.instances.push(FastGeoInstance {
+        assembly,
+        ..Default::default()
+    });
+    world.mount_fast_geo_page(Arc::new(overlay));
+    let mut cache = ExtractionCache::default();
+    let first = cache.extract(&world, &assets, test_input(1));
+    assert_eq!(first.scene.instance_count(), 1);
+    let fixed = &first.scene.static_frame.fast_geo_pages[0];
+    assets.insert_named("unrelated", primitives::unit_cube());
+    let next = cache.extract(&world, &assets, test_input(2));
+    assert!(Arc::ptr_eq(
+        fixed,
+        &next.scene.static_frame.fast_geo_pages[0]
+    ));
+    let part = AssetId::from_path("late_part");
+    let make = |id| NaniteAssemblyAsset {
+        name: "assembly".into(),
+        parts: vec![NaniteAssemblyPart {
+            name: "part".into(),
+            mesh: AssetHandle::new(id),
+            material: AssetHandle::new(AssetId::INVALID),
+        }],
+        placements: vec![AssemblyPartPlacement {
+            part_index: 0,
+            local_transform: Mat4::IDENTITY,
+            bone_index: u32::MAX,
+            tint: [1.; 4],
+        }],
+        bounds_radius: 1.,
+    };
+    assets.insert_with_id(assembly, make(part));
+    let late = cache.extract(&world, &assets, test_input(3));
+    assert_eq!(late.scene.instance_count(), 2);
+    let mut mesh = primitives::unit_cube();
+    mesh.bounds_radius = 10.;
+    assets.insert_with_id(part, mesh);
+    let refreshed = cache.extract(&world, &assets, test_input(4));
+    let batch = refreshed.scene.instance_batches().next().unwrap();
+    assert!(batch.bounds[0].radius >= 10.);
+    assert!(Arc::ptr_eq(
+        fixed,
+        &refreshed.scene.static_frame.fast_geo_pages[0]
+    ));
+    assets.insert_with_id(assembly, make(cube.id));
+    let replaced = cache.extract(&world, &assets, test_input(5));
+    let before = replaced.scene.instance_batches().next().unwrap();
+    assert!(before.bounds[0].radius < 10.);
+    assets.insert_with_id(part, primitives::unit_cube());
+    let stable = cache.extract(&world, &assets, test_input(6));
+    assert_eq!(
+        before.geometry.as_ptr(),
+        stable
+            .scene
+            .instance_batches()
+            .next()
+            .unwrap()
+            .geometry
+            .as_ptr()
+    );
+    for _ in 0..5 {
+        assets.insert_with_id(cube.id, primitives::unit_cube());
+    }
+    let rebuilt = cache.extract(&world, &assets, test_input(7));
+    assert!(!Arc::ptr_eq(
+        fixed,
+        &rebuilt.scene.static_frame.fast_geo_pages[0]
+    ));
+    assert_eq!(rebuilt.scene.instance_count(), 2);
+    world.unmount_fast_geo_page(IVec3::X, 1);
+    for _ in 0..5 {
+        world.advance_message_epoch();
+    }
+    let trimmed = cache.extract(&world, &assets, test_input(8));
+    assert_eq!(trimmed.scene.instance_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn fragmented_fast_geo_columns_reuse_holes_without_rewriting_a_submitted_frame()
+-> anyhow::Result<()> {
+    use engine_world::{FastGeoInstance, FastGeoPage};
+    use glam::IVec3;
+
+    let assets = AssetRegistry::new();
+    let cube = assets.insert_named("flat", primitives::unit_cube());
+    let mut world = World::new(Default::default(), 1)?;
+    let mut cache = ExtractionCache::default();
+    let mount = |world: &mut World, x, len| {
+        let mut page = FastGeoPage::new(IVec3::X * x, 0);
+        page.instances.extend((0..len).map(|i| FastGeoInstance {
+            world_position: DVec3::new(128. * f64::from(x), 0., f64::from(i)),
+            mesh: cube.id,
+            ..Default::default()
+        }));
+        world.mount_fast_geo_page(Arc::new(page));
+    };
+    for x in 0..32 {
+        mount(&mut world, x, 32);
+    }
+    let old = cache.extract(&world, &assets, test_input(1));
+    let ids = |snapshot: &engine_render_api::RenderSnapshot| {
+        snapshot
+            .scene
+            .instance_batches()
+            .flat_map(|v| v.entities.iter().copied())
+            .collect::<HashSet<_>>()
+    };
+    let before = ids(&old);
+    assert_eq!(before.len(), 1024);
+    for x in (0..32).step_by(2) {
+        world.unmount_fast_geo_page(IVec3::X * x, 0);
+    }
+    let retained = ids(&cache.extract(&world, &assets, test_input(2)));
+    let holes = cache.fast_geo_slot_stats();
+    assert_eq!((holes.free, holes.largest_hole, holes.end), (512, 32, 1024));
+    mount(&mut world, 40, 64);
+    let remounted = cache.extract(&world, &assets, test_input(3));
+    let live = ids(&remounted);
+    let packed = cache.fast_geo_slot_stats();
+    assert_eq!((packed.live, packed.free, packed.peak), (576, 448, 1024));
+    assert_eq!(
+        live.iter().map(|id| id.index).collect::<HashSet<_>>().len(),
+        576
+    );
+    assert!(retained.is_subset(&live));
+    assert!(
+        live.difference(&retained)
+            .all(|id| id.index < 1024 && !before.contains(id))
+    );
+    assert_eq!(ids(&old), before);
+    for x in (1..32).step_by(2).chain([40]) {
+        world.unmount_fast_geo_page(IVec3::X * x, 0);
+    }
+    let empty = cache.extract(&world, &assets, test_input(4));
+    let retired = cache.fast_geo_slot_stats();
+    assert_eq!((retired.live, retired.free, retired.end), (0, 0, 0));
+    assert_eq!(empty.scene.instance_count(), 0);
+    assert!(cache.fast_geo_dependents.is_empty());
+    assert_eq!(ids(&remounted), live);
+    Ok(())
+}
