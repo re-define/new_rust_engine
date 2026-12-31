@@ -14,6 +14,10 @@
 
 [gltf_dependencies](../../crates/engine-assets/src/gltf_loader.rs)让工作台导入和游戏发布共用同一份相对 URI 规则。JSON 和 GLB 的外部图像与缓冲区都要收集，内嵌数据跳过，解码后拒绝上级路径和外部协议。调用方继续核对文件的规范路径和真实根目录。
 
+[项目资源加载](../../crates/engine-sim/src/scene/project.rs)将模型交给 `load_gltf_scene`，独立图片交给 `load_image_texture`。[glTF 纹理导入器](../../crates/engine-assets/src/gltf_loader/assets.rs)接管解码后的像素，按通道宽度、图像尺寸和实收字节检查整个批次，完成转换后再发布纹理句柄。某张图像出错时会报告模型路径和图像序号，该批未发布的像素随返回释放。
+
+RGBA8 图像沿用解码器交出的缓冲，Alpha 小于 250 的像素会参与材质遮罩判定。glTF 的 R8 扩展成灰度，RG8 保留红绿通道、蓝色补零，RGB8 保留原色，这三类都补不透明 Alpha。glTF 高位深图像沿用白色回退并记录来源，独立图片继续使用图像库的 RGBA8 转换。两条路径的高位深处理有差异。
+
 源数据经过规范化、内容键计算、派生物构建和归档校验后才能发布。重载要更新对应类型的版本，消费端据此重做映射。相同图像作为颜色或法线时有不同采样语义。
 
 ### 已烘焙的 HLOD 网格
@@ -131,7 +135,7 @@ crates/engine-assets/src/
 ├── coverage.rs               # 192x192 正交深度 26 方向双层遮挡与发光背板 CoverageProxy 烘焙
 ├── cache.rs                  # publish() 同目录 NamedTempFile + persist 原子缓存发布
 ├── gltf_loader.rs            # glTF 2.0 / GLB 场景遍历与 KHR_texture_transform 解析
-│   └── assets.rs             # 贴图、材质、骨骼与网格原语提取注册
+│   └── assets.rs & tests.rs  # 贴图、材质、骨骼与网格原语提取注册，图像载荷与通道回归
 ├── bcn.rs                    # 纹理压缩与 SVT 虚拟纹理顶层接口
 │   ├── archive.rs            # .vtex v5 Header、Root Tile 置顶目录、CRC32 校验与按需 LZ4 解码
 │   ├── cook.rs               # TextureBake、SVT 136x136 边框瓦片多线程编码与缓存键装配
@@ -168,6 +172,8 @@ crates/engine-assets/src/
 [分页测试](../../crates/engine-assets/src/dag_paging/tests.rs)用真实写入器给错配的根组、BVH、页号和修订记录重算 CRC。校验和正确时仍应拒绝越界或错配的归档，恢复原数据后可重新打开。多页蒙皮网格还会逐页比对原始字节，并验证按依赖安装与逆序驱逐的割集。
 
 [纹理归档测试](../../crates/engine-assets/src/bcn/archive/tests.rs)逐级检查直接纹理的字节与对齐填充，逐瓦片对照内存和文件结果。复用解压缓冲时，第二块即使 CRC 正确，只要展开长度短一个字节，审计也必须失败。
+
+[图像导入测试](../../crates/engine-assets/src/gltf_loader/tests.rs)从临时 glTF 与 PNG 检查像素、采样空间、材质引用和文件来源。另将错误载荷放在合法图像之后，核对失败时注册表版本不变，修复后可复用原始 RGBA8 缓冲。
 
 ### 关联文档
 

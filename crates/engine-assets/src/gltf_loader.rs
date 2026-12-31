@@ -1,6 +1,8 @@
 //! glTF mesh, skin, material and scene hierarchy import.
 
 mod assets;
+#[cfg(test)]
+mod tests;
 
 use crate::registry::AssetRegistry;
 use crate::types::{MaterialAsset, MeshAsset, ShadingModel, SkeletonAsset, TextureAsset};
@@ -85,7 +87,7 @@ pub fn load_image_texture(
 ) -> Result<AssetHandle<TextureAsset>> {
     let img = image::open(path)
         .with_context(|| format!("open image texture {}", path.display()))?
-        .to_rgba8();
+        .into_rgba8();
     let (width, height) = img.dimensions();
     Ok(registry.insert_named_from_path(
         key,
@@ -309,7 +311,7 @@ pub fn load_gltf_scene(
         path,
         doc: &doc,
     };
-    let textures = import_gltf_textures(&ctx, &images);
+    let textures = import_gltf_textures(&ctx, images)?;
     let materials = import_gltf_materials(&ctx, &textures, default_shading);
     let skeletons = import_gltf_skeletons(&ctx, &buffers);
     let mesh_prims = import_gltf_meshes(&ctx, &buffers, &mat_uv_xforms, &materials);

@@ -4,6 +4,7 @@ use super::{GltfContext, UvTransform2D};
 use crate::types::{
     MaterialAsset, MaterialFlags, MeshAsset, ShadingModel, SkeletonAsset, TextureAsset,
 };
+use anyhow::{Context, Result, ensure};
 use engine_core::AssetHandle;
 use glam::Mat4;
 use std::collections::{HashMap, HashSet};
@@ -23,8 +24,8 @@ pub(super) struct ImportedMaterials {
 
 pub(super) fn import_gltf_textures(
     ctx: &GltfContext<'_>,
-    images: &[gltf::image::Data],
-) -> ImportedTextures {
+    mut images: Vec<gltf::image::Data>,
+) -> Result<ImportedTextures> {
     let mut linear_images = HashSet::new();
     for mat in ctx.doc.materials() {
         if let Some(n) = mat.normal_texture() {
@@ -38,47 +39,31 @@ pub(super) fn import_gltf_textures(
         }
     }
 
-    let doc_images: Vec<_> = ctx.doc.images().collect();
-    let mut handles = Vec::with_capacity(images.len());
+    let sources = ctx.doc.images();
+    ensure!(
+        sources.len() == images.len(),
+        "{} declares {} images, decoded {}",
+        ctx.path.display(),
+        sources.len(),
+        images.len()
+    );
+    // Prepare the complete batch before publishing any handles. Conversion
+    // replaces each source immediately, releasing its original pixel storage.
     let mut has_alpha = Vec::with_capacity(images.len());
-    for (idx, img) in images.iter().enumerate() {
-        let (rgba8, alpha) = match img.format {
-            gltf::image::Format::R8G8B8A8 => {
-                let any_trans = img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] < 250);
-                (img.pixels.clone(), any_trans)
+    for (idx, image) in images.iter_mut().enumerate() {
+        let alpha = prepare_rgba8(image, ctx.path, idx)
+            .with_context(|| format!("glTF image {idx} in {}", ctx.path.display()))?;
+        has_alpha.push(alpha);
+    }
+    let mut handles = Vec::with_capacity(images.len());
+    for (idx, (img, src)) in images.into_iter().zip(sources).enumerate() {
+        let img_source = match src.source() {
+            gltf::image::Source::Uri { uri, .. } if !uri.starts_with("data:") => {
+                ctx.path.parent().map(|dir| dir.join(uri))
             }
-            gltf::image::Format::R8G8B8 => {
-                let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
-                for &[r, g, b] in img.pixels.as_chunks::<3>().0 {
-                    out.extend_from_slice(&[r, g, b, 255]);
-                }
-                (out, false)
-            }
-            gltf::image::Format::R8 => {
-                let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
-                for &g in &img.pixels {
-                    out.extend_from_slice(&[g, g, g, 255]);
-                }
-                (out, false)
-            }
-            gltf::image::Format::R8G8 => {
-                let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
-                for &[r, g] in img.pixels.as_chunks::<2>().0 {
-                    out.extend_from_slice(&[r, g, 0, 255]);
-                }
-                (out, false)
-            }
-            _ => (vec![255u8; (img.width * img.height * 4) as usize], false),
-        };
-        let img_source = doc_images
-            .get(idx)
-            .and_then(|src| match src.source() {
-                gltf::image::Source::Uri { uri, .. } if !uri.starts_with("data:") => {
-                    ctx.path.parent().map(|dir| dir.join(uri))
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| ctx.path.to_path_buf());
+            _ => None,
+        }
+        .unwrap_or_else(|| ctx.path.to_path_buf());
         let handle = ctx.registry.insert_named_from_path(
             &format!("{}::tex::{idx}", ctx.prefix),
             img_source,
@@ -87,14 +72,75 @@ pub(super) fn import_gltf_textures(
                 img.width,
                 img.height,
                 !linear_images.contains(&idx),
-                rgba8,
+                img.pixels,
             ),
         );
         handles.push(handle);
-        has_alpha.push(alpha);
     }
+    Ok(ImportedTextures { handles, has_alpha })
+}
 
-    ImportedTextures { handles, has_alpha }
+fn prepare_rgba8(
+    img: &mut gltf::image::Data,
+    path: &std::path::Path,
+    index: usize,
+) -> Result<bool> {
+    use gltf::image::Format;
+    let stride = match img.format {
+        Format::R8 => 1,
+        Format::R8G8 | Format::R16 => 2,
+        Format::R8G8B8 => 3,
+        Format::R8G8B8A8 | Format::R16G16 => 4,
+        Format::R16G16B16 => 6,
+        Format::R16G16B16A16 => 8,
+        Format::R32G32B32FLOAT => 12,
+        Format::R32G32B32A32FLOAT => 16,
+    };
+    let pixels = u64::from(img.width) * u64::from(img.height);
+    ensure!(
+        pixels > 0 && pixels.checked_mul(stride) == Some(img.pixels.len() as u64),
+        "invalid {}×{} {:?} payload ({} bytes)",
+        img.width,
+        img.height,
+        img.format,
+        img.pixels.len()
+    );
+    if img.format == Format::R8G8B8A8 {
+        return Ok(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] < 250));
+    }
+    let size = usize::try_from(pixels.checked_mul(4).context("RGBA8 size overflow")?)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size)
+        .context("reserve glTF RGBA8 pixels")?;
+    match img.format {
+        Format::R8G8B8 => {
+            for &[r, g, b] in img.pixels.as_chunks::<3>().0 {
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        Format::R8 => {
+            for &g in &img.pixels {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        Format::R8G8 => {
+            for &[r, g] in img.pixels.as_chunks::<2>().0 {
+                out.extend_from_slice(&[r, g, 0, 255]);
+            }
+        }
+        _ => {
+            // Preserve the existing high-depth fallback and expose its source.
+            eprintln!(
+                "glTF image {index} in {} uses {:?}, using white RGBA8 fallback",
+                path.display(),
+                img.format
+            );
+            out.resize(size, 255);
+        }
+    }
+    img.pixels = out;
+    img.format = Format::R8G8B8A8;
+    Ok(false)
 }
 
 pub(super) fn import_gltf_materials(
