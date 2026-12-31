@@ -6,37 +6,40 @@
 
 ## 职责与边界
 
-阴影阶段负责求光源可见性。光源是否投影由场景和提取端声明，光追加速结构归渲染内核，降噪与最终光照分别消费阴影结果。
+[运行时](../../crates/engine-runtime/src/render_systems.rs)在可见性和材质阶段后调用 `add_shadow_systems`。主光源与投影实例由场景和提取端声明，光追加速结构归渲染内核。阴影阶段写入 `prod::ShadowMask`。[直接光](../../crates/render-lighting/src/direct.rs)优先读降噪后的 `FilteredShadow`，开启阴影且没有滤波结果时读取原始遮罩。
 
-- **工作区依赖**　`engine-render-core`、`engine-rhi`（构建依赖 `engine-shader-build`；依赖边界见 [contracts-and-interfaces.md](../contracts-and-interfaces.md)）
+- **工作区依赖**　`engine-render-core`、`engine-rhi`（构建依赖 `engine-shader-build`，依赖边界见 [contracts-and-interfaces.md](../contracts-and-interfaces.md)）
 
 ## 数据流与生命周期
 
-根据设备与配置选择射线或 VSM 路径。射线依赖当前几何和实例掩码。VSM 依赖级联、页映射与脏区更新。视口切换、光源方向变化或缓存失效时重新确认可用页。
+主阴影有两类独立的历史。VSM 在视口的物理页池缓存静态深度，按光源投影、页坐标和投影物签名判断复用。[时间滤波](../../crates/render-denoise/src/temporal.rs)按视口保存像素历史，只有启用降噪且存在有效主光源时才运行。[ViewHistory](../../crates/engine-render-core/src/history.rs)在镜头切换、帧号不连续、投影改变、主阴影开关或实际光追模式切换时拒绝旧阴影历史。
 
 ### 光追与虚拟阴影图
 
-`render-shadow`（共 **24 个着色器目标**　15 Compute + 9 Raster，含 `FIXED_OPAQUE_SURFACES` 与 `NO_INTERPRETED_MATERIALS` 特化变体）向黑板交付 `prod::ShadowMask`，按硬件光追激活态在两条后端间择一录制：
+[RenderConfig](../../crates/engine-render-api/src/config.rs) 分别协商主阴影和二次表面查询。默认 `Auto` 在设备支持光追且 `shadow_job_limit` 未设测试上限时请求光追。显式 `Mega` 在设备不支持时返回错误。`Vsm` 可与硬件反射并存。关闭阴影时两条主阴影路径均不录制。
 
-1. **硬件光追阴影路径（`RayShadow`，当 `rays.primary() != 0` 时启用，运行于 `RdgQueue::AsyncCompute`）**　单 Pass `[128,1,1]` 16×8 Morton 瓦片 LDS 活跃光线紧致化 `RayQuery` 太阳圆盘软阴影（按场景能力选择 `fixed`/`no_vm`/完整三管线，无曲面细分时跳过 `surface_buf`/`GpuMaterial` 读取；`prod::ShadowMask` 标记 `async = true`）；仅走该路径的视口无需初始化 `VsmShadowState`（80 MiB 主资源与页账本）。
-2. **5 级联滚动 Clipmap 虚拟阴影图路径（15 阶段 VSM 流水线）**　5 层级联（物理页宽 `[8, 16, 32, 64, 128] m`）$\times 8 \times 8 = 320$ 个虚拟页映射至 256 个物理瓦片池（`2048×4096 R32Sfloat`，上下双切片分离静态缓存与动态重绘），`Vsm::ClearMask` 与 `Vsm::Invalidate` 运行于 `RdgQueue::AsyncCompute`。9 条帧内队列（`VSM_BVH_NODES_A/B`、`VSM_CLUSTER_CANDIDATES`、`VSM_VISIBLE_NEAR/FAR`、`VSM_NEAR/FAR_BRICKS`、`VSM_NEAR/FAR_TRIANGLES`）经 `env.transient_buffer_typed(...)` 接入 `TransientBufferPool`，与生存区间互不重叠的可见性/光照缓冲共享物理堆。光栅片元（`vsm_raster`、`brick_shadow_frag`）在纹理镂空与 12 步 DDA 前执行脏页校验与松弛 Early-Z 预检，Mesh 阶段预乘 `shadow_mvp`，SMRT 遮罩对同物理页采样复用页表查询。`VsmShadowState` 经 `get_or_init_with_retire` 托管绑定与退役，结合队列溢出根簇自愈回退、SMRT 接触硬化软阴影、远景 $\pm 720\text{ m}$ 级联 PCF 与近距 `VisBuffer64` 屏幕空间接触阴影。
+1. **硬件光追**　当 `rays.primary() != 0` 时，`MegaGeometryRayShadows` 在异步计算队列按 16×8 Morton 瓦片压紧活跃光线，再通过 `RayQuery` 计算太阳圆盘软阴影。按场景选择 `fixed`、`no_vm` 或完整管线。仅走这条路径的视口不创建 `VsmShadowState`。
+2. **虚拟阴影图**　开启阴影且 `rays.primary() == 0` 时，VSM 最多执行 15 个逻辑阶段。5 层级联的页宽分别为 8、16、32、64、128 m。每层 8×8 页，共 320 个虚拟页映射到 256 个物理瓦片。双切片池为 `2048×4096 R32Sfloat`。`VsmClearMask` 和 `VsmInvalidate` 使用异步计算队列。近景光栅先检查脏页和已记录深度，再做纹理镂空测试或体素步进。SMRT 解析覆盖不足时混合远景 PCF。
 
-[`RenderConfig::use_ray_scene`](../../crates/engine-render-api/src/config.rs) 将主阴影与二次表面查询分开协商：显式 `Vsm` 可与硬件反射并存；`Auto` 仅在支持硬件光追且未指定阴影队列测试上限时选择光追主阴影；关闭阴影时两条路径均不录制；显式请求 `Mega` 而设备不支持时返回错误。
+无细分时可省去位移偏置所需的材质查询。但[光追着色器](../../shaders/shadow/ray_shadow.slang)仍会读取背光面的表面键与材质来判断次表面散射和薄层透射，因此 RDG 始终保留 `surface_buf` 和材质表读依赖。开启镂空时，[命中覆盖测试](../../shaders/raytracing/ray_coverage.slang)还会读取命中表和虚拟纹理，标记被访问的流送几何页。
 
 ### 计算方法与适用条件
 
 #### `RayShadow` 太阳圆盘抖动与位移表面防自遮挡偏置（`shaders/shadow/ray_shadow.slang`）
-- `MegaGeometryRayShadows` 以 `ComputeStorageRead` 读取 `camera_buf`，从 `GpuCamera` 获取主光向量、光源角半径与帧号；按像素索引和帧号生成哈希种子，调用 [sampleDisk](../../shaders/sampling/sequence.slang) 以 $\varphi=2\pi u_x,\ \rho=\sqrt{u_y}$ 均匀采样圆盘，构造 $\mathbf{d}=\operatorname{normalize}(\mathbf{L}_\odot+r_\odot\mathbf{u}_{\rm disk})$（直接光 BRDF 仍按圆盘中心求值）。背光表面仅在植被、Toon、次表面散射或薄层透射时发射，发光表面跳过。
-- 位移曲面在可见性缓冲中已细分而 TLAS 可能仍为基底网格：对带 `MAT_FLAG_TESSELLATE_DISPLACE` 的材质，先运行 `offsetSurface`，再沿法线增加 `clamp(displacement.x + displacement.y, 0, 0.35)` m 起点偏移以抑制代理几何自遮挡。
+- `MegaGeometryRayShadows` 以 `ComputeStorageRead` 读取 `camera_buf`，从 `GpuCamera` 获取主光向量、光源角半径与帧号。按像素索引和帧号生成哈希种子，调用 [sampleDisk](../../shaders/sampling/sequence.slang) 以 $\varphi=2\pi u_x,\ \rho=\sqrt{u_y}$ 均匀采样圆盘，构造 $\mathbf{d}=\operatorname{normalize}(\mathbf{L}_\odot+r_\odot\mathbf{u}_{\rm disk})$（直接光 BRDF 仍按圆盘中心求值）。背光表面仅在植被、Toon、次表面散射或薄层透射时发射，发光表面跳过。
+- 位移曲面在可见性缓冲中已细分而 TLAS 可能仍为基底网格。对带 `MAT_FLAG_TESSELLATE_DISPLACE` 的材质，先运行 `offsetSurface`，再沿法线增加 `clamp(displacement.x + displacement.y, 0, 0.35)` m 起点偏移以抑制代理几何自遮挡。
 
 #### VSM 静态/动态双切片缓存、图契约与溢出自愈（`shaders/shadow/vsm_*.slang`、`shaders/shadow/cluster_shadow_cull.slang`）
 - **视口与帧边界**　使用 VSM 的视口在 `viewport.features` 持有深度缓冲（32 MiB）、双切片池图像（32 MiB）、远景深度图（16 MiB）及页账本，按视口退役时间线归还绑定。不可变管线位于 `shared.features`。`VsmClearMask` 每帧绑定一次资源并在 `prod::DynamicMask` 黑板槽发布 `VsmContext`，`VsmMark` 及后续阶段借用同一上下文与 `RdgBufferId`。
-- **帧常量与读写契约**　[系统声明](../../crates/render-shadow/src/schedule.rs) 以 `View` 与 `ShadowView` 区分相机和裁剪图帧。失效、标记、遍历、剔除、根簇重试与遮罩解析以 `ComputeStorageRead` 读取 `camera_buf` 与 `vsm_frame_buf`；页分配只读后者，纯清零、队列检查与页合并均不读此两项；存在绘制时近景光栅以 `GraphicsStorageRead` 读取两项，远景仅读相机（`VsmRaster::frame == 0`）。`VsmAllocate` 完整覆盖 320 项映射与 30 个掩码字（初始化仅清持久标签）；`ShadowCull` 读取 `WantedPages`；近/远景光栅均声明读取蒙皮矩阵；`ShadowCheck` 与 `ShadowCheckRetry` 保留生成阶段的三角形与砖块容量上限（无体素时砖块上限为 0），不额外申请临时任务列表。
-- **无序 64-bit 静态签名与波前聚合**　`vsm_invalidate` 与 `vsm_mark` 采用波前聚合原子并带 Clipmap 中心与远景视锥守卫，对落入虚拟页的静态实例计算可交换 `(Add, Xor)` 几何与 Alpha Cutout 版本哈希；相机滚动时命中的静态页复用上切片（`y + 0`），移动角色仅标记下切片（`y + 2048`）重绘并在 `VsmMerge` 中取 `max(static_depth, dynamic_depth)` 合成；`brick_shadow_mesh` 以解析正交 `svp`、`invert3x3(model)` 与 `lane == 0` LDS 广播执行每砖初始化。
-- **队列溢出恢复（`ShadowCheck -> ShadowRetry`）**　若极端特写导致近/远簇或体素砖块候选队列溢出，`cs_check` 立即作废截断的间接参数并触发 `CARGS_SHADOW_RETRY` 退回常驻根簇割集重剔除。若重试仍溢出，则丢弃受影响绘制并报告溢出，近景失败时使映射失效。
+- **帧常量**　[系统声明](../../crates/render-shadow/src/schedule.rs)以 `View` 与 `ShadowView` 区分相机和级联帧。失效、标记、遍历、剔除、根簇重试与遮罩解析读取 `camera_buf` 与 `vsm_frame_buf`。页分配仅读后者，纯清零、队列检查与页合并均不读这两项。存在绘制时近景光栅读取两项，远景仅读相机（`VsmRaster::frame == 0`）。`VsmAllocate` 完整覆盖 320 项映射与 30 个掩码字，初始化仅清持久标签。
+- **间接地址**　`VsmInvalidateDynamicPass`、实例播种、各层 BVH、簇剔除和根簇重试均经 `GpuSceneCache::cluster_tables` 登记 `mesh_table_buf` 和 `assembly_transforms_buf` 的计算读取。`IndexedShadowCull` 只需其中的网格表。近远景光栅有绘制时声明网格表的图形读取，有簇绘制时再读装配表。两条光栅路径均登记蒙皮矩阵。`ShadowCull` 还读取 `WantedPages`。
+- **瞬态队列**　节点、候选、可见索引及三角形与砖块任务经 `transient_buffer_typed` 申请，只有生存期互斥时才可共用物理内存。[遍历](../../crates/render-shadow/src/culling.rs)先校验深度。单层 BVH 只读播种队列 A，省去 B 的 524,288 个 16 字节槽位。多层在 A、B 之间交替，最后一层没有输出队列。8 MiB 是单层少申请的逻辑容量，实际物理堆用量还取决于别名和复用。
+- **批次与顺序**　[索引光栅](../../crates/render-shadow/src/raster.rs)按近、远投影标志分别筛选批次。连续区间直接借用原切片，间断时只复制匹配项。保留原始 `batch_idx` 和 `base_instance`，以便复用间接参数与可见索引。近景每实例最多覆盖五层，远景每实例一项。
+- **无序 64-bit 静态签名与波前聚合**　`vsm_invalidate` 与 `vsm_mark` 采用波前聚合原子并带 Clipmap 中心与远景视锥守卫，对落入虚拟页的静态实例计算可交换 `(Add, Xor)` 几何与 Alpha Cutout 版本哈希。相机滚动时命中的静态页复用上切片（`y + 0`），移动角色仅标记下切片（`y + 2048`）重绘并在 `VsmMerge` 中取 `max(static_depth, dynamic_depth)` 合成。`brick_shadow_mesh` 以解析正交 `svp`、`invert3x3(model)` 与 `lane == 0` LDS 广播执行每砖初始化。
+- **队列溢出恢复**　`ShadowCheck` 与 `ShadowCheckRetry` 使用生成时的三角形和砖块容量上限，无体素时砖块上限为 0。两次检查均不申请任务列表。首次溢出时 `cs_check` 作废受影响的间接参数，触发 `CARGS_SHADOW_RETRY` 用常驻根簇重剔除，保留未溢出的另一组队列。重试仍溢出时丢弃受影响绘制，记录溢出并使失败的近景映射失效。
 
 #### SMRT（Shadow Map Ray Tracing）接触硬化锥判据（`shaders/shadow/shadow_mask.slang`）
-发射 6 条圆盘光线 $\times$ 3 步二次步进 $d_s = (s/3)^2 \frac{p_{\max}}{\tan\theta_\odot}$，按接触硬化半影锥判定遮挡：
+发射 6 条圆盘光线 $\times$ 3 步二次步进 $d_s = (s/3)^2 \frac{p_{\max}}{\tan\theta_\odot}$，按半影锥判定遮挡。
 $$\|\mathbf{r}\|\cdot d_s \tan\theta_\odot \le 1.35\cdot \max\!\Big((z_{\text{occ}} - z_q)\tan\theta_\odot,\ 1.15\,\Delta_{\text{texel}}\Big)$$
 在 Clipmap 边界外以相对 Clipmap 中心距离按需混入 12-tap Poisson PCF 远景级联（含 Reverse-Z `+0.00025` 偏置与统一 IGN 旋转），并叠乘 $55\text{ m}$ 内基于**线性视空间深度**的 4 步 `VisBuffer64` 屏幕空间微接触阴影。
 
@@ -58,15 +61,17 @@ crates/render-shadow/
     └── schedule.rs  # add_shadow_systems 双后端条件图编排
 ```
 
-- **Push Constants**　共享片元前缀 `VsmRaster` (24 B) 以及 12 个派发/绘制结构：`VsmTilePush` (24 B)、`VsmMarkPush` (40 B)、`RayShadowPush` (48 B)、`VsmInvalidPush` (48 B)、`ShadowDepthPush` (64 B)、`VsmAllocPush` (64 B)、`ShadowMaskPush` (64 B)、`ClusterShadowPush` (72 B)、`BrickShadowPush` (80 B)、`IndexedShadowPush` (88 B)、`ShadowWalkPush` (104 B)、`ShadowCullPush` (128 B)。
+- **Push Constants**　共享片元前缀 `VsmRaster` (24 B) 以及 12 个派发和绘制结构使用编译期 ABI 校验，分别为 `VsmTilePush` (24 B)、`VsmMarkPush` (40 B)、`RayShadowPush` (48 B)、`VsmInvalidPush` (48 B)、`ShadowDepthPush` (64 B)、`VsmAllocPush` (64 B)、`ShadowMaskPush` (64 B)、`ClusterShadowPush` (72 B)、`BrickShadowPush` (80 B)、`IndexedShadowPush` (88 B)、`ShadowWalkPush` (104 B)、`ShadowCullPush` (128 B)。
 
 ## 验证与排障
 
-在仓库根目录运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。
+在仓库根目录运行 `cargo test -p render-shadow --lib --offline --locked`，覆盖单层与多层节点队列、三角形与砖块重试容量，以及五个索引批次的 243 种投影策略组合。CPU 测试只验证分配请求和提交数据。
 
-固定接收面、遮挡物与单灯，分别比较开关投影和两种后端。暗部不明显时先查直射贡献与可见性，再区分反射、环境光和曝光。长路线检查页溢出与实例缺失。
+真机运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。[图捕获断言](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/graph/contracts.rs)核对已执行节点的真实缓冲读取。[阴影回归](../../crates/engine-gpu-tests/tests/gpu_suite/memory_and_shadows/shadows.rs)检查单侧溢出、恢复容量后的完整重绘和槽位复用或网格重载后的静态页失效。路径未执行时不能从图中的缺席推定已通过。
+
+固定接收面、遮挡物与单灯，分别比较开关投影和两种后端。暗部不明显时先查直射贡献与可见性，再区分反射、环境光和曝光。长路线重点看 `shadow_retried`、`shadow_jobs_dropped` 和 `vsm_cache_hits`。重试后有丢弃时应先定位哪一组容量不足。
 
 ### 关联文档
 
-- 太阳阴影时间降噪器（`TemporalShadow`）：[render-denoise.md](render-denoise.md)
-- 多光源随机阴影（MegaLights）：[render-lighting.md](render-lighting.md)
+- 太阳阴影时间降噪器（`TemporalShadow`）见 [render-denoise.md](render-denoise.md)
+- 多光源随机阴影（MegaLights）见 [render-lighting.md](render-lighting.md)

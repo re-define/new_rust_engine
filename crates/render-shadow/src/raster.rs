@@ -9,13 +9,14 @@ use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     BufferKey, GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgImageAccess, RdgImageId,
     RdgQueue, RdgUsage, RenderContext, buf, cluster_args,
-    gpu_scene::{DrawIndexedIndirectCmd, GpuSceneCache},
+    gpu_scene::{DrawBatch, DrawIndexedIndirectCmd, GpuSceneCache},
 };
 use engine_rhi::{
     BufferHandle, ClearValue, CommandBufferHandle, DynamicAttachmentDesc, DynamicRenderingPassDesc,
     Extent2D, Format, ImageLayout, LoadOp, Offset2D, PipelineHandle, Rect2D, RenderEncoder,
     StoreOp,
 };
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -174,7 +175,7 @@ impl RasterTarget {
     ) -> (Vec<(RdgBufferId, RdgBufferUsage)>, RasterHeader) {
         let scene = env.gpu_scene;
         let fb = env.frame_buffers();
-        let mut accesses = Vec::with_capacity(16 + scene.pooled_program_count());
+        let mut accesses = Vec::with_capacity(17 + scene.pooled_program_count());
         accesses.extend([
             (
                 rdg.track_buffer(scene.world.instances_gpu_buf.handle),
@@ -187,6 +188,16 @@ impl RasterTarget {
         ]);
         if visible_id.is_some() || scene.clusters_active() {
             accesses.push((ctx.camera, RdgBufferUsage::GraphicsStorageRead));
+            // Indexed vertices fetch only instMesh. Cluster and brick mesh shaders
+            // also dereference the assembly parts behind GpuCamera.
+            if scene.clusters_active() {
+                accesses.extend(scene.cluster_tables(rdg, RdgBufferUsage::GraphicsStorageRead));
+            } else {
+                accesses.push((
+                    rdg.track_buffer(scene.world.mesh_table_buf.handle),
+                    RdgBufferUsage::GraphicsStorageRead,
+                ));
+            }
             if self.virtual_pages {
                 accesses.push((ctx.frame, RdgBufferUsage::GraphicsStorageRead));
             }
@@ -294,6 +305,32 @@ impl RasterTarget {
     }
 }
 
+/// Keep original batch indices and visibility offsets. A single run (including
+/// an all-caster scene) can go straight to the parallel recorder without a copy.
+fn indexed_casters(batches: &[DrawBatch], near: bool) -> Cow<'_, [DrawBatch]> {
+    let casts = |b: &DrawBatch| {
+        if near {
+            b.cast_shadow
+        } else {
+            b.far_shadow_caster
+        }
+    };
+    let Some(start) = batches.iter().position(casts) else {
+        return Cow::Borrowed(&[]);
+    };
+    let tail = &batches[start..];
+    let run = tail.iter().take_while(|b| casts(b)).count();
+    let rest = tail[run..].iter().filter(|b| casts(b));
+    let extra = rest.clone().count();
+    if extra == 0 {
+        return Cow::Borrowed(&tail[..run]);
+    }
+    let mut selected = Vec::with_capacity(run + extra);
+    selected.extend_from_slice(&tail[..run]);
+    selected.extend(rest.copied());
+    Cow::Owned(selected)
+}
+
 pub(super) fn record(
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
@@ -302,19 +339,7 @@ pub(super) fn record(
 ) -> Result<()> {
     let scene = env.gpu_scene;
     let target = RasterTarget::new(env, ctx, virtual_pages);
-    let casters: Vec<_> = scene
-        .world
-        .draw_batches
-        .iter()
-        .copied()
-        .filter(|b| {
-            if target.virtual_pages {
-                b.cast_shadow
-            } else {
-                b.far_shadow_caster
-            }
-        })
-        .collect();
+    let casters = indexed_casters(&scene.world.draw_batches, virtual_pages);
     let visible = if !casters.is_empty() {
         Some(env.transient_buffer_typed(rdg, target.visible_key, target.visible_slots)?)
     } else {
@@ -400,4 +425,51 @@ pub(super) fn record(
         false,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_rhi::IndexType;
+
+    #[test]
+    fn indexed_shadow_runs_preserve_indirect_indices_and_visibility_offsets() {
+        // Every combination of disabled, near-only and near+far in five batches.
+        for mut policies in 0..3_u32.pow(5) {
+            let batches: [DrawBatch; 5] = std::array::from_fn(|i| {
+                let policy = policies % 3;
+                policies /= 3;
+                DrawBatch {
+                    batch_idx: i as u32,
+                    base_instance: i as u32 * 7,
+                    instance_count: 7,
+                    index_buffer: BufferHandle::from_raw(i as u64 + 1),
+                    index_type: IndexType::Uint16,
+                    index_count: 36,
+                    cast_shadow: policy != 0,
+                    far_shadow_caster: policy == 2,
+                    two_sided: false,
+                    has_discard: false,
+                }
+            });
+            for near in [true, false] {
+                let selected = indexed_casters(&batches, near);
+                let original = |b: &DrawBatch| (b.batch_idx, b.base_instance, b.index_buffer);
+                let expected: Vec<_> = batches
+                    .iter()
+                    .filter(|b| {
+                        if near {
+                            b.cast_shadow
+                        } else {
+                            b.far_shadow_caster
+                        }
+                    })
+                    .map(original)
+                    .collect();
+                assert_eq!(selected.iter().map(original).collect::<Vec<_>>(), expected);
+                let contiguous = expected.windows(2).all(|w| w[0].0 + 1 == w[1].0);
+                assert_eq!(matches!(selected, Cow::Borrowed(_)), contiguous);
+            }
+        }
+    }
 }

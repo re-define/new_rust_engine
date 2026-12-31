@@ -9,7 +9,7 @@ use crate::{
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DispatchSize, GpuCommand, GpuSystemGraph,
+    BufferKey, DispatchSize, GpuCommand, GpuSystemGraph,
     RdgBufferUsage::{
         ComputeStorageRead as Read, ComputeStorageReadWrite as Update, ComputeStorageWrite as Write,
     },
@@ -80,6 +80,7 @@ pub(super) fn indexed(
         (ctx.camera, Read),
         (ctx.frame, Read),
         (rdg.track_buffer(s.world.instances_gpu_buf.handle), Read),
+        (rdg.track_buffer(s.world.mesh_table_buf.handle), Read),
         (ctx.mapping, Read),
         (ctx.wanted, Read),
         (near_args_id, Update),
@@ -124,32 +125,44 @@ engine_render_core::assert_push_abi!(ShadowWalkPush =>
     shaders::VSM_NODES_COMP_PUSH_BYTES,
 );
 
+fn shadow_nodes<T: Copy>(
+    depth: u32,
+    mut allocate: impl FnMut(BufferKey<[u32; 4]>) -> Result<T>,
+) -> Result<[T; 2]> {
+    let seed = allocate(buf::VSM_BVH_NODES_A)?;
+    // The terminal level never emits another node. For a single level only
+    // index zero is used; avoid reserving a second 8 MiB queue for this view.
+    let next = if depth == 1 {
+        seed
+    } else {
+        allocate(buf::VSM_BVH_NODES_B)?
+    };
+    Ok([seed, next])
+}
+
 pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmContext) -> Result<()> {
     let scene = env.gpu_scene;
     let vsm = &ctx.vsm;
     let pipes = &ctx.pipes;
     let fb = env.frame_buffers();
-    let bvh_a = env.transient_buffer_typed(
-        rdg,
-        buf::VSM_BVH_NODES_A,
-        GpuSceneCache::MAX_BVH_QUEUE as u64,
-    )?;
-    let bvh_b = env.transient_buffer_typed(
-        rdg,
-        buf::VSM_BVH_NODES_B,
-        GpuSceneCache::MAX_BVH_QUEUE as u64,
-    )?;
+    let depth = scene.world.max_scene_bvh_depth;
+    let levels = BvhPass::Shadow.levels([0, 1], None, depth)?;
+    let nodes = shadow_nodes(depth, |key| {
+        env.transient_buffer_typed(rdg, key, GpuSceneCache::MAX_BVH_QUEUE as u64)
+    })?;
     let candidates = env.transient_buffer_typed(
         rdg,
         buf::VSM_CLUSTER_CANDIDATES,
         GpuSceneCache::MAX_CLUSTERS as u64,
     )?;
-    let levels = BvhPass::Shadow.levels([bvh_a, bvh_b], None, scene.world.max_scene_bvh_depth)?;
     let args = rdg.track_buffer(fb.cluster_args_buf.handle);
+    let [meshes, assemblies] = scene.cluster_tables(rdg, Read);
     let common = [
         (ctx.camera, Read),
         (ctx.frame, Read),
         (rdg.track_buffer(scene.world.instances_gpu_buf.handle), Read),
+        meshes,
+        assemblies,
         (
             rdg.track_buffer(scene.world.material_table_buf.handle),
             Read,
@@ -167,7 +180,7 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
         wanted_bda: vsm.wanted_buf.device_address,
         args_bda: fb.cluster_args_buf.device_address,
         input_bda: fb.dag_indices_buf.device_address,
-        output_bda: bvh_a.address,
+        output_bda: nodes[0].address,
         ranges_bda: candidates.address,
         instance_count: scene.world.active_dag_instance_count,
         max_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
@@ -181,7 +194,7 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
     seed.extend([
         (ctx.wanted, Read),
         (rdg.track_buffer(fb.dag_indices_buf.handle), Read),
-        (bvh_a.id, Write),
+        (nodes[0].id, Write),
     ]);
     rdg.add_system(
         "ShadowInstanceSeed",
@@ -192,15 +205,17 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
         false,
     );
     for level in levels {
-        pc.input_bda = level.input.address;
-        pc.output_bda = level.output.map_or(0, |out| out.address);
+        let input = nodes[level.input];
+        let output = level.output.map(|i| nodes[i]);
+        pc.input_bda = input.address;
+        pc.output_bda = output.map_or(0, |out| out.address);
         pc.in_word = level.in_word;
         pc.out_word = level.out_word;
         let mut access = Vec::with_capacity(common.len() + 3);
         access.extend(common);
-        access.push((level.input.id, Read));
+        access.push((input.id, Read));
         access.push((candidates.id, Update));
-        if let Some(output) = level.output {
+        if let Some(output) = output {
             access.push((output.id, Write));
         }
         rdg.add_system(
@@ -341,13 +356,16 @@ pub(super) fn cull(
     let far = env.transient_buffer_typed(rdg, buf::VSM_FAR_TRIANGLES, capacity)?;
     cull.shadow_near_buf_bda = near.address;
     cull.shadow_far_buf_bda = far.address;
-    let mut buffers = Vec::with_capacity(16);
+    let mut buffers = Vec::with_capacity(18);
+    let [meshes, assemblies] = scene.cluster_tables(rdg, Read);
     buffers.extend([
         (args, Update),
         (stats, Update),
         (ctx.camera, Read),
         (ctx.frame, Read),
         (rdg.track_buffer(scene.world.instances_gpu_buf.handle), Read),
+        meshes,
+        assemblies,
         (work_id, Read),
         (ctx.wanted, Read),
         (rdg.track_buffer(fb.skins_gpu_buf.handle), Read),
@@ -400,6 +418,33 @@ pub(super) fn cull(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_walk_requests_only_referenced_node_queues() -> Result<()> {
+        for depth in 1..=cluster_args::BVH_LEVELS as u32 {
+            let mut requested = Vec::new();
+            let nodes = shadow_nodes(depth, |key| {
+                requested.push(key.name);
+                Ok(key.name)
+            })?;
+            let levels = BvhPass::Shadow.levels([0, 1], None, depth)?;
+            let mut input = nodes[0];
+            let mut count = 0;
+            for level in levels {
+                assert_eq!(nodes[level.input], input);
+                count += 1;
+                if let Some(output) = level.output {
+                    assert_ne!(nodes[output], input);
+                    input = nodes[output];
+                } else {
+                    assert_eq!(count, depth);
+                }
+            }
+            assert_eq!(count, depth);
+            assert_eq!(requested.len(), depth.min(2) as usize);
+        }
+        Ok(())
+    }
 
     #[test]
     fn check_passes_validate_voxel_jobs_even_without_binding_output_lists() {

@@ -259,6 +259,9 @@ impl VsmContext {
             dyn_count: world.active_dyn_span,
             static_low: world.active_static_low,
         };
+        let [meshes, assemblies] = env
+            .gpu_scene
+            .cluster_tables(rdg, RdgBufferUsage::ComputeStorageRead);
         let buffers = vec![
             (self.camera, RdgBufferUsage::ComputeStorageRead),
             (self.frame, RdgBufferUsage::ComputeStorageRead),
@@ -266,6 +269,8 @@ impl VsmContext {
                 rdg.track_buffer(world.instances_gpu_buf.handle),
                 RdgBufferUsage::ComputeStorageRead,
             ),
+            meshes,
+            assemblies,
             (
                 rdg.track_buffer(fb.skins_gpu_buf.handle),
                 RdgBufferUsage::ComputeStorageRead,
