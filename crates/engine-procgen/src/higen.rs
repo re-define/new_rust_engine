@@ -162,8 +162,9 @@ fn collect_tier_candidates(
     let has_fwd = view.fwd_xz != Vec2::ZERO;
 
     candidates.clear();
-    for cz in (cz0 - r_cells)..=(cz0 + r_cells) {
-        for cx in (cx0 - r_cells)..=(cx0 + r_cells) {
+    // Clamp the search domain, not each key, so edge cells are visited once.
+    for cz in cz0.saturating_sub(r_cells)..=cz0.saturating_add(r_cells) {
+        for cx in cx0.saturating_sub(r_cells)..=cx0.saturating_add(r_cells) {
             let key = HiGenCellKey {
                 tier: tier_idx as u8,
                 coord: [cx, cz],

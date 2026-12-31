@@ -1,6 +1,81 @@
 use super::*;
 
 #[test]
+fn out_of_domain_camera_cleans_cells_and_revisits_without_wrapping() {
+    let mut sched = HiGenScheduler::new(HiGenConfig {
+        tiers: vec![HiGenTier {
+            grid_size_m: 32.0,
+            generation_radius_m: 32.0,
+            cleanup_radius_m: 48.0,
+            max_cells_per_frame: 1,
+            rules: vec![BiomeLayerRule {
+                layer_id: 1,
+                min_altitude: 0.0,
+                max_altitude: 10.0,
+                min_normal_y: 0.5,
+                max_normal_y: 1.0,
+                min_shore_dist: 0.0,
+                competition_radius: 1.0,
+                scale_range: [0.8, 1.2],
+                candidates_per_chunk: 4,
+            }],
+            options: BiomeEvaluationOptions::default(),
+        }],
+        max_budget_ms: f32::MAX,
+        ..Default::default()
+    });
+    let mut visit = |x| {
+        sched.tick(
+            DVec3::new(x, 0.0, 16.0),
+            Vec3::X,
+            |_, _| 5.0,
+            |_, _| Vec3::Y,
+            |_, _| 10.0,
+            |_, _| false,
+        )
+    };
+    let first = visit(16.0);
+    let [HiGenDelta::Generated(initial)] = first.as_slice() else {
+        panic!("expected one initial publication");
+    };
+    assert!(!initial.placements.is_empty());
+    for sign in [-1.0, 1.0] {
+        let far = visit(sign * 1.0e12);
+        assert!(matches!(far.as_slice(), [HiGenDelta::Cleaned { key, .. }] if *key == initial.key));
+        // A representable edge cell still evaluates its in-domain halo.
+        let edge = visit(sign * 32.0 * 2_147_483_648.0);
+        let [HiGenDelta::Generated(batch)] = edge.as_slice() else {
+            panic!("expected an edge cell");
+        };
+        assert_eq!(batch.key.coord[0].signum(), sign as i32);
+        let home = visit(16.0);
+        let [
+            HiGenDelta::Cleaned { key, .. },
+            HiGenDelta::Generated(rebuilt),
+        ] = home.as_slice()
+        else {
+            panic!("expected retirement before republishing the original cell");
+        };
+        assert_eq!(*key, batch.key);
+        assert_eq!(rebuilt.key, initial.key);
+        assert_eq!(rebuilt.page_tag, initial.page_tag);
+        assert!(
+            rebuilt
+                .placements
+                .iter()
+                .zip(&initial.placements)
+                .all(|(a, b)| {
+                    a.position == b.position
+                        && a.variant == b.variant
+                        && a.yaw == b.yaw
+                        && a.scale == b.scale
+                })
+        );
+        assert_eq!(rebuilt.placements.len(), initial.placements.len());
+    }
+}
+
+#[test]
 fn higen_prioritizes_forward_cells_respects_budget_and_cleans_up_with_hysteresis() {
     let rule = BiomeLayerRule {
         layer_id: 1,

@@ -1,6 +1,64 @@
 use super::*;
 
 #[test]
+fn sparse_chunks_size_the_grid_by_candidates_and_keep_cross_layer_order() {
+    let trees = BiomeLayerRule {
+        layer_id: 1,
+        min_altitude: 0.0,
+        max_altitude: 10.0,
+        min_normal_y: 0.5,
+        max_normal_y: 1.0,
+        min_shore_dist: 0.0,
+        competition_radius: 1.0,
+        scale_range: [0.8, 1.2],
+        candidates_per_chunk: 4,
+    };
+    let shrubs = BiomeLayerRule {
+        layer_id: 2,
+        competition_radius: 0.5,
+        candidates_per_chunk: 36,
+        ..trees.clone()
+    };
+    let rules = [trees, shrubs];
+    let mut scratch = BiomeEvalScratch::default();
+    for shared in [true, false, true] {
+        let out = scratch.evaluate(
+            &Grid,
+            PcgChunk {
+                origin: [-128.0, 128.0],
+                size: 128.0,
+                seed: 42,
+            },
+            &rules,
+            BiomeEvaluationOptions {
+                cross_layer_exclusion: shared,
+                ..Default::default()
+            },
+            &SurfaceSamplers {
+                height: |_, _| 5.0,
+                normal: |_, _| Vec3::Y,
+                shore_dist: |_, _| 10.0,
+                exclude: |_, _| false,
+            },
+        );
+        // The 2x2 trees coincide with four of the 6x6 shrubs. The other shrubs
+        // keep their original indices even when a coarser grid shares buckets.
+        let expected = (0..4).map(|k| (1, k)).chain(
+            (0..36)
+                .filter(|k| !shared || ![7, 10, 25, 28].contains(k))
+                .map(|k| (2, k)),
+        );
+        assert!(out.iter().map(|p| (p.layer_id, p.variant)).eq(expected));
+        let candidates = 9 * rules.iter().map(|r| r.candidates_per_chunk).sum::<usize>();
+        assert!(
+            scratch.grid.heads.len() <= 5 * candidates,
+            "{} bucket heads for at most {candidates} candidates",
+            scratch.grid.heads.len()
+        );
+    }
+}
+
+#[test]
 fn patterns_keep_terrain_constraints_and_world_seed() {
     let rule = BiomeLayerRule {
         layer_id: 7,

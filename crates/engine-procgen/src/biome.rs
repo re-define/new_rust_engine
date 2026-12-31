@@ -143,20 +143,21 @@ struct PoissonGrid {
 }
 
 impl PoissonGrid {
-    fn reset(&mut self, bounds: GridBounds, radius: f32) {
-        let size = radius.max(1.0);
+    fn reset(&mut self, bounds: GridBounds, radius: f32, candidates: usize) {
+        // The grid is a broad phase. Wider cells cost more comparisons but never
+        // drop candidates. Bound the head table by density and by 4 MiB of u32s.
+        const MAX_SIDE: usize = 1024;
+        let inner = (2 * candidates.isqrt()).clamp(1, MAX_SIDE - 2);
+        let size = radius.max(1.0).max(bounds.span / inner as f32);
         let inv_cell = 1.0 / size;
-        let dim = (bounds.span * inv_cell).ceil() as usize + 2;
-        let cell_count = dim
-            .checked_mul(dim)
-            .expect("PoissonGrid dimension overflow");
+        let dim = ((bounds.span * inv_cell).ceil() as usize).min(inner) + 2;
         self.origin_x = bounds.min_x - size;
         self.origin_z = bounds.min_z - size;
         self.inv_cell = inv_cell;
         self.dim = dim;
         self.max_radius = 0.0;
         self.heads.clear();
-        self.heads.resize(cell_count, u32::MAX);
+        self.heads.resize(dim * dim, u32::MAX);
         self.points.clear();
     }
 
@@ -263,11 +264,14 @@ impl BiomeEvalScratch {
             ..
         } = chunk;
         let chunk_denom = chunk_size.max(1e-4);
-        let max_rule_r = rules
-            .iter()
-            .map(|r| r.competition_radius)
-            .fold(0.0_f32, f32::max);
+        let mut max_rule_r = 0.0_f32;
+        let mut total_candidates = 0usize;
+        for rule in rules {
+            max_rule_r = max_rule_r.max(rule.competition_radius);
+            total_candidates = total_candidates.saturating_add(rule.candidates_per_chunk);
+        }
         let use_halo = max_rule_r > MIN_EXCLUSION_RADIUS && chunk_size >= max_rule_r * 4.5;
+        let chunk_count = if use_halo { 9 } else { 1 };
         let padding = if use_halo { chunk_size } else { 0.0 };
         let bounds = GridBounds {
             min_x: origin_x - padding,
@@ -276,7 +280,11 @@ impl BiomeEvalScratch {
         };
         let shared = options.cross_layer_exclusion && max_rule_r > MIN_EXCLUSION_RADIUS;
         if shared {
-            self.grid.reset(bounds, max_rule_r);
+            self.grid.reset(
+                bounds,
+                max_rule_r,
+                total_candidates.saturating_mul(chunk_count),
+            );
         }
 
         let ctx = ChunkEvalContext {
@@ -294,7 +302,11 @@ impl BiomeEvalScratch {
             let has_radius = rule.competition_radius > MIN_EXCLUSION_RADIUS;
             let track_grid = shared || has_radius;
             if !shared && has_radius {
-                self.grid.reset(bounds, rule.competition_radius);
+                self.grid.reset(
+                    bounds,
+                    rule.competition_radius,
+                    rule.candidates_per_chunk.saturating_mul(chunk_count),
+                );
             }
             let neighbors = i32::from(use_halo && track_grid);
             self.sample_rule_candidates(&ctx, rule_idx, rule, neighbors, samplers);
@@ -327,10 +339,14 @@ impl BiomeEvalScratch {
         let cell_w = chunk_size / grid_side as f32;
 
         for oz in -neighbors..=neighbors {
-            let ncz = cz + oz;
+            let Some(ncz) = cz.checked_add(oz) else {
+                continue;
+            };
             let n_origin_z = origin_z + oz as f32 * chunk_size;
             for ox in -neighbors..=neighbors {
-                let ncx = cx + ox;
+                let Some(ncx) = cx.checked_add(ox) else {
+                    continue;
+                };
                 let n_origin_x = origin_x + ox as f32 * chunk_size;
                 let local = ox == 0 && oz == 0;
 
