@@ -27,7 +27,7 @@
 
 ### 帧快照、页反馈与 RVT 契约
 
-- **批次与列式索引**　`RenderScene::batch_refs` 保持提交顺序，`instance_batches` 与 `instances` 共用同一范围解析逻辑（共享页覆盖整页，瞬态批次仅访问声明行区间，`static_frame` 单独计数）。`FrameColumn<T>` 通过 `FAST_GEO_GEN_BIT` 区分 ECS 与 FastGeo 页目录（每页 256 行），查询核对完整代次，交换删除只更新被移动元素行号，清空时保留分页空间。
+- **批次与列式索引**　`RenderScene::batch_refs` 保持提交顺序，`instance_batches` 与 `instances` 共用同一范围解析逻辑（共享页覆盖整页，瞬态批次仅访问声明行区间，`static_frame` 单独计数）。`FrameColumn<T>` 通过 `FAST_GEO_GEN_BIT` 区分 ECS 与 FastGeo 视觉页目录（物理句柄不得写入渲染列）（每页 256 行），查询核对完整代次，交换删除只更新被移动元素行号，清空时保留分页空间。
 - **扩展快照共享**　`SnapshotExtensions` 每种具体类型保存一个 `Arc`，克隆快照复制目录并共享载荷，下一帧替换或移除不影响渲染线程持有的上一帧。`insert_arc` 直接接收共享载荷。自定义提取器通过同一接口放入 [`HudFrame`](engine-hud.md)，运行时追加诊断图元时保留原共享列表，[render-post](render-post.md) 从同一类型槽消费。
 - **页反馈解码**　[paging.rs](../../crates/engine-render-api/src/paging.rs) 的 `read_feedback` 对字节切片按 8 字节记录作未对齐读取。首对保留给失败计数，后续排除零键并按优先级降序、键升序输出。
 - **RVT 印记与失效**　静态印记最多占 256 总槽位的一半；占满后下一次成功写入会先淘汰最早的动态印记并分别标记原/新目标卷脏区，清理单卷仅撤销该卷遮罩位。`RvtWorld::invalidate_all` 用于烘焙输入变化（如积雪高度区间）；支持动态覆层的 Toon 调色板逐帧读取 `RenderConfig.world_surface` 中的干地调色矩阵、`palette_weight`、积雪覆盖率与色调，无需整卷失效。材质注册表变更由渲染线程跟踪，场景无需重复提交失效请求。

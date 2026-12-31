@@ -54,32 +54,104 @@ fn fast_geo_collider_shape(
     }
 }
 
-fn mount_fast_geo_page(
-    fast_geo_bodies: &mut HashMap<FastGeoPageKey, Vec<EntityId>>,
+struct BoundPage {
+    bodies: std::ops::Range<u64>,
+    proxies: Vec<AssetId>,
+}
+
+#[derive(Default)]
+pub(super) struct FastGeoBindings {
+    world_id: u64,
+    cursor: MessageCursor<FastGeoDelta>,
+    live: HashMap<FastGeoPageKey, BoundPage>,
+    waiting: HashSet<FastGeoPageKey>,
+    dirty: Vec<FastGeoPageKey>,
+    next: u64,
+}
+
+impl FastGeoBindings {
+    pub(super) fn sync(
+        &mut self,
+        world: &World,
+        ctx: &SyncCtx<'_>,
+        input: &mut PhysicsInputBuffer,
+        pending_cells: &mut HashSet<glam::IVec3>,
+    ) {
+        let dirty = &mut self.dirty;
+        if world.world_id() != self.world_id || world.messages_missed(&self.cursor) {
+            self.world_id = world.world_id();
+            dirty.extend(self.live.keys().copied());
+            dirty.extend(world.fast_geo_pages().map(|page| page.key()));
+        } else if ctx
+            .changed_assets
+            .as_ref()
+            .is_none_or(|keys| !keys.is_empty())
+        {
+            dirty.extend(self.live.iter().filter_map(|(&key, page)| {
+                page.proxies.iter().any(|&id| ctx.reload(id)).then_some(key)
+            }));
+        }
+        dirty.extend(
+            world
+                .read_messages(&mut self.cursor)
+                .map(|event| event.key()),
+        );
+        // Both backends remove before spawning. Resolve once per key, never replay
+        // intermediate mounts (including mounts entirely cancelled within this step).
+        dirty.sort_unstable_by_key(|key| (key.coord.z, key.coord.x, key.coord.y, key.page_tag));
+        dirty.dedup();
+        for key in dirty.drain(..) {
+            if let Some(old) = self.live.remove(&key) {
+                input
+                    .remove_bodies
+                    .extend(old.bodies.map(EntityId::from_u64));
+            }
+            self.waiting.remove(&key);
+            if let Some(page) = world.fast_geo_page(key.coord, key.page_tag)
+                && !page.colliders.is_empty()
+            {
+                let (bound, missing) = bind_page(page, ctx.assets, input, &mut self.next);
+                self.live.insert(key, bound);
+                if missing {
+                    self.waiting.insert(key);
+                }
+            }
+        }
+        pending_cells.extend(self.waiting.iter().map(|key| key.coord));
+    }
+}
+
+fn bind_page(
+    page: &FastGeoPage,
     assets: &AssetRegistry,
     input: &mut PhysicsInputBuffer,
-    key: FastGeoPageKey,
-    page: &FastGeoPage,
-) {
-    if let Some(old) = fast_geo_bodies.remove(&key) {
-        input.remove_bodies.extend(old);
-    }
-    if page.colliders.is_empty() {
-        return;
-    }
-    let mut spawned = Vec::with_capacity(page.colliders.len());
+    next: &mut u64,
+) -> (BoundPage, bool) {
+    // A binding owns an exclusive monotonically increasing handle range.
+    // No coordinate hash, no serialized identity, no reuse across replacements.
+    const BASE: u64 =
+        EntityId::new(0, EntityId::SYNTHETIC_BIT | EntityId::SYNTHETIC_PHYSICS_BIT).to_u64();
+    let start = BASE + *next;
+    let mut proxies = Vec::new();
+    let mut missing = false;
     for col in &page.colliders {
+        if let FastGeoShape::ProxyAsset(id) = col.shape {
+            proxies.push(id);
+        }
         let Some((shape, friction, restitution)) =
             fast_geo_collider_shape(col.shape, col.scale, assets)
         else {
+            missing = true;
             continue;
         };
-        let surrogate = EntityId::new(
-            col.surrogate_key as u32,
-            ((col.surrogate_key >> 32) as u32) | 0x8000_0000,
+        let entity = EntityId::from_u64(BASE + *next);
+        *next += 1;
+        assert!(
+            *next <= u64::MAX - BASE,
+            "exhausted synthetic physics handles"
         );
         input.spawn_bodies.push(PhysicsBodySpawn {
-            entity: surrogate,
+            entity,
             kind: BodyKind::Static,
             position: col.world_position,
             rotation: col.rotation,
@@ -90,41 +162,15 @@ fn mount_fast_geo_page(
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
         });
-        spawned.push(surrogate);
     }
-    if !spawned.is_empty() {
-        fast_geo_bodies.insert(key, spawned);
-    }
-}
-
-impl BodyBindings {
-    pub(super) fn sync_fast_geo(
-        &mut self,
-        world: &World,
-        assets: &AssetRegistry,
-        input: &mut PhysicsInputBuffer,
-    ) {
-        if world.messages_missed(&self.fast_geo_cursor) {
-            let _ = world.read_messages(&mut self.fast_geo_cursor).count();
-            for (_, ids) in self.fast_geo_bodies.drain() {
-                input.remove_bodies.extend(ids);
-            }
-            for page in world.fast_geo_pages() {
-                mount_fast_geo_page(&mut self.fast_geo_bodies, assets, input, page.key(), page);
-            }
-            return;
-        }
-        for delta in world.read_messages(&mut self.fast_geo_cursor) {
-            match delta {
-                FastGeoDelta::Unmounted { key, .. } => {
-                    if let Some(ids) = self.fast_geo_bodies.remove(key) {
-                        input.remove_bodies.extend(ids);
-                    }
-                }
-                FastGeoDelta::Mounted { key, page } => {
-                    mount_fast_geo_page(&mut self.fast_geo_bodies, assets, input, *key, page);
-                }
-            }
-        }
-    }
+    proxies.sort_unstable();
+    proxies.dedup();
+    proxies.shrink_to_fit();
+    (
+        BoundPage {
+            bodies: start..BASE + *next,
+            proxies,
+        },
+        missing,
+    )
 }

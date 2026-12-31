@@ -6,7 +6,7 @@
 //! ECS entity indices or bloat the primary directory.
 use engine_core::EntityId;
 const PAGE: usize = 256;
-pub const FAST_GEO_GEN_BIT: u32 = 0x8000_0000;
+pub const FAST_GEO_GEN_BIT: u32 = EntityId::SYNTHETIC_BIT;
 
 type Directory = Vec<Option<Box<[u32; PAGE]>>>;
 

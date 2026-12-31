@@ -129,9 +129,7 @@ pub struct BodyBindings {
     residency_cursor: MessageCursor<ResidencyEvent>,
     physics_activity_cursor: MessageCursor<PhysicsActivityEvent>,
     kinematic_pose_cursor: MessageCursor<KinematicPoseEvent>,
-    fast_geo_cursor: MessageCursor<FastGeoDelta>,
-    /// Live surrogate static collider bodies spawned directly from zero-entity `FastGeoPage`s.
-    fast_geo_bodies: HashMap<engine_world::FastGeoPageKey, Vec<EntityId>>,
+    fast_geo: fast_geo::FastGeoBindings,
 }
 impl BodyBindings {
     /// A journal gap or missed message epoch means all bound proxies need to be checked.
@@ -214,7 +212,8 @@ impl BodyBindings {
         debug_assert!(self.dirty.is_empty());
         self.dirty = dirty;
         self.sync_kinematic_poses(world, input);
-        self.sync_fast_geo(world, assets, input);
+        self.fast_geo
+            .sync(world, &ctx, input, &mut self.pending_cells);
         self.sync_links(world, input);
         for id in &self.waiting {
             if let Some(pos) = world.world_position(*id) {

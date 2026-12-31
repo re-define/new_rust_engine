@@ -12,17 +12,20 @@ pub struct FastGeoPageKey {
     pub page_tag: u32,
 }
 
-/// Lifecycle delta emitted whenever a `FastGeoPage` mounts or unmounts.
-#[derive(Clone, Debug)]
+/// Invalidation only. Consumers resolve the final page from the registry.
+/// Retained message epochs must not keep retired page allocations alive.
+#[derive(Clone, Copy, Debug)]
 pub enum FastGeoDelta {
-    Mounted {
-        key: FastGeoPageKey,
-        page: Arc<FastGeoPage>,
-    },
-    Unmounted {
-        key: FastGeoPageKey,
-        page: Arc<FastGeoPage>,
-    },
+    Mounted { key: FastGeoPageKey },
+    Unmounted { key: FastGeoPageKey },
+}
+
+impl FastGeoDelta {
+    pub fn key(self) -> FastGeoPageKey {
+        match self {
+            Self::Mounted { key } | Self::Unmounted { key } => key,
+        }
+    }
 }
 
 /// World-owned registry of resident `FastGeoPage`s with zero ECS entity allocations.
@@ -79,15 +82,12 @@ impl FastGeoRegistry {
         let mut unmounted = None;
         if let Some(old) = self.pages.remove(&key) {
             self.sub_page_stats(&old);
-            unmounted = Some(FastGeoDelta::Unmounted { key, page: old });
+            unmounted = Some(FastGeoDelta::Unmounted { key });
         }
         let mut mounted = None;
         if !page.is_empty() {
             self.add_page_stats(&page);
-            mounted = Some(FastGeoDelta::Mounted {
-                key,
-                page: page.clone(),
-            });
+            mounted = Some(FastGeoDelta::Mounted { key });
             self.pages.insert(key, page);
         }
         self.version = self.version.wrapping_add(1);
@@ -98,7 +98,7 @@ impl FastGeoRegistry {
         let old = self.pages.remove(&key)?;
         self.sub_page_stats(&old);
         self.version = self.version.wrapping_add(1);
-        Some(FastGeoDelta::Unmounted { key, page: old })
+        Some(FastGeoDelta::Unmounted { key })
     }
 
     #[inline]

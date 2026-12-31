@@ -312,51 +312,136 @@ fn streamed_actors_wait_for_their_source_and_pause_on_eviction() -> anyhow::Resu
 }
 
 #[test]
-fn fast_geo_colliders_sync_directly_to_query_world_without_ecs_entities() -> anyhow::Result<()> {
+fn fast_geo_sync_uses_the_last_mount_and_keeps_neighbors_independent() -> anyhow::Result<()> {
     use engine_physics::{PhysicsSceneQuery, QueryWorld};
+    use engine_world::{FastGeoCollider, FastGeoPage, FastGeoShape};
+    use glam::IVec3;
+    use std::sync::Arc;
 
     let assets = AssetRegistry::new();
     let mut w = World::new(Default::default(), 1)?;
-    let mut page = engine_world::FastGeoPage::new(glam::IVec3::ZERO, 0);
-    page.colliders.push(engine_world::FastGeoCollider::new(
-        glam::IVec3::ZERO,
-        0,
-        0,
-        DVec3::new(0.0, 0.0, 0.0),
-        glam::Quat::IDENTITY,
-        glam::Vec3::ONE,
-        engine_world::FastGeoShape::Box {
-            half_extents: [10.0, 1.0, 10.0],
-        },
-    ));
-    w.mount_fast_geo_page(std::sync::Arc::new(page));
-    assert_eq!(w.arena().used_blocks_count(), 0);
-
+    let page = |coord, tag, x: f64| {
+        let mut page = FastGeoPage::new(coord, tag);
+        for i in 0..2 {
+            page.colliders.push(FastGeoCollider::new(
+                DVec3::new(x + f64::from(i) * 4., 0., 0.),
+                Quat::IDENTITY,
+                Vec3::ONE,
+                FastGeoShape::Box {
+                    half_extents: [1.; 3],
+                },
+            ));
+        }
+        Arc::new(page)
+    };
     let mut bindings = BodyBindings::default();
-    let prev = PhysicsOutputBuffer::default();
-    let mut input = PhysicsInputBuffer::default();
-    bindings.sync(&mut w, &assets, &prev, &mut input);
-    assert_eq!(input.spawn_bodies.len(), 1);
-
     let mut qw = QueryWorld::default();
-    qw.sync_inputs(&input, 1);
-    let hit = qw
-        .view()
-        .raycast(DVec3::new(0.0, 5.0, 0.0), glam::Vec3::NEG_Y, 10.0, None);
-    assert!(hit.is_some(), "FastGeo static box must be raycast-hittable");
-    assert!((hit.unwrap().point.y - 1.0).abs() < 1e-3);
+    let mut solver = engine_physics::RapierBackend::default();
+    let mut sync = |w: &mut World, qw: &mut QueryWorld| {
+        use engine_physics::PhysicsBackend;
+        let mut input = PhysicsInputBuffer::default();
+        bindings.sync(w, &assets, &PhysicsOutputBuffer::default(), &mut input);
+        qw.sync_inputs(&input, 1);
+        solver.sync_inputs(&input);
+        let mut output = PhysicsOutputBuffer::default();
+        solver.write_outputs(&mut output);
+        assert_eq!(output.active_body_count as usize, qw.len());
+        (input.remove_bodies.len(), input.spawn_bodies.len())
+    };
+    let hit = |q: &QueryWorld, x| {
+        q.view()
+            .raycast(DVec3::new(x, 5., 0.), Vec3::NEG_Y, 10., None)
+            .map(|h| {
+                assert!((h.point.y - 1.).abs() < 1e-3);
+                h.hit_entity.unwrap()
+            })
+    };
 
-    // Unmount page and verify static collider is cleanly removed from QueryWorld.
-    w.unmount_fast_geo_page(glam::IVec3::ZERO, 0);
-    input.clear();
-    bindings.sync(&mut w, &assets, &prev, &mut input);
-    assert_eq!(input.remove_bodies.len(), 1);
-    qw.sync_inputs(&input, 1);
+    w.mount_fast_geo_page(page(IVec3::ZERO, 0, 0.));
+    w.mount_fast_geo_page(page(IVec3::X, 0, 20.));
+    assert_eq!(w.arena().used_blocks_count(), 0);
+    assert_eq!(sync(&mut w, &mut qw), (0, 4));
+    let ids = [0., 4., 20., 24.].map(|x| hit(&qw, x).expect("adjacent page lost a collider"));
+    assert_eq!(ids.into_iter().collect::<HashSet<_>>().len(), 4);
+    w.unmount_fast_geo_page(IVec3::ZERO, 0);
+    w.mount_fast_geo_page(page(IVec3::Z, 1, 40.));
+    w.unmount_fast_geo_page(IVec3::Z, 1);
+    assert_eq!(sync(&mut w, &mut qw), (2, 0));
+    assert_eq!(hit(&qw, 20.), Some(ids[2]));
+    assert!(hit(&qw, 0.).is_none() && hit(&qw, 40.).is_none());
+
+    w.mount_fast_geo_page(page(IVec3::X, 0, 60.));
+    w.mount_fast_geo_page(page(IVec3::X, 0, 80.));
+    w.mount_fast_geo_page(page(IVec3::X + IVec3::Z, 1, 100.));
+    assert_eq!(sync(&mut w, &mut qw), (2, 4));
+    assert!(hit(&qw, 20.).is_none() && hit(&qw, 60.).is_none());
+    assert!(!ids.contains(&hit(&qw, 80.).unwrap()));
+    assert!(hit(&qw, 100.).is_some());
+    w.unmount_fast_geo_page(IVec3::X, 0);
+    for _ in 0..5 {
+        w.advance_message_epoch();
+    }
+    sync(&mut w, &mut qw);
+    assert!(hit(&qw, 80.).is_none() && hit(&qw, 100.).is_some());
+    let mut next = World::new(Default::default(), 1)?;
+    sync(&mut next, &mut qw);
+    assert!(hit(&qw, 100.).is_none());
+    Ok(())
+}
+
+#[test]
+fn fast_geo_proxy_blocks_readiness_until_loaded_and_retires_on_replacement() -> anyhow::Result<()> {
+    use engine_physics::{PhysicsSceneQuery, QueryWorld};
+    use engine_world::{FastGeoCollider, FastGeoPage, FastGeoShape};
+
+    let mut w = World::new(Default::default(), 1)?;
+    let assets = AssetRegistry::new();
+    let key = AssetId::from_path("floor.proxy");
+    let mut page = FastGeoPage::new(glam::IVec3::ZERO, 5);
+    page.colliders.push(FastGeoCollider::new(
+        DVec3::ZERO,
+        Quat::IDENTITY,
+        Vec3::ONE,
+        FastGeoShape::ProxyAsset(key),
+    ));
+    let page = std::sync::Arc::new(page);
+    let retired = std::sync::Arc::downgrade(&page);
+    w.mount_fast_geo_page(page);
+    let mut bindings = BodyBindings::default();
+    let mut qw = QueryWorld::default();
+    let mut sync = |world: &mut World| {
+        let mut input = PhysicsInputBuffer::default();
+        bindings.sync(world, &assets, &PhysicsOutputBuffer::default(), &mut input);
+        qw.sync_inputs(&input, 1);
+        let ready = bindings.query_ready(world, DVec3::ZERO, None);
+        let top = qw
+            .view()
+            .raycast(DVec3::Y * 5., Vec3::NEG_Y, 10., None)
+            .map(|h| h.point.y.round() as i32);
+        (ready, top)
+    };
+    assert_eq!(sync(&mut w), (false, None));
+    for radius in [1, 2] {
+        assets.insert_with_id(
+            key,
+            PhysicsProxyAsset {
+                name: "floor".into(),
+                shape: ColliderShape::Sphere {
+                    radius: radius as f32,
+                },
+                mass: 0.,
+                friction: 0.4,
+                restitution: 0.,
+            },
+        );
+        assert_eq!(sync(&mut w), (true, Some(radius)));
+    }
+    w.unmount_fast_geo_page(glam::IVec3::ZERO, 5);
     assert!(
-        qw.view()
-            .raycast(DVec3::new(0.0, 5.0, 0.0), glam::Vec3::NEG_Y, 10.0, None)
-            .is_none()
+        retired.upgrade().is_none(),
+        "message history retained the page"
     );
+    assert_eq!(sync(&mut w), (true, None));
     Ok(())
 }
 

@@ -3,6 +3,8 @@
 //! - v2: 3 layers (`shared`, `proxy`, `detail`)
 //! - v3: 4 layers (`shared`, `proxy`, `detail`, `fast_geo` zero-entity static batch)
 //!
+//! - v4: same directory, no serialized physics handle in each collider
+//!
 //! Under UE-aligned 3-state streaming (`Unloaded / Loaded / Activated`), a cold load
 //! reads `shared`, `detail`, and `fast_geo` once (ignoring legacy `proxy` slots).
 //! Decoding maintains full backward compatibility with v1, v2, and v3 archives.
@@ -13,7 +15,7 @@ use engine_jobs::io::IoContext;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 const MAGIC: [u8; 8] = *b"NRECell\0";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const MAX_LAYER: u64 = 512 * 1024 * 1024;
 
 impl ChunkBlueprint {
@@ -107,6 +109,33 @@ pub(super) fn read(
     })
 }
 
+// Postcard encodes the legacy handle before the remaining collider fields.
+// Consume it unconditionally, but never trust or import it into the live namespace.
+#[derive(serde::Deserialize)]
+struct LegacyPageV3 {
+    coord: IVec3,
+    page_tag: u32,
+    clusters: Vec<crate::FastGeoStaticCluster>,
+    instances: Vec<crate::FastGeoInstance>,
+    colliders: Vec<(u64, crate::FastGeoCollider)>,
+}
+
+impl From<LegacyPageV3> for FastGeoPage {
+    fn from(page: LegacyPageV3) -> Self {
+        Self {
+            coord: page.coord,
+            page_tag: page.page_tag,
+            clusters: page.clusters,
+            instances: page.instances,
+            colliders: page
+                .colliders
+                .into_iter()
+                .map(|(_, collider)| collider)
+                .collect(),
+        }
+    }
+}
+
 fn decode(
     mut file: impl Read + Seek,
     coord: IVec3,
@@ -118,10 +147,7 @@ fn decode(
     file.read_exact(&mut bytes)?;
     let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
     let version = word(0);
-    ensure!(
-        matches!(version, 1 | 2 | VERSION),
-        "unsupported cell schema"
-    );
+    ensure!((1..=VERSION).contains(&version), "unsupported cell schema");
     ensure!(
         IVec3::new(word(4) as i32, word(8) as i32, word(12) as i32) == coord,
         "chunk coordinate mismatch"
@@ -131,7 +157,7 @@ fn decode(
     let (first, count) = match version {
         1 => (1usize, 2usize),
         2 => (0usize, 3usize),
-        3 => (0usize, 4usize),
+        3 | VERSION => (0usize, 4usize),
         _ => unreachable!(),
     };
     let header = 24 + 12 * count as u64;
@@ -188,7 +214,12 @@ fn decode(
 
     let fast_geo = if version >= 3 {
         let payload = read_payload(3)?;
-        let (page, rest): (Option<FastGeoPage>, _) = postcard::take_from_bytes(&payload)?;
+        let (page, rest): (Option<FastGeoPage>, _) = if version == 3 {
+            let (old, rest) = postcard::take_from_bytes::<Option<LegacyPageV3>>(&payload)?;
+            (old.map(Into::into), rest)
+        } else {
+            postcard::take_from_bytes(&payload)?
+        };
         ensure!(rest.is_empty(), "trailing cell data");
         page.map(Arc::new)
     } else {
@@ -220,9 +251,6 @@ mod tests {
             ..Default::default()
         });
         fg.colliders.push(FastGeoCollider::new(
-            IVec3::NEG_X,
-            0,
-            0,
             DVec3::new(-42.0, 2.5, 11.0),
             Quat::IDENTITY,
             Vec3::ONE,
@@ -252,7 +280,7 @@ mod tests {
             decode(c, coord, None)
         };
 
-        // v3 cold decode restores shared, detail, AND fast_geo in one pass.
+        // v4 cold decode restores shared, detail, AND fast_geo in one pass.
         let first = decode_slice(&bytes, bp.coord)?;
         assert_eq!(
             info.decoded_bytes,
@@ -269,16 +297,42 @@ mod tests {
         assert_eq!(first.detail[0].light.unwrap().intensity, 12.);
         let fg_decoded = first
             .fast_geo
-            .expect("v3 must decode FastGeoPage on cold read");
+            .expect("v4 must decode FastGeoPage on cold read");
         assert_eq!(fg_decoded.instances.len(), 1);
         assert_eq!(fg_decoded.colliders.len(), 1);
         assert_eq!(fg_decoded.instances[0].mesh, engine_core::AssetId(101));
 
-        // Directory layout in v3: header = 24 + 4*12 = 72 bytes.
+        // Directory layout in v3 and v4: header = 24 + 4*12 = 72 bytes.
         let shared_len = u64::from_le_bytes(bytes[24..32].try_into()?) as usize;
         let proxy_len = u64::from_le_bytes(bytes[36..44].try_into()?) as usize;
         let detail_len = u64::from_le_bytes(bytes[48..56].try_into()?) as usize;
         let payload_start = 72usize;
+
+        // A v3 file may have duplicate surrogate keys. Keep both shapes and discard both keys.
+        let fg = &fg_decoded;
+        let mut second = fg.colliders[0];
+        second.world_position.x += 4.;
+        let colliders = [(u64::MAX, fg.colliders[0]), (u64::MAX, second)];
+        let legacy = postcard::to_stdvec(&Some((
+            fg.coord,
+            fg.page_tag,
+            &fg.clusters,
+            &fg.instances,
+            colliders.as_slice(),
+        )))?;
+        let mut v3 = bytes[..payload_start + shared_len + proxy_len + detail_len].to_vec();
+        v3[8..12].copy_from_slice(&3u32.to_le_bytes());
+        v3[60..68].copy_from_slice(&(legacy.len() as u64).to_le_bytes());
+        v3[68..72].copy_from_slice(&engine_assets::crc32(&legacy).to_le_bytes());
+        v3.extend(legacy);
+        let migrated = decode_slice(&v3, bp.coord)?.fast_geo.unwrap();
+        assert_eq!(migrated.instances[0].mesh, fg.instances[0].mesh);
+        assert_eq!(migrated.colliders.len(), 2);
+        assert_eq!(
+            migrated.colliders[0].world_position,
+            fg.colliders[0].world_position
+        );
+        assert_eq!(migrated.colliders[1].world_position, second.world_position);
 
         // Backward-compatibility check: synthesize v2 (3 directory entries, no fast_geo).
         let mut v2_bytes = [

@@ -22,13 +22,13 @@
 
 每个 `WorldMemoryArena` 物理块固定 `65,536 B`，最多容纳 **`BLOCK_ENTITY_CAPACITY = 816`** 行，所有 SoA 列首地址按 64 B 缓存行对齐（完整字节偏移表见[数据结构与 ABI](../data-structures-and-abi.md)）。`BlockHeader.archetype_id` 区分 `0`（动态/晋升）、`1`（`AUTHORED`）与 `2`（`SHARED`）；删除行采用 `swap_remove_row` 保持稠密排列，修改仿真活跃位通过 `block_metadata_mut` 避免触发渲染块 `version` 递增。
 
-#### 32 KiB `Archetype` 页、`.wcell` v3 与 `FastGeo`
+#### 32 KiB `Archetype` 页、`.wcell` v4 与 `FastGeo`
 
 - **32 KiB `Archetype` 页容量公式**　设单行字节数 $B_{\text{row}} = 8 + \sum_k (\operatorname{sizeof}(T_k) + 16)$，每页行数取不超过 32 KiB 的最大 2 的幂：
   $$N_{\text{raw}} = \operatorname{clamp}\!\left(\left\lfloor \frac{32768}{B_{\text{row}}} \right\rfloor,\ 1,\ 512\right), \qquad \text{capacity} = 2^{\lfloor \log_2 N_{\text{raw}} \rfloor}$$
   流式区块页存于 `cells: HashMap<IVec3, Owner>`，动态实体存于 `runtime: Owner`；区块卸载调用 `retire_cell(coord)` 整页回收。
-- **`.wcell` v3 二进制格式（`streaming/cell.rs`）**　72 B 头部（24 B 文件头 + 4 槽层目录 `[shared, legacy_proxy, detail, fast_geo]`，详见[数据结构与 ABI](../data-structures-and-abi.md)）。v3 冷加载仅按偏移读取并校验槽 `0`、`2`、`3`，跳过保留槽 `1`。
-- **`FastGeoStaticCluster`（`fast_geo.rs`）**　零 ECS 实体聚合静态网格实例与代理碰撞体（`surrogate_key` 置最高位 `1u64 << 63` 与 `EntityId` 隔离）。`FastGeoTransformMode::Auto` 优先使用相对区块水平中心的 44 B FP32 实例，逐实例校验往返误差 $\le 0.05\text{ cm}$，超限簇升级为 64 B FP64（布局见[数据结构与 ABI](../data-structures-and-abi.md)）。
+- **`.wcell` v4 二进制格式（`streaming/cell.rs`）**　72 B 头部（24 B 文件头 + 4 槽层目录 `[shared, legacy_proxy, detail, fast_geo]`，详见[数据结构与 ABI](../data-structures-and-abi.md)）。v4 冷加载仅按偏移读取并校验槽 `0`、`2`、`3`，跳过保留槽 `1`。
+- **`FastGeoStaticCluster`（`fast_geo.rs`）**　零 ECS 实体聚合静态网格实例与代理碰撞体。物理句柄只在挂载同步时分配，v3 文件中的旧编号读取后丢弃。`FastGeoTransformMode::Auto` 优先使用相对区块水平中心的 44 B FP32 实例，逐实例校验往返误差 $\le 0.05\text{ cm}$，超限簇升级为 64 B FP64（布局见[数据结构与 ABI](../data-structures-and-abi.md)）。
 
 ### 流式驻留与结构变更
 
@@ -152,7 +152,7 @@ crates/engine-world/src/
 │   └── partition.rs & partition/ # WorldPartition、SourceRows、build.rs 多帧暂存、actors.rs 动态休眠与恢复、stream.rs 驻留状态与 HLOD 交接
 ├── streaming.rs & streaming/   # 流式配置与源定义 (含 tests.rs)
 │   ├── activation.rs           # SimulationDomain 与 SystemActivity 独立仿真域激活掩码
-│   ├── cell.rs                 # .wcell v1-v3 二进制分层编码、CRC32 校验与按需冷加载
+│   ├── cell.rs                 # .wcell v1-v4 二进制分层编码、CRC32 校验与按需冷加载
 │   ├── source.rs               # 区块目录、内容边界校验与解码载荷估算
 │   ├── index.rs                # StreamIndex 的 Z/X/Y 排序索引、LooseHierarchicalGrid 联合候选集与驻留保留计时
 │   ├── queue.rs                # StreamQueue 异步 IoPool 读取队列 (MAX_PENDING=32，支持提权与抢占取消)

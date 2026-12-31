@@ -117,10 +117,6 @@ impl DataLayerManager {
             let mut tagged = Arc::unwrap_or_clone(fg);
             tagged.coord = entry.coord;
             tagged.page_tag = page_tag;
-            for (idx, col) in tagged.colliders.iter_mut().enumerate() {
-                col.surrogate_key =
-                    crate::FastGeoCollider::deterministic_key(entry.coord, page_tag, idx as u32);
-            }
             entry.fast_geo = Some(Arc::new(tagged));
         }
         rec.entries.push(entry);

@@ -22,7 +22,7 @@ impl FastGeoSlotAllocator {
 
     pub(super) fn alloc(&mut self, count: u32) -> ((u32, u32), u32) {
         self.next_gen = self.next_gen.wrapping_add(1);
-        if (self.next_gen & !FAST_GEO_GEN_BIT) == 0 {
+        if self.next_gen == 0 || self.next_gen >= engine_core::EntityId::SYNTHETIC_PHYSICS_BIT {
             self.next_gen = 1;
         }
         let gen_id = self.next_gen | FAST_GEO_GEN_BIT;

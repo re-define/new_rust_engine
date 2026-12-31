@@ -121,7 +121,6 @@ impl HiGenRuntime {
                     let coord = world.chunk_coord_for_pos(center);
                     let mut page = FastGeoPage::new(coord, batch.page_tag);
                     page.instances.reserve(batch.placements.len());
-                    let mut col_idx = 0u32;
 
                     for p in &batch.placements {
                         let Some(spec) = self.catalog.get(&p.layer_id) else {
@@ -154,16 +153,8 @@ impl HiGenRuntime {
                             max_draw_distance_m: spec.max_draw_distance_m,
                         });
                         if let Some(shape) = spec.collider_shape {
-                            page.colliders.push(FastGeoCollider::new(
-                                coord,
-                                batch.page_tag,
-                                col_idx,
-                                pos,
-                                rot,
-                                scale,
-                                shape,
-                            ));
-                            col_idx = col_idx.wrapping_add(1);
+                            page.colliders
+                                .push(FastGeoCollider::new(pos, rot, scale, shape));
                         }
                     }
 

@@ -17,6 +17,11 @@ pub struct EntityId {
 }
 
 impl EntityId {
+    /// High generation bit separates non-ECS handles from recyclable world slots.
+    pub const SYNTHETIC_BIT: u32 = 1 << 31;
+    /// Within the synthetic range only, separate physics bodies from visual slots.
+    pub const SYNTHETIC_PHYSICS_BIT: u32 = 1 << 30;
+
     pub const INVALID: Self = Self {
         index: u32::MAX,
         generation: 0,

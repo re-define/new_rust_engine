@@ -129,6 +129,7 @@ sequenceDiagram
    - 远景 `> 80 m`、`15 Hz` 且无插槽/物理骨骼/扭曲/模拟图的个体按 `(skeleton, clip_range, 16 相位桶, mirrored)` 共享同一代表求值的 `SkinMatrices` 切片。
    - `WorkerPool` 通过 `thread_local!` `EvaluationVm` 并行执行动画图、三次 Hermite 惯性化、`BlendStack(N=4)`、命名 `InjectionSite`、`OffsetRootBone`/`Steering`/`StrafeWarping`、`InteractionAlignment`、多列 `ChooserTable` 与 8 迭代全身接触 IK。
 6. **异步物理分叉与快照提取（`PhysicsSimulation || AnimationPostPhysics -> BoneSockets -> Migration -> ExtractSnapshot`）**：
+   - FastGeo 挂卸消息不持有页引用，物理绑定对同一页一轮内的变更去重。区块碰撞缺依赖时等待资产就绪，退出时同步移除查询和解算代理。
    - 提交 `PhysicsInputBuffer` 至后台 `PhysicsThread`，主线程并发完成 N-1 物理骨骼融合、插槽变换传播、跨 128 m 区块滞回搬移、`VfxWorld` 帧包编译与 `RvtWorld` 图章推进。
    - 通过 `WorldExtractor` 链组装列式不可变 `RenderSnapshot`（含 `SnapshotExtensions` 与可选 `HudFrame`），并消费渲染线程回传的静态页驻留差集闭合 5 帧 HLOD 预热门控。
 

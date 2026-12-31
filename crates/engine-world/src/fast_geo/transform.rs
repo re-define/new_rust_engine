@@ -70,7 +70,6 @@ impl FastGeoCellTransformer {
             .take()
             .map(Arc::unwrap_or_clone)
             .unwrap_or_else(|| FastGeoPage::new(bp.coord, 0));
-        let mut col_idx = page.colliders.len() as u32;
 
         let mut process_layer = |rows: &mut Vec<EntitySpawnDesc>, pack_visuals: bool| {
             for mut d in std::mem::take(rows) {
@@ -86,15 +85,11 @@ impl FastGeoCellTransformer {
 
                 if has_collider {
                     page.colliders.push(FastGeoCollider::new(
-                        bp.coord,
-                        page.page_tag,
-                        col_idx,
                         d.world_position,
                         d.rotation.normalize(),
                         d.scale,
                         FastGeoShape::ProxyAsset(d.physics_proxy),
                     ));
-                    col_idx = col_idx.wrapping_add(1);
                     stats.transformed_colliders += 1;
                 }
 

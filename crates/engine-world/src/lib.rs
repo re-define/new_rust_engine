@@ -22,10 +22,10 @@ pub use data_layers::{
 };
 pub mod fast_geo;
 pub use fast_geo::{
-    FAST_GEO_POS_TOLERANCE_M, FAST_GEO_SURROGATE_BIT, FastGeoCellTransformer, FastGeoCollider,
-    FastGeoCompressedInstance, FastGeoDelta, FastGeoInstance, FastGeoPage, FastGeoPageKey,
-    FastGeoRegistry, FastGeoShape, FastGeoStaticCluster, FastGeoTransformMode,
-    FastGeoTransformStats, FastGeoTransformStorage, FastGeoUncompressedInstance,
+    FAST_GEO_POS_TOLERANCE_M, FastGeoCellTransformer, FastGeoCollider, FastGeoCompressedInstance,
+    FastGeoDelta, FastGeoInstance, FastGeoPage, FastGeoPageKey, FastGeoRegistry, FastGeoShape,
+    FastGeoStaticCluster, FastGeoTransformMode, FastGeoTransformStats, FastGeoTransformStorage,
+    FastGeoUncompressedInstance,
 };
 pub mod lh_grid;
 pub use lh_grid::{LhCellId, LhGridConfig, LhGridItem, LooseHierarchicalGrid};

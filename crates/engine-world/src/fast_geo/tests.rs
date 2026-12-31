@@ -14,9 +14,6 @@ fn fast_geo_streams_without_entities_or_arena_blocks_and_toggles_loaded_activate
             ..Default::default()
         });
         page.colliders.push(FastGeoCollider::new(
-            IVec3::ZERO,
-            0,
-            i,
             DVec3::new(i as f64, 0.0, 0.0),
             Quat::IDENTITY,
             Vec3::ONE,

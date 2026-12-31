@@ -16,7 +16,7 @@
 
 ### 内存布局与所有权
 
-`EntityId`（8 B，`INVALID = { u32::MAX, 0 }`、`to_u64() = (generation << 32) | index`）、`AssetHandle<T>`（8 B，`PhantomData<fn() -> T>` 无需 `T: Copy + Send + Sync`）与 `Transform`（40 B 无填充）的跨模块布局见[数据结构与 ABI](../data-structures-and-abi.md)。本模块独有布局与位编码如下：
+`EntityId`（8 B，`INVALID = { u32::MAX, 0 }`、`to_u64() = (generation << 32) | index`）、`AssetHandle<T>`（8 B，`PhantomData<fn() -> T>` 无需 `T: Copy + Send + Sync`）与 `Transform`（40 B 无填充）的跨模块布局见[数据结构与 ABI](../data-structures-and-abi.md)。代次最高位为零的槽归 ECS，达到 `0x7fff_ffff` 后退役。代次最高两位为 `10` 的句柄用于 FastGeo 视觉列，为 `11` 的句柄用于静态碰撞。后两种均不占用实体槽。
 
 | 类型 | 布局 / 大小 | 字段偏移、位级编码与内存不变量 |
 | :--- | :---: | :--- |

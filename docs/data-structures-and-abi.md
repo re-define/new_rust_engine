@@ -75,10 +75,12 @@ Offset 65344  [ Tail Padding        (   192 B) — 对齐补齐至 65,536 B     
 
 ## 2. 三大磁盘流式二进制归档格式
 
-### 2.1 `.wcell` v3 世界分区区块格式（`engine-world/src/streaming/cell.rs`）
+### 2.1 `.wcell` v4 世界分区区块格式（`engine-world/src/streaming/cell.rs`）
 
-- **Header（24 B LE）**：`magic: *b"NRECell\0"`（8 B）+ `version: 3u32`（4 B，解码兼容 v1/v2/v3）+ `coord: [i32; 3]`（12 B）。
-- **Layer Directory（4 × 12 B = 48 B，总头长 72 B）**：每项 `{ len: u64, crc32: u32 }`，依次对应 `[0 = shared, 1 = legacy_proxy, 2 = detail, 3 = fast_geo]`；v3 冷加载仅 Seek 读取并做 CRC32 校验槽 `0`、`2`、`3`。
+- **Header（24 B LE）**：`magic: *b"NRECell\0"`（8 B）+ `version: 4u32`（4 B，解码兼容 v1/v2/v3）+ `coord: [i32; 3]`（12 B）。
+- **Layer Directory（4 × 12 B = 48 B，总头长 72 B）**：每项 `{ len: u64, crc32: u32 }`，依次对应 `[0 = shared, 1 = legacy_proxy, 2 = detail, 3 = fast_geo]`；v4 冷加载仅 Seek 读取并做 CRC32 校验槽 `0`、`2`、`3`。
+
+v4 的 `FastGeoCollider` 只保存世界位置、旋转、缩放、形状、碰撞层和掩码。v3 解码器额外消费每个碰撞体开头的 `u64`，包括重复编号。由运行时分配独立句柄，重烘焙统一写入 v4，旧读取器必须升级。v1 和 v2 没有该层。
 
 场景清单 `chunks[].info` 保存 `CellFileInfo { file_bytes: u64, decoded_bytes: u64, content_bounds: Option<[DVec3; 2]> }`（包围盒各轴有序且有限；清单缺省 `info` 时注册阶段回退查询文件长度）。打开文件时校验长度与区块坐标。
 

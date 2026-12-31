@@ -7,7 +7,7 @@
 //!
 //! Static visuals are grouped into type-homogeneous `FastGeoStaticCluster` batches with
 //! UE 5.10 `Auto` adaptive FP32/FP64 transform compression (`ε_p = 5e-4 m`, `ε_r = 1e-4`,
-//! `ε_s = 1e-4`), while static colliders extract directly into deterministic `FastGeoCollider`
+//! `ε_s = 1e-4`), while static colliders extract directly into immutable `FastGeoCollider`
 //! proxies synced to `QueryWorld` and `RapierBackend`.
 
 mod registry;
@@ -22,10 +22,6 @@ use anyhow::{Result, ensure};
 use engine_core::{AssetId, EntityTags};
 use glam::{DVec3, IVec3, Quat, Vec3};
 use std::collections::BTreeMap;
-
-/// High bit set on all `FastGeoCollider::surrogate_key` values to guarantee complete
-/// disjointness from normal `EntityId` indices.
-pub const FAST_GEO_SURROGATE_BIT: u64 = 1u64 << 63;
 
 /// UE 5.10 `Auto` FP32 position round-trip validation tolerance (`0.05 cm = 5e-4 m`).
 pub const FAST_GEO_POS_TOLERANCE_M: f64 = 5e-4;
@@ -339,8 +335,6 @@ impl Default for FastGeoInstance {
 /// Zero-entity static collision proxy registered directly in `QueryWorld` and `RapierBackend`.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FastGeoCollider {
-    /// Deterministic non-ECS body key (high bit `FAST_GEO_SURROGATE_BIT` set).
-    pub surrogate_key: u64,
     pub world_position: DVec3,
     pub rotation: Quat,
     pub scale: Vec3,
@@ -350,26 +344,8 @@ pub struct FastGeoCollider {
 }
 
 impl FastGeoCollider {
-    /// Compute a collision-free deterministic surrogate key for `(coord, page_tag, index)`.
-    pub fn deterministic_key(coord: IVec3, page_tag: u32, index: u32) -> u64 {
-        let seed = ((coord.x as u64) & 0xffff_ffff)
-            ^ (((coord.z as u64) & 0xffff_ffff) << 32)
-            ^ ((coord.y as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-            ^ ((u64::from(page_tag) << 32) | u64::from(index));
-        engine_core::splitmix64(seed) | FAST_GEO_SURROGATE_BIT
-    }
-
-    pub fn new(
-        coord: IVec3,
-        page_tag: u32,
-        index: u32,
-        world_position: DVec3,
-        rotation: Quat,
-        scale: Vec3,
-        shape: FastGeoShape,
-    ) -> Self {
+    pub fn new(world_position: DVec3, rotation: Quat, scale: Vec3, shape: FastGeoShape) -> Self {
         Self {
-            surrogate_key: Self::deterministic_key(coord, page_tag, index),
             world_position,
             rotation,
             scale,
@@ -381,7 +357,7 @@ impl FastGeoCollider {
 }
 
 /// Immutable streamed page of static visual clusters, flat instances, and static collision proxies.
-/// `page_tag == 0` is reserved for a chunk's primary `.wcell` v3 FastGeo layer;
+/// `page_tag == 0` is reserved for a chunk's primary `.wcell` v4 FastGeo layer;
 /// non-zero tags support runtime `DataLayer` and `HiGen` PCG overlays on the same chunk.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]

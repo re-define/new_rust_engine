@@ -219,8 +219,11 @@ impl EntityRegistry {
         debug_assert!(entry.is_alive() && entry.generation == id.generation);
         debug_assert_eq!(entry.table, 0);
         entry.set_alive(false);
-        entry.generation = entry.generation.wrapping_add(1).max(1);
         entry.block_id = BlockId::INVALID;
-        self.free_entity_indices.push(id.index);
+        // Retire an exhausted slot permanently. Never alias a stale or synthetic handle.
+        if entry.generation < EntityId::SYNTHETIC_BIT - 1 {
+            entry.generation += 1;
+            self.free_entity_indices.push(id.index);
+        }
     }
 }
