@@ -103,14 +103,46 @@ impl AudioTimeline {
     /// once, with stable insertion order for ties, including time zero.
     pub fn drain_due(&mut self, game_end_s: f64) -> Result<Vec<AudioEvent>> {
         let end = timestamp(game_end_s)?;
-        let mut due = Vec::new();
-        while self
+        // Include every insertion at the boundary. Walk the ordered prefix
+        // once instead of finding and removing the first key for each cue.
+        Ok(self
             .pending
-            .first_key_value()
-            .is_some_and(|((t, _), _)| *t <= end)
-        {
-            due.push(self.pending.pop_first().expect("checked nonempty queue").1);
+            .extract_if(..=(end, u64::MAX), |_, _| true)
+            .map(|(_, event)| event)
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draining_a_full_timeline_preserves_ties_and_future_tickets() -> Result<()> {
+        let mut timeline = AudioTimeline::load(Path::new("."), &AudioPlan::default())?;
+        let mut expected = Vec::new();
+        let mut future = Vec::new();
+        for i in 0..MAX_PENDING {
+            let event = AudioEvent::Master {
+                gain_db: -(i as f32) / 128.0,
+            };
+            if i % 3 == 0 {
+                future.push(timeline.schedule(1.000_000_001, event)?);
+            } else {
+                timeline.schedule(1.0, event.clone())?;
+                expected.push(event);
+            }
         }
-        Ok(due)
+        assert!(timeline.drain_due(f64::NAN).is_err());
+        assert!(timeline.schedule(0., AudioEvent::StopAll).is_err());
+        assert_eq!(timeline.drain_due(1.000_000_000_4)?, expected);
+        assert!(!timeline.has_due(1.0)?);
+        assert!(timeline.has_due(1.000_000_001)?);
+        for ticket in future {
+            assert!(timeline.cancel(ticket));
+            assert!(!timeline.cancel(ticket));
+        }
+        assert!(timeline.drain_due(2.)?.is_empty());
+        Ok(())
     }
 }

@@ -40,9 +40,9 @@ macro_rules! control {
 }
 
 impl Voice {
-    pub fn new(clip: &str, handle: Handle, length: Duration, paused: bool) -> Self {
+    pub fn new(clip: String, handle: Handle, length: Duration, paused: bool) -> Self {
         let mut voice = Self {
-            clip: clip.into(),
+            clip,
             handle,
             length_s: length.as_secs_f64(),
             manual_pause: false,
@@ -74,6 +74,13 @@ impl Voice {
         }
         self.suspended = pause;
         if pause {
+            // Kira 0.12 reads pause before resume, even across batches.
+            // Supersede any unread resume in its own slot. WaitingToResume
+            // freezes playback until an explicit resume replaces this delay.
+            control!(
+                self,
+                resume_at(kira::StartTime::Delayed(Duration::MAX), FADE)
+            );
             control!(
                 self,
                 pause(Tween {

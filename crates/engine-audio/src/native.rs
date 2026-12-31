@@ -146,23 +146,29 @@ fn run(
         if stop.load(Ordering::Acquire) {
             break;
         }
+        let errors_before_poll = stats.errors;
         #[cfg(not(target_arch = "wasm32"))]
         while let Some(error) = mixer.manager.backend_mut().pop_error() {
             stats.report(anyhow::anyhow!("device error: {error}"));
         }
         mixer.prune(|e| stats.report(e));
         if let Some(batch) = batch {
-            mixer.sync_game(batch.paused);
+            mixer.begin_batch(batch.paused);
             stats.game_paused = batch.paused;
             for event in batch.events {
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                match mixer.apply(&event) {
-                    Ok(()) => stats.starts += u64::from(matches!(event, AudioEvent::Play { .. })),
+                let play = matches!(event, AudioEvent::Play { .. });
+                match mixer.apply(event) {
+                    Ok(()) => stats.starts += u64::from(play),
                     Err(error) => stats.report(error),
                 }
             }
+        } else if stats.errors == errors_before_poll && stats.playing_or_paused == mixer.active() {
+            // Timeout still polls device errors and voice retirement. Skip
+            // locking and copying the last error if neither changed.
+            continue;
         }
         stats.playing_or_paused = mixer.active();
         shared.lock().expect("status mutex").clone_from(&stats);
