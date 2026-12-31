@@ -37,8 +37,9 @@
 
 ### 烘焙流水线
 
-1. **确定性代表名排序与去重**　从 `AssetRegistry` 收集 `Arc<MeshAsset>` 后先按 `(mesh.name, AssetId)` 升序排列，确保多别名共享几何体始终选出确定性代表名称，再以 `compute_paged_dag_hash(&mesh, allow_vox)` 去重。
-2. **后台并行 `.ndag` 构建与流送页 CRC32 审计**　`load_or_bake_paged_dag_metadata` 校验目录连续性、元数据与根页；`bake_mesh` 要求存在有效磁盘路径，随后 `audit_streaming_pages` 定位首个流送页，按目录顺序复用单页缓冲逐页校验盘上字节 CRC32（损坏时返回路径与字节偏移），并计算根簇数与三类存储体积：
+1. **依赖与候选**　先解析材质槽并生成纹理任务。任一纹理缺失时整批返回错误。网格由 `AssetRegistry` 提供 `Arc<MeshAsset>` 快照，先过滤不参与 DAG 的网格，再按 `(mesh.name, AssetId)` 升序排列。
+2. **并行计算网格键**　后台工作池为每个候选构造 [MeshBake](../../crates/engine-assets/src/dag_paging/archive.rs)。结果按输入次序汇集，按 `key()` 去重后保留字典序最小的别名。每个候选只扫描一次源网格计算内容键，同一批次共用目标目录配置。稳定 ID 下的热替换须重新计算内容键。
+3. **后台并行 `.ndag` 构建与流送页 CRC32 审计**　`MeshBake::load_or_bake` 和运行时共用目录、元数据与根页校验。`bake_mesh` 要求存在有效磁盘路径，随后 `audit_streaming_pages` 定位首个流送页，按目录顺序复用单页缓冲逐页校验盘上字节 CRC32。损坏时返回路径与字节偏移。成本清单使用下列根簇数和三类存储体积。
 
 $$
 N_{\text{root\_clusters}} = \sum_{g \in \text{groups}[\text{root\_start}..+\text{root\_count}]} \bigl(g.\text{count\_and\_page} \mathbin{\&} \text{0xFFFF}\bigr)
@@ -50,7 +51,7 @@ B_{\text{stream\_disk}} = \sum_{p \in \text{StreamPages}} p.\text{bulk\_size}, \
 B_{\text{decoded}} = \sum_{p} \bigl(p.\text{page\_size} + p.\text{fixup\_size}\bigr)
 $$
 
-3. **8 槽纹理两级去重**　遍历 `MaterialAsset::texture_slots()`（`albedo_tex`、`normal_tex`、`orm_tex`、`uv_lut_tex`、`detail_tex_a/b/c`、`displacement_tex`），先在单个注册表内按 `(AssetId, TextureUsage)` 去重，再并行构造 `TextureBake::new(tex, usage, true)` 并按 128 位内容归档键 `TextureBake::key()` 执行批内与跨场景去重。内容与语义相同的不同纹理共享归档，像素变更或采样语义/裁切阈值不同则保持独立；`TextureBake::bake(dir)` 对命中执行完整块校验，损坏时自动重建，无法落盘时返回错误。
+4. **8 槽纹理两级去重**　准备任务时遍历 `MaterialAsset::texture_slots()`（`albedo_tex`、`normal_tex`、`orm_tex`、`uv_lut_tex`、`detail_tex_a/b/c`、`displacement_tex`），先在单个注册表内按 `(AssetId, TextureUsage)` 去重，再并行构造 `TextureBake::new(tex, usage, true)` 并按 128 位内容归档键 `TextureBake::key()` 执行批内与跨场景去重。内容与语义相同的不同纹理共享归档，像素变更或采样语义、裁切阈值不同则保持独立。网格审计成功后，`TextureBake::bake(dir)` 对命中执行完整块校验，损坏时自动重建，无法落盘时返回错误。
 
 ## 修改与扩展
 
@@ -60,7 +61,7 @@ $$
 
 在仓库根目录运行 `cargo test --locked -p engine-baker`。
 
-用两份引用同一源文件的场景连续烘焙。首轮看实际创建数，第二轮看缓存命中。故意损坏某一页后确认失败能指明来源，修复后可重试。
+[包级回归](../../crates/engine-baker/src/tests.rs)用多别名和同一 ID 的网格热替换核对 CSV、实际文件及运行时命中结果。几何或体素策略变化应生成新归档。故意损坏一个流送页时，错误应指出来源，恢复文件后允许用同一烘焙器重试。
 
 ### 关联文档
 

@@ -2,10 +2,10 @@
 //! Texture (`.vtex`) baker with zero UI or video dependencies.
 
 use anyhow::{Context, Result};
+use engine_assets::dag_paging::MeshBake;
 use engine_assets::{
-    AssetRegistry, MaterialAsset, MeshAsset, PageStreamingState, TextureBake,
-    compute_paged_dag_hash, crc32, is_dag_eligible_mesh, is_voxel_dag_mesh,
-    load_or_bake_paged_dag_metadata, unpack_group_count_and_page,
+    ArchiveDirs, AssetRegistry, MaterialAsset, MeshAsset, PageStreamingState, TextureBake, crc32,
+    is_dag_eligible_mesh, is_voxel_dag_mesh, unpack_group_count_and_page,
 };
 use engine_jobs::{JobPriority, WorkerPool};
 use std::collections::HashSet;
@@ -69,34 +69,33 @@ impl OfflineBaker {
         assets: &AssetRegistry,
         workers: &WorkerPool,
     ) -> Result<BakeSceneReport> {
-        let mut pending_dags = HashSet::new();
-        let mut meshes = assets.iter::<MeshAsset>();
-        // Keep the lexicographically first alias for a shared mesh.
-        meshes.sort_unstable_by(|(id_a, a), (id_b, b)| {
-            a.name.cmp(&b.name).then_with(|| id_a.id.cmp(&id_b.id))
-        });
-        let mut work: Vec<_> = meshes
-            .into_iter()
-            .filter_map(|(_, mesh)| {
-                if !is_dag_eligible_mesh(&mesh) {
-                    return None;
-                }
-                let voxels = is_voxel_dag_mesh(&mesh);
-                let hash = compute_paged_dag_hash(&mesh, voxels);
-                (!self.seen_dags.contains(&hash) && pending_dags.insert(hash))
-                    .then_some((mesh, voxels))
-            })
-            .collect();
         let mut textures = texture_jobs(assets, workers)?;
         let mut pending_vtex = HashSet::new();
         textures
             .retain(|job| !self.seen_vtex.contains(&job.key()) && pending_vtex.insert(job.key()));
 
-        let costs = workers.try_map_mut_with_priority(
-            JobPriority::Background,
-            &mut work,
-            |(mesh, voxels), _| bake_mesh(mesh, *voxels, &self.baked_dir),
-        )?;
+        let mut meshes = assets.iter::<MeshAsset>();
+        meshes.retain(|(_, mesh)| is_dag_eligible_mesh(mesh));
+        // Ordered worker results preserve the lexicographically first alias.
+        meshes.sort_unstable_by(|(id_a, a), (id_b, b)| {
+            a.name.cmp(&b.name).then_with(|| id_a.id.cmp(&id_b.id))
+        });
+        let mut work = {
+            let mut candidates: Vec<_> = meshes.iter().map(|(_, mesh)| mesh.as_ref()).collect();
+            workers.try_map_mut_with_priority(
+                JobPriority::Background,
+                &mut candidates,
+                |&mut mesh, _| Ok::<_, anyhow::Error>(MeshBake::new(mesh, is_voxel_dag_mesh(mesh))),
+            )?
+        };
+        let mut pending_dags = HashSet::new();
+        work.retain(|job| !self.seen_dags.contains(&job.key()) && pending_dags.insert(job.key()));
+
+        let dirs = ArchiveDirs::cache(&self.baked_dir);
+        let costs =
+            workers.try_map_mut_with_priority(JobPriority::Background, &mut work, |job, _| {
+                bake_mesh(job, &dirs)
+            })?;
         let hits = workers.try_map_mut_with_priority(
             JobPriority::Background,
             &mut textures,
@@ -218,10 +217,15 @@ struct MeshCost {
 
 /// Inspect the exact paged cut that the runtime loads. In-memory fallback is fine
 /// for interactive use but must never turn a failed offline bake into a success.
-fn bake_mesh(mesh: &MeshAsset, voxels: bool, dir: &Path) -> Result<MeshCost> {
-    let (dag, hit) =
-        load_or_bake_paged_dag_metadata(mesh, voxels, &engine_assets::ArchiveDirs::cache(dir))
-            .with_context(|| format!("invalid cluster geometry for {}", mesh.name))?;
+fn bake_mesh(job: &MeshBake<'_>, dirs: &ArchiveDirs) -> Result<MeshCost> {
+    let mesh = job.mesh();
+    let dir = dirs
+        .writable
+        .as_deref()
+        .context("missing offline DAG directory")?;
+    let (dag, hit) = job
+        .load_or_bake(dirs)
+        .with_context(|| format!("invalid cluster geometry for {}", mesh.name))?;
     let file = dag.file_path.as_ref().with_context(|| {
         format!(
             "could not persist and verify {} in {}",

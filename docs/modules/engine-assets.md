@@ -55,6 +55,8 @@
 
 [元数据读取器](../../crates/engine-assets/src/dag_paging/archive.rs)先核对头部声明的根组尾区间、页数、表长与文件长度。v13 的 `header_crc32` 从头部结束处开始，覆盖目录与根页，头部字段本身需与 BVH、组和页目录交叉验证。各表直接读入最终数组。读取器核对每页簇数、父页依赖和修订数据长度，再复用一份缓冲逐个解码根页，核对页号、组号及局部簇范围。任一检查失败都不会发布元数据。读取上限止于最后一个根页，流送页的盘上校验由[离线烘焙器](engine-baker.md)或按需读取负责。
 
+批量构建使用 `dag_paging::MeshBake::new` 将网格的只读借用、体素策略和内容键绑定到同一项。离线烘焙按 `key()` 去重，再由该项的 `load_or_bake` 复用同一个键，外部无法替换键或源网格。[GPUScene](../../crates/engine-render-core/src/gpu_scene/upload.rs)原有的 `load_or_bake_paged_dag_metadata` 入口在有归档目录时走同一逻辑。无目录时省去哈希，直接构建内存页。
+
 - **关键位域编码**
   - `GpuBvhNode.frontier`：`starts | valid_lanes<<8 | expand_mask<<16 | active_interior_mask<<24`；
   - `GpuPagedClusterGroup.resident_page_cluster`：`(is_root<<31) | ((phys_slot & 0x3F_FFFF)<<9) | (first_local_cluster & 0x1FF)`，`count_and_page = count_u16 | (resource_page_idx_u16 << 16)`；

@@ -1,5 +1,8 @@
 use super::*;
-use engine_assets::{MeshFlags, TextureAsset, foliage, primitives};
+use engine_assets::{
+    MeshFlags, TextureAsset, compute_paged_dag_hash, foliage, load_or_bake_paged_dag_metadata,
+    primitives,
+};
 
 #[test]
 fn inventory_sorting_and_extension_counting_work() -> Result<()> {
@@ -55,6 +58,48 @@ fn bake_assets_includes_eighth_displacement_texture_slot_in_parallel() -> Result
     assert_eq!(rep2.vtex_total, 2);
     assert_eq!(rep2.vtex_baked, 0);
     assert_eq!(rep2.vtex_hits, 2);
+    Ok(())
+}
+
+#[test]
+fn parallel_mesh_keys_match_runtime_after_aliases_reloads_and_policy_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = ArchiveDirs::cache(dir.path().join("baked"));
+    let mut baker = OfflineBaker::new(dir.path().join("baked"), dir.path().join("vtex"))?;
+    let workers = WorkerPool::new("baker-test", 2);
+    let assets = AssetRegistry::new();
+    let mut mesh = primitives::unit_cube();
+    mesh.flags |= MeshFlags::DAG_ELIGIBLE;
+    mesh.name = "z_base".into();
+    let handle = assets.insert_named("base", mesh.clone());
+    mesh.name = "a_alias".into();
+    assets.insert_named("alias", mesh.clone());
+    let first = baker.bake_registry(&assets, &workers)?;
+    assert_eq!(first.baked_dags, 1);
+    assert!(first.csv_rows[0].starts_with("\"a_alias\","));
+    assert!(
+        load_or_bake_paged_dag_metadata(&mesh, false, &cache)
+            .unwrap()
+            .1
+    );
+
+    // The same registry ID now refers to different geometry, then to a
+    // voxel-enabled variant. Each revision must use the exact runtime key.
+    mesh.positions[0][0] += 0.25;
+    for voxels in [false, true] {
+        if voxels {
+            mesh.flags |= MeshFlags::ALLOW_VOXEL_FALLBACK;
+        }
+        assets.insert_with_id(handle.id, mesh.clone());
+        let report = baker.bake_registry(&assets, &workers)?;
+        assert_eq!((report.unique_dags, report.baked_dags), (1, 1));
+        let (meta, hit) = load_or_bake_paged_dag_metadata(&mesh, voxels, &cache).unwrap();
+        assert!(hit);
+        let file = meta.file_path.unwrap();
+        assert!(report.csv_rows[0].contains(file.file_name().unwrap().to_str().unwrap()));
+    }
+    assert_eq!(baker.total_baked, 3);
+    assert_eq!(count_cached_ext(&dir.path().join("baked"), "ndag").0, 3);
     Ok(())
 }
 

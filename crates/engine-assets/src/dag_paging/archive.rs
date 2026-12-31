@@ -464,40 +464,76 @@ impl PagedDagMetadata {
     }
 }
 
-/// Canonical runtime loader: reads ONLY metadata + pinned Root Pages from `.ndag` v13 on disk
-/// (zero multi-MiB streaming page read!), or bakes in memory and optionally publishes to the writable cache.
-/// Returns `(PagedDagMetadata, cache_hit)`.
+/// A borrowed mesh revision and its exact archive key. Callers can deduplicate
+/// candidates before loading without ever supplying a key for a different mesh.
+pub struct MeshBake<'a> {
+    mesh: &'a MeshAsset,
+    allow_voxels: bool,
+    key: u64,
+}
+
+impl<'a> MeshBake<'a> {
+    pub fn new(mesh: &'a MeshAsset, allow_voxels: bool) -> Self {
+        Self {
+            mesh,
+            allow_voxels,
+            key: compute_paged_dag_hash(mesh, allow_voxels),
+        }
+    }
+
+    pub fn mesh(&self) -> &'a MeshAsset {
+        self.mesh
+    }
+
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// Load a validated archive or publish the new pages to the writable cache.
+    pub fn load_or_bake(&self, dirs: &crate::ArchiveDirs) -> Option<(PagedDagMetadata, bool)> {
+        let name = paged_dag_cache_filename(self.key);
+        if let Some(meta) = dirs.load(&name, PagedDagMetadata::load_from_file) {
+            return Some((meta, true));
+        }
+        let paged = bake_pages(self.mesh, self.allow_voxels)?;
+        if let Some(dir) = &dirs.writable {
+            let path = dir.join(name);
+            match paged.write_to_file(&path) {
+                Ok(_) => {
+                    if let Some(meta) = PagedDagMetadata::load_from_file(&path) {
+                        return Some((meta, false));
+                    }
+                    eprintln!(
+                        "DAG verification failed for {}, keeping pages in memory",
+                        path.display()
+                    );
+                }
+                Err(err) => eprintln!(
+                    "DAG cache {} unavailable, keeping pages in memory: {err}",
+                    path.display()
+                ),
+            }
+        }
+        Some((paged.into_in_memory_metadata(), false))
+    }
+}
+
+fn bake_pages(mesh: &MeshAsset, allow_voxels: bool) -> Option<PagedClusterDag> {
+    let dag = bake_mesh_dag_bvh(mesh, allow_voxels)?;
+    Some(pack_dag_into_pages(mesh, &dag))
+}
+
+/// Interactive loader for metadata and pinned roots. Cacheless builds skip hashing.
 pub fn load_or_bake_paged_dag_metadata(
     mesh: &MeshAsset,
     allow_voxels: bool,
     dirs: &crate::ArchiveDirs,
 ) -> Option<(PagedDagMetadata, bool)> {
-    let name = (!dirs.is_empty())
-        .then(|| paged_dag_cache_filename(compute_paged_dag_hash(mesh, allow_voxels)));
-    if let Some(name) = &name
-        && let Some(meta) = dirs.load(name, PagedDagMetadata::load_from_file)
-    {
-        return Some((meta, true));
+    if dirs.is_empty() {
+        return Some((
+            bake_pages(mesh, allow_voxels)?.into_in_memory_metadata(),
+            false,
+        ));
     }
-    let dag = bake_mesh_dag_bvh(mesh, allow_voxels)?;
-    let paged = pack_dag_into_pages(mesh, &dag);
-    if let (Some(dir), Some(name)) = (&dirs.writable, name) {
-        let path = dir.join(name);
-        match paged.write_to_file(&path) {
-            Ok(_) => {
-                if let Some(meta) = PagedDagMetadata::load_from_file(&path) {
-                    return Some((meta, false));
-                }
-                eprintln!(
-                    "DAG verification failed for {}, keeping pages in memory",
-                    path.display()
-                );
-            }
-            Err(err) => eprintln!(
-                "DAG cache {} unavailable, keeping pages in memory: {err}",
-                path.display()
-            ),
-        }
-    }
-    Some((paged.into_in_memory_metadata(), false))
+    MeshBake::new(mesh, allow_voxels).load_or_bake(dirs)
 }

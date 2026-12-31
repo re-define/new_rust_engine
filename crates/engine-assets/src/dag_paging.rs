@@ -33,7 +33,7 @@ mod raster;
 mod tests;
 
 pub use archive::{
-    compute_paged_dag_hash, load_or_bake_paged_dag_metadata, paged_dag_cache_filename,
+    MeshBake, compute_paged_dag_hash, load_or_bake_paged_dag_metadata, paged_dag_cache_filename,
 };
 pub use codec::decode_streaming_page_blob;
 pub use pack::pack_dag_into_pages;
