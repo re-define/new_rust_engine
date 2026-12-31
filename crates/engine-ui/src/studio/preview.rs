@@ -30,7 +30,7 @@ impl StudioView {
         summary: SceneAssetSummary,
         cx: &mut Context<Self>,
     ) {
-        if self.closing || self.project_session != Some(session) {
+        if self.closing || self.project.session != Some(session) {
             return;
         }
         match &mut self.preview {
@@ -58,7 +58,7 @@ impl StudioView {
             let opened = opening.await;
             let accepted = owner.update(cx, |this, cx| {
                 // Never consume a pending selection from a newer project.
-                if this.project_session != Some(session) {
+                if this.project.session != Some(session) {
                     return false;
                 }
                 let Preview::Opening { latest } = &mut this.preview else {

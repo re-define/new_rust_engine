@@ -20,6 +20,28 @@ use std::sync::{
 const PREVIEW_WIDTH: u32 = 480;
 const PREVIEW_HEIGHT: u32 = 360;
 
+fn preview_image(frame: &AssetPreviewFrame) -> anyhow::Result<Option<Arc<RenderImage>>> {
+    if frame.width == 0 && frame.height == 0 && frame.bgra8.is_empty() {
+        return Ok(None);
+    }
+    // This window only requests one fixed extent. Reject truncated, padded or
+    // oversized replies before cloning their pixel storage for GPUI.
+    anyhow::ensure!(
+        (frame.width, frame.height) == (PREVIEW_WIDTH, PREVIEW_HEIGHT)
+            && frame.bgra8.len() == (PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize,
+        "Invalid preview frame {} ({}x{}, {} BGRA8 bytes)",
+        frame.seq,
+        frame.width,
+        frame.height,
+        frame.bgra8.len(),
+    );
+    let buf = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra8.clone())
+        .ok_or_else(|| anyhow::anyhow!("Cannot decode preview frame {}", frame.seq))?;
+    Ok(Some(Arc::new(RenderImage::new(vec![image::Frame::new(
+        buf,
+    )]))))
+}
+
 /// Process-wide monotonic sequence counter so reopening the sub-window never reuses `seq == 1`.
 static NEXT_PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -148,6 +170,7 @@ impl AssetPreviewView {
     ) {
         let Some(frame) = frame else {
             self.rendered_image = None;
+            self.stats_lines.clear();
             self.loading = true;
             cx.notify();
             return;
@@ -158,14 +181,17 @@ impl AssetPreviewView {
         {
             return;
         }
-        self.stats_lines.clone_from(&frame.stats_lines);
-        self.rendered_image = if frame.width == 0 || frame.height == 0 || frame.bgra8.is_empty() {
-            None
-        } else {
-            let buf = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra8.clone())
-                .expect("preview worker must supply the requested BGRA8 extent");
-            Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
-        };
+        match preview_image(frame) {
+            Ok(image) => {
+                self.stats_lines.clone_from(&frame.stats_lines);
+                self.rendered_image = image;
+            }
+            Err(error) => {
+                self.rendered_image = None;
+                self.stats_lines = vec![error.to_string()];
+                self.auto_spin = false;
+            }
+        }
         self.loading = false;
         cx.notify();
     }
@@ -312,5 +338,41 @@ impl Render for AssetPreviewView {
             .child(self.toolbar(cx))
             .child(self.canvas(cx))
             .child(self.footer())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_accepts_exact_bgra_and_unavailable_sentinel_only() -> anyhow::Result<()> {
+        let mut frame = AssetPreviewFrame {
+            seq: 42,
+            asset_id: Default::default(),
+            category: AssetCategory::Texture,
+            width: 0,
+            height: 0,
+            bgra8: Vec::new(),
+            stats_lines: vec!["unavailable".into()],
+        };
+        assert!(preview_image(&frame)?.is_none());
+        frame.width = PREVIEW_WIDTH;
+        assert!(preview_image(&frame).is_err());
+        frame.height = PREVIEW_HEIGHT;
+        let len = (PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize;
+        frame.bgra8.resize(len - 1, 16);
+        assert!(preview_image(&frame).is_err());
+        frame.bgra8.push(255);
+        frame.bgra8[..4].copy_from_slice(&[11, 57, 245, 255]);
+        let image = preview_image(&frame)?.unwrap();
+        assert_eq!(image.as_bytes(0), Some(frame.bgra8.as_slice()));
+        frame.bgra8.push(0);
+        assert!(preview_image(&frame).is_err());
+        frame.width = u32::MAX;
+        frame.height = u32::MAX;
+        frame.bgra8.clear();
+        assert!(preview_image(&frame).is_err());
+        Ok(())
     }
 }

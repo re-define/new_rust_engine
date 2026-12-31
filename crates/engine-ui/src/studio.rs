@@ -52,6 +52,17 @@ impl PanelId {
             .find(|(id, _)| id.0.eq_ignore_ascii_case(name))
             .map(|&(id, _)| id)
     }
+
+    fn needs_refresh(
+        self,
+        frame_changed: bool,
+        project_changed: bool,
+        mut plugins: impl Iterator<Item = Self>,
+    ) -> bool {
+        // The built-in asset catalog only reads SceneProjectSnapshot. A plugin
+        // registered under the same id can still inspect every frame.
+        project_changed || (frame_changed && (self != Self::ASSETS || plugins.any(|id| id == self)))
+    }
 }
 
 /// Pluggable Studio sidebar panel trait allowing apps and engine plugins to register
@@ -63,6 +74,18 @@ pub trait StudioPanel: 'static {
 }
 
 pub(super) use engine_telemetry::mib;
+
+#[derive(Default)]
+struct ProjectVersion {
+    session: Option<ProjectSessionId>,
+    revision: u64,
+}
+
+impl ProjectVersion {
+    fn changed(&self, project: &SceneProjectSnapshot) -> bool {
+        self.session != Some(project.session) || self.revision != project.revision
+    }
+}
 
 /// A panel is shown only on explicit request. Share `console_focus` with the
 /// host's input backend so the same keystroke cannot drive the game and edit a command.
@@ -90,8 +113,7 @@ pub struct StudioView {
     env_controls: EnvironmentControls,
     assets_panel: scenes_assets::Panel,
     preview: preview::Preview,
-    last_scene_revision: u64,
-    project_session: Option<ProjectSessionId>,
+    project: ProjectVersion,
     gpu_panel: gpu::Panel,
     partition: partition::Panel,
     last_extent: [u32; 2],
@@ -136,8 +158,7 @@ impl StudioView {
             env_controls: EnvironmentControls::default(),
             assets_panel: scenes_assets::Panel::new(),
             preview: preview::Preview::Closed,
-            last_scene_revision: 0,
-            project_session: None,
+            project: ProjectVersion::default(),
             gpu_panel: gpu::Panel::default(),
             partition: partition::Panel::default(),
             last_extent: [0, 0],
@@ -244,7 +265,7 @@ impl StudioView {
 
     fn poll_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let snapshot = self.bridge.telemetry_rx.latest();
-        let mut dirty = snapshot.time.frame_id != self.last_notified_frame;
+        let frame_changed = snapshot.time.frame_id != self.last_notified_frame;
         let mut console_dirty = self.console.console_reply(
             snapshot
                 .console_reply
@@ -252,18 +273,19 @@ impl StudioView {
                 .map(|(n, msg)| (*n, msg.as_ref())),
         );
         let mut scene_changed = false;
+        let mut project_changed = false;
         if let Some(project) = snapshot.sections.get::<SceneProjectSnapshot>()
-            && project.revision != self.last_scene_revision
+            && self.project.changed(project)
         {
-            self.last_scene_revision = project.revision;
+            self.project.revision = project.revision;
             console_dirty |= self.console.project_event(project);
-            if self.project_session != Some(project.session) {
-                scene_changed = self.project_session.replace(project.session).is_some();
+            if self.project.session != Some(project.session) {
+                scene_changed = self.project.session.replace(project.session).is_some();
                 window.set_window_title(&format!("Citadel Studio · {}", project.active_title));
             }
-            dirty = true;
+            project_changed = true;
         }
-        if snapshot.time.frame_id > 0 && dirty {
+        if snapshot.time.frame_id > 0 && (frame_changed || project_changed) {
             self.last_notified_frame = snapshot.time.frame_id;
             self.tour_on = snapshot.tour_enabled;
             if let Some(ctrl) = snapshot.sections.get::<StudioControlState>() {
@@ -302,7 +324,13 @@ impl StudioView {
         // console for each telemetry sample when no inspector is visible.
         if console_dirty
             || self.console.focus_changed()
-            || (dirty && self.active_tab.is_some())
+            || self.active_tab.is_some_and(|tab| {
+                tab.needs_refresh(
+                    frame_changed,
+                    project_changed,
+                    self.custom_panels.iter().map(|panel| panel.id()),
+                )
+            })
             || self.ui_frames_rendered < 4
         {
             cx.notify();
@@ -492,4 +520,38 @@ pub fn launch_gpui_studio_with_options(
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_builtin_catalog_skips_frame_only_refreshes_and_reloads_invalidate_it() {
+        let (mut ui, mut engine) = engine_telemetry::create_ui_bridge();
+        let mut seen = ProjectVersion::default();
+        let mut updates = Vec::new();
+        for (frame_id, session, revision) in [(1, 1, 0), (2, 1, 0), (3, 1, 1), (3, 2, 1)] {
+            let slot = engine.telemetry_tx.write_slot_mut();
+            slot.time.frame_id = frame_id;
+            slot.sections.insert(SceneProjectSnapshot {
+                session: ProjectSessionId(session),
+                revision,
+                ..Default::default()
+            });
+            engine.telemetry_tx.publish();
+            let prior = ui.telemetry_rx.current().time.frame_id;
+            let snapshot = ui.telemetry_rx.latest();
+            let frame_changed = prior != snapshot.time.frame_id;
+            let project = snapshot.sections.get::<SceneProjectSnapshot>().unwrap();
+            let changed = seen.changed(project);
+            let assets = PanelId::ASSETS;
+            updates.push(assets.needs_refresh(frame_changed, changed, [PanelId::GPU].into_iter()));
+            assert!(assets.needs_refresh(frame_changed, changed, [assets].into_iter()));
+            assert!(PanelId::GPU.needs_refresh(frame_changed, changed, std::iter::empty()));
+            seen.session = Some(project.session);
+            seen.revision = project.revision;
+        }
+        assert_eq!(updates, [true, false, true, true]);
+    }
 }
