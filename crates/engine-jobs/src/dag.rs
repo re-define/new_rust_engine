@@ -30,6 +30,7 @@ enum DepState {
 
 /// Shared type-erased completion & dependency header for a launched DAG job.
 struct JobHeader {
+    pool_id: u64,
     done: AtomicBool,
     wait_lock: Mutex<()>,
     wait_cv: Condvar,
@@ -37,8 +38,9 @@ struct JobHeader {
 }
 
 impl JobHeader {
-    fn new() -> Self {
+    fn new(pool_id: u64) -> Self {
         Self {
+            pool_id,
             done: AtomicBool::new(false),
             wait_lock: Mutex::new(()),
             wait_cv: Condvar::new(),
@@ -176,13 +178,15 @@ impl WorkerPool {
 
     /// Launch a `'static` DAG job gated on arbitrary heterogeneous `prerequisites`.
     /// Dispatches automatically the instant its last prerequisite completes.
+    /// An unfinished prerequisite from a different pool keeps this pool's workers
+    /// alive through job completion even if the submitting pool is dropped.
     pub fn launch_after<T: Send + 'static>(
         &self,
         priority: JobPriority,
         prerequisites: &[JobDep],
         f: impl FnOnce(TaskContext) -> T + Send + 'static,
     ) -> JobHandle<T> {
-        let header = Arc::new(JobHeader::new());
+        let header = Arc::new(JobHeader::new(self.shared.id));
         let output: Arc<Mutex<Option<std::thread::Result<T>>>> = Arc::new(Mutex::new(None));
         let h_exec = Arc::clone(&header);
         let out_exec = Arc::clone(&output);
@@ -199,11 +203,13 @@ impl WorkerPool {
             self.shared.enqueue_local_or_global(job);
         } else {
             // Start with `1 + prerequisites.len()` so registration finishes before dispatch can race.
+            let count = u32::try_from(1 + prerequisites.len()).expect("too many job prerequisites");
             let pending = Arc::new(PendingJob {
-                pending_deps: AtomicU32::new(1 + prerequisites.len() as u32),
+                pending_deps: AtomicU32::new(count),
                 shared: Arc::clone(&self.shared),
                 job: Mutex::new(Some(job)),
             });
+            let mut foreign_pending = false;
             for dep in prerequisites {
                 let p = Arc::clone(&pending);
                 let already_done = dep.header.register_dependent(Box::new(move || {
@@ -211,7 +217,23 @@ impl WorkerPool {
                 }));
                 if already_done {
                     pending.satisfy_one();
+                } else if dep.header.pool_id != self.shared.id {
+                    foreign_pending = true;
                 }
+            }
+            if foreign_pending {
+                // The registration sentinel still owns the job. Keep the lease on
+                // its executable body so retained handles cannot delay shutdown.
+                let lease = self.retain_workers();
+                let mut slot = pending.job.lock();
+                let JobBox { priority, run } = slot.take().expect("job still being registered");
+                *slot = Some(JobBox {
+                    priority,
+                    run: Box::new(move |ctx| {
+                        let _lease = lease;
+                        run(ctx);
+                    }),
+                });
             }
             pending.satisfy_one();
         }

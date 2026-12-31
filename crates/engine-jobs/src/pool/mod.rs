@@ -12,7 +12,7 @@ use engine_core::trace::Trace;
 use parking_lot::{Condvar, Mutex};
 use std::{
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -195,6 +195,7 @@ impl WorkerPool {
             trace: cfg.trace.clone(),
             injectors: [Injector::new(), Injector::new(), Injector::new()],
             stealers,
+            worker_leases: AtomicUsize::new(1),
             shutdown: AtomicBool::new(false),
             sleeping: CachePadded(AtomicUsize::new(0)),
             park_lock: Mutex::new(()),
@@ -236,6 +237,11 @@ impl WorkerPool {
         self.shared.worker_count
     }
 
+    pub(crate) fn retain_workers(&self) -> WorkerLease {
+        self.shared.worker_leases.fetch_add(1, Ordering::Relaxed);
+        WorkerLease(Arc::downgrade(&self.shared))
+    }
+
     #[inline]
     pub fn set_frame_index(&self, index: u64) {
         self.shared.frame.store(index, Ordering::Relaxed);
@@ -257,12 +263,36 @@ impl WorkerPool {
     }
 }
 
+// Workers own the dispatcher until shutdown. A queued job must not own it
+// through its lease, or the dispatcher and its own queue would form a cycle.
+pub(crate) struct WorkerLease(Weak<PoolShared>);
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.release_workers();
+        }
+    }
+}
+
+impl PoolShared {
+    fn release_workers(&self) -> bool {
+        if self.worker_leases.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return false;
+        }
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _guard = self.park_lock.lock();
+        self.park_cv.notify_all();
+        true
+    }
+}
+
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::SeqCst);
-        {
-            let _guard = self.shared.park_lock.lock();
-            self.shared.park_cv.notify_all();
+        if !self.shared.release_workers() {
+            // Joining here could block the thread that must finish a prerequisite.
+            // Detach. The final leased job signals shutdown without joining peers.
+            return;
         }
         let current = thread::current().id();
         for handle in self.threads.drain(..) {

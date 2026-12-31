@@ -39,6 +39,12 @@
 
 ### 计算方法与适用条件
 
+#### 跨池前置任务与关停
+
+[`launch_after`](../../crates/engine-jobs/src/dag.rs) 按前置句柄的来源池登记依赖。只有实际挂接到未完成外池任务的后继需要延长目标池寿命。注册哨兵释放前，后继执行闭包取得一份工作线程使用权，写入结果并通知所有下游后归还。前置任务 panic 也会通知下游，读取其 `JobHandle::wait` 时仍会重抛异常。
+
+[目标池](../../crates/engine-jobs/src/pool/mod.rs)先销毁时，若外池前置仍可能唤醒后继，销毁方立即返回，避免阻塞前置任务的完成。最后一份使用权释放时通知全部工作线程排空并退出，不在工作线程上等待自己或其他线程。使用权只弱引用调度器，保留 `JobDep` 不会延长线程寿命。普通同池任务仍走原来的关停等待。跨池依赖必须能最终完成，循环等待不会被自动解除。
+
 #### SMT 物理核优先散列绑定（`CoreAffinityPolicy::SpreadPhysical`）
 
 设系统逻辑核心数为 $n$。当 $n \ge 4 \land n \bmod 2 = 0$ 时，记物理核数 $P = n / 2$，对带物理核偏移 `phys_off` 的第 $\text{idx}$ 个 Worker 令 $s = \text{phys\_off} + \text{idx}$：
@@ -98,5 +104,7 @@ $$
 在仓库根目录运行 `cargo test --locked -p engine-jobs`。
 
 单线程回归 `panicking_factory_drains_the_published_prefix_and_propagates` 检查首项及中途失败、已入队任务完成、原异常传递与线程复用。`range_checks_precede_allocation_and_byte_telemetry_cannot_kill_the_worker` 检查越界拒绝后仍能读取有效区间，预约归零且下一请求能完成。
+
+跨池回归 `late_foreign_dependencies_keep_the_target_alive_until_the_last_job_finishes` 检查目标池先销毁、两次迟到派发、同池后继与最终释放。`mixed_pool_prerequisites_forward_panics_and_retire_both_pools` 检查两个池相互派发的无环依赖、重复前置与异常传递。
 
 队列长期不动时按请求 ID 核对预留、提升、执行、领取与取消。用单工作线程重跑依赖链，验证空图、失败路径及关停都能结束。

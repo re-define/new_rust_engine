@@ -6,7 +6,88 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
+
+fn wait_for(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "DAG completion or retirement timed out"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn late_foreign_dependencies_keep_the_target_alive_until_the_last_job_finishes() {
+    let source = WorkerPool::new("source", 1);
+    let target = WorkerPool::new("target", 1);
+    let retired = Arc::downgrade(&target.shared);
+    let (release, gate) = crossbeam_channel::bounded(2);
+    let first_gate = gate.clone();
+    let a = source.launch(move |_| {
+        first_gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        17
+    });
+    let b = source.launch_after(JobPriority::Normal, &[a.as_dep()], move |_| {
+        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        23
+    });
+    let first = target.launch_after(JobPriority::Normal, &[a.as_dep()], move |ctx| {
+        assert_eq!(std::thread::current().name(), Some("target-0"));
+        assert_eq!(ctx.worker_index, 0);
+        a.wait()
+    });
+    let second = target.launch_after(JobPriority::Normal, &[b.as_dep()], move |_| b.wait());
+    let deps = [first.as_dep(), second.as_dep()];
+    let tail = target.launch_after(JobPriority::High, &deps, move |_| {
+        first.wait() + second.wait()
+    });
+    drop(target);
+    release.send(()).unwrap();
+    wait_for(|| deps[0].header.is_done());
+    assert!(!deps[1].header.is_done());
+    release.send(()).unwrap();
+    wait_for(|| tail.is_done());
+    assert_eq!(tail.wait(), 40);
+    wait_for(|| retired.strong_count() == 0);
+    assert!(deps[1].header.is_done());
+}
+
+#[test]
+fn mixed_pool_prerequisites_forward_panics_and_retire_both_pools() {
+    let a = WorkerPool::new("a", 1);
+    let b = WorkerPool::new("b", 2);
+    let retired_a = Arc::downgrade(&a.shared);
+    let retired_b = Arc::downgrade(&b.shared);
+    let (release, gate) = crossbeam_channel::bounded(1);
+    let failing = a.launch(move |_| -> usize {
+        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        panic!("foreign failure");
+    });
+    let local = b.launch(|_| 31);
+    let mixed = b.launch_after(
+        JobPriority::Normal,
+        &[local.as_dep(), failing.as_dep(), failing.as_dep()],
+        move |_| {
+            assert_eq!(local.wait(), 31);
+            failing.wait()
+        },
+    );
+    // The dependency graph is acyclic even though the two pools depend on each other.
+    let returned = a.launch_after(JobPriority::Normal, &[mixed.as_dep()], move |_| {
+        mixed.wait()
+    });
+    drop(a);
+    drop(b);
+    release.send(()).unwrap();
+    wait_for(|| returned.is_done());
+    let panic = catch_unwind(AssertUnwindSafe(|| returned.wait())).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"foreign failure"));
+    wait_for(|| retired_a.strong_count() == 0 && retired_b.strong_count() == 0);
+}
 
 #[test]
 fn heterogeneous_dag_handles_respect_dependencies_and_propagate_values() {

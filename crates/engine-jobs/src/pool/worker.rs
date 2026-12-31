@@ -46,7 +46,7 @@ impl Drop for WorkerThreadGuard {
 }
 
 pub(crate) struct PoolShared {
-    pub(super) id: u64,
+    pub(crate) id: u64,
     pub(super) worker_count: usize,
     pub(super) spin_iters: u32,
     pub(crate) frame: AtomicU64,
@@ -55,6 +55,8 @@ pub(crate) struct PoolShared {
     pub(super) injectors: [Injector<JobBox>; 3],
     /// Read-only list of sibling worker stealers populated before any worker starts polling.
     pub(super) stealers: Vec<Stealer<JobBox>>,
+    // The public pool plus jobs still gated by another pool's workers.
+    pub(super) worker_leases: AtomicUsize,
     pub(super) shutdown: AtomicBool,
     pub(super) sleeping: CachePadded<AtomicUsize>,
     pub(super) park_lock: Mutex<()>,
