@@ -185,6 +185,58 @@ fn vertical_3d_streaming_isolates_stacked_floors_by_altitude() -> Result<()> {
 }
 
 #[test]
+fn failed_queue_admission_does_not_keep_unrequested_cells_on_retry() -> Result<()> {
+    let mut world = crate::World::new(
+        StreamingConfig {
+            slow_streaming: SlowStreamingPolicy::strict(),
+            ..Default::default()
+        },
+        1,
+    )?;
+    let pool = engine_jobs::io::IoPool::new(1, Default::default())?;
+    world.set_io_pool(&pool);
+    for x in [-1, 2] {
+        let coord = IVec3::X * x;
+        world.register_chunk_blueprint(ChunkBlueprint {
+            coord,
+            detail_entities: vec![EntitySpawnDesc {
+                world_position: world.chunk_origin(coord) + DVec3::ONE,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    // Both activation requests precede this oversized preload. Its directory
+    // entry must be rejected before opening or allocating the payload.
+    world.register_chunk_file(
+        IVec3::X * 3,
+        "oversized.wcell".into(),
+        Some(CellFileInfo {
+            file_bytes: 1,
+            decoded_bytes: u64::MAX,
+            content_bounds: None,
+        }),
+    )?;
+    let err = world
+        .stream_frame(StreamSources::camera(DVec3::X * 64.))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("exceeds the streaming queue budget")
+    );
+    assert_eq!(pool.stats()[0].1.submitted, 2);
+
+    // Keep only the western cell. The other ticket may still be pending
+    // or already decoded, but neither case may consume the next view's quota.
+    let retry = world.stream_frame(StreamSources::camera(DVec3::X * -160.))?;
+    assert_eq!((retry.activated_chunks, retry.total_entities), (1, 1));
+    assert_eq!(world.chunk_residency(-IVec3::X), ChunkResidency::Activated);
+    assert_eq!(pool.stats()[0].1.submitted, 2);
+    assert_eq!(retry.pending_read_bytes + retry.ready_bytes, 0);
+    Ok(())
+}
+
+#[test]
 fn failed_teleport_cannot_reuse_the_cached_view_of_an_unloaded_cell() -> Result<()> {
     let mut w = crate::World::new(
         StreamingConfig {

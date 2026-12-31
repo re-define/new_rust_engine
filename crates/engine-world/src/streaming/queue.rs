@@ -46,8 +46,13 @@ impl StreamQueue {
     }
 
     pub fn drain(&mut self) {
-        for p in self.pending.values_mut().filter(|p| p.rows.is_none()) {
-            if let Some(value) = p.ticket.poll() {
+        for p in self.pending.values_mut() {
+            // An admission error can skip discard_unrequested. Reset even
+            // decoded cells here so only this pass can protect a ticket.
+            p.requested = false;
+            if p.rows.is_none()
+                && let Some(value) = p.ticket.poll()
+            {
                 p.ticket.receipt().finish("CellReceived", self.frame);
                 p.bytes = value.as_ref().map_or(0, |(_, bytes)| *bytes);
                 p.rows = Some(value.map(|(rows, _)| rows));
@@ -160,11 +165,10 @@ impl StreamQueue {
 
     pub fn discard_unrequested(&mut self) {
         self.pending.retain(|_, p| {
-            let keep = std::mem::take(&mut p.requested);
-            if !keep && p.rows.is_some() {
+            if !p.requested && p.rows.is_some() {
                 p.ticket.receipt().finish("CellDiscard", self.frame)
             }
-            keep
+            p.requested
         });
     }
 
