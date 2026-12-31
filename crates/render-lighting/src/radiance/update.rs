@@ -1,6 +1,6 @@
 //! AsyncCompute probe scheduling, relocation/BRDF scatter, filtering, and
 //! irradiance field integration passes shared by `ProbeUpdate<IRRADIANCE>`.
-use super::{FieldAtlas, ProbePipelines, Push, Resources, pick};
+use super::{FieldAtlas, Push, Resources, pick};
 use crate::gi::ScreenBrdf;
 use anyhow::Result;
 use bytemuck::Zeroable;
@@ -69,7 +69,6 @@ pub(super) enum AsyncStage {
 pub(super) struct AsyncStageInput<const IRRADIANCE: bool> {
     pub(super) stage: AsyncStage,
     pub(super) resources: Resources<IRRADIANCE>,
-    pub(super) pipes: ProbePipelines,
     pub(super) pc: Push,
     pub(super) seeds: Option<ScreenProbeSeeds>,
     pub(super) brdf: Option<ScreenBrdf>,
@@ -95,7 +94,7 @@ impl<const IRRADIANCE: bool> AsyncStageInput<IRRADIANCE> {
         if IRRADIANCE && matches!(self.stage, AsyncStage::Guide) {
             (
                 "IrradianceRelocate",
-                self.pipes.guide,
+                self.resources.pipes.guide,
                 DispatchSize::indirect(self.resources.work.id),
             )
         } else if matches!(self.stage, AsyncStage::Guide) {
@@ -104,13 +103,13 @@ impl<const IRRADIANCE: bool> AsyncStageInput<IRRADIANCE> {
             }
             (
                 "RadianceScatterBrdf",
-                self.pipes.guide,
+                self.resources.pipes.guide,
                 Groups(dispatch_64(self.pc.probe_count)),
             )
         } else {
             (
                 pick::<IRRADIANCE>("RadianceMark", "IrradianceMark"),
-                self.pipes.mark,
+                self.resources.pipes.mark,
                 Groups(dispatch_64(self.pc.probe_count)),
             )
         }
@@ -128,6 +127,7 @@ impl<const IRRADIANCE: bool> AsyncStageInput<IRRADIANCE> {
             ComputeStorageWrite as Write,
         };
         let Resources {
+            pipes,
             data,
             work,
             tiles,
@@ -163,7 +163,7 @@ impl<const IRRADIANCE: bool> AsyncStageInput<IRRADIANCE> {
                 buffers.push((tiles.id, Write));
                 (
                     pick::<IRRADIANCE>("RadianceBegin", "IrradianceBegin"),
-                    self.pipes.begin,
+                    pipes.begin,
                     slots,
                 )
             }
@@ -172,25 +172,25 @@ impl<const IRRADIANCE: bool> AsyncStageInput<IRRADIANCE> {
                 buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
                 (
                     pick::<IRRADIANCE>("RadianceRank", "IrradianceRank"),
-                    self.pipes.rank,
+                    pipes.rank,
                     slots,
                 )
             }
             Budget => (
                 pick::<IRRADIANCE>("RadianceBudget", "IrradianceBudget"),
-                self.pipes.budget,
+                pipes.budget,
                 Groups([1; 3]),
             ),
             Compact => (
                 pick::<IRRADIANCE>("RadianceCompact", "IrradianceCompact"),
-                self.pipes.compact,
+                pipes.compact,
                 slots,
             ),
             Tiles => {
                 buffers.push((tiles.id, Both));
                 (
                     pick::<IRRADIANCE>("RadianceBuildTiles", "IrradianceBuildTiles"),
-                    self.pipes.tiles,
+                    pipes.tiles,
                     Groups(dispatch_64(RC_MAX_UPDATES)),
                 )
             }
@@ -205,7 +205,7 @@ impl<const IRRADIANCE: bool> AsyncStageInput<IRRADIANCE> {
                 }
                 (
                     pick::<IRRADIANCE>("RadianceFilter", "IrradianceFilter"),
-                    self.pipes.filter,
+                    pipes.filter,
                     DispatchSize::indirect(work.id),
                 )
             }

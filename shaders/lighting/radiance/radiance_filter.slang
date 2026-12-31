@@ -26,8 +26,14 @@ FilterNeighbor loadNeighbor(RcCell cell,uint level,uint i) {
     int3 coord=cell.cell+offset;
     uint slot=rcIndex(coord,level);
     uint pending=rcDemand()[slot];
-    uint page=rcReady(pc.data)[slot];
-    if((page|pending)==0 || any(rcCells(pc.data)[slot].cell!=coord))return n;
+    // Scheduled neighbors publish ready concurrently. Their coordinates and
+    // page IDs stay fixed from compact through filter, even on a cold start.
+    uint page=0;
+    [branch] if(pending==0) {
+        page=rcReady(pc.data)[slot];
+        if(page==0)return n;
+    }
+    if(any(rcCells(pc.data)[slot].cell!=coord))return n;
     n.delta=float3(offset)*rcStep(level)+rcOffset(pc.data,rcCells(pc.data)[slot].page)-rcOffset(pc.data,cell.page);
     if(pending!=0) {
         n.rays=uint64_t(rcRaw(pending-1u));
@@ -165,12 +171,14 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
             }
         }
     }
-    GroupMemoryBarrierWithGroupSync();
+    // Finish all reads of this page's old refinement mask and update count
+    // before lane zero replaces them in device memory.
+    DeviceMemoryBarrierWithGroupSync();
     if(lane==0) {
         tile->refined=mask;
-        cell.frame=cam.screen_and_counts.w;
-        cell.updates=min(cell.updates,0xfffffffeu)+1u;
-        rcCells(pc.data)[slot]=cell;
+        // Other groups may still read this cell's coordinates and page.
+        rcCells(pc.data)[slot].frame=cam.screen_and_counts.w;
+        rcCells(pc.data)[slot].updates=min(cell.updates,0xfffffffeu)+1u;
         rcReady(pc.data)[slot]=cell.page;
     }
 }

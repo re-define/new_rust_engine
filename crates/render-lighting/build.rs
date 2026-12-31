@@ -106,12 +106,6 @@ fn main() {
         ShaderTarget::cs_entry("field_rank", "lighting/radiance/radiance_update", "cs_rank")
             .define("IRRADIANCE_FIELD", "1"),
         ShaderTarget::cs_entry(
-            "field_budget",
-            "lighting/radiance/radiance_update",
-            "cs_budget",
-        )
-        .define("IRRADIANCE_FIELD", "1"),
-        ShaderTarget::cs_entry(
             "field_compact",
             "lighting/radiance/radiance_update",
             "cs_compact",

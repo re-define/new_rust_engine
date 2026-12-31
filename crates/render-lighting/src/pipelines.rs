@@ -1,7 +1,6 @@
 //! Crate-local shaders and lazily compiled subsystem pipeline bundles for `render-lighting`.
-//! Split into 6 independent lazy bundles (`SkyGtaoPipelines`, `DirectPipelines`,
-//! `WorldCachePipelines`, `Gi12Pipelines`, `RadiancePipelines`, `IrradianceFieldPipelines`)
-//! so default `Gi12` mode never compiles the 15 `IrradianceField` shaders.
+//! Only the probe budget is shared by both volumes. Activating one does not
+//! force compilation of the other volume's update or tracing shaders.
 
 pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
@@ -107,13 +106,22 @@ engine_render_core::define_compute_pipelines! {
     }
 }
 
+// Both volumes use the same control words and free-count offset. The budget
+// kernel never accesses direction storage or the volume-specific page layout.
+engine_render_core::define_compute_pipelines! {
+    pub(crate) struct ProbeBudgetPipeline {
+        compute {
+            rc_budget => shaders::RC_BUDGET_COMP,
+        }
+    }
+}
+
 engine_render_core::define_compute_pipelines! {
     pub(crate) struct RadiancePipelines {
         compute {
             rc_begin => shaders::RC_BEGIN_COMP,
             rc_mark => shaders::RC_MARK_COMP,
             rc_rank => shaders::RC_RANK_COMP,
-            rc_budget => shaders::RC_BUDGET_COMP,
             rc_compact => shaders::RC_COMPACT_COMP,
             rc_scatter => shaders::RC_SCATTER_COMP,
             rc_tiles => shaders::RC_TILES_COMP,
@@ -136,7 +144,6 @@ engine_render_core::define_compute_pipelines! {
             field_begin => shaders::FIELD_BEGIN_COMP,
             field_mark => shaders::FIELD_MARK_COMP,
             field_rank => shaders::FIELD_RANK_COMP,
-            field_budget => shaders::FIELD_BUDGET_COMP,
             field_compact => shaders::FIELD_COMPACT_COMP,
             field_relocate => shaders::FIELD_RELOCATE_COMP,
             field_tiles => shaders::FIELD_TILES_COMP,

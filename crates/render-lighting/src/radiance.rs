@@ -126,7 +126,6 @@ engine_render_core::assert_push_abi!(Push =>
     crate::pipelines::shaders::FIELD_BEGIN_COMP_PUSH_BYTES,
     crate::pipelines::shaders::FIELD_MARK_COMP_PUSH_BYTES,
     crate::pipelines::shaders::FIELD_RANK_COMP_PUSH_BYTES,
-    crate::pipelines::shaders::FIELD_BUDGET_COMP_PUSH_BYTES,
     crate::pipelines::shaders::FIELD_COMPACT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::FIELD_RELOCATE_COMP_PUSH_BYTES,
     crate::pipelines::shaders::FIELD_TILES_COMP_PUSH_BYTES,
@@ -165,13 +164,14 @@ struct ProbePipelines {
 
 impl ProbePipelines {
     fn get<const IRRADIANCE: bool>(env: &RenderContext) -> Result<Self> {
+        let budget = crate::pipelines::ProbeBudgetPipeline::get(env)?.rc_budget;
         if IRRADIANCE {
             let p = crate::pipelines::IrradianceFieldPipelines::get(env)?;
             Ok(Self {
                 begin: p.field_begin,
                 mark: p.field_mark,
                 rank: p.field_rank,
-                budget: p.field_budget,
+                budget,
                 compact: p.field_compact,
                 guide: p.field_relocate,
                 tiles: p.field_tiles,
@@ -189,7 +189,7 @@ impl ProbePipelines {
                 begin: p.rc_begin,
                 mark: p.rc_mark,
                 rank: p.rc_rank,
-                budget: p.rc_budget,
+                budget,
                 compact: p.rc_compact,
                 guide: p.rc_scatter,
                 tiles: p.rc_tiles,
@@ -207,6 +207,7 @@ impl ProbePipelines {
 
 #[derive(Clone, Copy)]
 struct Resources<const IRRADIANCE: bool> {
+    pipes: ProbePipelines,
     data: ComputeBuffer,
     work: ComputeBuffer,
     tiles: ComputeBuffer,
@@ -275,6 +276,7 @@ impl<const IRRADIANCE: bool> Resources<IRRADIANCE> {
             data.clear(rdg, names.init);
         }
         Ok(Self {
+            pipes: ProbePipelines::get::<IRRADIANCE>(env)?,
             data,
             work: env.transient_queue_bytes(
                 rdg,
@@ -339,7 +341,6 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
         let scene = &env.gpu_scene;
         let f = env.frame_buffers();
         let t = &scene.viewport.targets;
-        let pipes = ProbePipelines::get::<IRRADIANCE>(env)?;
         // An independent consumer can request the volume without running a
         // diffuse gather. Sample visible receivers directly in that case.
         let spacing = if IRRADIANCE {
@@ -373,7 +374,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
         };
         let stage = match *self {
             Trace => {
-                let hits = trace::record_trace_rays(env, rdg, res, pipes, pc)?;
+                let hits = trace::record_trace_rays(env, rdg, res, pc)?;
                 bb.insert_slot::<WavefrontHits<IRRADIANCE>>(hits);
                 return Ok(());
             }
@@ -386,7 +387,6 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                     trace::WavefrontDecodeInput {
                         resources: res,
                         hits,
-                        pipes,
                         pc,
                         world,
                     },
@@ -404,7 +404,6 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
         AsyncStageInput {
             stage,
             resources: res,
-            pipes,
             pc,
             seeds,
             brdf,

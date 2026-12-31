@@ -3,7 +3,7 @@
 //!   DiffuseExitance, GBuffer, or SkySH dependency -> overlaps Graphics `DirectLighting`/`Denoise`!).
 //! - Stages 2 & 3 (`record_decode_and_shade`, `RdgQueue::Graphics`): Pure-compute hit decode +
 //!   Screen/WorldCache resolve (0 RayQuery VGPRs) followed by compacted uncached diffuse hit shading.
-use super::{ProbePipelines, Push, Resources, WavefrontHits, pick};
+use super::{Push, Resources, WavefrontHits, pick};
 use anyhow::Result;
 use engine_render_core::buf::IndirectQueueLayout;
 use engine_render_core::layout::draw_flags::{RC_COST_BUDGET, RC_MAX_UPDATES};
@@ -16,7 +16,6 @@ use engine_render_core::{
 pub(super) struct WavefrontDecodeInput<const IRRADIANCE: bool> {
     pub(super) resources: Resources<IRRADIANCE>,
     pub(super) hits: WavefrontHits<IRRADIANCE>,
-    pub(super) pipes: ProbePipelines,
     pub(super) pc: Push,
     pub(super) world: Option<ComputeBuffer>,
 }
@@ -25,13 +24,13 @@ pub(super) fn record_trace_rays<const IRRADIANCE: bool>(
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
     resources: Resources<IRRADIANCE>,
-    pipes: ProbePipelines,
     mut pc: Push,
 ) -> Result<WavefrontHits<IRRADIANCE>> {
     use Buffer::{
         ComputeStorageRead as Read, ComputeStorageReadWrite as Both, ComputeStorageWrite as Write,
     };
     let Resources {
+        pipes,
         data,
         work,
         tiles,
@@ -106,6 +105,7 @@ pub(super) fn record_decode_and_shade<const IRRADIANCE: bool>(
 ) -> Result<()> {
     use Buffer::{ComputeStorageRead as Read, ComputeStorageReadWrite as Both};
     let Resources {
+        pipes,
         data,
         work,
         scratch,
@@ -148,9 +148,9 @@ pub(super) fn record_decode_and_shade<const IRRADIANCE: bool>(
     }
     env.secondary_surface_reads(rdg, &mut decode_imgs, &mut decode_bufs);
     let decode_pipe = if !env.gpu_scene.world.rays.has_interpreted_materials() {
-        input.pipes.no_vm_decode_hits
+        pipes.no_vm_decode_hits
     } else {
-        input.pipes.decode_hits
+        pipes.decode_hits
     };
     rdg.add_system(
         pick::<IRRADIANCE>("RadianceDecodeHits", "IrradianceDecodeHits"),
@@ -182,7 +182,7 @@ pub(super) fn record_decode_and_shade<const IRRADIANCE: bool>(
         RdgQueue::Graphics,
         shade_imgs,
         shade_bufs,
-        DispatchSize::indirect(shade_queue.id).command(input.pipes.shade_hits, &input.pc, true),
+        DispatchSize::indirect(shade_queue.id).command(pipes.shade_hits, &input.pc, true),
         false,
     );
     Ok(())

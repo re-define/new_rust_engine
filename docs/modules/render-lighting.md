@@ -16,7 +16,7 @@
 
 ### 协作模块与运行条件
 
-[运行时](../../crates/engine-runtime/src/render_systems.rs)依次注册环境、直接光和间接光系统。[构建脚本](../../crates/render-lighting/build.rs)列出 98 个计算着色器目标。纯求交按遮罩材质能力选择管线，命中解码按完整材质能力选择管线。反射可独立请求方向缓存，两个探针卷按实际表面 TLAS 和需求分别启用。
+[运行时](../../crates/engine-runtime/src/render_systems.rs)依次注册环境、直接光和间接光系统。[构建脚本](../../crates/render-lighting/build.rs)按入口和编译宏声明计算着色器目标。纯求交按遮罩材质能力选择管线，命中解码按完整材质能力选择管线。反射可独立请求方向缓存，两个探针卷按实际表面 TLAS 和需求分别启用。
 
 1. **全异步环境与空间光源结构（`add_environment_systems`，全部运行于 `AsyncCompute`）**
    - Bruneton / Hillaire 2020 物理天空 4 张 LUT + L2 球谐辐照度 + 4 段分帧八面体 GGX 预滤波环境图（太阳/大气未变时整组脏跳过）；
@@ -49,6 +49,7 @@
 #### 图资源、缓存有效性与 `DiffuseExitance` 消费约束
 
 - **天空与云场缓存键**　`SkyLut` 的晴天空视、球谐与预滤波缓存键包含地面海拔、夜间地平线辉光强度与三通道颜色。云场按实际上传覆盖率复用，`Overcast` 取 `1.0`。管线创建并记录节点后登记缓存状态。
+- **探针卷的预算与发布**　两种探针卷共用一条 `cs_budget` 管线，只读取队列控制字和偏移 16 B 的空闲页数，分别写回各自的预算。`Begin` 取得当前卷的管线句柄，与帧内缓冲一起发布，后续阶段从黑板取用。滤波时，本帧已调度的邻居使用原始测量，未调度的邻居读取已发布页。发布只更新本单元的帧号、更新次数和就绪句柄，不重写相邻工作组正在读的坐标与页号。
 - **跨阶段工作集与 `SkySH` 依赖**　直接光提案与随机样本、世界缓存分配、Gi12 资源与 BRDF、两类探针卷（按常量泛型分槽）、辐照度图集与插值样本均通过 `BlackboardSlot` 发布并接受写审计。光源网格父/子层声明相机与主光缓冲读取，世界缓存直射与 Gi12 硬件命中着色声明经相机间接读取的 `SkySH`（由 `SkyState::bind_frame` 绑定 `sky_sh_buf`）。
 - **间接地址与材质读取**　`GiProjectBrdf` 在判断像素历史有效性前就读取 `world_light_grid`。远场求值 `Gi12EvalFar` 与世界缓存传播 `PropagateWorldCache` 都经 `vis_frame_buf` 取得反馈地址，后者包括父级联查询被拒绝的分支。硬件 `TraceWorldCache`、两种探针卷与 Gi12 的命中解码、Gi12 混合追踪经 [secondary_surface_reads](../../crates/engine-render-core/src/context.rs) 登记 RVT 卷表、页表和物理图集。纯求交和仅着色阶段不增加 RVT 采样依赖。
 - **WorldCache 天空补洞扣减**　[Gi12Resolve](../../shaders/lighting/gi/gi_resolve.slang) 探针缺失时用 `WorldCache` 近期样本补光。由于仅硬件射线确认未命中才在 [queryWorldSurface](../../shaders/lighting/world_cache/world_cache_trace.slang) 中写入天空，表面 TLAS 有效时（含屏幕优先且允许硬件续查的 `Mega`），`Gi12Resolve` 与 `IrradianceResolve` 读取 `sky_sh_buf` 扣除已计入环境光的天空项。纯屏幕射线未命中返回零则直接使用缓存辐射度。模式切换时 `worldStamp` 硬件标志隔离缓存代次，`ViewHistory` 在表面查询能力变化时重置像素与方向历史。
