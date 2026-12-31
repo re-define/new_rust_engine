@@ -42,57 +42,52 @@ pub(super) fn reconcile_heaps(
     packed: &PackResult,
     ctx: HeapReconcile<'_>,
     mut on_evict_heap: impl FnMut(u64),
-) -> Result<Vec<Arc<TransientMemoryHeap>>> {
+) -> Result<()> {
     let heap_count = packed.heap_sizes.len();
-    let mut bucket_align = vec![1u64; heap_count];
-    let mut bucket_bits = vec![u32::MAX; heap_count];
-    for (idx, p) in packed.placements.iter().enumerate() {
-        let hi = p.heap_id as usize;
-        bucket_align[hi] = bucket_align[hi].max(specs[idx].alignment.max(1));
-        bucket_bits[hi] &= specs[idx].memory_type_bits;
+    let mut requirements = vec![(1u64, u32::MAX); heap_count];
+    for (placement, spec) in packed.placements.iter().zip(specs) {
+        let (alignment, types) = &mut requirements[placement.heap_id as usize];
+        *alignment = (*alignment).max(spec.alignment);
+        *types &= spec.memory_type_bits;
     }
-    let mut selected_heaps: Vec<Arc<TransientMemoryHeap>> = Vec::with_capacity(heap_count);
-    for hi in 0..heap_count {
+    // Keep all old heaps and their placement caches alive until the last
+    // fallible allocation succeeds. An unchanged pack needs no Arc clones.
+    let mut replacements = Vec::new();
+    for (hi, (alignment, types)) in requirements.into_iter().enumerate() {
         let needed = packed.heap_sizes[hi].max(4096);
-        let req_bits = bucket_bits[hi];
-        let existing = heaps
-            .get(hi)
-            .filter(|h| {
-                h.linear == ctx.linear
-                    && h.size_bytes >= needed
-                    && h.supports_binding(bucket_align[hi], req_bits)
-            })
-            .cloned();
-        let heap = if let Some(h) = existing {
-            h
-        } else {
-            let name = format!("{}_{hi}", ctx.name_prefix);
-            let fresh = TransientMemoryHeap::allocate_raw(
-                ctx.device,
-                &name,
-                needed,
-                bucket_align[hi],
-                req_bits,
-                ctx.linear,
-            )?;
-            if hi < heaps.len() {
-                let old_heap = std::mem::replace(&mut heaps[hi], Arc::clone(&fresh));
-                on_evict_heap(old_heap.allocation_id());
-                ctx.deletions.push(ctx.retire_tl, old_heap);
-            } else {
-                heaps.push(Arc::clone(&fresh));
-            }
-            fresh
-        };
-        selected_heaps.push(heap);
+        if heaps.get(hi).is_some_and(|heap| {
+            heap.linear == ctx.linear
+                && heap.size_bytes >= needed
+                && heap.supports_binding(alignment, types)
+        }) {
+            continue;
+        }
+        let fresh = TransientMemoryHeap::allocate_raw(
+            ctx.device,
+            &format!("{}_{hi}", ctx.name_prefix),
+            needed,
+            alignment,
+            types,
+            ctx.linear,
+        )?;
+        replacements.push((hi, fresh));
     }
-    if heaps.len() > heap_count {
-        for old_heap in heaps.drain(heap_count..) {
-            on_evict_heap(old_heap.allocation_id());
-            ctx.deletions.push(ctx.retire_tl, old_heap);
+    let mut retire = |heap: Arc<TransientMemoryHeap>| {
+        on_evict_heap(heap.allocation_id());
+        ctx.deletions.push(ctx.retire_tl, heap);
+    };
+    for (hi, fresh) in replacements {
+        if let Some(current) = heaps.get_mut(hi) {
+            retire(std::mem::replace(current, fresh));
+        } else {
+            debug_assert_eq!(hi, heaps.len());
+            heaps.push(fresh);
         }
     }
-    Ok(selected_heaps)
+    for old in heaps.drain(heap_count..) {
+        retire(old);
+    }
+    Ok(())
 }
 
 pub(super) fn make_gantt_bar(

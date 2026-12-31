@@ -59,7 +59,73 @@ fn retained_dag_and_skinned_mesh_buffers_live_until_their_last_submission() -> R
     deferred.collect(8);
     assert_eq!(live(), baseline);
     verify_resize_preserves_last_good_viewport(&device, &deferred)?;
+    verify_heap_repack_retry(&device, &deferred)?;
     verify_feedback_publication(&device)
+}
+
+fn verify_heap_repack_retry(
+    device: &Arc<VulkanDevice>,
+    deletions: &DeferredDeletionQueue,
+) -> Result<()> {
+    use crate::gpu_scene::transient_pools::{HeapReconcile, reconcile_heaps};
+    use crate::rdg::transient::{IntervalPackSpec, TransientInterval, pack_transient_intervals};
+    use engine_rhi_vulkan::TransientMemoryHeap;
+    let original =
+        TransientMemoryHeap::allocate_raw(device, "RetainedHeap", 4096, 256, u32::MAX, true)?;
+    let original_id = original.allocation_id();
+    let other =
+        TransientMemoryHeap::allocate_raw(device, "SiblingHeap", 4096, 256, u32::MAX, true)?;
+    assert_ne!(
+        original_id,
+        other.allocation_id(),
+        "live heaps cannot share a placement cache key"
+    );
+    drop(other);
+    let bit = (0..32)
+        .map(|n| 1u32 << n)
+        .find(|&bit| original.supports_binding(256, bit))
+        .unwrap();
+    let mut heaps = vec![original];
+    let spec = IntervalPackSpec {
+        size: 8192,
+        alignment: 256,
+        memory_type_bits: bit,
+        interval: TransientInterval::new(0, 1, false),
+    };
+    let mut specs = [
+        spec,
+        IntervalPackSpec {
+            memory_type_bits: !bit,
+            ..spec
+        },
+    ];
+    let ctx = || HeapReconcile {
+        device,
+        deletions,
+        retire_tl: 17,
+        linear: true,
+        name_prefix: "RepackProbe",
+    };
+    let mut evicted = Vec::new();
+    // Simulate a second memory requirement becoming unsatisfiable after
+    // planning. Neither the first replacement nor its eviction may publish.
+    let packed = pack_transient_intervals(&specs);
+    specs[1].memory_type_bits = 0;
+    assert!(reconcile_heaps(&mut heaps, &specs, &packed, ctx(), |id| evicted.push(id)).is_err());
+    assert_eq!(heaps[0].allocation_id(), original_id);
+    assert!(evicted.is_empty());
+    assert_eq!(deletions.stats().pending, 0);
+    let packed = pack_transient_intervals(&[spec]);
+    for _ in 0..2 {
+        reconcile_heaps(&mut heaps, &[spec], &packed, ctx(), |id| evicted.push(id))?;
+    }
+    assert_eq!(evicted, [original_id]);
+    assert!(heaps[0].size_bytes >= spec.size);
+    deletions.collect(16);
+    assert_eq!(deletions.stats().pending, 1);
+    deletions.collect(17);
+    assert_eq!(deletions.stats().pending, 0);
+    Ok(())
 }
 
 fn verify_feedback_publication(device: &Arc<VulkanDevice>) -> Result<()> {

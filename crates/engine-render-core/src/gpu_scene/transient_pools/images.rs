@@ -337,7 +337,7 @@ impl TransientTargetPool {
         // 2. Pack all images via 1D dual-pipe interval bin-packing & reconcile persistent heaps.
         let packed = pack_transient_intervals(&resolved.specs);
         let cache = &mut self.cache;
-        let selected_heaps = reconcile_heaps(
+        reconcile_heaps(
             &mut self.heaps,
             &resolved.specs,
             &packed,
@@ -361,7 +361,7 @@ impl TransientTargetPool {
         let mut gantt = Vec::with_capacity(req.descs.len());
         for (idx, desc) in req.descs.iter().enumerate() {
             let p = packed.placements[idx];
-            let heap = &selected_heaps[p.heap_id as usize];
+            let heap = &self.heaps[p.heap_id as usize];
             let (ext, mips, usage) = resolved.meta[idx];
             let key = PlacedImageKey {
                 extent: ext,
@@ -403,7 +403,7 @@ impl TransientTargetPool {
         }
         self.items = items;
         self.needs_repack = false;
-        self.physical_bytes = selected_heaps.iter().map(|h| h.size_bytes).sum();
+        self.physical_bytes = self.heaps.iter().map(|h| h.size_bytes).sum();
         self.saved_bytes = packed.unaliased_bytes.saturating_sub(self.physical_bytes);
         self.gantt = gantt;
         Ok(())

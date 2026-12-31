@@ -53,6 +53,7 @@
 
 #### 瞬态池、显存按需分配与视图/天空状态契约
 
+- **瞬态别名的物理身份**　[图像和缓冲池](../../crates/engine-render-core/src/gpu_scene/transient_pools/mod.rs)按实选内存类型、基址对齐和线性类别核对建堆条件。所有新增堆都分配成功后，才一次替换缓存并按时间线退役旧堆。仅改变逻辑用途时原地复用，缓存键包含独立于审计开关的物理堆编号。
 - **按需显存与瞬态队列**　13 条可见性/细分中间队列与 9 条 VSM 阴影队列通过 `buf::*` 类型键由 `TransientBufferPool` 帧内别名装箱；`TransientTargetPool` / `TransientBufferPool` 内置 `mem_req_cache` 缓存内存需求并在堆收缩时经 `DeferredDeletionQueue` 退役空闲物理堆；`.ndag` 流式页池按 `8 × 32 MiB` Bank 按需增长（启动 0 分配）；`brick_vis/soft_pass1/2_buf` 启动挂载 `64 B` 哑缓冲，存在体素资产时惰性分配；`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 起 $2\times$ 扩容；`FrameRenderTargets::compute_buffers` 支持尺寸/用途变化重分配与 32 帧未访问 LRU GC。
 - **跨帧重排隔离**　编译后 `observe_transient_pools` 仅合并当前配置观测到的生存区间并标记待重排，下一帧 `ensure_transient_targets` 在绑定前才执行重排，避免提前退役在录命令或读回仍在使用的描述符。图拓扑、尺寸、异步模式、体素与细分需求进入 `transient_config_hash`，键变更时丢弃旧细化区间。
 - **诊断开销与页池统计**　仅 `capture_graph` 或 `capture_timeline` 开启时 [record.rs](../../crates/engine-render-core/src/systems/record.rs) 才复制甘特条（字节统计与缓存命中始终保留）；仅同步回读 + `capture_visibility` 开启时分配可见性回读缓冲。`GpuStreamStats::geom_pool_bytes()` 按已分配根页容量 `× 64 KiB` + 流送页容量 `× 128 KiB`（每组 `512` / `256` 页增长）计费，`geom_resident_vram_bytes` 仅计驻留数据；`DagBlasPool` 在首次光追请求前保持空表。

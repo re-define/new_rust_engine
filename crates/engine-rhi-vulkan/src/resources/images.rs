@@ -12,6 +12,8 @@ use std::{ops::Range, sync::Arc};
 /// One device allocation shared by images or buffers with compatible memory requirements.
 pub struct TransientMemoryHeap {
     pub(crate) allocation: DeviceAllocation,
+    // A cache identity is required even if the optional resource ledger is off.
+    heap_id: u64,
     allocated_type_bit: u32,
     pub size_bytes: u64,
     /// Original candidates. Reuse decisions must check the allocated type via `supports_binding`.
@@ -47,8 +49,14 @@ impl TransientMemoryHeap {
             MemoryLocation::GpuOnly,
             linear,
         )?;
+        static NEXT_HEAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        use std::sync::atomic::Ordering::Relaxed;
+        let heap_id = NEXT_HEAP_ID
+            .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
+            .map_err(|_| anyhow::anyhow!("transient heap IDs exhausted"))?;
         Ok(Arc::new(Self {
             allocation,
+            heap_id,
             allocated_type_bit,
             size_bytes,
             memory_type_bits,
@@ -56,8 +64,9 @@ impl TransientMemoryHeap {
         }))
     }
 
+    /// Stable per physical heap; independent of validation and aliases.
     pub fn allocation_id(&self) -> u64 {
-        self.allocation.id
+        self.heap_id
     }
 
     /// A repack can change the allowed types and require a stricter base alignment.

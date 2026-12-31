@@ -54,6 +54,8 @@
   - `Binding 2`：`SAMPLER[64]`（预绑 4 个全局采样器：`0 = Linear+Repeat+8xAniso`、`1 = Nearest+Clamp`、`2 = Linear+Clamp+8xAniso` [SVT 带边框图集]、`3 = Linear+Clamp`）。
 - **共享模式与硬件 DCC 保护**　所有 `GpuBuffer` 启用 `SHADER_DEVICE_ADDRESS` 与跨唯一队列族 `CONCURRENT`。非深度图像启用 `CONCURRENT`，**Depth/Stencil 图像始终保持 `EXCLUSIVE`** 以保留硬件 Hi-Z / Delta Depth Compression。
 
+[瞬态堆](../../crates/engine-rhi-vulkan/src/resources/images.rs)使用独立的非零编号标识物理分配，图像和缓冲缓存都用它区分同偏移的不同堆。设备审计的编号只用于资源账本，关闭审计不影响缓存键。
+
 [描述符槽](../../crates/engine-rhi-vulkan/src/resources/bindless.rs)按绑定分别管理。分配、退役和回收共享同一把状态锁。只有活跃槽可进入待回收队列，完成值到达后才按原顺序进入空闲表。关闭资源审计时也拒绝未分配、已退役或空闲槽的重复归还。槽号是传给着色器的裸 `u32`，复用后无法凭编号分辨新旧所有者。调用方须在退役时清除旧引用，禁止迟到的通知再次归还同一编号。
 
 #### 瞬态堆重用与绑定检查

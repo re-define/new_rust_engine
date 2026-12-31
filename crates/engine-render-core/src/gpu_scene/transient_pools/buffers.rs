@@ -31,7 +31,6 @@ struct BufferReqKey {
 struct ResolvedBufferSpecs {
     unbound: Vec<Option<TransientBuffer<'static>>>,
     pack_specs: Vec<IntervalPackSpec>,
-    intervals: Vec<TransientInterval>,
 }
 
 /// Pass-granularity dynamically aliased transient GPU buffer pool backed by persistent
@@ -213,7 +212,6 @@ impl TransientBufferPool {
     ) -> Result<ResolvedBufferSpecs> {
         let mut unbound = Vec::with_capacity(active_specs.len());
         let mut pack_specs = Vec::with_capacity(active_specs.len());
-        let mut intervals = Vec::with_capacity(active_specs.len());
         for desc in active_specs {
             let req_key = BufferReqKey {
                 size: desc.size,
@@ -242,13 +240,11 @@ impl TransientBufferPool {
                 memory_type_bits: req.memory_type_bits,
                 interval: iv,
             });
-            intervals.push(iv);
             unbound.push(pending_buf);
         }
         Ok(ResolvedBufferSpecs {
             unbound,
             pack_specs,
-            intervals,
         })
     }
 
@@ -283,7 +279,7 @@ impl TransientBufferPool {
         let mut resolved = self.resolve_specs(device, &active_specs, extend_lifetimes)?;
         let packed = pack_transient_intervals(&resolved.pack_specs);
         let cache = &mut self.cache;
-        let selected_heaps = reconcile_heaps(
+        reconcile_heaps(
             &mut self.heaps,
             &resolved.pack_specs,
             &packed,
@@ -305,7 +301,7 @@ impl TransientBufferPool {
         let mut gantt = Vec::with_capacity(active_specs.len());
         for (idx, desc) in active_specs.iter().enumerate() {
             let p = packed.placements[idx];
-            let heap = &selected_heaps[p.heap_id as usize];
+            let heap = &self.heaps[p.heap_id as usize];
             let region = RdgAliasRegion {
                 heap_id: BUFFER_HEAP_ID_BASE + p.heap_id,
                 byte_start: p.byte_start,
@@ -330,14 +326,14 @@ impl TransientBufferPool {
             };
             self.packed.insert(desc.name, (buf, region, key));
             self.packed_intervals
-                .insert(desc.name, resolved.intervals[idx]);
+                .insert(desc.name, resolved.pack_specs[idx].interval);
             gantt.push(make_gantt_bar(
                 desc.name,
                 true,
                 region.heap_id,
                 region.byte_start,
                 region.byte_end,
-                resolved.intervals[idx],
+                resolved.pack_specs[idx].interval,
             ));
         }
 
@@ -345,7 +341,7 @@ impl TransientBufferPool {
             deletions.push(retire_tl, evicted);
         }
 
-        self.physical_bytes = selected_heaps.iter().map(|h| h.size_bytes).sum();
+        self.physical_bytes = self.heaps.iter().map(|h| h.size_bytes).sum();
         self.saved_bytes = packed.unaliased_bytes.saturating_sub(self.physical_bytes);
         self.gantt = gantt;
         self.needs_repack = false;
