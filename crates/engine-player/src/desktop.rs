@@ -24,7 +24,7 @@ use windows_sys::Win32::{
     System::{Com::CoTaskMemFree, LibraryLoader::GetModuleHandleW, Threading::INFINITE},
     UI::{
         HiDpi::*,
-        Input::KeyboardAndMouse::VK_ESCAPE,
+        Input::{Ime::ImmAssociateContextEx, KeyboardAndMouse::VK_ESCAPE},
         Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
         WindowsAndMessaging::*,
     },
@@ -156,6 +156,12 @@ impl Window {
                 "create game window: {}",
                 io::Error::last_os_error()
             );
+            // This surface accepts game actions only. A default IME context
+            // can consume WASD and then Space to compose a word before the
+            // input hook sees either key. Detach only this new, owned HWND.
+            if ImmAssociateContextEx(window.hwnd, null_mut(), 0) == 0 {
+                eprintln!("player window could not detach the IME; composition may consume input");
+            }
             Ok(window)
         }
     }
