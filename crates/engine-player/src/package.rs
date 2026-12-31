@@ -357,7 +357,7 @@ pub(crate) fn export<P: GameProject>(
     Index::read(&player)?;
     fs::rename(root, destination).context("publish complete game directory")?;
     drop(stage.keep());
-    println!(
+    crate::status(format_args!(
         "Published {} ({} cells, {} DAGs, {} stream pages, {} textures, {} indexed files)",
         destination.display(),
         cells,
@@ -365,6 +365,6 @@ pub(crate) fn export<P: GameProject>(
         bake.stream_pages,
         bake.vtex_total,
         file_count
-    );
+    ));
     Ok(())
 }

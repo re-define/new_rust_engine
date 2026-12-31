@@ -15,13 +15,30 @@ use engine_sim::game::GameProject;
 pub use project::{ExportSettings, GameManifest, Profile, RuntimeSettings};
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
-use std::{env, process::ExitCode};
+use std::{
+    env, fmt,
+    io::{self, Write},
+    process::ExitCode,
+};
+
+// A GUI process can outlive both pipes inherited from the launcher. Only the
+// console copy is optional. Errors still reach the caller via the exit status
+// (or the launch dialog), and requested report files use fallible I/O.
+fn diagnostic(message: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "{message}");
+}
+
+fn status(message: fmt::Arguments<'_>) {
+    if let Err(error) = writeln!(io::stdout().lock(), "{message}") {
+        diagnostic(format_args!("stdout unavailable ({error}): {message}"));
+    }
+}
 
 pub fn run<P: GameProject>() -> ExitCode {
     match start::<P>() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("Game startup or run failed: {err:#}");
+            diagnostic(format_args!("Game startup or run failed: {err:#}"));
             #[cfg(windows)]
             if env::args_os().len() == 1 {
                 desktop::error_dialog(&format!("{err:#}"));
@@ -44,7 +61,11 @@ fn start<P: GameProject>() -> Result<()> {
     }
     if args.verify {
         package::verify(&project)?;
-        println!("Verified {} with {}", project.manifest.id, P::LOGIC);
+        status(format_args!(
+            "Verified {} with {}",
+            project.manifest.id,
+            P::LOGIC
+        ));
         return Ok(());
     }
     #[cfg(windows)]
@@ -86,9 +107,9 @@ fn archive_dirs(
         match result {
             Ok(dir) => Some(dir),
             Err(error) if args.cache.is_none() && install.is_some() => {
-                eprintln!(
+                diagnostic(format_args!(
                     "User cache unavailable, using packaged archives and memory only: {error:#}"
-                );
+                ));
                 None
             }
             Err(error) => return Err(error),

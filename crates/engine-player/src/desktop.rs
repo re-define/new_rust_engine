@@ -160,7 +160,9 @@ impl Window {
             // can consume WASD and then Space to compose a word before the
             // input hook sees either key. Detach only this new, owned HWND.
             if ImmAssociateContextEx(window.hwnd, null_mut(), 0) == 0 {
-                eprintln!("player window could not detach the IME; composition may consume input");
+                crate::diagnostic(format_args!(
+                    "player window could not detach the IME; composition may consume input"
+                ));
             }
             Ok(window)
         }
@@ -215,10 +217,16 @@ impl Drop for Window {
         // SAFETY: no game, device or surface owner outlives this UI-thread guard.
         unsafe {
             if !self.hwnd.is_null() && DestroyWindow(self.hwnd) == 0 {
-                eprintln!("destroy window failed: {}", io::Error::last_os_error());
+                crate::diagnostic(format_args!(
+                    "destroy window failed: {}",
+                    io::Error::last_os_error()
+                ));
             }
             if UnregisterClassW(CLASS, self.instance) == 0 {
-                eprintln!("unregister window failed: {}", io::Error::last_os_error());
+                crate::diagnostic(format_args!(
+                    "unregister window failed: {}",
+                    io::Error::last_os_error()
+                ));
             }
         }
     }

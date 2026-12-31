@@ -74,6 +74,13 @@ try {
     $playerHash = (Get-FileHash -LiteralPath $exe).Hash
     $packageHash = (Get-FileHash -LiteralPath "$Game/package.json").Hash
     Test-PackageRejection
+    $trace = Join-Path $Report 'detached'
+    Invoke-Player 'detached' @('--frames','4','--validate','--no-cache','--report',$trace) -CloseStdout
+    $stats = Get-Content -LiteralPath "$trace/validation.json" -Raw | ConvertFrom-Json
+    if ($stats.submissions -ne 4 -or $stats.checked_references -le 0 -or
+        $stats.live -ne 0 -or $stats.faults -ne 0 -or $stats.created -ne $stats.destroyed) {
+        throw 'Lost resource checks after the output pipe was closed'
+    }
     Invoke-Route 'main-validation' @('-Validate', '-Cache', $cache)
     Invoke-Route 'traversal-validation' @('-Traversal', '-Validate', '-Cache', $cache)
     Invoke-Route 'main-capture' @('-NoCache', '-Capture')

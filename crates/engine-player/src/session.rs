@@ -180,13 +180,18 @@ pub(crate) fn run<P: GameProject>(
     );
     if validation.enabled() {
         let stats = validation.stats();
-        println!("Resources: {stats:?}");
+        let checked = validation.finish();
         if let Some(dir) = report_dir
-            && dir.is_dir()
+            && (outcome.is_ok() || dir.is_dir())
         {
-            serde_json::to_writer_pretty(File::create_new(dir.join("validation.json"))?, &stats)?;
+            let path = dir.join("validation.json");
+            let file =
+                File::create_new(&path).with_context(|| format!("create {}", path.display()))?;
+            serde_json::to_writer_pretty(file, &stats)
+                .with_context(|| format!("write {}", path.display()))?;
         }
-        validation.finish()?;
+        crate::status(format_args!("Resources: {stats:?}"));
+        checked?;
     }
     outcome
 }

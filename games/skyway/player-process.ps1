@@ -1,6 +1,7 @@
 #requires -Version 7.0
 # Run from the exported directory with no Cargo, source tree or SDK search paths.
-function Invoke-Player([string]$Name, [string[]]$Options, [string]$ExpectedFailure) {
+function Invoke-Player {
+    param([string]$Name, [string[]]$Options, [string]$ExpectedFailure, [switch]$CloseStdout)
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $exe
     $info.WorkingDirectory = $Game
@@ -17,7 +18,9 @@ function Invoke-Player([string]$Name, [string[]]$Options, [string]$ExpectedFailu
     foreach ($option in $Options) { $info.ArgumentList.Add($option) }
     $process = [Diagnostics.Process]::Start($info)
     try {
-        $stdout = $process.StandardOutput.ReadToEndAsync()
+        # A GUI player can outlive the shell pipeline that launched it.
+        if ($CloseStdout) { $process.StandardOutput.Close() }
+        else { $stdout = $process.StandardOutput.ReadToEndAsync() }
         $stderr = $process.StandardError.ReadToEndAsync()
         $timeout = -not $process.WaitForExit(300000)
         if ($timeout) {
@@ -25,7 +28,8 @@ function Invoke-Player([string]$Name, [string[]]$Options, [string]$ExpectedFailu
             $process.WaitForExit()
         }
         $log = Join-Path $Report "$Name.log"
-        $diagnostic = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
+        $diagnostic = if ($CloseStdout) { '' } else { $stdout.GetAwaiter().GetResult() }
+        $diagnostic += $stderr.GetAwaiter().GetResult()
         Set-Content -LiteralPath $log -Value $diagnostic -Encoding utf8
         if ($timeout) { throw "$Name timed out. See $log" }
         if ($ExpectedFailure) {
