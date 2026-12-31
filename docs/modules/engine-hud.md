@@ -41,8 +41,9 @@ let readings = HudReadout {
     ..HudReadout::default()
 };
 frame.draw_diagnostics(extent, settings, readings);
-batch.prepare(&frame, extent);
+batch.prepare(&frame, extent)?;
 assert!(!batch.tiles.is_empty());
+# Ok::<(), engine_hud::HudBatchError>(())
 ```
 
 渲染端一次读取 `frame.primitives()`、`batch.tiles`、`batch.indices`。三个切片应来自同一帧和同一输出尺寸。图元全部在画面外时，`frame.is_empty()` 仍可能为假，渲染端可以用 `batch.tiles.is_empty()` 判断是否有合成工作。在消费者使用结束后调用 `frame.clear()`，下一帧复用该列表。每次 `batch.prepare(&frame, extent)` 都会清空上帧索引并保留容量。
@@ -83,9 +84,13 @@ assert!(!batch.tiles.is_empty());
 
 `glyph_scale = 0` 表示实心矩形。对于字形，先将像素相对左上角的坐标整除倍率得到字形坐标 `(u, v)`，再取位 `u + 5*v`。左上角为第 0 位，前 32 位在 `mask_lo`，末行右侧三个像素在 `mask_hi` 的低三位。`font.rs` 在编译期打包点阵。
 
-[`batch.rs`](../../crates/engine-hud/src/batch.rs) 使用 `engine_gpu_abi::HUD_TILE_SIZE` 定义的 16×16 像素分块。第一遍对图元包围盒使用饱和加法并裁剪到输出范围，只为相交分块登记计数。随后以前缀和求出每块的结束位置，逆序遍历图元并从结束位置向前写入索引。每块中的索引保持原绘制顺序，分块间互不重叠。渲染端还须裁剪最后一行和最后一列中超出输出尺寸的像素。
+[`batch.rs`](../../crates/engine-hud/src/batch.rs) 使用 `engine_gpu_abi::HUD_TILE_SIZE` 定义的 16×16 像素分块。构建顺序如下。
 
-共有 P 个图元、T 个命中分块和 I 对图元与分块交集时，两遍构建的期望时间为 O(P + T + I)，索引与稀疏查找表使用 O(T + I) 空间。单批图元数和索引数必须分别能用 `u32` 表示。超限时在 CPU 端明确报错，避免写出回绕索引。
+1. 先用饱和加法求出图元包围盒，裁剪到输出范围，按行列跨度计算交集总数。单批图元数和索引数必须分别能用 `u32` 表示。`HudBatch::prepare` 返回 `Result<(), HudBatchError>`。任一超限会在遍历或分配分块之前返回错误。申请空间失败也会终止本次构建，两段输出保持为空，下一帧可以复用。
+2. 按绘制顺序登记相交分块。每块在首次命中时分配编号，每次命中查询一次稀疏表，将编号写入可复用的 CPU 临时数组。
+3. 以前缀和求出每块的结束位置，逆序遍历图元，按各自覆盖数取回连续的一段编号，向前填入图元索引。每块中的索引保持原绘制顺序，分块间互不重叠。渲染端还须裁剪最后一行和最后一列中超出输出尺寸的像素。
+
+共有 P 个图元、T 个命中分块和 I 对图元与分块交集时，构建的期望时间为 O(P + T + I)，空间为 O(T + I)。每次命中额外保留 4 字节 CPU 临时编号，省去回填时的哈希查询。输出尺寸再大也只索引命中的分块。[`render-post`](../../crates/render-post/src/hud.rs) 仍只上传图元、分块和索引三段数据。
 
 ## 修改与扩展
 
@@ -137,10 +142,10 @@ fn install_stamina_hud(builder: &mut SceneBuilder<'_>) {
 
 在仓库根目录运行 `cargo test --locked -p engine-hud`。
 
-用非整瓦片尺寸、负坐标和重叠半透明图元检查边缘。CPU 测试通过后执行 `cargo test --locked -p engine-hud -p engine-sim --doc`，再用真机验证最终合成顺序。
+用非整瓦片尺寸、贴近画面边缘的准星和重叠半透明图元检查裁剪。CPU 测试通过后执行 `cargo test --locked -p engine-hud -p engine-sim --doc`，再用真机验证最终合成顺序。
 
 ### 源码与验证
 
 - [`diagnostics.rs`](../../crates/engine-hud/src/diagnostics.rs) 组织内置布局、输入快照与显示单位。
 - [`font.rs`](../../crates/engine-hud/src/font.rs) 提供 94 个可见字符的字形和缺字处理。
-- [`tests.rs`](../../crates/engine-hud/src/tests.rs) 覆盖跨块半开边界、覆盖顺序、画面缩放后复用索引、极端坐标、字形高位、换行、缩略图与准星中心留空。运行 `cargo test -p engine-hud` 验证 CPU 侧约束。
+- [`tests.rs`](../../crates/engine-hud/src/tests.rs) 核对首次命中的分块顺序、连续区间和完整索引，覆盖跨块半开边界、画面缩放后复用、极端坐标、字形高位、换行、缩略图与准星中心留空。溢出回归构造总计 2³² 次命中的两个矩形，检查拒绝时尚未分配分块和索引。

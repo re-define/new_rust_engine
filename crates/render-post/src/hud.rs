@@ -40,7 +40,9 @@ impl HudUploads {
         ldr_slot: u32,
         allocate: impl FnOnce(u64) -> Result<RenderBuffer>,
     ) -> Result<Option<(BufferHandle, HudPush)>> {
-        self.batch.prepare(frame, extent);
+        self.batch
+            .prepare(frame, extent)
+            .context("binning HUD display list")?;
         if self.batch.tiles.is_empty() {
             return Ok(None);
         }

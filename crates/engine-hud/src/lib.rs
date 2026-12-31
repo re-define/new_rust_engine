@@ -5,7 +5,7 @@ mod batch;
 mod diagnostics;
 mod font;
 
-pub use batch::HudBatch;
+pub use batch::{HudBatch, HudBatchError};
 pub use diagnostics::{HudReadout, HudSettings};
 
 use bytemuck::{Pod, Zeroable};

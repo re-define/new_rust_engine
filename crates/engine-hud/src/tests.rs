@@ -3,9 +3,12 @@ use engine_gpu_abi::HUD_TILE_SIZE as TILE;
 
 const COLOR: [u8; 4] = [12, 34, 56, 78];
 
-fn references(batch: &HudBatch, origin: [u32; 2]) -> &[u32] {
-    let tile = batch.tiles.iter().find(|t| [t.x, t.y] == origin).unwrap();
-    &batch.indices[tile.first as usize..(tile.first + tile.count) as usize]
+fn tile_ranges(batch: &HudBatch) -> Vec<[u32; 4]> {
+    batch
+        .tiles
+        .iter()
+        .map(|t| [t.x, t.y, t.first, t.count])
+        .collect()
 }
 
 #[test]
@@ -17,18 +20,25 @@ fn binning_clips_half_open_edges_preserves_layers_and_forgets_previous_frames() 
     frame.rect([2 * TILE, 0], [1; 2], COLOR);
     frame.rect([TILE + 1; 2], [u32::MAX; 2], COLOR);
     let mut batch = HudBatch::default();
-    batch.prepare(&frame, [2 * TILE; 2]);
-    assert_eq!(batch.tiles.len(), 4);
-    assert_eq!(references(&batch, [0, 0]), [1]);
-    assert_eq!(references(&batch, [TILE, 0]), [0, 1]);
-    assert_eq!(references(&batch, [0, TILE]), [1, 2, 3]);
-    assert_eq!(references(&batch, [TILE, TILE]), [0, 1, 2, 5]);
+    batch.prepare(&frame, [2 * TILE; 2]).unwrap();
+    // First encounter order is not row-major. The complete upload must also
+    // preserve each tile's painter order without gaps or duplicate indices.
+    assert_eq!(
+        tile_ranges(&batch),
+        [
+            [TILE, 0, 0, 2],
+            [TILE, TILE, 2, 4],
+            [0, 0, 6, 1],
+            [0, TILE, 7, 3],
+        ]
+    );
+    assert_eq!(batch.indices, [0, 1, 0, 1, 2, 5, 1, 1, 2, 3]);
 
-    batch.prepare(&frame, [TILE; 2]);
-    assert_eq!(batch.tiles.len(), 1);
+    batch.prepare(&frame, [TILE; 2]).unwrap();
+    assert_eq!(tile_ranges(&batch), [[0, 0, 0, 1]]);
     assert_eq!(batch.indices, [1]);
     frame.clear();
-    batch.prepare(&frame, [2 * TILE; 2]);
+    batch.prepare(&frame, [2 * TILE; 2]).unwrap();
     assert!(batch.tiles.is_empty() && batch.indices.is_empty());
 }
 
@@ -37,11 +47,39 @@ fn sparse_far_edge_never_wraps_into_visible_origin() {
     let mut frame = HudFrame::default();
     frame.text([u32::MAX - 1; 2], "LL", 2, COLOR);
     let mut batch = HudBatch::default();
-    batch.prepare(&frame, [u32::MAX; 2]);
-    assert_eq!(batch.tiles.len(), 1);
-    assert_eq!(references(&batch, [u32::MAX - (TILE - 1); 2]), [0]);
-    batch.prepare(&frame, [1920, 1080]);
+    batch.prepare(&frame, [u32::MAX; 2]).unwrap();
+    let last = u32::MAX - (TILE - 1);
+    assert_eq!(tile_ranges(&batch), [[last, last, 0, 1]]);
+    assert_eq!(batch.indices, [0]);
+    batch.prepare(&frame, [1920, 1080]).unwrap();
     assert!(batch.tiles.is_empty() && batch.indices.is_empty());
+}
+
+#[test]
+fn index_overflow_is_rejected_before_allocating_any_tiles() {
+    // A single extra hit pushes the second rectangle's (2^16 - 1) * (2^16 + 1)
+    // tiles past u32::MAX. Put the small one first to avoid a huge allocation
+    // even if a regression checks the total only after binning each primitive.
+    let extent = [65_535 * TILE, 65_537 * TILE];
+    let mut frame = HudFrame::default();
+    frame.rect([0; 2], [1; 2], COLOR);
+    frame.rect([0; 2], extent, COLOR);
+    let mut batch = HudBatch::default();
+    assert!(matches!(
+        batch.prepare(&frame, extent),
+        Err(HudBatchError::IndexLimit)
+    ));
+    assert_eq!(batch.tiles.capacity(), 0);
+    assert_eq!(batch.indices.capacity(), 0);
+    frame.clear();
+    frame.rect([0; 2], [u32::MAX; 2], COLOR);
+    assert!(matches!(
+        batch.prepare(&frame, [u32::MAX; 2]),
+        Err(HudBatchError::IndexLimit)
+    ));
+    batch.prepare(&frame, [TILE; 2]).unwrap();
+    assert_eq!(batch.indices, [0]);
+    assert_eq!(tile_ranges(&batch), [[0, 0, 0, 1]]);
 }
 
 #[test]

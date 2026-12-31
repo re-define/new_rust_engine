@@ -48,7 +48,7 @@ $$E_{t} = E_{\text{target}} + (E_{t-1} - E_{\text{target}})\exp(-k\,\Delta t), \
 
 #### 最终显示空间 HUD 合成
 `CasBloomAcesTonemapPass` 之后，`Tonemap` 依次按需录制 `DebugViewPass` 与 `HudComposite`（均位于呈现与回读之前）：
-1. [hud.rs](../../crates/render-post/src/hud.rs) 从 `RenderSnapshot.extensions` 读取 [`HudFrame`](engine-hud.md)，空帧或全被裁掉时跳过上传与派发；非空时按最终输出尺寸生成稀疏 `16×16` 分块。
+1. [hud.rs](../../crates/render-post/src/hud.rs) 从 `RenderSnapshot.extensions` 读取 [`HudFrame`](engine-hud.md)，空帧或全被裁掉时跳过上传与派发；非空时按最终输出尺寸生成稀疏 `16×16` 分块。超出 32 位索引范围或分块分配失败时传播 `HudBatchError`，不写入映射槽。
 2. `HudUploads::prepare` 只复用宿主已等待完成的帧槽，按[布局](../data-structures-and-abi.md)检查地址及容量，依次写入图元、分块和索引。`HudDisplayList` 最小 4 KiB，按二次幂增长。扩容时三段写入全部成功才替换旧槽。错误会中断录制并保留出错阶段。锁在登记 RDG 访问前释放。
 3. `HudComposite` 在 `Graphics` 队列以计算任务对 `ldr_output` 声明 `ComputeStorageReadWrite`；[hud.slang](../../shaders/post/hud.slang) 用 `linearGroup` 还原二维派发分块号，单线程按索引顺序以源 Alpha 混合显示空间 RGB 并仅写回命中像素。
 

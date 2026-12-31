@@ -1,69 +1,123 @@
 use crate::{GpuHudPrimitive, GpuHudTile, HudFrame};
 use engine_gpu_abi::HUD_TILE_SIZE;
-use std::collections::HashMap;
+use std::collections::{HashMap, TryReserveError};
+use std::fmt;
 
-/// Compact upload arrays and a CPU-only sparse lookup, all reusable across frames.
+/// A rejected display list is never dispatched to the GPU.
+#[derive(Debug)]
+pub enum HudBatchError {
+    PrimitiveLimit,
+    IndexLimit,
+    Allocation(TryReserveError),
+}
+
+impl fmt::Display for HudBatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PrimitiveLimit => f.write_str("HUD primitive count exceeds u32"),
+            Self::IndexLimit => f.write_str("HUD index count exceeds u32"),
+            Self::Allocation(error) => write!(f, "allocating HUD tile lists: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for HudBatchError {}
+
+impl From<TryReserveError> for HudBatchError {
+    fn from(error: TryReserveError) -> Self {
+        Self::Allocation(error)
+    }
+}
+
+/// Compact upload arrays and CPU-only binning scratch, all reusable across frames.
 #[derive(Debug, Default)]
 pub struct HudBatch {
     pub tiles: Vec<GpuHudTile>,
     pub indices: Vec<u32>,
-    tile_ids: HashMap<[u32; 2], usize>,
+    tile_ids: HashMap<[u32; 2], u32>,
+    hits: Vec<u32>,
 }
 
 impl HudBatch {
     /// Bin clipped primitive bounds. Each tile owns a disjoint, ordered index range.
-    /// A single upload must fit the GPU's 32-bit primitive and index address spaces.
-    pub fn prepare(&mut self, frame: &HudFrame, extent: [u32; 2]) {
+    ///
+    /// Reject oversized lists before any tile allocation. A failed frame
+    /// leaves both public slices empty and the batch reusable.
+    pub fn prepare(&mut self, frame: &HudFrame, extent: [u32; 2]) -> Result<(), HudBatchError> {
         self.tiles.clear();
         self.indices.clear();
         self.tile_ids.clear();
+        self.hits.clear();
         if frame.is_empty() || extent.contains(&0) {
-            return;
+            return Ok(());
         }
         let primitives = frame.primitives();
-        let count = u32::try_from(primitives.len()).expect("HUD primitive count exceeds u32");
-        let mut total = 0_u32;
-        for primitive in primitives {
-            let Some(bounds) = TileBounds::clipped(primitive, extent) else {
-                continue;
-            };
-            total = total
-                .checked_add(bounds.count())
-                .expect("HUD index count exceeds u32");
-            bounds.visit(|[tx, ty]| {
-                let id = self.tile_ids.entry([tx, ty]).or_insert_with(|| {
-                    self.tiles.push(GpuHudTile {
-                        x: tx * HUD_TILE_SIZE,
-                        y: ty * HUD_TILE_SIZE,
-                        first: 0,
-                        count: 0,
-                    });
-                    self.tiles.len() - 1
-                });
-                self.tiles[*id].count += 1;
-            });
+        let count = u32::try_from(primitives.len()).map_err(|_| HudBatchError::PrimitiveLimit)?;
+        let visible = (0..count)
+            .zip(primitives)
+            .filter_map(|(index, p)| TileBounds::clipped(p, extent).map(|bounds| (index, bounds)));
+        // A later primitive can overflow the batch after billions of valid hits.
+        // Check all bounds before allocating or iterating any of those tiles.
+        let total = visible.clone().try_fold(0_u32, |sum, (_, bounds)| {
+            u32::try_from(u64::from(sum) + bounds.count()).map_err(|_| HudBatchError::IndexLimit)
+        })? as usize;
+        if total == 0 {
+            return Ok(());
         }
-        if self.tiles.is_empty() {
-            return;
-        }
-        self.indices.resize(total as usize, 0);
+        self.hits.try_reserve(total)?;
+        self.indices.try_reserve(total)?;
+        self.count_hits(visible.clone().map(|(_, bounds)| bounds))
+            .inspect_err(|_| self.tiles.clear())?;
+        self.indices.resize(total, 0);
 
-        // Use first as an exclusive end cursor. Reverse traversal restores both
-        // the start offsets and painter order without sorting or extra cursors.
+        // Use first as an exclusive end cursor. Consume each primitive's hit
+        // range in reverse painter order without hashing its tile coordinates again.
         let mut end = 0;
         for tile in &mut self.tiles {
             end += tile.count;
             tile.first = end;
         }
-        for (index, primitive) in (0..count).zip(primitives).rev() {
-            if let Some(bounds) = TileBounds::clipped(primitive, extent) {
-                bounds.visit(|coord| {
-                    let tile = &mut self.tiles[self.tile_ids[&coord]];
-                    tile.first -= 1;
-                    self.indices[tile.first as usize] = index;
-                });
+        let mut hits = self.hits.as_slice();
+        for (index, bounds) in visible.rev() {
+            let (rest, current) = hits.split_at(hits.len() - bounds.count() as usize);
+            for &id in current {
+                let tile = &mut self.tiles[id as usize];
+                tile.first -= 1;
+                self.indices[tile.first as usize] = index;
             }
+            hits = rest;
         }
+        debug_assert!(hits.is_empty());
+        Ok(())
+    }
+
+    fn count_hits(
+        &mut self,
+        visible: impl Iterator<Item = TileBounds>,
+    ) -> Result<(), HudBatchError> {
+        for [tx, ty] in visible.flat_map(TileBounds::coords) {
+            // Grow with distinct tiles only. Many overlapping glyphs can have
+            // far more hits than tiles, even on a small display.
+            if self.tile_ids.len() == self.tile_ids.capacity() {
+                self.tile_ids.try_reserve(1)?;
+            }
+            if self.tiles.len() == self.tiles.capacity() {
+                self.tiles.try_reserve(1)?;
+            }
+            let id = self.tile_ids.entry([tx, ty]).or_insert_with(|| {
+                let id = self.tiles.len() as u32;
+                self.tiles.push(GpuHudTile {
+                    x: tx * HUD_TILE_SIZE,
+                    y: ty * HUD_TILE_SIZE,
+                    first: 0,
+                    count: 0,
+                });
+                id
+            });
+            self.tiles[*id as usize].count += 1;
+            self.hits.push(*id);
+        }
+        Ok(())
     }
 }
 
@@ -91,17 +145,11 @@ impl TileBounds {
         })
     }
 
-    fn count(&self) -> u32 {
-        (self.right - self.left + 1)
-            .checked_mul(self.bottom - self.top + 1)
-            .expect("HUD primitive covers more than u32::MAX tiles")
+    fn count(&self) -> u64 {
+        u64::from(self.right - self.left + 1) * u64::from(self.bottom - self.top + 1)
     }
 
-    fn visit(&self, mut visit: impl FnMut([u32; 2])) {
-        for y in self.top..=self.bottom {
-            for x in self.left..=self.right {
-                visit([x, y]);
-            }
-        }
+    fn coords(self) -> impl Iterator<Item = [u32; 2]> {
+        (self.top..=self.bottom).flat_map(move |y| (self.left..=self.right).map(move |x| [x, y]))
     }
 }
