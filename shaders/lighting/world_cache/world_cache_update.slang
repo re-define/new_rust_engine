@@ -21,7 +21,7 @@ void cs_begin() {
     uint4* state=(uint4*)allocator();
     state[0]=0;
     state[1]=uint4(last,uint(reset),ttl,asuint(lightingExposure(cam,pc.exposure,reset)));
-    uint groups=(max(last,vertexCount())+127u)/128u;
+    uint groups=(max(last,pc.paths)+127u)/128u;
     *(uint4*)pc.sums=uint4(min(groups,DISPATCH_ROW_GROUPS),
         (groups+DISPATCH_ROW_GROUPS-1)/DISPATCH_ROW_GROUPS,1,0);
 }
@@ -32,7 +32,7 @@ void cs_begin() {
 [numthreads(128,1,1)]
 void cs_retire(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint index=linearGroup(group)*128u+lane;
-    if(index<vertexCount())observations()[index]=(WorldSum)0;
+    if(index<pc.paths)observations()[index]=(WorldSum)0;
     uint last=allocator()[WORLD_PREVIOUS];
     if(index>=last)return;
     uint row=last-1u-index;
@@ -146,26 +146,26 @@ uint4 historyFor(GpuCamera cam,RadianceRecord l,SurfaceRecord s) {
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_propagate(uint3 id:SV_DispatchThreadID) {
-    uint i=linearThread64(id);
-    if(i>=vertexCount())return;
-    WorldVertex* vertices=(WorldVertex*)pc.vertices;
-    WorldVertex v=vertices[i];
+    uint path=linearThread64(id);
+    if(path>=pc.paths)return;
+    WorldVertex* vertices=(WorldVertex*)pc.vertices+path*WC_BOUNCES;
+    WorldVertex v=vertices[0];
     if((v.info&(WC_VERTEX_VALID|WC_TERMINAL))!=WC_VERTEX_VALID)return;
     uint row=resolveVertex(v);
-    if(row>=WC_CAPACITY || i%WC_BOUNCES+1u>=WC_BOUNCES)return;
+    if(row>=WC_CAPACITY)return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
     SurfaceRecord cell=surfaceRecords(pc.cache)[row];
     RadianceRecord priorLight=lightRecords(pc.cache)[row];
     if(!sameSurface(cell,v.surface) || priorLight.lights!=v.lights)return;
     float pre=asfloat(allocator()[WORLD_EXPOSURE]);
-    float3 incoming=clampWorldRay(continuationRadiance(vertices[i+1],row)*pre);
+    float3 incoming=clampWorldRay(continuationRadiance(vertices[1],row)*pre);
     float3 direct=clampWorldRay(unpackRadiance(v.outgoingDirect)*pre);
     float3 outgoing=direct+saturate(unpackRadiance(v.surface.albedo))*incoming;
     WorldSum* sums=observations();
     uint slot;
-    InterlockedCompareExchange(rowClaims()[row],WC_UNUSED,i,slot);
+    InterlockedCompareExchange(rowClaims()[row],WC_UNUSED,path,slot);
     if(slot==WC_UNUSED) {
-        slot=i;
+        slot=path;
         claimedRows()[slot]=row;
         sums[slot].history=historyFor(cam,priorLight,cell);
     }
@@ -185,7 +185,7 @@ void cs_propagate(uint3 id:SV_DispatchThreadID) {
 void cs_resolve(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint index=linearGroup(group)*128u+lane;
     if(index==0)accumulateCounter(pc.feedback,FB_WC_ACTIVE,allocator()[WORLD_LIVE]);
-    if(index>=vertexCount())return;
+    if(index>=pc.paths)return;
     WorldSum sum=observations()[index];
     uint count=min(sum.incoming.w,WC_MAX_SAMPLES);
     if(count==0)return;

@@ -19,5 +19,10 @@ WorldSum* observations() {
     static_assert(sizeof(WorldSum)==STRIDE_WC_SUM, "WorldSum stride differs from host allocation");
     return (WorldSum*)(pc.sums+16);
 }
-uint* rowClaims() { return (uint*)(observations()+vertexCount()); }
+// At most one non-terminal vertex per path can publish an observation.
+// Layout after the indirect header: sums[paths], claims[capacity], rows[paths].
+uint* rowClaims() {
+    static_assert(WC_BOUNCES==2u, "one WorldCache observation per two-vertex path");
+    return (uint*)(observations()+pc.paths);
+}
 uint* claimedRows() { return rowClaims()+WC_CAPACITY; }

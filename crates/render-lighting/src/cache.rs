@@ -1,6 +1,6 @@
 //! Persistent surface lighting. The provider owns placement, allocation and
 //! light transport. Consumers only see the resolved read-only directory.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::dispatch::{dispatch_64, dispatch_groups};
 use engine_render_core::layout::lighting_stride;
@@ -32,7 +32,7 @@ const SLOTS: u64 = 1 << WC_SLOT_BITS;
 const CACHE_BYTES: u64 = WC_HEADER_BYTES as u64
     + SLOTS * 8
     + ROWS * (lighting_stride::WC_SURFACE + lighting_stride::WC_LIGHT + 4);
-const _: () = assert!(WC_PROBE_STEPS == 4 && SLOTS < 1 << 28 && WC_BOUNCES >= 2 && WC_BOUNCES <= 8);
+const _: () = assert!(WC_PROBE_STEPS == 4 && SLOTS < 1 << 28 && WC_BOUNCES == 2);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -93,19 +93,32 @@ fn prepare(
     let f = env.frame_buffers();
     // One blue-noise path per tile. A G-buffer seed is not a material
     // vertex. The final slot is reserved for a cache or sky continuation.
-    let paths = t.width.div_ceil(WC_TILE) * t.height.div_ceil(WC_TILE);
+    let paths = t
+        .width
+        .div_ceil(WC_TILE)
+        .checked_mul(t.height.div_ceil(WC_TILE))
+        .filter(|&n| n <= u32::MAX / WC_BOUNCES)
+        .with_context(|| {
+            format!(
+                "WorldCache vertex count exceeds u32 for {}x{}",
+                t.width, t.height
+            )
+        })?;
     let cache = env.compute_buffer_bytes(rdg, engine_render_core::buf::WORLD_CACHE, CACHE_BYTES)?;
     if cache.fresh {
         cache.clear(rdg, "InitializeWorldCache");
     }
-    let count = u64::from(paths * WC_BOUNCES);
-    let vertices =
-        env.transient_buffer_typed(rdg, engine_render_core::buf::WORLD_VERTICES, count)?;
-    // Per-vertex sums, a row-to-vertex election table and its sparse inverse.
+    let vertices = env.transient_buffer_typed(
+        rdg,
+        engine_render_core::buf::WORLD_VERTICES,
+        u64::from(paths * WC_BOUNCES),
+    )?;
+    // The second vertex supplies continuation light only. Reserve one sum
+    // and inverse row per path, plus one election slot per persistent row.
     let sums = env.transient_queue_bytes(
         rdg,
         engine_render_core::buf::WORLD_LIGHT_SUMS,
-        16 + count * lighting_stride::WC_SUM + ROWS * 4 + count * 4,
+        16 + u64::from(paths) * (lighting_stride::WC_SUM + 4) + ROWS * 4,
     )?;
     let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
     let push = WorldUpdate {
@@ -257,8 +270,7 @@ impl RenderSystem for LightingCache {
                 Access::ComputeAtomicOverlap,
             ));
         }
-        let count = work.push.paths * WC_BOUNCES;
-        let hits = Groups(dispatch_64(count));
+        let paths = work.push.paths;
         let (name, pipeline, size) = match self {
             Prepare => {
                 work.push.exposure = env.read_exposure(rdg, &mut io.buffers)?;
@@ -286,7 +298,7 @@ impl RenderSystem for LightingCache {
                 (
                     "DirectWorldCache",
                     if ray { p.wc_direct_rt } else { p.wc_direct },
-                    hits,
+                    Groups(dispatch_64(paths * WC_BOUNCES)),
                 )
             }
             Propagate => {
@@ -296,7 +308,11 @@ impl RenderSystem for LightingCache {
                     (work.vertices.id, Read),
                     (work.sums.id, Both),
                 ]);
-                ("PropagateWorldCache", p.wc_propagate, hits)
+                (
+                    "PropagateWorldCache",
+                    p.wc_propagate,
+                    Groups(dispatch_64(paths)),
+                )
             }
             Publish => {
                 io.buffers.push((work.sums.id, Read));
@@ -305,7 +321,7 @@ impl RenderSystem for LightingCache {
                 (
                     "PublishWorldCache",
                     p.wc_resolve,
-                    Groups(dispatch_groups(count.div_ceil(128))),
+                    Groups(dispatch_groups(paths.div_ceil(128))),
                 )
             }
         };
