@@ -174,6 +174,7 @@ impl RigCache {
         assets: &AssetRegistry,
         ids: &[EntityId],
         locomotion: &HashMap<AssetId, (Arc<MotionBank>, TraitStack)>,
+        physical: &mut HashMap<EntityId, crate::physical::PhysicalPose>,
     ) -> Result<()> {
         if ids.is_empty() {
             self.entries = HashMap::new();
@@ -245,12 +246,21 @@ impl RigCache {
                 .owners
                 .get(&id)
                 .is_some_and(|s| s.expands(old.owners.get(&id)));
-            if world
+            let rebound = physical.get_mut(&id).is_some_and(|p| p.bind_rig(binding));
+            let refresh = world
                 .component::<UafInstance>(id)
-                .is_some_and(|a| a.needs_display_refresh_for(binding, force_full || expand))
+                .is_some_and(|a| a.needs_display_refresh_for(binding, force_full || expand));
+            if (refresh || rebound)
                 && let Some(a) = world.component_mut::<UafInstance>(id)
             {
-                a.complete_display(&rig.skeleton, binding, &rig.bank);
+                if rebound {
+                    // Ignore the asynchronous solve of the old rig on the
+                    // first admitted job, even when this owner is asleep.
+                    a.defer_display_reset();
+                }
+                if refresh {
+                    a.complete_display(&rig.skeleton, binding, &rig.bank);
+                }
             }
         }
         self.entries

@@ -39,7 +39,7 @@ fn paused_teleport_releases_world_anchors_without_advancing_the_pose() -> Result
     Ok(())
 }
 
-fn add_bone(sim: &mut SimRuntime, owner: EntityId, kind: BodyKind) -> Result<EntityId> {
+pub(super) fn add_bone(sim: &mut SimRuntime, owner: EntityId, kind: BodyKind) -> Result<EntityId> {
     let position = sim.world.world_position(owner).unwrap();
     let rotation = Quat::from_rotation_z(0.73);
     let tag = if kind == BodyKind::Kinematic {

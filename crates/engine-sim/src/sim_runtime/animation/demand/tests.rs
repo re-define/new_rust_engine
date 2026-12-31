@@ -120,7 +120,13 @@ fn owner_mesh_demand_survives_crossings_but_retires_stale_variants_and_meshes() 
     let refresh = |cache: &mut RigCache, world: &mut World| -> Result<()> {
         cache.invalidate_changed(&assets);
         cache.ensure(&assets, rig, Some(bank));
-        cache.refresh_consumers(world, &assets, &[id], &sim.locomotion_sets)
+        cache.refresh_consumers(
+            world,
+            &assets,
+            &[id],
+            &sim.locomotion_sets,
+            &mut HashMap::new(),
+        )
     };
     refresh(&mut cache, &mut world)?;
     let first = Arc::downgrade(cache.consumers.variants.values().next().unwrap());
@@ -148,7 +154,13 @@ fn owner_mesh_demand_survives_crossings_but_retires_stale_variants_and_meshes() 
     assert!(first.upgrade().is_none());
     let last = Arc::downgrade(cache.consumers.variants.values().next().unwrap());
     world.despawn(id);
-    cache.refresh_consumers(&mut world, &assets, &[], &sim.locomotion_sets)?;
+    cache.refresh_consumers(
+        &mut world,
+        &assets,
+        &[],
+        &sim.locomotion_sets,
+        &mut HashMap::new(),
+    )?;
     assert!(last.upgrade().is_none());
     assert!(cache.consumers.meshes.is_empty() && cache.consumers.owners.is_empty());
     assert!(cache.entries.is_empty());

@@ -8,10 +8,11 @@ use crate::AgentActivity;
 use engine_assets::SkeletonAsset;
 use engine_core::{EntityId, EntityTags};
 use engine_physics::{JointDrive, JointLink, PhysicsInputBuffer};
-use engine_uaf::{ContactReport, FullBodyRig};
+use engine_uaf::{AbstractSkeletonLabelBinding, ContactReport, FullBodyRig, SkeletonBankBinding};
 use engine_world::{MessageCursor, PhysicsActivityEvent, Relationship, RelationshipTarget, World};
 use glam::{DVec3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BoneCollider {
@@ -62,6 +63,7 @@ impl RelationshipTarget for BoneColliders {
 #[derive(Default)]
 pub struct PhysicalPose {
     bindings: Vec<(EntityId, BoneCollider)>,
+    rig: Option<Weak<AbstractSkeletonLabelBinding>>,
     source: Vec<Mat4>,
     displayed: Vec<Mat4>,
     order: Vec<usize>,
@@ -235,6 +237,27 @@ pub struct PoseConstraints<'a> {
 }
 
 impl PhysicalPose {
+    /// LOD variants share the binding identity. A replacement rig can have the
+    /// same joint count but a different hierarchy, bind pose or channel order.
+    pub(crate) fn bind_rig(&mut self, binding: &SkeletonBankBinding) -> bool {
+        if self
+            .rig
+            .as_ref()
+            .is_some_and(|old| std::ptr::eq(old.as_ptr(), Arc::as_ptr(&binding.label_binding)))
+        {
+            return false;
+        }
+        let replaced = self.rig.is_some();
+        // Collider ownership belongs to ECS. All pose buffers and submitted
+        // roots belong to the previous rig, including the frozen display.
+        *self = Self {
+            bindings: std::mem::take(&mut self.bindings),
+            rig: Some(Arc::downgrade(&binding.label_binding)),
+            ..Self::default()
+        };
+        replaced
+    }
+
     /// No pose job runs for a warm, frozen actor. Move the last solved bodies
     /// with its feet, preserving their offsets and rotations, including ragdolls.
     pub(crate) fn teleport_frozen(

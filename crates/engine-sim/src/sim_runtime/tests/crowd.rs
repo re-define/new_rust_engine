@@ -161,6 +161,7 @@ fn tick(sim: &mut SimRuntime, camera: &CameraSnapshot) -> Result<Vec<Mat4>> {
     );
     sim.evaluate_animation(&mut frame)?;
     sim.publish_poses(&mut frame)?;
+    sim.finalize_post_physics_animation(&mut frame)?;
     sim.attach_sockets(&mut frame)?;
     Ok(frame.skins)
 }
@@ -361,6 +362,69 @@ fn owner_mesh_demand_rebinds_sleeping_palettes_on_skeleton_reload_and_late_arriv
     assert_eq!(
         ids.map(|id| sim.agent(id).unwrap().uaf.last_update.revision),
         revisions
+    );
+    Ok(())
+}
+
+#[test]
+fn sleeping_rig_replacement_retires_physical_output_before_publication_and_resume() -> Result<()> {
+    let (mut sim, camera, [owner, ..]) = actors(false)?;
+    let key = sim.animation.inputs[0].skeleton;
+    sim.world
+        .component_mut::<AgentActivity>(owner)
+        .unwrap()
+        .systems = engine_world::SystemActivity::ALL;
+    super::teleports::add_bone(&mut sim, owner, engine_physics::BodyKind::Dynamic)?;
+    let anim = &mut sim.animation;
+    crate::physical::reconcile(
+        &mut sim.world,
+        &mut anim.physical,
+        &mut anim.binding_tick,
+        &mut anim.physics_activity_cursor,
+        &[],
+    );
+    let root = |sim: &SimRuntime, skins: &[Mat4]| {
+        let &(at, count) = sim.animation.publication.current.get(&owner).unwrap();
+        assert_eq!(count, 5);
+        skins[at as usize]
+    };
+    let skins = tick(&mut sim, &camera)?;
+    let physical = root(&sim, &skins);
+    assert!(!physical.abs_diff_eq(sim.agent(owner).unwrap().uaf.palette[0], 1e-4));
+    let revision = sim.agent(owner).unwrap().uaf.last_update.revision;
+    let inputs = std::mem::take(&mut sim.animation.inputs);
+
+    // A same-rig outfit edit must retain the last displayed physical result.
+    let mesh = sim.assets.insert_named("owners/outfit", weighted(1));
+    sim.world.insert_component(owner, MeshComponent(mesh.id));
+    let skins = tick(&mut sim, &camera)?;
+    assert_eq!(root(&sim, &skins), physical);
+
+    // Reload under the same asset ID and joint count. The old physical
+    // matrices no longer belong to the skeleton used by the display.
+    let mut replacement = (*sim.animation.rigs.entries[&key].skeleton).clone();
+    replacement.parents[4] = Some(2);
+    sim.assets.insert_with_id(key, replacement);
+    let skins = tick(&mut sim, &camera)?;
+    let actor = sim.agent(owner).unwrap().uaf;
+    assert_eq!(actor.last_update.revision, revision);
+    assert_eq!(
+        root(&sim, &skins),
+        actor.palette[0],
+        "stale frozen physical override"
+    );
+
+    let frozen = actor.palette.clone();
+    sim.animation.inputs = inputs;
+    let skins = tick(&mut sim, &camera)?;
+    let previous = sim.animation.publication.previous.get(&owner).unwrap().0 as usize;
+    assert_eq!(&skins[previous..previous + frozen.len()], &frozen);
+    assert!(root(&sim, &skins).abs_diff_eq(sim.agent(owner).unwrap().uaf.palette[0], 1e-5));
+    sim.animation.inputs[0].reset = false;
+    let skins = tick(&mut sim, &camera)?;
+    assert!(
+        root(&sim, &skins).abs_diff_eq(physical, 1e-5),
+        "body must remain bound"
     );
     Ok(())
 }

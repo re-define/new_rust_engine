@@ -199,6 +199,7 @@ impl SimRuntime {
             &self.assets,
             roster,
             &self.locomotion_sets,
+            &mut anim.physical,
         )?;
         Ok(resize)
     }
