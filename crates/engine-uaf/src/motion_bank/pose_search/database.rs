@@ -20,6 +20,25 @@ impl DatabaseSet {
     pub fn ids(&self) -> &[DatabaseId] {
         &self.0
     }
+
+    pub(super) fn resolve<'a>(
+        databases: &[Database],
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self> {
+        let names = names.into_iter();
+        let mut ids = Vec::with_capacity(names.size_hint().0);
+        for name in names {
+            let db = databases
+                .iter()
+                .find(|db| db.name == name)
+                .with_context(|| format!("unknown pose database '{name}'"))?;
+            ids.push(db.id);
+        }
+        ensure!(!ids.is_empty(), "empty database selection");
+        ids.sort_unstable_by_key(|d| d.slot);
+        ids.dedup();
+        Ok(Self(ids.into()))
+    }
 }
 
 /// Phase window on a named clip (matching UE6 PoseSearch notify-state annotations).
@@ -338,29 +357,34 @@ impl MotionBank {
     }
     /// Resolve names once. Candidate ties always use authored database order.
     pub fn database_set(&self, names: &[&str]) -> Result<DatabaseSet> {
-        ensure!(!names.is_empty(), "empty database selection");
-        let mut ids = Vec::with_capacity(names.len());
-        for name in names {
-            let id = self
-                .databases()
-                .find(|(_, n, _)| n == name)
-                .with_context(|| format!("unknown pose database '{name}'"))?
-                .0;
-            ids.push(id);
-        }
-        ids.sort_unstable_by_key(|d| d.slot);
-        ids.dedup();
-        Ok(DatabaseSet(ids.into()))
+        let databases = self
+            .pose_search
+            .as_ref()
+            .map_or(&[][..], |index| index.databases.as_slice());
+        DatabaseSet::resolve(databases, names.iter().copied())
     }
-    /// None restores the full set. Applying the same set again is idempotent.
+    /// Explicit selections override the authored chooser. None releases the
+    /// override for the next MotionMatch update, or restores all databases.
     pub fn set_databases(&self, actor: &mut UafInstance, set: Option<&DatabaseSet>) -> Result<()> {
         ensure!(
             set.is_none_or(|s| self.database_name(s.0[0]).is_some()),
             "foreign pose database selection"
         );
         if actor.databases.as_ref() != set {
-            actor.databases = set.cloned();
-            actor.databases_changed = true;
+            if set.is_none()
+                && self
+                    .pose_search
+                    .as_ref()
+                    .is_some_and(|index| index.chooser.is_some())
+            {
+                // Release the override now, but compare the next automatic
+                // result to the previous effective set, not a transient None.
+                actor.chooser_databases = actor.databases.take();
+            } else {
+                actor.databases_changed |= active_set(actor) != set;
+                actor.databases = set.cloned();
+                actor.chooser_databases = None;
+            }
         }
         Ok(())
     }
@@ -372,6 +396,13 @@ impl MotionBank {
     }
 }
 
+fn active_set(actor: &UafInstance) -> Option<&DatabaseSet> {
+    actor
+        .databases
+        .as_ref()
+        .or(actor.chooser_databases.as_ref())
+}
+
 pub(super) fn selected(actor: &UafInstance, id: DatabaseId) -> bool {
-    actor.databases.as_ref().is_none_or(|s| s.0.contains(&id))
+    active_set(actor).is_none_or(|s| s.0.contains(&id))
 }

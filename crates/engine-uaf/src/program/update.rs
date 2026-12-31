@@ -249,6 +249,17 @@ impl EvaluationGraph {
             return false;
         }
         let dt = ctx.dt.max(0.0);
+        if !self.matching.is_empty() {
+            inst.refresh_database_selection(ctx);
+            // Decide before advancing any clocks. A full Update consumes its
+            // own delta and any pending one-shot interrupt exactly once.
+            if inst.databases_changed
+                || (ctx.bank.pose_search_dimensions().is_some()
+                    && (inst.interrupt_mode.forces_search() || inst.search_cooldown_s <= dt))
+            {
+                return false;
+            }
+        }
         inst.graph.time += dt;
         if !self.matching.is_empty() && !ctx.bank.poses.is_empty() {
             let clip = ctx.bank.clip_range_of(inst.current_sample);
@@ -267,6 +278,7 @@ impl EvaluationGraph {
                 inst.clip_time_s =
                     (inst.current_sample - clip.start) as f32 / ctx.bank.fps.max(1.0);
                 inst.time_since_last_jump_s += dt;
+                inst.search_cooldown_s -= dt;
             }
         }
         inst.program.clocks.events.clear();
@@ -331,6 +343,9 @@ impl EvaluationGraph {
             || !stats.deactivated.is_empty();
         let (from, fraction) = (inst.current_sample, inst.sample_fraction);
         let mut root = self.resolve_root_motion(stack, ctx, inst, signals, playing);
+        // A cut can change the displayed sample while the same MotionMatch
+        // node stays relevant. A failed search or unchanged sample can wait.
+        let database_cut = inst.decision.reason == crate::SelectionReason::DatabaseChange;
         self.apply_interaction_align(ctx, inst, &mut root);
         inst.last_root_motion = root;
         signals.inertializing =
@@ -359,7 +374,13 @@ impl EvaluationGraph {
         self.update_foot_locks(ctx, inst, signals.grounded, playing);
         inst.last_update.notifies = inst.program.clocks.events.len();
         inst.program.inputs.events.fill(false);
-        transition || rebind || changed || endpoint || blending || !inst.program.changes.is_empty()
+        transition
+            || rebind
+            || changed
+            || database_cut
+            || endpoint
+            || blending
+            || !inst.program.changes.is_empty()
     }
 
     fn update_extensions(

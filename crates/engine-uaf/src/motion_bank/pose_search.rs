@@ -2,6 +2,7 @@
 //! shared feature extraction, per-database PCA KD-Tree / VP-Tree / BruteForce
 //! indexing, interrupt modes, transition-block / cost-modifier / event-tag
 //! annotations, and diagnostics. Filtering never changes the query vector.
+mod chooser;
 mod database;
 pub use database::{DatabaseId, DatabaseSet};
 mod features;
@@ -61,6 +62,7 @@ impl PoseSearchInterruptMode {
 struct Config {
     channels: Vec<features::Channel>,
     databases: Option<Vec<database::Spec>>,
+    database_chooser: Option<chooser::Spec>,
     #[serde(default)]
     normalize: bool,
     #[serde(default)]
@@ -69,6 +71,7 @@ struct Config {
 
 pub(super) struct PoseSearch {
     databases: Vec<database::Database>,
+    chooser: Option<Box<chooser::Table>>,
     schema: features::Schema,
     matrix: Vec<f32>,
     index_mode: PoseSearchIndexMode,
@@ -107,7 +110,12 @@ impl MotionBank {
         let (schema, matrix) = features::Schema::compile(config.channels, config.normalize, self)?;
         let dims = schema.width();
         let databases = database::compile(self, config.databases, config.index, &matrix, dims)?;
+        let chooser = config
+            .database_chooser
+            .map(|spec| spec.compile(&databases))
+            .transpose()?;
         self.pose_search = Some(Box::new(PoseSearch {
+            chooser,
             schema,
             matrix,
             databases,

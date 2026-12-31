@@ -241,13 +241,7 @@ impl MotionMatchingTrait {
             actor: inst,
             trajectory: &ctx.trajectory,
             allowed_range: style,
-            continuing_bias: if initial
-                || changed
-                || !active
-                || redirect
-                || end
-                || invalidate_continuing
-            {
+            continuing_bias: if initial || !active || redirect || end || invalidate_continuing {
                 0.
             } else {
                 self.effective_continuing_bias(inst.time_since_last_jump_s)
@@ -357,6 +351,7 @@ impl MotionMatchingTrait {
         playing: bool,
     ) -> RootMotionDelta {
         let bank = ctx.bank;
+        inst.refresh_database_selection(ctx);
         inst.decision = MotionDecision {
             revision: inst.last_update.revision,
             database: inst.decision.database,

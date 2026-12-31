@@ -2,6 +2,7 @@
 //! first-match / lowest-pose-cost / weighted-random selection, and per-row result settings.
 
 use super::{EvaluationFrequency, Request, should_evaluate};
+use crate::chooser::ActorFilter;
 use crate::program::{
     BlendCurve, BlendMethod, Op, Parameter,
     branch::Route,
@@ -70,18 +71,7 @@ enum CompiledFilter {
         min: f32,
         max: f32,
     },
-    GameplayTag {
-        tag: String,
-        exact: bool,
-    },
-    SpeedRange {
-        min: f32,
-        max: f32,
-    },
-    AngleSector {
-        min_deg: f32,
-        max_deg: f32,
-    },
+    Actor(ActorFilter),
     Condition(Condition<usize>),
 }
 
@@ -108,25 +98,21 @@ impl CompiledFilter {
                 }
             }
             ChooserFilterSpec::GameplayTag { tag, exact } => {
-                ensure!(!tag.trim().is_empty(), "empty chooser gameplay_tag");
-                Self::GameplayTag { tag, exact }
+                Self::actor(ActorFilter::GameplayTag { tag, exact })?
             }
             ChooserFilterSpec::SpeedRange { min, max } => {
-                ensure!(
-                    min.is_finite() && max.is_finite() && min <= max,
-                    "invalid chooser speed_range [{min}, {max}]"
-                );
-                Self::SpeedRange { min, max }
+                Self::actor(ActorFilter::SpeedRange { min, max })?
             }
             ChooserFilterSpec::AngleSector { min_deg, max_deg } => {
-                ensure!(
-                    min_deg.is_finite() && max_deg.is_finite(),
-                    "invalid chooser angle_sector [{min_deg}, {max_deg}]"
-                );
-                Self::AngleSector { min_deg, max_deg }
+                Self::actor(ActorFilter::AngleSector { min_deg, max_deg })?
             }
             ChooserFilterSpec::Condition { condition } => Self::Condition(condition.bind(layout)?),
         })
+    }
+
+    fn actor(filter: ActorFilter) -> Result<Self> {
+        filter.validate()?;
+        Ok(Self::Actor(filter))
     }
 
     fn matches(&self, eval: &ConditionEval<'_, '_>) -> bool {
@@ -144,23 +130,7 @@ impl CompiledFilter {
                     Parameter::Float(v) if v >= *min && v <= *max
                 )
             }
-            Self::GameplayTag { tag, exact } => {
-                crate::traits::matches_gameplay_tag(eval.gameplay_tags, tag, *exact)
-            }
-            Self::SpeedRange { min, max } => {
-                let speed = eval.info.ctx.physics.velocity.with_y(0.0).length();
-                speed >= *min && speed <= *max
-            }
-            Self::AngleSector { min_deg, max_deg } => {
-                let v_local = (eval.info.ctx.world_rot.inverse() * eval.info.ctx.physics.velocity)
-                    .with_y(0.0);
-                let deg = if v_local.length_squared() > 1e-4 {
-                    v_local.x.atan2(v_local.z).to_degrees()
-                } else {
-                    0.0
-                };
-                crate::chooser::in_angle_sector(deg, *min_deg, *max_deg)
-            }
+            Self::Actor(filter) => filter.matches(eval.info.ctx, eval.gameplay_tags),
             Self::Condition(cond) => cond.matches(eval),
         }
     }

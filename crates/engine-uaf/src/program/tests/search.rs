@@ -276,3 +276,333 @@ fn overlapping_databases_use_author_order_and_reject_broken_filters() {
         assert_eq!(bank.database_name(set.ids()[0]), Some("walk"));
     }
 }
+
+fn chooser_config() -> serde_json::Value {
+    let mut config = channels();
+    config["databases"] = json!([
+        {"name":"walk","clips":["walk_*"]},
+        {"name":"run","clips":["run_*"]},
+        {"name":"idle","clips":["idle_*"]}
+    ]);
+    let forward = json!([
+        {"kind":"speed_range","min":3.,"max":5.},
+        {"kind":"angle_sector","min_deg":-45.,"max_deg":45.}
+    ]);
+    config["database_chooser"] = json!({
+        "rows":[
+            {"filters":forward,"databases":["run","walk","run"]},
+            {"filters":forward,"databases":["walk"]},
+            {"filters":[{"kind":"gameplay_tag","tag":"State.Sneak"}],"databases":["walk"],"priority":1}
+        ],
+        "fallback":["idle"]
+    });
+    config
+}
+
+#[test]
+fn motion_match_chooser_preempts_cooldown_but_respects_an_explicit_override() {
+    let dir = crate::test_motion::directory();
+    std::fs::write(
+        dir.path().join("pose-search.json"),
+        chooser_config().to_string(),
+    )
+    .unwrap();
+    let mut bank = MotionBank::load_from_dir(dir.path()).unwrap();
+    bank.set_evaluation_graph(br#"{"root":"move","nodes":[{"id":"move","op":"motion_match"}]}"#)
+        .unwrap();
+    let mut a = actor(&bank, 1);
+    a.desired_clip_range = None;
+    let mut ctx = context(&bank);
+    ctx.trajectory = prediction(Vec3::Z * 4.);
+    let stack = TraitStack::default();
+    let selected = |a: &UafInstance| bank.database_name(a.decision.database.unwrap()).unwrap();
+    stack.tick(&ctx, &mut a);
+    assert_eq!(selected(&a), "idle");
+    assert!(a.search_cooldown_s > ctx.dt);
+    let graph = bank.graph.evaluation();
+    assert!(graph.try_advance_throttled_steady_state(&ctx, &mut a));
+    ctx.physics.velocity = Vec3::new(0., 12., 4.);
+    assert!(!graph.try_advance_throttled_steady_state(&ctx, &mut a));
+    stack.tick(&ctx, &mut a);
+    assert_eq!(
+        a.chooser_databases.as_ref().unwrap().ids(),
+        bank.database_set(&["walk", "run"]).unwrap().ids()
+    );
+    assert_eq!(selected(&a), "run");
+    assert!(
+        bank.sample_range_by_prefix("run")
+            .unwrap()
+            .contains(&a.current_sample)
+    );
+    stack.tick(&ctx, &mut a);
+    assert_eq!(a.decision.search, SearchOutcome::Skipped);
+
+    a.add_gameplay_tag("State.Sneak.Aim");
+    stack.tick(&ctx, &mut a);
+    assert_eq!(selected(&a), "walk");
+    let manual = bank.database_set(&["idle"]).unwrap();
+    bank.set_databases(&mut a, Some(&manual)).unwrap();
+    stack.tick(&ctx, &mut a);
+    assert_eq!(selected(&a), "idle");
+    a.clear_gameplay_tags();
+    stack.tick(&ctx, &mut a);
+    assert_eq!(selected(&a), "idle");
+    bank.set_databases(&mut a, None).unwrap();
+    stack.tick(&ctx, &mut a);
+    assert_eq!(selected(&a), "run");
+    ctx.physics.velocity = -Vec3::Z * 4.;
+    stack.tick(&ctx, &mut a);
+    assert_eq!(selected(&a), "idle");
+}
+
+#[test]
+fn chooser_reload_rejects_bad_references_and_retires_same_named_handles() {
+    let mut bank = bank();
+    let mut config = chooser_config();
+    bank.set_pose_search(config.to_string().as_bytes()).unwrap();
+    let walk = bank.database_set(&["walk"]).unwrap();
+    for (path, value, cause) in [
+        (
+            "/database_chooser/rows/0/databases",
+            json!(["missing"]),
+            "missing",
+        ),
+        ("/database_chooser/fallback", json!(["bad"]), "fallback"),
+        (
+            "/database_chooser/fallback",
+            json!([]),
+            "empty database selection",
+        ),
+        (
+            "/database_chooser/rows/0/filters/0/min",
+            json!(6.),
+            "speed_range",
+        ),
+        ("/database_chooser/rows/0/filters", json!([]), "filters"),
+    ] {
+        let mut broken = config.clone();
+        *broken.pointer_mut(path).unwrap() = value;
+        let error = bank
+            .set_pose_search(broken.to_string().as_bytes())
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("database_chooser") && message.contains(cause),
+            "{path}: {message}"
+        );
+        assert_eq!(bank.database_name(walk.ids()[0]), Some("walk"));
+    }
+
+    let stack = TraitStack::default();
+    let mut automatic = actor(&bank, 1);
+    let mut manual = actor(&bank, 2);
+    automatic.desired_clip_range = None;
+    manual.desired_clip_range = None;
+    bank.set_databases(&mut manual, Some(&walk)).unwrap();
+    for a in [&mut automatic, &mut manual] {
+        stack.tick(&context(&bank), a);
+    }
+    assert_eq!(
+        bank.database_name(automatic.decision.database.unwrap()),
+        Some("idle")
+    );
+    assert_eq!(manual.decision.database, Some(walk.ids()[0]));
+
+    config["database_chooser"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fallback");
+    bank.set_pose_search(config.to_string().as_bytes()).unwrap();
+    assert!(bank.set_databases(&mut manual, Some(&walk)).is_err());
+    let mut ctx = context(&bank);
+    ctx.trajectory = prediction(Vec3::Z * 4.);
+    for a in [&mut automatic, &mut manual] {
+        // Same names and slots, different generation. Neither selector survives.
+        stack.tick(&ctx, a);
+        assert!(a.databases.is_none() && a.chooser_databases.is_none());
+        assert_eq!(
+            bank.database_name(a.decision.database.unwrap()),
+            Some("run")
+        );
+    }
+    automatic.add_gameplay_tag("State.Sneak");
+    stack.tick(&ctx, &mut automatic);
+    assert_eq!(
+        bank.database_name(automatic.decision.database.unwrap()),
+        Some("walk")
+    );
+    automatic.clear_gameplay_tags();
+    stack.tick(&ctx, &mut automatic);
+    assert_eq!(
+        bank.database_name(automatic.decision.database.unwrap()),
+        Some("run")
+    );
+
+    automatic.add_gameplay_tag("State.Sneak");
+    stack.tick(&ctx, &mut automatic);
+    config.as_object_mut().unwrap().remove("database_chooser");
+    bank.set_pose_search(config.to_string().as_bytes()).unwrap();
+    let mut ctx = context(&bank);
+    ctx.trajectory = prediction(Vec3::Z * 4.);
+    stack.tick(&ctx, &mut automatic);
+    assert!(automatic.chooser_databases.is_none());
+    assert_eq!(
+        bank.database_name(automatic.decision.database.unwrap()),
+        Some("run")
+    );
+
+    // Replacing the whole bank with a legacy one must not keep any stale
+    // index or unconditionally block the steady-state path.
+    let manual = bank.database_set(&["walk"]).unwrap();
+    bank.set_databases(&mut automatic, Some(&manual)).unwrap();
+    let legacy = crate::test_motion::bank();
+    stack.tick(&context(&legacy), &mut automatic);
+    assert!(automatic.databases.is_none() && !automatic.databases_changed);
+    assert!(automatic.decision.database.is_none());
+}
+
+fn bank_with_throttled_chooser() -> MotionBank {
+    let mut config = chooser_config();
+    config["database_chooser"]["fallback"] = json!(["walk"]);
+    config["database_chooser"]["rows"][2]["databases"] = json!(["run"]);
+    let mut bank = bank();
+    bank.set_pose_search(config.to_string().as_bytes()).unwrap();
+    bank.set_evaluation_graph(br#"{"root":"move","nodes":[{"id":"move","op":"motion_match"}]}"#)
+        .unwrap();
+    bank
+}
+
+#[test]
+fn chooser_steady_steps_count_elapsed_time_once_and_defer_a_due_search_to_update() {
+    let bank = bank_with_throttled_chooser();
+    let graph = bank.graph.evaluation();
+    let stack = TraitStack::default();
+    let ctx = context(&bank);
+    let mut a = actor(&bank, 16);
+    stack.tick(&ctx, &mut a);
+    let mut reference = a.clone();
+    stack.tick(&ctx, &mut reference);
+    assert!(graph.try_advance_throttled_steady_state(&ctx, &mut a));
+    assert_eq!(a.search_cooldown_s, reference.search_cooldown_s);
+    a.search_cooldown_s = ctx.dt;
+    let before = (
+        a.current_sample,
+        a.sample_fraction,
+        a.time_since_last_jump_s,
+    );
+    assert!(!graph.try_advance_throttled_steady_state(&ctx, &mut a));
+    assert_eq!(
+        before,
+        (
+            a.current_sample,
+            a.sample_fraction,
+            a.time_since_last_jump_s
+        )
+    );
+    assert_eq!(a.search_cooldown_s, ctx.dt);
+    stack.tick(&ctx, &mut a);
+    assert!(matches!(a.decision.search, SearchOutcome::Candidate(_)));
+    assert!(a.search_cooldown_s > ctx.dt);
+}
+
+#[test]
+fn chooser_force_interrupts_run_on_the_next_steady_display_tick() {
+    use crate::PoseSearchInterruptMode::*;
+    let bank = bank_with_throttled_chooser();
+    for mode in [ForceInterrupt, ForceInterruptAndInvalidateContinuingPose] {
+        with_warm_pose(&bank, |pool, job| {
+            let before = job.instance.last_update.revision;
+            assert!(job.instance.search_cooldown_s > job.ctx.dt);
+            job.instance.set_pose_search_interrupt_mode(mode);
+            evaluate_pose_jobs(pool, std::slice::from_mut(job));
+            assert!(job.instance.last_update.revision > before, "{mode:?}");
+            assert!(matches!(
+                job.instance.decision.search,
+                SearchOutcome::Candidate(_)
+            ));
+            assert_eq!(job.instance.interrupt_mode, InterruptOnDatabaseChange);
+        });
+    }
+}
+
+#[test]
+fn chooser_database_cuts_publish_the_new_pose_between_display_deadlines() {
+    let bank = bank_with_throttled_chooser();
+    let run = bank.database_set(&["run"]).unwrap();
+    for manual in [false, true] {
+        with_warm_pose(&bank, |pool, job| {
+            let before = job.instance.last_evaluation.revision;
+            assert_eq!(
+                bank.database_name(job.instance.decision.database.unwrap()),
+                Some("walk")
+            );
+            job.instance.desired_clip_range = None;
+            if manual {
+                bank.set_databases(job.instance, Some(&run)).unwrap();
+            } else {
+                job.instance.add_gameplay_tag("State.Sneak");
+            }
+            let evaluated = evaluate_pose_jobs(pool, std::slice::from_mut(job));
+            assert_eq!(
+                job.instance.decision.reason,
+                crate::SelectionReason::DatabaseChange
+            );
+            assert_eq!(job.instance.decision.database, Some(run.ids()[0]));
+            assert_eq!(evaluated, 1, "manual={manual}");
+            assert!(job.instance.last_evaluation.revision > before);
+            assert_eq!(
+                job.instance.last_evaluation.revision,
+                job.instance.last_update.revision
+            );
+        });
+    }
+}
+
+#[test]
+fn chooser_releasing_an_equivalent_override_keeps_the_search_deadline() {
+    let bank = bank_with_throttled_chooser();
+    let ctx = context(&bank);
+    let stack = TraitStack::default();
+    let mut a = actor(&bank, 17);
+    stack.tick(&ctx, &mut a);
+    let walk = bank.database_set(&["walk"]).unwrap();
+    for selection in [Some(&walk), None] {
+        let cooldown = a.search_cooldown_s;
+        bank.set_databases(&mut a, selection).unwrap();
+        stack.tick(&ctx, &mut a);
+        assert_eq!(a.decision.database, Some(walk.ids()[0]));
+        assert_eq!(a.decision.search, SearchOutcome::Skipped, "{selection:?}");
+        assert_eq!(a.search_cooldown_s, cooldown - ctx.dt);
+    }
+}
+
+#[test]
+fn chooser_overlapping_sets_preserve_valid_continuing_bias_unless_explicitly_invalidated() {
+    use crate::PoseSearchInterruptMode::*;
+    let bank = bank_with_throttled_chooser();
+    let both = bank.database_set(&["walk", "run"]).unwrap();
+    let mut ctx = context(&bank);
+    ctx.trajectory = prediction(Vec3::Z * 1.6);
+    let stack = TraitStack::default();
+    let mut start = actor(&bank, 18);
+    start.desired_clip_range = None;
+    stack.tick(&ctx, &mut start);
+    for mode in [
+        InterruptOnDatabaseChange,
+        InterruptOnDatabaseChangeAndInvalidateContinuingPose,
+    ] {
+        let mut a = start.clone();
+        a.set_pose_search_interrupt_mode(mode);
+        bank.set_databases(&mut a, Some(&both)).unwrap();
+        stack.tick(&ctx, &mut a);
+        let SearchOutcome::Candidate(hit) = a.decision.search else {
+            panic!("no search for {mode:?}")
+        };
+        assert_eq!(hit.database, start.decision.database);
+        assert_eq!(
+            hit.adjustment < 0.,
+            mode == InterruptOnDatabaseChange,
+            "{mode:?}"
+        );
+    }
+}

@@ -2,6 +2,9 @@
 //! for selecting PoseSearch databases, animation clips, or sub-graphs prior to Motion Matching
 //! based on `GameplayTag` hierarchy, speed range, movement-angle sector, and typed attributes.
 
+mod actor;
+pub(crate) use actor::ActorFilter;
+
 use crate::{DatabaseSet, UafInstance};
 use engine_core::{GameplayTag, GameplayTagContainer, GameplayTagRegistry};
 
@@ -128,8 +131,8 @@ impl<'a> ChooserEvalContext<'a> {
 
 /// One candidate row inside a [`ChooserTable`].
 #[derive(Clone, Debug)]
-pub struct ChooserRow<T> {
-    pub columns: Vec<ChooserColumn>,
+pub struct ChooserRow<T, C = ChooserColumn> {
+    pub columns: Vec<C>,
     pub priority: i32,
     pub weight: f32,
     pub output: T,
@@ -164,12 +167,12 @@ impl<T> ChooserRow<T> {
 /// Declarative multi-column decision table selecting ranked or winning candidates `T`
 /// (e.g. `DatabaseId`, `DatabaseSet`, clip names, or subgraph handles).
 #[derive(Clone, Debug)]
-pub struct ChooserTable<T> {
-    rows: Vec<ChooserRow<T>>,
+pub struct ChooserTable<T, C = ChooserColumn> {
+    rows: Vec<ChooserRow<T, C>>,
     fallback: Option<T>,
 }
 
-impl<T> Default for ChooserTable<T> {
+impl<T, C> Default for ChooserTable<T, C> {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
@@ -178,37 +181,43 @@ impl<T> Default for ChooserTable<T> {
     }
 }
 
-impl<T> ChooserTable<T> {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+impl<T, C> ChooserTable<T, C> {
     pub fn with_fallback(mut self, fallback: T) -> Self {
         self.fallback = Some(fallback);
         self
     }
 
-    pub fn add_row(&mut self, row: ChooserRow<T>) -> &mut Self {
+    pub fn add_row(&mut self, row: ChooserRow<T, C>) -> &mut Self {
         self.rows.push(row);
         self
     }
 
-    pub fn rows(&self) -> &[ChooserRow<T>] {
+    pub fn rows(&self) -> &[ChooserRow<T, C>] {
         &self.rows
+    }
+
+    /// Borrow inputs in their native layout without materializing ranked
+    /// candidates or per-actor columns.
+    pub(crate) fn first_matching(&self, mut matches: impl FnMut(&C) -> bool) -> Option<&T> {
+        let mut best: Option<(i32, &T)> = None;
+        for row in &self.rows {
+            if best.is_none_or(|(p, _)| row.priority > p) && row.columns.iter().all(&mut matches) {
+                best = Some((row.priority, &row.output));
+            }
+        }
+        best.map(|(_, out)| out).or(self.fallback.as_ref())
+    }
+}
+
+impl<T> ChooserTable<T> {
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Return the highest-priority (breaking ties by author order) matching candidate,
     /// or the configured fallback if no row passes all its columns.
     pub fn evaluate_first(&self, ctx: &ChooserEvalContext<'_>) -> Option<&T> {
-        let mut best: Option<(i32, &T)> = None;
-        for row in &self.rows {
-            if best.is_none_or(|(p, _)| row.priority > p)
-                && row.columns.iter().all(|c| c.matches(ctx))
-            {
-                best = Some((row.priority, &row.output));
-            }
-        }
-        best.map(|(_, out)| out).or(self.fallback.as_ref())
+        self.first_matching(|column| column.matches(ctx))
     }
 
     /// Return all matching candidates sorted descending by `(priority, weight)` with author-order tie break.
@@ -238,8 +247,9 @@ impl<T> ChooserTable<T> {
 }
 
 impl ChooserTable<DatabaseSet> {
-    /// Evaluate the table and apply the winning `DatabaseSet` directly onto `inst` via `bank`
-    /// prior to PoseSearch execution. Returns `Ok(true)` if a candidate (or fallback) was applied.
+    /// Apply a one-shot manual override, including an explicit fallback.
+    /// A miss returns `Ok(false)` and leaves any manual override unchanged.
+    /// Use `MotionBank::set_databases(inst, None)` to resume automatic selection.
     pub fn apply_databases(
         &self,
         ctx: &ChooserEvalContext<'_>,

@@ -35,6 +35,12 @@
 
 [动作库加载](../../crates/engine-uaf/src/motion_bank.rs)区分项目和独立工具。项目使用 `load_from_assets` 或带注册表的变体。库目录、导入子库和各文件以项目资产根为界，禁止绝对路径、父目录跳转和指向根外的链接。[读取器](../../crates/engine-uaf/src/motion_bank/files.rs)记录主库、子库片段、骨架映射、搜索数据、动作配置、图和轨道中实际消费的相对路径。缺省图仍可使用。工具通过 `load_from_dir` 加载的外部子库没有项目来源，无法直接导出。
 
+### 动作库筛选
+
+`pose-search.json` 可声明 `database_chooser`，例如 `{"rows":[{"filters":[{"kind":"speed_range","min":3,"max":5}],"databases":["run"]}],"fallback":["walk"]}`。库名必须已注册。行内的速度、方向 `angle_sector` 和标签 `gameplay_tag` 条件须同时满足。优先级 `priority` 高的行先命中，同级按声明顺序。未命中且没有 `fallback` 时搜索全部库。未启用姿态搜索的项目继续走原有片段选择。
+
+`set_databases(Some(...))` 优先，传 `None` 恢复自动选择。换库在降频帧也能打破搜索冷却。重载后旧代次的选择失效，手动选择需重新解析库名。见[筛选器](../../crates/engine-uaf/src/motion_bank/pose_search/chooser.rs)与[跨帧回归](../../crates/engine-uaf/src/program/tests/search.rs)。
+
 ### 姿态搜索的骨骼位置
 
 [骨骼位置通道](../../crates/engine-uaf/src/motion_bank/pose_search/features/position.rs)在建库与查询时共用源骨架前向运动学。`bank.json` 可按 `bones` 顺序提供 `bone_parents`（根为 `null`，父索引小于子索引）与 `bind_translations`（逐骨局部绑定平移，米）。旧库未指定父表时沿用语义骨链推断。

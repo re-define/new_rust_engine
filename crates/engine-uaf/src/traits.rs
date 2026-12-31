@@ -116,7 +116,9 @@ pub struct UafInstance {
     pub upper_body_overlay: bool,
     pub mirrored: bool,
     pub phase_offset: f32,
+    /// Explicit override and automatic selections have different release rules.
     pub(crate) databases: Option<crate::DatabaseSet>,
+    pub(crate) chooser_databases: Option<crate::DatabaseSet>,
     pub(crate) databases_changed: bool,
     pub(crate) initialized: bool,
     /// UE6 `EPoseSearchInterruptMode` governing database changes & forced searches.
@@ -188,6 +190,7 @@ impl UafInstance {
             mirrored: false,
             phase_offset,
             databases: None,
+            chooser_databases: None,
             databases_changed: false,
             initialized: false,
             interrupt_mode: crate::PoseSearchInterruptMode::InterruptOnDatabaseChange,
