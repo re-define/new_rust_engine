@@ -56,7 +56,7 @@ struct ReflSurface {
 bool loadReflSurface(GpuCamera cam, uint2 pixel, out ReflSurface s) {
     s = (ReflSurface)0;
     float4 rawN = gTextures[reflNormal()].Load(int3(pixel, 0));
-    if (rawN.w < -0.5 || rawN.w > 0.005) return false;
+    if (!hasGbufNormal(rawN) || rawN.w > 0.005) return false;
     s.rough = clamp(rawN.z, 0.08, 0.99);
     float4 coatParam = float4(0.0);
     bool hasCoatParam = false;
@@ -225,26 +225,26 @@ float3 traceSsr(float4 origin, float4 step, float rough, float2 size, float jitt
             reflDepthAt(uv2),
             reflDepthAt(uv3)
         );
-        uint batchEnd = min(4u, count - base + 1u);
-        if (batchEnd == 4u && all(surf4 <= z4)) {
-            previous = s4.w;
-            inFront = true;
-            continue;
-        }
-        if (!inFront && all(surf4 > z4)) continue;
+        // In reverse-Z a crossing is a front sample followed by a behind sample.
+        // Carry the last sample across batches. The short tail repeats its last
+        // index, so it cannot introduce any extra crossings.
+        bool4 front = surf4 <= z4;
+        uint mask = uint(front.x) | (uint(front.y) << 1) | (uint(front.z) << 2) | (uint(front.w) << 3);
+        uint crossings = ((mask << 1) | uint(inFront)) & ~mask & 15u;
+        float4 lower = float4(previous, s4.xyz);
+        previous = s4.w;
+        inFront = front.w;
         [loop]
-        for (uint k = 0u; k < batchEnd; ++k) {
-            float s = (k == 0u) ? s4.x : ((k == 1u) ? s4.y : ((k == 2u) ? s4.z : s4.w));
-            float z = (k == 0u) ? z4.x : ((k == 1u) ? z4.y : ((k == 2u) ? z4.z : z4.w));
-            float surface = (k == 0u) ? surf4.x : ((k == 1u) ? surf4.y : ((k == 2u) ? surf4.z : surf4.w));
-            if (surface <= z) {
-                previous = s;
-                inFront = true;
-                continue;
-            }
-            if (!inFront) continue;
-            float low = previous, high = s;
-            float hitDepth = surface;
+        while (crossings != 0u) {
+            uint k = firstbitlow(crossings);
+            crossings &= crossings - 1u;
+            // Static swizzles keep the three values in registers on Slang's SPIR-V path.
+            float3 bracket = k == 0u ? float3(lower.x, s4.x, surf4.x) :
+                             k == 1u ? float3(lower.y, s4.y, surf4.y) :
+                             k == 2u ? float3(lower.z, s4.z, surf4.z) :
+                                       float3(lower.w, s4.w, surf4.w);
+            float low = bracket.x, high = bracket.y;
+            float hitDepth = bracket.z;
             [unroll]
             for (uint j = 0; j < 5; ++j) {
                 float mid = (low + high) * 0.5;
@@ -255,7 +255,6 @@ float3 traceSsr(float4 origin, float4 step, float rough, float2 size, float jitt
             }
             float3 hit = p + ray * high;
             float relativeError = (hitDepth - hit.z) / max(hitDepth, 1e-7);
-            inFront = false;
             if (relativeError > thickness || high * pixels < 1.8) continue;
             float2 border = min(hit.xy, 1.0 - hit.xy);
             float fade = smoothstep(0.002, 0.072, min(border.x, border.y));

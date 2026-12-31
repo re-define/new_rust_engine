@@ -18,7 +18,7 @@
 
 1. **`TemporalShadow`（`add_shadow_filter`）**　针对太阳圆盘软阴影的 `10×10` LDS 分块邻域统计、平面相容度与深度门控重投影及方差扩张十字邻域历史钳制（含二阶矩 `m2` 重同步与裁剪帧龄封顶）。
 2. **`RelaxAtrous`（`add_diffuse_filter`）**　对低频 `IndirectDiffuse` 执行 `12×12` LDS 预载的边缘保持 3×3 步长-2 À-Trous 小波滤波（自发光/金属表面早退，保持 `DirectLighting` 与 `SkySpecular` 原始锐度），随后调制反照率合成初始 HDR 场景颜色。
-3. **`TemporalReflections`（`add_reflection_filter`）**　结合粗糙度锥空间预聚合、`motion.z > 0` 与当前 `vis64` 深度验证及**镜面虚像点（Virtual-Point）视差重投影**的时间高光滤波器，并将反射消失的单帧响应标记写入反射历史元数据，交由下游反射合成。
+3. **`TemporalReflections`（`add_reflection_filter`）**　以 `8×8` 输出块共享 `10×10` 的射线结果、深度、运动标签与法线。屏幕外的边界保持未命中，所有线程先同步再退出。结合粗糙度锥空间预聚合、`motion.z > 0` 与当前 `vis64` 深度验证及**镜面虚像点（Virtual-Point）视差重投影**的时间高光滤波器，并将反射消失的单帧响应标记写入反射历史元数据，交由下游反射合成。
 
 ### 跨帧状态契约
 
@@ -37,7 +37,7 @@ $$r = 0.025 + 0.11\sqrt{\max(0,\ m_2 - \mu^2)}$$
 将历史阴影钳制在 $[s_{\min} - r,\ s_{\max} + r]$ 内并同步钳制二阶矩 `m2` 防止历史方差漂移，裁剪触发时封顶有效帧龄；高速屏幕运动（$> 2\text{ px}$）上限收紧至 `4` 帧，静止放宽至 `10` 帧。
 
 #### 深度归一化平面核与 `12×12` SoA LDS 漫反射 À-Trous 滤波（`shaders/denoise/denoise_atrous.slang`）
-工作组采用无填充 `12×12` SoA LDS 瓦片（5,760 B）共享步长-2 邻域采样，各线程自持中心像素寄存器以消除屏障后对 `vis64`、`GBuf_Normal`、`GBuf_Albedo` 与 `in_indirect` 的二次读取，对 `SHADING_EMITTER` 与纯金属早退，中心抽头赋权 `0.25` 并拒绝跨表面类型邻域；标准不透明表面的联合边缘停止权重结合视图空间**深度归一化切平面距离**与**相对深度差**
+步长为 2，同一像素只需要同奇偶性的行。成对的工作组分别负责 16 行中的奇数和偶数行，横向线程保持连续，每组边缘预取由 80 个点降至 56 个点。末尾不足一对的工作组按连续行处理，保留两侧各两行边界。工作组采用无填充 `12×12` SoA LDS 瓦片（5,760 B）共享步长-2 邻域采样，各线程自持中心像素寄存器以消除屏障后对 `vis64`、`GBuf_Normal`、`GBuf_Albedo` 与 `in_indirect` 的二次读取，对 `SHADING_EMITTER` 与纯金属早退，中心抽头赋权 `0.25` 并拒绝跨表面类型邻域；标准不透明表面的联合边缘停止权重结合视图空间**深度归一化切平面距离**与**相对深度差**
 $$w = k_{\Delta x}k_{\Delta y}\,\operatorname{saturate}(\mathbf N_0\cdot\mathbf N_q)^{16}\,2^{-10000(\mathbf N_{0,v}\cdot\Delta\mathbf P/d_0)^2-120(|\Delta z|/d_0)^2}$$
 `SHADING_FOLIAGE` 分支改用 $0.25+0.75|\mathbf N_0\cdot\mathbf N_q|$ 与 $\exp[-2.5(\|\Delta\mathbf P\|/\max(0.12d_0,0.25))^2]$。
 

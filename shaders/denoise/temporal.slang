@@ -25,22 +25,6 @@ bool receiverShadow(uint2 px, float depth, out Receiver s) {
     s.motion = gTextures[pc.motion].Load(int3(px, 0));
     return s.motion.w > 0;
 }
-bool receiver(GpuCamera cam, uint2 px, out Receiver s) {
-    s = (Receiver)0;
-    uint64_t v64 = ((uint64_t*)pc.vis)[px.y * cam.screen_and_counts.x + px.x];
-    if (v64 == 0ull) return false;
-    float rough, a;
-    bool sggx;
-    if (!unpackGbufNormal(gTextures[pc.normal].Load(int3(px, 0)), s.n, rough, sggx, a)) return false;
-    float rev_z = asfloat(uint(v64 >> 32ull));
-    s.depth = cam.cull_limits.w / max(rev_z, 1e-7);
-    float2 uv = (float2(px) + 0.5) / float2(cam.screen_and_counts.xy);
-    float2 ndc = uv * 2.0 - 1.0;
-    float3 view_pos = float3((ndc + cam.jitter_and_flags.xy) * (s.depth / float2(cam.proj[0][0], cam.proj[1][1])), -s.depth);
-    s.p = mul(transpose((float3x3)cam.view), view_pos);
-    s.motion = gTextures[pc.motion].Load(int3(px, 0));
-    return s.motion.w > 0;
-}
 uint2 guide(Receiver s,uint age) {
     return uint2(packGuide(s.depth,s.motion.w,age),historyNormal(s.n,s.lighting));
 }

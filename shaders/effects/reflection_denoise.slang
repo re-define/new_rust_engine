@@ -4,10 +4,46 @@ float hitRange(uint data){return float(data&8191u)/64.0;}
 uint hitKind(uint data){return (data>>24)&3u;}
 float hitRoughness(uint data){return float(data>>26)/63.0;}
 
+// The 8x8 interior keeps each center in registers. The one-pixel border
+// contributes neighbors only. Out-of-view and invisible taps stay misses;
+// clamping to the edge would duplicate radiance at display boundaries.
+groupshared uint2 sTrace[100];
+groupshared float2 sDepthTag[100];
+groupshared float3 sNormal[100];
+
+bool stageReflectionTap(GpuCamera cam,uint2 px,uint k,out uint2 trace,out Receiver s) {
+    trace=0;
+    s=(Receiver)0;
+    sTrace[k]=0;
+    if(any(px>=cam.screen_and_counts.xy))return false;
+    uint i=indexOf(cam,px);
+    trace=((uint2*)pc.source)[i];
+    if(trace.y==0)return false;
+    uint64_t v64=((uint64_t*)pc.vis)[i];
+    if(v64==0ull)return false;
+    float4 normal=gTextures[pc.normal].Load(int3(px,0));
+    s.motion=gTextures[pc.motion].Load(int3(px,0));
+    s.depth=cam.cull_limits.w/max(asfloat(uint(v64>>32ull)),1e-7);
+    // Only the center applies the invalid-normal sentinel. As in the original
+    // gather, each neighbor is tested by depth, motion tag and oct normal.
+    s.n=octDecode(normal.xy);
+    sTrace[k]=trace;
+    sDepthTag[k]=float2(s.depth,s.motion.w);
+    sNormal[k]=s.n;
+    return hasGbufNormal(normal) && s.motion.w>0;
+}
+
+float3 receiverPosition(GpuCamera cam, uint2 px, float depth) {
+    float2 uv = (float2(px) + 0.5) / float2(cam.screen_and_counts.xy);
+    float2 ndc = uv * 2.0 - 1.0;
+    float3 view_pos = float3((ndc + cam.jitter_and_flags.xy) * (depth / float2(cam.proj[0][0], cam.proj[1][1])), -depth);
+    return mul(transpose((float3x3)cam.view), view_pos);
+}
+
 struct ReconstructedReflection {
     float3 radiance,lo,hi;
 };
-ReconstructedReflection reconstructSpecular(GpuCamera cam,Receiver s,uint2 px,uint2 trace) {
+ReconstructedReflection reconstructSpecular(GpuCamera cam,Receiver s,uint centerIdx,uint2 trace) {
     float3 center=unpackRadiance(trace.x);
     ReconstructedReflection result={center,center,center};
     float rough=hitRoughness(trace.y);
@@ -19,25 +55,18 @@ ReconstructedReflection reconstructSpecular(GpuCamera cam,Receiver s,uint2 px,ui
     float invRangeTol=rcp(0.06+0.15*t);
     float depthTol=max(0.04,0.035*s.depth);
     float invAngDenom=rcp(max(0.0004,2.0*alpha*alpha));
-    int2 maxPx=int2(cam.screen_and_counts.xy);
     float wsum=1;
     [loop]for(int k=0;k<9;k++){
         if(k==4)continue;
         int2 offset=int2(k%3-1,k/3-1);
-        int2 q=int2(px)+offset;
-        if(any(q<0) || any(q>=maxPx))continue;
-        uint qIdx=indexOf(cam,uint2(q));
-        uint2 other=((uint2*)pc.source)[qIdx];
+        uint tap=uint(int(centerIdx)+offset.y*10+offset.x);
+        uint2 other=sTrace[tap];
         if(hitKind(other.y)==0 || abs(hitRoughness(other.y)-rough)>0.05)continue;
         float agreement=abs(hitRange(other.y)-t)*invRangeTol;
         if(spatial<=0.0 && agreement>=1.0)continue;
-        uint64_t vq=((uint64_t*)pc.vis)[qIdx];
-        if(vq==0ull)continue;
-        float q_depth=cam.cull_limits.w/max(asfloat(uint(vq>>32ull)),1e-7);
-        if(abs(q_depth-s.depth)>depthTol)continue;
-        float4 motion=gTextures[pc.motion].Load(int3(q,0));
-        if(motion.w!=s.motion.w)continue;
-        float3 n=octDecode(gTextures[pc.normal].Load(int3(q,0)).xy);
+        float2 depthTag=sDepthTag[tap];
+        if(abs(depthTag.x-s.depth)>depthTol || depthTag.y!=s.motion.w)continue;
+        float3 n=sNormal[tap];
         float angle2=dot(n-s.n,n-s.n);
         float angular=saturate(1.0-angle2*invAngDenom);
         if(angular<=0.0)continue;
@@ -134,16 +163,27 @@ bool mirrorHistory(GpuCamera cam,uint2 px,Receiver s,uint data,bool prevValid,ou
 
 [shader("compute")]
 [numthreads(8,8,1)]
-void cs_specular(uint3 id:SV_DispatchThreadID){
+void cs_specular(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 px=id.xy;
+    uint centerIdx=(local.y+1u)*10u+local.x+1u;
+    uint2 trace;
+    Receiver s;
+    bool valid=stageReflectionTap(cam,px,centerIdx,trace,s);
+    if(lane<36u) {
+        // Top and bottom rows, then both sides of the eight interior rows.
+        uint k=lane<20u ? (lane<10u ? lane : lane+80u)
+                         : (lane-20u)/2u*10u+10u+(lane&1u)*9u;
+        int2 q=int2(px-local.xy)+int2(k%10u,k/10u)-1;
+        uint2 unused;
+        Receiver border;
+        stageReflectionTap(cam,uint2(q),k,unused,border);
+    }
+    GroupMemoryBarrierWithGroupSync();
     if(any(px>=cam.screen_and_counts.xy))return;
     uint i=indexOf(cam,px);
     if(i==0)stampPixels(cam,pc.current,specularMode());
-    uint2* source=(uint2*)pc.source;
-    uint2 trace=source[i];
     bool prevValid=validPixels(cam,pc.previous,specularMode());
-    Receiver s;
     if(trace.y==0) {
         // A reflected sign can leave a stationary floor in one frame.
         // Preserve a one-frame reactive bit, never the old reflected color.
@@ -161,12 +201,13 @@ void cs_specular(uint3 id:SV_DispatchThreadID){
         ((uint4*)pc.current)[i]=uint4(0,disappeared,0,0);
         return;
     }
-    if(!receiver(cam,px,s)){
+    if(!valid){
         ((uint4*)pc.current)[i]=0;
         return;
     }
+    s.p=receiverPosition(cam,px,s.depth);
     s.lighting=historyLighting(cam,s.p);
-    ReconstructedReflection neighbors=reconstructSpecular(cam,s,px,trace);
+    ReconstructedReflection neighbors=reconstructSpecular(cam,s,centerIdx,trace);
     float3 value=neighbors.radiance;
     uint age=1;
     MirrorSample old;

@@ -158,6 +158,9 @@ float4 packGbufNormal(float3 wn, float roughness, bool is_voxel_brick, float vox
     return float4(octEncode(wn), clamp(roughness, 0.08, 0.99), w_tag);
 }
 
+// Negative half sentinel marks a pixel without a material surface.
+bool hasGbufNormal(float4 raw) { return !(raw.w < -0.5); }
+
 bool unpackGbufNormal(
     float4 raw,
     out float3 out_n,
@@ -165,7 +168,7 @@ bool unpackGbufNormal(
     out bool out_is_sggx,
     out float out_ndf_alpha
 ) {
-    if (raw.w < -0.5) {
+    if (!hasGbufNormal(raw)) {
         out_n = float3(0.0, 1.0, 0.0);
         out_rough = 1.0;
         out_is_sggx = false;

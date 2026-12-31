@@ -52,6 +52,8 @@ $$T = 1 - \frac{1}{2}(r_s^2 + r_p^2), \qquad \mathbf{A}(d) = \exp\!\big(-\min(80
 $$\mathbf{v}_{\text{curl}} = \left(\frac{\partial \psi_3}{\partial y} - \frac{\partial \psi_2}{\partial z},\ \frac{\partial \psi_1}{\partial z} - \frac{\partial \psi_3}{\partial x},\ \frac{\partial \psi_2}{\partial x} - \frac{\partial \psi_1}{\partial y}\right)$$
 所得速度场恒满足 $\nabla \cdot \mathbf{v}_{\text{curl}} = 0$，保证不可压缩涡旋运动且不聚团塌缩。
 
+屏幕反射每批比较四个反向深度值，用掩码从近到远枚举由前转后的区间。批次之间保留前一个样本，尾批复用最后一个合法采样点，细化轮数、厚度、边缘规则与硬件补查条件保持不变。
+
 ## 修改与扩展
 
 排查新材质时分别跟踪像素分类、追踪命中、颜色获取、BRDF 与历史过滤。改着色器参数必须同时检查 Rust 绑定顺序、图访问和所有特化变体，覆盖纯屏幕空间与硬件路径。
