@@ -42,10 +42,42 @@ fn debug_repeat_and_system_key_release_preserve_console_shortcuts() {
 }
 
 #[test]
+fn game_layout_keeps_debug_shortcuts_out_of_the_action_queue() {
+    let mut inbox = Inbox::new(crate::ButtonLayout::Game);
+    inbox.set_enabled(true);
+    assert!(key(&mut inbox, WM_KEYDOWN, VK_W, 0));
+    for vk in [VK_1, VK_NUMPAD2, VK_V]
+        .into_iter()
+        .cycle()
+        .take(crate::state::CAPACITY)
+    {
+        key(&mut inbox, WM_KEYDOWN, vk, 0);
+        key(&mut inbox, WM_KEYUP, vk, 0);
+    }
+    assert!(key(&mut inbox, WM_KEYUP, VK_W, 0));
+    let mut events = Vec::new();
+    inbox.take(&mut events);
+    assert_eq!(
+        events,
+        [
+            InputEvent::KeyState {
+                code: KEY_W,
+                pressed: true
+            },
+            InputEvent::KeyState {
+                code: KEY_W,
+                pressed: false
+            }
+        ]
+    );
+}
+
+#[test]
 fn captured_coordinates_remain_signed_and_scale_with_dpi() {
     let lp = (-20_i16 as u16 as isize) | (60 << 16);
     for mask in [MK_LBUTTON, MK_RBUTTON, MK_MBUTTON] {
         let mut drag = Drag {
+            generation: 0,
             mask,
             x: 20,
             y: 50,
@@ -164,7 +196,36 @@ fn owned_and_standalone_windows_release_hooks_and_route_keyboard_and_mouse() -> 
     assert_eq!(events, [InputEvent::Reset]);
     events.clear();
     console.store(false, Ordering::Release);
-    assert!(receiver.shared.update(Some(true)).inbox.enabled);
+    let generation = {
+        let state = receiver.shared.update(Some(true));
+        assert!(state.inbox.enabled);
+        state.inbox.generation
+    };
+    // Seed a drag on the UI thread without taking physical pointer capture.
+    // Hold the button across the two game-thread scene reload boundaries.
+    WINDOWS.with(|registry| {
+        registry.borrow()[&popup].drag.set(Some(Drag {
+            generation,
+            mask: MK_LBUTTON,
+            x: 4,
+            y: 2,
+            units: 1.,
+        }));
+    });
+    unsafe {
+        SendMessageW(popup, WM_MOUSEMOVE, MK_LBUTTON as usize, 6 | (6 << 16));
+    }
+    receiver.shared.update(None).inbox.take(&mut events);
+    assert_eq!(events, [InputEvent::MouseDelta { dx: 2., dy: 4. }]);
+    events.clear();
+    receiver.reset()?;
+    receiver.reset()?;
+    unsafe {
+        SendMessageW(popup, WM_MOUSEMOVE, MK_LBUTTON as usize, 20 | (10 << 16));
+    }
+    receiver.shared.update(None).inbox.take(&mut events);
+    assert_eq!(events, [InputEvent::Reset]);
+    events.clear();
     unsafe {
         SendMessageW(owner, WM_KEYDOWN, VK_W as usize, 0);
         SendMessageW(owner, WM_KILLFOCUS, 0, 0);

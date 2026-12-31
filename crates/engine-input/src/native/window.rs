@@ -151,15 +151,18 @@ impl Binding {
         self.set_focus(false);
     }
 
-    fn set_focus(&self, focused: bool) -> bool {
-        let enabled = self.shared.update(Some(focused)).inbox.enabled;
-        if !enabled {
+    fn set_focus(&self, focused: bool) -> Option<u64> {
+        let generation = {
+            let state = self.shared.update(Some(focused));
+            state.inbox.enabled.then_some(state.inbox.generation)
+        };
+        if generation.is_none() {
             self.cancel_drag();
         }
-        enabled
+        generation
     }
 
-    fn refresh(&self) -> bool {
+    fn refresh(&self) -> Option<u64> {
         // SAFETY: focus is queried on the owning UI thread. The owner is also the viewport for standalone games.
         let focused = !self.detached.get()
             && unsafe {
@@ -195,15 +198,16 @@ impl Binding {
             return;
         }
         self.shared.console_focus.store(false, Ordering::Release);
-        if !self.refresh() {
+        let Some(generation) = self.refresh() else {
             return;
-        }
+        };
         // SAFETY: no locks are held across capture, which can dispatch nested messages.
         unsafe {
             SetCapture(self.popup);
             if !self.detached.get() && GetCapture() == self.popup {
                 let dpi = GetDpiForWindow(self.popup);
                 self.drag.set(Some(Drag {
+                    generation,
                     mask: button,
                     x: pos.x,
                     y: pos.y,
@@ -218,7 +222,10 @@ impl Binding {
             return;
         };
         let mut session = self.shared.update(None);
-        if mask & drag.mask == 0 || !session.inbox.enabled {
+        if mask & drag.mask == 0
+            || !session.inbox.enabled
+            || drag.generation != session.inbox.generation
+        {
             drop(session);
             self.cancel_drag();
             return;
@@ -309,7 +316,8 @@ fn key(inbox: &mut Inbox, msg: u32, vk: u16, lp: isize) -> bool {
         VK_P => (KEY_PAUSE, 1),
         VK_N => (KEY_STEP, 1),
         VK_R => (KEY_R, 1),
-        VK_0..=VK_8 | VK_NUMPAD0..=VK_NUMPAD8 | VK_V => {
+        // Keep unbound Studio shortcuts out of the game's bounded action queue.
+        VK_0..=VK_8 | VK_NUMPAD0..=VK_NUMPAD8 | VK_V if inbox.viewport_shortcuts() => {
             if pressed && !repeat {
                 let view = match vk {
                     VK_V => u8::MAX,
@@ -352,6 +360,7 @@ fn button_mask(msg: u32) -> u32 {
 
 #[derive(Clone, Copy)]
 struct Drag {
+    generation: u64,
     mask: u32,
     x: i32,
     y: i32,

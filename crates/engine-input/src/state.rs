@@ -6,6 +6,9 @@ pub(crate) const CAPACITY: usize = 128;
 
 pub(crate) struct Inbox {
     pub enabled: bool,
+    // The UI owns pointer capture. A game-thread reset invalidates its drag
+    // even when input has been re-enabled by the time the UI next sees motion.
+    pub generation: u64,
     layout: ButtonLayout,
     // A logical key can have more than one physical source (W and Up, for example).
     sources: [u8; u32::BITS as usize],
@@ -17,6 +20,7 @@ impl Inbox {
         Self {
             layout,
             enabled: false,
+            generation: 0,
             sources: [0; u32::BITS as usize],
             events: Vec::with_capacity(CAPACITY),
         }
@@ -24,11 +28,16 @@ impl Inbox {
 
     pub fn set_enabled(&mut self, enabled: bool) {
         if self.enabled && !enabled {
+            self.generation = self.generation.wrapping_add(1);
             self.sources.fill(0);
             self.events.clear();
             self.events.push(InputEvent::Reset);
         }
         self.enabled = enabled;
+    }
+
+    pub fn viewport_shortcuts(&self) -> bool {
+        self.layout == ButtonLayout::Viewport
     }
 
     pub fn key(&mut self, code: u32, source: u8, pressed: bool) {
@@ -67,7 +76,7 @@ impl Inbox {
             self.events.push(InputEvent::Reset);
             // Project bindings can map any key to a one-shot action. A
             // synthetic press could restart a game, so wait for fresh input.
-            if self.layout == ButtonLayout::Viewport {
+            if self.viewport_shortcuts() {
                 for code in KEY_W..=KEY_CTRL {
                     if self.sources[code as usize] != 0 {
                         self.events.push(InputEvent::KeyState {

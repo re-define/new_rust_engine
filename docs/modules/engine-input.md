@@ -18,13 +18,14 @@
 2. 窗口创建线程把 `RawWindowHandle` 交给 [InputHost::attach](../../crates/engine-input/src/native/window.rs)。Studio 绑定拥有者和不主动激活的弹出视口，独立游戏在同一 HWND 上收键鼠，只安装一次钩子。跨线程、重复或部分安装失败会返回错误。
 3. 游戏线程每个交互帧调用 `InputReceiver::drain(dt, emit)`，时间单位为秒，暂停时也要调用。回调在锁外交付。Studio 把视口动作交给 `CameraController`，独立宿主交给 [GameInput](../../crates/engine-sim/src/game.rs)。`device_status` 提供上次的输入启用状态和 XInput 槽位，读取时不额外轮询。
 4. `InputReceiver::rumble(low, high, duration)` 对当前手柄输出低频与高频震动，强度各在 `0..=1`。控制台可用 `rumble` 命令试振。时长为零或两个强度均为零时立即停止。无可用设备或窗口不在前台时返回 `Ok(false)`。非法参数及设备异常通过 `Result` 返回。
-5. 重载场景前后调用 `InputReceiver::reset()` 清理旧输入并停止振动。重建期间收到的按键不带入新场景。控制台的 `rumble` 命令属于明确的输出请求，窗口在前台时可在控制台获焦期间执行。
+5. 重载场景前后调用 `InputReceiver::reset()` 清理旧输入并停止振动。重建期间收到的按键和已开始的拖拽均失效。控制台的 `rumble` 命令属于明确的输出请求，窗口在前台时可在控制台获焦期间执行。
 6. 任意一个窗口销毁时，`WM_NCDESTROY` 解绑两侧的子类过程并释放窗口持有的状态。接收端销毁时会停止仍在运行的震动。非 Windows 构建启用 `native` 时，`attach` 会明确报告无可用 Win32 后端，未挂接的接收端不会产生事件或震动。
 
 ### 事件与帧边界
 
-- `KeyState { code, pressed }` 表示逻辑键边缘。两种布局都合并键盘别名并忽略自动重复。`KEY_R` 使用槽位 27，旧键码不变。按键源表和合并掩码都容纳 32 个逻辑键。`ButtonLayout::Game` 保留手柄独立键码，按项目[动作表](../game-projects.md)合并。`ButtonLayout::Viewport` 把按键映射为工作台快捷键，F、Tab 与 Y 只在按下边缘产生 `ToggleTour`。`DebugView(0)` 和 `DebugView(1)` 均回到正常光照画面，2 到 8 对应内置视图 ID 1 到 7，255 表示通过注册表循环。
-- `MouseDelta` 和 `Pan` 采用逻辑像素。拖拽开始时按窗口 DPI 换算，移出视口后仍保留有符号坐标。滚轮一格为 1，支持不足一格的增量。焦点在 owner 时，滚轮只有在指针位于视口上方才交给视口。
+- `KeyState { code, pressed }` 表示逻辑键边缘。两种布局都合并键盘别名并忽略自动重复。`KEY_R` 使用槽位 27，旧键码不变。按键源表和合并掩码都容纳 32 个逻辑键。`ButtonLayout::Game` 保留手柄独立键码，按项目[动作表](../game-projects.md)合并。数字行、小键盘 0 到 8 和 V 按原窗口路径分发，不占用游戏输入队列。
+- `ButtonLayout::Viewport` 把按键映射为工作台快捷键，F、Tab 与 Y 只在按下边缘产生 `ToggleTour`。`DebugView(0)` 和 `DebugView(1)` 均回到正常光照画面，2 到 8 对应内置视图 ID 1 到 7，255 表示通过注册表循环。
+- `MouseDelta` 和 `Pan` 采用逻辑像素。拖拽开始时记录窗口 DPI 和输入代次，移出视口后仍保留有符号坐标。输入从启用转为禁用时递增代次。即使下一条移动消息到达前已恢复输入，窗口线程也会丢弃旧代次的位移，解锁后取消拖拽并释放自己持有的捕获。滚轮一格为 1，支持不足一格的增量。焦点在 owner 时，滚轮只有在指针位于视口上方才交给视口。
 - `Axes { movement, lift }` 是持续状态，`movement` 的两个分量依次为向右、向前，`lift` 向上为正。只在变化时发送，回中或断开时发送零值。`Reset` 使相机和场景立即清空按键与模拟轴。恢复焦点时仍按住的手柄按钮须释放后重新按下。
 - 窗口线程和游戏线程各持有一个容量为 128 的事件数组，交接时在短临界区交换两个 `Vec`。相邻同类拖拽或滚轮事件累加，保留不同操作之间的顺序。如果消费者长期停顿导致队列满，丢弃积压动作并发送 `Reset`，工作台重建移动键和修饰键，旧的暂停、单步或相机切换动作失效。游戏的任意键都可能绑定一次性动作，须重新按下后才会生效。
 - 每个视口通过 `SetWindowSubclass` 安装一份共享绑定。回调从线程局部表取出 `Rc` 后才调用原窗口过程或变更鼠标捕获，避免重入期间借用已释放的状态。双窗口时键盘消息来自 owner，鼠标拖拽来自 popup。单窗口时由同一窗口承担。反引号、Enter、Esc 等界面按键按原路径分发。
@@ -79,4 +80,4 @@
 | `src/unsupported.rs` | 非 Windows 原生接口的可用性报告 |
 | `src/tests.rs`、`src/native/window/tests.rs` | 输入状态与隐藏窗口集成测试 |
 
-`cargo test --locked -p engine-input --features native` 在 Windows 上运行双窗口和独立隐藏窗口的消息路由与销毁测试。手柄测试仅替代两个硬件驱动调用，覆盖槽位稀疏、断开、重连、截止归零和失焦停止；物理手柄输出需连接实体设备验证。
+`cargo test --locked -p engine-input --features native` 在 Windows 上运行双窗口和独立隐藏窗口的消息路由与销毁测试。重载回归在窗口线程设置拖拽起点，核对同一按住状态下重载前后的 `WM_MOUSEMOVE`，不抢占桌面鼠标。键盘映射测试在移动键按下和松开之间穿插 128 次调试快捷键，游戏队列应只保留这对移动边缘。手柄测试只替代两个硬件驱动调用，覆盖槽位稀疏、断开、重连、截止归零和失焦停止。物理手柄输出需连接实体设备验证。
