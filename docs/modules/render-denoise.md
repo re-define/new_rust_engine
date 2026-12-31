@@ -12,7 +12,7 @@
 
 ## 数据流与生命周期
 
-先按视口选择上一帧历史，再依据重投影、法线、深度和信号类别接受或拒绝样本。空间滤波后写回本帧结果。切镜、尺寸变化或关闭效果时不能沿用失效历史。
+[运行时注册顺序](../../crates/engine-runtime/src/render_systems.rs)决定三个节点的输入。主阴影先过滤再进入直接光照，漫反射滤波和合成产出 `ResolvedLighting`，反射滤波放在 `ReflectionTrace` 与 `ReflectionComposite` 之间。切镜、尺寸变化或关闭效果后要拒绝失效历史。
 
 ### 协作模块与运行条件
 
@@ -27,7 +27,9 @@
 - **源码分工**　`src/lib.rs`（`RelaxAtrous` 与 HDR 合成）、`src/temporal.rs`（`TemporalShadow` / `TemporalReflections` 共享时间历史驱动）、`src/pipelines.rs`（`DenoisePipelines` 懒加载）、`src/schedule.rs`（三项注册入口）、`build.rs`（3 个 Compute 目标）。
 - **Push Constants**　`DenoisePush`（56 B）、`temporal::Push`（72 B）。
 - **图资源与模式切换**　三个内核均声明 `View`、`Visibility` 与 `GBuffer`，`receiver_buffers` 在启用几何引导时登记当前帧相机与 `vis64` 的 `ComputeStorageRead`，法线由采样图提供。`DenoiseMode::Off` 与 `RayReconstruction` 关闭两个时间滤波节点，漫反射节点走直通合成并跳过法线、相机与可见性读取（Gi12 三级探针滤波仍正常运行）。`SuperResolution` 允许输入先经引擎内降噪。
-- **独立启停与历史状态**　`Temporal::Shadow` 额外要求有效主阴影光源，`Temporal::Reflection` 在反射启用时请求遮挡物修订号。关闭主阴影不影响反射滤波，切换重建提供方重新判定启停，且切换反射重采样不破坏直接光与 Gi12 历史复用。阴影与反射各自持有独立 `HistorySignal` 双缓冲（16 B/px + 16 B 帧尾），`PixelHistory::declare` 仅在可复用时声明上一帧读取并将当前写入标为跨帧输出。反射滤波消费 `SpecularSignal` 原始 8 B 样本、可选双帧光线路径与世界灯光网格，通过同一槽发布 `temporal = true` 的 16 B 样本并移除路径引用。
+- **独立启停**　`Temporal::Shadow` 额外要求有效主阴影光源。启用反射滤波时请求遮挡物修订号，[historyLighting](../../shaders/lighting/world_cache/world_lights.slang) 读取接收点所在网格的结构修订号。动态反射物还要通过命中端点和运动校验。关闭主阴影时仍可过滤反射。
+- **历史有效期**　阴影与反射各用一对视口私有的 `HistorySignal` 缓冲，每帧 16 B/px 加 16 B 帧尾。[视口历史](../../crates/engine-render-core/src/history.rs)先按投影、连续帧和光线配置判定复用。[PixelHistory](../../crates/engine-render-core/src/signals.rs) 仅在上一帧缓冲可用时登记读依赖，并将当前写入标为跨帧输出。[validPixels](../../shaders/sampling/validation.slang) 再核对帧号、抖动和模式。阴影模式为 `1`，反射无路径时为 `3`，有路径时为 `4`。切换反射重采样会拒绝不匹配的反射样本，直接光与 Gi12 的历史独立判定。
+- **同槽替换**　`Push::bind_reflection` 只接受 `temporal = false` 的 8 B 原始 `SpecularSignal`。重复送入已滤波样本在 Debug 和 Release 均返回错误。可选路径按上一帧、当前帧的顺序绑定，冷启动时上一帧地址为零，停用时两项均为零。滤波完成后同一槽改为 `temporal = true` 的 16 B 样本并移除路径引用。停用滤波时合成阶段直接消费原始样本。
 
 ### 计算方法与适用条件
 
@@ -52,7 +54,9 @@ $$\mathbf{P}_{\text{virt}} = \mathbf{H}_{\text{old}} - 2\mathbf{N}\Big((\mathbf{
 
 ## 验证与排障
 
-在仓库根目录运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。
+在仓库根目录运行 `cargo test -p render-denoise --lib --offline --locked`。CPU 回归覆盖重建模式与主阴影独立启停、反射路径的地址与读依赖，以及错误样本格式的拒绝。加 `--release` 可复查发布构建的输入校验。
+
+真机运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。重点看[离屏镜像和细杆抖动用例](../../crates/engine-gpu-tests/tests/gpu_suite/optics/reflections.rs)，检查移动反射物消失和重新进入时的首帧响应，以及启用 TAA 后细杆的亮度波动。
 
 分开观察静止无抖动、静止抖动和运动序列。若出现拖影，查看历史拒绝和运动向量。若细节变糊，对照原始信号与滤波结果，保持曝光固定。
 

@@ -2,7 +2,7 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DenoiseMode, FilteredShadow, GpuCommand, GpuSystemGraph, HistorySignal,
+    DenoiseMode, FilteredShadow, GpuCommand, GpuSystemGraph, HistorySignal, RdgBufferId,
     RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Access,
     RenderBlackboard, RenderConfig, RenderContext, RenderRequests, RenderSystem, SpecularSignal,
     SurfaceMode, buf,
@@ -27,6 +27,29 @@ engine_render_core::assert_push_abi!(Push =>
     crate::pipelines::shaders::TEMPORAL_SPECULAR_COMP_PUSH_BYTES,
 );
 
+impl Push {
+    fn bind_reflection(
+        &mut self,
+        signal: &SpecularSignal,
+        light_grid: RdgBufferId,
+        buffers: &mut Vec<(RdgBufferId, Buffer)>,
+    ) -> Result<()> {
+        // A replacement producer can publish a filtered signal in the same slot.
+        // cs_specular indexes the source as uint2, never as a uint4 history.
+        anyhow::ensure!(
+            !signal.temporal,
+            "TemporalReflections requires raw uint2 samples, received filtered SpecularSignal"
+        );
+        buffers.extend([
+            (light_grid, Buffer::ComputeStorageRead),
+            (signal.samples.id, Buffer::ComputeStorageRead),
+        ]);
+        self.source = signal.samples.address;
+        self.paths = signal.paths.map_or([0; 2], |pair| pair.read_pair(buffers));
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Temporal {
     Shadow,
@@ -47,7 +70,7 @@ impl Temporal {
 
 impl RenderSystem for Temporal {
     fn request_resources(&self, r: &mut RenderRequests<'_>) {
-        // Off-screen moving occluders invalidate specular history even for stationary receivers.
+        // historyLighting uses the structural revision of the receiver's world cell.
         if matches!(self, Self::Reflection) && self.enabled(r.config) {
             r.occluder_revisions();
         }
@@ -100,20 +123,11 @@ impl RenderSystem for Temporal {
                 )
             }
             Self::Reflection => {
-                let signal = bb.require_slot::<SpecularSignal>()?;
-                debug_assert!(
-                    !signal.temporal,
-                    "reflection filter consumes raw uint2 samples"
-                );
-                buffers.push((
+                pc.bind_reflection(
+                    bb.require_slot::<SpecularSignal>()?,
                     rdg.track_buffer(frame.world_light_grid.handle),
-                    Buffer::ComputeStorageRead,
-                ));
-                buffers.push((signal.samples.id, Buffer::ComputeStorageRead));
-                pc.source = signal.samples.address;
-                if let Some(pair) = signal.paths {
-                    pc.paths = pair.read_pair(&mut buffers);
-                }
+                    &mut buffers,
+                )?;
                 (
                     "TemporalReflections",
                     pipes.temporal_specular,
@@ -153,7 +167,60 @@ impl RenderSystem for Temporal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_render_core::{RenderOptions, ShadowMode, reconstruction::ReconstructionMode};
+    use engine_render_core::{
+        ComputeBuffer, PixelHistory, RenderOptions, ShadowMode, reconstruction::ReconstructionMode,
+    };
+    use engine_rhi::BufferHandle;
+
+    #[test]
+    fn reflection_binding_tracks_live_paths_and_rejects_filtered_samples() -> Result<()> {
+        let mut rdg = GpuSystemGraph::new();
+        let [grid, raw, old, current] = [1, 2, 3, 4].map(|handle| ComputeBuffer {
+            id: rdg.track_buffer(BufferHandle::from_raw(handle)),
+            address: handle * 256,
+            fresh: false,
+        });
+        let mut pc = Push::zeroed();
+        let mut buffers = Vec::new();
+        let mut signal = SpecularSignal {
+            samples: raw,
+            temporal: false,
+            paths: Some(PixelHistory {
+                previous: Some(old),
+                current,
+            }),
+        };
+        pc.bind_reflection(&signal, grid.id, &mut buffers)?;
+        assert_eq!(pc.source, raw.address);
+        assert_eq!(pc.paths, [old.address, current.address]);
+        let read = |b: ComputeBuffer| (b.id, Buffer::ComputeStorageRead);
+        assert_eq!(buffers, [grid, raw, old, current].map(read));
+
+        buffers.clear();
+        signal.paths = Some(PixelHistory {
+            previous: None,
+            current,
+        });
+        pc.bind_reflection(&signal, grid.id, &mut buffers)?;
+        assert_eq!(pc.paths, [0, current.address]);
+        assert_eq!(buffers, [grid, raw, current].map(read));
+
+        buffers.clear();
+        signal.paths = None;
+        pc.bind_reflection(&signal, grid.id, &mut buffers)?;
+        assert_eq!(pc.paths, [0; 2]);
+        assert_eq!(buffers, [grid, raw].map(read));
+
+        signal.temporal = true;
+        signal.samples = current;
+        let error = pc
+            .bind_reflection(&signal, grid.id, &mut buffers)
+            .unwrap_err();
+        assert!(error.to_string().contains("TemporalReflections"));
+        assert_eq!(pc.source, raw.address);
+        assert_eq!(buffers, [grid, raw].map(read));
+        Ok(())
+    }
 
     #[test]
     fn changing_reconstruction_transfers_both_histories_without_coupling_their_switches() {
