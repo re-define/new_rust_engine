@@ -106,4 +106,4 @@ $$
 
 跨池回归 `late_foreign_dependencies_keep_the_target_alive_until_the_last_job_finishes` 检查目标池先销毁、两次迟到派发、同池后继与最终释放。`mixed_pool_prerequisites_forward_panics_and_retire_both_pools` 检查两个池相互派发的无环依赖、重复前置与异常传递。
 
-队列长期不动时按请求 ID 核对预留、提升、执行、领取与取消。用单工作线程重跑依赖链，验证空图、失败路径及关停都能结束。
+多线程遍历按索引验证恰好一次，覆盖空区间、整块和尾块。单线程嵌套另验进展和线程上下文。队列长期不动时按请求 ID 核对预留、提升、执行、领取与取消。用单工作线程重跑依赖链，验证空图、失败路径及关停都能结束。

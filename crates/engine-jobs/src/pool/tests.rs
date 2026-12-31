@@ -10,14 +10,18 @@ use std::{
 };
 
 #[test]
-fn parallel_for_sums_correctly() {
+fn parallel_for_visits_each_index_once_including_partial_chunks() {
     let pool = WorkerPool::new("test-worker", 4);
-    let sum = AtomicUsize::new(0);
-    pool.parallel_for(10_000, 64, |i, ctx| {
-        assert!(ctx.worker_index < ctx.worker_count);
-        sum.fetch_add(i, Ordering::Relaxed);
-    });
-    assert_eq!(sum.load(Ordering::SeqCst), (0..10_000).sum::<usize>());
+    for count in [0, 63, 64, 65, 10_000] {
+        let visits: Vec<_> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+        pool.parallel_for(count, 64, |i, ctx| {
+            assert!(ctx.worker_index < ctx.worker_count);
+            visits[i].fetch_add(1, Ordering::Relaxed);
+        });
+        for (i, seen) in visits.into_iter().enumerate() {
+            assert_eq!(seen.into_inner(), 1, "index {i} of {count}");
+        }
+    }
 }
 
 #[test]
