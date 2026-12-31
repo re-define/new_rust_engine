@@ -16,7 +16,7 @@ use crate::{
     GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgImageAccess, RdgImageId, RdgUsage,
     RenderImageResource,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use engine_rhi::{BufferHandle, ImageLayout, IndexType, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, StagingCopyCmd, StagingRingBuffer,
@@ -74,8 +74,8 @@ pub(crate) struct RvtTickInput<'a> {
     pub feedback_requests: &'a [(u32, u32)],
     pub surface_edits: u32,
     pub svt_tiles_uploaded: u32,
-    pub frame_id: u64,
     pub staging: &'a mut StagingRingBuffer,
+    /// The same graphics timeline as completed_tl, including after scene switches.
     pub cur_tl: u64,
     pub completed_tl: u64,
     pub rvt_stamps_buf: &'a mut GpuBuffer,
@@ -295,7 +295,7 @@ impl RvtGpuRuntime {
             input.feedback_requests,
             input.surface_edits,
             input.svt_tiles_uploaded,
-            input.frame_id,
+            input.cur_tl,
         );
 
         let table = self.schedule_bakes_and_stage_tables(&mut input, stamp_count)?;
@@ -329,25 +329,49 @@ impl RvtGpuRuntime {
         surface_edits: u32,
         cur_tl: u64,
     ) -> Result<()> {
-        if self.scratch.is_none() {
-            self.scratch = Some(RvtScratchTargets::new(device, bindless)?);
-        }
-        let need_rebuild = self.volumes.len() != packet.volumes.len()
-            || self
+        if self.volumes.len() == packet.volumes.len()
+            && self
                 .volumes
                 .iter()
                 .zip(&packet.volumes)
-                .any(|(cur, desc)| cur.desc != *desc);
-        if need_rebuild {
-            for old in self.volumes.drain(..) {
-                old.retire_slots(bindless, cur_tl);
-                deletions.push(cur_tl, old);
-            }
-            for (idx, desc) in packet.volumes.iter().take(MAX_VOLUMES as usize).enumerate() {
-                let mut vol = RvtGpuVolume::new(idx as u16, desc.clone(), device, bindless)?;
-                vol.last_surface_edits = surface_edits;
-                self.volumes.push(vol);
-            }
+                .all(|(cur, desc)| cur.desc == *desc)
+        {
+            return Ok(());
+        }
+
+        // Validate the entire packet before touching the currently resident set.
+        ensure!(
+            packet.volumes.len() <= MAX_VOLUMES as usize,
+            "RVT packet has {} volumes, maximum {MAX_VOLUMES}",
+            packet.volumes.len()
+        );
+        for (idx, desc) in packet.volumes.iter().enumerate() {
+            let side = desc.config.physical_tiles_per_row;
+            ensure!(
+                side <= super::rvt::RvtConfig::MAX_PHYSICAL_TILES_PER_ROW,
+                "RVT volume {idx} physical_tiles_per_row={side} exceeds packed coordinates"
+            );
+        }
+        if self.scratch.is_none() {
+            self.scratch = Some(RvtScratchTargets::new(device, bindless)?);
+        }
+
+        let mut next: Vec<RvtGpuVolume> = Vec::with_capacity(packet.volumes.len());
+        for (idx, desc) in packet.volumes.iter().enumerate() {
+            let mut vol = RvtGpuVolume::new(idx as u16, desc.clone(), device, bindless)
+                .inspect_err(|_| {
+                    // These descriptors have never been submitted.
+                    for partial in next.drain(..) {
+                        partial.retire_slots(bindless, 0);
+                        deletions.push(0, partial);
+                    }
+                })?;
+            vol.last_surface_edits = surface_edits;
+            next.push(vol);
+        }
+        for old in std::mem::replace(&mut self.volumes, next) {
+            old.retire_slots(bindless, cur_tl);
+            deletions.push(cur_tl, old);
         }
         Ok(())
     }
@@ -358,7 +382,7 @@ impl RvtGpuRuntime {
         feedback_requests: &[(u32, u32)],
         surface_edits: u32,
         svt_tiles_uploaded: u32,
-        frame_id: u64,
+        cur_tl: u64,
     ) {
         // Route unified GPU VT feedback keys with `vt_id >= RVT_FEEDBACK_SLOT_BASE`.
         for &(raw_key, weight) in feedback_requests {
@@ -370,7 +394,7 @@ impl RvtGpuRuntime {
                     vol.cpu.request_page(
                         RvtPageKey::new(vol_idx as u16, mip as u8, tx as u16, ty as u16),
                         weight,
-                        frame_id,
+                        cur_tl,
                     );
                 }
             }
@@ -380,13 +404,13 @@ impl RvtGpuRuntime {
         // world-space dirty rects, and proactive camera/actor preload requests.
         for &vol_id in &packet.full_invalidations {
             if let Some(vol) = self.volumes.get_mut(vol_id.0 as usize) {
-                vol.cpu.invalidate_all(frame_id);
+                vol.cpu.invalidate_all(cur_tl);
             }
         }
         for vol in &mut self.volumes {
             if vol.last_surface_edits != surface_edits {
                 vol.last_surface_edits = surface_edits;
-                vol.cpu.invalidate_all(frame_id);
+                vol.cpu.invalidate_all(cur_tl);
             }
             if svt_tiles_uploaded > 0 && vol.desc.material_type.has_surface() {
                 vol.pending_svt_refresh_frames = 3;
@@ -394,13 +418,13 @@ impl RvtGpuRuntime {
                 vol.pending_svt_refresh_frames -= 1;
                 if vol.pending_svt_refresh_frames == 0 {
                     // Underlying SVT terrain textures finished streaming a burst -> refresh RVT tiles once!
-                    vol.cpu.invalidate_all(frame_id);
+                    vol.cpu.invalidate_all(cur_tl);
                 }
             }
         }
         for &(vol_id, rect) in &packet.dirty_rects {
             if let Some(vol) = self.volumes.get_mut(vol_id.0 as usize) {
-                vol.cpu.invalidate_world_rect(rect, frame_id);
+                vol.cpu.invalidate_world_rect(rect, cur_tl);
             }
         }
         for preload in &packet.preloads {
@@ -409,7 +433,7 @@ impl RvtGpuRuntime {
                     preload.center_xz,
                     preload.radius_m,
                     preload.min_mip,
-                    frame_id,
+                    cur_tl,
                 );
             }
         }
@@ -423,7 +447,6 @@ impl RvtGpuRuntime {
         let stamps = &input.packet.stamps[..stamp_count];
         let active_stamps = stamp_count as u32;
         let stamps_bda = input.rvt_stamps_buf.device_address;
-        let frame_id = input.frame_id;
         let cur_tl = input.cur_tl;
         let completed_tl = input.completed_tl;
         let staging = &mut *input.staging;
@@ -433,13 +456,14 @@ impl RvtGpuRuntime {
             ..Default::default()
         };
         for (idx, vol) in self.volumes.iter_mut().enumerate() {
-            let jobs = vol.cpu.begin_frame_bakes(frame_id, completed_tl);
+            let jobs = vol.cpu.begin_frame_bakes(cur_tl, completed_tl);
             let vol_bit = 1u32 << idx;
             let mut height_updates = Vec::with_capacity(jobs.len());
+            // Admission is bounded in the CPU page table before slots are assigned.
+            debug_assert!(
+                self.pending_bakes.len() + jobs.len() <= RvtScratchTargets::MAX_PENDING_JOBS
+            );
             for job in jobs {
-                if self.pending_bakes.len() >= RvtScratchTargets::MAX_PENDING_JOBS {
-                    break;
-                }
                 // CPU per-tile stamp AABB cull: ~90% of terrain tiles overlap zero stamps,
                 // letting `cs_rvt_finalize` skip the stamp loop & sRGB round-trip completely,
                 // and setting bit 21 (`RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL`) only on height-stamped tiles.

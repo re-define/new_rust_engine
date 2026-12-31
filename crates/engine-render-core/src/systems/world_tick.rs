@@ -202,7 +202,6 @@ fn tick_texture_streaming(
         feedback_requests: &scene.slots.last_svt_requests,
         surface_edits: scene.world.surfaces.edits,
         svt_tiles_uploaded: scene.world.vt.stats.tiles_uploaded_this_frame,
-        frame_id: snapshot.time.frame_id,
         staging,
         cur_tl: current,
         completed_tl: completed,

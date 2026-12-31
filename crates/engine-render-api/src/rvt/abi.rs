@@ -8,6 +8,10 @@ use engine_assets::{SVT_TILE_BORDER, SVT_TILE_INNER};
 /// in the GPU page table while re-baking in-place so footsteps and season shifts never flicker.
 pub const RVT_DIRTY_PAGES_KEPT_MAPPED_FRAMES: u64 = 8;
 
+/// Per-volume dispatch ceiling, including the burst used to catch up on dirty pages.
+/// The renderer reserves this many finalize records for every possible volume.
+pub const RVT_MAX_BAKES_PER_VOLUME: usize = 32;
+
 /// Opaque handle to a registered world-space Runtime Virtual Texture volume (`0..RVT_MAX_VOLUMES`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RvtVolumeId(pub u16);
@@ -257,7 +261,7 @@ pub struct RvtConfig {
     pub virtual_resolution: u32,
     /// Physical cache width/height in `136×136` tiles (e.g. `16` -> 256 physical tiles).
     pub physical_tiles_per_row: u32,
-    /// Maximum runtime pages baked per frame to bound GPU raster/compute cost.
+    /// Base bake budget. Dirty backlogs may double it up to `RVT_MAX_BAKES_PER_VOLUME`.
     pub max_bakes_per_frame: usize,
 }
 
@@ -274,6 +278,9 @@ impl Default for RvtConfig {
 }
 
 impl RvtConfig {
+    /// Each physical coordinate in the page table occupies eight bits.
+    pub const MAX_PHYSICAL_TILES_PER_ROW: u32 = u8::MAX as u32 + 1;
+
     #[inline]
     pub fn mip0_tiles(&self) -> u32 {
         (self.virtual_resolution / SVT_TILE_INNER)
@@ -288,12 +295,21 @@ impl RvtConfig {
 
     #[inline]
     pub fn tiles_at_mip(&self, mip: u8) -> u32 {
-        (self.mip0_tiles() >> u32::from(mip)).max(1)
+        self.mip0_tiles()
+            .checked_shr(u32::from(mip))
+            .unwrap_or(0)
+            .max(1)
+    }
+
+    #[inline]
+    pub(super) fn physical_side(&self) -> u32 {
+        self.physical_tiles_per_row
+            .clamp(1, Self::MAX_PHYSICAL_TILES_PER_ROW)
     }
 
     #[inline]
     pub fn physical_capacity(&self) -> u32 {
-        let side = self.physical_tiles_per_row.max(1);
+        let side = self.physical_side();
         side * side
     }
 }

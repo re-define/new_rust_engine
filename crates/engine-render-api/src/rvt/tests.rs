@@ -3,6 +3,182 @@ use glam::DVec3;
 use std::collections::HashSet;
 
 #[test]
+fn rvt_batch_keeps_slots_unique_and_retries_unallocated_pages() {
+    let cfg = RvtConfig {
+        virtual_resolution: 512,
+        physical_tiles_per_row: 2,
+        max_bakes_per_frame: 4,
+        ..Default::default()
+    };
+    let mut rvt = RuntimeVirtualTexture::new(0, cfg);
+    // A reused device may already report completion beyond a restarted scene clock.
+    // Even at zero, a newly assigned tile must never be recycled in this batch.
+    for tx in 0..4 {
+        rvt.request_page(RvtPageKey::new(0, 0, tx, 0), 1, 0);
+    }
+    let first = rvt.begin_frame_bakes(0, 80);
+    assert_eq!(first.len(), 4); // Root and three detail slots.
+    assert_eq!(
+        first
+            .iter()
+            .map(|j| j.physical_slot)
+            .collect::<HashSet<_>>()
+            .len(),
+        4
+    );
+    assert_eq!(first[0].key.mip, 2);
+    let protected = rvt.resolve_page_entry(0, 0, 0);
+
+    // The next batch must not evict an earlier job or a page touched by feedback.
+    rvt.request_page(RvtPageKey::new(0, 0, 0, 0), 1, 1);
+    for tx in 0..3 {
+        rvt.request_page(RvtPageKey::new(0, 0, tx, 1), 2, 1);
+    }
+    let second = rvt.begin_frame_bakes(1, 80);
+    assert_eq!(second.len(), 2);
+    assert_ne!(second[0].physical_slot, second[1].physical_slot);
+    assert_eq!(rvt.resolve_page_entry(0, 0, 0), protected);
+    assert!(rvt.begin_frame_bakes(2, 0).is_empty());
+    let retry = rvt.begin_frame_bakes(3, 1);
+    assert_eq!(
+        retry.iter().map(|j| j.key).collect::<Vec<_>>(),
+        [RvtPageKey::new(0, 0, 2, 1), RvtPageKey::new(0, 0, 3, 0),]
+    );
+    assert!(rvt.begin_frame_bakes(4, 3).is_empty());
+}
+
+#[test]
+fn rvt_oversized_budget_preserves_the_ordered_backlog() {
+    let mut rvt = RuntimeVirtualTexture::new(
+        0,
+        RvtConfig {
+            max_bakes_per_frame: usize::MAX,
+            ..Default::default()
+        },
+    );
+    rvt.begin_frame_bakes(1, 0);
+    for tx in 0..40 {
+        rvt.request_page(RvtPageKey::new(0, 0, tx, 0), u32::from(tx / 2) + 1, 2);
+    }
+    let first = rvt.begin_frame_bakes(2, 1);
+    assert_eq!(first.len(), 32);
+    let next = rvt.begin_frame_bakes(3, 2);
+    assert_eq!(next.len(), 8);
+    assert_eq!(
+        first
+            .iter()
+            .chain(&next)
+            .map(|job| job.key.tx)
+            .collect::<Vec<_>>(),
+        (0..20)
+            .rev()
+            .flat_map(|i| [i * 2, i * 2 + 1])
+            .collect::<Vec<u16>>()
+    );
+    assert_eq!(rvt.stats().pages_resident, 41);
+}
+
+#[test]
+fn rvt_table_matches_the_finest_resident_ancestor_and_tracks_detail_changes() {
+    use crate::vt::pack_svt_page_entry;
+
+    let cfg = RvtConfig {
+        virtual_resolution: 1024,
+        physical_tiles_per_row: u32::MAX,
+        ..Default::default()
+    };
+    let mut rvt = RuntimeVirtualTexture::new(1, cfg);
+    assert_eq!(rvt.stats().physical_capacity, 256 * 256);
+    let coarse = RvtPageKey::new(1, 2, 1, 0);
+    let mid = RvtPageKey::new(1, 1, 2, 1);
+    let fine = RvtPageKey::new(1, 0, 5, 2);
+    for key in [fine, mid, coarse] {
+        rvt.request_page(key, 1, 1);
+    }
+    let jobs = rvt.begin_frame_bakes(1, 0);
+    assert_eq!(jobs.len(), 4);
+    assert!(rvt.take_page_table_dirty());
+    rvt.update_baked_height_details(&[(coarse, true), (fine, true)]);
+    assert!(rvt.take_page_table_dirty());
+    for mip in 0..cfg.mip_count() {
+        let width = cfg.tiles_at_mip(mip) as u16;
+        for y in 0..width {
+            for x in 0..width {
+                let ancestor = jobs
+                    .iter()
+                    .filter(|job| {
+                        let key = job.key;
+                        key.mip >= mip
+                            && key.tx == x >> (key.mip - mip)
+                            && key.ty == y >> (key.mip - mip)
+                    })
+                    .min_by_key(|job| job.key.mip)
+                    .unwrap();
+                let mut expected = pack_svt_page_entry(
+                    u32::from(ancestor.phys_tx),
+                    u32::from(ancestor.phys_ty),
+                    u32::from(ancestor.key.mip),
+                );
+                if [coarse, fine].contains(&ancestor.key) {
+                    expected |= RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL;
+                }
+                assert_eq!(
+                    rvt.resolve_page_entry(mip, x, y),
+                    expected,
+                    "({mip}, {x}, {y})"
+                );
+            }
+        }
+    }
+    rvt.invalidate_all(2);
+    assert_eq!(rvt.begin_frame_bakes(2, 1).len(), 4);
+    // Baking into unchanged slots cannot force a redundant page-table upload.
+    assert!(!rvt.take_page_table_dirty());
+    rvt.update_baked_height_details(&[(coarse, false)]);
+    assert!(rvt.take_page_table_dirty());
+    assert_eq!(
+        rvt.resolve_page_entry(0, 7, 0) & RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL,
+        0
+    );
+    assert_ne!(
+        rvt.resolve_page_entry(0, 5, 2) & RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL,
+        0
+    );
+}
+
+#[test]
+fn rvt_invalidated_slots_wait_for_their_last_use_before_reassignment() {
+    let mut rvt = RuntimeVirtualTexture::new(
+        0,
+        RvtConfig {
+            world_origin_xz: [0.0; 2],
+            world_size_m: 512.0,
+            virtual_resolution: 512,
+            physical_tiles_per_row: 2,
+            max_bakes_per_frame: 4,
+        },
+    );
+    for tx in 0..3 {
+        rvt.request_page(RvtPageKey::new(0, 0, tx, 0), 1, 10);
+    }
+    let first = rvt.begin_frame_bakes(10, 9);
+    assert_eq!(first.len(), 4);
+    let frame = 11 + RVT_DIRTY_PAGES_KEPT_MAPPED_FRAMES;
+    rvt.invalidate_world_rect(RvtDirtyRect::from_center_radius([16.0; 2], 1.0), frame);
+    let new_page = RvtPageKey::new(0, 0, 3, 0);
+    rvt.request_page(new_page, 1, frame);
+    let delayed = rvt.begin_frame_bakes(frame, 9);
+    assert_eq!(delayed.len(), 1);
+    assert_eq!(delayed[0].key.mip, 2);
+    assert_eq!(rvt.stats().pages_resident, 3);
+    let next = rvt.begin_frame_bakes(frame + 1, 10);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].key, new_page);
+    assert_eq!(next[0].physical_slot, first[1].physical_slot);
+    assert_eq!(rvt.stats().pages_evicted_this_frame, 0);
+}
+
+#[test]
 fn rvt_ancestor_fallback_dirty_invalidation_and_stale_lru_eviction() {
     let cfg = RvtConfig {
         world_origin_xz: [0.0, 0.0],

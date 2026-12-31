@@ -2,7 +2,8 @@
 //! dirty-rect invalidation, and starvation-free bake job scheduler.
 
 use super::abi::{
-    RVT_DIRTY_PAGES_KEPT_MAPPED_FRAMES, RvtBakeJob, RvtConfig, RvtDirtyRect, RvtPageKey, RvtStats,
+    RVT_DIRTY_PAGES_KEPT_MAPPED_FRAMES, RVT_MAX_BAKES_PER_VOLUME, RvtBakeJob, RvtConfig,
+    RvtDirtyRect, RvtPageKey, RvtStats,
 };
 use crate::paging::PageLru;
 use crate::vt::pack_svt_page_entry;
@@ -27,6 +28,8 @@ struct ResidentRvtTile {
 }
 
 /// Runtime Virtual Texture page table, physical tile allocator, dirty-rect invalidator, and baker queue.
+/// All `frame` arguments are graphics submission timeline values. Logical frame IDs
+/// can restart on scene switches or repeat for multiple submissions.
 pub struct RuntimeVirtualTexture {
     pub rvt_id: u16,
     pub config: RvtConfig,
@@ -36,6 +39,8 @@ pub struct RuntimeVirtualTexture {
     page_table: Vec<u32>,
     page_table_dirty: bool,
     free_slots: Vec<u32>,
+    /// Invalidations can remove a logical mapping before the device finishes using its slot.
+    retired_slots: Vec<(u32, u64)>,
     resident: HashMap<RvtPageKey, ResidentRvtTile>,
     pinned_root: RvtPageKey,
     pub(super) lru: PageLru,
@@ -66,6 +71,7 @@ impl RuntimeVirtualTexture {
             page_table: vec![0u32; total_entries],
             page_table_dirty: true,
             free_slots,
+            retired_slots: Vec::new(),
             resident: HashMap::new(),
             pinned_root,
             lru: PageLru::default(),
@@ -290,15 +296,16 @@ impl RuntimeVirtualTexture {
                         self.pending_requests.insert(key, (u32::MAX / 2, true));
                     } else {
                         let evicted = entry.remove();
-                        if let Some(lf) = evicted.last_frame {
-                            let raw = self.pack_key_u32(key);
-                            self.lru.remove(raw, u32::from(key.mip), lf);
-                        }
+                        let last_use = evicted
+                            .last_frame
+                            .expect("only non-root pages are evictable");
+                        let raw = self.pack_key_u32(key);
+                        self.lru.remove(raw, u32::from(key.mip), last_use);
                         if evicted.dirty_frame.is_some() {
                             self.stats.pages_dirty_pending -= 1;
                         }
                         self.pending_requests.remove(&key);
-                        self.free_slots.push(evicted.physical_slot);
+                        self.retired_slots.push((evicted.physical_slot, last_use));
                         evicted_any = true;
                     }
                     invalidated += 1;
@@ -323,7 +330,7 @@ impl RuntimeVirtualTexture {
     fn allocate_physical_slot(
         &mut self,
         key: RvtPageKey,
-        completed_timeline: u64,
+        reclaim_through: Option<u64>,
     ) -> Option<(u32, Option<u64>)> {
         if let Some(existing) = self.resident.get(&key) {
             return Some((existing.physical_slot, existing.last_frame));
@@ -331,7 +338,7 @@ impl RuntimeVirtualTexture {
         if let Some(free) = self.free_slots.pop() {
             return Some((free, None));
         }
-        let evict_raw = self.lru.take_oldest(completed_timeline, |_| true)?;
+        let evict_raw = self.lru.take_oldest(reclaim_through?, |_| true)?;
         let evict_key = self.unpack_key_u32(evict_raw)?;
         let evicted = self.resident.remove(&evict_key)?;
         if evicted.dirty_frame.is_some() {
@@ -341,14 +348,37 @@ impl RuntimeVirtualTexture {
         Some((evicted.physical_slot, None))
     }
 
-    /// Select up to `config.max_bakes_per_frame` highest-priority pages (dirty rebakes & coarser
-    /// mips prioritized first), allocate/evict physical slots via LRU, and return bake jobs.
+    /// Select the highest-priority pages, allowing a bounded burst for dirty rebakes.
+    /// Requests without an available slot remain queued with their original priority.
     pub fn begin_frame_bakes(&mut self, frame: u64, completed_timeline: u64) -> Vec<RvtBakeJob> {
         self.stats.pages_baked_this_frame = 0;
         self.stats.pages_evicted_this_frame = 0;
         if self.pending_requests.is_empty() {
             return Vec::new();
         }
+        // Never recycle a slot already used by this submission, even if a caller
+        // supplies a completed value at or beyond the current submission.
+        let reclaim_through = frame
+            .checked_sub(1)
+            .map(|prev| completed_timeline.min(prev));
+        if let Some(completed) = reclaim_through {
+            self.retired_slots.retain(|&(slot, last_use)| {
+                if last_use > completed {
+                    return true;
+                }
+                self.free_slots.push(slot);
+                false
+            });
+        }
+        let base_budget = self
+            .config
+            .max_bakes_per_frame
+            .clamp(1, RVT_MAX_BAKES_PER_VOLUME);
+        let budget = if self.stats.pages_dirty_pending as usize > base_budget {
+            (base_budget * 2).min(RVT_MAX_BAKES_PER_VOLUME)
+        } else {
+            base_budget
+        };
         let mut ranked: Vec<(RvtPageKey, u32, bool, u64)> = self
             .pending_requests
             .iter()
@@ -363,26 +393,25 @@ impl RuntimeVirtualTexture {
             .collect();
         // Priority: dirty rebakes first, oldest dirty frame first (starvation-free aging!),
         // then coarser mip first (faster ancestor fill), then demand weight.
-        ranked.sort_unstable_by(|a, b| {
+        let priority = |a: &(RvtPageKey, u32, bool, u64), b: &(RvtPageKey, u32, bool, u64)| {
             b.2.cmp(&a.2)
                 .then(a.3.cmp(&b.3))
                 .then(b.0.mip.cmp(&a.0.mip))
                 .then(b.1.cmp(&a.1))
                 .then(a.0.cmp(&b.0))
-        });
-
-        let base_budget = self.config.max_bakes_per_frame.max(1);
-        let budget = if self.stats.pages_dirty_pending as usize > base_budget {
-            (base_budget * 2).min(32)
-        } else {
-            base_budget
         };
-        let mut jobs = Vec::with_capacity(budget.min(ranked.len()));
-        let tpr = self.config.physical_tiles_per_row.max(1);
+        // The full key breaks every tie so selecting a prefix preserves the exact
+        // dispatch order without sorting thousands of deferred preload requests.
+        if ranked.len() > budget {
+            ranked.select_nth_unstable_by(budget, priority);
+            ranked.truncate(budget);
+        }
+        ranked.sort_unstable_by(priority);
+        let mut jobs = Vec::with_capacity(ranked.len());
+        let tpr = self.config.physical_side();
 
-        for (key, weight, dirty_rebake, _) in ranked.into_iter().take(budget) {
-            let Some((slot, prev_frame)) = self.allocate_physical_slot(key, completed_timeline)
-            else {
+        for (key, weight, dirty_rebake, _) in ranked {
+            let Some((slot, prev_frame)) = self.allocate_physical_slot(key, reclaim_through) else {
                 continue;
             };
 
@@ -423,7 +452,9 @@ impl RuntimeVirtualTexture {
             });
         }
 
-        if !jobs.is_empty() {
+        // A dirty rebake retains its slot. A change to its height flag is handled
+        // separately by update_baked_height_details after the stamp overlap test.
+        if jobs.iter().any(|job| !job.dirty_rebake) {
             self.rebuild_page_table();
         }
         self.stats.pages_baked_this_frame = jobs.len() as u32;
@@ -458,35 +489,36 @@ impl RuntimeVirtualTexture {
     /// Rebuild the dense mip-chain page table with exact ancestor fallback propagation
     /// so every unbaked high-res page resolves seamlessly to its finest resident ancestor.
     fn rebuild_page_table(&mut self) {
-        let tpr = self.config.physical_tiles_per_row.max(1);
-        for mip in (0..self.mip_count).rev() {
-            let dim = self.config.tiles_at_mip(mip);
+        let tpr = self.config.physical_side();
+        // Seed only resident mappings. Bit 20 is always set on a valid entry,
+        // leaving zero as an unambiguous marker for the dense propagation pass.
+        self.page_table.fill(0);
+        for (&key, tile) in &self.resident {
+            let index = self
+                .page_index(key.mip, key.tx, key.ty)
+                .expect("resident RVT page");
+            let mut packed = pack_svt_page_entry(
+                tile.physical_slot % tpr,
+                tile.physical_slot / tpr,
+                u32::from(key.mip),
+            );
+            if tile.has_height_detail {
+                packed |= RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL;
+            }
+            self.page_table[index] = packed;
+        }
+        for mip in (0..self.mip_count - 1).rev() {
+            let width = self.config.tiles_at_mip(mip) as usize;
             let base = self.mip_offsets[mip as usize];
-            let parent_base = if mip + 1 < self.mip_count {
-                Some((
-                    self.mip_offsets[(mip + 1) as usize],
-                    self.config.tiles_at_mip(mip + 1) as usize,
-                ))
-            } else {
-                None
-            };
-            for ty in 0..dim {
-                for tx in 0..dim {
-                    let key = RvtPageKey::new(self.rvt_id, mip, tx as u16, ty as u16);
-                    let entry = if let Some(tile) = self.resident.get(&key) {
-                        let ptx = tile.physical_slot % tpr;
-                        let pty = tile.physical_slot / tpr;
-                        let mut packed = pack_svt_page_entry(ptx, pty, u32::from(mip));
-                        if tile.has_height_detail {
-                            packed |= RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL;
-                        }
-                        packed
-                    } else if let Some((pbase, pdim)) = parent_base {
-                        self.page_table[pbase + ((ty as usize) >> 1) * pdim + ((tx as usize) >> 1)]
-                    } else {
-                        0
-                    };
-                    self.page_table[base + (ty as usize) * (dim as usize) + (tx as usize)] = entry;
+            let (fine, parent) = self
+                .page_table
+                .split_at_mut(self.mip_offsets[mip as usize + 1]);
+            for (y, row) in fine[base..].chunks_exact_mut(width).enumerate() {
+                let parent_row = &parent[(y / 2) * (width / 2)..];
+                for (x, entry) in row.iter_mut().enumerate() {
+                    if *entry == 0 {
+                        *entry = parent_row[x / 2];
+                    }
                 }
             }
         }

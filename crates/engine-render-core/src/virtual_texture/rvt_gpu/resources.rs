@@ -30,7 +30,8 @@ impl RvtScratchTargets {
     pub const GRID_COLS: u32 = 8;
     pub const GRID_ROWS: u32 = 4;
     pub const MAX_BATCH_TILES: usize = (Self::GRID_COLS * Self::GRID_ROWS) as usize;
-    pub const MAX_PENDING_JOBS: usize = 128;
+    pub const MAX_PENDING_JOBS: usize = crate::layout::rvt::MAX_VOLUMES as usize
+        * crate::virtual_texture::rvt::RVT_MAX_BAKES_PER_VOLUME;
 
     pub(super) fn new(device: &Arc<VulkanDevice>, bindless: &BindlessHeap) -> Result<Self> {
         let width = Self::GRID_COLS * SVT_TILE_STRIDE;

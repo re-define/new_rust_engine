@@ -41,7 +41,79 @@ fn disk_and_runtime_tiles_keep_root_fallback_and_discard_stale_generations() -> 
 
     verify_disk_svt_and_stale_generation(&device, &heap, &mut staging)?;
     staging.reclaim(u64::MAX);
-    verify_runtime_svt_and_in_place_refresh(device, heap, &mut staging)
+    verify_runtime_svt_and_in_place_refresh(device.clone(), heap.clone(), &mut staging)?;
+    staging.reclaim(u64::MAX);
+    verify_rvt_volume_replacement(&device, &heap, &mut staging)
+}
+
+fn verify_rvt_volume_replacement(
+    device: &Arc<VulkanDevice>,
+    bindless: &BindlessHeap,
+    staging: &mut StagingRingBuffer,
+) -> Result<()> {
+    use engine_rhi::BufferUsage;
+    use engine_rhi_vulkan::{DeferredDeletionQueue, GpuBuffer, MemoryClass, MemoryLocation};
+    let new_buffer = |name, size| {
+        GpuBuffer::new(
+            device.clone(),
+            MemoryClass::Frame,
+            name,
+            size,
+            BufferUsage::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )
+    };
+    let mut table = new_buffer("RvtTable", size_of::<rvt::GpuRvtVolumeTable>() as u64)?;
+    let mut stamps = new_buffer("RvtStamps", size_of::<rvt::GpuRvtStamp>() as u64)?;
+    let deletions = DeferredDeletionQueue::default();
+    let mut gpu = RvtGpuRuntime::default();
+    let mut tick = |gpu: &mut RvtGpuRuntime, sides: &[u32], timeline| {
+        let mut packet = rvt::RvtFramePacket::default();
+        for &side in sides {
+            let mut volume = rvt::RvtVolumeDesc::default();
+            volume.config.physical_tiles_per_row = side;
+            volume.config.virtual_resolution = 512;
+            packet.volumes.push(volume);
+        }
+        gpu.tick_and_upload(rvt_gpu::RvtTickInput {
+            device,
+            bindless,
+            deletions: &deletions,
+            packet: &packet,
+            feedback_requests: &[],
+            surface_edits: 0,
+            svt_tiles_uploaded: 0,
+            staging,
+            cur_tl: timeline,
+            completed_tl: 0,
+            rvt_stamps_buf: &mut stamps,
+            rvt_table_buf: &mut table,
+            copies: &mut Vec::new(),
+        })
+    };
+    tick(&mut gpu, &[2], 100)?;
+    assert_eq!(gpu.pending_bakes().len(), 1);
+    let invalid = tick(&mut gpu, &[3, u32::MAX], 101).unwrap_err();
+    assert!(
+        invalid.to_string().contains("physical_tiles_per_row"),
+        "{invalid:#}"
+    );
+    assert_eq!(gpu.aggregate_stats().physical_capacity, 4);
+    assert_eq!(deletions.stats().pending, 0);
+    tick(&mut gpu, &[2], 102)?;
+    assert!(
+        !gpu.has_pending_bakes(),
+        "the valid root must still be resident"
+    );
+    tick(&mut gpu, &[3, 2], 103)?;
+    assert_eq!(gpu.aggregate_stats().physical_capacity, 13);
+    assert_eq!(gpu.pending_bakes().len(), 2);
+    tick(&mut gpu, &[], 104)?;
+    assert_eq!(gpu.volume_count(), 0);
+    assert!(gpu.scratch().is_none());
+    deletions.collect(104);
+    assert!(bindless.reclaim_completed(104) > 0);
+    Ok(())
 }
 
 fn verify_disk_svt_and_stale_generation(

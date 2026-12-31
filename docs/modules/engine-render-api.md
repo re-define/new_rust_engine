@@ -32,6 +32,14 @@
 - **页反馈解码**　[paging.rs](../../crates/engine-render-api/src/paging.rs) 的 `read_feedback` 对字节切片按 8 字节记录作未对齐读取。首对保留给失败计数，后续排除零键并按优先级降序、键升序输出。
 - **RVT 印记与失效**　静态印记最多占 256 总槽位的一半；占满后下一次成功写入会先淘汰最早的动态印记并分别标记原/新目标卷脏区，清理单卷仅撤销该卷遮罩位。`RvtWorld::invalidate_all` 用于烘焙输入变化（如积雪高度区间）；支持动态覆层的 Toon 调色板逐帧读取 `RenderConfig.world_surface` 中的干地调色矩阵、`palette_weight`、积雪覆盖率与色调，无需整卷失效。材质注册表变更由渲染线程跟踪，场景无需重复提交失效请求。
 
+#### RVT 调度与物理槽退役
+
+[页表调度器](../../crates/engine-render-api/src/rvt/page_table.rs)和[设备提交端](../../crates/engine-render-core/src/virtual_texture/rvt_gpu.rs)共用图形队列时间线。请求、失效、LRU 与烘焙传入本次提交值。游戏帧号可随场景切换重置，不能用于判断 GPU 完成状态。最近 8 次提交内使用的脏页原地重烘。过期页失效时立即撤下映射，物理槽等最后使用值完成后才能重分配。当前提交触及的槽也不能在同批内再次分配。
+
+每卷先选预算内的请求，再按脏页优先、失效时间从早到晚、粗层优先、权重降序和页键升序派发。没有空槽的请求保留到下次。常规预算由 `RvtConfig.max_bakes_per_frame` 指定，脏页积压时可加倍，单卷受 `RVT_MAX_BAKES_PER_VOLUME` 限制。页表物理坐标各占 8 位，设备端在建图集前核对 `RvtConfig::MAX_PHYSICAL_TILES_PER_ROW`。
+
+页表先填入驻留页，再从粗到细为缺页复制最近祖先的完整表项，包含第 21 位高度细节标记。原地重烘且标记不变时可复用 GPU 页表。映射或标记变化和上次上传未成功都会保留上传需求。
+
 #### 诊断请求
 
 [`RenderConfig`](../../crates/engine-render-api/src/config.rs) 将整图、时间线、像素回读与显存预算拆分为独立选项：
@@ -58,6 +66,8 @@
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-render-api`。
+
+其中 [RVT 单测](../../crates/engine-render-api/src/rvt/tests.rs)覆盖超预算后的顺序重试、完成值滞后时的失效回收、同批物理槽互斥，并逐页对照最近驻留祖先与高度标记。设备侧还需核对实际图集容量、提交时间线和上传结果。
 
 构造缺扩展、旧帧反馈和视口切换。核对当前帧始终有完整输出，并确保历史有效位和资源尺寸保持一致。改变后端选择时补测能力不足的回退。
 
