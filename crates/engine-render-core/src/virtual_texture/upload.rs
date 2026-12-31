@@ -4,7 +4,7 @@ use super::encoding::TILE_GRACE;
 use super::pool::{TileFeedback, TileSource, TileStageSpec, VtBacking};
 use super::{GpuVtDescriptor, VirtualTextureSystem, unpack_svt_tile_key};
 use crate::paging::PageBudgets;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engine_rhi::{BufferHandle, Extent3D, ImageLayout};
 use engine_rhi_vulkan::{
     StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer,
@@ -94,7 +94,7 @@ impl VirtualTextureSystem {
                 });
             }
         }
-        let buffers = self.stage_tables(staging)?;
+        let buffers = self.stage_tables(staging, cur_tl)?;
         if !images.is_empty() || !buffers.is_empty() {
             staging.mark_submitted(cur_tl);
         }
@@ -275,28 +275,72 @@ impl VirtualTextureSystem {
         Ok(())
     }
 
-    // Rebuild dirty page tables before publishing descriptor slots. If the
-    // ring is full, keep the affected slices and slots dirty for the next tick.
-    fn stage_tables(&mut self, staging: &mut StagingRingBuffer) -> Result<Vec<StagingCopyCmd>> {
-        let mut buf_copies = Vec::new();
-        let pending_pts = std::mem::take(&mut self.dirty_pt_vts);
-        for vt_id in pending_pts {
+    // A material can reference a recycled VT id immediately. Publish its
+    // descriptor and fresh page table in the same batch, even before the root fits.
+    fn stage_tables(
+        &mut self,
+        staging: &mut StagingRingBuffer,
+        timeline: u64,
+    ) -> Result<Vec<StagingCopyCmd>> {
+        let mut pending_pts = std::mem::take(&mut self.dirty_pt_vts);
+        let result = self.stage_table_batch(staging, timeline, &pending_pts);
+        if result.is_ok() {
+            self.dirty_vt_descs.clear();
+        } else {
+            self.dirty_pt_vts.append(&mut pending_pts);
+        }
+        result
+    }
+
+    fn stage_table_batch(
+        &mut self,
+        staging: &mut StagingRingBuffer,
+        timeline: u64,
+        pending_pts: &std::collections::BTreeSet<u32>,
+    ) -> Result<Vec<StagingCopyCmd>> {
+        let mut copies = Vec::with_capacity(pending_pts.len() + self.dirty_vt_descs.len());
+        // At most one overflow allocation per submission. Slices are disjoint,
+        // and only page-table writes need padding before the next 16-byte start.
+        let spill_limit = u64::from(self.page_ranges.used()) * 4
+            + pending_pts.len() as u64 * 16
+            + (self.dirty_vt_descs.len() * size_of::<GpuVtDescriptor>()) as u64;
+        let mut spill = None;
+        let mut copy = |dst_buffer: BufferHandle, dst_offset: u64, bytes: &[u8]| -> Result<()> {
+            let alloc = if let Some(alloc) = staging.allocate_and_write(bytes, 16)? {
+                alloc
+            } else {
+                let extra = match &mut spill {
+                    Some(extra) => extra,
+                    None => spill.insert(StagingRingBuffer::new(
+                        staging.buffer.device.clone(),
+                        spill_limit,
+                    )?),
+                };
+                extra
+                    .allocate_and_write(bytes, 16)?
+                    .context("VT table spill exceeded reserved space")?
+            };
+            copies.push(StagingCopyCmd {
+                src_buffer: alloc.buffer,
+                src_offset: alloc.offset,
+                dst_buffer,
+                dst_offset,
+                size: alloc.size,
+            });
+            Ok(())
+        };
+        for &vt_id in pending_pts {
             if let Some((base, count)) = self.rebuild_vt_page_table_slice(vt_id) {
                 let slice = &self.svt_page_table_cpu[base as usize..(base + count) as usize];
-                if !stage_table_copy(
-                    staging,
+                copy(
                     self.svt_page_table_buf.handle,
-                    (base as u64) * 4,
+                    u64::from(base) * 4,
                     bytemuck::cast_slice(slice),
-                    &mut buf_copies,
-                )? {
-                    self.dirty_pt_vts.insert(vt_id);
-                }
+                )?;
             }
         }
 
-        let dirty_descs = std::mem::take(&mut self.dirty_vt_descs);
-        for vt_id in dirty_descs {
+        for &vt_id in &self.dirty_vt_descs {
             let desc = self
                 .entries
                 .get(vt_id as usize)
@@ -306,37 +350,15 @@ impl VirtualTextureSystem {
                     physical_slot: u32::MAX,
                     ..Default::default()
                 });
-            if !stage_table_copy(
-                staging,
+            copy(
                 self.vt_table_buf.handle,
-                (vt_id as u64) * (size_of::<GpuVtDescriptor>() as u64),
+                u64::from(vt_id) * (size_of::<GpuVtDescriptor>() as u64),
                 bytemuck::bytes_of(&desc),
-                &mut buf_copies,
-            )? {
-                self.dirty_vt_descs.insert(vt_id);
-            }
+            )?;
         }
-
-        Ok(buf_copies)
+        if let Some(extra) = spill {
+            self.deletions.push(timeline, extra.buffer);
+        }
+        Ok(copies)
     }
-}
-
-fn stage_table_copy(
-    staging: &mut StagingRingBuffer,
-    dst_buffer: BufferHandle,
-    dst_offset: u64,
-    bytes: &[u8],
-    out: &mut Vec<StagingCopyCmd>,
-) -> Result<bool> {
-    let Some(alloc) = staging.allocate_and_write(bytes, 16)? else {
-        return Ok(false);
-    };
-    out.push(StagingCopyCmd {
-        src_buffer: alloc.buffer,
-        src_offset: alloc.offset,
-        dst_buffer,
-        dst_offset,
-        size: alloc.size,
-    });
-    Ok(true)
 }

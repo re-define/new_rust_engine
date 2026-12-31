@@ -226,6 +226,62 @@ fn verify_runtime_svt_and_in_place_refresh(
     assert!(vt.pools[pool].resident.contains_key(&wanted[0].0));
     assert_ne!(vt.svt_page_table_cpu[63], resident);
     assert_ne!(vt.svt_page_table_cpu[63], vt.svt_page_table_cpu[31]);
+
+    // Keep the first texture live, so both recycled ranges have nonzero offsets.
+    let register = |vt: &mut VirtualTextureSystem, texture| {
+        vt.register_runtime_texture(
+            texture,
+            8192,
+            1,
+            usage,
+            false,
+            Box::new(|req| Some(vec![0; req.format.svt_tile_bytes()])),
+        )
+    };
+    let old = AssetId::from_path("test/before-ring-pressure");
+    let recycled = register(&mut vt, old)?;
+    tick(&mut vt, staging, 6, budgets)?;
+    let desc = vt.entries[recycled as usize].as_ref().unwrap().desc;
+    let base = desc.vt_page_base as usize;
+    assert!(base > 0 && vt.svt_page_table_cpu[base] != 0);
+    vt.unload_texture(old, usage, 6);
+    let fresh = AssetId::from_path("test/after-ring-pressure");
+    assert_eq!(register(&mut vt, fresh)?, recycled);
+    let desc_bytes = size_of::<GpuVtDescriptor>() as u64;
+    let mut tiny = StagingRingBuffer::new(vt.device.clone(), desc_bytes)?;
+    let (copies, images) = tick(&mut vt, &mut tiny, 7, budgets)?;
+    assert!(images.is_empty());
+    assert_eq!(vt.svt_page_table_cpu[base], 0);
+    assert!(copies.iter().any(|c| {
+        c.dst_buffer == vt.vt_table_buf.handle
+            && c.dst_offset == u64::from(recycled) * desc_bytes
+            && c.size == desc_bytes
+    }));
+    let clear = copies
+        .iter()
+        .find(|c| c.dst_buffer == vt.svt_page_table_buf.handle)
+        .expect("reused descriptor must not expose the previous owner's page table");
+    assert_eq!(clear.dst_offset, base as u64 * 4);
+    assert!(clear.size > tiny.capacity);
+    assert_ne!(clear.src_buffer, tiny.buffer.handle);
+    assert_eq!(vt.deletions.collect(6), 0);
+    assert_eq!(vt.deletions.collect(7), 1);
+
+    // Neither table fits. Both writes must share one live, non-overlapping spill.
+    register(&mut vt, AssetId::from_path("test/both-tables-spill"))?;
+    let mut full = StagingRingBuffer::new(vt.device.clone(), 16)?;
+    let (both, images) = tick(&mut vt, &mut full, 8, budgets)?;
+    assert!(images.is_empty());
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].src_buffer, both[1].src_buffer);
+    assert_ne!(both[0].src_buffer, full.buffer.handle);
+    assert!(both[0].src_offset + both[0].size <= both[1].src_offset);
+    assert!(both[1].src_offset.is_multiple_of(16));
+    assert_eq!(vt.deletions.collect(7), 0);
+    assert_eq!(vt.deletions.collect(8), 1);
+    let (_, images) = tick(&mut vt, staging, 9, budgets)?;
+    assert!(!images.is_empty());
+    assert_ne!(vt.svt_page_table_cpu[base], 0);
     Ok(())
 }
 

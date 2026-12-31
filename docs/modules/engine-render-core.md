@@ -74,6 +74,7 @@
 - **原子割集与滞回缩放**　`PageWrites::update_cut` 在同一 Staging 批次内原子执行物理页 DMA 写入、`GpuPagedClusterGroup.resident_page_cluster` 更新与父集群 `MESHLET_FLAG_STREAMING_LEAF` 翻转。流式池压力超载时按 $\text{quality\_scale} = 2^{\text{step}/4} \in [1.0, 8.0]$ 提升误差容忍倍率，连续 30 帧压力 $< 0.70$ 后才降档。
 
 #### SVT 时间渐进页表、RVT 脏页旋转与着色器特化标志
+- **SVT 槽位复用与发布**　[纹理注销](../../crates/engine-render-core/src/virtual_texture/registry.rs)归还逻辑编号和页表区间，物理瓦片等 GPU 时间线完成后再用。[纹理上传](../../crates/engine-render-core/src/virtual_texture/upload.rs)在同一批次写入新页表切片与描述符。根瓦片延迟时先写无效页，由[采样器](../../shaders/core/svt.slang)返回缺页默认值。主暂存环不足时，表更新共用一个按已分配页数、对齐和脏描述符数限定容量的临时缓冲，随当帧时间线退役。表写入失败保留脏标记并返回错误。瓦片上传仍受原预算限制。
 - **SVT 32-bit 页表项**
   $$\text{Entry} = (\text{tx}\ \&\ \text{0xFF}) \mid ((\text{ty}\ \&\ \text{0xFF}) \ll 8) \mid ((\text{mip}\ \&\ \text{0xF}) \ll 16) \mid (1 \ll 20) \mid (\text{from\_mip} \ll 21) \mid (\text{fade\_left} \ll 25)$$
   新精细页装入时置 `fade_left = 7`，在 8 帧内与祖先粗页做三线性时间淡入。
@@ -107,6 +108,8 @@
 在仓库根目录运行 `cargo test --locked -p engine-render-core`。
 
 `geometry_streaming::tests::retired_dag_rejects_old_io_and_feedback_after_slot_reuse` 在同一设备上复用资产编号，篡改仍能解码的保底页修补记录，检查拒绝注册、恢复归档后重试和再次退役。夹具只检查设备资源与上传计划，未提交合成几何绘制。
+
+`virtual_texture::tests::disk_and_runtime_tiles_keep_root_fallback_and_discard_stale_generations` 复用非零描述符与页表区间，在主环只能放描述符及两表都放不下时，检查清零、复制范围、临时缓冲退役和后续根瓦片重试。该用例检查上传命令，屏幕采样效果需另做画面对照。
 
 从丢弃计数、溢出帧和绑定代次追查缺失实例。先运行 CPU 资源测试，再做真机加载、切换、长路线和关停。正常负载应无溢出、无实例丢弃，超限后应能恢复。
 
