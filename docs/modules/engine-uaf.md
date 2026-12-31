@@ -14,6 +14,14 @@
 
 构建期解析图与骨架绑定。每个实例保留自己的播放相位、历史及过渡状态，求值时按有效分支取样并混合。休眠、唤醒和切镜都要区分可继承的相位与应重置的历史。
 
+### 姿态历史的采样与发布
+
+[`PoseHistory`](../../crates/engine-uaf/src/history.rs) 在图更新前按读者需求选择停用、脚部或完整历史。初次停用时不分配时间戳和挂载旋转数组。阶段、关节布局或容量变化时清空旧记录。固定步角色在 [Mover 接受位移后](../../crates/engine-uaf/src/program/simulation.rs) 写历史，展示插值不会重复推进。
+
+远景角色可能省略脚踝求解。[`PoseAssembly`](../../crates/engine-uaf/src/traits/presentation.rs) 在需要脚部历史时，按 [`JointPlan`](../../crates/engine-uaf/src/motion_bank/lod.rs) 找到最近保留祖先，用该祖先的蒙皮变换和脚踝绑定姿态重建位置。这与画面上继承的变换一致，也避免读取工作线程上一个角色的临时姿态。
+
+[`CapturePoseHistory`](../../crates/engine-uaf/src/program/vm/eval.rs) 先暂存浮点通道。正向运动学求值后，`record` 仅在采样到期时将通道与姿态写入同一槽，稳定通道复用原有名称。外部显式调用 `record_curves` 仍可修订最新槽。非固定步角色选择 `Published` 时，[物理融合](../../crates/engine-sim/src/sim_runtime/animation/post.rs) 仅能修订同一时间戳的槽。采样间隔内查询关节和曲线，以最近样本的实际年龄作为插值起点。脚部速度的分母为相邻两个样本的时间差。
+
 ### 自动步态与缺片
 
 `AnimationGraph::locomotion` 根据水平速度给出目标步态。`MotionBank::locomotion_range` 再查可用片段。没有 PoseSearch 和旧式 KD 索引时，缺跑步改用步行，缺步行改用跑步，两者都缺时尝试待机。回退使用实际选中步态的参考速度。没有任何匹配片段时保持无范围约束。状态机仍报告物理状态，实际片段要查 `current_sample` 所在区间。验证动作还要核对最终姿态或蒙皮矩阵，连续变化的样本编号也可能来自待机循环。
@@ -212,6 +220,8 @@
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-uaf`。
+
+修改历史采样时，用[环形历史测试](../../crates/engine-uaf/src/history/tests.rs)检查跨帧物理修订、脚速和插值，再用[固定步动画图](../../crates/engine-uaf/src/program/tests/simulation.rs)观察曲线随采样更新和槽位复用。
 
 对照 24、60、120 Hz 的同一路径，观察脚滑、转向过渡和上下台阶。结合 `cargo test --locked -p engine-sim` 复测唤醒、重采样与多角色状态隔离。
 

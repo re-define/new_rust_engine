@@ -154,7 +154,11 @@ fn distant_bone_lod_prunes_distal_joints_while_keeping_valid_palette() {
     let stack = TraitStack::default();
     let pool = WorkerPool::new("dist-lod", 2);
     let mut near_actor = actor(&bank, 16);
-    let mut far_actor = near_actor.clone();
+    let mut far_actor = actor(&bank, 17);
+    // The dense actor fills the same worker scratch with a different gait.
+    near_actor.desired_clip_range = bank.sample_range_by_prefix("run");
+    far_actor.desired_clip_range = bank.sample_range_by_prefix("idle");
+    far_actor.history.request(crate::HistoryScope::Feet);
     let mut jobs = [
         PoseJob {
             ctx: context(&bank),
@@ -186,4 +190,14 @@ fn distant_bone_lod_prunes_distal_joints_while_keeping_valid_palette() {
     assert_eq!(jobs[1].instance.solved_joints, distant_kept.len());
     assert_eq!(jobs[1].instance.palette.len(), 21);
     assert!(jobs[1].instance.palette.iter().all(|m| m.is_finite()));
+    let far = &jobs[1].instance;
+    for ankle in binding.ankles_left_right.map(Option::unwrap) {
+        assert!(!distant_kept.contains(&ankle));
+        let displayed = (far.palette[ankle] * binding.bind_model[ankle].w_axis).truncate();
+        let sampled = far.history.joint_position(ankle, 0.).unwrap();
+        assert!(
+            sampled.abs_diff_eq(displayed, 1e-6),
+            "{sampled} != {displayed}"
+        );
+    }
 }

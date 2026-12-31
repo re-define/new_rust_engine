@@ -118,10 +118,10 @@ impl EvaluationVm {
                 Task::CapturePoseHistory(hist_idx) => {
                     let node = &graph.history_nodes[hist_idx];
                     let pose = &inst.current_pose;
-                    inst.history.record_curves(
+                    inst.history.stage_curves(
                         node.curve_channels
                             .iter()
-                            .filter_map(|(name, ch)| Some((name.clone(), ch.get(pose)?))),
+                            .filter_map(|(name, ch)| Some((name.as_str(), ch.get(pose)?))),
                     );
                 }
                 Task::OffsetRootBone(idx) => {

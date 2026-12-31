@@ -458,6 +458,19 @@ impl PoseAssembly<'_> {
                     *m = corr * *m;
                 }
             }
+            if let Some(plan) = self.lod
+                && history.scope() == crate::HistoryScope::Feet
+            {
+                // A distant ankle inherits its retained ancestor's skin transform. Its
+                // unsolved model slot may still contain another actor's worker scratch.
+                for ankle in self.rig.binding.ankles_left_right.into_iter().flatten() {
+                    if let Ok(i) = plan.inherited.binary_search_by_key(&ankle, |&(j, _)| j) {
+                        let parent = plan.inherited[i].1;
+                        let skin = global[parent] * self.rig.skeleton.inverse_bind_matrices[parent];
+                        global[ankle] = skin * self.rig.binding.bind_model[ankle];
+                    }
+                }
+            }
         }
         let mount = ctx.world_rot.inverse() * ctx.mesh_to_world;
         let stage = ctx.bank.graph.evaluation().history;

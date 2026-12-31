@@ -30,6 +30,51 @@ fn rigged_bank() -> MotionBank {
 }
 
 #[test]
+fn fixed_step_curve_capture_keeps_the_previous_accepted_sample() {
+    let mut bank = bank();
+    let graph = json!({
+        "root": "history",
+        "channels": {"grip": {"default": 0.0}},
+        "nodes": [
+            {"id": "pose", "op": "sequence", "clip": "walk_41",
+             "tracks": {"grip": [[0.0, 0.0], [1.0, 1.0]]}},
+            {"id": "history", "op": "pose_history", "input": "pose",
+             "pose_count": 2, "sampling_interval_s": 2.0 * FIXED_DT, "collected_curves": ["grip"]}
+        ]
+    });
+    bank.set_evaluation_graph(graph.to_string().as_bytes())
+        .unwrap();
+    let grip = bank.graph.evaluation().channel::<f32>("grip").unwrap();
+    let skeleton = lod::hierarchy(&bank);
+    let binding = SkeletonBankBinding::build(&skeleton, &bank);
+    let rig = Some(StepRig {
+        skeleton: &skeleton,
+        binding: &binding,
+    });
+    let mut a = actor(&bank, 7);
+    a.enable_simulation(GraphDrive::FollowMover);
+    let stack = TraitStack::default();
+    let ctx = context(&bank);
+    let mut accepted = Vec::new();
+    for id in 1..=7 {
+        let root = stack.update_step(id, &ctx, &mut a, rig).unwrap();
+        assert!(stack.evaluate_step(id, &ctx, &mut a, rig, root));
+        let current = grip.get(&a.current_pose).unwrap();
+        if id % 2 == 1 {
+            accepted.push(current);
+        } else {
+            assert_ne!(Some(&current), accepted.last());
+        }
+        assert_eq!(a.history.curve_value("grip", 0.), accepted.last().copied());
+        if let Some((age, _)) = a.history.frame(1) {
+            let previous = accepted[accepted.len() - 2];
+            assert!((a.history.curve_value("grip", age).unwrap() - previous).abs() < 1e-6);
+        }
+    }
+    assert_eq!(a.history.len(), 2);
+}
+
+#[test]
 fn display_cadence_cannot_advance_nodes_duplicate_events_or_change_fixed_history() {
     let bank = rigged_bank();
     let skeleton = lod::hierarchy(&bank);

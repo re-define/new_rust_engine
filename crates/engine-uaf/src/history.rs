@@ -130,6 +130,9 @@ impl PoseHistory {
     }
 
     fn resize_buffers(&mut self) {
+        if matches!(self.samples, Samples::Disabled) {
+            return;
+        }
         let cap = self.capacity();
         self.times.resize(cap, 0.0);
         self.mounts.resize(cap, Quat::IDENTITY);
@@ -275,8 +278,12 @@ impl PoseHistory {
         }
     }
     pub fn joint_position(&self, joint: usize, age: f32) -> Option<Vec3> {
-        let mut newer = self.position(self.index(0)?, joint)?;
-        let mut t = 0.;
+        let latest = self.index(0)?;
+        let mut newer = self.position(latest, joint)?;
+        let mut t = self.age(latest);
+        if age <= t {
+            return Some(newer);
+        }
         for back in 1..self.len {
             let index = self.index(back)?;
             let dt = self.age(index);
@@ -294,25 +301,36 @@ impl PoseHistory {
     /// Stored as pending for the upcoming `record()` slot and mirrored onto the active
     /// ring slot if a pose has already been recorded.
     pub fn record_curves(&mut self, values: impl IntoIterator<Item = (String, f32)>) {
-        let cap = self.capacity();
-        if self.curves.len() < cap {
-            self.curves.resize_with(cap, Vec::new);
-        }
-        if self.times.len() < cap {
-            self.times.resize(cap, 0.0);
-        }
-        if self.mounts.len() < cap {
-            self.mounts.resize(cap, Quat::IDENTITY);
-        }
-        self.pending_curves.clear();
-        for (name, v) in values {
-            if v.is_finite() {
-                self.pending_curves.push((name, v));
-            }
-        }
+        self.stage_curves(values);
         if self.len > 0 {
-            self.curves[self.latest].clone_from(&self.pending_curves);
+            self.commit_curves();
         }
+    }
+
+    /// VM capture precedes FK and the sampling decision. Leave the last accepted slot intact.
+    pub(crate) fn stage_curves<N: AsRef<str> + Into<String>>(
+        &mut self,
+        values: impl IntoIterator<Item = (N, f32)>,
+    ) {
+        copy_curves(&mut self.pending_curves, values);
+    }
+
+    fn commit_curves(&mut self) {
+        if self.pending_curves.is_empty() {
+            if let Some(slot) = self.curves.get_mut(self.latest) {
+                slot.clear();
+            }
+            return;
+        }
+        if self.curves.len() < self.capacity() {
+            self.curves.resize_with(self.capacity(), Vec::new);
+        }
+        copy_curves(
+            &mut self.curves[self.latest],
+            self.pending_curves
+                .iter()
+                .map(|(name, v)| (name.as_str(), *v)),
+        );
     }
 
     /// Interpolated historical float curve value at `age` seconds in the past.
@@ -331,8 +349,12 @@ impl PoseHistory {
                 .find(|(k, _)| k == name)
                 .map(|&(_, v)| v);
         }
-        let mut newer = find_at(self.index(0)?)?;
-        let mut t = 0.0f32;
+        let latest = self.index(0)?;
+        let mut newer = find_at(latest)?;
+        let mut t = self.age(latest);
+        if age <= t {
+            return Some(newer);
+        }
         for back in 1..self.len {
             let idx = self.index(back)?;
             let dt = self.age(idx);
@@ -353,7 +375,7 @@ impl PoseHistory {
     pub fn foot_features(&self, mirrored: bool) -> Option<[f32; 12]> {
         let now = self.index(0)?;
         let before = self.index(1)?;
-        let dt = self.age(before);
+        let dt = (self.times[now] - self.times[before]) as f32;
         if !(1e-5..=0.25).contains(&dt) {
             return None;
         }
@@ -419,7 +441,7 @@ impl PoseHistory {
             && self.stage == stage
             && self.foot_joints == feet
             && layout_matches
-            && self.times.len() == self.capacity()
+            && (scope == HistoryScope::Disabled || self.times.len() == self.capacity())
         {
             return;
         }
@@ -503,15 +525,13 @@ impl PoseHistory {
             } else {
                 0.0
             };
+        } else if self.times[self.latest] != self.time {
+            // A paused frame between samples cannot replace an older timestamp.
+            return;
         }
         self.mounts[self.latest] = mount;
         self.times[self.latest] = self.time;
-        if !self.pending_curves.is_empty() {
-            if self.curves.len() < cap {
-                self.curves.resize_with(cap, Vec::new);
-            }
-            self.curves[self.latest].clone_from(&self.pending_curves);
-        }
+        self.commit_curves();
         match &mut self.samples {
             Samples::Disabled => unreachable!(),
             Samples::Full(frames) => {
@@ -537,6 +557,7 @@ impl PoseHistory {
     pub fn publish(&mut self, binding: &SkeletonBankBinding, palette: &[Mat4]) {
         if self.stage != PoseStage::Published
             || self.is_empty()
+            || self.times[self.latest] != self.time
             || self.joints != palette.len()
             || self.joints != binding.bind_model.len()
         {
@@ -569,6 +590,27 @@ impl PoseHistory {
             }
         }
     }
+}
+
+/// The VM supplies the same channel names on steady frames. Reuse their owned storage
+/// in both the staging buffer and each ring slot.
+fn copy_curves<N: AsRef<str> + Into<String>>(
+    dst: &mut Vec<(String, f32)>,
+    values: impl IntoIterator<Item = (N, f32)>,
+) {
+    let mut written = 0;
+    for (name, value) in values {
+        if !value.is_finite() {
+            continue;
+        }
+        match dst.get_mut(written) {
+            Some((key, v)) if key.as_str() == name.as_ref() => *v = value,
+            Some(slot) => *slot = (name.into(), value),
+            None => dst.push((name.into(), value)),
+        }
+        written += 1;
+    }
+    dst.truncate(written);
 }
 
 #[cfg(test)]

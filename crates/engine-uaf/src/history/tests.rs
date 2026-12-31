@@ -126,6 +126,48 @@ fn history_uses_actual_hip_relative_joints_and_replaces_publication_in_place() {
 }
 
 #[test]
+fn skipped_sample_keeps_published_pose_velocity_and_interpolation_times() {
+    let binding = test_binding();
+    let mut h = PoseHistory::default();
+    h.configure(PoseHistoryConfig {
+        sampling_interval_s: 0.125,
+        collected_curves: vec!["speed".into()],
+        ..Default::default()
+    });
+    h.prepare(PoseStage::Published, HistoryScope::Full, &binding, 3);
+    let pose = |x| {
+        [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::X * x),
+            Mat4::IDENTITY,
+        ]
+    };
+    for x in [0.0, 1.0] {
+        h.record(0.125, Quat::IDENTITY, &pose(-1.0));
+        h.publish(&binding, &pose(x));
+        h.record_curves([("speed".into(), x)]);
+    }
+
+    h.record(0.03125, Quat::IDENTITY, &pose(2.0));
+    h.publish(&binding, &pose(3.0));
+    let (age, latest) = h.frame(0).unwrap();
+    assert_eq!(age, 0.03125);
+    assert_eq!(latest, &pose(1.0));
+    assert_eq!(h.foot_features(false).unwrap()[6], 8.0);
+    let midpoint = age + 0.0625;
+    assert_eq!(h.joint_position(1, midpoint), Some(Vec3::X * 0.5));
+    assert_eq!(h.curve_value("speed", midpoint), Some(0.5));
+
+    h.record(0., Quat::IDENTITY, &pose(8.0));
+    h.publish(&binding, &pose(9.0));
+    assert_eq!(h.frame(0), Some((age, &pose(1.0)[..])));
+    h.record(0.09375, Quat::IDENTITY, &pose(4.0));
+    h.publish(&binding, &pose(5.0));
+    assert_eq!(h.frame(0).unwrap().1, &pose(5.0));
+    assert_eq!(h.frame(1).unwrap().1, &pose(1.0));
+}
+
+#[test]
 fn configurable_capacity_sampling_curves_sparse_bones_and_root_recovery() {
     let binding = test_binding();
     let mut h = PoseHistory::default();

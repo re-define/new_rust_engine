@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub(crate) struct JointPlan {
     pub joints: Box<[usize]>,
     pub channels: Box<[usize]>,
+    /// Omitted joint to retained ancestor, sorted by joint for sparse history lookups.
     pub inherited: Box<[(usize, usize)]>,
     pub rig: Option<FullBodyRig>,
 }
