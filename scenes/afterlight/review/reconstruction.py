@@ -6,7 +6,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from build import HERE, MEASUREMENTS, ROOT, read_rows
+from build import FPS, HERE, ROOT, read_rows
 
 MODES = {
     "taa": ("TAA", "", "--aa taa"),
@@ -15,21 +15,23 @@ MODES = {
     "dlaa": ("DLAA", "Dlaa Native", "--aa dlaa"),
     "rrnat": ("RR Native", "DlssRayReconstruction Native", "--denoise rr"),
 }
-KEYS = [0, 50, 100, 150, 200, 250, 299]
+SECONDS = 10
+FRAMES = FPS * SECONDS
+KEYS = [*range(0, FRAMES - 1, FRAMES // 6), FRAMES - 1]
 
 
 def verify(folder, name):
     log = (folder / f"{name}.log").read_text(encoding="utf-8", errors="replace")
     provider = re.findall(
-        r"^\[Reconstruction\] (.+?) \d+x\d+ -> 1920x1080", log, re.MULTILINE
+        r"^\[Reconstruction\] (.+?) (\d+x\d+) -> 1920x1080", log, re.MULTILINE
     )
     expected = MODES[name][1]
     if (
-        provider != ([expected] if expected else [])
+        [item[0] for item in provider] != ([expected] if expected else [])
         or "unavailable, using native" in log
         or "evaluation failed" in log
-        or "300 frames @ 30 fps" not in log
-        or "10.000000 s, 600 fixed steps" not in log
+        or f"{FRAMES} frames @ {FPS} fps" not in log
+        or f"{SECONDS:.6f} s, {SECONDS * 60} fixed steps" not in log
     ):
         raise ValueError(f"Unexpected provider or incomplete recording. See {name}.log")
     files = [folder / f"{name}.mp4"]
@@ -37,6 +39,7 @@ def verify(folder, name):
     for path in files:
         if not path.is_file() or not path.stat().st_size:
             raise FileNotFoundError(path)
+    return provider[0][1] if provider else "1920x1080"
 
 
 def capture(folder, studio):
@@ -60,9 +63,9 @@ def capture(folder, studio):
         "fixed",
         "0",
         "--seconds",
-        "10",
+        str(SECONDS),
         "--fps",
-        "30",
+        str(FPS),
     ]
     for name in MODES:
         if any((folder / (name + suffix)).exists() for suffix in ("", ".mp4", ".log")):
@@ -84,27 +87,32 @@ def capture(folder, studio):
         verify(folder, name)
 
 
-def build(folder):
-    data = {
-        row["backend"]: row for row in read_rows(MEASUREMENTS / "reconstruction.csv")
+def build(folder, reference=None):
+    modes = {
+        name: {"label": label, "flags": flags, "input": verify(folder, name)}
+        for name, (label, _, flags) in MODES.items()
     }
-    modes = {}
-    for name, (label, _, flags) in MODES.items():
-        verify(folder, name)
-        row = data[label]
-        modes[name] = {
-            "label": label,
-            "flags": flags,
-            "input": row["input"],
-            "ms": row["wall_mean_ms"],
-            "severe": row["1080p_steady_motion_gt22"],
-        }
+    if reference:
+        rows = read_rows(reference / "reconstruction.csv")
+        data = {row["backend"]: row for row in rows}
+        if len(data) != len(rows) or set(data) != {m["label"] for m in modes.values()}:
+            raise ValueError("Expected one reconstruction reference per mode")
+        for mode in modes.values():
+            row = data[mode["label"]]
+            if row["input"] != mode["input"] or row["output"] != "1920x1080":
+                raise ValueError(f"Unmatched reference resolution for {mode['label']}")
+            mode["ms"] = float(row["wall_mean_ms"])
+            mode["severe"] = int(row["1080p_steady_motion_gt22"])
+            if mode["ms"] <= 0 or mode["severe"] < 0:
+                raise ValueError(f"Invalid reference values for {mode['label']}")
     page = (HERE / "reconstruction.html").read_text(encoding="utf-8")
     for file in ("review.css", "reconstruction.js"):
         page = page.replace(
             "{{" + file + "}}", (HERE / file).read_text(encoding="utf-8")
         )
-    payload = json.dumps({"modes": modes, "keys": KEYS}, allow_nan=False)
+    payload = json.dumps(
+        {"modes": modes, "keys": KEYS, "fps": FPS}, allow_nan=False
+    )
     page = page.replace("{{data}}", payload.replace("<", r"\u003c"))
     path = folder / "Compare.html"
     path.write_text(page, encoding="utf-8")
@@ -122,9 +130,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--capture", action="store_true", help="Record the five modes first"
     )
+    parser.add_argument(
+        "--reference", type=Path, help="Include separate benchmark CSVs from this directory"
+    )
     opt = parser.parse_args()
     destination = opt.output.resolve()
     destination.mkdir(parents=True, exist_ok=True)
     if opt.capture:
         capture(destination, opt.studio)
-    build(destination)
+    build(destination, opt.reference)

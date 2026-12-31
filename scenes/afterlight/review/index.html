@@ -18,7 +18,7 @@
     <button aria-pressed="false" data-go="light">阴影对比</button>
     <button aria-pressed="false" data-go="gpu">GPU 剔除</button>
   </nav>
-  <div class="equipment"><span class="dot"></span>VULKAN &nbsp;/&nbsp; RTX 5070</div>
+  <div class="equipment"><span class="dot"></span>VULKAN &nbsp;/&nbsp; AFTERLIGHT</div>
 </header>
 <main>
   <section id="tour">
@@ -63,12 +63,12 @@
     <div class="timeline">
       <canvas id="chart" aria-hidden="true"></canvas>
       <div id="head"></div>
-      <input id="scrub" type="range" min="0" max="2999" aria-label="定位视频帧" value="0">
+      <input id="scrub" type="range" min="0" aria-label="定位视频帧" value="0">
     </div>
     <div class="ticks" aria-hidden="true"><span>0 s</span><span>20</span><span>40</span><span>60</span><span>80</span><span>100 s</span></div>
     <div class="row note">
       <span><i></i>交接附加行　<i class="gold"></i>视内表示变化　<i class="pink"></i>亮度报警</span>
-      <span>30 FPS · 1080p · 空格播放，方向键逐帧 · <a href="film.csv" download>逐帧 CSV ↓</a></span>
+      <span>1080p · 空格播放，方向键逐帧 · <a href="film.csv" download>逐帧 CSV ↓</a></span>
     </div>
     <p class="detail">时间轴按各自峰值的平方根显示，便于看见较小的变化。交接行表示同时保留的新旧几何，表示变化按视内静态物件计数。亮度报警也可能来自镜头运动。逐帧数据来自编码前的引擎输出，录像为 H.264 压缩画面。</p>
   </section>
@@ -85,12 +85,12 @@
     <div class="row note"><a id="viewMega" target="_blank" rel="noopener">打开光追原图 ↗</a>
       <div class="row"><button id="zoom" aria-pressed="false">放大 2×</button><button id="reset">分界居中</button></div>
       <a id="viewVsm" target="_blank" rel="noopener">打开 VSM 原图 ↗</a></div>
-    <p class="detail">拖动分界对比原始 1920×1080 截图。放大后移动指针选择细节，按住拖动时视角固定。左边对主光和指定的局部灯追踪遮挡。右边的方向光使用 VSM 与远级阴影，局部灯沿屏幕空间深度最多查询 1.2 米。留意吧台器皿下的阴影、树冠和地面。</p>
+    <p class="detail">拖动分界对比原始 1920×1080 截图。放大后移动指针选择细节，按住拖动时视角固定。两侧分别指定主光 MegaGeometry 和 VSM，局部灯沿用场景配置。留意吧台器皿下的阴影、树冠和地面。</p>
   </section>
   <section id="gpu" hidden>
     <div class="eyebrow">GEOMETRY &nbsp; / &nbsp; 1920 × 1080</div>
     <h1>高面数场景的遮挡剔除</h1>
-    <p class="detail">同一路线，48 名机器人，固定 20:39，每轮 1,200 帧。下方比较主视图提交量，体素砖、阴影和光追单独计量。</p>
+    <p class="detail">下方为单独导入的历史基准。主视图提交量不含体素砖、阴影和光追。</p>
     <div id="bars"></div>
     <div class="row note"><span><i></i>NDAG　 <i class="gold"></i>普通索引 Mesh</span><span>每帧百万三角形 · 两轮平均</span></div>
     <h2>单独启用各级 Hi-Z</h2>
@@ -98,7 +98,7 @@
     <thead><tr><th>路径</th><th>BVH 节点</th><th>网格簇</th><th>体素砖</th><th>主视图三角形</th><th>图形队列均值</th><th>两轮 P95 均值</th></tr></thead>
     <tbody id="layers"></tbody>
     </table></div>
-    <p class="detail">表格使用另一组开启 GPU 队列时间戳的运行，每种设置按正反顺序各测一轮。关闭分层仅跳过实例空间层，保留三级遮挡。两组均保留普通网格剔除和 NDAG 屏幕误差控制。数据来自此机器的发布构建，重新录制视频不会重测此表。</p>
+    <p class="detail">表格使用另一组开启 GPU 队列时间戳的运行，每种设置按正反顺序各测一轮。关闭分层仅跳过实例空间层，保留三级遮挡。两组均保留普通网格剔除和 NDAG 屏幕误差控制。重新录制视频不会重测此表。</p>
   </section>
 </main>
 <script type="application/json" id="measurements">{{data}}</script>

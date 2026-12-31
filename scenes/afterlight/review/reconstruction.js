@@ -1,11 +1,12 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const {modes, keys} = JSON.parse($("data").textContent);
+const {modes, keys, fps} = JSON.parse($("data").textContent);
 const panels = ["A", "B"];
 const videos = panels.map(id => $("video" + id));
 const [a, b] = videos;
-const fps = 30;
 const last = keys.at(-1);
+$("timeline").max = last;
+if (!Object.values(modes).every(mode => "ms" in mode)) $("reference").remove();
 let frame = 0;
 let playing = false;
 let still = true;
@@ -82,8 +83,10 @@ function choose(id) {
   $(id === "A" ? "leftName" : "rightName").textContent = item.label;
   $("size" + id).textContent = item.input.replace("x", "×");
   $("flags" + id).textContent = item.flags;
-  $("ms" + id).textContent = item.ms;
-  $("count" + id).textContent = item.severe;
+  if ($("reference")) {
+    $("ms" + id).textContent = item.ms;
+    $("count" + id).textContent = item.severe;
+  }
 }
 
 for (const id of panels) {

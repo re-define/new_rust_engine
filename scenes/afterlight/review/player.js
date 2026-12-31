@@ -5,7 +5,8 @@ const frames = data.frames.map(values =>
   Object.fromEntries(data.columns.map((name, i) => [name, values[i]])));
 const video = $("video");
 const last = frames.length - 1;
-const fps = 30;
+const fps = data.fps;
+$("scrub").max = last;
 const format = new Intl.NumberFormat("zh-CN").format;
 const places = [
   [0, "市场入口"], [9, "汐见食堂"], [21, "市场街区"], [28, "高架列车"],
@@ -206,36 +207,30 @@ $("slider").onpointerdown = e => { if (e.pointerType === "touch") anchor(e); };
 $("reset").onclick = () => { $("slider").value = 50; $("slider").oninput(); };
 showShot(1);
 
-function average(rows, key) {
-  return rows.reduce((sum, r) => sum + Number(r[key]), 0) / rows.length;
-}
-function bar(parent, pct) {
-  parent.appendChild(document.createElement("span")).style.width = pct + "%";
-}
-const scale = Math.max(...data.culling.map(r => Number(r.main_submitted_M)));
-for (const [name, mode] of [["关闭 Hi-Z","none"], ["开启 Hi-Z", "all"]]) {
-  const rows = data.culling.filter(r => r.dag_hiz === mode);
-  const line = document.createElement("div");
-  line.className = "bar";
-  line.appendChild(document.createElement("strong")).textContent = name;
-  const track = line.appendChild(document.createElement("div"));
-  bar(track, 100 * average(rows,"main_ndag_M") / scale);
-  bar(track, 100 * average(rows,"main_indexed_M") / scale);
-  line.appendChild(document.createElement("b")).textContent = average(rows,"main_submitted_M").toFixed(3) + " M";
-  line.appendChild(document.createElement("b")).textContent = average(rows,"fps").toFixed(2) + " FPS";
-  $("bars").append(line);
-}
-for (const [name,mode,flat] of [
-  ["全部启用","all",0], ["仅实例","instance",0], ["仅节点","node",0],
-  ["仅簇","cluster",0], ["关闭遮挡","none",0], ["全开，关闭分层","all",1]
-]) {
-  const runs = data.layers.filter(r => r.dag_hiz === mode && +r.dag_flat === flat);
-  const mean = key => average(runs,key);
-  const tr = $("layers").insertRow();
-  const cells = [name, format(Math.round(mean("nodes"))), format(Math.round(mean("meshlets"))),
-    format(Math.round(mean("hw_bricks")+mean("sw_bricks"))), mean("main_submitted_M").toFixed(3) + " M",
-    mean("gfx_mean_ms").toFixed(3) + " ms", mean("gfx_p95_ms").toFixed(3) + " ms"];
-  cells.forEach(cell => { tr.insertCell().textContent = cell; });
+if (!data.culling) {
+  document.querySelector('[data-go="gpu"]').remove();
+  $("gpu").remove();
+} else {
+  const scale = Math.max(...data.culling.map(r => r.main_submitted_M));
+  for (const row of data.culling) {
+    const line = document.createElement("div");
+    line.className = "bar";
+    line.appendChild(document.createElement("strong")).textContent = row.name;
+    const track = line.appendChild(document.createElement("div"));
+    for (const value of [row.main_ndag_M, row.main_indexed_M]) {
+      track.appendChild(document.createElement("span")).style.width = 100 * value / scale + "%";
+    }
+    line.appendChild(document.createElement("b")).textContent = row.main_submitted_M.toFixed(3) + " M";
+    line.appendChild(document.createElement("b")).textContent = row.fps.toFixed(2) + " FPS";
+    $("bars").append(line);
+  }
+  for (const row of data.layers) {
+    const tr = $("layers").insertRow();
+    const cells = [row.name, format(Math.round(row.nodes)), format(Math.round(row.meshlets)),
+      format(Math.round(row.hw_bricks + row.sw_bricks)), row.main_submitted_M.toFixed(3) + " M",
+      row.gfx_mean_ms.toFixed(3) + " ms", row.gfx_p95_ms.toFixed(3) + " ms"];
+    cells.forEach(cell => { tr.insertCell().textContent = cell; });
+  }
 }
 for (const tab of document.querySelectorAll("nav button")) {
   tab.onclick = () => {

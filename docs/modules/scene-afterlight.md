@@ -60,6 +60,22 @@ $$\Delta x(t) = L - \Big|\big((x_0 + L + v t) \bmod 4L\big) - 2L\Big| - x_0$$
 
 重复经过区块边界并折返，观察人群、车流、建筑切换与灯光一致性。用 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu` 复核夜间和白天路线，检验远景空洞、实例丢弃与资源退役。
 
+### 离线画面对照
+
+从仓库根运行 [`review/build.py`](../../scenes/afterlight/review/build.py) 可生成百秒巡游、逐帧流送和同机位阴影对照。另用 [`reconstruction.py`](../../scenes/afterlight/review/reconstruction.py) 对比五种重建模式，需要 [NGX](render-ngx.md)。后者校验实际后端、固定步、录像与关键帧，发生回退即失败。
+
+```powershell
+. ./scripts/release-binary.ps1
+$studio = Build-ReleaseBinary -Name citadel-studio -Options @('--features','dlss')
+$run = Join-Path 'target/tmp' ("afterlight-" + [guid]::NewGuid().ToString('N'))
+foreach ($task in 'build','reconstruction') {
+    python -B -X utf8 "scenes/afterlight/review/$task.py" --capture --studio $studio --output (Join-Path $run $task)
+    if ($LASTEXITCODE -ne 0) { throw "$task capture failed" }
+}
+```
+
+复用同一 `--output` 并省略 `--capture` 可重建页面。仅当需要附上独立历史基准时传 `--reference <目录>`，巡游读取 `afterlight-culling.csv` 和 `afterlight-layers.csv`，重建读取 `reconstruction.csv`。缺项、重复或分辨率不匹配要检查报表来源。不要把录像耗时当作实时性能。
+
 ### 回归观察点
 
 - **行人与足锁**　行人名册按注册顺序保留远处休眠者。Pico 行走样本每 24 帧前进 0.8 m（30 Hz），足锁回归在往返两向纵向速度达 1 m/s 且持续 0.5 s 后比对 `display_pose(alpha)` 与蒙皮调色板计算的踝关节世界位置，水平偏移须 $< 4\text{ mm}$。

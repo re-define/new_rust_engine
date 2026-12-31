@@ -9,7 +9,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-MEASUREMENTS = ROOT / "docs/measurements"
+FPS = 30
+TOUR_SECONDS = 100
 SHOTS = (
     ("市场入口", 0),
     ("汐见食堂", 0.17),
@@ -73,9 +74,9 @@ def render(folder, studio):
             "--hour",
             "20.65",
             "--seconds",
-            "100",
+            str(TOUR_SECONDS),
             "--fps",
-            "30",
+            str(FPS),
             "--record-video",
             folder / "Afterlight.mp4",
             "--stream-report",
@@ -93,14 +94,14 @@ def read_rows(path):
 
 def trace(path):
     rows = read_rows(path)
-    if len(rows) != 3000:
-        raise ValueError("Expected the full 100 s / 30 FPS Afterlight tour.")
+    if len(rows) != TOUR_SECONDS * FPS:
+        raise ValueError(f"Expected the full {TOUR_SECONDS} s / {FPS} FPS Afterlight tour.")
     result = []
     for i, row in enumerate(rows):
         if (
             int(row["video_frame"]) != i
             or int(row["frame"]) != int(rows[0]["frame"]) + i
-            or not math.isclose(float(row["pts_s"]), i / 30, abs_tol=1e-6)
+            or not math.isclose(float(row["pts_s"]), i / FPS, abs_tol=1e-6)
         ):
             raise ValueError(f"Video time mismatch at frame {i}")
         result.append(
@@ -109,7 +110,31 @@ def trace(path):
     return result
 
 
-def build(folder):
+def reference_rows(path, groups, fields):
+    """Imported benchmarks are two independent sweeps, not video frame timings."""
+    rows = read_rows(path)
+    result = []
+    seen = set()
+    for (mode, flat), label in groups.items():
+        matched = [
+            row for row in rows
+            if row["dag_hiz"] == mode and row.get("dag_flat") == flat
+        ]
+        if len(matched) != 2 or matched[0]["run"] == matched[1]["run"]:
+            raise ValueError(f"{path}: expected two distinct runs for {label}")
+        seen.update(row["run"] for row in matched)
+        values = {key: sum(float(r[key]) for r in matched) / 2 for key in fields}
+        if values["main_submitted_M"] <= 0 or not all(
+            math.isfinite(value) and value >= 0 for value in values.values()
+        ):
+            raise ValueError(f"{path}: invalid benchmark values for {label}")
+        result.append({"name": label, **values})
+    if len(seen) != len(rows):
+        raise ValueError(f"{path}: unexpected or repeated run")
+    return result
+
+
+def build(folder, reference=None):
     media = [folder / "Afterlight.mp4"] + [
         folder / "shadows" / mode / f"shot_{i:02}.png"
         for i in range(len(SHOTS))
@@ -122,13 +147,24 @@ def build(folder):
         "columns": COLUMNS,
         "frames": trace(folder / "film.csv"),
         "shots": SHOTS,
-        "culling": read_rows(MEASUREMENTS / "afterlight-culling.csv")
-        if (MEASUREMENTS / "afterlight-culling.csv").is_file()
-        else [],
-        "layers": read_rows(MEASUREMENTS / "afterlight-layers.csv")
-        if (MEASUREMENTS / "afterlight-layers.csv").is_file()
-        else [],
+        "fps": FPS,
     }
+    if reference:
+        data["culling"] = reference_rows(
+            reference / "afterlight-culling.csv",
+            {("none", None): "关闭 Hi-Z", ("all", None): "开启 Hi-Z"},
+            ("fps", "main_ndag_M", "main_indexed_M", "main_submitted_M"),
+        )
+        data["layers"] = reference_rows(
+            reference / "afterlight-layers.csv",
+            {
+                ("all", "0"): "全部启用", ("instance", "0"): "仅实例",
+                ("node", "0"): "仅节点", ("cluster", "0"): "仅簇",
+                ("none", "0"): "关闭遮挡", ("all", "1"): "全开，关闭分层",
+            },
+            ("nodes", "meshlets", "hw_bricks", "sw_bricks", "main_submitted_M",
+             "gfx_mean_ms", "gfx_p95_ms"),
+        )
     page = (HERE / "index.html").read_text(encoding="utf8")
     for key in ("review.css", "player.js"):
         page = page.replace("{{" + key + "}}", (HERE / key).read_text(encoding="utf8"))
@@ -150,9 +186,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--capture", action="store_true", help="Render video and shadow pairs first"
     )
+    parser.add_argument(
+        "--reference", type=Path, help="Include separate benchmark CSVs from this directory"
+    )
     opt = parser.parse_args()
     destination = opt.output.resolve()
     destination.mkdir(parents=True, exist_ok=True)
     if opt.capture:
         render(destination, opt.studio)
-    build(destination)
+    build(destination, opt.reference)
