@@ -23,7 +23,15 @@
 | `BlockHeader` | `#[repr(C, align(64))]` · **64 B** | 位于每个 64 KiB 块首条缓存行（`0..64`）：`block_id: BlockId` (`+0`, 4 B)、`chunk_slot: u32` (`+4`, 4 B)、`archetype_id: u32` (`+8`, 4 B)、`count: u16` (`+12`, 2 B)、`capacity: u16` (`+14`, 2 B)、`version: u64` (`+16`, 8 B)、`_reserved: [u64; 5]` (`+24..64`, 40 B) |
 | `WorldMemoryArena` | 宿主独占连续堆 | `alloc_zeroed` 一次性分配 `total_blocks * 65536` B（64 B 对齐）；单块借出与归还均为 $O(1)$，归还 $k$ 块为 $O(k)$（仅计块池，实体通知与组件回收另计）；`free_list` 逆序填入 `(0..total_blocks).rev()`，`allocated_bitmap: Vec<u64>`（每块 1 bit）在 `free_block` 强断言防双重释放，访问器做 `debug_assert!(is_allocated(id))` |
 | `EntityTags` | `#[repr(transparent)]` · **16 B** | `u128` 位图：位 `0..7` 空间流送（`MOVABLE=0`, `SPATIALLY_LOADED=1`, `PERSISTENT=3`）；位 `8..15` 物理（`PHYSICS_CAPABLE=8`, `PHYSICS_ACTIVE=9`, `KINEMATIC=10`, `DYNAMIC_BODY=11`, `STATIC_COLLIDER=12`）；位 `16..23` 动画移动（`HAS_SKELETON=16`, `UAF_ACTIVE=17`, `MOVER_ENABLED=18`）；位 `24..39` 渲染光照（`VISIBLE=24`, `CAST_SHADOW=25`, `TRADITIONAL_MESH=26`, `CLUSTER_LOD=27`, `VOXEL_FOLIAGE=28`, `LIGHT=29`, `WIND_ANIMATED=35`）；位 `40..128` 共 88 位由 `TagRegistry` 动态分配 |
-| `GameplayTag` | Newtype · **4 B** | `u32` 驻留句柄（`INVALID = u32::MAX`）；内部 `TagEntry` 预存 `ancestors: Vec<GameplayTag>`（`[self, parent, ...]`）支持无字符串切分层级匹配 |
+| `GameplayTag` | Newtype · **4 B** | 注册表内的 `u32` 编号，保留 `u32::MAX` 为无效值。每个条目只存直接父标签，同次注册新增的前缀共享完整名称的字符存储 |
+
+### 玩法标签的注册与恢复
+
+[世界](../../crates/engine-world/src/world.rs)为每个实例创建独立的 `GameplayTagRegistry`，把实体标签集作为稀疏组件挂接。[动态实体休眠](../../crates/engine-world/src/world/dynamic.rs)时按名称保存，重访时在目标世界重新注册。同一数字在两个世界可能代表不同名称，跨世界传递必须先解析名称。
+
+[注册表](../../crates/engine-core/src/gameplay_tags.rs)从叶子向上查找已登记的前缀，随后按父先子后的顺序迭代分配编号。单条新路径的名称与父链存储量随名称字节数和层数线性增长。层级匹配先拒绝越界编号，再沿父链回溯，最多访问一条祖先链。[移动修改器](../../crates/engine-mover/src/modifiers.rs)和[动画选择器](../../crates/engine-uaf/src/chooser.rs)共用这个判断。
+
+`GameplayTagContainer` 保持原有 `tags` 数组格式。反序列化时先排序、去重并拒绝无效哨兵，使二分查找和删除与逐个 `add` 得到的集合一致。容器自身无法确认编号属于哪个世界。
 
 ### 关键接口契约
 
@@ -105,5 +113,7 @@ $$
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-core`。
+
+标签回归 `deep_tags_reuse_prefixes_and_only_registered_handles_match` 检查深层中文分支、父子匹配与越界编号。`deserialized_tags_obey_the_same_set_invariants_as_insertions` 检查乱序和重复输入的查找、增删、再编码及无效哨兵拒绝。
 
 若出现旧实体复活，记录索引与代次并对照槽的释放顺序。若固定步数异常，先比对同帧的 `StepPlan` 和丢弃时间，再排查具体系统。
