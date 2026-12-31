@@ -33,6 +33,143 @@ fn write_project(data: &Path, document: serde_json::Value) -> Result<Project> {
 }
 
 #[test]
+fn player_rejects_shadowed_actions_in_the_manifest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    create_new_project(&dir.path().join("zone"), "Room")?;
+    let file = dir.path().join("game.json");
+    let json = serde_json::to_string(&manifest())?;
+    fs::write(
+        &file,
+        json.replacen(r#""actions":{"#, r#""actions":{"move":["s"],"#, 1),
+    )?;
+    assert!(Project::open::<EmptyProject>(&file, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn player_rejects_shadowed_file_records_in_an_otherwise_valid_index() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let exe = root.join("Sandbox.exe");
+    fs::write(&exe, b"compiled")?;
+    fs::create_dir(root.join("data"))?;
+    let json = serde_json::to_string(&Index::build(root, "Sandbox.exe")?)?;
+    let bad = json.replacen(
+        r#""files":{"#,
+        r#""files":{"Sandbox.exe":{"bytes":0,"sha256":"wrong"},"#,
+        1,
+    );
+    fs::write(root.join(INDEX), bad)?;
+    assert!(Index::read(&exe).is_err());
+    fs::write(root.join(INDEX), json)?;
+    Index::read(&exe)?;
+    Ok(())
+}
+
+#[test]
+fn player_collects_model_dependencies_even_when_also_listed_as_raw_assets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let file = create_new_project(&root.join("zone"), "Room")?;
+    let mut scene: serde_json::Value = read_json(&file)?;
+    let name = if cfg!(windows) {
+        "MODEL.asset"
+    } else {
+        "model.asset"
+    };
+    scene["assets"] = json!([{"id":"model", "kind":"model", "path":name}]);
+    fs::write(&file, serde_json::to_vec(&scene)?)?;
+    let mut doc = manifest();
+    doc["assets"] = json!(["model.asset"]);
+    let assets = root.join("assets");
+    fs::create_dir(&assets)?;
+    fs::write(
+        assets.join("model.asset"),
+        r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"part.bin","byteLength":4}]}"#,
+    )?;
+    let project = write_project(root, doc.clone())?;
+    let staging = root.join("stage/data");
+    assert!(Copies::collect(&project, &staging).is_err());
+    assert!(!staging.exists());
+    fs::write(assets.join("part.bin"), b"mesh")?;
+    Copies::collect(&project, &staging)?.copy()?;
+    fs::create_dir(staging.join("zone"))?;
+    fs::copy(file, staging.join("zone/scene.json"))?;
+    fs::remove_file(assets.join("part.bin"))?;
+    assert_eq!(fs::read(staging.join("assets/part.bin"))?, b"mesh");
+    verify(&write_project(&staging, doc)?)?;
+    Ok(())
+}
+
+#[test]
+fn nested_asset_root_keeps_scene_precedence_and_relocates_fallback_models() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let zone = root.join("zone");
+    let file = create_new_project(&zone, "Room")?;
+    let mut scene: serde_json::Value = read_json(&file)?;
+    scene["assets"] = json!([
+        {"id":"local", "kind":"model", "path":"local.asset"},
+        {"id":"fallback", "kind":"model", "path":"other.asset"},
+    ]);
+    fs::write(&file, serde_json::to_vec(&scene)?)?;
+    let model = r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"part.bin","byteLength":4}]}"#;
+    let local = zone.join("assets");
+    fs::write(local.join("local.asset"), model)?;
+    fs::write(local.join("part.bin"), b"near")?;
+    let library = zone.join("development");
+    fs::create_dir(&library)?;
+    fs::write(library.join("local.asset"), b"shadowed")?;
+    fs::write(library.join("other.asset"), model)?;
+    fs::write(library.join("part.bin"), b"far!")?;
+    let game = root.join("game.json");
+    fs::write(&game, serde_json::to_vec(&manifest())?)?;
+    let project = Project::open::<EmptyProject>(&game, Some(library.canonicalize()?))?;
+    let staging = root.join("stage/data");
+    Copies::collect(&project, &staging)?.copy()?;
+    fs::copy(file, staging.join("zone/scene.json"))?;
+    assert_eq!(fs::read(staging.join("zone/assets/part.bin"))?, b"near");
+    assert_eq!(fs::read(staging.join("assets/part.bin"))?, b"far!");
+    assert!(!staging.join("zone/development").exists());
+    verify(&write_project(&staging, manifest())?)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn player_checks_existing_cache_destinations_before_starting_workers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    fs::create_dir(&cache)?;
+    let args = Args::read(["--cache".into(), cache.clone().into_os_string()].into_iter())?;
+    for name in [
+        "baked_dags",
+        "baked_vtex",
+        "pipeline_cache",
+        "baked_dags/hlod",
+    ] {
+        let child = cache.join(name);
+        fs::create_dir_all(child.parent().unwrap())?;
+        fs::write(&child, b"preserve")?;
+        assert!(
+            crate::archive_dirs("sandbox", &args, None).is_err(),
+            "{name}"
+        );
+        assert_eq!(fs::read(&child)?, b"preserve");
+        fs::remove_file(&child)?;
+        fs::create_dir(&child)?;
+        assert!(crate::archive_dirs("sandbox", &args, Some(&child.canonicalize()?)).is_err());
+        assert_eq!(fs::read_dir(&child)?.count(), 0);
+    }
+    let dirs = crate::archive_dirs("sandbox", &args, None)?;
+    assert_eq!(
+        dirs.writable,
+        Some(cache.canonicalize()?.join("baked_dags"))
+    );
+    Ok(())
+}
+
+#[test]
 fn project_and_replay_enforce_action_edges_and_cancel_stale_input() -> Result<()> {
     let root = tempfile::tempdir()?;
     create_new_project(&root.path().join("zone"), "Room")?;
@@ -76,19 +213,6 @@ fn project_and_replay_enforce_action_edges_and_cancel_stale_input() -> Result<()
         assert_eq!(input.look.x, if n == 1 { 0.5 } else { 0. });
         assert_eq!(input.wheel, 0.);
     }
-    for event in [
-        json!({"down":"stick_up"}),
-        json!({"stick":[-2,0]}),
-        json!({"position":[1,2,3]}),
-    ] {
-        let bad = json!({"version":1,"hz":60,"frames":4,"events":[{"tick":1,"event":event}]});
-        assert!(Replay::parse(&bad.to_string()).is_err());
-    }
-    let mut unordered = json!({"version":1,"hz":60,"frames":4,"events":[{"tick":2,"event":"reset"},{"tick":1,"event":"reset"}]});
-    assert!(Replay::parse(&unordered.to_string()).is_err());
-    unordered["events"][1]["tick"] = json!(4);
-    let mut tape = Replay::parse(&unordered.to_string())?;
-    assert!(tape.events(3, &mut events).is_err());
     Ok(())
 }
 

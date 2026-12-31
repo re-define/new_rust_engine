@@ -13,6 +13,8 @@ mod session;
 use anyhow::{Context, Result};
 use engine_sim::game::GameProject;
 pub use project::{ExportSettings, GameManifest, Profile, RuntimeSettings};
+#[cfg(windows)]
+use std::path::{Path, PathBuf};
 use std::{env, process::ExitCode};
 
 pub fn run<P: GameProject>() -> ExitCode {
@@ -55,7 +57,7 @@ fn start<P: GameProject>() -> Result<()> {
             .transpose()?;
         if let Some(dir) = &args.report {
             anyhow::ensure!(
-                !dir.try_exists()?,
+                !output_exists(dir)?,
                 "choose a new report directory {}",
                 dir.display()
             );
@@ -74,22 +76,13 @@ fn start<P: GameProject>() -> Result<()> {
 fn archive_dirs(
     id: &str,
     args: &cli::Args,
-    install: Option<&std::path::Path>,
+    install: Option<&Path>,
 ) -> Result<engine_assets::ArchiveDirs> {
     let writable = if args.no_cache {
         None
     } else {
-        let result = desktop::cache_dir(id, args.cache.as_deref()).and_then(|dir| {
-            check_output(&dir, install)?;
-            std::fs::create_dir_all(&dir)
-                .with_context(|| format!("create cache {}", dir.display()))?;
-            // Existing directories may be readable but not writable. Check
-            // once before starting any workers or assembling Vulkan pipelines.
-            tempfile::NamedTempFile::new_in(&dir)
-                .and_then(|probe| probe.close())
-                .with_context(|| format!("write cache {}", dir.display()))?;
-            Ok(dir.canonicalize()?.join("baked_dags"))
-        });
+        let result = desktop::cache_dir(id, args.cache.as_deref())
+            .and_then(|dir| prepare_cache(&dir, install));
         match result {
             Ok(dir) => Some(dir),
             Err(error) if args.cache.is_none() && install.is_some() => {
@@ -107,19 +100,62 @@ fn archive_dirs(
     })
 }
 
+/// Existing subdirectories can have independent permissions or redirect
+/// writes into the installation. Keep absent caches lazy as before.
 #[cfg(windows)]
-fn check_output(dir: &std::path::Path, install: Option<&std::path::Path>) -> Result<()> {
+fn prepare_cache(dir: &Path, install: Option<&Path>) -> Result<PathBuf> {
+    check_output(dir, install)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create cache {}", dir.display()))?;
+    let root = dir.canonicalize()?;
+    let dags = root.join("baked_dags");
+    let probe = |path: &Path| {
+        tempfile::NamedTempFile::new_in(path)
+            .and_then(|file| file.close())
+            .with_context(|| format!("write cache {}", path.display()))
+    };
+    probe(&root)?;
+    for path in [
+        dags.clone(),
+        dags.join("hlod"),
+        root.join("baked_vtex"),
+        root.join("pipeline_cache"),
+    ] {
+        if output_exists(&path)? {
+            check_output(&path, install)?;
+            probe(&path)?;
+        }
+    }
+    Ok(dags)
+}
+
+#[cfg(windows)]
+fn output_exists(path: &Path) -> Result<bool> {
+    // A dangling link is an existing entry and must fail resolution. Only a
+    // missing component can be treated as a future output directory.
+    match path.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("inspect {}", path.display())),
+        Ok(_) => Ok(true),
+    }
+}
+
+#[cfg(windows)]
+fn check_output(dir: &Path, install: Option<&Path>) -> Result<()> {
     let Some(game) = install else { return Ok(()) };
     let path = std::path::absolute(dir)?;
     for ancestor in path.ancestors() {
-        if ancestor.try_exists()? {
-            anyhow::ensure!(
-                !ancestor.canonicalize()?.starts_with(game),
-                "write outside the installed game: {}",
-                dir.display()
-            );
-            return Ok(());
+        if !output_exists(ancestor)? {
+            continue;
         }
+        let resolved = ancestor
+            .canonicalize()
+            .with_context(|| format!("resolve output {}", ancestor.display()))?;
+        anyhow::ensure!(
+            !resolved.starts_with(game),
+            "write outside the installed game: {}",
+            dir.display()
+        );
+        return Ok(());
     }
     anyhow::bail!("missing output volume for {}", dir.display())
 }

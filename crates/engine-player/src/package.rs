@@ -1,13 +1,13 @@
 //! Publish a complete, relocatable directory. The staging directory is on
 //! the destination volume. Nothing refers back to the source after cooking.
-use crate::project::{Project, contained, read_json, relative};
+use crate::project::{Project, contained, read_json, relative, unique_entries};
 use anyhow::{Context, Result, ensure};
 use engine_baker::OfflineBaker;
-use engine_sim::{game::GameProject, resolve_asset_path};
+use engine_sim::{SceneAssetKind, game::GameProject, resolve_asset_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -32,7 +32,9 @@ fn fingerprint(path: &Path) -> Result<Fingerprint> {
     let mut buffer = [0u8; 65536];
     let mut bytes = 0;
     loop {
-        let n = file.read(&mut buffer)?;
+        let n = file
+            .read(&mut buffer)
+            .with_context(|| format!("hash {}", path.display()))?;
         if n == 0 {
             break;
         }
@@ -50,11 +52,14 @@ fn fingerprint(path: &Path) -> Result<Fingerprint> {
 struct Index {
     version: u32,
     executable: String,
+    #[serde(deserialize_with = "unique_entries")]
     files: BTreeMap<String, Fingerprint>,
 }
 
-fn scan(root: &Path, path: &Path, out: &mut BTreeMap<String, Fingerprint>) -> Result<()> {
-    let info = path.symlink_metadata()?;
+fn package_metadata(path: &Path) -> Result<fs::Metadata> {
+    let info = path
+        .symlink_metadata()
+        .with_context(|| format!("inspect {}", path.display()))?;
     ensure!(
         !info.is_symlink(),
         "package contains a link {}",
@@ -71,26 +76,51 @@ fn scan(root: &Path, path: &Path, out: &mut BTreeMap<String, Fingerprint>) -> Re
             path.display()
         );
     }
-    if info.is_dir() {
-        for entry in fs::read_dir(path)? {
-            scan(root, &entry?.path(), out)?;
+    Ok(info)
+}
+
+/// Walk actual names, never paths supplied by the index. Both publication
+/// and validation use the same normalization and reject links before descent.
+fn scan(
+    root: &Path,
+    executable: &str,
+    mut visit: impl FnMut(&Path, String, u64) -> Result<()>,
+) -> Result<()> {
+    let data = root.join("data");
+    ensure!(
+        package_metadata(&data)?.is_dir(),
+        "expected directory {}",
+        data.display()
+    );
+    let mut pending = vec![data];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).with_context(|| format!("list {}", dir.display()))? {
+            let path = entry?.path();
+            let info = package_metadata(&path)?;
+            if info.is_dir() {
+                pending.push(path);
+            } else {
+                ensure!(info.is_file(), "unsupported file type {}", path.display());
+                visit(&path, relative(path.strip_prefix(root)?)?, info.len())?;
+            }
         }
-    } else {
-        ensure!(info.is_file(), "unsupported file type {}", path.display());
-        let key = relative(path.strip_prefix(root)?)?;
-        ensure!(
-            out.insert(key, fingerprint(path)?).is_none(),
-            "duplicate package path"
-        );
     }
-    Ok(())
+    let exe = root.join(executable);
+    let info = package_metadata(&exe)?;
+    ensure!(info.is_file(), "expected executable file {}", exe.display());
+    visit(&exe, relative(Path::new(executable))?, info.len())
 }
 
 impl Index {
     fn build(dir: &Path, executable: &str) -> Result<Self> {
         let mut files = BTreeMap::new();
-        scan(dir, &dir.join("data"), &mut files)?;
-        scan(dir, &dir.join(executable), &mut files)?;
+        scan(dir, executable, |path, key, _| {
+            ensure!(
+                files.insert(key, fingerprint(path)?).is_none(),
+                "duplicate package path"
+            );
+            Ok(())
+        })?;
         Ok(Self {
             version: 1,
             executable: executable.into(),
@@ -98,9 +128,15 @@ impl Index {
         })
     }
 
-    fn read(exe: &Path) -> Result<Self> {
+    fn read(exe: &Path) -> Result<String> {
         let dir = exe.parent().context("executable has no parent")?;
-        let expected: Self = read_json(&dir.join(INDEX))?;
+        let index = dir.join(INDEX);
+        ensure!(
+            package_metadata(&index)?.is_file(),
+            "expected a file at {}",
+            index.display()
+        );
+        let mut expected: Self = read_json(&index)?;
         ensure!(
             expected.version == 1
                 && exe
@@ -108,70 +144,97 @@ impl Index {
                     .is_some_and(|s| s.eq_ignore_ascii_case(&expected.executable)),
             "incompatible package or executable name"
         );
-        let actual = Self::build(dir, &expected.executable)?;
-        for (key, record) in &expected.files {
+        // Consume the private map as files match. No second index, hashing
+        // unlisted payloads or reading files whose size already disagrees.
+        scan(dir, &expected.executable, |path, key, len| {
+            let record = expected
+                .files
+                .remove(&key)
+                .with_context(|| format!("unindexed or duplicate game file {key}"))?;
             ensure!(
-                actual.files.get(key) == Some(record),
+                record.bytes == len && fingerprint(path)? == record,
                 "missing or modified game file {key}"
             );
+            Ok(())
+        })?;
+        if let Some((key, _)) = expected.files.first_key_value() {
+            anyhow::bail!("missing or modified game file {key}");
         }
-        ensure!(
-            actual.files.len() == expected.files.len(),
-            "unindexed files under data"
-        );
-        Ok(expected)
+        Ok(expected.executable)
     }
 }
 
 pub(crate) fn installed<P: GameProject>(exe: &Path) -> Result<Project> {
-    let index = Index::read(exe)?;
+    let executable = Index::read(exe)?;
     let project = Project::open::<P>(&exe.parent().unwrap().join(MANIFEST), None)?;
     ensure!(
-        project.manifest.export.executable == index.executable,
+        project.manifest.export.executable == executable,
         "project and package executable differ"
     );
     Ok(project)
 }
 
 #[derive(Default)]
-struct Copies(BTreeMap<PathBuf, PathBuf>);
+struct Copies(BTreeMap<PathBuf, CopySource>);
+
+struct CopySource {
+    from: PathBuf,
+    to: PathBuf,
+    scanned_model: bool,
+}
 
 impl Copies {
-    fn add(&mut self, base: &Path, name: &Path, target: &Path) -> Result<()> {
-        let source = contained(base, name)?;
-        let dest = target.join(name);
-        if let Some(previous) = self.0.get(&dest) {
-            ensure!(
-                *previous == source,
-                "conflicting sources for {}",
-                dest.display()
-            );
-            return Ok(());
-        }
-        if name
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("gltf") || e.eq_ignore_ascii_case("glb"))
-        {
+    fn add(&mut self, base: &Path, name: &Path, target: &Path, kind: SceneAssetKind) -> Result<()> {
+        let source = self.record(target.join(name), contained(base, name)?)?;
+        // A manifest entry or a buffer URI may already have scheduled this
+        // file for copying without discovering its own model dependencies.
+        if kind.resolve(name) == SceneAssetKind::Model && !source.scanned_model {
+            source.scanned_model = true;
             let parent = name.parent().unwrap();
-            let deps = engine_assets::gltf_dependencies(&fs::read(&source)?)
-                .with_context(|| format!("read dependencies of {}", source.display()))?;
+            let bytes = fs::read(&source.from)
+                .with_context(|| format!("read model {}", source.from.display()))?;
+            let deps = engine_assets::gltf_dependencies(&bytes)
+                .with_context(|| format!("read dependencies of {}", source.from.display()))?;
+            // The importer resolves URIs beside the referenced name, even
+            // when a source file is an alias of another file in the project.
+            let model_dir = base.join(parent);
+            if !deps.is_empty() && !parent.as_os_str().is_empty() {
+                ensure!(
+                    model_dir.canonicalize()?.starts_with(base.canonicalize()?),
+                    "model directory outside root {}",
+                    model_dir.display()
+                );
+            }
+            let output = target.join(parent);
             for dep in deps {
-                let file = contained(source.parent().unwrap(), &dep)?;
-                self.record(target.join(parent).join(dep), file)?;
+                let file = contained(&model_dir, &dep)?;
+                self.record(output.join(dep), file)?;
             }
         }
-        self.record(dest, source)
+        Ok(())
     }
 
-    fn record(&mut self, dest: PathBuf, source: PathBuf) -> Result<()> {
-        if let Some(previous) = self.0.insert(dest.clone(), source.clone()) {
-            ensure!(
-                previous == source,
-                "conflicting sources for {}",
-                dest.display()
-            );
+    fn record(&mut self, to: PathBuf, from: PathBuf) -> Result<&mut CopySource> {
+        let key = if cfg!(windows) {
+            PathBuf::from(to.as_os_str().to_ascii_lowercase())
+        } else {
+            to.clone()
+        };
+        match self.0.entry(key) {
+            Entry::Vacant(entry) => Ok(entry.insert(CopySource {
+                from,
+                to,
+                scanned_model: false,
+            })),
+            Entry::Occupied(entry) => {
+                ensure!(
+                    entry.get().from == from,
+                    "conflicting sources for {}",
+                    to.display()
+                );
+                Ok(entry.into_mut())
+            }
         }
-        Ok(())
     }
 
     fn collect(project: &Project, data: &Path) -> Result<Self> {
@@ -179,7 +242,7 @@ impl Copies {
         let scene_out = &data.join(project.manifest.entry.parent().unwrap());
         let mut copies = Self::default();
         for file in &project.manifest.assets {
-            copies.add(&project.assets, file, target)?;
+            copies.add(&project.assets, file, target, SceneAssetKind::Auto)?;
         }
         let scene = &project.scene;
         for entry in scene.declared_assets() {
@@ -190,17 +253,25 @@ impl Copies {
                 &project.assets,
                 name,
             );
-            if let Ok(file) = resolved.strip_prefix(scene.directory()) {
-                copies.add(scene.directory(), file, scene_out)?;
+            // A custom development library can itself be under the scene
+            // directory. Only declared scene search paths survive the cook.
+            if let Ok(file) = resolved.strip_prefix(scene.directory())
+                && (file == name
+                    || scene
+                        .asset_roots()
+                        .iter()
+                        .any(|root| file == root.join(name)))
+            {
+                copies.add(scene.directory(), file, scene_out, entry.kind)?;
             } else {
-                copies.add(&project.assets, name, target)?;
+                copies.add(&project.assets, name, target, entry.kind)?;
             }
         }
         Ok(copies)
     }
 
     fn copy(self) -> Result<()> {
-        for (to, from) in self.0 {
+        for CopySource { to, from, .. } in self.0.into_values() {
             fs::create_dir_all(to.parent().unwrap())?;
             let mut output =
                 fs::File::create_new(&to).with_context(|| format!("create {}", to.display()))?;
@@ -281,6 +352,8 @@ pub(crate) fn export<P: GameProject>(
 
     let index = Index::build(root, binary)?;
     serde_json::to_writer_pretty(fs::File::create_new(root.join(INDEX))?, &index)?;
+    let file_count = index.files.len();
+    drop(index);
     Index::read(&player)?;
     fs::rename(root, destination).context("publish complete game directory")?;
     drop(stage.keep());
@@ -291,7 +364,7 @@ pub(crate) fn export<P: GameProject>(
         bake.unique_dags,
         bake.stream_pages,
         bake.vtex_total,
-        index.files.len()
+        file_count
     );
     Ok(())
 }

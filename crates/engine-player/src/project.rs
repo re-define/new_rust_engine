@@ -8,10 +8,11 @@ use engine_sim::{
     SceneClock, ScenePackage, SceneRegistry,
     game::{ActionMap, GameInput, GameProject},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 use std::{
-    collections::BTreeSet,
-    fs,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fmt, fs,
+    marker::PhantomData,
     path::{Component, Path, PathBuf},
 };
 
@@ -59,6 +60,7 @@ pub struct GameManifest {
     pub logic: String,
     pub entry: PathBuf,
     pub assets: Vec<PathBuf>,
+    #[serde(deserialize_with = "unique_entries")]
     pub actions: ActionMap,
     pub runtime: RuntimeSettings,
     pub export: ExportSettings,
@@ -209,6 +211,44 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T
     let text = fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
     serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .with_context(|| format!("parse {}", file.display()))
+}
+
+/// Named actions and indexed files must have one unambiguous definition.
+/// Normal BTreeMap deserialization silently replaces the earlier value.
+pub(crate) fn unique_entries<'de, D, V>(input: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: de::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct Unique<V>(PhantomData<V>);
+
+    impl<'de, V: Deserialize<'de>> de::Visitor<'de> for Unique<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("an object with unique keys")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut result = BTreeMap::new();
+            while let Some(name) = map.next_key::<String>()? {
+                match result.entry(name) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(map.next_value()?);
+                    }
+                    Entry::Occupied(entry) => {
+                        return Err(de::Error::custom(format_args!(
+                            "duplicate key {:?}",
+                            entry.key()
+                        )));
+                    }
+                }
+            }
+            Ok(result)
+        }
+    }
+
+    input.deserialize_map(Unique(PhantomData))
 }
 
 /// Normalize separators for the file index. Reject alternate data streams,

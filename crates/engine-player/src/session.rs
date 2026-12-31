@@ -18,31 +18,45 @@ use engine_sim::{
 use engine_world::MessageCursor;
 use std::{
     fs::File,
+    io::Read,
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
+
+fn prepare_replay(args: &mut Args) -> Result<Option<Replay>> {
+    let Some(path) = &args.replay else {
+        return Ok(None);
+    };
+    // Check and read the same handle. If a writer extends the file after
+    // metadata was read, the extra byte makes Replay::parse reject it.
+    const LIMIT: u64 = Replay::MAX_SOURCE_BYTES as u64;
+    let file = File::open(path).with_context(|| format!("open input tape {}", path.display()))?;
+    ensure!(
+        file.metadata()?.len() <= LIMIT,
+        "input tape too large: {}",
+        path.display()
+    );
+    let mut source = String::new();
+    file.take(LIMIT + 1)
+        .read_to_string(&mut source)
+        .with_context(|| format!("read input tape {}", path.display()))?;
+    let tape =
+        Replay::parse(&source).with_context(|| format!("parse input tape {}", path.display()))?;
+    ensure!(
+        args.captures.last().is_none_or(|&n| n <= tape.frames),
+        "capture outside input tape"
+    );
+    args.fixed_hz = Some(tape.hz);
+    args.frames = Some(tape.frames);
+    Ok(Some(tape))
+}
 
 pub(crate) fn run<P: GameProject>(
     project: Project,
     mut args: Args,
     dag_dirs: engine_assets::ArchiveDirs,
 ) -> Result<()> {
-    let mut replay = if let Some(file) = &args.replay {
-        ensure!(
-            file.metadata()?.len() <= 16 * 1024 * 1024,
-            "input tape too large"
-        );
-        let tape = Replay::parse(&std::fs::read_to_string(file)?)?;
-        ensure!(
-            args.captures.iter().all(|&n| n <= tape.frames),
-            "capture outside input tape"
-        );
-        args.fixed_hz = Some(tape.hz);
-        args.frames = Some(tape.frames);
-        Some(tape)
-    } else {
-        None
-    };
+    let mut replay = prepare_replay(&mut args)?;
     let settings = &project.manifest.runtime;
     let profile = args.profile.unwrap_or(settings.profile);
     let extent = [settings.width, settings.height];
@@ -245,6 +259,43 @@ impl Audio {
                     .collect(),
             )?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_commits_its_clock_only_after_size_and_capture_checks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input.json");
+        let mut args = Args::read(
+            [
+                "--replay".into(),
+                path.clone().into_os_string(),
+                "--report".into(),
+                dir.path().join("report").into_os_string(),
+                "--capture".into(),
+                "1,3".into(),
+            ]
+            .into_iter(),
+        )?;
+        File::create_new(&path)?.set_len(Replay::MAX_SOURCE_BYTES as u64 + 1)?;
+        let err = prepare_replay(&mut args)
+            .err()
+            .context("accepted an oversized input tape")?;
+        assert!(err.to_string().contains("input tape too large"));
+        assert_eq!((args.fixed_hz, args.frames), (None, None));
+        std::fs::write(&path, r#"{"version":1,"hz":75,"frames":2,"events":[]}"#)?;
+        assert!(prepare_replay(&mut args).is_err());
+        assert_eq!((args.fixed_hz, args.frames), (None, None));
+        std::fs::write(&path, r#"{"version":1,"hz":75,"frames":3,"events":[]}"#)?;
+        let tape = prepare_replay(&mut args)?.context("missing replay")?;
+        assert_eq!((args.fixed_hz, args.frames), (Some(75), Some(3)));
+        assert_eq!((tape.hz, tape.frames), (75, 3));
+        assert!(!args.report.unwrap().exists());
         Ok(())
     }
 }

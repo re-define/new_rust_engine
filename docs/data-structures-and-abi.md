@@ -19,8 +19,8 @@
 | --- | --- | --- |
 | [game.json](../games/skyway/game.json) | `id`、`title`、`logic`、`entry`、`assets` | ID 使用 1–64 位小写字母、数字与短横线，隔离用户缓存。入口相对清单目录，素材相对资产根 |
 | 同一清单 | `actions`、`runtime`、`export` | 动作名映射到非空且无重复的逻辑绑定列表。渲染宽高 640–7680 与 360–4320 像素，`look_scale` 为弧度每逻辑像素。发布配置含 Cargo 包、目标和 EXE 文件名 |
-| [package.json 生成器](../crates/engine-player/src/package.rs) | `executable`、`files` | 每项以正斜杠相对路径为键，记录 `bytes` 与 64 个小写十六进制字符的 SHA-256。目录内的链接和重解析点拒绝纳入。额外的 `data` 文件也会拒绝 |
-| [输入录像](../games/skyway/route-input.json) | `hz`、`frames`、`events` | 上限 16 MiB，频率 10–480 Hz。事件按从 1 开始的呈现帧号非递减排列，同帧按数组顺序交付。`frames` 是退出上限。暂停时仍可接收事件 |
+| [package.json 生成器](../crates/engine-player/src/package.rs) | `executable`、`files` | 文件键不能重复。每项以正斜杠相对路径为键，记录 `bytes` 与 64 个小写十六进制字符的 SHA-256。目录内的链接和重解析点拒绝纳入。额外的 `data` 文件也会拒绝 |
+| [输入录像](../games/skyway/route-input.json) | `hz`、`frames`、`events` | 由 `Replay::MAX_SOURCE_BYTES` 限制为 16 MiB，频率 10–480 Hz。事件按从 1 开始的呈现帧号非递减排列，同帧按数组顺序交付。`frames` 是退出上限。暂停时仍可接收事件 |
 | [录像事件](../crates/engine-sim/src/game/replay.rs) | `down`、`up`、`stick`、`look`、`scroll`、`reset` | 键边缘、两轴摇杆分量各在 −1 到 1 内、鼠标相对增量、滚轮格数与复位。不能包含传送、检查点或胜负状态 |
 
 开发资源、安装文件与可写缓存的分工见[项目开发与导出](game-projects.md)。项目格式迁移需单独验证旧版本拒绝或转换策略，禁止只改示例文件。
