@@ -13,7 +13,7 @@ use std::{
 
 pub struct Report {
     dir: PathBuf,
-    frames: File,
+    frames: BufWriter<File>,
     gpu: BufWriter<File>,
 }
 
@@ -38,7 +38,7 @@ impl Report {
             "gpu_stride":args.gpu_stride, "captures":args.captures, "streaming":config
         });
         serde_json::to_writer_pretty(File::create_new(dir.join("run.json"))?, &header)?;
-        let frames = File::create_new(dir.join("frames.jsonl"))?;
+        let frames = BufWriter::new(File::create_new(dir.join("frames.jsonl"))?);
         let gpu = BufWriter::new(File::create_new(dir.join("gpu.jsonl"))?);
         Ok(Some(Self { dir, frames, gpu }))
     }
@@ -96,7 +96,9 @@ impl Report {
             "render":rt.fresh_delivery.then(||rendered(rt))
         });
         // A complete line is also a synchronization point for external input tests.
-        writeln!(self.frames, "{value}")?;
+        serde_json::to_writer(&mut self.frames, &value).context("encode frame report")?;
+        self.frames.write_all(b"\n").context("end frame report")?;
+        self.frames.flush().context("publish frame report")?;
         if let Some(image) = &frame.rgba8 {
             image::save_buffer(
                 self.dir.join(format!("{:06}.png", sample.tick)),
