@@ -10,7 +10,7 @@
 
 ## 数据流与生命周期
 
-用户操作通过类型化命令送达拥有者。运行时把检查结果写入新快照，工作台只读取已发布的完整版本。切换项目时用会话代次拒绝过期资产引用，`console_reply` 按序号只显示一次。
+用户操作通过类型化命令送达拥有者。运行时把检查结果写入新快照，工作台只读取已发布的完整版本。切换项目时用会话代次拒绝过期资产引用。
 
 `commands::Audio` 描述操作意图，不携带文件名或设备句柄。`console_reply` 为手柄和音频共用的最近回复，同一份遥测只保留最新回复，UI 按序号去重。 详见[音频手册](engine-audio.md)。
 
@@ -38,7 +38,8 @@
 #### GPU 与显存
 
 1. **队列局部时钟契约（`GpuPass` / `GpuBatch`）**　`start_ms` 仅相对于本帧当前硬件队列的首个时间戳起点，不同队列时钟相互独立。批次内任一 Pass 时间戳未就绪（`None`）时，`GpuBatch::duration_ms()` 整体返回 `None`，不以 `0.0` 污染分位数统计。
-2. **纯观测非侵入契约（`MemoryPressure`）**　仅供遥测告警与报表展示，不反向影响流送决策、队列容量或渲染画质。
+2. **分配与回收**　[Vulkan 分配器](../../crates/engine-rhi-vulkan/src/memory.rs) 通过 `charge` 和 `release` 更新总账与分类账。累计分配字节数和次数包含已释放的资源，达到 `u64::MAX` 后保持饱和，后续分配和释放仍更新在用量与峰值。瞬态内存节省比例按节省量除以物理量与节省量之和计算，分母以 `u128` 相加，总量为零时显示 0%。
+3. **显存压力（`MemoryPressure`）**　仅供遥测告警与报表展示，不反向影响流送决策、队列容量或渲染画质。
 
 ### 计算方法与适用条件
 
@@ -61,7 +62,9 @@ $$
 
 #### 120 帧滚动动态基线卡顿（Hitch）检测
 
-`FrameTimelineHistory` 维护最近 $N \le 120$ 帧样本，推入新帧前根据当前滑动均值 $\bar{t}$ 计算自适应卡顿门限：
+当 [UI 桥已连接或 HUD 可见](../../crates/engine-runtime/src/runtime.rs) 时，[运行时](../../crates/engine-runtime/src/studio.rs) 每帧记录墙钟耗时，暂停仿真时也更新。订阅时间轴时，[快照提取](../../crates/engine-runtime/src/runtime/inspection.rs) 才把有界历史与当帧 RDG 甘特图一起发布给[时间轴面板](../../crates/engine-ui/src/studio/timeline.rs)。
+
+`FrameTimelineHistory` 维护最近 $N \le 120$ 帧样本，推入新帧前根据当前滑动均值 $\bar{t}$ 计算自适应卡顿门限。
 
 $$
 t_{\text{base}} = \begin{cases}
@@ -71,7 +74,9 @@ t_{\text{base}} = \begin{cases}
 t_{\text{hitch}} = \max(20.0\text{ ms},\; 2.0 \cdot t_{\text{base}})
 $$
 
-当 `sample.frame_ms > t_hitch` 时标记 `hitch = true` 并累加 `hitch_count`。`hitch_threshold_ms` 保留判定本帧时使用的阈值，防止尖峰抬高用于解释自身的基线。推入后，P99（与基准报告的 P95）采用最近秩法，经 `select_nth_unstable_by` 直接选取 0 起始升序下标 $\lceil 99N / 100 \rceil - 1$，无需完整排序；窗口满 100 帧时 P99 对应第 99 小样本，单个最慢帧不影响该值。
+当 `sample.frame_ms > t_hitch` 时标记 `hitch = true` 并累加 `hitch_count`。`hitch_threshold_ms` 保留判定本帧时使用的阈值，防止尖峰抬高用于解释自身的基线。
+
+推入后，最近秩 P99 等于升序第 $\lceil 99N / 100 \rceil$ 个样本。窗口不足 100 帧时取最大值，100–120 帧时取第二大值，重复峰值分别计数。计算均值时按时间顺序扫描一次，同时保留这两个值。若将容量扩展到 200 帧或更多，须同步修改秩选择算法，编译期断言会提示此限制。
 
 ## 修改与扩展
 
@@ -91,6 +96,6 @@ $$
 
 ## 验证与排障
 
-在仓库根目录运行 `cargo test --locked -p engine-telemetry --features bridge`。
+在仓库根目录运行 `cargo test --locked -p engine-telemetry --features bridge`。单测逐帧对照完整排序得到的 P99，覆盖 99 到 100 帧的切换、重复尖峰与旧帧逐出，同时验证累计流量饱和后的在用量和大字节数下的瞬态节省比例。
 
 反馈丢失先核对命令是否被处理、快照是否发布、接收端是否已见过该序号。检查延迟统计时分清瞬时值和滚动窗口，避免在快照路径复制整个资产库。

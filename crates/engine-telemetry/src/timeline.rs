@@ -82,22 +82,29 @@ impl FrameTimelineHistory {
     fn recompute_stats(&mut self) {
         let len = self.samples.len();
         debug_assert!((1..=Self::CAPACITY).contains(&len));
-        let mut buf = [0.0f32; Self::CAPACITY];
+        // Nearest-rank P99 skips floor(N / 100) of the slowest frames.
+        // For this window only the two largest values can contribute.
+        const { assert!(Self::CAPACITY < 200) };
+        let mut slowest = f32::from_bits(u32::MAX); // Minimum under total_cmp.
+        let mut second = slowest;
         let mut sum = 0.0f32;
-        for (dst, sample) in buf.iter_mut().zip(self.samples.iter()) {
-            *dst = sample.frame_ms;
+        for sample in &self.samples {
             sum += sample.frame_ms;
+            if sample.frame_ms.total_cmp(&second).is_gt() {
+                second = sample.frame_ms;
+                if second.total_cmp(&slowest).is_gt() {
+                    std::mem::swap(&mut slowest, &mut second);
+                }
+            }
         }
         self.avg_frame_ms = sum / len as f32;
-        // Nearest rank is one-based, including when 99% lands on an exact sample.
-        let rank = (len * 99).div_ceil(100) - 1;
-        let (_, p99, _) = buf[..len].select_nth_unstable_by(rank, f32::total_cmp);
-        self.p99_frame_ms = *p99;
+        self.p99_frame_ms = if len < 100 { slowest } else { second };
     }
 
     #[inline]
     pub fn transient_saved_percent(&self) -> f32 {
-        let total = self.rdg.transient_physical_bytes + self.rdg.transient_saved_bytes;
+        let total = u128::from(self.rdg.transient_physical_bytes)
+            + u128::from(self.rdg.transient_saved_bytes);
         if total == 0 {
             0.0
         } else {
@@ -116,6 +123,33 @@ impl FrameTimelineHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_p99_matches_nearest_rank_across_ties_and_evictions() {
+        let mut history = FrameTimelineHistory::default();
+        let mut elapsed = Vec::new();
+        for frame in 0..4 * FrameTimelineHistory::CAPACITY {
+            let frame_ms = match frame {
+                0 | 100 | 101 => 240.0,
+                120..=239 => (frame - 120) as f32,
+                240..=359 => (359 - frame) as f32,
+                _ => ((frame * 53) % 37) as f32 * 0.7,
+            };
+            history.push(FrameTimingSample {
+                frame_ms,
+                hitch: false,
+            });
+            elapsed.push(frame_ms);
+            let start = elapsed.len().saturating_sub(FrameTimelineHistory::CAPACITY);
+            let window = &elapsed[start..];
+            let mean = window.iter().sum::<f32>() / window.len() as f32;
+            assert_eq!(history.avg_frame_ms, mean, "mean at frame {frame}");
+            let mut sorted = window.to_vec();
+            sorted.sort_unstable_by(f32::total_cmp);
+            let rank = (sorted.len() * 99).div_ceil(100) - 1;
+            assert_eq!(history.p99_frame_ms, sorted[rank], "P99 at frame {frame}");
+        }
+    }
 
     #[test]
     fn timeline_history_bounds_capacity_and_reports_hitch_thresholds() {
@@ -166,5 +200,24 @@ mod tests {
         });
         assert_eq!(h.transient_saved_percent(), 25.0);
         assert_eq!(h.barriers_folded(), 262);
+    }
+
+    #[test]
+    fn transient_saved_percent_handles_large_independent_totals() {
+        let mut history = FrameTimelineHistory::default();
+        assert_eq!(history.transient_saved_percent(), 0.0);
+        for (physical, saved, expected) in [
+            (u64::MAX, u64::MAX, 50.0),
+            (1 << 63, 1 << 63, 50.0),
+            (u64::MAX, u64::MAX / 3, 25.0),
+            (0, u64::MAX, 100.0),
+        ] {
+            history.update_rdg_summary(RdgTelemetrySummary {
+                transient_physical_bytes: physical,
+                transient_saved_bytes: saved,
+                ..Default::default()
+            });
+            assert_eq!(history.transient_saved_percent(), expected);
+        }
     }
 }

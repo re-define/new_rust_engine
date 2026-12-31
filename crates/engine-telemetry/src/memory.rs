@@ -88,8 +88,10 @@ impl GpuMemoryStats {
 
     pub fn charge(&mut self, class: MemoryClass, size: u64, local: bool) {
         self.live.add(size, local);
-        self.allocated_bytes_total += size;
-        self.allocations_total += 1;
+        // Traffic outlives individual allocations. A full historical counter
+        // must not wrap or interrupt updates to the live per-class ledger.
+        self.allocated_bytes_total = self.allocated_bytes_total.saturating_add(size);
+        self.allocations_total = self.allocations_total.saturating_add(1);
         self.classes[class as usize].add(size, local);
         self.peak_device_local_bytes = self
             .peak_device_local_bytes
@@ -179,7 +181,22 @@ pub struct FastGeoSlotStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceMemoryBudget as Heaps, MemoryPressure::*};
+    use super::{DeviceMemoryBudget as Heaps, GpuMemoryStats, MemoryClass, MemoryPressure::*};
+
+    #[test]
+    fn cumulative_traffic_saturates_without_losing_live_allocations() {
+        let mut stats = GpuMemoryStats::default();
+        stats.charge(MemoryClass::Upload, u64::MAX, false);
+        stats.release(MemoryClass::Upload, u64::MAX, false);
+        stats.charge(MemoryClass::Texture, 512, true);
+        assert_eq!(stats.allocated_bytes_total, u64::MAX);
+        assert_eq!(stats.allocations_total, 2);
+        assert_eq!(stats.live.bytes, 512);
+        assert_eq!(stats.live.peak_bytes, u64::MAX);
+        assert_eq!(stats.peak_device_local_bytes, 512);
+        assert_eq!(stats.usage(MemoryClass::Upload).allocations, 0);
+        assert_eq!(stats.usage(MemoryClass::Texture).device_local_bytes, 512);
+    }
 
     #[test]
     fn memory_pressure_gauges_handle_hysteresis_and_unavailable_budgets() {
