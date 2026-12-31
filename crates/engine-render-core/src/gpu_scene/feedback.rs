@@ -1,51 +1,83 @@
 //! GPU->CPU feedback retirement, per-frame light buffers, and skinning palette staging.
 
 use super::*;
+use crate::paging::{FEEDBACK_BYTES, read_feedback};
+use anyhow::Context;
+
+fn readback<'a>(
+    buf: &'a GpuBuffer,
+    bytes: usize,
+    name: &'static str,
+    frame: u64,
+) -> Result<&'a [u8]> {
+    let mapped = buf
+        .read_mapped()
+        .with_context(|| format!("map {name} for frame {frame}"))?;
+    mapped.get(..bytes).with_context(|| {
+        format!(
+            "{name} for frame {frame} requires {bytes} bytes, got {}",
+            mapped.len()
+        )
+    })
+}
+
+impl InFlightSlotPool {
+    /// The render thread already waited for the retired slot's timeline value.
+    pub(crate) fn receive_feedback(&mut self, slot: usize) -> Result<Option<u64>> {
+        let fb = &self.frame_bufs[slot];
+        let Some(frame) = fb.feedback_frame_id else {
+            self.last_gpu_feedback = GpuFeedbackPacket::default();
+            self.last_cluster_args.fill(0);
+            self.last_svt_requests.clear();
+            self.last_geom_feedback_requests.clear();
+            self.last_geom_page_used_bits.fill(0);
+            self.svt_feedback_probe_failures = 0;
+            self.geom_feedback_probe_failures = 0;
+            return Ok(None);
+        };
+        // Validate every column first. A partial read cannot replace the last
+        // complete observation or turn unobserved pages into eviction candidates.
+        let packet = readback(
+            &fb.feedback_readback_buf,
+            size_of::<GpuFeedbackPacket>(),
+            "GpuFeedback",
+            frame,
+        )?;
+        let args = readback(
+            &fb.cluster_args_readback_buf,
+            size_of_val(&self.last_cluster_args),
+            "ClusterArgs",
+            frame,
+        )?;
+        let svt = readback(
+            &fb.svt_feedback_readback_buf,
+            FEEDBACK_BYTES,
+            "SvtFeedback",
+            frame,
+        )?;
+        let geometry = readback(
+            &fb.geom_feedback_readback_buf,
+            FEEDBACK_BYTES,
+            "GeomFeedback",
+            frame,
+        )?;
+        let used = readback(
+            &fb.geom_page_used_bits_readback_buf,
+            size_of_val(&self.last_geom_page_used_bits),
+            "GeomPageUsedBits",
+            frame,
+        )?;
+        self.last_gpu_feedback = bytemuck::pod_read_unaligned(packet);
+        bytemuck::cast_slice_mut(&mut self.last_cluster_args).copy_from_slice(args);
+        bytemuck::cast_slice_mut(&mut self.last_geom_page_used_bits).copy_from_slice(used);
+        self.svt_feedback_probe_failures = read_feedback(svt, &mut self.last_svt_requests);
+        self.geom_feedback_probe_failures =
+            read_feedback(geometry, &mut self.last_geom_feedback_requests);
+        Ok(Some(frame))
+    }
+}
 
 impl GpuSceneCache {
-    /// The render thread already waited for the retired slot's timeline value.
-    pub(crate) fn receive_feedback(&mut self, slot: usize) -> Result<()> {
-        let s = &mut self.slots;
-        s.last_svt_requests.clear();
-        if s.frame_bufs[slot].feedback_frame_id.is_some() {
-            if let Ok(bytes) = s.frame_bufs[slot].feedback_readback_buf.read_mapped()
-                && bytes.len() >= std::mem::size_of::<GpuFeedbackPacket>()
-            {
-                s.last_gpu_feedback = *bytemuck::from_bytes::<GpuFeedbackPacket>(
-                    &bytes[..std::mem::size_of::<GpuFeedbackPacket>()],
-                );
-            }
-            let args_bytes = std::mem::size_of_val(&s.last_cluster_args);
-            if let Ok(cbytes) = s.frame_bufs[slot].cluster_args_readback_buf.read_mapped()
-                && cbytes.len() >= args_bytes
-            {
-                s.last_cluster_args
-                    .copy_from_slice(bytemuck::cast_slice(&cbytes[..args_bytes]));
-            }
-            let fb = &s.frame_bufs[slot];
-            s.svt_feedback_probe_failures = crate::paging::read_feedback(
-                fb.svt_feedback_readback_buf.read_mapped()?,
-                &mut s.last_svt_requests,
-            );
-            s.geom_feedback_probe_failures = crate::paging::read_feedback(
-                fb.geom_feedback_readback_buf.read_mapped()?,
-                &mut s.last_geom_feedback_requests,
-            );
-            s.last_geom_page_used_bits = [0u32; GeometryStreamingSystem::USED_BITS_WORDS];
-            let used_bytes = GeometryStreamingSystem::USED_BITS_WORDS * 4;
-            if let Ok(ubytes) = s.frame_bufs[slot]
-                .geom_page_used_bits_readback_buf
-                .read_mapped()
-                && ubytes.len() >= used_bytes
-            {
-                s.last_geom_page_used_bits
-                    .copy_from_slice(bytemuck::cast_slice(&ubytes[..used_bytes]));
-            }
-        }
-
-        Ok(())
-    }
-
     pub(crate) fn write_lights(&mut self, slot: usize, snapshot: &RenderSnapshot) -> Result<()> {
         let count = snapshot.scene.lights.len().min(Self::MAX_LIGHTS);
         self.world.active_light_count = count as u32;

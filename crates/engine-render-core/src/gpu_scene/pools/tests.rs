@@ -58,7 +58,58 @@ fn retained_dag_and_skinned_mesh_buffers_live_until_their_last_submission() -> R
     assert_eq!(live(), baseline + 3);
     deferred.collect(8);
     assert_eq!(live(), baseline);
-    verify_resize_preserves_last_good_viewport(&device, &deferred)
+    verify_resize_preserves_last_good_viewport(&device, &deferred)?;
+    verify_feedback_publication(&device)
+}
+
+fn verify_feedback_publication(device: &Arc<VulkanDevice>) -> Result<()> {
+    let mut pool = InFlightSlotPool::new(DynamicFrameBuffers::new_pair(device)?);
+    let fb = &mut pool.frame_bufs[0];
+    fb.feedback_frame_id = Some(27);
+    fb.feedback_readback_buf
+        .write_mapped(0, &11u32.to_ne_bytes())?;
+    fb.cluster_args_readback_buf
+        .write_mapped(0, &29u32.to_ne_bytes())?;
+    fb.geom_feedback_readback_buf
+        .write_mapped(0, bytemuck::cast_slice(&[3u32, 0, 17, 4]))?;
+    fb.geom_page_used_bits_readback_buf
+        .write_mapped(0, &5u32.to_ne_bytes())?;
+    let mut short = GpuBuffer::new(
+        device.clone(),
+        MemoryClass::Readback,
+        "ShortFeedback",
+        4,
+        BufferUsage::TRANSFER_DST,
+        MemoryLocation::GpuToCpu,
+    )?;
+    std::mem::swap(&mut fb.geom_page_used_bits_readback_buf, &mut short);
+    pool.last_gpu_feedback.raw[0] = 77;
+    let error = pool.receive_feedback(0).unwrap_err();
+    let context = format!("{error:#}");
+    assert!(
+        context.contains("GeomPageUsedBits") && context.contains("27"),
+        "{context}"
+    );
+    assert_eq!(pool.last_gpu_feedback.raw[0], 77);
+    assert!(pool.last_geom_feedback_requests.is_empty());
+
+    std::mem::swap(
+        &mut pool.frame_bufs[0].geom_page_used_bits_readback_buf,
+        &mut short,
+    );
+    assert_eq!(pool.receive_feedback(0)?, Some(27));
+    assert_eq!(pool.last_gpu_feedback.raw[0], 11);
+    assert_eq!(pool.last_cluster_args[0], 29);
+    assert_eq!(pool.last_geom_feedback_requests, [(17, 4)]);
+    assert_eq!(pool.geom_feedback_probe_failures, 3);
+    assert_eq!(pool.last_geom_page_used_bits[0], 5);
+    assert_eq!(pool.receive_feedback(1)?, None);
+    assert_eq!(pool.last_gpu_feedback.raw[0], 0);
+    assert_eq!(pool.last_cluster_args[0], 0);
+    assert!(pool.last_geom_feedback_requests.is_empty());
+    assert_eq!(pool.geom_feedback_probe_failures, 0);
+    assert_eq!(pool.last_geom_page_used_bits[0], 0);
+    Ok(())
 }
 
 fn verify_resize_preserves_last_good_viewport(

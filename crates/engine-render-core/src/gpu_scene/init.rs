@@ -106,7 +106,7 @@ impl GpuWorldScene {
 }
 
 impl InFlightSlotPool {
-    fn new(frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT]) -> Self {
+    pub(super) fn new(frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT]) -> Self {
         Self {
             frame_bufs,
             rdg_scratch: std::sync::Mutex::new(crate::GpuSystemGraph::new()),

@@ -65,9 +65,8 @@ impl RenderSystemGraph {
             use Step::*;
             match &self.graph.tasks()[i] {
                 FeedbackReceive => {
-                    frame.gpu_scene.receive_feedback(slot)?;
                     frame.transfer.stats.feedback_frame_id =
-                        frame.gpu_scene.slots.frame_bufs[slot].feedback_frame_id;
+                        frame.gpu_scene.slots.receive_feedback(slot)?;
                 }
                 AssetChanges => frame.gpu_scene.poll_asset_changes(assets),
                 GeometryPool => frame
