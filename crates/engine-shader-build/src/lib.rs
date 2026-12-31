@@ -16,56 +16,67 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod spirv;
 mod structs;
 
-/// Descriptor for one Slang shader entry point compiled into SPIR-V.
+/// Slang stages with their conventional SPIR-V filename extensions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ShaderStage {
+    Compute,
+    Vertex,
+    Fragment,
+    Mesh,
+    Task,
+}
+
+impl ShaderStage {
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Compute => ("compute", "comp"),
+            Self::Vertex => ("vertex", "vert"),
+            Self::Fragment => ("fragment", "frag"),
+            Self::Mesh => ("mesh", "mesh"),
+            Self::Task => ("task", "task"),
+        }
+    }
+}
+
+/// One entry point and its exact preprocessor / patch variant.
+/// The target name and stage determine both the Rust symbol and the output path.
 #[derive(Clone, Debug)]
 pub struct ShaderTarget {
-    pub symbol: String,
-    pub source: &'static str,
-    pub entry: &'static str,
-    pub stage: &'static str,
-    pub output: String,
-    pub per_primitive: &'static [u32],
-    pub precise: bool,
-    pub defines: Vec<(&'static str, &'static str)>,
+    symbol: String,
+    source: &'static str,
+    entry: &'static str,
+    stage: ShaderStage,
+    output: String,
+    per_primitive: &'static [u32],
+    precise: bool,
+    defines: Vec<(&'static str, &'static str)>,
 }
 
 impl ShaderTarget {
-    /// Compute shader with `entry = "cs_main"`; `source` may include a subdirectory
-    /// (e.g. `"geometry/hiz_build"` -> symbol `HIZ_BUILD_COMP`, output `hiz_build.comp.spv`).
+    /// Compute shader with entry `cs_main`, named after its source stem.
     pub fn cs(source: &'static str) -> Self {
         let name = source.rsplit('/').next().unwrap();
         Self::cs_entry(name, source, "cs_main")
     }
 
-    /// Compute shader with explicit source stem and entry point.
     pub fn cs_entry(name: &'static str, source: &'static str, entry: &'static str) -> Self {
-        Self {
-            symbol: format!("{}_COMP", name.to_ascii_uppercase()),
-            source,
-            entry,
-            stage: "compute",
-            output: format!("{name}.comp.spv"),
-            per_primitive: &[],
-            precise: false,
-            defines: Vec::new(),
-        }
+        Self::new(name, source, entry, ShaderStage::Compute, &[])
     }
 
-    /// Graphics / mesh / task / fragment shader stage.
-    pub fn raster(
-        symbol: &'static str,
+    pub fn new(
+        name: &'static str,
         source: &'static str,
         entry: &'static str,
-        stage: &'static str,
-        output_stem: &'static str,
+        stage: ShaderStage,
         per_primitive: &'static [u32],
     ) -> Self {
+        let (_, ext) = stage.names();
         Self {
-            symbol: symbol.into(),
+            symbol: format!("{name}_{ext}").to_ascii_uppercase(),
             source,
             entry,
             stage,
-            output: format!("{output_stem}.spv"),
+            output: format!("{name}.{ext}.spv"),
             per_primitive,
             precise: false,
             defines: Vec::new(),
@@ -82,15 +93,59 @@ impl ShaderTarget {
         self.defines.push((key, value));
         self
     }
+}
 
-    pub fn output_stem(mut self, stem: &'static str) -> Self {
-        self.output = if self.stage == "compute" {
-            format!("{stem}.comp.spv")
-        } else {
-            format!("{stem}.spv")
-        };
-        self
+// Reject aliases before parallel compilers can overwrite each other's files.
+// Defines are compared independent of ordering. Their original order is passed to Slang.
+fn validate_targets(targets: &[ShaderTarget]) -> Result<(), String> {
+    let mut symbols = HashSet::new();
+    let mut variants = std::collections::HashMap::new();
+    for t in targets {
+        if t.output.starts_with('.')
+            || !t
+                .symbol
+                .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            || !t
+                .symbol
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(format!(
+                "invalid shader target {} for {}:{}",
+                t.output, t.source, t.entry
+            ));
+        }
+        // The extension is part of the symbol. This also rejects case-only path collisions.
+        if !symbols.insert(&t.symbol) {
+            return Err(format!(
+                "duplicate shader binding {} ({})",
+                t.symbol, t.output
+            ));
+        }
+        let mut defines = t.defines.clone();
+        defines.sort_unstable();
+        if let Some(pair) = defines.windows(2).find(|p| p[0].0 == p[1].0) {
+            return Err(format!(
+                "{}: repeated shader define {}",
+                t.symbol, pair[0].0
+            ));
+        }
+        let key = (
+            t.source,
+            t.entry,
+            t.stage,
+            t.precise,
+            t.per_primitive,
+            defines,
+        );
+        if let Some(first) = variants.insert(key, &t.symbol) {
+            return Err(format!(
+                "{}:{}: identical shader variants {first} and {}",
+                t.source, t.entry, t.symbol
+            ));
+        }
     }
+    Ok(())
 }
 
 /// Write the shared `engine_layout.slang` header into `out_dir` directly from
@@ -205,27 +260,13 @@ pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
     let shader_dir = manifest_dir.join("../../shaders");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
+    validate_targets(targets).unwrap_or_else(|error| panic!("{error}"));
     emit_transitive_shader_watches(&shader_dir, targets);
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SLANGC");
 
     write_engine_layout(&out_dir);
     structs::write_engine_structs(&out_dir);
-
-    let mut outputs = HashSet::with_capacity(targets.len());
-    let mut symbols = HashSet::with_capacity(targets.len());
-    for t in targets {
-        assert!(
-            outputs.insert(&t.output),
-            "duplicate SPIR-V output: {}",
-            t.output
-        );
-        assert!(
-            symbols.insert(&t.symbol),
-            "duplicate shader binding: {}",
-            t.symbol
-        );
-    }
 
     let compiler = env::var_os("SLANGC").unwrap_or_else(|| "slangc".into());
     // A compiler replaced in place leaves SLANGC unchanged. Never register
@@ -304,7 +345,7 @@ fn compiler_command(
         "-entry",
         t.entry,
         "-stage",
-        t.stage,
+        t.stage.names().0,
     ]);
     command
 }

@@ -1,17 +1,90 @@
 use super::*;
 
 #[test]
-fn output_stem_preserves_raster_vs_compute_extension() {
+fn stage_controls_the_command_binding_and_artifact() {
     let nested = ShaderTarget::cs("geometry/hiz_build");
-    assert_eq!(nested.symbol, "HIZ_BUILD_COMP");
     assert_eq!(nested.source, "geometry/hiz_build");
+    assert_eq!(nested.symbol, "HIZ_BUILD_COMP");
     assert_eq!(nested.output, "hiz_build.comp.spv");
+    for (stage, entry, compiler_name, artifact, symbol) in [
+        (
+            ShaderStage::Compute,
+            "cs_main",
+            "compute",
+            "vis.comp.spv",
+            "VIS_COMP",
+        ),
+        (
+            ShaderStage::Vertex,
+            "vs_main",
+            "vertex",
+            "vis.vert.spv",
+            "VIS_VERT",
+        ),
+        (
+            ShaderStage::Fragment,
+            "fs_main",
+            "fragment",
+            "vis.frag.spv",
+            "VIS_FRAG",
+        ),
+        (
+            ShaderStage::Mesh,
+            "ms_main",
+            "mesh",
+            "vis.mesh.spv",
+            "VIS_MESH",
+        ),
+        (
+            ShaderStage::Task,
+            "as_main",
+            "task",
+            "vis.task.spv",
+            "VIS_TASK",
+        ),
+    ] {
+        let t = ShaderTarget::new("vis", "geometry/vis", entry, stage, &[]);
+        let cmd = compiler_command(OsStr::new("slangc"), &t, Path::new("shaders"), None);
+        let args = cmd.get_args().collect::<Vec<_>>();
+        assert!(
+            args.windows(4)
+                .any(|a| a == ["-entry", entry, "-stage", compiler_name]),
+            "{stage:?}"
+        );
+        assert_eq!(t.symbol, symbol);
+        assert_eq!(t.output, artifact);
+    }
+}
 
-    let cs = ShaderTarget::cs("foo").output_stem("bar");
-    assert_eq!(cs.output, "bar.comp.spv");
-    let fs = ShaderTarget::raster("FS", "foo", "fs_main", "fragment", "foo.frag", &[])
-        .output_stem("bar.frag");
-    assert_eq!(fs.output, "bar.frag.spv");
+#[test]
+fn variant_validation_distinguishes_compiler_inputs_from_aliases() {
+    let target = |name| ShaderTarget::cs_entry(name, "lighting/gi", "cs_main");
+    let base = target("gi").define("RT", "1").define("FIXED", "0");
+    let verify = |t| validate_targets(&[base.clone(), t]);
+    verify(target("gi_fixed").define("FIXED", "1").define("RT", "1")).unwrap();
+    verify(
+        target("gi_precise")
+            .define("RT", "1")
+            .define("FIXED", "0")
+            .precise(),
+    )
+    .unwrap();
+    for (bad, expected) in [
+        (target("gi"), "duplicate shader binding"),
+        (target("GI"), "duplicate shader binding"),
+        (target("../alias"), "invalid shader target"),
+        (
+            target("extra").define("RT", "0").define("RT", "1"),
+            "define RT",
+        ),
+        (
+            target("alias").define("FIXED", "0").define("RT", "1"),
+            "GI_COMP and ALIAS_COMP",
+        ),
+    ] {
+        let error = verify(bad).unwrap_err();
+        assert!(error.contains(expected), "expected {expected} in {error}");
+    }
 }
 
 #[test]

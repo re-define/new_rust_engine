@@ -142,7 +142,7 @@ fn inspect(stream: TokenStream, test_scope: bool, owner: Option<usize>, facts: &
                     let (entries, index) = if word == "ShaderTarget" {
                         let index = if method == "cs" {
                             0
-                        } else if method == "cs_entry" || method == "raster" {
+                        } else if method == "cs_entry" || method == "new" {
                             2
                         } else {
                             continue;

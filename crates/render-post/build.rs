@@ -8,11 +8,10 @@ fn main() {
         ShaderTarget::cs_entry("bloom_prefilter", "post/bloom_pass", "cs_prefilter_down"),
         ShaderTarget::cs_entry("bloom_down", "post/bloom_pass", "cs_downsample"),
         ShaderTarget::cs_entry("bloom_up", "post/bloom_pass", "cs_upsample"),
-        ShaderTarget::cs_entry("post_taa_aces", "post/post_taa_aces", "cs_taa")
-            .output_stem("post_taa"),
+        ShaderTarget::cs_entry("post_taa", "post/post_taa_aces", "cs_taa"),
         ShaderTarget::cs_entry("post_tonemap", "post/post_taa_aces", "cs_tonemap"),
-        ShaderTarget::cs_entry("debug_view", "post/debug_view", "cs_main"),
-        ShaderTarget::cs_entry("hud", "post/hud", "cs_main"),
+        ShaderTarget::cs("post/debug_view"),
+        ShaderTarget::cs("post/hud"),
     ];
     compile_crate_shaders(&targets);
 }

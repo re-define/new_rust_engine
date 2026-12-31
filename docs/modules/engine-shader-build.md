@@ -35,7 +35,7 @@
 
 生产构建与设备测试共用 `compiler_command` 的优化级别、着色阶段、矩阵列主序和标量布局。`compile_test_compute` 仅由开发依赖调用，直接接收标准输出中的 SPIR-V，反射推送尺寸并在不匹配时报告入口。诊断单独读取，避免残留临时二进制文件。
 
-调度前检查每个输出文件名和 Rust 符号名的唯一性。工作线程按共享游标领取目标，数量由 `NUM_JOBS` 或系统可用并行度决定，非空时最多每个目标一个线程。编译参数固定为列主序、`-fvk-use-scalar-layout`、`-O2` 和 SPIR-V 1.6。
+调度前按名称和阶段排除产物与符号冲突。重复宏、换名后完全相同的源文件、入口、阶段、精度、逐图元位置和宏组合都会报错。宏的比较与声明顺序无关，传给编译器时仍保留登记顺序。工作线程按共享游标领取目标，数量由 `NUM_JOBS` 或系统可用并行度决定，非空时最多每个目标一个线程。编译参数固定为列主序、`-fvk-use-scalar-layout`、`-O2` 和 SPIR-V 1.6。
 
 1. 带逐图元输入的片元阶段先执行 `inject_per_primitive_ext`。它按 `Location` 匹配独立输入变量，按 ID 顺序补齐 `PerPrimitiveEXT` 装饰以及需要的扩展和能力。已补齐的模块重复处理保持字节一致。缺失、仅为输出或仅存在于接口块成员的位置会报错。
 2. `reflect_push_constant_bytes` 核对小端字流的长度、魔数和指令边界。推送变量须通过匹配存储类别的指针指向结构。显式栈按依赖顺序计算类型跨度，复用同一类型的结果，按数组和矩阵步长、成员偏移求最大结束字节。按值循环、缺失偏移、跨度运算溢出或超过引擎 128 B 上限均中止构建。无推送变量时跨度为零。
@@ -44,7 +44,7 @@
 ## 修改与扩展
 
 - [孤立文件检查](../../crates/engine-runtime/tests/repo_hygiene.rs)从构建脚本的 `ShaderTarget` 及设备测试中的 `engine_shader_build::compile_test_compute` 提取源码参数，再按构建器的依赖规则追踪所有头文件。入口使用不带扩展名的字符串字面量。普通字符串和注释不计入引用。
-- 新增阶段可参考 [render-geometry 的目标表](../../crates/render-geometry/build.rs)。`ShaderTarget::cs("geometry/hiz_build")` 使用 `cs_main`，生成 `HIZ_BUILD_COMP` 和 `hiz_build.comp.spv`。其他入口用 `cs_entry`，顶点、网格和片元阶段用 `raster`。`.output_stem()` 保留计算与光栅目标各自的扩展名。
+- 新增阶段可参考 [render-geometry 的目标表](../../crates/render-geometry/build.rs)。`ShaderTarget::cs("geometry/hiz_build")` 使用 `cs_main`，生成 `HIZ_BUILD_COMP` 和 `hiz_build.comp.spv`。其他计算入口用 `cs_entry`。光栅用 `ShaderTarget::new`，输入短名和 `ShaderStage`，由阶段推导 Slang 参数、文件扩展和 Rust 符号。
 - 编译变体用 `.define(key, value)`，要求精确舍入的路径沿用 `.precise()`。在管线注册点使用新字节码，在推送结构旁核对每个变体的反射常量。新增目标构造形式时同步更新[仓库入口识别](../../crates/engine-runtime/tests/repo_hygiene/lexer.rs)。
 - 修改共享字段时同步维护 Rust 定义、布局表和全部读写管线。新增数组和嵌套结构要先登记依赖的常量与元素结构。只修改源表，生成物由构建脚本更新。
 

@@ -471,7 +471,7 @@ fn shader_entries_use_the_source_argument_and_skip_comments_and_symbol_names() {
         r#"
         // ShaderTarget::cs("unreachable/header")
         ShaderTarget::cs_entry("duplicate", "geometry/duplicate", "cs_main");
-        ShaderTarget::raster("spec", "post/output", "vs_main", "vertex", "artifact", &[]);
+        ShaderTarget::new("spec", "post/output", "vs_main", ShaderStage::Vertex, &[]);
         ShaderTarget::cs("effects/trace").precise();
     "#,
         false,

@@ -13,7 +13,7 @@ engine_render_core::define_compute_pipelines! {
             bloom_prefilter => shaders::BLOOM_PREFILTER_COMP,
             bloom_down => shaders::BLOOM_DOWN_COMP,
             bloom_up => shaders::BLOOM_UP_COMP,
-            post_taa_aces => shaders::POST_TAA_ACES_COMP,
+            post_taa_aces => shaders::POST_TAA_COMP,
             post_tonemap => shaders::POST_TONEMAP_COMP,
             debug_view => shaders::DEBUG_VIEW_COMP,
             hud => shaders::HUD_COMP,

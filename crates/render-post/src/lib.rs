@@ -57,7 +57,7 @@ struct PostPush {
     enable_taa: u32,
 }
 engine_render_core::assert_push_abi!(PostPush =>
-    pipelines::shaders::POST_TAA_ACES_COMP_PUSH_BYTES,
+    pipelines::shaders::POST_TAA_COMP_PUSH_BYTES,
     pipelines::shaders::POST_TONEMAP_COMP_PUSH_BYTES,
 );
 

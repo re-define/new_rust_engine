@@ -1,4 +1,4 @@
-use engine_shader_build::{ShaderTarget, compile_crate_shaders};
+use engine_shader_build::{ShaderStage, ShaderTarget, compile_crate_shaders};
 
 fn main() {
     let targets = [
@@ -19,78 +19,69 @@ fn main() {
             .define("FIXED_OPAQUE_SURFACES", "1"),
         ShaderTarget::cs_entry("ray_shadow_no_vm", "shadow/ray_shadow", "cs_main")
             .define("NO_INTERPRETED_MATERIALS", "1"),
-        ShaderTarget::raster(
-            "CLUSTER_SHADOW_MESH",
+        ShaderTarget::new(
+            "cluster_shadow",
             "shadow/cluster_shadow_mesh",
             "ms_main",
-            "mesh",
-            "cluster_shadow.mesh",
+            ShaderStage::Mesh,
             &[],
         ),
-        ShaderTarget::raster(
-            "BRICK_SHADOW_MESH",
+        ShaderTarget::new(
+            "brick_shadow",
             "shadow/brick_shadow_mesh",
             "ms_main",
-            "mesh",
-            "brick_shadow.mesh",
+            ShaderStage::Mesh,
             &[],
         ),
-        ShaderTarget::raster(
-            "BRICK_SHADOW_FRAG",
+        ShaderTarget::new(
+            "brick_shadow",
             "shadow/brick_shadow_frag",
             "fs_main",
-            "fragment",
-            "brick_shadow.frag",
+            ShaderStage::Fragment,
             &[0, 1, 2, 3, 4, 5],
         ),
-        ShaderTarget::raster(
-            "FAR_COVERAGE_FRAG",
+        ShaderTarget::new(
+            "far_coverage",
             "shadow/vsm_raster",
             "fs_far",
-            "fragment",
-            "far_coverage.frag",
+            ShaderStage::Fragment,
             &[],
         ),
-        ShaderTarget::raster(
-            "FAR_COVERAGE_NO_VM_FRAG",
+        ShaderTarget::new(
+            "far_coverage_no_vm",
             "shadow/vsm_raster",
             "fs_far",
-            "fragment",
-            "far_coverage_no_vm.frag",
+            ShaderStage::Fragment,
             &[],
         )
         .define("NO_INTERPRETED_MATERIALS", "1"),
-        ShaderTarget::raster(
-            "VSM_RASTER_FRAG",
+        ShaderTarget::new(
+            "vsm_raster",
             "shadow/vsm_raster",
             "fs_main",
-            "fragment",
-            "vsm_raster.frag",
+            ShaderStage::Fragment,
             &[],
         ),
-        ShaderTarget::raster(
-            "VSM_RASTER_NO_VM_FRAG",
+        ShaderTarget::new(
+            "vsm_raster_no_vm",
             "shadow/vsm_raster",
             "fs_main",
-            "fragment",
-            "vsm_raster_no_vm.frag",
+            ShaderStage::Fragment,
             &[],
         )
         .define("NO_INTERPRETED_MATERIALS", "1"),
-        ShaderTarget::raster(
-            "VSM_BRICK_FRAG",
+        ShaderTarget::new(
+            "vsm_brick",
             "shadow/brick_shadow_frag",
             "fs_vsm",
-            "fragment",
-            "vsm_brick.frag",
+            ShaderStage::Fragment,
             &[0, 1, 2, 3, 4, 5],
         ),
-        ShaderTarget::raster(
-            "SHADOW_DEPTH_VERT",
+        ShaderTarget::new(
+            "shadow_depth",
             "shadow/shadow_depth",
             "vs_main",
-            "vertex",
-            "shadow_depth.vert",
+            ShaderStage::Vertex,
             &[],
         ),
     ];

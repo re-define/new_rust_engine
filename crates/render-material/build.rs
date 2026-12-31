@@ -1,4 +1,4 @@
-use engine_shader_build::{ShaderTarget, compile_crate_shaders};
+use engine_shader_build::{ShaderStage, ShaderTarget, compile_crate_shaders};
 
 fn main() {
     let targets = [
@@ -45,20 +45,18 @@ fn main() {
             "material/material_resolve",
             "cs_terrain",
         ),
-        ShaderTarget::raster(
-            "RVT_BAKE_VERT",
+        ShaderTarget::new(
+            "rvt_bake",
             "material/rvt_bake",
             "vs_rvt_bake",
-            "vertex",
-            "rvt_bake.vert",
+            ShaderStage::Vertex,
             &[],
         ),
-        ShaderTarget::raster(
-            "RVT_BAKE_FRAG",
+        ShaderTarget::new(
+            "rvt_bake",
             "material/rvt_bake",
             "fs_rvt_bake",
-            "fragment",
-            "rvt_bake.frag",
+            ShaderStage::Fragment,
             &[],
         ),
         ShaderTarget::cs_entry("rvt_finalize", "material/rvt_bake", "cs_rvt_finalize"),

@@ -1,4 +1,4 @@
-use engine_shader_build::{ShaderTarget, compile_crate_shaders};
+use engine_shader_build::{ShaderStage, ShaderTarget, compile_crate_shaders};
 
 fn main() {
     let targets = [
@@ -36,110 +36,97 @@ fn main() {
         ShaderTarget::cs("geometry/brick_depth_prefix"),
         ShaderTarget::cs("geometry/brick_depth_scatter"),
         ShaderTarget::cs("geometry/brick_soft_rast"),
-        ShaderTarget::raster(
-            "GEOMETRY_VIS_VERT",
+        ShaderTarget::new(
+            "geometry_vis",
             "geometry/geometry_vis",
             "vs_main",
-            "vertex",
-            "geometry_vis.vert",
+            ShaderStage::Vertex,
             &[],
         ),
-        ShaderTarget::raster(
-            "GEOMETRY_VIS_FRAG",
+        ShaderTarget::new(
+            "geometry_vis",
             "geometry/geometry_vis",
             "fs_main",
-            "fragment",
-            "geometry_vis.frag",
+            ShaderStage::Fragment,
             &[],
         ),
-        ShaderTarget::raster(
-            "GEOMETRY_VIS_NO_VM_FRAG",
+        ShaderTarget::new(
+            "geometry_vis_no_vm",
             "geometry/geometry_vis",
             "fs_main",
-            "fragment",
-            "geometry_vis_no_vm.frag",
+            ShaderStage::Fragment,
             &[],
         )
         .define("NO_INTERPRETED_MATERIALS", "1"),
-        ShaderTarget::raster(
-            "GEOMETRY_VIS_OPAQUE_FRAG",
+        ShaderTarget::new(
+            "geometry_vis_opaque",
             "geometry/geometry_vis",
             "fs_opaque",
-            "fragment",
-            "geometry_vis_opaque.frag",
+            ShaderStage::Fragment,
             &[],
         ),
-        ShaderTarget::raster(
-            "CLUSTER_MESH_MESH",
+        ShaderTarget::new(
+            "cluster_mesh",
             "geometry/cluster_mesh",
             "ms_main",
-            "mesh",
-            "cluster_mesh.mesh",
+            ShaderStage::Mesh,
             &[],
         ),
-        ShaderTarget::raster(
-            "CLUSTER_OPAQUE_MESH",
+        ShaderTarget::new(
+            "cluster_opaque",
             "geometry/cluster_mesh",
             "ms_opaque",
-            "mesh",
-            "cluster_opaque.mesh",
+            ShaderStage::Mesh,
             &[],
         ),
-        ShaderTarget::raster(
-            "VIS_TRI_FRAG",
+        ShaderTarget::new(
+            "vis_tri",
             "geometry/vis_tri_frag",
             "fs_main",
-            "fragment",
-            "vis_tri.frag",
+            ShaderStage::Fragment,
             &[1],
         ),
-        ShaderTarget::raster(
-            "VIS_TRI_NO_VM_FRAG",
+        ShaderTarget::new(
+            "vis_tri_no_vm",
             "geometry/vis_tri_frag",
             "fs_main",
-            "fragment",
-            "vis_tri_no_vm.frag",
+            ShaderStage::Fragment,
             &[1],
         )
         .define("NO_INTERPRETED_MATERIALS", "1"),
-        ShaderTarget::raster(
-            "VIS_TRI_AUDIT_FRAG",
+        ShaderTarget::new(
+            "vis_tri_audit",
             "geometry/vis_tri_frag",
             "fs_audit",
-            "fragment",
-            "vis_tri_audit.frag",
+            ShaderStage::Fragment,
             &[1],
         ),
-        ShaderTarget::raster(
-            "VIS_OPAQUE_FRAG",
+        ShaderTarget::new(
+            "vis_opaque",
             "geometry/vis_tri_frag",
             "fs_opaque",
-            "fragment",
-            "vis_opaque.frag",
+            ShaderStage::Fragment,
             &[0],
         ),
-        ShaderTarget::raster(
-            "VIS_OPAQUE_AUDIT_FRAG",
+        ShaderTarget::new(
+            "vis_opaque_audit",
             "geometry/vis_tri_frag",
             "fs_opaque_audit",
-            "fragment",
-            "vis_opaque_audit.frag",
+            ShaderStage::Fragment,
             &[0],
         ),
-        ShaderTarget::raster(
-            "BRICK_MESH_MESH",
+        ShaderTarget::new(
+            "brick_mesh",
             "geometry/brick_mesh",
             "ms_main",
-            "mesh",
-            "brick_mesh.mesh",
+            ShaderStage::Mesh,
             &[],
         ),
-        ShaderTarget::raster(
-            "BRICK_FRAG_FRAG",
+        ShaderTarget::new(
+            "brick_frag",
             "geometry/brick_frag",
             "fs_main",
-            "fragment",
-            "brick_frag.frag",
+            ShaderStage::Fragment,
             &[0, 1, 2, 3, 4, 5, 6],
         ),
     ];

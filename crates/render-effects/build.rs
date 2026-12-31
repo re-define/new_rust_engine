@@ -1,4 +1,4 @@
-use engine_shader_build::{ShaderTarget, compile_crate_shaders};
+use engine_shader_build::{ShaderStage, ShaderTarget, compile_crate_shaders};
 
 fn main() {
     let targets = [
@@ -113,36 +113,32 @@ fn main() {
             "effects/niagara_sim",
             "cs_alpha_scatter",
         ),
-        ShaderTarget::raster(
-            "NIAGARA_SPRITE_VERT",
+        ShaderTarget::new(
+            "niagara_sprite",
             "effects/niagara_render",
             "vs_sprite",
-            "vertex",
-            "niagara_sprite.vert",
+            ShaderStage::Vertex,
             &[],
         ),
-        ShaderTarget::raster(
-            "NIAGARA_SPRITE_FRAG",
+        ShaderTarget::new(
+            "niagara_sprite",
             "effects/niagara_render",
             "fs_sprite",
-            "fragment",
-            "niagara_sprite.frag",
+            ShaderStage::Fragment,
             &[],
         ),
-        ShaderTarget::raster(
-            "NIAGARA_RIBBON_VERT",
+        ShaderTarget::new(
+            "niagara_ribbon",
             "effects/niagara_render",
             "vs_ribbon",
-            "vertex",
-            "niagara_ribbon.vert",
+            ShaderStage::Vertex,
             &[],
         ),
-        ShaderTarget::raster(
-            "NIAGARA_RIBBON_FRAG",
+        ShaderTarget::new(
+            "niagara_ribbon",
             "effects/niagara_render",
             "fs_ribbon",
-            "fragment",
-            "niagara_ribbon.frag",
+            ShaderStage::Fragment,
             &[],
         ),
     ];
