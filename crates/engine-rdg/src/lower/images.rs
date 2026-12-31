@@ -122,6 +122,7 @@ fn handle_image_alias_and_clobber(
         && ctx.queue != RhiQueueKind::Transfer;
     let mut clobber_this_image = false;
     let mut pending_clobber_alias_mem = None;
+    let mut clear_src_stage = StageFlags::TOP_OF_PIPE;
 
     // Transient Heap Aliasing Handoff check (`VK_IMAGE_CREATE_ALIAS_BIT`):
     if let Some((prev_stage, prev_access)) = claim(
@@ -131,6 +132,11 @@ fn handle_image_alias_and_clobber(
         ctx.queue,
         spec.dst_stage,
         spec.dst_access,
+        if can_clobber {
+            StageFlags::ALL_TRANSFER
+        } else {
+            spec.dst_stage
+        },
     ) {
         let alias_mem = handoff_barrier(
             prev_stage,
@@ -140,6 +146,7 @@ fn handle_image_alias_and_clobber(
             can_clobber.then_some(StageFlags::ALL_TRANSFER),
         );
         if can_clobber {
+            clear_src_stage = alias_mem.src_stage;
             pending_clobber_alias_mem = Some(alias_mem);
             clobber_this_image = true;
         } else {
@@ -148,7 +155,9 @@ fn handle_image_alias_and_clobber(
         out.metrics.generated_aliasing_barriers += 1;
         for sub in img.sub_slice_mut(subresources) {
             sub.layout = ImageLayout::Undefined;
-            sub.stage = prev_stage | StageFlags::TOP_OF_PIPE;
+            sub.stage = prev_stage;
+            sub.last_batch_idx = None;
+            sub.last_queue = ctx.queue;
             sub.access = AccessFlags::NONE;
             sub.visible_stages = StageFlags::NONE;
             sub.visible_accesses = AccessFlags::NONE;
@@ -178,7 +187,7 @@ fn handle_image_alias_and_clobber(
         mip_count: me - mb,
         base_layer: lb,
         layer_count: le - lb,
-        src_stage: StageFlags::TOP_OF_PIPE,
+        src_stage: clear_src_stage,
         src_access: AccessFlags::NONE,
         dst_stage: StageFlags::ALL_TRANSFER,
         dst_access: AccessFlags::TRANSFER_WRITE,

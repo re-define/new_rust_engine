@@ -61,6 +61,7 @@ fn handle_buffer_alias_and_clobber(
         ctx.queue,
         state.dst_stage,
         state.dst_access,
+        StageFlags::NONE,
     ) {
         let alias_mem = handoff_barrier(
             prev_stage,

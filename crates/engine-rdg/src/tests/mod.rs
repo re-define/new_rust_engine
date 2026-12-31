@@ -31,6 +31,7 @@ pub(super) fn dispatch() -> GpuCommand {
     GpuCommand::compute(PipelineHandle::null(), &(), [1; 3])
 }
 
+mod alias_handoffs;
 mod async_queues;
 mod barriers;
 mod culling;

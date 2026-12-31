@@ -140,6 +140,15 @@ impl GpuSystemGraph {
     }
 }
 
+/// Logical dependency edges also need the stage of the *other* resource
+/// when the two users end up on different queues. Queue eligibility alone
+/// cannot tell us that before scheduling and fallback have finished.
+pub(super) struct AliasEdge {
+    pub from: usize,
+    pub to: usize,
+    pub target: usize,
+}
+
 pub(super) fn validate_and_link_aliases(
     kind: &str,
     users: &[Vec<usize>],
@@ -148,7 +157,8 @@ pub(super) fn validate_and_link_aliases(
     systems: &[GpuSystem],
     dependencies: &mut Dependencies,
     multi_queue: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<AliasEdge>> {
+    let mut cross_queue = Vec::new();
     for (i, a) in users.iter().enumerate().filter(|(_, u)| !u.is_empty()) {
         let region = alias_of(i).unwrap();
         for (j, b) in users
@@ -160,7 +170,11 @@ pub(super) fn validate_and_link_aliases(
             if !region.overlaps(alias_of(j).unwrap()) {
                 continue;
             }
-            let (first_id, first, second) = if a[0] < b[0] { (i, a, b) } else { (j, b, a) };
+            let (first_id, first, target, second) = if a[0] < b[0] {
+                (i, a, j, b)
+            } else {
+                (j, b, i, a)
+            };
             let end = *first.last().unwrap();
             ensure!(
                 end < second[0] && !is_external(first_id),
@@ -177,11 +191,12 @@ pub(super) fn validate_and_link_aliases(
                             || systems[to].queue != RdgQueue::Graphics
                         {
                             dependencies.add(from, to);
+                            cross_queue.push(AliasEdge { from, to, target });
                         }
                     }
                 }
             }
         }
     }
-    Ok(())
+    Ok(cross_queue)
 }

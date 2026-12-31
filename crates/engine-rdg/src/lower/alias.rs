@@ -48,6 +48,7 @@ pub(super) fn claim<Id: Copy + Eq>(
     queue: RhiQueueKind,
     stage: StageFlags,
     access: AccessFlags,
+    acquire_stage: StageFlags,
 ) -> Option<(StageFlags, AccessFlags)> {
     let mut scope = None;
     for old in users
@@ -58,6 +59,10 @@ pub(super) fn claim<Id: Copy + Eq>(
         if old.queue == queue {
             *stages |= old.stage;
             *accesses |= old.access;
+        } else {
+            // The first layout transition must be chained to the semaphore
+            // wait. Remote memory accesses themselves are covered by the wait.
+            *stages |= acquire_stage;
         }
     }
     if scope.is_some() {

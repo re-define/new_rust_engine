@@ -8,7 +8,7 @@ use super::batches::{BatchPlan, CrossQueueFencePlan, CrossQueueWaveFence, schedu
 use super::*;
 use engine_core::system_graph::{AccessHistory, Dependencies};
 use hazards::{ImageSlotHistory, RangedBufferHistory};
-use validate::validate_and_link_aliases;
+use validate::{AliasEdge, validate_and_link_aliases};
 
 pub(super) struct GpuPlan {
     pub total: usize,
@@ -23,6 +23,8 @@ pub(super) struct GpuPlan {
 }
 
 struct HazardAnalysis {
+    image_aliases: Vec<AliasEdge>,
+    buffer_aliases: Vec<AliasEdge>,
     dependencies: Dependencies,
     image_spans: Vec<PassSpan>,
     buffer_spans: Vec<PassSpan>,
@@ -75,13 +77,14 @@ impl GpuSystemGraph {
         let (systems, culled) = self.cull_dead_passes();
         let hazards = self.analyze_hazards(&systems)?;
 
-        let (batches, async_count, transfer_count, cross_queue_fences) = schedule_batches(
+        let (mut batches, async_count, transfer_count, cross_queue_fences) = schedule_batches(
             &systems,
             &self.pass_images,
             &self.pass_buffers,
             &hazards.dependencies,
             self.debug,
         );
+        self.extend_alias_waits(&systems, &hazards, &mut batches);
         let observed_lifetimes = self.collect_observed_lifetimes(
             &systems,
             &batches,
@@ -212,7 +215,7 @@ impl GpuSystemGraph {
 
         // Physical aliasing conflict validation & dependency insertion for BOTH Images and Buffers.
         let multi_queue = self.debug.enable_async_compute || self.debug.enable_transfer_queue;
-        validate_and_link_aliases(
+        let image_aliases = validate_and_link_aliases(
             "image",
             &image_users,
             |idx| self.images[idx].alias,
@@ -221,7 +224,7 @@ impl GpuSystemGraph {
             &mut dependencies,
             multi_queue,
         )?;
-        validate_and_link_aliases(
+        let buffer_aliases = validate_and_link_aliases(
             "buffer",
             &buffer_users,
             |idx| self.buffers[idx].alias,
@@ -235,10 +238,98 @@ impl GpuSystemGraph {
         )?;
 
         Ok(HazardAnalysis {
+            image_aliases,
+            buffer_aliases,
             dependencies,
             image_spans,
             buffer_spans,
         })
+    }
+
+    /// Logical-ID handoffs cannot see a physical successor under another ID.
+    /// Extend only the existing wait that orders this particular queue pair.
+    fn extend_alias_waits(
+        &self,
+        systems: &[GpuSystem],
+        hazards: &HazardAnalysis,
+        batches: &mut [BatchPlan],
+    ) {
+        use RhiQueueKind::Graphics;
+        if batches.len() <= 1
+            || (hazards.image_aliases.is_empty() && hazards.buffer_aliases.is_empty())
+        {
+            return;
+        }
+        let mut owner = vec![0; systems.len()];
+        // A Graphics consumer may be several submits *after* its producer joined.
+        let mut join = vec![None; batches.len()];
+        for (index, batch) in batches.iter().enumerate() {
+            for &pass in &batch.pass_indices {
+                owner[pass] = index;
+            }
+            if batch.queue == Graphics {
+                for (slot, &(source, _)) in batch.wait_batches.iter().enumerate() {
+                    join[source] = Some((index, slot));
+                }
+            }
+        }
+        for (edges, image) in [
+            (&hazards.image_aliases, true),
+            (&hazards.buffer_aliases, false),
+        ] {
+            for edge in edges {
+                let (src, dst) = (owner[edge.from], owner[edge.to]);
+                let (from_queue, to_queue) = (batches[src].queue, batches[dst].queue);
+                if from_queue == to_queue {
+                    continue;
+                }
+                let (batch, slot) = if to_queue == Graphics {
+                    join[src].expect("each offload joins Graphics")
+                } else {
+                    // Graphics may feed a later fork. Between two offload queues
+                    // the compiler emits a direct wait on the source wave.
+                    let slot = batches[dst]
+                        .wait_batches
+                        .iter()
+                        .position(|&(source, _)| {
+                            if from_queue == Graphics {
+                                batches[source].queue == Graphics
+                            } else {
+                                source == src
+                            }
+                        })
+                        .expect("alias dependency crosses a queue wait");
+                    (dst, slot)
+                };
+                let wait = &mut batches[batch].wait_batches[slot].1;
+                if wait.contains(StageFlags::ALL_COMMANDS) {
+                    continue;
+                }
+                if image {
+                    for access in systems[edge.to].image_slice(&self.pass_images) {
+                        if access.id.0 as usize == edge.target {
+                            *wait |= access.usage.rhi_state_for_queue(to_queue).1;
+                            if self.debug.clobber_resources
+                                && access.usage.is_write()
+                                && self.images[edge.target].res.aspect == ImageAspect::COLOR
+                                && to_queue != RhiQueueKind::Transfer
+                            {
+                                *wait |= StageFlags::ALL_TRANSFER;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for access in systems[edge.to].buffer_slice(&self.pass_buffers) {
+                    if access.id.0 as usize == edge.target {
+                        *wait |= access.usage.rhi_state_for_queue(to_queue).0;
+                        if self.debug.clobber_resources && access.usage.is_write() {
+                            *wait |= StageFlags::TRANSFER;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Compute observed Pass-level lifetimes (with group-anchored logical ordinals and
