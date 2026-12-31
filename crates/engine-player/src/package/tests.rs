@@ -105,7 +105,7 @@ fn publishing_preserves_authored_motion_and_rejects_silent_fallback_or_drift() -
     let mut doc = manifest();
     // The main file is also declared manually. All remaining inputs are implicit.
     doc["assets"] = json!(["hero/bank.json"]);
-    let mut project = write_project(root, doc.clone())?;
+    let project = write_project(root, doc.clone())?;
     let Prepared {
         ctx,
         copies,
