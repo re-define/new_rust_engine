@@ -1,7 +1,50 @@
 //! HLOD representation pages, prewarm VT/NDAG prefetch, residency delta diff, FastGeo pages, and overlap staging.
 
-use super::{StaticBindings, SyncAccum, SyncContext, draw_flags};
+use super::{HlodResidency, StaticBindings, SyncAccum, SyncContext, draw_flags};
 use crate::gpu_scene::*;
+
+impl HlodResidency {
+    fn begin(&mut self, reset: bool) {
+        if reset {
+            self.previous.clear();
+            self.current.clear();
+        } else {
+            self.current.fill(0);
+        }
+    }
+
+    /// Return last frame's residency even if both the cut and prewarm refer to the same page.
+    fn mark(&mut self, id: u32) -> bool {
+        let i = (id / 64) as usize;
+        let mask = 1u64 << (id % 64);
+        if i >= self.current.len() {
+            self.previous.resize(i + 1, 0);
+            self.current.resize(i + 1, 0);
+        }
+        self.current[i] |= mask;
+        self.previous[i] & mask != 0
+    }
+
+    fn finish(&mut self, entered: &mut Vec<u32>, exited: &mut Vec<u32>) {
+        entered.clear();
+        exited.clear();
+        // Visit only changes, in ascending ID order for both delta streams.
+        for (i, (&old, &new)) in self.previous.iter().zip(&self.current).enumerate() {
+            let mut changed = old ^ new;
+            while changed != 0 {
+                let bit = changed.trailing_zeros();
+                let id = i as u32 * 64 + bit;
+                if new & (1u64 << bit) != 0 {
+                    entered.push(id);
+                } else {
+                    exited.push(id);
+                }
+                changed &= changed - 1;
+            }
+        }
+        std::mem::swap(&mut self.previous, &mut self.current);
+    }
+}
 
 struct ResolvedStaticPage {
     mesh: MeshDrawInfo,
@@ -75,27 +118,12 @@ impl GpuSceneCache {
         };
         let wind = frame.valid_wind(snapshot.scene.skin_matrices.len());
 
-        // Incremental GPU residency tracking for `RepresentationIndex` HLOD warmup gates:
-        // mark currently bound HLOD/prewarm pages, then diff once against `resident_page_bits`.
-        if snapshot.time.frame_id <= 1 {
-            self.world.resident_page_bits.clear();
-        }
-        let mut max_hlod_id = 0usize;
-        for page in frame.pages.iter().chain(&frame.prewarm) {
-            max_hlod_id = max_hlod_id.max(page.id as usize + 1);
-        }
+        self.world.hlod_residency.begin(snapshot.time.frame_id <= 1);
         let mut bindings = StaticBindings {
             frame,
             assets,
             pending: Some(workers),
         };
-        if self.world.resident_page_bits.len() < max_hlod_id {
-            self.world.resident_page_bits.resize(max_hlod_id, false);
-        }
-        self.world.resident_page_frame_mark.clear();
-        self.world
-            .resident_page_frame_mark
-            .resize(self.world.resident_page_bits.len(), false);
 
         // 1. Bind HLOD / representation pages first so `blocks[0..frame.pages.len()]` matches
         //    `frame.overlap` / `frame.boundary` incoming indices 1:1.
@@ -103,8 +131,7 @@ impl GpuSceneCache {
             let Some(resolved) = self.resolve_static_page(page, &mut bindings)? else {
                 continue;
             };
-            let was_resident = self.world.resident_page_bits[page.id as usize];
-            self.world.resident_page_frame_mark[page.id as usize] = true;
+            let was_resident = self.world.hlod_residency.mark(page.id);
             if let Some(dag) = resolved.mesh.dag
                 && !was_resident
             {
@@ -219,7 +246,7 @@ impl GpuSceneCache {
                 continue;
             };
             let mat_slot = self.resolve_base_material_l1(page.material, bindings.assets)?;
-            self.world.resident_page_frame_mark[page.id as usize] = true;
+            self.world.hlod_residency.mark(page.id);
             let (screen_px, vt_requested_pixels) = frame
                 .prewarm_sizing
                 .get(idx)
@@ -260,26 +287,40 @@ impl GpuSceneCache {
             }
         }
 
-        // Diff HLOD page residency bits against the previous frame so RT transmits only
-        // delta `(entered, exited)` IDs instead of cloning 15,000 IDs every frame.
-        self.world.resident_static_entered.clear();
-        self.world.resident_static_exited.clear();
-        for (id, (prev, &curr)) in self
-            .world
-            .resident_page_bits
-            .iter_mut()
-            .zip(self.world.resident_page_frame_mark.iter())
-            .enumerate()
-        {
-            if *prev != curr {
-                *prev = curr;
-                if curr {
-                    self.world.resident_static_entered.push(id as u32);
-                } else {
-                    self.world.resident_static_exited.push(id as u32);
-                }
-            }
-        }
+        let world = &mut self.world;
+        world.hlod_residency.finish(
+            &mut world.resident_static_entered,
+            &mut world.resident_static_exited,
+        );
         Ok(())
+    }
+}
+
+#[test]
+fn hlod_residency_matches_ordered_sets_across_word_boundaries_and_reloads() {
+    use std::collections::BTreeSet;
+    let mut pages = HlodResidency::default();
+    let (mut entered, mut exited) = (Vec::new(), Vec::new());
+    let mut old = BTreeSet::new();
+    for (reset, ids) in [
+        (true, &[128, 63, 0, 64, 63][..]),
+        (false, &[64, 127, 63, 64, 4096][..]),
+        (false, &[4096, 0, 64][..]),
+        (true, &[64][..]),
+        (false, &[][..]),
+        (false, &[4096][..]),
+    ] {
+        pages.begin(reset);
+        if reset {
+            old.clear();
+        }
+        for &id in ids {
+            assert_eq!(pages.mark(id), old.contains(&id));
+        }
+        let new = ids.iter().copied().collect::<BTreeSet<_>>();
+        pages.finish(&mut entered, &mut exited);
+        assert!(entered.iter().eq(new.difference(&old)));
+        assert!(exited.iter().eq(old.difference(&new)));
+        old = new;
     }
 }

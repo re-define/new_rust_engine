@@ -425,22 +425,20 @@ impl VirtualTextureSystem {
                 ..
             } => {
                 let p = &mut self.pools[pool as usize];
-                let keys_to_free: Vec<u32> = p
-                    .resident
-                    .keys()
-                    .copied()
-                    .filter(|&k| unpack_svt_tile_key(k).is_some_and(|(v, _, _, _)| v == vt_id))
-                    .collect();
-                for k in keys_to_free {
-                    p.pinned.remove(&k);
-                    if let Some(lease) = p.resident.remove(&k) {
-                        if let Some((_, mip, _, _)) = unpack_svt_tile_key(k) {
-                            p.lru.remove(k, mip, lease.last_used_timeline);
-                        }
-                        p.pending_free_tiles
-                            .push_back((retire_timeline, lease.physical_page));
+                p.resident.retain(|&key, lease| {
+                    let Some((id, mip, _, _)) = unpack_svt_tile_key(key) else {
+                        return true;
+                    };
+                    if id != vt_id {
+                        return true;
                     }
-                }
+                    if !lease.pinned {
+                        p.lru.remove(key, mip, lease.last_used_timeline);
+                    }
+                    p.pending_free_tiles
+                        .push_back((retire_timeline, lease.physical_page));
+                    false
+                });
                 let start = page_base as usize;
                 let end = (start + page_count as usize).min(self.svt_page_table_cpu.len());
                 self.svt_page_table_cpu[start..end].fill(0);

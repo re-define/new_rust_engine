@@ -211,10 +211,7 @@ pub struct GpuWorldScene {
     pub resident_static_entered: Vec<u32>,
     /// Incremental HLOD page IDs that ceased being GPU-resident on this frame.
     pub resident_static_exited: Vec<u32>,
-    /// Bitset tracking previously confirmed GPU-resident HLOD representation pages.
-    resident_page_bits: Vec<bool>,
-    /// Reusable per-frame mark buffer diffed against `resident_page_bits`.
-    resident_page_frame_mark: Vec<bool>,
+    hlod_residency: sync::HlodResidency,
     pub(crate) candidate_triangles: crate::streaming::TriangleCandidates,
     meshes: HashMap<(AssetId, bool, bool), GpuMeshBuffers>,
     /// Fast `AssetId -> runtime_aid` index of registered `.ndag` meshes for `RayScene` MegaGeometry.

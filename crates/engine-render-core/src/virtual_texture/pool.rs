@@ -15,14 +15,15 @@ use engine_rhi_vulkan::{
     StagingRingBuffer, VulkanDevice,
 };
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-/// Tracks GPU frame lease for each 64 KiB physical virtual page so pages are never
+/// Tracks the GPU frame lease for each physical virtual page so pages are never
 /// evicted while still referenced by an in-flight GPU frame.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PageLease {
     pub physical_page: u32,
+    pub pinned: bool,
     pub last_used_timeline: u64,
 }
 
@@ -42,8 +43,6 @@ pub(super) struct SvtPhysicalPool {
     /// Physical pages retired by `unload_texture`, held until GPU reaches `retire_timeline`.
     pub(super) pending_free_tiles: VecDeque<(u64, u32)>,
     pub(super) resident: HashMap<u32, PageLease>,
-    /// Locked Root Tiles (`FTexturePageLocks` equivalent) — never evicted.
-    pub(super) pinned: HashSet<u32>,
     /// Pinned tiles never enter the timeline queue.
     pub(super) lru: PageLru,
     mip_bias: f32,
@@ -80,7 +79,6 @@ impl SvtPhysicalPool {
             free_tiles,
             pending_free_tiles: VecDeque::new(),
             resident: HashMap::new(),
-            pinned: HashSet::new(),
             lru: PageLru::default(),
             mip_bias: 0.0,
         })
@@ -111,13 +109,22 @@ impl SvtPhysicalPool {
     }
 
     pub(super) fn update_residency(&mut self, frame: u64) -> f32 {
-        let recent = frame.saturating_sub(TILE_GRACE);
-        let visible = self
-            .resident
-            .iter()
-            .filter(|(key, lease)| lease.last_used_timeline >= recent || self.pinned.contains(*key))
-            .count();
-        self.mip_bias = next_bias(self.mip_bias, visible, self.pinned.len(), self.capacity);
+        // Each non-root tile has exactly one LRU entry. The bias is nonnegative
+        // and monotone in visible tiles, so a zero upper bound needs no scan.
+        let resident = self.resident.len();
+        let locked = resident - self.lru.len();
+        let upper = next_bias(self.mip_bias, resident, locked, self.capacity);
+        self.mip_bias = if upper == 0.0 {
+            upper
+        } else {
+            let recent = frame.saturating_sub(TILE_GRACE);
+            let visible = self
+                .resident
+                .values()
+                .filter(|lease| lease.last_used_timeline >= recent || lease.pinned)
+                .count();
+            next_bias(self.mip_bias, visible, locked, self.capacity)
+        };
         self.mip_bias
     }
 
@@ -167,12 +174,11 @@ impl SvtPhysicalPool {
             spec.key,
             PageLease {
                 physical_page: phys_tile,
+                pinned: spec.pin,
                 last_used_timeline: spec.cur_tl,
             },
         );
-        if spec.pin {
-            self.pinned.insert(spec.key);
-        } else {
+        if !spec.pin {
             self.lru.touch(
                 spec.key,
                 spec.mip,

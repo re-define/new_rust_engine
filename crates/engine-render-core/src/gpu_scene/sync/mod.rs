@@ -7,6 +7,13 @@ mod static_blocks;
 use super::batches::IndexedBatches;
 use super::*;
 
+/// HLOD IDs only. FastGeo uses its own page namespace and does not gate warmup.
+#[derive(Default)]
+pub(super) struct HlodResidency {
+    previous: Vec<u64>,
+    current: Vec<u64>,
+}
+
 struct StaticBindings<'a> {
     frame: &'a engine_assets::StaticFrame,
     assets: &'a AssetRegistry,

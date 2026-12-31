@@ -1,10 +1,8 @@
-//! UE 5.10 `FSceneCulling`-inspired Hierarchical Spatial Hash Grid for Multi-View Coarse Culling.
+//! Hierarchical spatial hashing for multi-view geometry prefetch.
 //!
-//! Organizes GPU scene instances into power-of-two spatial scale levels
-//! $\ell = \lceil \log_2(\max(2 R / S_0, 1)) \rceil$, grouped into $8\times 8\times 8$ block cells
-//! with 64-bit $4\times 4\times 4$ `coarse_cell_mask` bitmasks and 64-instance `InstanceChunk`s
-//! packed into 20-byte `PackedChunkAttributes`. A single multi-view frustum pass culls up to
-//! 32 concurrent views (main camera + VSM shadow clipmaps + local lights) in $O(\text{visible chunks})$.
+//! Power-of-two scale levels group cells into 8×8×8 blocks. Each block tracks
+//! its nonempty 64-instance chunks. Frustum tests visit every block and then
+//! only chunks in intersecting blocks, with up to 32 view bits per chunk.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -64,9 +62,12 @@ impl SpatialCellCoord {
     #[inline]
     pub fn for_sphere(center: Vec3, radius: f32, base_cell_size: f32) -> Self {
         let s0 = base_cell_size.max(0.25);
-        let diameter = (radius.max(0.0) * 2.0).max(s0);
-        let ratio = (diameter / s0).max(1.0);
-        let level = ratio.log2().ceil().clamp(0.0, 15.0) as i8;
+        let diameter = radius.max(0.0) * 2.0;
+        let level = if diameter <= s0 {
+            0
+        } else {
+            (diameter / s0).log2().ceil().clamp(0.0, 15.0) as i8
+        };
         let cell_size = s0 * (1u32 << (level as u32)) as f32;
         let inv = 1.0 / cell_size;
         Self {
@@ -251,20 +252,18 @@ pub struct CullWorkItem {
 #[derive(Clone, Copy, Debug)]
 struct InstanceRecord {
     sphere: [f32; 4],
-    cell: SpatialCellCoord,
     chunk_id: u32,
     slot_in_chunk: u16,
 }
 
 #[derive(Default)]
 struct SpatialBlock {
-    coarse_mask: u64,
     bounds_min: Vec3,
     bounds_max: Vec3,
     chunk_ids: Vec<u32>,
 }
 
-/// Incremental hierarchical spatial hash index powering O(visible chunks) multi-view coarse culling.
+/// Incremental spatial index for coarse multi-view culling.
 pub struct SpatialHashSceneIndex {
     base_cell_size: f32,
     chunks: Vec<Option<InstanceChunk>>,
@@ -323,13 +322,14 @@ impl SpatialHashSceneIndex {
         let inst_max = center + Vec3::splat(r);
 
         if let Some(Some(rec)) = self.instances.get_mut(slot) {
-            if rec.cell == cell {
+            // The chunk owns the cell for its entire lifetime. All records point
+            // back to that chunk, including a swap-removed record moved to a new offset.
+            if let Some(chunk) = self.chunks[rec.chunk_id as usize].as_mut()
+                && chunk.cell == cell
+            {
                 rec.sphere = sphere;
-                let cid = rec.chunk_id;
-                if let Some(chunk) = self.chunks[cid as usize].as_mut() {
-                    chunk.bounds_min = chunk.bounds_min.min(inst_min);
-                    chunk.bounds_max = chunk.bounds_max.max(inst_max);
-                }
+                chunk.bounds_min = chunk.bounds_min.min(inst_min);
+                chunk.bounds_max = chunk.bounds_max.max(inst_max);
                 let bcoord = cell.block_coord();
                 if let Some(block) = self.blocks.get_mut(&bcoord) {
                     block.bounds_min = block.bounds_min.min(inst_min);
@@ -357,13 +357,11 @@ impl SpatialHashSceneIndex {
         let block = self.blocks.entry(bcoord).or_insert_with(|| {
             let (bmin, bmax) = bcoord.block_bounds(self.base_cell_size);
             SpatialBlock {
-                coarse_mask: 0,
                 bounds_min: bmin,
                 bounds_max: bmax,
                 chunk_ids: Vec::new(),
             }
         });
-        block.coarse_mask |= cell.coarse_sub_cell_bit();
         block.bounds_min = block.bounds_min.min(inst_min);
         block.bounds_max = block.bounds_max.max(inst_max);
         if is_new_chunk {
@@ -380,7 +378,6 @@ impl SpatialHashSceneIndex {
         }
         self.instances[slot] = Some(InstanceRecord {
             sphere,
-            cell,
             chunk_id,
             slot_in_chunk,
         });
@@ -422,7 +419,6 @@ impl SpatialHashSceneIndex {
 
     fn remove_from_chunk(&mut self, rec: InstanceRecord) {
         let chunk_id = rec.chunk_id;
-        let cell = rec.cell;
         let Some(chunk) = self.chunks[chunk_id as usize].as_mut() else {
             return;
         };
@@ -436,6 +432,7 @@ impl SpatialHashSceneIndex {
             }
         }
         if chunk.instances.is_empty() {
+            let cell = chunk.cell;
             let block_pos = chunk.block_pos as usize;
             self.chunks[chunk_id as usize] = None;
             self.free_chunks.push(chunk_id);
@@ -461,16 +458,6 @@ impl SpatialHashSceneIndex {
                     }
                 }
                 block_empty = block.chunk_ids.is_empty();
-                if !block_empty && cell_empty {
-                    // Recompute 64-bit coarse mask from remaining chunks in this block.
-                    let mut mask = 0u64;
-                    for &cid in &block.chunk_ids {
-                        if let Some(c) = self.chunks[cid as usize].as_ref() {
-                            mask |= c.coarse_cell_mask;
-                        }
-                    }
-                    block.coarse_mask = mask;
-                }
             }
             if block_empty {
                 self.blocks.remove(&bcoord);
@@ -488,9 +475,6 @@ impl SpatialHashSceneIndex {
         let mut out = Vec::new();
 
         for block in self.blocks.values() {
-            if block.coarse_mask == 0 {
-                continue;
-            }
             let mut block_mask = 0u32;
             for view in active_views {
                 if view.intersects_aabb(block.bounds_min, block.bounds_max) {
@@ -504,7 +488,7 @@ impl SpatialHashSceneIndex {
                 let Some(chunk) = self.chunks[cid as usize].as_ref() else {
                     continue;
                 };
-                if chunk.instances.is_empty() || (block.coarse_mask & chunk.coarse_cell_mask) == 0 {
+                if chunk.instances.is_empty() {
                     continue;
                 }
                 let mut chunk_mask = 0u32;

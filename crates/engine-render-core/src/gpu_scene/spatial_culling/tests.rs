@@ -15,6 +15,14 @@ fn spatial_levels_and_block_masks_scale_by_radius() {
     );
     assert_ne!(small.coarse_sub_cell_bit(), 0);
 
+    // The diameter exactly at the base width still belongs to level zero.
+    let half = BASE_CELL_SIZE_M * 0.5;
+    let edge = Vec3::new(-BASE_CELL_SIZE_M, 0.0, BASE_CELL_SIZE_M);
+    let at = SpatialCellCoord::for_sphere(edge, half, BASE_CELL_SIZE_M);
+    let over = SpatialCellCoord::for_sphere(edge, half.next_up(), BASE_CELL_SIZE_M);
+    assert_eq!((at.level, at.x, at.z), (0, -1, 1));
+    assert_eq!((over.level, over.x, over.z), (1, -1, 0));
+
     let huge = SpatialCellCoord::for_sphere(Vec3::new(100.0, 0.0, -50.0), 40.0, BASE_CELL_SIZE_M);
     // 2*40 / 8 = 10 -> ceil(log2(10)) = 4
     assert_eq!(huge.level, 4);

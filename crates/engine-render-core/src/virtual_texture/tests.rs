@@ -324,8 +324,17 @@ fn verify_disk_svt_and_stale_generation(
     assert_eq!(vt.io_stats().failed_tiles, 0);
     assert!(vt.pools[pool].resident.contains_key(&key));
     assert_eq!(mip(&vt), 0);
-    assert_eq!(vt.pools[pool].pinned.len(), 1);
     assert_eq!(vt.stats.tiles_resident, 4);
+    let atlas = &mut vt.pools[pool];
+    assert_eq!(atlas.resident.values().filter(|p| p.pinned).count(), 1);
+    assert_eq!(atlas.lru.len(), 3);
+    // Exercise the exact path at capacity and the zero bound after cooling.
+    let capacity = atlas.capacity;
+    atlas.capacity = 4;
+    assert!(atlas.update_residency(5) > 0.0);
+    assert_eq!(atlas.update_residency(5 + encoding::TILE_GRACE + 1), 0.0);
+    atlas.capacity = capacity;
+    assert_eq!(atlas.update_residency(5 + encoding::TILE_GRACE + 2), 0.0);
     let direct = assets.insert_named(
         "vt/drop-live",
         TextureAsset::new("live", 1, 1, false, vec![128; 4]),

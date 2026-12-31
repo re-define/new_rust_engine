@@ -38,6 +38,11 @@ enum StreamInstallOutcome {
 impl GeometryStreamingSystem {
     fn protect_pending_parents(&mut self) {
         self.pending_parents.clear();
+        // Each ready page can claim at most one slot. Only eviction consults
+        // this set, so idle frames and batches that fit need no asset scan.
+        if self.ready_stream_pages.len() <= self.free_stream_slots.len() {
+            return;
+        }
         for asset in self.assets.iter().flatten() {
             for (i, &pending) in asset.stream_pending_io.iter().enumerate() {
                 if pending {
@@ -299,23 +304,24 @@ impl GeometryStreamingSystem {
             pinned_installed: 0,
             max_pinned_per_frame: budgets.geometry_installs.max(32),
         };
-        // Retain only still-requested pages awaiting a parent, a slot, or budget.
-        let mut remaining = Vec::with_capacity(incoming.len());
-        let mut iter = incoming.into_iter();
-        while let Some(mut ready) = iter.next() {
-            match self.try_install_stream_page(&mut ready, &mut state, writes) {
-                Ok(StreamInstallOutcome::Installed | StreamInstallOutcome::Discard) => {}
-                Ok(StreamInstallOutcome::Defer) => remaining.push(ready),
+        // Compact in place, keeping earlier deferrals and the entire unprocessed
+        // suffix (including the failing page) in priority order on error.
+        let mut result = Ok(());
+        incoming.retain_mut(|ready| {
+            if result.is_err() {
+                return true;
+            }
+            match self.try_install_stream_page(ready, &mut state, writes) {
+                Ok(StreamInstallOutcome::Installed | StreamInstallOutcome::Discard) => false,
+                Ok(StreamInstallOutcome::Defer) => true,
                 Err(err) => {
-                    remaining.push(ready);
-                    remaining.extend(iter);
-                    self.ready_stream_pages = remaining;
-                    return Err(err);
+                    result = Err(err);
+                    true
                 }
             }
-        }
-        self.ready_stream_pages = remaining;
-        Ok(())
+        });
+        self.ready_stream_pages = incoming;
+        result
     }
 
     pub(crate) fn install_ready_pages(
