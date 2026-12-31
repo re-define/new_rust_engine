@@ -1,7 +1,7 @@
 # `render-ngx` — NGX 重构桥接与失效回退
 
 - **所属层级**　Layer 3
-- **Crate 路径**　`crates/render-ngx`
+- **Crate 路径**　[`crates/render-ngx`](../../crates/render-ngx/Cargo.toml)
 - **实现入口**　[工厂](../../crates/render-ngx/src/lib.rs) · [运行库查找](../../crates/render-ngx/src/paths.rs) · [Rust 会话](../../crates/render-ngx/src/native.rs) · [C++ 桥接](../../crates/render-ngx/src/bridge.cpp)
 
 ## 职责与边界

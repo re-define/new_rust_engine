@@ -1,7 +1,7 @@
 # `player-skyway` — Skyway Relay 可执行入口
 
 - **所属层级**　Layer 5
-- **Crate 路径**　`games/skyway/player`
+- **Crate 路径**　[`games/skyway/player`](../../games/skyway/player/Cargo.toml)
 - **实现入口**　[main.rs](../../games/skyway/player/src/main.rs) · [Cargo.toml](../../games/skyway/player/Cargo.toml)
 
 ## 职责与边界

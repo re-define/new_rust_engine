@@ -1,7 +1,7 @@
 # `engine-ui` — 工作台、控制台与只读预览
 
 - **所属层级**　Layer 4
-- **Crate 路径**　`crates/engine-ui`
+- **Crate 路径**　[`crates/engine-ui`](../../crates/engine-ui/Cargo.toml)
 - **实现入口**　[studio.rs](../../crates/engine-ui/src/studio.rs) · [studio/console/command.rs](../../crates/engine-ui/src/studio/console/command.rs) · [viewport.rs](../../crates/engine-ui/src/viewport.rs)
 
 ## 职责与边界

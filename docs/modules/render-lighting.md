@@ -1,14 +1,14 @@
 # `render-lighting` — 直接光、间接光与世界空间缓存
 
 - **所属层级**　Layer 3
-- **Crate 路径**　`crates/render-lighting`
+- **Crate 路径**　[`crates/render-lighting`](../../crates/render-lighting/Cargo.toml)
 - **实现入口**　[schedule.rs](../../crates/render-lighting/src/schedule.rs) · [direct.rs](../../crates/render-lighting/src/direct.rs) · [gi.rs](../../crates/render-lighting/src/gi.rs) · [light_grid.rs](../../crates/render-lighting/src/light_grid.rs) · [world_grid.rs](../../crates/render-lighting/src/world_grid.rs)
 
 ## 职责与边界
 
 光照阶段将材质表面、光源、可见性和环境数据合成为辐亮度。投影与反射各自维护查询与历史，最终色调映射交给后处理。
 
-- **工作区依赖**　`engine-render-core`、`engine-rhi`（构建依赖 `engine-shader-build`；依赖边界与 `DemandSet` 协商见 [contracts-and-interfaces.md](../contracts-and-interfaces.md)）
+按 [`DemandSet` 契约](../contracts-and-interfaces.md)声明所需输入。关闭功能时同时核对上游资源与历史。
 
 ## 数据流与生命周期
 

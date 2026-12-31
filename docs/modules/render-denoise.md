@@ -1,14 +1,12 @@
 # `render-denoise` — 阴影、漫反射与镜面历史过滤
 
 - **所属层级**　Layer 3
-- **Crate 路径**　`crates/render-denoise`
+- **Crate 路径**　[`crates/render-denoise`](../../crates/render-denoise/Cargo.toml)
 - **实现入口**　[schedule.rs](../../crates/render-denoise/src/schedule.rs) · [temporal.rs](../../crates/render-denoise/src/temporal.rs) · [pipelines.rs](../../crates/render-denoise/src/pipelines.rs)
 
 ## 职责与边界
 
 降噪阶段读取含噪信号、运动与几何属性，产出可以合成的稳定结果。它依赖上游正确报告命中、粗糙度和运动，不负责重建遗漏的几何。
-
-- **工作区依赖**　`engine-render-core`、`engine-rhi`（构建依赖 `engine-shader-build`；依赖边界见 [contracts-and-interfaces.md](../contracts-and-interfaces.md)）
 
 ## 数据流与生命周期
 

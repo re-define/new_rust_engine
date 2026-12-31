@@ -1,14 +1,12 @@
 # `render-shadow` — 光追阴影与虚拟阴影图
 
 - **所属层级**　Layer 3
-- **Crate 路径**　`crates/render-shadow`
+- **Crate 路径**　[`crates/render-shadow`](../../crates/render-shadow/Cargo.toml)
 - **实现入口**　[schedule.rs](../../crates/render-shadow/src/schedule.rs) · [culling.rs](../../crates/render-shadow/src/culling.rs) · [raster.rs](../../crates/render-shadow/src/raster.rs) · [vsm_state.rs](../../crates/render-shadow/src/vsm_state.rs)
 
 ## 职责与边界
 
 [运行时](../../crates/engine-runtime/src/render_systems.rs)在可见性和材质阶段后调用 `add_shadow_systems`。主光源与投影实例由场景和提取端声明，光追加速结构归渲染内核。阴影阶段写入 `prod::ShadowMask`。[直接光](../../crates/render-lighting/src/direct.rs)优先读降噪后的 `FilteredShadow`，开启阴影且没有滤波结果时读取原始遮罩。
-
-- **工作区依赖**　`engine-render-core`、`engine-rhi`（构建依赖 `engine-shader-build`，依赖边界见 [contracts-and-interfaces.md](../contracts-and-interfaces.md)）
 
 ## 数据流与生命周期
 

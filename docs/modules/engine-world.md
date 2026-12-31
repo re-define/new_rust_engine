@@ -1,14 +1,12 @@
 # `engine-world` — 流式世界、组件存储与跨区迁移
 
 - **所属层级**　Layer 1
-- **Crate 路径**　`crates/engine-world`
+- **Crate 路径**　[`crates/engine-world`](../../crates/engine-world/Cargo.toml)
 - **实现入口**　[world/partition/stream.rs](../../crates/engine-world/src/world/partition/stream.rs) · [world/partition/build.rs](../../crates/engine-world/src/world/partition/build.rs) · [world/spatial.rs](../../crates/engine-world/src/world/spatial.rs) · [ecs/pages.rs](../../crates/engine-world/src/ecs/pages.rs) · [ecs/archetype/world_ops.rs](../../crates/engine-world/src/ecs/archetype/world_ops.rs)
 
 ## 职责与边界
 
 世界持有实体、组件、空间块和驻留状态。仿真系统读写这些数据，提取器只读取已发布的行。空间块负责位置和回收归属，原型页负责连续访问可选组件，两套索引各有用途。
-
-- **工作区依赖**　`engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`（边界约束见[接口契约](../contracts-and-interfaces.md)）。
 
 ## 数据流与生命周期
 

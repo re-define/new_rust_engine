@@ -1,7 +1,7 @@
 # `render-material` — 材质分桶、表面求值与虚拟纹理
 
 - **所属层级**　Layer 3
-- **Crate 路径**　`crates/render-material`
+- **Crate 路径**　[`crates/render-material`](../../crates/render-material/Cargo.toml)
 - **实现入口**　[lib.rs](../../crates/render-material/src/lib.rs) · [registry.rs](../../crates/render-material/src/registry.rs) · [rvt_bake.rs](../../crates/render-material/src/rvt_bake.rs) · [pipelines.rs](../../crates/render-material/src/pipelines.rs)
 
 ## 职责与边界

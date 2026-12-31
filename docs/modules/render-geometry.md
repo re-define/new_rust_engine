@@ -1,7 +1,7 @@
 # `render-geometry` — 几何剔除、曲面细分与可见性光栅
 
 - **所属层级**　Layer 3
-- **Crate 路径**　`crates/render-geometry`
+- **Crate 路径**　[`crates/render-geometry`](../../crates/render-geometry/Cargo.toml)
 - **实现入口**　[schedule.rs](../../crates/render-geometry/src/schedule.rs) · [culling.rs](../../crates/render-geometry/src/culling.rs) · [raster.rs](../../crates/render-geometry/src/raster.rs) · [tessellation.rs](../../crates/render-geometry/src/tessellation.rs)
 
 ## 职责与边界

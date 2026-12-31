@@ -1,14 +1,14 @@
 # `engine-runtime` — 运行时总装、线程交接与插件
 
 - **所属层级**　Layer 4
-- **Crate 路径**　`crates/engine-runtime`
+- **Crate 路径**　[`crates/engine-runtime`](../../crates/engine-runtime/Cargo.toml)
 - **实现入口**　[runtime/inspection.rs](../../crates/engine-runtime/src/runtime/inspection.rs) · [runtime.rs](../../crates/engine-runtime/src/runtime.rs) · [plugin.rs](../../crates/engine-runtime/src/plugin.rs) · [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs)
 
 ## 职责与边界
 
 运行时把仿真、渲染、物理与遥测接到同一帧协议。场景代码通过构建接口进入，窗口和播放设备由交互宿主管理。插件通过注册点接入已有生命周期。
 
-- **工作区依赖**　汇聚纯 CPU 仿真运行时 `engine-sim` 与 `engine-core`、`engine-hud`、`engine-jobs`、`engine-assets`、`engine-world`、`engine-physics`、`engine-uaf`、`engine-telemetry`（`bridge`）、`engine-rhi-vulkan`、`engine-render-core` 及 7 个核心 `render-*` 特性包（`render-ngx` 经 `EngineConfig::reconstruction_factory` 动态注入；依赖边界见 [契约与接口](../contracts-and-interfaces.md)）。
+运行时装配渲染特性。NGX 由宿主通过 `EngineConfig::reconstruction_factory` 注入，未安装时可以使用原生重构。
 
 ## 数据流与生命周期
 

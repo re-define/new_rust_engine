@@ -1,7 +1,7 @@
 # `engine-telemetry` — 控制台命令、只读快照与诊断采样
 
 - **所属层级**　Layer 0
-- **Crate 路径**　`crates/engine-telemetry`
+- **Crate 路径**　[`crates/engine-telemetry`](../../crates/engine-telemetry/Cargo.toml)
 - **实现入口**　[bridge.rs](../../crates/engine-telemetry/src/bridge.rs) · [timeline.rs](../../crates/engine-telemetry/src/timeline.rs) · [memory.rs](../../crates/engine-telemetry/src/memory.rs)
 
 ## 职责与边界

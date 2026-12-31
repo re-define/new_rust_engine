@@ -1,14 +1,12 @@
 # `engine-render-api` — 渲染快照、反馈与重构接口
 
 - **所属层级**　Layer 2
-- **Crate 路径**　`crates/engine-render-api`
+- **Crate 路径**　[`crates/engine-render-api`](../../crates/engine-render-api/Cargo.toml)
 - **实现入口**　[snapshot.rs](../../crates/engine-render-api/src/snapshot.rs) · [extractor.rs](../../crates/engine-render-api/src/extractor.rs) · [products.rs](../../crates/engine-render-api/src/products.rs) · [reconstruction.rs](../../crates/engine-render-api/src/reconstruction.rs)
 
 ## 职责与边界
 
 模拟端和渲染端共享不可变帧数据、诊断请求与重构协议。这里不读取实时世界，也不调用 Vulkan。新增字段须能跨线程独立解释。
-
-- **工作区依赖**　`engine-core`、`engine-gpu-abi`、`engine-assets`、`engine-telemetry`、`engine-rhi`、`engine-rdg`（边界与源码隔离规则见 [跨模块契约](../contracts-and-interfaces.md)）。
 
 ## 数据流与生命周期
 

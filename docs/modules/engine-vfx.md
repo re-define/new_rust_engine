@@ -1,14 +1,12 @@
 # `engine-vfx` — 粒子发射器、丝带与灯光数据
 
 - **所属层级**　Layer 1
-- **Crate 路径**　`crates/engine-vfx`
+- **Crate 路径**　[`crates/engine-vfx`](../../crates/engine-vfx/Cargo.toml)
 - **实现入口**　[asset.rs](../../crates/engine-vfx/src/asset.rs) · [gpu_types.rs](../../crates/engine-vfx/src/gpu_types.rs) · [lib.rs](../../crates/engine-vfx/src/lib.rs)
 
 ## 职责与边界
 
 特效包管理发射器配置、CPU 侧运行状态以及交给 GPU 的记录。粒子模拟和绘制由 `render-effects` 录制，场景负责触发、挂点和销毁。
-
-- **工作区依赖**　`engine-core`（外部核心依赖 `glam`、`bytemuck`、`serde`；边界约束见 [跨模块契约](../contracts-and-interfaces.md)）。
 
 ## 数据流与生命周期
 

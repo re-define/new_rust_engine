@@ -19,7 +19,7 @@
 
 ## 模块手册怎样帮助维护
 
-按 `docs/modules/<包名>.md` 建立手册。首段写层级、包目录与本包实现链接。下面四节用作手册的二级标题，其他主题收在对应节下。[结构测试](../crates/engine-runtime/tests/documentation/maintenance.rs)负责格式，评审时重点确认读者能从真实调用点完成一次修改。
+按 `docs/modules/<包名>.md` 建立手册。首段写层级、包目录与本包实现链接。包目录直接链接本包 `Cargo.toml`，由[目录检查](../crates/engine-runtime/tests/documentation/catalog.rs)核对归属。依赖清单由 Cargo 维护，手册只解释约束及特性选择的影响。下面四节用作手册的二级标题，其他主题收在对应节下。[结构测试](../crates/engine-runtime/tests/documentation/maintenance.rs)负责格式，评审时重点确认读者能从真实调用点完成一次修改。
 
 ### 职责与边界
 

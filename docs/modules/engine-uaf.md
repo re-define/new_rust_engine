@@ -1,14 +1,12 @@
 # `engine-uaf` — 动画图、动作选择与骨架求值
 
 - **所属层级**　Layer 1
-- **Crate 路径**　`crates/engine-uaf`
+- **Crate 路径**　[`crates/engine-uaf`](../../crates/engine-uaf/Cargo.toml)
 - **实现入口**　[graph.rs](../../crates/engine-uaf/src/graph.rs) · [program.rs](../../crates/engine-uaf/src/program.rs) · [motion_bank.rs](../../crates/engine-uaf/src/motion_bank.rs) · [traversal.rs](../../crates/engine-uaf/src/traversal.rs) · [warping.rs](../../crates/engine-uaf/src/warping.rs)
 
 ## 职责与边界
 
 动画系统消费骨架、运动轨迹和动作请求，输出姿态与运动意图。它不直接调用移动器或物理后端。场景通过图和动作配置描述角色差异。
-
-- **工作区依赖**　`engine-core`、`engine-assets`、`engine-jobs`（外部核心依赖 `glam`、`serde`、`serde_json`；与物理/移动/渲染层的零循环边界见 [跨模块契约](../contracts-and-interfaces.md)）。
 
 ## 数据流与生命周期
 

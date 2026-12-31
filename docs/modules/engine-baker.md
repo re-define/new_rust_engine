@@ -1,14 +1,12 @@
 # `engine-baker` — 离线几何与纹理烘焙
 
 - **所属层级**　Layer 4
-- **Crate 路径**　`crates/engine-baker`
+- **Crate 路径**　[`crates/engine-baker`](../../crates/engine-baker/Cargo.toml)
 - **实现入口**　[lib.rs](../../crates/engine-baker/src/lib.rs) · [tests.rs](../../crates/engine-baker/src/tests.rs)
 
 ## 职责与边界
 
 烘焙器消费 CPU 资产和工作池，按内容键生成几何与纹理归档。场景构建由调用者完成，设备上传和运行时驻留另有所有者。
-
-- **工作区依赖**　仅 `engine-assets`、`engine-jobs`（依赖隔离边界见 [契约与接口](../contracts-and-interfaces.md)）。
 
 ## 数据流与生命周期
 

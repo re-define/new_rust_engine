@@ -1,14 +1,12 @@
 # `engine-rhi-vulkan` — Vulkan 设备、队列与资源退役
 
 - **所属层级**　Layer 2
-- **Crate 路径**　`crates/engine-rhi-vulkan`
+- **Crate 路径**　[`crates/engine-rhi-vulkan`](../../crates/engine-rhi-vulkan/Cargo.toml)
 - **实现入口**　[rhi_thread.rs](../../crates/engine-rhi-vulkan/src/rhi_thread.rs) · [commands.rs](../../crates/engine-rhi-vulkan/src/commands.rs) · [memory.rs](../../crates/engine-rhi-vulkan/src/memory.rs) · [swapchain.rs](../../crates/engine-rhi-vulkan/src/swapchain.rs) · [validation.rs](../../crates/engine-rhi-vulkan/src/validation.rs)
 
 ## 职责与边界
 
 这里把 RHI 命令翻译为 Vulkan 操作，并管理交换链、内存、描述符和提交。图上的依赖由 RDG 声明，后端负责按实际设备能力执行并反馈完成值。
-
-- **工作区依赖**　`engine-core`、`engine-rhi`、`engine-telemetry`（外部核心依赖 `ash`、`gpu-allocator`、`raw-window-handle`、`crossbeam-channel`）。
 
 ## 数据流与生命周期
 

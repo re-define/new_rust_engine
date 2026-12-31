@@ -1,7 +1,7 @@
 # `engine-gpu-tests` — 真机测试夹具与图形回归
 
 - **所属层级**　Layer 4
-- **Crate 路径**　`crates/engine-gpu-tests`
+- **Crate 路径**　[`crates/engine-gpu-tests`](../../crates/engine-gpu-tests/Cargo.toml)
 - **实现入口**　[tests/gpu_suite.rs](../../crates/engine-gpu-tests/tests/gpu_suite.rs) · [tests/gpu_suite/packages.rs](../../crates/engine-gpu-tests/tests/gpu_suite/packages.rs) · [tests/light_grid.rs](../../crates/engine-gpu-tests/tests/light_grid.rs)
 
 ## 职责与边界

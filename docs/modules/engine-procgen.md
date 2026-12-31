@@ -1,14 +1,14 @@
 # `engine-procgen` — 生物群落散布与分层生成调度
 
 - **所属层级**　Layer 1
-- **Crate 路径**　`crates/engine-procgen`
+- **Crate 路径**　[`crates/engine-procgen`](../../crates/engine-procgen/Cargo.toml)
 - **实现入口**　[biome.rs](../../crates/engine-procgen/src/biome.rs) · [higen.rs](../../crates/engine-procgen/src/higen.rs) · [rng.rs](../../crates/engine-procgen/src/rng.rs)
 
 ## 职责与边界
 
 生成器把环境采样和种子转换成确定性的候选点及增删请求。世界实体、静态页和资产属于调用方，生成器不直接改变世界。
 
-- **工作区依赖**　`engine-core`（及 `glam`、`serde`），无 `engine-assets` / Vulkan / RHI / ECS 依赖。
+散布算法可以在没有 ECS、资产库或图形设备的工具中复用。
 
 ## 数据流与生命周期
 

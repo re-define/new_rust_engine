@@ -1,14 +1,14 @@
 # `scene-afterlight` — 港城主场景、交通与战斗变体
 
 - **所属层级**　Layer 5
-- **Crate 路径**　`scenes/afterlight`
+- **Crate 路径**　[`scenes/afterlight`](../../scenes/afterlight/Cargo.toml)
 - **实现入口**　[lib.rs](../../scenes/afterlight/src/lib.rs) · [library.rs](../../scenes/afterlight/src/library.rs) · [sky.rs](../../scenes/afterlight/src/sky.rs)
 
 ## 职责与边界
 
 这个包登记港城与战斗变体的构建规则、资产引用、角色和特有的天空参数。通用移动、动画、流送和 GPU 调度分别由对应引擎模块实现。
 
-- **工作区依赖**　仅直接依赖 `engine-sim`（构建类型经 `engine_sim::authoring` 导入，依赖边界见 [契约与接口](../contracts-and-interfaces.md)）。
+场景构建类型通过 `engine_sim::authoring` 导入，保持烘焙与运行时装配共用。
 
 ## 数据流与生命周期
 

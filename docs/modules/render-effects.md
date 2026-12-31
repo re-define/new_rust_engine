@@ -1,14 +1,12 @@
 # `render-effects` — 反射、透射、大气与粒子合成
 
 - **所属层级**　Layer 3
-- **Crate 路径**　`crates/render-effects`
+- **Crate 路径**　[`crates/render-effects`](../../crates/render-effects/Cargo.toml)
 - **实现入口**　[schedule.rs](../../crates/render-effects/src/schedule.rs) · [reflections.rs](../../crates/render-effects/src/reflections.rs) · [transmission.rs](../../crates/render-effects/src/transmission.rs) · [particles.rs](../../crates/render-effects/src/particles.rs)
 
 ## 职责与边界
 
 效果包在主表面光照之上处理反射、透射、体积与粒子。加速结构、虚拟资源驻留和跨帧缓存由渲染内核管理，表面属性和场景光照从图资源读取。
-
-- **工作区依赖**　`engine-render-core`、`engine-rhi`、`engine-vfx`（构建依赖 `engine-shader-build`；依赖边界见 [contracts-and-interfaces.md](../contracts-and-interfaces.md)）
 
 ## 数据流与生命周期
 

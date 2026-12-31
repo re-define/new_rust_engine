@@ -1,16 +1,16 @@
 # `citadel-studio` — 交互宿主、无界面评测与离线工具
 
 - **所属层级**　Layer 5
-- **Crate 路径**　`apps/citadel-studio`
+- **Crate 路径**　[`apps/citadel-studio`](../../apps/citadel-studio/Cargo.toml)
 - **实现入口**　[main.rs](../../apps/citadel-studio/src/main.rs) · [packages.rs](../../apps/citadel-studio/src/packages.rs) · [interactive.rs](../../apps/citadel-studio/src/interactive.rs) · [interactive/audio.rs](../../apps/citadel-studio/src/interactive/audio.rs) · [studio_session.rs](../../apps/citadel-studio/src/studio_session.rs)
 
 ## 职责与边界
 
 这是应用装配入口。它按命令行选择交互、评测或烘焙，组装场景目录、资源根和特性。GPUI 只负责工作台，原生视口设备和音频输出由宿主管理。
 
-- **编译特性**　`default = ["ui"]`、`ui = ["dep:engine-audio", "dep:engine-input", "dep:engine-ui", "dep:crossbeam-channel"]`（`--no-default-features` 编译无界面纯 CLI 宿主）、`dlss = ["render-ngx/sdk"]`
+默认 `ui` 启用工作台、原生输入和音频。`--no-default-features` 构建无界面宿主，`dlss` 需要[NGX SDK](render-ngx.md)。
 
-- **工作区依赖**　组装 `engine-world`、`engine-render-api`、`engine-runtime`、`engine-input` 与 `engine-audio`（可选，`native`）、`engine-ui`（可选）、`engine-baker`、`engine-harness`、`render-ngx` 及内置场景包 `scene-afterlight`、`scene-meadow`；`[dev-dependencies]` 为空，端到端 GPU 集成测试由 [`engine-gpu-tests`](engine-gpu-tests.md) 承载。
+真机图形套件由 [engine-gpu-tests](engine-gpu-tests.md) 独立运行，不需要启动工作台。
 
 ### CLI 运行模式与核心参数
 

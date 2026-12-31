@@ -1,7 +1,7 @@
 # `engine-input` — 视口事件与手柄反馈
 
 - **所属层级**　Layer 0
-- **Crate 路径**　`crates/engine-input`
+- **Crate 路径**　[`crates/engine-input`](../../crates/engine-input/Cargo.toml)
 - **实现入口**　[lib.rs](../../crates/engine-input/src/lib.rs) · [state.rs](../../crates/engine-input/src/state.rs) · [gamepad.rs](../../crates/engine-input/src/gamepad.rs)
 
 ## 职责与边界

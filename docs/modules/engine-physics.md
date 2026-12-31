@@ -1,14 +1,14 @@
 # `engine-physics` — 碰撞查询与异步刚体求解
 
 - **所属层级**　Layer 1
-- **Crate 路径**　`crates/engine-physics`
+- **Crate 路径**　[`crates/engine-physics`](../../crates/engine-physics/Cargo.toml)
 - **实现入口**　[backend.rs](../../crates/engine-physics/src/backend.rs) · [geometry.rs](../../crates/engine-physics/src/geometry.rs) · [rapier_backend.rs](../../crates/engine-physics/src/rapier_backend.rs) · [thread.rs](../../crates/engine-physics/src/thread.rs)
 
 ## 职责与边界
 
 移动系统通过只读查询视图做即时扫掠。刚体、关节与求解器状态由物理执行端持有。查询可见时刻和求解结果可用时刻分别记录。
 
-- **工作区依赖**　`engine-core`、`engine-assets`（外部核心依赖 `rapier3d 0.22` [`simd-stable`]、`crossbeam-channel`、`glam`、`serde`；边界约束见 [跨模块契约](../contracts-and-interfaces.md)）。
+刚体仿真使用 Rapier 的稳定 SIMD 路径。物理线程通过有界通道交接输入和结果。
 
 ## 数据流与生命周期
 

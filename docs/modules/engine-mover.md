@@ -1,14 +1,14 @@
 # `engine-mover` — 角色移动、分层运动与翻越
 
 - **所属层级**　Layer 1
-- **Crate 路径**　`crates/engine-mover`
+- **Crate 路径**　[`crates/engine-mover`](../../crates/engine-mover/Cargo.toml)
 - **实现入口**　[mover.rs](../../crates/engine-mover/src/mover.rs) · [modes.rs](../../crates/engine-mover/src/modes.rs) · [layered.rs](../../crates/engine-mover/src/layered.rs) · [trajectory.rs](../../crates/engine-mover/src/trajectory.rs) · [traversal.rs](../../crates/engine-mover/src/traversal.rs)
 
 ## 职责与边界
 
 移动器把输入、当前状态和碰撞查询变成角色的新姿态及预测轨迹。姿态求值和刚体求解各自由动画与物理系统负责，运动协作通过公共数据约定。
 
-- **工作区依赖**　`engine-core`、`engine-physics`（外部核心依赖 `glam`、`serde`；与 `engine-uaf` 的无循环契约见 [跨模块契约](../contracts-and-interfaces.md)）。
+与 UAF 共享[运动契约](../contracts-and-interfaces.md)，保持移动判定独立于动画实现。
 
 ## 数据流与生命周期
 

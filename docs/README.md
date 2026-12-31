@@ -25,6 +25,8 @@
 
 ## 六层模块目录
 
+各手册的包路径直达对应 `Cargo.toml`。查当前依赖可用 `cargo tree --locked --offline -p engine-runtime --depth 1`，按需替换包名。需要区分运行、构建与开发依赖时，参见[边界契约](contracts-and-interfaces.md#5-本地依赖边界与源码检查)。
+
 ### Layer 0 — 基础原语、输入、音频、HUD、任务调度与构建底座（8 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
@@ -83,7 +85,7 @@
 ### Layer 5 — 场景包与宿主应用层（5 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
-| [`modules/scene-afterlight.md`](modules/scene-afterlight.md) | 赛博朋克海滨都市（投影店招灯带、320 辆 `NaniteAssembly` IDM 车流 + 260 名 UAF 避障行人）与 12 秒四幕 Niagara 武术对决舞台 |
+| [`modules/scene-afterlight.md`](modules/scene-afterlight.md) | 赛博朋克海滨都市（投影店招灯带、`NaniteAssembly` IDM 车流和[场景清单](../scenes/afterlight/scene.json)指定的 UAF 避障行人）与 12 秒四幕 Niagara 武术对决舞台 |
 | [`modules/scene-meadow.md`](modules/scene-meadow.md) | 18 秒夏秋冬三季流转、外包球面法线传递落叶、草丛风浪踩踏恢复与 `3.125 cm/texel` RVT + Nanite 曲面细分 3D 雪地足迹 |
 | [`modules/citadel-studio.md`](modules/citadel-studio.md) | 工作台与 11 模式 CLI 入口（交互 Studio、离线烘焙、`.wcell` 打包、基准/画质门禁、系统图导出、静帧、闪烁审计与离线录屏） |
 | [`modules/game-skyway.md`](modules/game-skyway.md) | 第三人称平台跳跃的关卡、体力与移动规则、UAF、HUD 和跨区折返验收 |

@@ -1,14 +1,14 @@
 # `engine-sim` — 仿真帧、场景构建与快照提取
 
 - **所属层级**　Layer 4
-- **Crate 路径**　`crates/engine-sim`
+- **Crate 路径**　[`crates/engine-sim`](../../crates/engine-sim/Cargo.toml)
 - **实现入口**　[sim_runtime/frame.rs](../../crates/engine-sim/src/sim_runtime/frame.rs) · [scene/registry.rs](../../crates/engine-sim/src/scene/registry.rs) · [graph.rs](../../crates/engine-sim/src/graph.rs) · [authoring.rs](../../crates/engine-sim/src/authoring.rs)
 
 ## 职责与边界
 
 仿真组织世界、物理、移动、动画和提取。场景通过 `engine_sim::authoring` 描述内容。直接访问窗口、播放设备与 Vulkan 的操作由宿主处理。
 
-- **工作区依赖**　`engine-core`、`engine-input`、`engine-audio`、`engine-hud`、`engine-jobs`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-telemetry`（`catalog`）、`engine-render-api`（依赖隔离边界见 [契约与接口](../contracts-and-interfaces.md)）。
+场景构建只读取 `engine-telemetry` 的 `catalog` 数据，窗口与遥测桥接留给宿主。
 
 ## 数据流与生命周期
 

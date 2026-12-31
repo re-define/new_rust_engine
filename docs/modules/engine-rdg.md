@@ -1,14 +1,12 @@
 # `engine-rdg` — 渲染依赖图的编译与同步
 
 - **所属层级**　Layer 2
-- **Crate 路径**　`crates/engine-rdg`
+- **Crate 路径**　[`crates/engine-rdg`](../../crates/engine-rdg/Cargo.toml)
 - **实现入口**　[builder.rs](../../crates/engine-rdg/src/builder.rs) · [plan.rs](../../crates/engine-rdg/src/plan.rs) · [batches.rs](../../crates/engine-rdg/src/batches.rs) · [transient.rs](../../crates/engine-rdg/src/transient.rs) · [lower.rs](../../crates/engine-rdg/src/lower.rs)
 
 ## 职责与边界
 
 RDG 把渲染系统声明的资源访问转成确定的执行批次、屏障和内存复用计划。资源的业务含义由声明者负责，设备录制由 RHI 承担。
-
-- **工作区依赖**　`engine-core`、`engine-rhi`（外部核心依赖 `anyhow`、`bytemuck`、`serde`；依赖与源码隔离边界见 [跨模块契约](../contracts-and-interfaces.md)）。
 
 ## 数据流与生命周期
 

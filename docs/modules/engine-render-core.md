@@ -1,14 +1,12 @@
 # `engine-render-core` — 渲染调度、GPU 场景与跨帧缓存
 
 - **所属层级**　Layer 2
-- **Crate 路径**　`crates/engine-render-core`
+- **Crate 路径**　[`crates/engine-render-core`](../../crates/engine-render-core/Cargo.toml)
 - **实现入口**　[context.rs](../../crates/engine-render-core/src/context.rs) · [blackboard.rs](../../crates/engine-render-core/src/blackboard.rs) · [gpu_scene.rs](../../crates/engine-render-core/src/gpu_scene.rs) · [ray_scene.rs](../../crates/engine-render-core/src/ray_scene.rs) · [history.rs](../../crates/engine-render-core/src/history.rs)
 
 ## 职责与边界
 
 渲染内核连接快照、渲染系统、RDG 和资源池。它管理长期驻留的 GPU 场景及视口历史，具体特效由各自的渲染包注册。
-
-- **工作区依赖**　`engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`、`engine-telemetry`、`engine-rhi`、`engine-rhi-vulkan`、`engine-rdg`、`engine-render-api`（构建依赖 `engine-gpu-abi`、`engine-shader-build`；依赖边界与 Vulkan 隔离规则见 [跨模块契约](../contracts-and-interfaces.md)）。
 
 ## 数据流与生命周期
 

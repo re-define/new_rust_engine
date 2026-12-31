@@ -1,14 +1,12 @@
 # `render-post` — 图像重构、曝光、色调映射与 HUD
 
 - **所属层级**　Layer 3
-- **Crate 路径**　`crates/render-post`
+- **Crate 路径**　[`crates/render-post`](../../crates/render-post/Cargo.toml)
 - **实现入口**　[系统注册与录制](../../crates/render-post/src/lib.rs) · [reconstruct.rs](../../crates/render-post/src/reconstruct.rs) · [bloom.rs](../../crates/render-post/src/bloom.rs) · [hud.rs](../../crates/render-post/src/hud.rs) · [debug_view.rs](../../crates/render-post/src/debug_view.rs)
 
 ## 职责与边界
 
 后处理接收场景 HDR 与运动、深度等引导信号，输出适合显示或回读的最终图像。场景提供 HUD 数据，重构提供者管理自己的设备资源。
-
-- **工作区依赖**　`engine-render-core`、`engine-rhi`、`engine-telemetry`、`engine-hud`（构建依赖 `engine-shader-build`；依赖边界见 [contracts-and-interfaces.md](../contracts-and-interfaces.md)）
 
 ## 数据流与生命周期
 

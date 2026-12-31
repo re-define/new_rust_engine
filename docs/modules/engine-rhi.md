@@ -1,14 +1,12 @@
 # `engine-rhi` — 设备抽象、帧包与命令编码
 
 - **所属层级**　Layer 2
-- **Crate 路径**　`crates/engine-rhi`
+- **Crate 路径**　[`crates/engine-rhi`](../../crates/engine-rhi/Cargo.toml)
 - **实现入口**　[device.rs](../../crates/engine-rhi/src/device.rs) · [commands.rs](../../crates/engine-rhi/src/commands.rs) · [encoder.rs](../../crates/engine-rhi/src/encoder.rs) · [mock.rs](../../crates/engine-rhi/src/mock.rs)
 
 ## 职责与边界
 
 渲染图和渲染系统通过这个包描述资源、命令与同步。公共类型保持后端无关。Vulkan 对象、原生窗口与具体队列的操作留在设备实现中。
-
-- **工作区依赖**　无（外部仅依赖 `anyhow`、`bytemuck`；依赖边界见 [跨模块契约](../contracts-and-interfaces.md)）。
 
 ## 数据流与生命周期
 

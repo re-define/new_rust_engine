@@ -37,11 +37,11 @@ pub(super) fn manual(name: &str, directory: &Path, source: &str) -> Result<()> {
     );
     let (mut found_layer, mut found_path) = (false, false);
     let mut path_field = false;
-    for event in events {
+    while let Some(event) = events.next() {
         match event {
             Event::Start(Tag::Heading { .. }) => break,
             Event::Text(text) => {
-                if matches!(text.as_ref(), "Crate 路径" | "物理路径") {
+                if text.as_ref() == "Crate 路径" {
                     path_field = true;
                 }
                 for marker in ["Layer ", "第 "] {
@@ -57,10 +57,12 @@ pub(super) fn manual(name: &str, directory: &Path, source: &str) -> Result<()> {
                     }
                 }
             }
-            Event::Code(path) if path_field => {
+            Event::Start(Tag::Link { dest_url, .. }) if path_field => {
+                let path = plain_text(&mut events, TagEnd::Link);
+                let package = directory.to_string_lossy().replace('\\', "/");
                 ensure!(
-                    Path::new(path.as_ref()) == directory,
-                    "wrong package path for {name}: {path}"
+                    path == package && dest_url.as_ref() == format!("../../{package}/Cargo.toml"),
+                    "wrong package link for {name}: {path} -> {dest_url}"
                 );
                 found_path = true;
                 path_field = false;
@@ -71,7 +73,7 @@ pub(super) fn manual(name: &str, directory: &Path, source: &str) -> Result<()> {
     }
     ensure!(
         found_layer && found_path,
-        "{name} needs an explicit layer and package path"
+        "{name} needs an explicit layer and a link to its package manifest"
     );
     Ok(())
 }
@@ -298,9 +300,17 @@ fn duplicate_mislabeled_and_miscounted_entries_are_rejected() {
 
 #[test]
 fn a_real_but_unrelated_package_path_or_layer_is_rejected() {
-    let intro = "# `engine-runtime`\n\n- **所属层级**：Layer 4B\n- **Crate 路径**：`crates/engine-runtime`\n";
+    let intro = "# `engine-runtime`\n\n- **所属层级**：Layer 4B\n- **Crate 路径** [`crates/engine-runtime`](../../crates/engine-runtime/Cargo.toml)\n";
     let check = |source: &str| manual("engine-runtime", Path::new("crates/engine-runtime"), source);
     check(intro).unwrap();
     assert!(check(&intro.replace("Layer 4B", "Layer 3")).is_err());
-    assert!(check(&intro.replace("crates/engine-runtime", "crates/engine-ui")).is_err());
+    assert!(check(&intro.replace("`crates/engine-runtime`", "`crates/engine-ui`")).is_err());
+    assert!(check(&intro.replace("engine-runtime/Cargo.toml", "engine-ui/Cargo.toml")).is_err());
+    assert!(
+        check(&intro.replace(
+            "[`crates/engine-runtime`](../../crates/engine-runtime/Cargo.toml)",
+            "`crates/engine-runtime`"
+        ))
+        .is_err()
+    );
 }

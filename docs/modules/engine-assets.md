@@ -1,14 +1,14 @@
 # `engine-assets` — 资产注册、几何分页与材质归档
 
 - **所属层级**　Layer 1
-- **Crate 路径**　`crates/engine-assets`
+- **Crate 路径**　[`crates/engine-assets`](../../crates/engine-assets/Cargo.toml)
 - **实现入口**　[registry.rs](../../crates/engine-assets/src/registry.rs) · [dag_paging.rs](../../crates/engine-assets/src/dag_paging.rs) · [bcn.rs](../../crates/engine-assets/src/bcn.rs) · [material_graph.rs](../../crates/engine-assets/src/material_graph.rs)
 
 ## 职责与边界
 
 导入器把源文件转换成网格、材质和纹理，注册表给 CPU 读者提供类型化句柄。这里约定几何和纹理的磁盘表示。驻留决策和 GPU 槽分配交给渲染内核。
 
-- **工作区依赖**　`engine-core`、`engine-gpu-abi`、`engine-telemetry`（默认模式，复用预览枚举），无 Vulkan / RHI / ECS 依赖。
+预览只共享遥测中的类型，不创建图形设备，也不依赖 ECS。
 
 ## 数据流与生命周期
 

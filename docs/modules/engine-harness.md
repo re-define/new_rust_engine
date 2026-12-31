@@ -1,14 +1,12 @@
 # `engine-harness` — 无界面评测、质量门禁与采集
 
 - **所属层级**　Layer 4
-- **Crate 路径**　`crates/engine-harness`
+- **Crate 路径**　[`crates/engine-harness`](../../crates/engine-harness/Cargo.toml)
 - **实现入口**　[benchmark.rs](../../crates/engine-harness/src/benchmark.rs) · [capture.rs](../../crates/engine-harness/src/capture.rs) · [gpu_report.rs](../../crates/engine-harness/src/gpu_report.rs) · [video.rs](../../crates/engine-harness/src/video.rs)
 
 ## 职责与边界
 
 评测框架控制相机路线、预热、时钟与输出文件。运行时负责执行帧，采集端负责把读回数据与正确的帧号配对，并把失败条件返回给调用方。
-
-- **工作区依赖**　`engine-core`、`engine-render-api`、`engine-runtime`、`engine-world`（外部编码与图像处理依赖 `openh264`、`mp4`、`image`；依赖边界见 [契约与接口](../contracts-and-interfaces.md)）。
 
 ## 数据流与生命周期
 

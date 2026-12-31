@@ -1,14 +1,14 @@
 # `scene-meadow` — 草甸季节变化、地形与足迹
 
 - **所属层级**　Layer 5
-- **Crate 路径**　`scenes/meadow`
+- **Crate 路径**　[`scenes/meadow`](../../scenes/meadow/Cargo.toml)
 - **实现入口**　[lib.rs](../../scenes/meadow/src/lib.rs) · [terrain.rs](../../scenes/meadow/src/terrain.rs) · [higen.rs](../../scenes/meadow/src/higen.rs) · [materials.rs](../../scenes/meadow/src/materials.rs)
 
 ## 职责与边界
 
 草甸包负责地形、季节参数、植被分布和场景交互。通用散布算法、虚拟纹理、细分与 GPU 调度由引擎处理。
 
-- **工作区依赖**　仅 `engine-sim` 与 `engine-render-api`（通过 `engine_sim::authoring` 访问构建类型，渲染参数与 RVT 印记来自 `engine_render_api`；依赖边界见 [契约与接口](../contracts-and-interfaces.md)）。
+构建类型从 `engine_sim::authoring` 导入，渲染参数与 RVT 印记通过 `engine_render_api` 交给渲染端。
 
 ## 数据流与生命周期
 
