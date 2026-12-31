@@ -229,7 +229,6 @@ impl<const IRRADIANCE: bool> engine_render_core::BlackboardSlot for Resources<IR
 #[derive(Clone, Copy)]
 struct WavefrontHits<const IRRADIANCE: bool> {
     hits_queue: ComputeBuffer,
-    shade_queue: ComputeBuffer,
     max_hits: u32,
 }
 

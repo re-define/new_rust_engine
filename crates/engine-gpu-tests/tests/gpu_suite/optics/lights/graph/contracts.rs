@@ -229,6 +229,35 @@ pub(super) fn assert_cache_layer_frame(
     let gather = opts.indirect == IndirectMode::Gi12;
     assert_eq!(ran("Gi12TraceProbes"), gather);
     let field = opts.indirect == IndirectMode::Irradiance;
+    for (resource, reset, active) in [
+        ("ReflectionHits [B", "ResetReflectionHits", hybrid),
+        ("RadianceShadeJobs [B", "ResetRadianceShadeJobs", far),
+        ("IrradianceShadeJobs [B", "ResetIrradianceShadeJobs", field),
+    ] {
+        assert_eq!(ran(reset), active, "{reset} {opts:?}");
+        let mut users = nodes.iter().filter(|pass| {
+            !pass.skipped
+                && pass
+                    .reads
+                    .iter()
+                    .chain(&pass.writes)
+                    .any(|s| s.starts_with(resource))
+        });
+        if active {
+            let clear = users.next().expect("missing queue reset");
+            assert_eq!(clear.name, reset);
+            assert_eq!(clear.queue, "Graphics");
+            // Decode/trace and shade must share the reset queue without extending
+            // its lifetime into a concurrent classification or ray pass.
+            let consumers = users.inspect(|pass| {
+                assert_eq!(pass.group, clear.group, "{}", pass.name);
+                assert_eq!(pass.queue, clear.queue, "{}", pass.name);
+            });
+            assert_eq!(consumers.count(), 2, "{resource}");
+        } else {
+            assert!(users.next().is_none(), "{resource}");
+        }
+    }
     for pass in [
         "IrradianceMark",
         "IrradianceRelocate",

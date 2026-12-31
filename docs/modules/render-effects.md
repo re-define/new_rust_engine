@@ -96,7 +96,7 @@ crates/render-effects/
 
 | 逻辑产品 | 发布者 | 消费方式 |
 | --- | --- | --- |
-| `ReflectionWork` | `ReflectionClassify` | 混合反射有可用 TLAS 时，追踪阶段必须取得信号、工作队列与命中队列 |
+| `ReflectionWork` | `ReflectionClassify` | 混合反射有可用 TLAS 时，异步分类只发布信号和像素队列。`ReflectionTrace` 在图形队列独立重置 `ReflectionHits`，每个像素最多写一条 64 B 命中记录，供随后的命中着色读取 |
 | `TransmissionWork` | `TransmissionClassify` | 混合透射有可用 TLAS 时，追踪阶段必须取得透明像素队列 |
 | `PcgPoints` | `WorldScatter` | `ParticleSplat` 可选读取，关闭 PCG 时沿用相机附近单发射点 |
 | `ParticleEnergy` | `ParticleClear` | `ParticleSplat` 原子累加，`ParticleComposite` 读取合成 |

@@ -81,7 +81,6 @@ pub(crate) enum Reflections {
 struct ReflectionWorkState {
     signal: ComputeBuffer,
     work: ComputeBuffer,
-    hits: ComputeBuffer,
 }
 impl BlackboardSlot for ReflectionWorkState {
     type Product = prod::ReflectionWork;
@@ -138,25 +137,14 @@ fn classify(
         engine_render_core::buf::REFLECTION_WORK,
         16 + pixels * 4,
     )?;
-    let hits = env.transient_queue_bytes(
-        rdg,
-        engine_render_core::buf::REFLECTION_HITS,
-        16 + pixels * engine_render_core::layout::lighting_stride::REFL_PENDING_HIT,
-    )?;
     let mut pc = Push {
         signal: signal.address,
         work: work.address,
-        hits: hits.address,
         ..Push::surface(env, rdg, bb, 0)
     };
     // Keep the clearcoat bit from surface(). Only classification needs the resampling bit.
     pc.temporal |= u32::from(env.config.options.reflection_resampling);
-    env.reset_indirect_queues(
-        rdg,
-        "ResetReflectionQueues",
-        RdgQueue::AsyncCompute,
-        &[work, hits],
-    )?;
+    env.reset_indirect_queues(rdg, "ResetReflectionWork", RdgQueue::AsyncCompute, &[work])?;
     let classify_images = vec![
         Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
         Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
@@ -179,7 +167,7 @@ fn classify(
         GpuCommand::compute(pipeline, &pc, groups),
         false,
     );
-    bb.insert_slot::<ReflectionWorkState>(ReflectionWorkState { signal, work, hits });
+    bb.insert_slot::<ReflectionWorkState>(ReflectionWorkState { signal, work });
     Ok(())
 }
 
@@ -255,13 +243,11 @@ fn trace(
         sky_sh: sky.sky_sh_bda,
         previous: paths.map_or(0, |p| p.previous_address()),
         current: paths.map_or(0, |p| p.current.address),
-        work: work_state.map_or(0, |ws| ws.work.address),
-        hits: work_state.map_or(0, |ws| ws.hits.address),
         lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
         output_motion: engine_render_core::pack_u16_pair(0, motion_slot),
         ..Push::surface(env, rdg, bb, sky_slot)
     };
-    let inputs = TraceInputs {
+    let mut inputs = TraceInputs {
         pc,
         prefilter: sky.prefilter,
         sky_sh: sky.sky_sh_id,
@@ -272,9 +258,19 @@ fn trace(
         directional: directional.map(|b| b.id),
     };
 
-    if let Some(work) = work_state {
-        inputs.record_hybrid_trace(env, rdg, bb, pipes, work);
-        inputs.record_hybrid_shade(env, rdg, bb, pipes, work.hits.id);
+    if let Some(ReflectionWorkState { work, .. }) = work_state {
+        // Only the graphics trace and shade passes touch off-screen hits. Clearing
+        // even the header on async compute would extend the whole queue's lifetime.
+        let hits = env.transient_queue_bytes(
+            rdg,
+            engine_render_core::buf::REFLECTION_HITS,
+            16 + pixels * engine_render_core::layout::lighting_stride::REFL_PENDING_HIT,
+        )?;
+        env.reset_indirect_queues(rdg, "ResetReflectionHits", RdgQueue::Graphics, &[hits])?;
+        inputs.pc.work = work.address;
+        inputs.pc.hits = hits.address;
+        inputs.record_hybrid_trace(env, rdg, bb, pipes, work.id, hits.id);
+        inputs.record_hybrid_shade(env, rdg, bb, pipes, hits.id);
     } else {
         inputs.record_screen(env, rdg, bb, pipes);
     }
@@ -344,7 +340,8 @@ impl TraceInputs {
         rdg: &mut GpuSystemGraph,
         bb: &RenderBlackboard,
         pipes: &ReflectionsPipelines,
-        work_state: ReflectionWorkState,
+        work: RdgBufferId,
+        hits: RdgBufferId,
     ) {
         let frame = env.frame_buffers();
         let mut trace_images = sampled_surfaces(bb, self.prefilter);
@@ -352,8 +349,8 @@ impl TraceInputs {
         trace_buffers.extend(crate::surface_read_buffers(env, rdg));
         trace_buffers.extend([
             (self.env_specular, Buffer::ComputeStorageRead),
-            (work_state.work.id, Buffer::ComputeStorageRead),
-            (work_state.hits.id, Buffer::ComputeStorageReadWrite),
+            (work, Buffer::ComputeStorageRead),
+            (hits, Buffer::ComputeStorageReadWrite),
             (self.signal, Buffer::ComputeStorageReadWrite),
         ]);
         if let Some(paths) = self.paths {
@@ -382,7 +379,7 @@ impl TraceInputs {
             RdgQueue::Graphics,
             trace_images,
             trace_buffers,
-            DispatchSize::indirect(work_state.work.id).command(trace_pipe, &self.pc, true),
+            DispatchSize::indirect(work).command(trace_pipe, &self.pc, true),
             false,
         );
     }

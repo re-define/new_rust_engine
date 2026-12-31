@@ -45,19 +45,14 @@ pub(super) fn record_trace_rays<const IRRADIANCE: bool>(
         BufferKey::<IndirectQueueLayout>::new(vol.names.pending_hits),
         16 + max_hits * lighting_stride::RC_PENDING_HIT,
     )?;
-    let shade_queue = env.transient_queue_bytes(
-        rdg,
-        BufferKey::<IndirectQueueLayout>::new(vol.names.shade_jobs),
-        16 + max_hits * lighting_stride::RC_SHADE_JOB,
-    )?;
     pc.probes = hits_queue.address;
-    pc.brdf = shade_queue.address;
+    pc.brdf = 0;
 
     env.reset_indirect_queues(
         rdg,
-        pick::<IRRADIANCE>("ResetRadianceQueues", "ResetIrradianceQueues"),
+        pick::<IRRADIANCE>("ResetRadianceHits", "ResetIrradianceHits"),
         RdgQueue::AsyncCompute,
-        &[hits_queue, shade_queue],
+        &[hits_queue],
     )?;
 
     // Stage 1: Primary rays on AsyncCompute (zero WorldCache / DiffuseExitance / GBuffer reads!).
@@ -90,7 +85,6 @@ pub(super) fn record_trace_rays<const IRRADIANCE: bool>(
 
     Ok(WavefrontHits {
         hits_queue,
-        shade_queue,
         max_hits: pc.probe_count,
     })
 }
@@ -111,9 +105,21 @@ pub(super) fn record_decode_and_shade<const IRRADIANCE: bool>(
     } = input.resources;
     let WavefrontHits {
         hits_queue,
-        shade_queue,
         max_hits,
     } = input.hits;
+    // Decode is the first producer. Keep the entire queue on graphics so
+    // other graphics passes can reuse the memory outside decode and shade.
+    let shade_queue = env.transient_queue_bytes(
+        rdg,
+        BufferKey::<IndirectQueueLayout>::new(Resources::<IRRADIANCE>::VOLUME.names.shade_jobs),
+        16 + u64::from(max_hits) * lighting_stride::RC_SHADE_JOB,
+    )?;
+    env.reset_indirect_queues(
+        rdg,
+        pick::<IRRADIANCE>("ResetRadianceShadeJobs", "ResetIrradianceShadeJobs"),
+        RdgQueue::Graphics,
+        &[shade_queue],
+    )?;
     let f = env.frame_buffers();
     let t = &env.gpu_scene.viewport.targets;
     let sky = engine_render_core::SkyState::bind_frame(env.gpu_scene, rdg, bb)?;
