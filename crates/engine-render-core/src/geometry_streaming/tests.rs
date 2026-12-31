@@ -448,6 +448,70 @@ fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
     let frame = MAX_FRAMES_IN_FLIGHT as u64 + 2;
     system.tick_streaming_and_uploads(&requests, &[], &mut staging, frame, frame - 1, budgets)?;
     assert_eq!(system.stats.stream_pages_resident, 1);
+    system.unregister_asset(again, frame, &deletion);
+    verify_voxel_fallback_retry(&mut system, again, frame, &deletion)
+}
+
+fn verify_voxel_fallback_retry(
+    system: &mut GeometryStreamingSystem,
+    free_id: u32,
+    timeline: u64,
+    deletion: &DeferredDeletionQueue,
+) -> Result<()> {
+    use engine_assets::{GpuGeomPageHeader, GpuMeshlet, MESHLET_FLAG_VOXEL_BRICKS};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fallback.ndag");
+    let mesh = primitives::uv_sphere(64, 48);
+    let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
+    let mut packed = pack_dag_into_pages(&mesh, &dag);
+    // Force one voxel-to-triangle edge independently of the current LOD heuristic.
+    // No synthetic geometry reaches a GPU submission.
+    let child = packed.num_root_pages;
+    let root = &mut packed.pages[0].1;
+    let start = size_of::<GpuGeomPageHeader>();
+    let bytes = &mut root[start..start + size_of::<GpuMeshlet>()];
+    let mut m = bytemuck::pod_read_unaligned::<GpuMeshlet>(bytes);
+    m.flags = engine_assets::pack_meshlet_flags(m.flags | MESHLET_FLAG_VOXEL_BRICKS, child);
+    bytes.copy_from_slice(bytemuck::bytes_of(&m));
+    packed.has_voxel_bricks = true;
+    packed.voxel_cluster_count = 1;
+    let archive = packed.to_bytes();
+    std::fs::write(&path, &archive)?;
+    let meta = PagedDagMetadata::load_from_file(&path).unwrap();
+    let state = meta.page_states[child as usize];
+    let offset = state.bulk_offset as usize;
+    let mut damaged = archive.clone();
+    // The fixup still decodes. Only the stored page CRC detects this bit flip.
+    damaged[offset + state.fixup_size as usize - 1] ^= 1;
+    let raw = &damaged[offset..offset + state.bulk_size as usize];
+    assert!(
+        engine_assets::decode_streaming_page_blob(raw, state.fixup_size, state.page_size).is_some()
+    );
+    std::fs::write(&path, damaged)?;
+    let error = system.queue_asset("voxel", meta.clone()).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("CRC32") && message.contains("fallback.ndag"),
+        "{message}"
+    );
+    assert!(!system.has_voxel_bricks());
+    assert_eq!(system.stats.root_pages_resident, 0);
+    assert_eq!(system.stats.total_streamable_bytes, 0);
+    assert!(system.pending_metadata.is_empty());
+    assert!(system.pending_root_uploads.is_empty());
+    assert_eq!(system.pending_stream_count(), 0);
+    std::fs::write(&path, archive)?;
+    let (id, _) = system.queue_asset("voxel", meta)?.unwrap();
+    assert_eq!(id, free_id);
+    assert!(system.has_voxel_bricks());
+    assert!(
+        system.assets[id as usize]
+            .as_ref()
+            .unwrap()
+            .is_pinned_ray_page(child)
+    );
+    system.unregister_asset(id, timeline, deletion);
+    assert!(!system.has_voxel_bricks());
     Ok(())
 }
 

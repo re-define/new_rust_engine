@@ -260,9 +260,13 @@ impl GeometryStreamingSystem {
         bank_handles(&self.stream_banks)
     }
 
-    fn reserve_roots(&mut self, count: usize) -> Result<bool> {
+    fn can_reserve_roots(&self, count: usize) -> bool {
         let occupied = self.stats.root_pages_capacity as usize - self.free_root_slots.len();
-        if occupied + count > Self::MAX_ROOT_PAGES as usize {
+        count <= Self::MAX_ROOT_PAGES as usize - occupied
+    }
+
+    fn reserve_roots(&mut self, count: usize) -> Result<bool> {
+        if !self.can_reserve_roots(count) {
             return Ok(false);
         }
         while self.free_root_slots.len() < count {

@@ -13,7 +13,7 @@ use super::clas_pool::PageClasEvent;
 use super::fixups::{PageFlags, PageWrites};
 use super::hints::ViewHints;
 use super::{GeometryStreamingSystem, shared_root};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engine_assets::{FixupChunk, GpuClusterAsset, PageStreamingState, PagedDagMetadata};
 use engine_rhi::{BufferUsage, StagingCopyCmd};
 use engine_rhi_vulkan::{
@@ -283,25 +283,29 @@ impl GeometryStreamingSystem {
             Some(_) => 1,
             None => nr,
         };
-        if nr == 0 || (slots_needed > 0 && !self.reserve_roots(slots_needed)?) {
+        if nr == 0 || !self.can_reserve_roots(slots_needed) {
             return Ok(None);
         }
         let reuse = self.free_asset_ids.last().copied();
         let runtime_asset_id = reuse.unwrap_or(self.assets.len() as u32);
+        let generation = self.generation + 1;
+        let has_voxel_bricks = meta.has_voxel_bricks || meta.voxel_cluster_count > 0;
+        let (pinned_ray_pages, min_voxel_error, preloaded_ray_pages) = if has_voxel_bricks {
+            collect_voxel_ray_fallback_pages(&meta, runtime_asset_id, generation)
+                .with_context(|| format!("load voxel ray fallback for {mesh_name}"))?
+        } else {
+            (vec![false; ns], f32::INFINITY, Vec::new())
+        };
 
+        if slots_needed > 0 && !self.reserve_roots(slots_needed)? {
+            return Ok(None);
+        }
         let AssetGpuBuffers {
             bvh_buf,
             groups_buf,
             asset_desc_buf,
             desc,
         } = allocate_asset_buffers(&self.device, mesh_name, runtime_asset_id, &meta)?;
-        let has_voxel_bricks = meta.has_voxel_bricks || meta.voxel_cluster_count > 0;
-        let (pinned_ray_pages, min_voxel_error, preloaded_ray_pages) = if has_voxel_bricks {
-            self.voxel_asset_count += 1;
-            collect_voxel_ray_fallback_pages(&meta, runtime_asset_id)?
-        } else {
-            (vec![false; ns], f32::INFINITY, Vec::new())
-        };
 
         let khr_root_triangles = if !self.clas_tracking_enabled && !meta.has_voxel_bricks {
             unpack_khr_root_triangles(&meta)
@@ -385,9 +389,10 @@ impl GeometryStreamingSystem {
         }
         let base_rev = self.revisions[runtime_asset_id as usize];
         let asset_bda = asset_desc_buf.device_address;
-        self.generation += 1;
+        self.generation = generation;
+        self.voxel_asset_count += u32::from(has_voxel_bricks);
         let asset = RegisteredDagAsset {
-            generation: self.generation,
+            generation,
             accept_requests_at: if reuse.is_some() {
                 self.frame_counter + MAX_FRAMES_IN_FLIGHT as u64 + 1
             } else {

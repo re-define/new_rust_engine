@@ -4,7 +4,7 @@ use super::*;
 use anyhow::{Context, ensure};
 use engine_assets::PageStreamingState;
 use engine_jobs::io::IoContext;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct PageTarget {
@@ -38,7 +38,18 @@ impl PageTarget {
         )?;
         ensure!(!ctx.cancelled(), "page cancelled");
         let _decode = trace.span("IO", "DecodePage");
-        let actual = engine_assets::crc32(&bytes);
+        self.decode_file_page(&path, state, &bytes)
+    }
+
+    /// Synchronous voxel fallback discovery and async reads consume the same
+    /// stored range, including the fixups that will edit resident parent pages.
+    pub(super) fn decode_file_page(
+        self,
+        path: &Path,
+        state: PageStreamingState,
+        bytes: &[u8],
+    ) -> Result<ReadyStreamingPage> {
+        let actual = engine_assets::crc32(bytes);
         ensure!(
             actual == state.page_crc32,
             "CRC32 mismatch in {} at {} for {self:?}, expected {:#x}, got {actual:#x}",
@@ -46,7 +57,7 @@ impl PageTarget {
             state.bulk_offset,
             state.page_crc32
         );
-        ReadyStreamingPage::decode(self.unit_id, self.page_in_unit, state, &bytes)
+        ReadyStreamingPage::decode(self.unit_id, self.page_in_unit, state, bytes)
             .with_context(|| format!("invalid page {self:?} in {}", path.display()))
     }
 }

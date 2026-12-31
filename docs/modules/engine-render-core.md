@@ -38,6 +38,7 @@
 
 #### 静态网格首次使用、流式上传与冷几何回收
 
+- **体素光追保底页**　[保底页发现](../../crates/engine-render-core/src/geometry_streaming/assets/voxel_fallback.rs)与[异步流送](../../crates/engine-render-core/src/geometry_streaming/io.rs)共用 `PageTarget::decode_file_page`。磁盘子页先对修补记录和压缩载荷的完整字节范围核对 CRC32，再解码。保底页发现以解码结果向量作为广度优先队列，每个依赖页只读一次。缺页、校验或解码失败会中止本次注册，保留资产编号、根页槽和体素计数，可修复归档后重试。排障时按错误中的文件、偏移、逻辑页与代次定位。
 - **并行首用烘焙**　`InstanceSync` 先处理实体批次。静态页首次遇到未驻留网格时，按活动页、预热页、FastGeo 页顺序收集缺失键 `(AssetId, dag_enabled, allow_voxel)`，多键时按工作池宽度分批交 `WorkerPool` 读取或烘焙归档，仅渲染线程按原顺序分配 GPU 槽、根页与地址。磁盘归档通过同目录临时文件原子发布。
 - **元数据与页安装预算**　`GeometryStreamingSystem::queue_asset` 预留 BVH、分组与描述符缓冲。`install_ready_pages` 从预算中先扣除待传元数据与环形缓冲保留空间后再安装页，`PageWrites::merge_initial_links` 将新资产首帧驻留链接直接并入初始组表（已发布表仅发独立链接补丁），`stage_page_batch` 保证单批目的范围互不重叠且零页预算仍提交三张必需表（环满时经 `StagingRingBuffer::stage_required` 走时间线退役独立上传缓冲）。
 - **共享根页脱离所有者上传**　首份上传携带完整页头；该网格在上传前退役而其他成员仍复用该页时，保留切片顺序并清空任务 `owner`，脱离所有者的任务只写数据，不发布组链接、资产修订、CLAS 或根页计数；最后一个成员退役时清除整页任务。
@@ -104,6 +105,8 @@
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-render-core`。
+
+`geometry_streaming::tests::retired_dag_rejects_old_io_and_feedback_after_slot_reuse` 在同一设备上复用资产编号，篡改仍能解码的保底页修补记录，检查拒绝注册、恢复归档后重试和再次退役。夹具只检查设备资源与上传计划，未提交合成几何绘制。
 
 从丢弃计数、溢出帧和绑定代次追查缺失实例。先运行 CPU 资源测试，再做真机加载、切换、长路线和关停。正常负载应无溢出、无实例丢弃，超限后应能恢复。
 
