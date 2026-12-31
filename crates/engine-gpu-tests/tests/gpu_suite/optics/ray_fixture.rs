@@ -1,6 +1,5 @@
 //! Global TLAS flags and pose counts require a scene containing only the test surfaces.
 use super::*;
-use engine_runtime::{EngineConfig, ResourceValidation};
 
 pub(super) fn isolated(
     options: RenderOptions,

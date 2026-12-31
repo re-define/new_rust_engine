@@ -19,7 +19,7 @@ impl WorldExtractor for Overlay {
 #[ignore = "requires Vulkan"]
 fn post_hud_composes_shared_art_and_diagnostics_after_debug() -> Result<()> {
     let size = [321, 185];
-    let (mut engine, cam, phase) = fixture_sized(
+    let (mut engine, cam, phase, validation) = fixture_sized(
         RenderOptions {
             shadow: ShadowMode::Off,
             rays: engine_render_core::SecondaryRays::Screen,
@@ -52,14 +52,14 @@ fn post_hud_composes_shared_art_and_diagnostics_after_debug() -> Result<()> {
     };
     toggle(&mut engine, &mut bus, true)?;
     let diagnostics = capture(&mut engine)?;
-    let pixels = diagnostics.rgba8.as_ref().unwrap();
+    let pixels = readback_pixels(&diagnostics, size);
     let pixel = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
         let start = ((y * size[0] + x) * 4u32) as usize;
         rgba[start..start + 4].try_into().unwrap()
     };
     assert_ne!(
         pixel(pixels, 2u32, 2u32),
-        pixel(initial.rgba8.as_ref().unwrap(), 2, 2)
+        pixel(readback_pixels(&initial, size), 2, 2)
     );
 
     let mut art = HudFrame::default();
@@ -79,14 +79,14 @@ fn post_hud_composes_shared_art_and_diagnostics_after_debug() -> Result<()> {
                 .unwrap()
         };
         assert!(order("DebugViewPass") < order("HudComposite"));
-        let rgba = out.rgba8.unwrap();
-        assert_eq!(pixel(&rgba, 286, 158), [255, 0, 0, 255]);
-        assert_eq!(pixel(&rgba, 320, 184), [127, 0, 128, 255]);
-        assert_eq!(pixel(&rgba, 288, 160), [255, 0, 0, 255]);
-        assert_eq!(pixel(&rgba, 291, 161), [0, 255, 0, 255]);
-        assert_eq!(pixel(&rgba, 297, 173), [0, 255, 0, 255]); // glyph bit 34
-        assert_eq!(pixel(&rgba, 2, 2) == pixel(pixels, 2, 2), visible);
+        let rgba = readback_pixels(&out, size);
+        assert_eq!(pixel(rgba, 286, 158), [255, 0, 0, 255]);
+        assert_eq!(pixel(rgba, 320, 184), [127, 0, 128, 255]);
+        assert_eq!(pixel(rgba, 288, 160), [255, 0, 0, 255]);
+        assert_eq!(pixel(rgba, 291, 161), [0, 255, 0, 255]);
+        assert_eq!(pixel(rgba, 297, 173), [0, 255, 0, 255]); // glyph bit 34
+        assert_eq!(pixel(rgba, 2, 2) == pixel(pixels, 2, 2), visible);
         assert_eq!(art.primitives().len(), 3);
     }
-    Ok(())
+    finish_fixture(engine, validation)
 }

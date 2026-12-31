@@ -67,7 +67,7 @@ fn crowded_options() -> RenderOptions {
 #[ignore = "requires Vulkan NV clusters"]
 fn odd_viewport_covers_the_last_row_with_and_without_visibility_jobs() -> Result<()> {
     const ODD: [u32; 2] = [641, 359];
-    let (mut e, cam, phase) = fixture_sized(
+    let (mut e, cam, phase, validation) = fixture_sized(
         RenderOptions {
             indirect: IndirectMode::Ibl,
             reflections: SurfaceMode::Off,
@@ -153,13 +153,13 @@ fn odd_viewport_covers_the_last_row_with_and_without_visibility_jobs() -> Result
             .unwrap();
         assert!(worst <= 3, "{mode:?} {shadow:?} max error={worst}");
     }
-    Ok(())
+    finish_fixture(e, validation)
 }
 
 #[test]
 #[ignore = "requires Vulkan NV clusters"]
 fn direct_lighting_estimators_and_dense_crowd() -> Result<()> {
-    let (mut e, cam, phase) = fixture(crowded_options())?;
+    let (mut e, cam, phase, validation) = fixture(crowded_options())?;
     let mut ids = Vec::new();
 
     // Phase 1 (cold start): dense 96-lamp lighting tracks visibility, cuts, dominant switch, and removal.
@@ -181,13 +181,13 @@ fn direct_lighting_estimators_and_dense_crowd() -> Result<()> {
     ids.extend(check_direct_estimators(&mut e, &cam, phase)?);
 
     despawn_all(&mut e.world, &mut ids);
-    Ok(())
+    finish_fixture(e, validation)
 }
 
 #[test]
 #[ignore = "requires Vulkan NV clusters"]
 fn glossy_crowd_and_area_shadow_visibility() -> Result<()> {
-    let (mut e, cam, phase) = fixture(crowded_options())?;
+    let (mut e, cam, phase, validation) = fixture(crowded_options())?;
     let mut ids = Vec::new();
 
     // Phase 1 (cold start): glossy receiver follows a small key light in a 65-light crowd.
@@ -212,7 +212,7 @@ fn glossy_crowd_and_area_shadow_visibility() -> Result<()> {
     )?);
 
     despawn_all(&mut e.world, &mut ids);
-    Ok(())
+    finish_fixture(e, validation)
 }
 
 fn check_direct_estimators(

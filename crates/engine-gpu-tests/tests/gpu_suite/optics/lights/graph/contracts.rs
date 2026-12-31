@@ -26,6 +26,7 @@ pub(super) fn assert_frame_reads(nodes: &[GraphNode]) {
     }
     for node in nodes.iter().filter(|p| !p.skipped) {
         let reads = |label: &str| node_reads(node, label);
+        assert_indirect_resources(node);
         let (camera, atmosphere, shadow) = match node.name.as_str() {
             "AtmosphereComposite" | "HybridReflectionsShade" | "HybridTransmission" => {
                 (true, true, false)
@@ -104,6 +105,67 @@ pub(super) fn assert_frame_reads(nodes: &[GraphNode]) {
         );
         assert_eq!(reads("vsm_frame_buf [B"), shadow, "{} clipmaps", node.name);
     }
+}
+
+fn assert_indirect_resources(node: &GraphNode) {
+    let reads = |label: &str| node_reads(node, label);
+    let writes = |label: &str| node.writes.iter().any(|name| name.starts_with(label));
+    let name = node.name.as_str();
+    let tables = match name {
+        "VsmInvalidateDynamicPass"
+        | "ShadowInstanceSeed"
+        | "ShadowCullClipmapsAndHorizon"
+        | "ShadowRetryRootCut" => (true, true),
+        n if n.starts_with("ShadowBvhLevel") => (true, true),
+        "IndexedShadowCull" => (true, false),
+        "VsmRasterDirtyPages" | "ShadowDepthPass_Far" => {
+            let clusters = reads("cluster_args_buf [B");
+            (
+                clusters || reads("indirect_near_buf [B") || reads("indirect_far_buf [B"),
+                clusters,
+            )
+        }
+        "GiProjectBrdf" => {
+            assert!(reads("world_light_grid [B"), "{name}");
+            return;
+        }
+        "Gi12EvalFar" | "PropagateWorldCache" => {
+            assert!(reads("vis_frame_buf [B"), "{name}");
+            return;
+        }
+        "HybridReflectionsShade" | "HybridTransmission" => {
+            assert!(
+                writes("geom_page_used_bits_buf [B"),
+                "{name} missing ray page touch"
+            );
+            assert!(
+                writes("feedback_buf [B"),
+                "{name} missing hit lighting counters"
+            );
+            return;
+        }
+        "ScreenReflections" | "ResampledScreenReflections" | "ScreenTransmission" => {
+            assert!(
+                !writes("geom_page_used_bits_buf [B"),
+                "{name} cannot touch hit geometry"
+            );
+            return;
+        }
+        "CopyGeomPageUsedBitsToHost" => {
+            assert!(
+                reads("geom_page_used_bits_buf [B")
+                    && writes("geom_page_used_bits_readback_buf [B")
+            );
+            return;
+        }
+        _ => return,
+    };
+    assert_eq!(reads("mesh_table_buf [B"), tables.0, "{name} mesh table");
+    assert_eq!(
+        reads("assembly_transforms_buf [B"),
+        tables.1,
+        "{name} assembly transforms"
+    );
 }
 
 fn assert_irradiance_field_stats(

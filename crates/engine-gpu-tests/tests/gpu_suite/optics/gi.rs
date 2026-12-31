@@ -7,7 +7,7 @@ use engine_render_core::{
 #[test]
 #[ignore = "requires Vulkan NV clusters"]
 fn gi_bounce_motion_irradiance_and_secondary_light_selection() -> Result<()> {
-    let (mut e, cam, phase) = fixture(RenderOptions {
+    let (mut e, cam, phase, validation) = fixture(RenderOptions {
         indirect: IndirectMode::Gi12,
         shadow: ShadowMode::Mega,
         reflections: SurfaceMode::Off,
@@ -91,7 +91,7 @@ fn gi_bounce_motion_irradiance_and_secondary_light_selection() -> Result<()> {
         &mut e, &cam, phase,
     )?);
     despawn_all(&mut e.world, &mut ids);
-    Ok(())
+    finish_fixture(e, validation)
 }
 
 fn check_offscreen_motion(

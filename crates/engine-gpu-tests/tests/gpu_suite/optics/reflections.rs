@@ -6,7 +6,7 @@ use engine_render_core::SecondaryRays;
 #[ignore = "requires Vulkan NV clusters"]
 fn reflection_replaces_sky_and_survives_thin_bar_jitter() -> Result<()> {
     use engine_render_core::CameraExposure;
-    let (mut e, cam, phase) = fixture(RenderOptions {
+    let (mut e, cam, phase, validation) = fixture(RenderOptions {
         shadow: ShadowMode::Off,
         indirect: IndirectMode::Ibl,
         reflections: SurfaceMode::Hybrid,
@@ -30,7 +30,8 @@ fn reflection_replaces_sky_and_survives_thin_bar_jitter() -> Result<()> {
             ..Default::default()
         },
     )?;
-    check_thin_bar_jitter_reflection(&mut e, cam, phase)
+    check_thin_bar_jitter_reflection(&mut e, cam, phase)?;
+    finish_fixture(e, validation)
 }
 
 fn check_offscreen_mirror_and_taa(
@@ -191,26 +192,30 @@ fn check_thin_bar_jitter_reflection(
             false,
         )?;
     }
-    let mut frames = Vec::new();
+    // Preserve the entire evaluation region, without retaining 16 full readbacks.
+    let columns = 86..234;
+    let rows = 56..124;
+    let pixels = columns.len() * rows.len();
+    let mut frames = Vec::with_capacity(16);
     for f in 0..64 {
         cam.jitter_ndc = jitter(f, SIZE[0], SIZE[1]);
-        if let Some(frame) = e
-            .step_frame(cam.clone(), FrameInput::WARMUP, f >= 48, None, phase)?
-            .rgba8
-        {
-            frames.push(frame);
+        let out = e.step_frame(cam.clone(), FrameInput::WARMUP, f >= 48, None, phase)?;
+        if f >= 48 {
+            let rgba = readback_pixels(&out, SIZE);
+            let mut region = Vec::with_capacity(pixels * 4);
+            for y in rows.clone() {
+                let start = 4 * (y * SIZE[0] as usize + columns.start);
+                region.extend_from_slice(&rgba[start..start + columns.len() * 4]);
+            }
+            frames.push(region);
         }
     }
     let mut severe = 0;
     let mut bright = 0;
-    let mut pixels = 0;
-    for y in 56..124 {
-        for x in 86..234 {
-            let (peak, last) = oscillation(&frames, (y * SIZE[0] + x) as usize);
-            severe += u32::from(peak > 22.);
-            bright += u32::from(last > 70.);
-            pixels += 1;
-        }
+    for pixel in 0..pixels {
+        let (peak, last) = oscillation(&frames, pixel);
+        severe += usize::from(peak > 22.);
+        bright += usize::from(last > 70.);
     }
     println!("Reflected bars under jitter, severe {severe}, bright {bright}, total {pixels}");
     assert!(bright * 20 > pixels && bright * 2 < pixels);
@@ -384,7 +389,5 @@ fn check_leaf_reflection(backend: engine_render_core::RayAccelBackend) -> Result
         e.render_config.options.ray_backend = backend;
         e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Night")?;
     }
-    e.flush_gpu()?;
-    drop(e);
-    validation.finish()
+    finish_fixture(e, validation)
 }

@@ -37,7 +37,8 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
                 None,
                 cel.phase,
             )?;
-            if let Some(pixels) = out.rgba8 {
+            if frame >= 16 {
+                let pixels = readback_pixels(&out, run.size);
                 let [fresh, reused, ..] = out.metrics.gpu_stream.gather_history;
                 history[0] += u64::from(fresh);
                 history[1] += u64::from(reused);
@@ -48,7 +49,7 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
                     .zip(previous.as_chunks::<4>().0)
                     .map(|(a, b)| (0..3).map(|c| u64::from(a[c].abs_diff(b[c]))).sum::<u64>())
                     .sum::<u64>();
-                previous = pixels;
+                previous = out.rgba8.unwrap();
             }
         }
         let [fresh, reused] = history;
@@ -58,7 +59,6 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
         } else {
             assert!(reused * 2 > fresh);
         }
-        assert_eq!(previous.len(), (run.size[0] * run.size[1] * 4) as usize);
         Ok(delta as f64 / (15. * 3. * f64::from(run.size[0] * run.size[1])))
     };
     let reset = measure(true)?;

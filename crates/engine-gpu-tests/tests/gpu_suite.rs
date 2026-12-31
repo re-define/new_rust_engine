@@ -76,7 +76,23 @@ mod gpu_suite {
         for _ in 1..frames {
             engine.step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?;
         }
-        engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)
+        let out = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
+        readback_pixels(&out, engine.reconstruction.output);
+        Ok(out)
+    }
+
+    /// A synchronous color sample must come from this submission at display resolution.
+    /// The separate streaming feedback in the same reply can be several frames older.
+    pub(crate) fn readback_pixels(out: &engine_runtime::FrameOutcome, size: [u32; 2]) -> &[u8] {
+        let frame = out.time.frame_id;
+        let m = &out.metrics;
+        assert!(m.fresh_delivery, "stale color reply for frame {frame}");
+        assert_eq!(m.frame_id, frame, "wrong color producer");
+        assert_eq!([m.width, m.height], size, "wrong extent for frame {frame}");
+        let pixels = out.rgba8.as_deref().expect("missing color readback");
+        let [w, h] = size.map(|v| v as usize);
+        assert_eq!(pixels.len(), w * h * 4, "incomplete RGBA8 frame {frame}");
+        pixels
     }
 
     /// Despawn and drain a list of temporary test entities.

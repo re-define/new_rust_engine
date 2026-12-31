@@ -292,7 +292,7 @@ fn rdg_frame_reads_cache_layers_and_irradiance_overlap() -> Result<()> {
         particles: ParticleMode::Off,
         ..Default::default()
     };
-    let (mut e, cam, phase) = fixture_afterlight_sized(base, 20.65, [323, 185])?;
+    let (mut e, cam, phase, validation) = fixture_afterlight_sized(base, 20.65, [323, 185])?;
     let mut ids = Vec::new();
 
     // Phase 1: consumers request the world grid and VSM owns its clear.
@@ -333,5 +333,5 @@ fn rdg_frame_reads_cache_layers_and_irradiance_overlap() -> Result<()> {
         &mut e, &cam, phase,
     )?);
     despawn_all(&mut e.world, &mut ids);
-    Ok(())
+    finish_fixture(e, validation)
 }

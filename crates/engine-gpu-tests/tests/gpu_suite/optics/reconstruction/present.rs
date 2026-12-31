@@ -74,21 +74,20 @@ fn window_thread(config: EngineConfig, ready: mpsc::SyncSender<(PreparedSurface,
 #[ignore = "requires Win32 WSI, RTX, NGX SDK and DLLs, Vulkan and Afterlight assets"]
 fn swapchain_receives_the_full_resolved_image() -> Result<()> {
     thread::scope(|scope| {
-        let mut validation = None;
         let mut stop = None;
         let request = ReconstructionRequest {
             mode: Mode::RayReconstruction,
             quality: Quality::Quality,
         };
-        let (mut engine, mut cam, phase) = view_with(render_ngx::create, request, |cfg| {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let config = cfg.clone();
-            validation = Some(cfg.validation.clone());
-            scope.spawn(move || window_thread(config, tx));
-            let (surface, signal) = rx.recv()?;
-            stop = Some(signal);
-            EngineRuntime::new_with_prepared_surface(cfg, surface)
-        })?;
+        let (mut engine, mut cam, phase, validation) =
+            view_with(render_ngx::create, request, |cfg| {
+                let (tx, rx) = mpsc::sync_channel(1);
+                let config = cfg.clone();
+                scope.spawn(move || window_thread(config, tx));
+                let (surface, signal) = rx.recv()?;
+                stop = Some(signal);
+                EngineRuntime::new_with_prepared_surface(cfg, surface)
+            })?;
         assert_eq!(engine.reconstruction.name(), Some("DlssRayReconstruction"));
         assert_ne!(engine.reconstruction.input, DISPLAY);
         engine.render_config.capture_graph = false;
@@ -98,16 +97,14 @@ fn swapchain_receives_the_full_resolved_image() -> Result<()> {
             let out = engine.step_frame(cam.clone(), FrameInput::WARMUP, readback, None, phase)?;
             if readback {
                 assert_eq!(out.metrics.rhi.present_source, Some(DISPLAY));
-                assert_eq!(
-                    out.rgba8.unwrap().len(),
-                    (DISPLAY[0] * DISPLAY[1] * 4) as usize
-                );
+                readback_pixels(&out, DISPLAY);
             }
         }
         engine.flush_gpu()?;
         assert_eq!(engine.reconstruction.evaluations(), 8);
         drop(engine);
         drop(stop);
-        validation.unwrap().finish()
+        assert!(validation.stats().submissions > 0);
+        validation.finish()
     })
 }

@@ -20,6 +20,14 @@
 
 建立满足用例的最小场景，固定视口和时钟，提交目标帧并按帧号读取结果。多阶段用例共用设备，阶段间恢复配置、清理临时实体并按需切镜。最后核对资源释放。
 
+[共享颜色读回检查](../../crates/engine-gpu-tests/tests/gpu_suite.rs)在预热取样、日间 VSM、市场湿地、无 TAA 的 GI 历史、反射条纹、HUD 与重构用例中逐个核对所需的同步样本。回执须为本次新交付，生产帧号与仿真一致，显示尺寸和 RGBA8 字节数完整。不能因缺少一个样本跳过该帧，再用固定分母计算差分。GPU 计数器另按槽位退休，分析时应看 `feedback_frame_id`，详见[评测窗口](engine-harness.md#对照实验与队列验收queuecheck)。
+
+[光学夹具](../../crates/engine-gpu-tests/tests/gpu_suite/optics.rs)把 `ResourceValidation` 句柄保留到运行时和设备销毁后。共用的 `finish_fixture` 先排空工作再释放引擎，要求至少一次受校验的提交，并调用 [`finish`](../../crates/engine-rhi-vulkan/src/validation.rs) 检查资源错误和未释放对象。重构初始化失败与录制失败的两次冷启动分开检查。交换链测试还须在释放引擎后通知窗口线程关窗。
+
+反射条纹在 48 帧预热后保留 16 帧的 148×68 测区，原生重构在 32 帧预热后逐帧确认边缘两侧对比度，只保留中心采样点的 16 组 RGBA。两者沿用同一个 [亮度反转算法](../../crates/engine-harness/src/capture/audit.rs)，保留原测区内每个像素、采样帧和判定门槛，完整帧在本次检查后即可释放。
+
+[间接资源断言](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/graph/contracts.rs)在已编译的帧图上核对每条实际执行路径。VSM 按剔除与光栅方式读取网格和装配表，`GiProjectBrdf` 读取世界光网格，远场 GI 和缓存传播读取可见性帧数据。混合反射着色与透射写入命中页位图及反馈计数，纯屏幕路径不写命中页。最终回读节点必须以该位图为源。
+
 ### 共享夹具与运行条件
 
 `engine-gpu-tests` 集中承载需 Vulkan 设备的端到端回归测试，包含两个集成测试入口：[`tests/light_grid.rs`](../../crates/engine-gpu-tests/tests/light_grid.rs) 与 [`tests/gpu_suite.rs`](../../crates/engine-gpu-tests/tests/gpu_suite.rs)。`cargo test --workspace` 校验全套测试编译，实际真机执行须显式传入 `--ignored` 并串行运行（`--test-threads=1`）。共享引导器 [`tests/gpu_suite/packages.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/packages.rs)（`StudioRun::load_offscreen` / `StudioRun::load_with`）统一装配离屏与 Win32 交换链运行时，注入重构工厂、资源验证器与时钟。

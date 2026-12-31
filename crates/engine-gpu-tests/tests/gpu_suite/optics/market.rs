@@ -198,9 +198,9 @@ impl MarketRunner {
                         *sum += u64::from(n);
                     }
                 }
-                let rgba = frame.rgba8.expect("requested a frame readback");
+                let rgba = readback_pixels(&frame, EXTENT);
                 for p in regions.iter_mut().flatten() {
-                    p.record(&rgba, i - PRE);
+                    p.record(rgba, i - PRE);
                 }
             }
         }

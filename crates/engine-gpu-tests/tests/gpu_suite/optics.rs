@@ -4,7 +4,7 @@ use engine_assets::{MaterialAsset, primitives};
 use engine_render_core::{
     CameraSnapshot, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode, SurfaceMode,
 };
-use engine_runtime::{EngineConfig, EngineRuntime, scene::CelestialFrame};
+use engine_runtime::{EngineConfig, EngineRuntime, ResourceValidation, scene::CelestialFrame};
 use engine_world::{
     ClusterGeometryComponent, EntitySpawnDesc, GeometryMode, LightComponent, ShadowComponent,
 };
@@ -80,30 +80,41 @@ pub(super) fn optics_camera(size: [u32; 2], cel: &CelestialFrame) -> CameraSnaps
     }
 }
 
-fn fixture(options: RenderOptions) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
+type Fixture = (
+    EngineRuntime,
+    CameraSnapshot,
+    &'static str,
+    ResourceValidation,
+);
+
+/// Capture must outlive every device owner. Submission checks alone cannot
+/// detect resources leaked or released out of order during teardown.
+fn finish_fixture(mut engine: EngineRuntime, validation: ResourceValidation) -> Result<()> {
+    engine.flush_gpu()?;
+    drop(engine);
+    let stats = validation.stats();
+    assert!(stats.submissions > 0, "no validated submissions: {stats:?}");
+    validation.finish()
+}
+
+fn fixture(options: RenderOptions) -> Result<Fixture> {
     fixture_at(options, 20.65)
 }
 
-fn fixture_at(
-    options: RenderOptions,
-    hour: f32,
-) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
+fn fixture_at(options: RenderOptions, hour: f32) -> Result<Fixture> {
     fixture_sized(options, hour, SIZE)
 }
 
-fn fixture_sized(
-    options: RenderOptions,
-    hour: f32,
-    size: [u32; 2],
-) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
+fn fixture_sized(options: RenderOptions, hour: f32, size: [u32; 2]) -> Result<Fixture> {
     let render = RenderOptions {
         particles: ParticleMode::Off,
         pcg: PcgMode::Off,
         ..options
     };
+    let validation = ResourceValidation::capture();
     let mut engine = EngineRuntime::new(
         EngineConfig {
-            validation: engine_runtime::ResourceValidation::capture(),
+            validation: validation.clone(),
             width: size[0],
             height: size[1],
             render,
@@ -116,19 +127,15 @@ fn fixture_sized(
     engine.render_config.enable_taa = false;
     let cel = install_afterlight_sky(&mut engine, hour)?;
     let cam = optics_camera(size, &cel);
-    Ok((engine, cam, cel.phase))
+    Ok((engine, cam, cel.phase, validation))
 }
 
 /// Full Afterlight fixture retained only for RDG graph checks that observe real city passes.
-fn fixture_afterlight_sized(
-    options: RenderOptions,
-    hour: f32,
-    size: [u32; 2],
-) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
+fn fixture_afterlight_sized(options: RenderOptions, hour: f32, size: [u32; 2]) -> Result<Fixture> {
     let scene = packages::afterlight()?;
     let run = packages::StudioRun {
         hour: Some(hour),
-        validation: engine_runtime::ResourceValidation::capture(),
+        validation: ResourceValidation::capture(),
         size,
         render: RenderOptions {
             particles: ParticleMode::Off,
@@ -158,7 +165,7 @@ fn fixture_afterlight_sized(
         &cel,
         [0.; 2],
     );
-    Ok((engine, cam, cel.phase))
+    Ok((engine, cam, cel.phase, run.validation))
 }
 
 fn clear_phase(
@@ -295,7 +302,7 @@ fn spawn_light(
 #[ignore = "requires Vulkan NV clusters"]
 fn optics_material_exposure_transmission_and_filtering() -> Result<()> {
     use engine_render_core::{CameraExposure::Fixed, SecondaryRays};
-    let (mut e, cam, phase) = fixture(RenderOptions {
+    let (mut e, cam, phase, validation) = fixture(RenderOptions {
         shadow: ShadowMode::Off,
         indirect: IndirectMode::Ibl,
         reflections: SurfaceMode::Off,
@@ -343,14 +350,14 @@ fn optics_material_exposure_transmission_and_filtering() -> Result<()> {
     clear_phase(&mut e, &mut ids, &cam, phase, vsm_ibl)?;
     ids.extend(filtering::check_hot_material_edits(&mut e, &cam, phase)?);
     despawn_all(&mut e.world, &mut ids);
-    Ok(())
+    finish_fixture(e, validation)
 }
 
 #[test]
 #[ignore = "requires Vulkan"]
 fn cloud_extinction_and_rvt_snow_footprint_recovery() -> Result<()> {
     use engine_render_core::{CameraExposure, CloudMode, SecondaryRays};
-    let (mut e, base_cam, phase) = fixture_at(
+    let (mut e, base_cam, phase, validation) = fixture_at(
         RenderOptions {
             exposure: CameraExposure::Fixed { gain_ev: 0. },
             shadow: ShadowMode::Off,
@@ -416,5 +423,6 @@ fn cloud_extinction_and_rvt_snow_footprint_recovery() -> Result<()> {
             ..Default::default()
         },
     )?;
-    rvt::check_snow_and_footprint(&mut e, &base_cam, phase)
+    rvt::check_snow_and_footprint(&mut e, &base_cam, phase)?;
+    finish_fixture(e, validation)
 }

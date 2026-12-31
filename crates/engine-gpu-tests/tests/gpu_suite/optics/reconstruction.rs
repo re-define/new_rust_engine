@@ -11,10 +11,7 @@ use engine_rhi_vulkan::{CommandBufferHandle, ExtensionRequest};
 
 const DISPLAY: [u32; 2] = [483, 271];
 
-fn view(
-    factory: ReconstructionFactory,
-    request: ReconstructionRequest,
-) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
+fn view(factory: ReconstructionFactory, request: ReconstructionRequest) -> Result<Fixture> {
     view_with(factory, request, |cfg| EngineRuntime::new(cfg, None))
 }
 
@@ -22,7 +19,7 @@ fn view_with(
     factory: ReconstructionFactory,
     request: ReconstructionRequest,
     create: impl FnOnce(engine_runtime::EngineConfig) -> Result<EngineRuntime>,
-) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
+) -> Result<Fixture> {
     let cfg = EngineConfig {
         render: RenderOptions {
             reconstruction: request,
@@ -32,11 +29,12 @@ fn view_with(
             ..Default::default()
         },
         reconstruction_factory: Some(factory),
-        validation: engine_runtime::ResourceValidation::capture(),
+        validation: ResourceValidation::capture(),
         width: DISPLAY[0],
         height: DISPLAY[1],
         ..Default::default()
     };
+    let validation = cfg.validation.clone();
     let mut engine = create(cfg)?;
     engine.synchronous_streaming = true;
     engine.render_config.capture_graph = true;
@@ -60,7 +58,7 @@ fn view_with(
         panel(&mut engine, &cam, color.id, 2., 24.)?;
     }
     cam.world_pos = center;
-    Ok((engine, cam, cel.phase))
+    Ok((engine, cam, cel.phase, validation))
 }
 
 fn tonemap_reads_sky_guide(nodes: &[engine_core::system_graph::GraphNode]) -> bool {
@@ -103,8 +101,7 @@ fn check_frames(
         let rr = provider && e.reconstruction.request.mode == Mode::RayReconstruction;
         assert_eq!(ran("TemporalDirect"), !rr);
         assert!(ran("Gi12Filter1") && ran("Gi12Filter2") && ran("Gi12Filter3"));
-        let pixels = result.rgba8.unwrap();
-        assert_eq!(pixels.len(), (w * h * 4) as usize);
+        let pixels = readback_pixels(&result, DISPLAY);
         for (x, y) in [
             (0, 0),
             (w - 1, 0),
@@ -187,7 +184,7 @@ fn check_reconstructed_sky_edge(
     )?;
     let graph = out.metrics.rdg.graph.as_ref().unwrap();
     assert_eq!(tonemap_reads_sky_guide(&graph.gpu.nodes), !native);
-    let pixels = out.rgba8.unwrap();
+    let pixels = readback_pixels(&out, DISPLAY);
     let [w, h] = DISPLAY;
     let center = (w / 2 + (h / 2) * w) as usize;
     if fallback {
@@ -223,16 +220,16 @@ fn check_native_tint(
         cam.jitter_ndc = jitter(frame, w, h);
         let out = e.step_frame(cam.clone(), FrameInput::WARMUP, frame >= 32, None, phase)?;
         if frame >= 32 {
-            let pixels = out.rgba8.unwrap();
+            let pixels = readback_pixels(&out, DISPLAY);
             let [left, right] = [edge - 4, edge + 4].map(|i| pixels[i * 4]);
             assert!(
                 left < 70 && right > 150,
                 "lost material contrast: {left} / {right}"
             );
-            frames.push(pixels);
+            frames.push(pixels[edge * 4..][..4].to_vec());
         }
     }
-    let (peak, integrated) = oscillation(&frames, edge);
+    let (peak, integrated) = oscillation(&frames, 0);
     println!("Native penumbra edge: peak {peak:.2}, resolved {integrated:.1}");
     assert!(peak <= 22. && (70.0..190.0).contains(&integrated));
     Ok(())
@@ -246,14 +243,16 @@ fn startup_and_evaluation_failure_leave_a_complete_native_frame() -> Result<()> 
         quality: Quality::Performance,
     };
     {
-        let (mut engine, cam, phase) = view(|_| anyhow::bail!("unsupported device"), request)?;
+        let (mut engine, cam, phase, validation) =
+            view(|_| anyhow::bail!("unsupported device"), request)?;
         assert!(engine.reconstruction.name().is_none());
         assert_eq!(engine.reconstruction.jitter_phases(), 8);
         assert_eq!(engine.reconstruction.input, DISPLAY);
         check_frames(&mut engine, cam.clone(), phase, ["TaaResolvePass"; 2])?;
         check_reconstructed_sky_edge(&mut engine, cam, phase)?;
+        finish_fixture(engine, validation)?;
     }
-    let (mut engine, cam, phase) = view(|_| Ok(Box::new(Failing)), request)?;
+    let (mut engine, cam, phase, validation) = view(|_| Ok(Box::new(Failing)), request)?;
     assert_eq!(engine.reconstruction.input, [242, 136]);
     let mut fixed = cam.clone();
     engine.reconstruction.prepare_camera(&mut fixed, 1);
@@ -272,7 +271,7 @@ fn startup_and_evaluation_failure_leave_a_complete_native_frame() -> Result<()> 
     engine.reconstruction.prepare_camera(&mut fixed, 2);
     assert_eq!(fixed.jitter_ndc, [0.; 2]);
     assert_eq!(engine.reconstruction.evaluations(), 0);
-    Ok(())
+    finish_fixture(engine, validation)
 }
 
 #[cfg(feature = "dlss")]
@@ -297,7 +296,7 @@ fn ngx_evaluates_both_resolutions_and_resets_on_camera_cuts() -> Result<()> {
             "DlssRayReconstruction",
         ),
     ] {
-        let (mut engine, cam, phase) =
+        let (mut engine, cam, phase, validation) =
             view(render_ngx::create, ReconstructionRequest { mode, quality })?;
         assert_eq!(engine.reconstruction.name(), Some(name));
         assert_eq!(engine.reconstruction.jitter_phases(), 32);
@@ -309,6 +308,7 @@ fn ngx_evaluates_both_resolutions_and_resets_on_camera_cuts() -> Result<()> {
         check_reconstructed_sky_edge(&mut engine, cam, phase)?;
         assert!(!engine.reconstruction.failed());
         assert_eq!(engine.reconstruction.evaluations(), 9);
+        finish_fixture(engine, validation)?;
     }
     Ok(())
 }

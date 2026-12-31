@@ -1,7 +1,8 @@
 //! Verify the final directional shadow on authored receivers. Queue and page
 //! counters alone cannot detect a disconnected resolve or lighting consumer.
-use super::{RenderOptions, Result, ShadowMode, packages, settle_view};
-use anyhow::Context;
+use super::{
+    RenderOptions, Result, ShadowMode, finish_fixture, packages, readback_pixels, settle_view,
+};
 use engine_harness::capture::luma;
 use engine_render_api::{CloudMode, LocalShadows};
 use std::ops::Range;
@@ -36,23 +37,19 @@ fn afterlight_daylight_vsm_shades_the_market_and_recovers() -> Result<()> {
             settle_view(&mut engine, &mut clock, &scene, view, EXTENT, true)?;
         assert!(converged, "{mode:?} failed to settle after {frames} frames");
         assert_eq!(out.rendered_view, view);
-        assert_eq!(out.time.frame_id, out.metrics.frame_id);
+        readback_pixels(&out, EXTENT);
         assert_eq!(out.time.game_end_s, 0.);
         if mode == ShadowMode::Vsm {
             let stats = out.metrics.gpu_stream;
             assert!(stats.vsm_cache_hits > 0, "no VSM page reuse after settling");
             assert_eq!(stats.shadow_jobs_dropped, [0; 4]);
         }
-        let rgba = out.rgba8.context("missing Afterlight market readback")?;
-        assert_eq!(rgba.len(), (EXTENT[0] * EXTENT[1] * 4) as usize);
-        Ok(rgba)
+        Ok(out.rgba8.unwrap())
     };
     let before = draw(ShadowMode::Vsm)?;
     let off = draw(ShadowMode::Off)?;
     let after = draw(ShadowMode::Vsm)?;
-    engine.flush_gpu()?;
-    drop(engine);
-    run.validation.finish()?;
+    finish_fixture(engine, run.validation)?;
 
     let images = [before.as_slice(), off.as_slice(), after.as_slice()];
     let palm = compare(images, "right palm canopy", 1088..1280, 0..192);
