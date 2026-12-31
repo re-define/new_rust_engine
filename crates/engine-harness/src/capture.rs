@@ -2,6 +2,8 @@
 
 mod audit;
 mod flicker;
+mod outputs;
+pub use outputs::{audit_paths, keyframe_paths, shot_paths};
 mod quality;
 pub use audit::oscillation;
 pub use flicker::run_flicker_audit;
@@ -151,10 +153,9 @@ pub fn run_shots(
     if positions.is_empty() {
         positions.extend(clock.audit_shots.iter().map(|s| s.1));
     }
-    for (i, t) in positions.into_iter().enumerate() {
+    for (path, t) in shot_paths(dir, positions.len()).zip(positions) {
         let view = scene.sample_camera(t);
         let (frames, converged, out) = settle_view(engine, clock, scene, view, size, true)?;
-        let path = dir.join(format!("shot_{i:02}.png"));
         let rgba = out
             .rgba8
             .ok_or_else(|| anyhow::anyhow!("missing still readback"))?;
@@ -212,7 +213,11 @@ pub fn run_video_capture(
         std::fs::create_dir_all(dir)?;
     }
 
-    let total_frames = ((seconds * fps as f32).round() as u32).max(1);
+    let total_frames = timing.frame_count();
+    let mut keyframes = keyframes_dir
+        .into_iter()
+        .flat_map(|dir| outputs::keyframes(dir, &timing))
+        .peekable();
     let input = FrameInput::offline(fps)?;
     let mut recorder = video::Mp4VideoRecorder::new(out_mp4, width, height, fps, 22_000_000)?;
     let warm_frames = warm_up_video_capture(engine, clock, scene, size, boot_s, seconds)?;
@@ -269,7 +274,9 @@ pub fn run_video_capture(
         }
 
         recorder.push_rgba8_frame(&rgba)?;
-        save_keyframe_if_due(keyframes_dir, f, total_frames, size, &rgba)?;
+        if let Some((_, path)) = keyframes.next_if(|(frame, _)| *frame == f) {
+            image::save_buffer(path, &rgba, width, height, image::ColorType::Rgba8)?;
+        }
 
         if f.is_multiple_of(45) || f + 1 == total_frames {
             print_video_progress(f, total_frames, progress, &cel, &outcome, st);
@@ -358,29 +365,6 @@ fn record_video_stream_sample(
             clipped: blocks.skipped_transitions,
         }),
     )
-}
-
-/// Save 7 representative keyframe PNGs across the tour for visual QA.
-fn save_keyframe_if_due(
-    keyframes_dir: Option<&Path>,
-    frame: u32,
-    total_frames: u32,
-    [width, height]: [u32; 2],
-    rgba: &[u8],
-) -> Result<()> {
-    if let Some(dir) = keyframes_dir {
-        let shot_step = (total_frames / 6).max(1);
-        if frame.is_multiple_of(shot_step) || frame + 1 == total_frames {
-            image::save_buffer(
-                dir.join(format!("shot_{:04}.png", frame)),
-                rgba,
-                width,
-                height,
-                image::ColorType::Rgba8,
-            )?;
-        }
-    }
-    Ok(())
 }
 
 /// Screen brightness and dark pixel share (includes changes in framing).

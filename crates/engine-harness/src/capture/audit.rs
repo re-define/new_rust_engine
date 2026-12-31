@@ -214,11 +214,14 @@ impl Audit {
         }
         stats
     }
-    pub fn save(&self, path: &Path, label: &str) -> Result<Flicker> {
+    pub fn save(
+        &self,
+        path: &Path,
+        label: &str,
+        files: &super::outputs::Evidence,
+    ) -> Result<Flicker> {
         let [w, h] = self.output;
-        let mut csv = BufWriter::new(std::fs::File::create(
-            path.join(format!("visibility_{label}.csv")),
-        )?);
+        let mut csv = BufWriter::new(std::fs::File::create(path.join(&files.visibility))?);
         writeln!(
             csv,
             "x,y,input_x,input_y,peak,frame,luma,geometry,reverse_z,view_depth_m"
@@ -260,7 +263,7 @@ impl Audit {
             severe as f32 * scale
         );
         image::save_buffer(
-            path.join(format!("heatmap_{label}.png")),
+            path.join(&files.heatmap),
             &heat,
             w,
             h,

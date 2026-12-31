@@ -674,9 +674,11 @@ dependencies = [
  "engine-ui",
  "engine-world",
  "render-ngx",
+ "same-file",
  "scene-afterlight",
  "scene-meadow",
  "serde_json",
+ "winapi-util",
 ]
 
 [[package]]

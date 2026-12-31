@@ -20,6 +20,7 @@
 
 - **游戏线程与区块 I/O 峰值统计**　`run_benchmark` 要求至少 1 个测量帧，在 10 帧预热、GPU 清空与缓冲初始化后开始计时。每次 `step_frame` 返回时 `CpuSimAccum` 采样 `World::last_streaming_stats`。`World cell IO` 分别报告 `peak_pending_read_bytes`（在途读取预留峰值）与 `peak_ready_bytes`（排队待发布解码载荷峰值）。两者可能取自不同帧，不可相加视作并发峰值，且不包含预热期、解码临时缓冲、构建中实体与 GPU 纹理池。
 - **渲染帧号严格连续**　`gpu_report::Report::collect` 与 `memory_report::Report::record` 均维护单调期望帧号 `next: u64`，出现丢帧、乱序或窗口帧数不符立即报错。
+- **输出路径**　[采集计划](../../crates/engine-harness/src/capture/outputs.rs)由预检和写入端共用。`shot_paths` 生成从零开始的静帧名。`keyframe_paths` 按视频总帧数除以六、至少一步的间隔取样，并且只包含一次末帧。`audit_paths` 先校验路线，再列出场景和四组对照各自的两张静帧、热图、可见性表，以及门禁独有的报告。[系统图](../../crates/engine-harness/src/graphs.rs)的 `output_paths` 列出两个 JSON 文件与独立 HTML。生成清单不创建文件。
 - **静帧与视频预热**　[取景收敛](../../crates/engine-harness/src/capture.rs)以 RT 回执帧号记录连续静止帧。几何和虚拟纹理无新上传、无待处理 I/O，且 HLOD 无过渡行，才计入连续的 8 帧。至少预热 40 帧并等到抖动周期边界。仅在候选帧按需排空，读图时先收前一帧，不读图时收至当前帧。重复回执不累加，缺帧报错。到 304 帧仍未收敛时保留 `capped` 结果。录制每帧都核对同步读回与仿真帧号，无需启用流送 CSV。
 - **跨表达逻辑放置键（`stream_report::Catalog`）**　以 `Key = ([i64; 3], [i32; 9], AssetId, AssetId)` 量化平移 $\operatorname{round}(100\,\mathbf{p})$（厘米级）与 $3\times 3$ 线性部 $\operatorname{round}(10^4\,\mathbf{M}_3)$，连同 `(mesh, material)` 唯一标识静态放置。同一物体在 authored ECS、`FastGeoStaticCluster` 与 `StaticScene` HLOD 间切换底层表达时身份键不变，从而区分合法 HLOD 切换与异常视锥内消失/弹出。
 

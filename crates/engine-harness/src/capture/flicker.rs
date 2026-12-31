@@ -158,6 +158,7 @@ fn measure(
     progress: f32,
 ) -> Result<Measurement> {
     let label = case.label();
+    let files = super::outputs::Evidence::new(label);
     let view = scene.sample_camera(progress);
     prime_view(&mut engine.world, scene.camera(), view, size)?;
     let input = if case.held() {
@@ -221,9 +222,9 @@ fn measure(
                 .add(f, pixels, visibility)
                 .with_context(|| format!("sample {f}"))?,
         );
-        if matches!(f, 8 | 9) {
+        if let Some((_, name)) = files.samples.iter().find(|(sample, _)| *sample == f) {
             image::save_buffer(
-                out_dir.join(format!("frame{f}_{label}.png")),
+                out_dir.join(name),
                 pixels,
                 size[0],
                 size[1],
@@ -238,7 +239,7 @@ fn measure(
         warmup_jittered,
         phases: phases.len(),
         frames,
-        flicker: audit.save(out_dir, label)?,
+        flicker: audit.save(out_dir, label, &files)?,
     })
 }
 

@@ -186,10 +186,7 @@ fn evidence(m: &Measurement) -> Value {
         "over_8": flicker.changes,
         "over_22": flicker.severe,
         "over_22_geometry_changes": flicker.crossed,
-        "evidence": [
-            format!("frame8_{label}.png"), format!("frame9_{label}.png"),
-            format!("heatmap_{label}.png"), format!("visibility_{label}.csv")
-        ],
+        "evidence": super::outputs::Evidence::new(label).names(),
     })
 }
 
@@ -256,7 +253,7 @@ pub fn run_quality_gate(
     profiles: &[QualityProfile],
 ) -> Result<()> {
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
-    let path = out_dir.join("quality.json");
+    let path = out_dir.join(super::outputs::REPORT);
     // An interrupted rerun must not leave the previous run's passing report.
     let mut file = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
     let builder = scene.builder_name();

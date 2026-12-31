@@ -20,6 +20,10 @@ engine-runtime.workspace = true
 engine-ui = { workspace = true, optional = true }
 engine-world.workspace = true
 render-ngx.workspace = true
+same-file = "1.0.6"
 scene-afterlight = { path = "../../scenes/afterlight" }
 scene-meadow = { path = "../../scenes/meadow" }
 serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"

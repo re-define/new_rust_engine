@@ -236,7 +236,7 @@ impl StudioSession {
         }
         let cmd = match cmd.downcast::<ui_cmd::RequestAssetPreview>() {
             Ok(req) => {
-                self.preview.request(req.0);
+                self.preview.request(req.0)?;
                 return Ok(ProjectAction::Handled);
             }
             Err(cmd) => cmd,

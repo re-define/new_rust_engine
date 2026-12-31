@@ -20,23 +20,18 @@ use std::time::Instant;
 fn open_scene(
     registry: &SceneRegistry<SceneClock>,
     root: &Path,
-    scene_name: Option<&str>,
-    quality_gate: bool,
-    camera_path: Option<&Path>,
+    assets: &Path,
+    args: &Options,
 ) -> Result<StudioScene> {
-    let name = scene_name.unwrap_or("afterlight");
-    let mut scene = registry.open(if quality_gate {
-        root.join(name)
-    } else {
-        packages::resolve_scene(root, name)
-    })?;
-    if quality_gate {
+    let (name, location) = args.scene_location(root);
+    let mut scene = registry.open(location)?;
+    if matches!(args.mode, Mode::QualityGate(_)) {
         anyhow::ensure!(
             scene.builder_name() == name,
             "quality tour {name} uses the wrong scene builder"
         );
     }
-    if let Some(path) = camera_path {
+    if let Some(path) = &args.camera {
         let data =
             std::fs::read(path).with_context(|| format!("reading camera {}", path.display()))?;
         let camera = serde_json::from_slice(&data)
@@ -45,7 +40,28 @@ fn open_scene(
             .set_camera(camera)
             .with_context(|| format!("invalid camera {}", path.display()))?;
     }
+    if !args.needs_capture_tour() {
+        args.validate_scene_outputs(&scene, assets, None)?;
+    }
     Ok(scene)
+}
+
+fn write_diagnostic<T>(
+    path: &Path,
+    emit: impl FnOnce(std::io::BufWriter<std::fs::File>) -> Result<T>,
+) -> Result<T> {
+    let file = ensure_parent_dir(path)
+        .and_then(|()| std::fs::File::create(path))
+        .with_context(|| format!("create diagnostic {}", path.display()))?;
+    emit(std::io::BufWriter::new(file))
+        .with_context(|| format!("write diagnostic {}", path.display()))
+}
+
+fn combine_results(primary: Result<()>, additional: Result<()>) -> Result<()> {
+    match (primary, additional) {
+        (Ok(()), result) | (result, Ok(())) => result,
+        (Err(first), Err(next)) => Err(first.context(format!("Additional failure: {next:#}"))),
+    }
 }
 
 fn finish_diagnostics(
@@ -53,30 +69,87 @@ fn finish_diagnostics(
     trace: &engine_runtime::Trace,
     resource_report: Option<PathBuf>,
     validation: &engine_runtime::ResourceValidation,
-    result: Result<()>,
+    mut result: Result<()>,
 ) -> Result<()> {
     if let Some(path) = trace_path {
-        ensure_parent_dir(&path)?;
-        let stats = trace.export(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
-        println!(
-            "Trace {} | {} events, {} GPU passes, {} dropped",
-            path.display(),
-            stats.events,
-            stats.gpu_passes,
-            stats.dropped
-        );
+        let export = write_diagnostic(&path, |writer| trace.export(writer)).map(|stats| {
+            println!(
+                "Trace {} | {} events, {} GPU passes, {} dropped",
+                path.display(),
+                stats.events,
+                stats.gpu_passes,
+                stats.dropped
+            );
+        });
+        result = combine_results(result, export);
     }
     if validation.enabled() {
         if let Some(path) = resource_report {
-            ensure_parent_dir(&path)?;
-            validation.report(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
+            let report = write_diagnostic(&path, |writer| validation.report(writer));
+            result = combine_results(result, report);
         }
         println!("Resource validation {:?}", validation.stats());
-        if result.is_ok() {
-            validation.finish()?;
-        }
+        result = combine_results(result, validation.finish());
     }
     result
+}
+
+// Authored stills and audit names only become available with the scene clock.
+// Keep diagnostics unopened until those paths have also passed preflight.
+fn dispatch_capture(
+    mut args: Options,
+    scene: &StudioScene,
+    assets: &Path,
+    run: &packages::StudioRun,
+) -> Result<()> {
+    let mut verified = !args.needs_capture_tour();
+    let result =
+        packages::load_offscreen(scene, assets, run).and_then(|(mut engine, mut clock)| {
+            if !verified {
+                args.validate_scene_outputs(scene, assets, Some(clock.audit_shots))?;
+                verified = true;
+            }
+            match &args.mode {
+                Mode::Shots(dir) => engine_harness::capture::run_shots(
+                    &mut engine,
+                    &mut clock,
+                    scene,
+                    run.size,
+                    dir,
+                    std::mem::take(&mut args.positions),
+                ),
+                Mode::Audit(dir) => engine_harness::capture::run_flicker_audit(
+                    &mut engine,
+                    &mut clock,
+                    scene,
+                    run.size,
+                    dir,
+                ),
+                Mode::QualityGate(dir) => engine_harness::capture::run_quality_gate(
+                    &mut engine,
+                    &mut clock,
+                    scene,
+                    run.size,
+                    dir,
+                    packages::QUALITY_PROFILES,
+                ),
+                _ => unreachable!("capture mode required"),
+            }
+        });
+    // Always audit after teardown. A tour lookup failure must not create
+    // reports that could overwrite an unverified input or generated file.
+    let result = if verified {
+        result
+    } else {
+        result.map_err(|error| args.unverified_reports(error))
+    };
+    finish_diagnostics(
+        args.trace.filter(|_| verified),
+        &run.trace,
+        args.resource_report.filter(|_| verified),
+        &run.validation,
+        result,
+    )
 }
 
 fn dispatch_mode(
@@ -130,38 +203,6 @@ fn dispatch_mode(
                 args.graph_frame.unwrap_or(12),
             )
         }
-        Mode::Shots(dir) => {
-            let (mut engine, mut clock) = packages::load_offscreen(&scene, &assets, &run)?;
-            engine_harness::capture::run_shots(
-                &mut engine,
-                &mut clock,
-                &scene,
-                run.size,
-                &dir,
-                args.positions,
-            )
-        }
-        Mode::Audit(ref dir) | Mode::QualityGate(ref dir) => {
-            let (mut engine, mut clock) = packages::load_offscreen(&scene, &assets, &run)?;
-            if matches!(args.mode, Mode::QualityGate(_)) {
-                engine_harness::capture::run_quality_gate(
-                    &mut engine,
-                    &mut clock,
-                    &scene,
-                    run.size,
-                    dir,
-                    packages::QUALITY_PROFILES,
-                )
-            } else {
-                engine_harness::capture::run_flicker_audit(
-                    &mut engine,
-                    &mut clock,
-                    &scene,
-                    run.size,
-                    dir,
-                )
-            }
-        }
         Mode::Record(out) => {
             let t_boot = Instant::now();
             let (mut engine, mut clock) = packages::load_offscreen(&scene, &assets, &run)?;
@@ -193,7 +234,9 @@ fn dispatch_mode(
                 )
             }
         }
-        Mode::Help | Mode::List => unreachable!(),
+        Mode::Help | Mode::List | Mode::Shots(_) | Mode::Audit(_) | Mode::QualityGate(_) => {
+            unreachable!()
+        }
     }
 }
 
@@ -227,22 +270,15 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let scene = open_scene(
-        &registry,
-        &root,
-        args.scene.as_deref(),
-        matches!(args.mode, Mode::QualityGate(_)),
-        args.camera.as_deref(),
-    )?;
+    let scene = open_scene(&registry, &root, &assets, &args)?;
     let npcs = args.npcs.unwrap_or_else(|| scene.default_npcs());
     let first = if matches!(args.mode, Mode::Benchmark(_)) {
         engine_harness::benchmark::WARMUP_FRAMES + 1
     } else {
         1
     };
-    let trace_path = args.trace.take();
-    let resource_report = args.resource_report.take();
-    let trace = trace_path
+    let trace = args
+        .trace
         .as_ref()
         .map(|_| engine_runtime::Trace::capture(first, args.trace_stride.unwrap_or(1), 262_144))
         .unwrap_or_default();
@@ -265,6 +301,14 @@ fn main() -> Result<()> {
         #[cfg(feature = "ui")]
         ui: args.ui,
     };
+    if matches!(
+        args.mode,
+        Mode::Shots(_) | Mode::Audit(_) | Mode::QualityGate(_)
+    ) {
+        return dispatch_capture(args, &scene, &assets, &run);
+    }
+    let trace_path = args.trace.take();
+    let resource_report = args.resource_report.take();
     let result = dispatch_mode(
         args,
         scene,
@@ -274,4 +318,36 @@ fn main() -> Result<()> {
         run,
     );
     finish_diagnostics(trace_path, &trace, resource_report, &validation, result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn studio_diagnostics_keep_runtime_error_and_try_independent_reports() -> Result<()> {
+        let temp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        fs::create_dir_all(&temp)?;
+        let root = temp.join(format!("studio-diagnostics-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let report = root.join("validation.json");
+        // Opening a directory for writing fails without relying on file permissions.
+        let error = finish_diagnostics(
+            Some(root.clone()),
+            &engine_runtime::Trace::default(),
+            Some(report.clone()),
+            &engine_runtime::ResourceValidation::capture(),
+            Err(anyhow::anyhow!("render frame failed")),
+        )
+        .unwrap_err();
+        let detail = format!("{error:#}");
+        let validation = fs::read(&report);
+        fs::remove_dir_all(&root)?;
+        assert!(detail.contains("render frame failed"), "{detail}");
+        assert!(detail.contains("studio-diagnostics-"), "{detail}");
+        let json: serde_json::Value = serde_json::from_slice(&validation?)?;
+        assert_eq!(json["live"], serde_json::json!({}));
+        Ok(())
+    }
 }

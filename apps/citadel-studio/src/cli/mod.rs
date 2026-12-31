@@ -1,3 +1,4 @@
+mod outputs;
 mod parse;
 mod render;
 #[cfg(test)]
@@ -9,7 +10,7 @@ use engine_harness::capture::VideoTiming;
 use engine_render_api::reconstruction::ReconstructionQuality;
 use engine_render_api::{RdgDebugConfig, RenderOptions};
 use engine_runtime::telemetry::DebugViewId;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(super) const HELP: &str =
     "citadel-studio [--scene <name|folder|scene.json>] [--assets <dir>] [--npcs <count>]
@@ -83,6 +84,20 @@ pub(super) struct Options {
     pub positions: Vec<f32>,
     pub hour: Option<f32>,
     pub timing: VideoTiming,
+}
+
+impl Options {
+    /// The quality gate always reads the fixed built-in tour. Other modes
+    /// accept local directories, direct manifests and the combat alias.
+    pub(crate) fn scene_location(&self, root: &Path) -> (&str, PathBuf) {
+        let name = self.scene.as_deref().unwrap_or("afterlight");
+        let location = if matches!(self.mode, Mode::QualityGate(_)) {
+            root.join(name)
+        } else {
+            crate::packages::resolve_scene(root, name)
+        };
+        (name, location)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

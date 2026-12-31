@@ -256,11 +256,15 @@ fn game_loop(
             break Ok(());
         }
         if let Some(scene) = pending {
-            controls.reset_for_switch()?;
+            if let Err(error) = controls.reset_for_switch() {
+                break Err(error.context("reset viewport input before scene switch"));
+            }
             live = live.switch(scene, &mut session, &assets_root, &run)?;
             session.preview.set_context(live.engine.assets.clone());
             // The UI thread still receives native events while loading or restoring the scene.
-            controls.reset_for_switch()?;
+            if let Err(error) = controls.reset_for_switch() {
+                break Err(error.context("reset viewport input after scene switch"));
+            }
         }
         if let Err(error) = session.preview.publish(bridge) {
             break Err(error);

@@ -7,8 +7,6 @@ use engine_render_api::reconstruction::{
     ReconstructionMode as Resolve, ReconstructionQuality as Quality,
 };
 use engine_runtime::GpuProfileMode;
-use std::collections::HashSet;
-use std::path::PathBuf;
 
 impl Options {
     pub(super) fn validate_and_finalize(&mut self, flags: ParseFlags) -> Result<()> {
@@ -48,7 +46,6 @@ impl Options {
                 && self.hour.is_none_or(|h| (0.0..=24.0).contains(&h)),
             "shot outside tour or clock range"
         );
-        self.validate_distinct_outputs()?;
         let [w, h] = self.size;
         ensure!(
             w >= 16 && h >= 16 && w.checked_mul(h).and_then(|p| p.checked_mul(4)).is_some(),
@@ -97,39 +94,8 @@ impl Options {
                 "invalid video duration"
             );
         }
+        self.validate_distinct_outputs(None)?;
         self.finalize_reconstruction(flags)
-    }
-
-    fn validate_distinct_outputs(&self) -> Result<()> {
-        let mut outputs = HashSet::new();
-        let video = if let Mode::Record(path) = &self.mode {
-            Some(path)
-        } else {
-            None
-        };
-        for path in [
-            self.benchmark.profile.as_ref(),
-            self.benchmark.memory_report.as_ref(),
-            self.stream_report.as_ref(),
-            self.trace.as_ref(),
-            self.resource_report.as_ref(),
-            video,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let path = path.canonicalize().or_else(|_| std::path::absolute(path))?;
-            let path = if cfg!(windows) {
-                PathBuf::from(path.as_os_str().to_ascii_lowercase())
-            } else {
-                path
-            };
-            ensure!(
-                outputs.insert(path),
-                "diagnostic and video files require separate output paths"
-            );
-        }
-        Ok(())
     }
 
     fn finalize_reconstruction(&mut self, flags: ParseFlags) -> Result<()> {

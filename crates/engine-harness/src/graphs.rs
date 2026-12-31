@@ -8,7 +8,15 @@ use engine_runtime::{
     scene::{SceneClock, ScenePackage},
 };
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Enumerate the same files written by [capture_system_graphs] without touching the filesystem.
+pub fn output_paths(dir: &Path) -> [PathBuf; 3] {
+    ["world.json", "render.json", "systems.html"].map(|name| dir.join(name))
+}
 
 /// Embed serialized frame graph JSON safely inside the standalone interactive HTML template.
 pub fn render_html(data: &Value) -> String {
@@ -71,16 +79,11 @@ pub fn capture_system_graphs(
     render_json["rhi"] = Value::Array(rhi);
     render_json["memory"] =
         crate::memory_report::graph(&out.metrics, &engine.render_thread.allocation_report()?);
-    fs::write(
-        dir.join("world.json"),
-        serde_json::to_vec_pretty(&world_json)?,
-    )?;
-    fs::write(
-        dir.join("render.json"),
-        serde_json::to_vec_pretty(&render_json)?,
-    )?;
+    let [world_path, render_path, page_path] = output_paths(dir);
+    fs::write(world_path, serde_json::to_vec_pretty(&world_json)?)?;
+    fs::write(render_path, serde_json::to_vec_pretty(&render_json)?)?;
     let page = render_html(&json!({"world":world_json,"render":render_json}));
-    fs::write(dir.join("systems.html"), page)?;
+    fs::write(&page_path, page)?;
     println!(
         "Frame {} | {} world systems | {} render systems | {} live GPU systems | {} batches | {}",
         engine.frame_time().frame_id,
@@ -88,7 +91,7 @@ pub fn capture_system_graphs(
         render.systems.nodes.len(),
         report.executed_passes,
         render.batches.len(),
-        dir.join("systems.html").display()
+        page_path.display()
     );
     Ok(())
 }
