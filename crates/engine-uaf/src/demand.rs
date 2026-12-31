@@ -41,6 +41,19 @@ impl<'a> BoneDemand<'a> {
     }
 }
 
+/// The bank validates parent-before-child order at load time. Mesh-space
+/// rotations depend on this hierarchy even when mesh joint indices differ.
+pub(crate) fn close_parents(needed: &mut [bool], parents: &[Option<u16>]) {
+    debug_assert_eq!(needed.len(), parents.len());
+    for (j, &parent) in parents.iter().enumerate().rev() {
+        if needed[j]
+            && let Some(p) = parent
+        {
+            needed[usize::from(p)] = true;
+        }
+    }
+}
+
 impl CompactPose {
     /// A sparse copy never exposes an unrelated actor's worker scratch.
     pub(crate) fn copy_from_demanded(&mut self, src: &Self, demand: BoneDemand<'_>) {

@@ -3,6 +3,7 @@
 mod compose;
 mod demand;
 mod eval;
+mod request;
 pub(super) use demand::DeferredEndpoints;
 mod lower;
 

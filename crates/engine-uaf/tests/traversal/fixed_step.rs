@@ -127,7 +127,7 @@ fn collision_receipt_drives_the_pose_without_reapplying_requested_root() {
     let expected = bank.poses[start + 29]
         .hip
         .lerp(bank.poses[start + 30].hip, 0.75);
-    assert!(actor.current_pose.hip.abs_diff_eq(expected, 1e-5));
+    assert!(actor.current_pose().hip().abs_diff_eq(expected, 1e-5));
 }
 
 #[test]

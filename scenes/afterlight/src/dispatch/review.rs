@@ -157,6 +157,19 @@ impl AgentBehavior for Performer {
 // the visible endpoint on the capture frame (except for the initial snap).
 fn trace(s: &AgentGraphStep<'_>) {
     let actor = &s.actor;
+    let pose = actor.current_pose();
+    // The recorder requires a complete row in motion-bank order. Never
+    // report a sparse display buffer as a complete fixed-step observation.
+    let Some(rotations) = pose
+        .full_rotations()
+        .filter(|rows| rows.len() == s.bank.bone_names.len())
+    else {
+        eprintln!(
+            "Pico review step {} lacks a complete fixed-step pose for {:?}",
+            s.id, actor.entity
+        );
+        return;
+    };
     let db = actor
         .decision
         .database
@@ -176,8 +189,8 @@ fn trace(s: &AgentGraphStep<'_>) {
             "position": s.state.position.to_array(), "velocity": s.state.velocity.to_array(),
             "grounded": s.state.grounded, "database": db, "sample": actor.current_sample,
             "layers": layers, "accepted": previous.map(|p|p.accepted.translation.to_array()),
-            "hip": actor.current_pose.hip.to_array(),
-            "rotations":actor.current_pose.rotations.iter().map(|q|q.to_array()).collect::<Vec<_>>()
+            "hip": pose.hip().to_array(),
+            "rotations": rotations.iter().map(|q| q.to_array()).collect::<Vec<_>>()
         })
     );
 }

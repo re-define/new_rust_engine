@@ -60,8 +60,8 @@ pub use motion_bank::{
 pub use traits::{
     CompactPose, ContinuingPoseBiasCurve, FootIkTrait, InertializationTrait,
     InteractionAlignTarget, MotionDecision, MotionMatchingTrait, PhysicsAnimFeedback, PoseJob,
-    SearchOutcome, SelectionReason, TraitStack, UafEvalContext, UafInstance, UpperBodyOverlayTrait,
-    bake_skin_matrices_bound, evaluate_pose_jobs,
+    PoseView, SearchOutcome, SelectionReason, TraitStack, UafEvalContext, UafInstance,
+    UpperBodyOverlayTrait, bake_skin_matrices_bound, evaluate_pose_jobs,
 };
 pub use warping::{
     ActorAlignState, MotionWarpingTrait, OffsetRootBoneConfig, OffsetRootBoneTrait, OffsetRootMode,

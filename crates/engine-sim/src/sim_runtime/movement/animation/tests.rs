@@ -221,6 +221,13 @@ const DRIVE: GraphDrive = GraphDrive::RootMotion {
     drive_facing: false,
 };
 
+fn fixed_rotations(actor: &UafInstance) -> &[Quat] {
+    actor
+        .current_pose()
+        .full_rotations()
+        .expect("fixed-step poses must be dense")
+}
+
 #[test]
 fn graph_and_mover_agree_on_every_sweep_and_notify_at_different_display_rates() {
     let bank = bank();
@@ -262,7 +269,7 @@ fn graph_and_mover_agree_on_every_sweep_and_notify_at_different_display_rates() 
             } else {
                 assert!(steps[5].1.z <= 0.8 / 60. + 1e-5);
             }
-            let trace = (steps, events, p, run.actor.current_pose.rotations.clone());
+            let trace = (steps, events, p, fixed_rotations(&run.actor).to_vec());
             assert_eq!(
                 reference.get_or_insert_with(|| trace.clone()),
                 &trace,
@@ -297,16 +304,16 @@ fn checkpoint_mid_interruption_replays_node_state_contacts_and_events_after_paus
         .map(|_| clock.advance(FrameInput::BENCHMARK))
         .collect();
     let replay = |run: &mut Run<'_>| {
-        let before = run.actor.current_pose.rotations.clone();
+        let before = fixed_rotations(&run.actor).to_vec();
         run.run(paused);
-        assert_eq!(before, run.actor.current_pose.rotations);
+        assert_eq!(before, fixed_rotations(&run.actor));
         times
             .iter()
             .map(|time| {
                 run.run(*time);
                 (
                     run.mover.state.position,
-                    run.actor.current_pose.rotations.clone(),
+                    fixed_rotations(&run.actor).to_vec(),
                     run.actor.current_sample,
                     run.actor
                         .notifies()
@@ -423,10 +430,10 @@ fn mesh_root_rot_transforms_step_graph_root_motion_dual_pose_and_atomic_checkpoi
         mover.state.position
     );
 
-    // Dual-pose alpha interpolation blends smoothly between prev_pose and current_pose
-    // inside `evaluate_pose_jobs` (`PoseWorker::run`).
-    actor.prev_pose.rotations[1] = Quat::IDENTITY;
-    actor.current_pose.rotations[1] = Quat::from_rotation_x(0.8);
+    // The live guard layer moves the arm between the last two fixed ticks.
+    // Use those actual endpoints for the half-frame display solve.
+    let previous = actor.previous_pose().rotation(1).unwrap();
+    let current = actor.current_pose().rotation(1).unwrap();
     let mid_time = clock.advance(FrameInput::interactive(1.0 / 120.0, 1.0));
     actor.begin_simulation_frame(mid_time.steps.alpha, false);
     let skel = engine_assets::SkeletonAsset {
@@ -437,10 +444,13 @@ fn mesh_root_rot_transforms_step_graph_root_motion_dual_pose_and_atomic_checkpoi
         bind_local_transforms: vec![Mat4::IDENTITY; 2],
     };
     let binding = engine_uaf::SkeletonBankBinding::build(&skel, &bank);
-    let expected_rot = actor.prev_pose.rotations[1].slerp(
-        actor.current_pose.rotations[1],
-        actor.simulation().unwrap().display_alpha(),
-    );
+    let alpha = actor.simulation().unwrap().display_alpha();
+    assert!((alpha - 0.5).abs() < 1e-5);
+    let expected_rot = previous.slerp(current, alpha);
+    let expected_axis = expected_rot * Vec3::Y;
+    for endpoint in [previous, current] {
+        assert!((endpoint * Vec3::Y).distance(expected_axis) > 1e-4);
+    }
     let mut pose_jobs = [engine_uaf::PoseJob {
         instance: &mut actor,
         skeleton: &skel,
@@ -466,8 +476,9 @@ fn mesh_root_rot_transforms_step_graph_root_motion_dual_pose_and_atomic_checkpoi
     engine_uaf::evaluate_pose_jobs(&pool, &mut pose_jobs);
     let rendered_arm_rot = Quat::from_mat4(&actor.palette[1]);
     assert!(
-        rendered_arm_rot.dot(expected_rot).abs() > 0.999,
-        "expected PoseWorker to interpolate prev_pose -> current_pose at display_alpha"
+        rendered_arm_rot.dot(expected_rot).abs() > 0.999
+            && (rendered_arm_rot * Vec3::Y).distance(expected_axis) < 1e-5,
+        "expected PoseWorker to interpolate the guard arm at display_alpha"
     );
 
     // Atomic MoverUafCheckpoint rejects mismatched entity without mutating either side.

@@ -2,6 +2,8 @@
 mod inertialization;
 mod matching;
 mod modifiers;
+mod pose_view;
+pub use pose_view::PoseView;
 pub(crate) mod presentation;
 #[cfg(test)]
 mod tests;
@@ -142,11 +144,9 @@ pub struct UafInstance {
     pub desired_clip_range: Option<std::ops::Range<usize>>,
     /// Planar speed relative to the authored gait.
     pub playback_speed: f32,
-    /// Display LOD can leave rotations outside `evaluated_channels` at identity.
-    /// Full-pose consumers must first call `ensure_full_pose` with the bound bank.
-    pub current_pose: CompactPose,
-    /// Previous evaluated pose. The pose interval can span multiple display frames.
-    pub prev_pose: CompactPose,
+    /// Local endpoints. Read only channels exposed by PoseView outside this crate.
+    pub(crate) current_pose: CompactPose,
+    pub(crate) prev_pose: CompactPose,
     pub prev_dt: f32,
     pub hermite_rot_x0: Vec<Vec3>,
     pub hermite_rot_v0: Vec<Vec3>,

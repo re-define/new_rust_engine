@@ -82,7 +82,7 @@
 
 [可选动画模块](modules/engine-sim.md)与角色同代次，展示输入在图更新前冻结，固定步输入归移动系统。跨模块依赖须服从世界图的物理阶段边界。只有 `EndTick` 发布的变量及其帧号可供外部读取，暂停不推进模块。
 
-[姿态读取](modules/engine-uaf.md)使用动作库通道下标，蒙皮和挂点使用网格关节下标。直接读取旋转只限 `evaluated_channels()` 指定的通道。请求全骨时须检查 `ensure_full_pose(bank)` 的结果，代次不兼容时等待新图求值。补算不推进时间，不重复发出通知。
+[姿态读取](modules/engine-uaf.md)使用动作库通道下标，蒙皮和挂点使用网格关节下标。`current_pose()` 和 `previous_pose()` 返回只读的 `PoseView`，缺失或越界的旋转返回 `None`。用 `request_pose(bank, channels)` 补指定通道及父链，或用 `request_full_pose(bank)` 补全。索引越界或图代次不符时整次请求失败。补算同时更新两个端点，不推进时间，不重复发出通知。
 
 ## 3. RHI、RDG、渲染特性与运行时契约
 

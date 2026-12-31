@@ -37,10 +37,20 @@ fn hidden_local_layer_skips_work_but_keeps_its_clock_notify_and_recovery_sample(
             vm.evaluate_for_plan(&stack, &ctx, &mut sparse, Some(plan));
             assert_eq!(dense.notifies(), sparse.notifies());
             assert_eq!(dense.sequence_state(0), sparse.sequence_state(0));
-            assert_eq!(dense.current_pose.hip, sparse.current_pose.hip);
+            assert_eq!(dense.current_pose.hip, sparse.current_pose().hip());
+            assert_eq!(dense.prev_pose.hip, sparse.previous_pose().hip());
+            for pose in [sparse.current_pose(), sparse.previous_pose()] {
+                assert!(pose.full_rotations().is_none());
+                assert_eq!(pose.rotation(0), Some(Quat::IDENTITY));
+                assert_eq!(pose.rotation(8), None);
+            }
             if curve {
                 let grip = g.channel::<f32>("grip").unwrap();
-                assert_eq!(grip.get(&sparse.current_pose), Some(0.5));
+                assert_eq!(sparse.current_pose().channel(grip), Some(0.5));
+                assert_eq!(
+                    sparse.previous_pose().channel(grip),
+                    grip.get(&dense.prev_pose)
+                );
             }
             let skipped = hip == 0. && !curve;
             let work = if skipped { 0 } else { plan.channels.len() };
@@ -63,8 +73,14 @@ fn hidden_local_layer_skips_work_but_keeps_its_clock_notify_and_recovery_sample(
         vm.evaluate(&stack, &ctx, &mut sparse);
         assert_eq!(sparse.notify_serial(), serial);
         assert_eq!(sparse.last_evaluation, evaluation);
-        assert_eq!(sparse.current_pose.rotations, dense.current_pose.rotations);
-        assert_eq!(sparse.prev_pose.rotations, dense.prev_pose.rotations);
+        for (view, expected) in [
+            (sparse.current_pose(), &dense.current_pose),
+            (sparse.previous_pose(), &dense.prev_pose),
+        ] {
+            assert_eq!(view.full_rotations().unwrap(), expected.rotations);
+            assert_eq!(view.rotation(8), Some(expected.rotations[8]));
+            assert_eq!(view.rotation(usize::MAX), None);
+        }
     }
 }
 

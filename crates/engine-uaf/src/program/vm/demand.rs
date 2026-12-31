@@ -9,8 +9,20 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(in crate::program) struct DeferredEndpoints {
     plan: Arc<JointPlan>,
-    previous: Vec<Task>,
-    current: Vec<Task>,
+    /// Extra reads live only for this pair of endpoints, never for a rig.
+    pub(super) expanded: Vec<usize>,
+    pub(super) previous: Vec<Task>,
+    pub(super) current: Vec<Task>,
+}
+
+impl DeferredEndpoints {
+    pub(super) fn valid(&self) -> &[usize] {
+        if self.expanded.is_empty() {
+            &self.plan.channels
+        } else {
+            &self.expanded
+        }
+    }
 }
 
 impl UafInstance {
@@ -18,8 +30,8 @@ impl UafInstance {
     pub fn evaluated_channels(&self) -> Option<&[usize]> {
         self.program
             .deferred
-            .as_ref()
-            .map(|d| d.plan.channels.as_ref())
+            .as_deref()
+            .map(DeferredEndpoints::valid)
     }
 
     pub(crate) fn pose_query_ready(&self, bank: &MotionBank) -> bool {
@@ -46,7 +58,7 @@ impl UafInstance {
 
     /// Materialize the two local poses without advancing this actor. A new
     /// graph must bind and evaluate before it can supply a full pose.
-    pub fn ensure_full_pose(&mut self, bank: &MotionBank) -> bool {
+    pub(crate) fn ensure_full_pose(&mut self, bank: &MotionBank) -> bool {
         if self.program.deferred.is_none() {
             return self
                 .graph_generation()
@@ -128,6 +140,7 @@ impl EvaluationVm {
         let endpoints = inst.program.deferred.get_or_insert_with(|| {
             Box::new(DeferredEndpoints {
                 plan: Arc::clone(plan),
+                expanded: Vec::new(),
                 current: Vec::new(),
                 previous: Vec::new(),
             })
@@ -138,6 +151,7 @@ impl EvaluationVm {
             inst.current_pose.rotations.fill(glam::Quat::IDENTITY);
         }
         endpoints.current.clear();
+        endpoints.expanded.clear();
         BoneDemand::sparse(&plan.channels)
     }
 
@@ -164,13 +178,29 @@ impl EvaluationVm {
         if d.plan.generation != bank.graph.evaluation().generation() {
             return false;
         }
-        self.recover_rotations(bank, &d.previous, &mut inst.prev_pose);
-        self.recover_rotations(bank, &d.current, &mut inst.current_pose);
+        self.recover_rotations(
+            bank,
+            &d.previous,
+            &mut inst.prev_pose,
+            BoneDemand::default(),
+        );
+        self.recover_rotations(
+            bank,
+            &d.current,
+            &mut inst.current_pose,
+            BoneDemand::default(),
+        );
         inst.program.deferred = None;
         true
     }
 
-    fn recover_rotations(&mut self, bank: &MotionBank, ops: &[Task], endpoint: &mut CompactPose) {
+    pub(super) fn recover_rotations(
+        &mut self,
+        bank: &MotionBank,
+        ops: &[Task],
+        endpoint: &mut CompactPose,
+        demand: BoneDemand<'_>,
+    ) {
         if ops.is_empty() {
             return;
         }
@@ -187,7 +217,7 @@ impl EvaluationVm {
                 &mut super::eval::PoseContext {
                     graph: bank.graph.evaluation(),
                     bank,
-                    demand: BoneDemand::default(),
+                    demand,
                     blended: &mut 0,
                 },
             );
