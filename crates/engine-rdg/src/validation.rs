@@ -68,10 +68,14 @@ impl GpuSystemGraph {
     }
 
     pub(super) fn manifest(&mut self, plan: &GpuPlan) -> Result<()> {
+        // The final graphics join alone cannot prove the order of intermediate DMA and
+        // compute batches. Check mixed offload plans even when handle auditing is disabled.
+        if self.resources.is_some() || (plan.async_count != 0 && plan.transfer_count != 0) {
+            verify_waits(&plan.batches, &plan.dependencies, plan.systems.len())?;
+        }
         let Some(frame) = &mut self.resources else {
             return Ok(());
         };
-        verify_waits(&plan.batches, &plan.dependencies, plan.systems.len())?;
         for batch in &plan.batches {
             let queue = match batch.queue {
                 RhiQueueKind::Graphics => "Graphics",

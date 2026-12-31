@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn hoisted_transfer_lifetime_covers_its_actual_wave_after_reset() {
+    let mut graph = GpuSystemGraph::new();
+    for enabled in [true, false, true] {
+        graph.reset();
+        graph.set_debug_config(RdgDebugConfig {
+            enable_transfer_queue: enabled,
+            ..Default::default()
+        });
+        let dst = graph.register_aliased_buffer(
+            BufferHandle::from_raw(1),
+            RdgAliasRegion {
+                heap_id: 1024,
+                byte_start: 0,
+                byte_end: 64,
+            },
+            "Feedback",
+        );
+        let src = graph.track_buffer(BufferHandle::from_raw(2));
+        graph.fill_buffer("Produce", src, 0);
+        graph.add_image_system("Independent", vec![], dispatch(), true);
+        graph.add_image_system("Present", vec![], dispatch(), true);
+        graph.copy_buffer_on_queue("CopyFeedback", RdgQueue::Transfer, src, dst, 64);
+        graph.mark_external_buffer_output(dst);
+
+        let (_, report) = graph.compile_in_place(0, vec![]).unwrap();
+        let interval = report.observed_lifetimes.buffer_intervals["Feedback"];
+        assert_eq!(report.transfer_passes, usize::from(enabled));
+        assert_eq!((interval.first_use, interval.last_use), (3, 3));
+        assert_eq!(interval.async_range, enabled.then_some((0, 3)));
+        assert_eq!(
+            interval.conflicts_with(TransientInterval::new(1, 1, false)),
+            enabled
+        );
+    }
+}
+
+#[test]
 fn rdg_partial_alias_does_not_forget_the_rest_of_the_heap() {
     let mut graph = GpuSystemGraph::new();
     for (id, (name, byte_start, byte_end)) in [
@@ -361,6 +398,88 @@ fn transient_interval_packing_respects_overlap_external_memory_types_and_dual_pi
     assert_eq!(res.placements[2].byte_start, res.placements[0].byte_start);
     assert_eq!(res.physical_bytes, 131_072);
     assert_eq!(res.saved_bytes(), 65_536);
+}
+
+#[test]
+fn transient_packing_matches_exhaustive_aligned_first_fit() {
+    use crate::transient::{IntervalPackSpec, pack_transient_intervals};
+    use std::cmp::Reverse;
+
+    let specs: Vec<_> = (0usize..96)
+        .map(|i| {
+            let first = (i * 7) % 29;
+            let last = first + (i * 5) % 9;
+            let mut interval = TransientInterval::new(first, last, i % 17 == 0);
+            if i % 4 == 0 {
+                interval = interval.with_async_range(first.saturating_sub(3), last + 2);
+            }
+            IntervalPackSpec {
+                size: (i * 13 % 23 + 1) as u64,
+                alignment: [1, 2, 3, 8, 16][i % 5],
+                memory_type_bits: 1 << (i % 3),
+                interval,
+            }
+        })
+        .collect();
+    let packed = pack_transient_intervals(&specs);
+    let mut order: Vec<_> = (0..specs.len()).collect();
+    order.sort_unstable_by_key(|&i| {
+        (
+            Reverse(specs[i].size),
+            specs[i].interval.effective_first(),
+            i,
+        )
+    });
+    let mut heap_sizes = [0; 3];
+    for (rank, &i) in order.iter().enumerate() {
+        let spec = specs[i];
+        let heap = i % 3;
+        let start = (0..=heap_sizes[heap] + spec.alignment)
+            .step_by(spec.alignment as usize)
+            .find(|&offset| {
+                order[..rank].iter().all(|&j| {
+                    let prior = packed.placements[j];
+                    j % 3 != heap
+                        || !spec.interval.conflicts_with(specs[j].interval)
+                        || offset + spec.size <= prior.byte_start
+                        || prior.byte_end <= offset
+                })
+            })
+            .unwrap();
+        let placement = packed.placements[i];
+        assert_eq!(placement.heap_id as usize, heap);
+        assert_eq!(
+            (placement.byte_start, placement.byte_end),
+            (start, start + spec.size)
+        );
+        heap_sizes[heap] = heap_sizes[heap].max(placement.byte_end);
+    }
+    assert_eq!(packed.heap_sizes, heap_sizes);
+    assert_eq!(packed.physical_bytes, heap_sizes.iter().sum::<u64>());
+}
+
+#[test]
+fn cache_evicts_expired_then_oldest_once_across_shared_placements() {
+    let mut cache = crate::transient::PlacedResourceCache::new(2, 10);
+    cache.release(0, "expired", 1);
+    for (value, epoch) in [("a", 5), ("b", 5), ("c", 5), ("keep", 10), ("d", 5)] {
+        cache.release(1, value, epoch);
+    }
+    cache.release(2, "e", 6);
+    cache.release(2, "recent", 12);
+    cache.release(3, "f", 7);
+
+    // Equal epochs use the first current slot. Moving the tail into that slot
+    // must preserve the old eviction order and never return a moved entry twice.
+    assert_eq!(
+        cache.collect_garbage(12),
+        ["expired", "a", "d", "b", "c", "e", "f"]
+    );
+    assert_eq!(cache.len(), 2);
+    assert!(cache.collect_garbage(12).is_empty());
+    assert_eq!(cache.acquire(&1), Some("keep"));
+    assert_eq!(cache.evict_where(|id| *id == 2), ["recent"]);
+    assert!(cache.is_empty());
 }
 
 #[test]

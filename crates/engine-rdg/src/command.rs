@@ -172,8 +172,20 @@ impl ImageStateTrack {
     }
 
     #[inline]
+    pub(crate) fn sub_range(&self) -> std::ops::Range<usize> {
+        self.subresources.start as usize..self.subresources.end as usize
+    }
+
+    /// Culling, hazard analysis and lowering must use the same registered arena offsets.
+    pub(crate) fn access_slots(&self, access: RdgImageAccess) -> impl Iterator<Item = usize> + '_ {
+        let (mb, me) = access.resolved_mip_range(self.res.mip_levels);
+        let (lb, le) = access.resolved_layer_range(self.res.array_layers);
+        (lb..le).flat_map(move |layer| self.sub_index(layer, mb)..self.sub_index(layer, me))
+    }
+
+    #[inline]
     pub(crate) fn sub_slice<'a>(&self, arena: &'a [SubresourceTrack]) -> &'a [SubresourceTrack] {
-        &arena[self.subresources.start as usize..self.subresources.end as usize]
+        &arena[self.sub_range()]
     }
 
     #[inline]
@@ -181,7 +193,7 @@ impl ImageStateTrack {
         &self,
         arena: &'a mut [SubresourceTrack],
     ) -> &'a mut [SubresourceTrack] {
-        &mut arena[self.subresources.start as usize..self.subresources.end as usize]
+        &mut arena[self.sub_range()]
     }
 
     #[inline]

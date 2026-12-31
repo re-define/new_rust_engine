@@ -12,39 +12,35 @@ RDG 把渲染系统声明的资源访问转成确定的执行批次、屏障和�
 
 ## 数据流与生命周期
 
-各节点先声明子资源、阶段和读写范围。编译器按依赖排程，计算跨队列等待、活跃区间和别名安排，随后生成设备可消费的命令与诊断。持久历史由图外拥有者跨帧保存。
-
 ### 建图与设备录制
 
-`engine-rdg` 是纯 CPU 的 GPU Pass 图编译器与瞬态显存规划器：
+[RenderSystemGraph::record_viewport](../../crates/engine-render-core/src/systems/record.rs) 依次执行特性、声明输出、调用 `GpuSystemGraph::compile_in_place`。RDG 在 CPU 上生成 `RhiFramePacket` 和 `RdgCompileReport`。渲染核心保存持久资源与每个视口的瞬态池，RHI 负责设备录制和提交。
 
-- **与 `engine-render-core` 的边界**　不感知相机、网格、材质或 Vulkan 分配器。仅接收不透明 `engine-rhi` 句柄、图像子资源范围 `(mip, layer, aspect, full_overwrite)`、Buffer 字节子区间 `(offset, size, full_overwrite)` 与交换律重叠语义（`ComputeAtomicOverlap` / `GraphicsAtomicOverlap` / `ComputeStorageOverlap`，`ImageSlotHistory` 精确追踪同槽重叠写者），经四阶段确定性编译产出纯数据 `RhiFramePacket`、`RdgCompileReport` 与瞬态 1D 装箱偏移表。
-- **线性竞技场与跨帧复用**　`GpuSystemGraph` 将所有 Pass 的图像/缓冲访问列表与图像子资源追踪展平存于图级线性竞技场 `pass_images`、`pass_buffers` 与 `image_subresources`（每 Pass 与图像仅保存 `Range<u32>` 切片），并通过 `reset()` + `compile_in_place()` 跨帧复用底层容量。
+`GpuSystemGraph` 通过 `pass_images`、`pass_buffers` 和 `image_subresources` 三个连续数组保存访问声明与图像状态。每个 Pass 或图像持有对应的 `Range<u32>`。`reset()` 清除该帧的资源、导出标记和抓图状态，保留底层容量。新一帧需重新登记句柄与初始状态。
 
-### 四阶段确定性编译流水线与数学原理
+### 四阶段编译
 
-#### 阶段 1：子资源/字节区间追踪与覆盖感知死 Pass 剔除（`src/plan.rs`）
+#### 阶段 1　剔除无用 Pass 并收集依赖
 
-- 图像按展开槽位 $s = \text{layer} \cdot N_{\text{mips}} + \text{mip}$ 追踪写者历史；Buffer 通过 `RangedBufferHistory` 维护整缓冲快路径与任意半开字节区间 $[o, o + \text{size})$ 写历史。
-- 从带副作用（`has_side_effects`）或写入外部导出资源（Swapchain、跨帧历史等）的根 Pass 执行反向 BFS：活跃消费者读取槽 $s$ 时沿写链反向激活生产者，**遇 `full_overwrite == true` 写者立即截断更早的被覆盖写者**；未标记 `live` 的死 Pass 不进入后续下降阶段。`ImageSlotHistory` 追踪同槽重叠写者并激活全部关联生产者；跨队列尾声按字节子区间刷新局部写入缓冲。
+- 编译器以外部输出为初始需求，按声明逆序扫描一次，保留 `pinned` 或写入活跃资源的 Pass。先清除纯覆盖写满足的需求，再登记该 Pass 的读和部分写。图像按层和 mip 分槽，缓冲剔除按整个缓冲追踪，局部覆盖不能截断其他字节的生产者。
+- `ImageStateTrack::access_slots` 直接使用登记时分配的子资源范围，剔除、依赖和屏障共享偏移。`ImageSlotHistory` 收集同槽的 `ComputeStorageOverlap` 写者。`RangedBufferHistory` 对整缓冲采用快速路径，局部访问按半开字节区间检查冲突，允许 `ComputeAtomicOverlap` 和 `GraphicsAtomicOverlap` 之间的可交换写并行。
 - 光追构建命令 `GpuCommand::Acceleration` 与 `reads_tlas` 查询经独立 `AccessHistory` 建立执行依赖；绑定表、几何页和 GPU 变形数据由消费 Pass 声明读取。仅 CPU 写入且本帧 GPU 只读的 KHR 顶点、索引和表面数据由渲染核心通过 `ResourceAuditFrame` 逐帧登记一次；若改为 GPU 上传或计算写入，生产者和消费者均须在图中声明访问。
 - `RdgBufferUsage` 为加速结构构建区分四种访问（均在 `ACCELERATION_STRUCTURE_BUILD` 阶段同步）：`AccelerationInput`（几何与已有结构）、`AccelerationIndirectInput`（`INDIRECT_COMMAND_READ`，命令记录与计数）、`AccelerationOutput`（`ACCELERATION_STRUCTURE_WRITE`，结果/地址/尺寸）与 `AccelerationScratch`（加速结构读写，保证连续复用同一临时区时插入读写屏障）。剔除与抓图仅将纯写用途视为无读取依赖，详见 [屏障回归测试](../../crates/engine-rdg/src/tests/barriers.rs)。
 
-#### 阶段 2：双趟多波次 3 队列调度与 3D 向量时钟证明（`src/batches.rs`、`src/validation.rs`）
+#### 阶段 2　多队列调度与等待校验
 
-1. **双趟 Graphics 锚点窗口收紧**　记主轴 `Graphics` Pass 序号为 $0, 1, \dots, G - 1$。对每个异步 Pass $u \in \{\text{AsyncCompute}, \text{Transfer}\}$：
-   $$\text{earliest}[u] = \max_{(p \to u)} \text{gfx\_anchor}(p), \qquad \text{latest}[u] = \min_{(u \to c)} \text{gfx\_anchor}(c)$$
-2. **EDF 单调多波次切分**　按 $(\text{latest}[u], \text{earliest}[u], u)$ 排序，分别为 `AsyncCompute` 与 `Transfer` 维护独立单调游标 $(\text{cur\_fork}, \text{cur\_join})$（DMA 上传不阻塞或拉长异步计算波次），仅在 `raw_join >= last.join + 2` 或上一波次含加速结构构建且 `raw_join > last.join` 时切分新波次。仅满足真重叠不变量 $\text{fork} + 1 < \text{join}$ 时派发至异步队列，否则内联回 Graphics 队列。
-3. **3D 向量时钟因果证明（`verify_waits`）**　为每个批次 $b$ 递推三维进度向量 $\mathbf{C}[b] \in \mathbb{N}^3$（对应 `[Graphics, AsyncCompute, Transfer]`）：
-   $$\mathbf{C}[b][q] = \max\!\Big(\text{prev\_on\_same\_queue}[q],\ \max_{w \in \text{waits}(b)} \mathbf{C}[w.\text{source}][q]\Big)$$
-   对任意跨队列依赖边 $(p \to c)$ 编译期断言 $\mathbf{C}[b_c][q_p] \ge \text{seq}(b_p)$，防止漏等信号量与跨队列环路死锁。
+1. 沿 DAG 正向取最晚的图形生产者，反向取最早的图形消费者。没有图形消费者的异步读回也要在最终图形批次汇合。只有 `fork + 1 < join` 才存在可重叠的图形工作，否则将该任务放回图形队列，重新计算窗口。
+2. 按 `(latest, earliest, pass_index)` 排序候选任务。计算与传输队列分别维护上一个波次，按图形分叉点和波次创建顺序提交。计算波次分叉推迟、汇合点相隔至少两个图形 Pass，或前一波包含加速结构构建且汇合点变晚时，另开计算波次。
+3. 按已排程的前驱找到另一异步队列的生产波次，合并同源等待。新任务不能合入早于其生产者的批次，也不能把已有生产者的分叉点推迟到其最早消费者之后。例如上传、计算、读回三段相依时，两段传输必须分开。独立的读回仍可合批。
+4. 启用 `ResourceAuditFrame` 或实际同时使用异步计算和传输队列时，`verify_waits` 按批次递推三维向量时钟。每个队列只继承本队列先前进度和显式等待的信号。生产者尚未提交、缺少等待或引用无效信号都会使编译失败。最终图形批次汇合只保证帧末完成，无法补救中途的错序。
 
-#### 阶段 3：组锚定生命周期与 1D 瞬态显存别名装箱（`src/transient.rs`）
+#### 阶段 3　观测寿命并规划下次瞬态分配
 
-- **组锚定逻辑刻度**　每个高层 `RenderSystem` 绑定固定 `group_ordinal`，子 Pass 刻度编码为 $\text{tick} = \text{group\_ordinal} \times 256 + \min(\text{sub\_pass}, 255)$。跨异步波次的资源拓宽生命周期以包络完整 Graphics $[\text{fork\_tick}, \text{join\_tick}]$ 窗口。`PlacedResourceCache<K, V>` 采用每键多槽位桶 `HashMap<K, Vec<(V, u64)>>`，避免共享同一物理偏移 `(extent, format, usage, heap_id, byte_start)` 的不交叠瞬态资源在 `repack()` 释放回缓存时互相覆写提前 `Drop`。
-- **最大体积优先 1D 区间装箱（`pack_transient_intervals`）**　在同一内存类型桶内按 `(size_bytes DESC, effective_first_tick ASC, index ASC)` 排序，扫描时间相交的已放置字节区间 $\{[a_k, b_k)\}$，取首个满足 $\operatorname{align\_up}(\text{cursor}, \text{align}_i) + \text{size}_i \le a_k$ 的空隙落位，并由区间分裂追踪器 `AliasOccupant` 在交接处注入 Alias Handoff 屏障。
+- **计时基准**　按 `group_ordinal × 256 + min(sub_pass, 255)` 将声明位置映射到逻辑刻度。`PassSpan` 记录首次和末次访问。对异步资源，保留与声明区间相交的保守窗口，并从实际批次收集完整的分叉到汇合区间。这也覆盖了[输出系统](../../crates/engine-render-core/src/systems/output.rs)在帧尾声明、提前提交的读回。
+- **偏移选择**　[pack_transient_intervals](../../crates/engine-rdg/src/transient/pack.rs) 按输入顺序选择首个内存类型兼容的堆，在每个堆内按体积降序、有效起点升序、原下标升序放置。已放置资源的索引按字节偏移维护，扫描时忽略寿命不相交的项目，选最低可用对齐偏移。寿命两端均包含，外部输出保留到帧末。`AliasOccupant` 在交接处生成别名屏障。
+- **退役**　[图像池](../../crates/engine-render-core/src/gpu_scene/transient_pools/images.rs)和[缓冲池](../../crates/engine-render-core/src/gpu_scene/transient_pools/buffers.rs)收到观测结果后，在后续重新绑定前重排。`PlacedResourceCache` 为同一放置键保存多个对象，按重排代次清理过期项。超限时临时建立按代次、桶遍历次序和当前槽位排序的最小堆。淘汰对象交回池所有者，按 GPU 退役时间线延迟释放。
 
-#### 阶段 4：Split-Barrier 提升、`MergeRenderPasses` 融合与尾声屏障（`src/lower/`）
+#### 阶段 4　屏障、渲染范围合并与尾声转换
 
 - **Split-Barrier 自动提升**　同批内上次写入的图像需要布局转换且生产者 $p$ 与消费者 $c$ 间距 $c - p \ge 2$ 时，按 $(p, c)$ 分配事件并合并同点对的图像转换。每批最多 32 个事件（槽满后仍可追加至已有点对，新点对退回普通屏障），每个 Pass 用两个 32 位掩码记录 Set 与 Wait，提交前由 `RhiFramePacket::prepare_submission` 校验配对与顺序。
 - **`MergeRenderPasses`**　相邻 `GraphicsSecondary` 共享渲染范围、附件视图与布局且后继 `LoadOp` 为 `Load | DontCare` 时，检查同步条件（仅图形次级命令收集读写句柄。除可消除的同布局附件屏障外，后继屏障涉及的资源只要被前缀读过或写过即禁止上提）。合并后将 Set 下沉至渲染范围末尾，遇 Wait 则结束合并并先发出待处理 Set。
@@ -72,9 +68,11 @@ RDG 把渲染系统声明的资源访问转成确定的执行批次、屏障和�
 
 ## 验证与排障
 
-在仓库根目录运行 `cargo test --locked -p engine-rdg`。
+在仓库根目录运行 `cargo test --locked -p engine-rdg`，以下 CPU 回归均应通过。
 
-排查读回错误时从生产者到消费者逐边核对写后读、跨队列等待与别名边界。相同输入应给出相同排序，互不重叠的字节范围应保留并行机会。
+- [队列测试](../../crates/engine-rdg/src/tests/async_queues.rs)检查上传、计算与读回链上的两次等待，并用固定种子的两队列和三队列 DAG 逐边核对可见性。读回异常时先查生产批次、等待源与阶段，再查图形汇合点。
+- [瞬态测试](../../crates/engine-rdg/src/tests/transient.rs)切换传输队列并复用图，检查提前执行的读回不会与并发图形任务复用同一段内存。装箱测试逐个枚举对齐位置，缓存测试核对同代顺序和每个对象只退役一次。
+- 这些测试检查编译结果与模拟资源审计。设备屏障与实际队列重叠需用[真机回归](engine-gpu-tests.md)和[队列评测](engine-harness.md)另行验证。
 
 ### 关联文档
 

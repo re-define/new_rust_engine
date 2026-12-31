@@ -7,7 +7,7 @@ mod validate;
 use super::batches::{BatchPlan, CrossQueueFencePlan, CrossQueueWaveFence, schedule_batches};
 use super::*;
 use engine_core::system_graph::{AccessHistory, Dependencies};
-use hazards::{ImageSlotHistory, RangedBufferHistory, Slots};
+use hazards::{ImageSlotHistory, RangedBufferHistory};
 use validate::validate_and_link_aliases;
 
 pub(super) struct GpuPlan {
@@ -24,17 +24,56 @@ pub(super) struct GpuPlan {
 
 struct HazardAnalysis {
     dependencies: Dependencies,
-    image_spans: Vec<Option<(usize, usize)>>,
-    buffer_spans: Vec<Option<(usize, usize)>>,
+    image_spans: Vec<PassSpan>,
+    buffer_spans: Vec<PassSpan>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PassSpan {
+    declared: Option<(usize, usize)>,
+    offload: Option<(usize, usize)>,
+}
+
+impl PassSpan {
+    fn record(&mut self, pass: usize) {
+        self.declared.get_or_insert((pass, pass)).1 = pass;
+    }
+
+    fn include_wave(&mut self, fork: usize, join: usize) {
+        let (first, last) = self.offload.get_or_insert((fork, join));
+        *first = (*first).min(fork);
+        *last = (*last).max(join);
+    }
+
+    fn interval(
+        self,
+        external: bool,
+        waves: &[CrossQueueWaveFence],
+        ordinals: &[usize],
+    ) -> Option<TransientInterval> {
+        let (first, last) = self.declared?;
+        let mut iv = TransientInterval::new(ordinals[first], ordinals[last], external);
+        if let Some((fork, join)) = self.offload {
+            iv = iv
+                .with_async_range(iv.first_use, iv.last_use)
+                .with_async_range(fork, join);
+            // Preserve the conservative envelope of all windows intersecting the declared span.
+            for wave in waves {
+                if wave.fork_pass <= last && wave.join_pass >= first {
+                    iv = iv.with_async_range(ordinals[wave.fork_pass], ordinals[wave.join_pass]);
+                }
+            }
+        }
+        Some(iv)
+    }
 }
 
 impl GpuSystemGraph {
     pub(super) fn schedule(&mut self) -> anyhow::Result<GpuPlan> {
         self.validate_accesses()?;
         let total = self.passes.len();
-        let slots = Slots::new(&self.images);
-        let (systems, culled) = self.cull_dead_passes(&slots);
-        let hazards = self.analyze_hazards(&systems, &slots)?;
+        let (systems, culled) = self.cull_dead_passes();
+        let hazards = self.analyze_hazards(&systems)?;
 
         let (batches, async_count, transfer_count, cross_queue_fences) = schedule_batches(
             &systems,
@@ -67,15 +106,16 @@ impl GpuSystemGraph {
     /// Overwrite-aware backward Dead-Pass Culling:
     /// - Partial writes keep prior producers of the subresource live.
     /// - Pure full-overwrite writes satisfy liveness and truncate dead earlier overwriters.
-    fn cull_dead_passes(&mut self, slots: &Slots) -> (Vec<GpuSystem>, Vec<GpuSystem>) {
+    fn cull_dead_passes(&mut self) -> (Vec<GpuSystem>, Vec<GpuSystem>) {
         let total = self.passes.len();
-        let count = slots.total_image_slots() + self.buffers.len();
-        let mut live = vec![false; count];
+        let image_slots = self.image_subresources.len();
+        let mut live = vec![false; image_slots + self.buffers.len()];
+        let (live_images, live_buffers) = live.split_at_mut(image_slots);
         for &image in &self.external_outputs {
-            live[slots.image(image)].fill(true);
+            live_images[self.images[image.0 as usize].sub_range()].fill(true);
         }
         for &buffer in &self.external_buffer_outputs {
-            live[slots.buffer(buffer)] = true;
+            live_buffers[buffer.0 as usize] = true;
         }
         let mut culled = Vec::new();
         let mut systems = Vec::with_capacity(total);
@@ -83,36 +123,39 @@ impl GpuSystemGraph {
             let img_acc = system.image_slice(&self.pass_images);
             let buf_acc = system.buffer_slice(&self.pass_buffers);
             let writes_live_image = img_acc.iter().any(|&a| {
-                a.usage.is_write() && slots.image_slots(&self.images, a).any(|s| live[s])
+                a.usage.is_write()
+                    && self.images[a.id.0 as usize]
+                        .access_slots(a)
+                        .any(|s| live_images[s])
             });
             let writes_live_buffer = buf_acc
                 .iter()
-                .any(|br| br.usage.is_write() && live[slots.buffer(br.id)]);
+                .any(|br| br.usage.is_write() && live_buffers[br.id.0 as usize]);
             if system.pinned || writes_live_image || writes_live_buffer {
                 // First clear subresources completely overwritten by this pass (before marking reads!).
                 for &a in img_acc {
                     if a.is_pure_overwrite() {
-                        for s in slots.image_slots(&self.images, a) {
-                            live[s] = false;
+                        for s in self.images[a.id.0 as usize].access_slots(a) {
+                            live_images[s] = false;
                         }
                     }
                 }
                 for br in buf_acc {
                     if br.is_pure_overwrite() {
-                        live[slots.buffer(br.id)] = false;
+                        live_buffers[br.id.0 as usize] = false;
                     }
                 }
                 // Then mark all reads and non-overwrite writes live for earlier producers.
                 for &a in img_acc {
                     if !a.is_pure_overwrite() {
-                        for s in slots.image_slots(&self.images, a) {
-                            live[s] = true;
+                        for s in self.images[a.id.0 as usize].access_slots(a) {
+                            live_images[s] = true;
                         }
                     }
                 }
                 for br in buf_acc {
                     if !br.is_pure_overwrite() {
-                        live[slots.buffer(br.id)] = true;
+                        live_buffers[br.id.0 as usize] = true;
                     }
                 }
                 systems.push(system);
@@ -125,13 +168,9 @@ impl GpuSystemGraph {
         (systems, culled)
     }
 
-    fn analyze_hazards(
-        &self,
-        systems: &[GpuSystem],
-        slots: &Slots,
-    ) -> anyhow::Result<HazardAnalysis> {
+    fn analyze_hazards(&self, systems: &[GpuSystem]) -> anyhow::Result<HazardAnalysis> {
         let mut dependencies = Dependencies::new(systems.len());
-        let mut image_history: Vec<ImageSlotHistory> = (0..slots.total_image_slots())
+        let mut image_history: Vec<ImageSlotHistory> = (0..self.image_subresources.len())
             .map(|_| ImageSlotHistory::default())
             .collect();
         let mut buffer_history: Vec<RangedBufferHistory> = (0..self.buffers.len())
@@ -140,8 +179,8 @@ impl GpuSystemGraph {
         let mut acceleration = AccessHistory::default();
         let mut image_users = vec![Vec::new(); self.images.len()];
         let mut buffer_users = vec![Vec::new(); self.buffers.len()];
-        let mut image_spans: Vec<Option<(usize, usize)>> = vec![None; self.images.len()];
-        let mut buffer_spans: Vec<Option<(usize, usize)>> = vec![None; self.buffers.len()];
+        let mut image_spans = vec![PassSpan::default(); self.images.len()];
+        let mut buffer_spans = vec![PassSpan::default(); self.buffers.len()];
 
         for (i, system) in systems.iter().enumerate() {
             match system.kind {
@@ -152,11 +191,11 @@ impl GpuSystemGraph {
                 _ => {}
             }
             for &a in system.image_slice(&self.pass_images) {
-                for slot in slots.image_slots(&self.images, a) {
+                let image = a.id.0 as usize;
+                for slot in self.images[image].access_slots(a) {
                     image_history[slot].access(&mut dependencies, i, a.usage);
                 }
-                let image = a.id.0 as usize;
-                record_span(&mut image_spans[image], i);
+                image_spans[image].record(i);
                 if self.images[image].alias.is_some() && image_users[image].last() != Some(&i) {
                     image_users[image].push(i);
                 }
@@ -164,7 +203,7 @@ impl GpuSystemGraph {
             for &br in system.buffer_slice(&self.pass_buffers) {
                 let buf = br.id.0 as usize;
                 buffer_history[buf].access(&mut dependencies, i, br);
-                record_span(&mut buffer_spans[buf], i);
+                buffer_spans[buf].record(i);
                 if self.buffers[buf].alias.is_some() && buffer_users[buf].last() != Some(&i) {
                     buffer_users[buf].push(i);
                 }
@@ -209,54 +248,45 @@ impl GpuSystemGraph {
         systems: &[GpuSystem],
         batches: &[BatchPlan],
         waves: &[CrossQueueWaveFence],
-        image_spans: Vec<Option<(usize, usize)>>,
-        buffer_spans: Vec<Option<(usize, usize)>>,
+        mut image_spans: Vec<PassSpan>,
+        mut buffer_spans: Vec<PassSpan>,
     ) -> ObservedPassLifetimes {
-        let mut pass_queue = vec![RhiQueueKind::Graphics; systems.len()];
-        for b in batches {
-            for &p in &b.pass_indices {
-                pass_queue[p] = b.queue;
+        let ordinals = self.compute_logical_ordinals(systems);
+        // An external readback declared after the last Graphics pass can be hoisted into
+        // a much earlier wave. Visit its actual batch once, independent of declaration order.
+        for wave in waves {
+            let fork = ordinals[wave.fork_pass];
+            let join = ordinals[wave.join_pass];
+            for &p in &batches[wave.offload_batch].pass_indices {
+                for access in systems[p].image_slice(&self.pass_images) {
+                    image_spans[access.id.0 as usize].include_wave(fork, join);
+                }
+                for access in systems[p].buffer_slice(&self.pass_buffers) {
+                    buffer_spans[access.id.0 as usize].include_wave(fork, join);
+                }
             }
         }
-        let logical_ord = self.compute_logical_ordinals(systems);
-        let to_ord = |p: usize| logical_ord.get(p).copied().unwrap_or(p);
 
         let mut observed = ObservedPassLifetimes::default();
         for (idx, span) in image_spans.into_iter().enumerate() {
-            let (Some((f, l)), Some(label)) = (span, self.images[idx].label) else {
+            let Some(label) = self.images[idx].label else {
                 continue;
             };
             let ext = self.external_outputs.contains(&RdgImageId(idx as u32));
-            let touches_offload = systems[f..=l].iter().enumerate().any(|(p, sys)| {
-                pass_queue[f + p] != RhiQueueKind::Graphics
-                    && sys
-                        .image_slice(&self.pass_images)
-                        .iter()
-                        .any(|a| a.id.0 as usize == idx)
-            });
-            observed.image_intervals.insert(
-                label,
-                observed_interval(f, l, ext, touches_offload, waves, to_ord),
-            );
+            if let Some(iv) = span.interval(ext, waves, &ordinals) {
+                observed.image_intervals.insert(label, iv);
+            }
         }
         for (idx, span) in buffer_spans.into_iter().enumerate() {
-            let (Some((f, l)), Some(label)) = (span, self.buffers[idx].label) else {
+            let Some(label) = self.buffers[idx].label else {
                 continue;
             };
             let ext = self
                 .external_buffer_outputs
                 .contains(&RdgBufferId(idx as u32));
-            let touches_offload = systems[f..=l].iter().enumerate().any(|(p, sys)| {
-                pass_queue[f + p] != RhiQueueKind::Graphics
-                    && sys
-                        .buffer_slice(&self.pass_buffers)
-                        .iter()
-                        .any(|br| br.id.0 as usize == idx)
-            });
-            observed.buffer_intervals.insert(
-                label,
-                observed_interval(f, l, ext, touches_offload, waves, to_ord),
-            );
+            if let Some(iv) = span.interval(ext, waves, &ordinals) {
+                observed.buffer_intervals.insert(label, iv);
+            }
         }
         observed
     }
@@ -284,34 +314,4 @@ impl GpuSystemGraph {
         }
         logical_ord
     }
-}
-
-#[inline]
-fn record_span(span: &mut Option<(usize, usize)>, pass: usize) {
-    *span = Some(match *span {
-        Some((first, last)) => (first.min(pass), last.max(pass)),
-        None => (pass, pass),
-    });
-}
-
-fn observed_interval(
-    f: usize,
-    l: usize,
-    external: bool,
-    touches_offload: bool,
-    waves: &[CrossQueueWaveFence],
-    to_ord: impl Fn(usize) -> usize,
-) -> TransientInterval {
-    let (of, ol) = (to_ord(f), to_ord(l));
-    let mut iv = TransientInterval::new(of, ol, external);
-    if touches_offload {
-        iv = iv.with_async_range(of, ol);
-        // Widen async_range to the enclosing Fork..Join pass ordinals for any cross-queue wave touching this resource.
-        for wave in waves {
-            if wave.fork_pass <= l && wave.join_pass >= f {
-                iv = iv.with_async_range(to_ord(wave.fork_pass), to_ord(wave.join_pass));
-            }
-        }
-    }
-    iv
 }

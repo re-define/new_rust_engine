@@ -1,4 +1,4 @@
-//! Multi-queue RDG scheduler: true O(|V|) two-pass monotonic multi-wave Fork/Join across
+//! Multi-queue RDG scheduler: two-pass EDF windows and monotonic multi-wave Fork/Join across
 //! Graphics, AsyncCompute (with optional Compute RayQuery), and dedicated Transfer queues,
 //! plus per-subresource/per-usage cross-queue epilogue transition planning.
 use super::*;
@@ -56,6 +56,7 @@ impl BatchPlan {
 pub(super) struct CrossQueueWaveFence {
     pub fork_pass: usize,
     pub join_pass: usize,
+    pub offload_batch: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +83,11 @@ struct OffloadWave {
     /// Graphics ordinal `g_join` that must wait for this wave (`fork + 1 < join` guarantees overlap!).
     join: usize,
     members: Vec<usize>,
+    has_acceleration: bool,
+    /// Direct producer waves on the other offload queue, in creation order after deduplication.
+    wait_waves: Vec<usize>,
+    /// Earliest dependent wave on the other queue. Its fork bounds any later merge into this wave.
+    first_consumer: Option<usize>,
 }
 
 fn compute_edf_windows(
@@ -129,13 +135,59 @@ fn compute_edf_windows(
     candidates.sort_unstable_by_key(|&i| (latest[i], earliest[i], i));
 }
 
-/// Two-pass monotonic multi-wave Fork/Join placement (UE 5.10 `AsyncComputeFences` algorithm):
-///
-/// 1. Forward pass computes `fork[i]` (latest graphics producer) for every offloaded pass.
-/// 2. Backward pass computes `join[i]` (earliest graphics consumer) for every offloaded pass.
-/// 3. Waves maintain **monotonic fork** (`fork[k] >= fork[k-1]`) and **monotonic join**
-///    (`join[k] >= join[k-1]`), allowing Wave `k` to **Fork BEFORE Wave `k-1` Joins** for true
-///    overlapping multi-wave execution without cyclic queue deadlocks!
+/// A wave is submitted in (fork, creation index) order. EDF guarantees nondecreasing
+/// join ordinals even across queues, including external outputs clamped to the last join.
+fn select_wave(
+    waves: &mut Vec<OffloadWave>,
+    last: &mut Option<usize>,
+    queue: RhiQueueKind,
+    mut fork: usize,
+    join: usize,
+    last_producer: Option<usize>,
+) -> usize {
+    if let Some(producer) = last_producer {
+        // The opposite queue also has monotonic forks, so its last producer bounds all others.
+        fork = fork.max(waves[producer].fork);
+    }
+    if let Some(index) = *last {
+        let previous = &waves[index];
+        debug_assert!(previous.join <= join);
+        let split_compute = queue == RhiQueueKind::AsyncCompute
+            && (fork > previous.fork
+                || join >= previous.join + 2
+                || (join > previous.join && previous.has_acceleration));
+        fork = fork.max(previous.fork);
+        // Never fold a consumer into a wave created before its producer (T -> C -> T),
+        // or delay a producer past an already scheduled consumer on the other queue.
+        if !split_compute
+            && fork + 1 < previous.join
+            && last_producer.is_none_or(|source| source < index)
+            && previous
+                .first_consumer
+                .is_none_or(|target| fork <= waves[target].fork)
+        {
+            waves[index].fork = fork;
+            return index;
+        }
+    }
+    // Every contributing fork belongs to a valid window with join <= this deadline.
+    debug_assert!(fork + 1 < join);
+    let index = waves.len();
+    *last = Some(index);
+    waves.push(OffloadWave {
+        queue,
+        fork,
+        join,
+        members: Vec::new(),
+        has_acceleration: false,
+        wait_waves: Vec::new(),
+        first_consumer: None,
+    });
+    index
+}
+
+/// Keep independent monotonic fork cursors. Inlining changes Graphics ordinals, so
+/// recompute both windows and wave membership whenever any candidate falls back.
 fn place_multi_wave(
     mut offload_queue: Vec<Option<RhiQueueKind>>,
     systems: &[GpuSystem],
@@ -146,6 +198,8 @@ fn place_multi_wave(
     let mut earliest = vec![0usize; n];
     let mut latest = vec![n; n];
     let mut candidates = Vec::new();
+    let mut owner: Vec<Option<usize>> = vec![None; n];
+    let mut producers = Vec::new();
 
     loop {
         compute_edf_windows(
@@ -159,84 +213,53 @@ fn place_multi_wave(
 
         let mut waves: Vec<OffloadWave> = Vec::new();
         let mut changed = false;
-        // Track monotonic (fork, join) independently per offload queue (`AsyncCompute` vs `Transfer`)
-        // so an early Transfer readback joining at frame-end never blocks mid-frame AsyncCompute waves!
-        let mut async_cur = (0usize, 0usize);
-        let mut xfer_cur = (0usize, 0usize);
+        let mut async_last = None;
+        let mut transfer_last = None;
+        owner.fill(None);
         let final_gfx = graphics.len().saturating_sub(1);
 
         for &i in &candidates {
             let q = offload_queue[i].unwrap();
-            let raw_fork = earliest[i];
-            let mut raw_join = latest[i];
-            // External-output-only offloaded passes (e.g. `RdgQueue::Transfer` mid-frame GPU->host
-            // feedback readbacks with no downstream Graphics consumer) join at the final Graphics
-            // batch so the frame's completion timeline guarantees readback visibility before retire.
-            if raw_join == n && graphics.len() >= 2 {
-                raw_join = final_gfx;
-            }
-            if raw_join >= graphics.len() || raw_fork + 1 >= raw_join {
+            // Even external-only readbacks must join before the frame completion signal.
+            let join = latest[i].min(final_gfx);
+            if earliest[i] + 1 >= join {
                 // No overlapping graphics work between producer and consumer -> keep on Graphics.
                 offload_queue[i] = None;
                 changed = true;
                 continue;
             }
-            let (cur_fork, cur_join) = match q {
-                RhiQueueKind::Transfer => &mut xfer_cur,
-                _ => &mut async_cur,
+            let last = match q {
+                RhiQueueKind::Transfer => &mut transfer_last,
+                _ => &mut async_last,
             };
-            // Find the previous two waves on the SAME queue for merge/monotonicity checks.
-            let last_same_idx = waves.iter().rposition(|w| w.queue == q);
-            let prev_same_join = last_same_idx
-                .and_then(|idx| waves[..idx].iter().rposition(|w| w.queue == q))
-                .map_or(0, |idx| waves[idx].join);
-
-            if let Some(last_idx) = last_same_idx {
-                let last = &mut waves[last_idx];
-                let merged_fork = last.fork.max(raw_fork);
-                let merged_join = last.join.min(raw_join);
-                // Start a fresh AsyncCompute wave when:
-                // 1) `raw_fork > last.fork` (do not delay an earlier wave's fork past graphics work), OR
-                // 2) `raw_join > last.join` AND either `last` contains an `Acceleration` build (TLAS/BLAS)
-                //    or `raw_join >= last.join + 2` (unblocks an earlier Graphics consumer separated by
-                //    multiple Graphics passes without fragmenting adjacent 1-pass gaps into extra submits).
-                // Keep Transfer readbacks coalesced into one batch.
-                let last_has_accel = last
-                    .members
+            producers.extend(
+                deps.predecessors(i)
                     .iter()
-                    .any(|&m| matches!(systems[m].kind, GpuCommand::Acceleration(_)));
-                let can_split = q == RhiQueueKind::AsyncCompute
-                    && (raw_fork > last.fork
-                        || raw_join >= last.join + 2
-                        || (raw_join > last.join && last_has_accel))
-                    && raw_fork.max(*cur_fork) + 1 < raw_join
-                    && raw_join >= *cur_join;
-                if !can_split && merged_fork + 1 < merged_join && merged_join >= prev_same_join {
-                    last.fork = merged_fork;
-                    last.join = merged_join;
-                    last.members.push(i);
-                    *cur_fork = (*cur_fork).max(last.fork);
-                    *cur_join = (*cur_join).max(last.join);
-                    continue;
-                }
+                    .filter_map(|&p| owner[p])
+                    .filter(|&source| waves[source].queue != q),
+            );
+            let wi = select_wave(
+                &mut waves,
+                last,
+                q,
+                earliest[i],
+                join,
+                producers.iter().copied().max(),
+            );
+            owner[i] = Some(wi);
+            for &source in &producers {
+                waves[source].first_consumer.get_or_insert(wi);
             }
-            // Start a new overlapping wave on queue `q`.
-            let mono_fork = raw_fork.max(*cur_fork);
-            if mono_fork + 1 < raw_join && raw_join >= *cur_join {
-                *cur_fork = mono_fork;
-                *cur_join = raw_join;
-                waves.push(OffloadWave {
-                    queue: q,
-                    fork: mono_fork,
-                    join: raw_join,
-                    members: vec![i],
-                });
-            } else {
-                offload_queue[i] = None;
-                changed = true;
-            }
+            let wave = &mut waves[wi];
+            wave.members.push(i);
+            wave.has_acceleration |= matches!(systems[i].kind, GpuCommand::Acceleration(_));
+            wave.wait_waves.append(&mut producers);
         }
         if !changed {
+            for wave in &mut waves {
+                wave.wait_waves.sort_unstable();
+                wave.wait_waves.dedup();
+            }
             return (graphics, waves);
         }
     }
@@ -283,14 +306,7 @@ pub(super) fn schedule_batches(
     if initial.iter().any(Option::is_some) {
         let (graphics, waves) = place_multi_wave(initial, systems, deps);
         if !waves.is_empty() {
-            return materialize_batches(
-                systems,
-                pass_images,
-                pass_buffers,
-                deps,
-                &graphics,
-                &waves,
-            );
+            return materialize_batches(systems, pass_images, pass_buffers, &graphics, waves);
         }
     }
     (
@@ -308,9 +324,8 @@ fn materialize_batches(
     systems: &[GpuSystem],
     pass_images: &[RdgImageAccess],
     pass_buffers: &[RdgBufferRange],
-    deps: &Dependencies,
     graphics: &[usize],
-    waves: &[OffloadWave],
+    mut waves: Vec<OffloadWave>,
 ) -> (Vec<BatchPlan>, usize, usize, CrossQueueFencePlan) {
     use RhiQueueKind::{AsyncCompute, Graphics, Transfer};
 
@@ -320,7 +335,7 @@ fn materialize_batches(
     let mut split_points: Vec<usize> = Vec::with_capacity(waves.len() * 2 + 2);
     split_points.push(0);
     split_points.push(graphics.len());
-    for w in waves {
+    for w in &waves {
         split_points.push(w.fork + 1);
         split_points.push(w.join);
     }
@@ -355,22 +370,15 @@ fn materialize_batches(
             }
         }
 
-        // Check if any waves fork right after `seg_end - 1`.
-        let forking_waves: Vec<usize> = waves
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| w.fork + 1 == seg_end)
-            .map(|(wi, _)| wi)
-            .collect();
-        if !forking_waves.is_empty() {
-            gfx.needs_signal = true;
-        }
-
         batches.push(gfx);
 
         // Emit each forking offload wave immediately after its producer Graphics batch.
-        for wi in forking_waves {
-            let w = &waves[wi];
+        for (wi, w) in waves
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, w)| w.fork + 1 == seg_end)
+        {
+            batches[gfx_batch_idx].needs_signal = true;
             let off_idx = batches.len();
             wave_batch_idx[wi] = Some(off_idx);
             match w.queue {
@@ -378,7 +386,7 @@ fn materialize_batches(
                 Transfer => transfer_count += w.members.len(),
                 Graphics => {}
             }
-            let mut off = BatchPlan::new(w.queue, w.members.clone());
+            let mut off = BatchPlan::new(w.queue, std::mem::take(&mut w.members));
             off.needs_signal = true;
 
             // Compute exact per-subresource/usage cross-queue epilogue transitions & wait stages.
@@ -395,20 +403,10 @@ fn materialize_batches(
             let wait_stage = offload_wait_stage(w.queue, &off.pass_indices, systems);
             off.wait_batches.push((gfx_batch_idx, wait_stage));
 
-            // If this offload wave also depends on an earlier wave on a DIFFERENT offloaded queue,
-            // add explicit wait edge so 3-queue vector-clock happens-before is exact.
-            for (prev_wi, prev_w) in waves[..wi].iter().enumerate() {
-                if prev_w.queue == w.queue {
-                    continue;
-                }
-                let has_dep = w.members.iter().any(|&m| {
-                    deps.predecessors(m)
-                        .iter()
-                        .any(|p| prev_w.members.contains(p))
-                });
-                if has_dep && let Some(prev_off_idx) = wave_batch_idx[prev_wi] {
-                    off.wait_batches.push((prev_off_idx, wait_stage));
-                }
+            for &source in &w.wait_waves {
+                let producer =
+                    wave_batch_idx[source].expect("cross-queue producers precede their consumers");
+                off.wait_batches.push((producer, wait_stage));
             }
 
             batches.push(off);
@@ -418,9 +416,11 @@ fn materialize_batches(
     let fence_plan = CrossQueueFencePlan {
         waves: waves
             .iter()
-            .map(|w| CrossQueueWaveFence {
+            .zip(wave_batch_idx)
+            .map(|(w, batch)| CrossQueueWaveFence {
                 fork_pass: graphics[w.fork],
                 join_pass: graphics[w.join],
+                offload_batch: batch.expect("each wave has a graphics fork"),
             })
             .collect(),
     };

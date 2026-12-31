@@ -1,6 +1,7 @@
 //! Multi-slot Placed Resource cache with configurable epoch GC latency and hit/miss telemetry.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::hash::Hash;
 
 /// UE `TRHITransientResourceCache`-style Placed Resource hash cache with configurable
@@ -83,31 +84,38 @@ impl<K: Eq + Hash, V> PlacedResourceCache<K, V> {
             }
             !bucket.is_empty()
         });
-        while self.count > self.max_entries {
-            let Some(min_epoch) = self
-                .entries
-                .values()
-                .flat_map(|b| b.iter().map(|(_, e)| *e))
-                .min()
-            else {
-                break;
-            };
-            let mut removed_one = false;
-            self.entries.retain(|_, bucket| {
-                if !removed_one && let Some(pos) = bucket.iter().position(|(_, e)| *e == min_epoch)
-                {
-                    let (v, _) = bucket.swap_remove(pos);
-                    evicted.push(v);
-                    self.count -= 1;
-                    removed_one = true;
-                }
-                !bucket.is_empty()
-            });
-            if !removed_one {
-                break;
-            }
+        if self.count > self.max_entries {
+            self.evict_excess(&mut evicted);
         }
         evicted
+    }
+
+    /// Build the eviction index only on overflow. Bucket order and current slot break
+    /// epoch ties exactly as a repeated first-match scan would.
+    fn evict_excess(&mut self, evicted: &mut Vec<V>) {
+        let mut buckets: Vec<_> = self.entries.values_mut().collect();
+        let mut candidates = Vec::with_capacity(self.count);
+        for (index, bucket) in buckets.iter().enumerate() {
+            for (slot, &(_, epoch)) in bucket.iter().enumerate() {
+                candidates.push(Reverse((epoch, index, slot)));
+            }
+        }
+        let mut oldest = BinaryHeap::from(candidates);
+        while self.count > self.max_entries {
+            let Reverse((_, index, slot)) = oldest.pop().expect("every cache entry is indexed");
+            let bucket = &mut buckets[index];
+            // A moved tail leaves a stale index beyond the new length. Buckets only shrink.
+            if slot >= bucket.len() {
+                continue;
+            }
+            let (value, _) = bucket.swap_remove(slot);
+            evicted.push(value);
+            self.count -= 1;
+            if let Some((_, epoch)) = bucket.get(slot) {
+                oldest.push(Reverse((*epoch, index, slot)));
+            }
+        }
+        self.entries.retain(|_, bucket| !bucket.is_empty());
     }
 
     /// Immediately evict all cached entries matching `pred` (e.g. when a physical heap is replaced)

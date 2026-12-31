@@ -46,8 +46,8 @@ impl PackResult {
 
 /// Greedy descending-size first-fit 1D lifetime-interval bin-packer.
 ///
-/// Automatically partitions resources into the minimum number of compatible
-/// `memory_type_bits` heaps, then packs every resource at the lowest aligned byte offset
+/// Assigns resources to the first compatible `memory_type_bits` heap, then packs
+/// every resource at the lowest aligned byte offset
 /// disjoint from all lifetime-conflicting neighbors in its heap.
 pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
     struct Bucket {
@@ -83,7 +83,7 @@ pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
     let mut heap_sizes = Vec::with_capacity(buckets.len());
     let mut unaliased_bytes = 0u64;
     let mut physical_bytes = 0u64;
-    let mut conflicts: Vec<(u64, u64)> = Vec::new();
+    let mut by_offset: Vec<usize> = Vec::new();
 
     for (heap_idx, bucket) in buckets.iter_mut().enumerate() {
         bucket.indices.sort_unstable_by(|&a, &b| {
@@ -99,8 +99,8 @@ pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
                 .then(a.cmp(&b))
         });
 
-        let mut placed: Vec<(u64, u64, TransientInterval)> =
-            Vec::with_capacity(bucket.indices.len());
+        by_offset.clear();
+        by_offset.reserve(bucket.indices.len());
         let mut heap_end = 0u64;
 
         for &idx in &bucket.indices {
@@ -109,29 +109,22 @@ pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
             let size = spec.size.max(1);
             unaliased_bytes += size;
 
-            conflicts.clear();
-            conflicts.extend(
-                placed
-                    .iter()
-                    .filter(|(_, _, iv)| iv.conflicts_with(spec.interval))
-                    .map(|&(s, e, _)| (s, e)),
-            );
-            conflicts.sort_unstable_by_key(|&(s, _)| s);
-
-            let mut candidate = 0u64;
-            for &(c_start, c_end) in &conflicts {
-                let start = candidate.next_multiple_of(align);
-                let end = start + size;
-                if end <= c_start {
+            // Every subset of this index is already in first-fit order. Skip disjoint
+            // lifetimes without gathering and sorting a new conflict list per placement.
+            let mut start = 0u64;
+            for &other in &by_offset {
+                let existing = placements[other];
+                if start + size <= existing.byte_start {
                     break;
                 }
-                if start < c_end {
-                    candidate = candidate.max(c_end);
+                if start < existing.byte_end && specs[other].interval.conflicts_with(spec.interval)
+                {
+                    start = existing.byte_end.next_multiple_of(align);
                 }
             }
-            let start = candidate.next_multiple_of(align);
             let end = start + size;
-            placed.push((start, end, spec.interval));
+            let pos = by_offset.partition_point(|&other| placements[other].byte_start <= start);
+            by_offset.insert(pos, idx);
             heap_end = heap_end.max(end);
             placements[idx] = PackedPlacement {
                 heap_id: heap_idx as u32,

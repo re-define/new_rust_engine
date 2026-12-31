@@ -1,62 +1,7 @@
-//! Flat subresource slot indexing and per-resource hazard histories (image subresource
-//! slots with `ComputeStorageOverlap` waves, and byte-range buffer hazard tracking with
-//! commutative atomic overlap).
+//! Per-resource hazard histories for image subresources and byte ranges.
 
-use crate::{ImageStateTrack, RdgBufferId, RdgBufferRange, RdgImageAccess, RdgImageId, RdgUsage};
+use crate::{RdgBufferRange, RdgUsage};
 use engine_core::system_graph::{AccessHistory, Dependencies};
-
-pub(super) struct Slots {
-    /// Prefix sum of `array_layers * mip_levels` per image.
-    image_offsets: Vec<usize>,
-    image_mips: Vec<usize>,
-}
-
-impl Slots {
-    pub(super) fn new(images: &[ImageStateTrack]) -> Self {
-        let mut image_offsets = Vec::with_capacity(images.len() + 1);
-        let mut image_mips = Vec::with_capacity(images.len());
-        image_offsets.push(0);
-        for image in images {
-            let mips = image.mip_count();
-            let layers = image.layer_count();
-            image_mips.push(mips);
-            image_offsets.push(image_offsets.last().unwrap() + mips * layers);
-        }
-        Self {
-            image_offsets,
-            image_mips,
-        }
-    }
-
-    pub(super) fn total_image_slots(&self) -> usize {
-        *self.image_offsets.last().unwrap()
-    }
-
-    pub(super) fn image(&self, id: RdgImageId) -> std::ops::Range<usize> {
-        let i = id.0 as usize;
-        self.image_offsets[i]..self.image_offsets[i + 1]
-    }
-
-    pub(super) fn image_slots(
-        &self,
-        images: &[ImageStateTrack],
-        a: RdgImageAccess,
-    ) -> impl Iterator<Item = usize> + use<> {
-        let i = a.id.0 as usize;
-        let base = self.image_offsets[i];
-        let stride = self.image_mips[i];
-        let (mb, me) = a.resolved_mip_range(stride as u32);
-        let (lb, le) = a.resolved_layer_range(images[i].layer_count() as u32);
-        (lb..le).flat_map(move |layer| {
-            let row = base + (layer as usize) * stride;
-            (mb..me).map(move |mip| row + mip as usize)
-        })
-    }
-
-    pub(super) fn buffer(&self, id: RdgBufferId) -> usize {
-        self.total_image_slots() + id.0 as usize
-    }
-}
 
 /// Subresource image hazard tracker supporting disjoint-pixel `ComputeStorageOverlap` waves
 /// (e.g., 7 material shading bins writing disjoint pixels of `GBuf`) without false WAW edges,

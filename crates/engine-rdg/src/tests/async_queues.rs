@@ -111,7 +111,68 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
 }
 
 #[test]
+fn three_queue_chain_preserves_intermediate_waits() {
+    use engine_rhi::mock::MockResourceAudit;
+    let mut graph = GpuSystemGraph::new();
+    graph.validate_resources(Some(Box::new(MockResourceAudit::strict())));
+    let [src, input, output, dst] =
+        [1, 2, 3, 4].map(|id| graph.track_buffer(BufferHandle::from_raw(id)));
+    graph.fill_buffer("Prepare", src, 0);
+    graph.copy_buffer_on_queue("Upload", RdgQueue::Transfer, src, input, 64);
+    graph.add_system(
+        "Filter",
+        RdgQueue::AsyncCompute,
+        vec![],
+        vec![
+            (input, RdgBufferUsage::ComputeStorageRead),
+            (output, RdgBufferUsage::ComputeStorageWrite),
+        ],
+        dispatch(),
+        false,
+    );
+    graph.copy_buffer_on_queue("Readback", RdgQueue::Transfer, output, dst, 64);
+    graph.add_image_system("Independent", vec![], dispatch(), true);
+    graph.add_system(
+        "Consume",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(dst, RdgBufferUsage::ComputeStorageRead)],
+        dispatch(),
+        true,
+    );
+    let (packet, report) = graph.compile(0, vec![]).unwrap();
+    assert_eq!(
+        (report.transfer_passes, report.async_compute_passes),
+        (2, 1)
+    );
+    let offloads: Vec<_> = packet
+        .batches
+        .iter()
+        .enumerate()
+        .filter(|(_, batch)| batch.queue != RhiQueueKind::Graphics)
+        .collect();
+    assert_eq!(offloads.len(), 3);
+    for pair in offloads.windows(2) {
+        let (source, _) = pair[0];
+        let (_, consumer) = pair[1];
+        assert!(
+            consumer
+                .wait_batches
+                .iter()
+                .any(|&(index, _)| index == source)
+        );
+    }
+}
+
+#[test]
 fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves() {
+    // Preserve the original two-queue corpus, then exercise the same DAGs with DMA.
+    for allow_transfer in [false, true] {
+        check_random_schedules(allow_transfer);
+    }
+}
+
+fn check_random_schedules(allow_transfer: bool) {
     use engine_core::system_graph::Dependencies;
     let mut seed = 101u64;
     let mut next = || {
@@ -119,22 +180,32 @@ fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves()
         (seed >> 32) as usize
     };
     let mut multi = 0;
+    let mut cross_offload_waits = 0;
     for _ in 0..3000 {
         let n = 2 + next() % 40;
         let mut deps = Dependencies::new(n);
         let mut systems = Vec::with_capacity(n);
         for i in 0..n {
-            let queue = if next() % 3 == 0 {
-                RdgQueue::AsyncCompute
-            } else {
-                RdgQueue::Graphics
+            let queue = match next() % 3 {
+                0 => RdgQueue::AsyncCompute,
+                1 if allow_transfer => RdgQueue::Transfer,
+                _ => RdgQueue::Graphics,
             };
             systems.push(GpuSystem {
                 name: "Test",
                 group: "",
                 image_accesses: 0..0,
                 buffer_accesses: 0..0,
-                kind: dispatch(),
+                kind: if queue == RdgQueue::Transfer {
+                    GpuCommand::FillBuffer {
+                        buffer: RdgBufferId(0),
+                        offset: 0,
+                        size: 4,
+                        value: 0,
+                    }
+                } else {
+                    dispatch()
+                },
                 queue,
                 pinned: true,
             });
@@ -144,7 +215,7 @@ fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves()
                 }
             }
         }
-        let (batches, count, _xfer, fence_plan) = batches::schedule_batches(
+        let (batches, count, xfer, fence_plan) = batches::schedule_batches(
             &systems,
             &[],
             &[],
@@ -158,22 +229,39 @@ fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves()
         assert_eq!(fence_plan.fork_count(), fence_plan.join_count());
         multi += usize::from(batches.len() > 4);
         let mut completed = vec![0u64; batches.len()];
-        let mut queues = [0u64; 2];
+        let mut queues = [0u64; 3];
         let mut seen = vec![0; n];
-        let mut on_compute = 0;
+        let mut executed = [0usize; 3];
         for (index, batch) in batches.iter().enumerate() {
             assert!(!batch.pass_indices.is_empty());
-            let is_compute = batch.queue == RhiQueueKind::AsyncCompute;
-            let done = &mut queues[usize::from(is_compute)];
+            let (slot, queue) = match batch.queue {
+                RhiQueueKind::Graphics => (0, RdgQueue::Graphics),
+                RhiQueueKind::AsyncCompute => (1, RdgQueue::AsyncCompute),
+                RhiQueueKind::Transfer => (2, RdgQueue::Transfer),
+            };
+            let done = &mut queues[slot];
             for &(wait, stages) in &batch.wait_batches {
                 assert!(wait < index && batches[wait].needs_signal && !stages.is_empty());
+                let source = &batches[wait];
+                if slot != 0 && source.queue != RhiQueueKind::Graphics {
+                    assert_ne!(source.queue, batch.queue);
+                    assert!(
+                        batch.pass_indices.iter().any(|&pass| {
+                            deps.predecessors(pass)
+                                .iter()
+                                .any(|p| source.pass_indices.contains(p))
+                        }),
+                        "independent offload waves must not wait on each other"
+                    );
+                    cross_offload_waits += 1;
+                }
                 *done |= completed[wait];
             }
             for &i in &batch.pass_indices {
                 seen[i] += 1;
-                if is_compute {
-                    assert_eq!(systems[i].queue, RdgQueue::AsyncCompute);
-                    on_compute += 1;
+                executed[slot] += 1;
+                if slot != 0 {
+                    assert_eq!(systems[i].queue, queue);
                 }
                 for &prev in deps.predecessors(i) {
                     assert_ne!(*done & (1 << prev), 0, "missing edge {prev} -> {i}");
@@ -182,11 +270,12 @@ fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves()
             }
             completed[index] = *done;
         }
-        assert_eq!(on_compute, count);
+        assert_eq!((executed[1], executed[2]), (count, xfer));
         assert!(seen.iter().all(|&v| v == 1));
         assert_eq!(queues[0], (1u64 << n) - 1);
     }
     assert!(multi > 100, "expected multiple waves to be exercised");
+    assert_eq!(cross_offload_waits > 0, allow_transfer);
 }
 
 #[test]
