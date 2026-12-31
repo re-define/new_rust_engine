@@ -28,6 +28,7 @@ pub(in crate::ray_scene) struct StaticSyncInput<'a> {
     pub wind_base: Option<u32>,
     pub materials: &'a dyn Fn(MaterialKey) -> RayMaterial,
     pub surface_edits: u32,
+    pub surface_pool_edits: u32,
     pub prep_epoch: u64,
 }
 
@@ -226,12 +227,16 @@ impl PersistentRayPool {
             wind_base,
             materials,
             surface_edits,
+            surface_pool_edits,
             prep_epoch,
         } = input;
         cache.ensure_sized();
         self.sync_epoch = self.sync_epoch.wrapping_add(1).max(1);
         let epoch = self.sync_epoch;
         let force = self.force_full_static_rebuild || self.last_surface_edits != surface_edits;
+        // A full pool can recycle a previously resident slot before this frame
+        // touches its page. Recheck the actual binding, not the entire TLAS.
+        let recheck = self.last_surface_pool_edits != surface_pool_edits;
         let mut pending = std::mem::take(&mut self.pending_pages);
         let mut rows = 0usize;
         // Count only pages that will have a BLAS. Do not mutate ownership, wind restores,
@@ -244,6 +249,9 @@ impl PersistentRayPool {
                 let existing = self.get_slot(page.id);
                 if let Some(res) = self.residents.get_mut(existing as usize)
                     && Arc::ptr_eq(&res.page, page)
+                    && (!recheck
+                        || res.material
+                            == cache.lookup_material(prep_epoch, page.material, materials))
                 {
                     res.seen_epoch = epoch;
                     rows += page.rows.len();
@@ -267,6 +275,7 @@ impl PersistentRayPool {
 
         self.force_full_static_rebuild = false;
         self.last_surface_edits = surface_edits;
+        self.last_surface_pool_edits = surface_pool_edits;
         if force {
             self.ptlas_initialized = false;
             self.wind_hidden_static.clear();

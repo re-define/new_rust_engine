@@ -94,6 +94,7 @@ fn fast_geo_id_reuse_removes_stale_blas_until_replacement_is_ready() -> Result<(
                 wind_base: base,
                 materials: &|_| RayMaterial::default(),
                 surface_edits: 0,
+                surface_pool_edits: 0,
                 prep_epoch: epoch,
             },
             &mut cache,
@@ -172,6 +173,7 @@ fn dag_retirement_rebinds_an_unchanged_page_even_when_the_mesh_remains_active() 
                 wind_base: None,
                 materials: &|_| RayMaterial::default(),
                 surface_edits: 0,
+                surface_pool_edits: 0,
                 prep_epoch: epoch,
             },
             &mut scene.static_emit_cache,
@@ -208,6 +210,61 @@ fn dag_retirement_rebinds_an_unchanged_page_even_when_the_mesh_remains_active() 
     assert!(sync(&mut scene, 3)?);
     assert_eq!(scene.persistent.patches[0].inst.blas, 0xc0);
     assert!(!sync(&mut scene, 4)?);
+    Ok(())
+}
+
+#[test]
+fn recycled_material_rebinds_only_the_affected_static_ray_page() -> Result<()> {
+    let mut pool = PersistentRayPool::default();
+    let mut cache = StaticEmitCache::default();
+    let mesh = AssetId(11);
+    let bottom = HashMap::from([(
+        mesh,
+        Blas {
+            address: 10,
+            data: 20,
+        },
+    )]);
+    let page = |id| wind_page(id, mesh, DVec3::ZERO, GeometryMode::Auto, &[0.]);
+    let mut other = page(0);
+    Arc::get_mut(&mut other).unwrap().material = AssetId(8);
+    let frame = StaticFrame {
+        pages: vec![other],
+        fast_geo_pages: vec![page(FAST_GEO_PAGE_BIT)],
+        ..Default::default()
+    };
+    // Same pages and asset versions throughout. An unrelated eviction changes
+    // the pool first, then material 7 is reallocated while its page is resident.
+    for (epoch, slot, expected_writes) in [(1, 5, 2), (2, 5, 0), (3, 9, 1), (4, 9, 0)] {
+        pool.begin_frame(DVec3::ZERO);
+        let (changed, _) = pool.sync_static_pages(
+            StaticSyncInput {
+                blocks: &frame,
+                bottom: &bottom,
+                wind_map: &HashMap::new(),
+                wind_base: None,
+                materials: &|key| RayMaterial {
+                    slot: if key.base == AssetId(7) { slot } else { 3 },
+                    ..Default::default()
+                },
+                surface_edits: 0,
+                surface_pool_edits: epoch.min(3) as u32,
+                prep_epoch: epoch,
+            },
+            &mut cache,
+        )?;
+        assert_eq!(pool.patches.len(), expected_writes);
+        assert_eq!(changed, expected_writes != 0);
+        assert!(pool.clear_slots.is_empty());
+        if epoch == 3 {
+            assert_eq!(pool.patches[0].bind.material, slot);
+            assert_eq!(pool.patches[0].inst.blas, 10);
+        }
+        if epoch == 1 {
+            pool.ptlas_initialized = true;
+        }
+        assert!(pool.ptlas_initialized);
+    }
     Ok(())
 }
 
@@ -270,6 +327,7 @@ fn shared_wind_pose_only_patches_near_cluster_rows_and_restores_departures() -> 
                 wind_base: base,
                 materials: &|_| RayMaterial::default(),
                 surface_edits: 0,
+                surface_pool_edits: 0,
                 prep_epoch: epoch,
             },
             &mut cache,
@@ -410,6 +468,7 @@ fn dense_static_cut_reuses_fragmented_slots_and_rejects_overflow_before_mutation
                 wind_base: None,
                 materials: &|_| RayMaterial::default(),
                 surface_edits: 0,
+                surface_pool_edits: 0,
                 prep_epoch: epoch,
             },
             &mut cache,

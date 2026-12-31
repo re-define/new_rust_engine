@@ -10,24 +10,29 @@ fn active(keys: [TextureKey; 8]) -> impl Iterator<Item = TextureKey> {
 #[derive(Clone, Copy)]
 struct Entry {
     slot: u32,
-    cutout: bool,
     interpreted: bool,
     cutout_interpreted: bool,
     transmissive: bool,
     tessellated: bool,
     clearcoat: bool,
-    textures: [TextureKey; 8],
-    touched: u64,
     assemblies: u32,
+}
+
+/// Cached static blocks and material keys share this slot metadata. The revision
+/// is the one assigned to the GPU material, independent of view history resets.
+#[derive(Clone, Copy, Default)]
+struct MaterialSlot {
+    touched: u64,
+    revision: u32,
+    double_sided: bool,
+    cutout: bool,
+    rvt_writer: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct SurfacePool {
     entries: HashMap<MaterialKey, Entry>,
-    slot_double_sided: Vec<bool>,
-    slot_cutout: Vec<bool>,
-    slot_rvt_writer: Vec<bool>,
-    slot_touched: Vec<u64>,
+    slots: Vec<MaterialSlot>,
     slot_textures: Vec<[TextureKey; 8]>,
     references: HashMap<TextureKey, usize>,
     // Asset changes are consumed once. Keep unfinished uploads until a successful retry or eviction.
@@ -39,66 +44,59 @@ pub(crate) struct SurfacePool {
     /// Drives `ViewHistory` and `GpuCamera.surface_epoch` (`worldStamp`).
     pub(crate) edits: u32,
     /// Bumped whenever a material slot is recycled/reassigned OR an authored material changes.
-    /// Drives `Blocks::CachedResolve` and `RayScene` slot bindings without resetting GI/TAA/DLSS!
+    /// Invalidates shared batches and rechecks static ray bindings without resetting view histories.
     pub(crate) pool_edits: u32,
 }
 
 impl SurfacePool {
     #[inline]
     pub(super) fn is_double_sided(&self, slot: u32) -> bool {
-        self.slot_double_sided
+        self.slots
             .get(slot as usize)
-            .copied()
-            .unwrap_or(false)
+            .is_some_and(|s| s.double_sided)
     }
 
     #[inline]
     pub(super) fn is_cutout(&self, slot: u32) -> bool {
-        self.slot_cutout
-            .get(slot as usize)
-            .copied()
-            .unwrap_or(false)
+        self.slots.get(slot as usize).is_some_and(|s| s.cutout)
     }
 
     #[inline]
     pub(super) fn is_rvt_writer(&self, slot: u32) -> bool {
-        self.slot_rvt_writer
-            .get(slot as usize)
-            .copied()
-            .unwrap_or(false)
+        self.slots.get(slot as usize).is_some_and(|s| s.rvt_writer)
+    }
+
+    #[inline]
+    pub(super) fn binding_revision(&self, slot: u32) -> u32 {
+        self.slots.get(slot as usize).map_or(0, |s| s.revision)
     }
 
     #[inline]
     pub(super) fn touch_slot(&mut self, slot: u32) {
-        let i = slot as usize;
-        if i >= self.slot_touched.len() {
-            self.slot_touched.resize(i + 1, 0);
+        if slot != 0 {
+            self.slots[slot as usize].touched = self.epoch;
         }
-        self.slot_touched[i] = self.epoch;
     }
 
-    fn set_slot_flags(&mut self, slot: u32, double_sided: bool, cutout: bool, rvt_writer: bool) {
-        let idx = slot as usize;
-        for (table, val) in [
-            (&mut self.slot_double_sided, double_sided),
-            (&mut self.slot_cutout, cutout),
-            (&mut self.slot_rvt_writer, rvt_writer),
-        ] {
-            if table.len() <= idx {
-                table.resize(idx + 1, false);
-            }
-            table[idx] = val;
-        }
+    fn set_slot_flags(
+        &mut self,
+        slot: u32,
+        double_sided: bool,
+        cutout: bool,
+        rvt_writer: bool,
+    ) -> u32 {
+        self.revision = self.revision.wrapping_add(1).max(1);
+        let state = &mut self.slots[slot as usize];
+        state.revision = self.revision;
+        state.double_sided = double_sided;
+        state.cutout = cutout;
+        state.rvt_writer = rvt_writer;
+        self.revision
     }
 
     #[inline]
-    fn effective_touched(&self, entry: &Entry) -> u64 {
-        entry.touched.max(
-            self.slot_touched
-                .get(entry.slot as usize)
-                .copied()
-                .unwrap_or(0),
-        )
+    fn last_touched(&self, entry: &Entry) -> u64 {
+        self.slots[entry.slot as usize].touched
     }
 
     pub(crate) fn slot(&self, key: MaterialKey) -> crate::ray_scene::RayMaterial {
@@ -106,38 +104,41 @@ impl SurfacePool {
             .get(&key)
             .map_or_else(Default::default, |e| crate::ray_scene::RayMaterial {
                 slot: e.slot,
-                cutout: e.cutout,
+                cutout: self.is_cutout(e.slot),
                 interpreted: e.interpreted,
                 cutout_interpreted: e.cutout_interpreted,
             })
     }
     fn touch(&mut self, key: MaterialKey) -> Option<u32> {
-        let entry = self.entries.get_mut(&key)?;
-        entry.touched = self.epoch;
-        Some(entry.slot)
+        let slot = self.entries.get(&key)?.slot;
+        self.touch_slot(slot);
+        Some(slot)
     }
     fn victim(&self) -> Option<MaterialKey> {
         self.entries
             .iter()
-            .filter(|(_, e)| e.assemblies == 0 && self.effective_touched(e) != self.epoch)
-            .min_by_key(|(_, e)| (self.effective_touched(e), e.slot))
+            .filter(|(_, e)| e.assemblies == 0 && self.last_touched(e) != self.epoch)
+            .min_by_key(|(_, e)| (self.last_touched(e), e.slot))
             .map(|(&key, _)| key)
     }
     fn insert(&mut self, key: MaterialKey) -> u32 {
         // Slot zero holds the neutral default. All other slots are either used or on the free list.
         let slot = self.free.pop().unwrap_or(self.entries.len() as u32 + 1);
+        if slot as usize >= self.slots.len() {
+            self.slots
+                .resize(slot as usize + 1, MaterialSlot::default());
+            self.slot_textures.resize(self.slots.len(), EMPTY);
+        }
+        self.touch_slot(slot);
         self.entries.insert(
             key,
             Entry {
                 slot,
-                cutout: false,
                 interpreted: false,
                 cutout_interpreted: false,
                 transmissive: false,
                 tessellated: false,
                 clearcoat: false,
-                touched: self.epoch,
-                textures: EMPTY,
                 assemblies: 0,
             },
         );
@@ -149,20 +150,15 @@ impl SurfacePool {
         ids: [TextureKey; 8],
         mut release: impl FnMut(TextureKey),
     ) {
-        let entry = self.entries.get_mut(&key).unwrap();
-        let slot = entry.slot as usize;
-        if slot >= self.slot_textures.len() {
-            self.slot_textures.resize(slot + 1, EMPTY);
-        }
-        self.slot_textures[slot] = ids;
-        if ids == entry.textures {
+        let bindings = &mut self.slot_textures[self.entries[&key].slot as usize];
+        if ids == *bindings {
             return;
         }
         // Acquire before releasing. Two slots and even two roles in one material may share a VT.
         for binding in active(ids) {
             *self.references.entry(binding).or_default() += 1;
         }
-        for binding in active(std::mem::replace(&mut entry.textures, ids)) {
+        for binding in active(std::mem::replace(bindings, ids)) {
             let count = self.references.get_mut(&binding).unwrap();
             *count -= 1;
             if *count == 0 {
@@ -176,6 +172,9 @@ impl SurfacePool {
         let old = self.entries.remove(&key).unwrap();
         debug_assert_eq!(old.assemblies, 0);
         self.pending_reloads.remove(&old.slot);
+        // Slot reuse invalidates binding caches without flushing view histories.
+        self.pool_edits = self.pool_edits.wrapping_add(1);
+        self.slots[old.slot as usize] = MaterialSlot::default();
         self.free.push(old.slot);
     }
     fn resolve_textures(
@@ -205,11 +204,14 @@ impl SurfacePool {
         }
     }
 
-    pub(crate) fn has_tessellation(&self) -> bool {
+    fn any_active(&self, matches: impl Fn(&Entry) -> bool) -> bool {
         self.entries.values().any(|entry| {
-            entry.tessellated
-                && (entry.assemblies != 0 || self.effective_touched(entry) == self.epoch)
+            matches(entry) && (entry.assemblies != 0 || self.last_touched(entry) == self.epoch)
         })
+    }
+
+    pub(crate) fn has_tessellation(&self) -> bool {
+        self.any_active(|entry| entry.tessellated)
     }
 }
 impl GpuSceneCache {
@@ -218,35 +220,19 @@ impl GpuSceneCache {
     }
     /// Ignore unreferenced materials kept warm for a few frames.
     pub fn has_transmission(&self) -> bool {
-        self.world.surfaces.entries.values().any(|entry| {
-            entry.transmissive
-                && (entry.assemblies != 0
-                    || self.world.surfaces.effective_touched(entry) == self.world.surfaces.epoch)
-        })
+        self.world.surfaces.any_active(|entry| entry.transmissive)
     }
-    /// True when any live/warm material runs an interpreted visibility/cutout graph (`visibility_offset != 0`).
     pub fn has_interpreted_cutout(&self) -> bool {
-        self.world.surfaces.entries.values().any(|entry| {
-            entry.cutout_interpreted
-                && (entry.assemblies != 0
-                    || self.world.surfaces.effective_touched(entry) == self.world.surfaces.epoch)
-        })
+        self.world
+            .surfaces
+            .any_active(|entry| entry.cutout_interpreted)
     }
-    /// True when any live/warm material carries a non-zero clearcoat lobe (`coat.x > 0`).
     pub fn has_clearcoat(&self) -> bool {
-        self.world.surfaces.entries.values().any(|entry| {
-            entry.clearcoat
-                && (entry.assemblies != 0
-                    || self.world.surfaces.effective_touched(entry) == self.world.surfaces.epoch)
-        })
+        self.world.surfaces.any_active(|entry| entry.clearcoat)
     }
     fn recycle_material(&mut self, key: MaterialKey) {
         self.release_program(key);
         let retire = self.shared.device.reserved_graphics_timeline();
-        // Recycling an off-screen material slot only invalidates cached slot bindings;
-        // never bump `surfaces.edits` (`cam.surfaceEpoch`), which would flush all GI,
-        // Radiance/World Cache, temporal denoiser, and TAA/DLSS-RR histories!
-        self.world.surfaces.pool_edits = self.world.surfaces.pool_edits.wrapping_add(1);
         self.world
             .pending_mat_uploads
             .remove(&self.world.surfaces.entries[&key].slot);
@@ -266,7 +252,7 @@ impl GpuSceneCache {
             .iter()
             .filter_map(|(&key, entry)| {
                 (entry.assemblies == 0
-                    && self.world.surfaces.effective_touched(entry) + (MAX_FRAMES_IN_FLIGHT as u64)
+                    && self.world.surfaces.last_touched(entry) + (MAX_FRAMES_IN_FLIGHT as u64)
                         < epoch)
                     .then_some(key)
             })
@@ -297,7 +283,9 @@ impl GpuSceneCache {
                     || [key.base, key.parameters, key.textures]
                         .iter()
                         .any(|id| materials.contains(id))
-                    || entry.textures.iter().any(|(id, _)| textures.contains(id))
+                    || pool.slot_textures[entry.slot as usize]
+                        .iter()
+                        .any(|(id, _)| textures.contains(id))
                 {
                     pool.pending_reloads.insert(entry.slot, key);
                     changed = true;
@@ -396,18 +384,16 @@ impl GpuSceneCache {
             encoded.extra_slots[3] |= engine_assets::MaterialFlags::BASE_SCALE.0;
             encoded.parameter = factor;
         }
-        self.world.surfaces.revision = self.world.surfaces.revision.wrapping_add(1).max(1);
-        encoded.revision = self.world.surfaces.revision;
         let double_sided =
             (encoded.extra_slots[3] & engine_assets::MaterialFlags::DOUBLE_SIDED.0) != 0;
         let is_cutout = m.alpha_cutoff > 0.;
         let is_rvt_writer =
             (encoded.extra_slots[3] & engine_assets::MaterialFlags::RVT_WRITER.0) != 0;
-        self.world
-            .surfaces
-            .set_slot_flags(slot, double_sided, is_cutout, is_rvt_writer);
+        encoded.revision =
+            self.world
+                .surfaces
+                .set_slot_flags(slot, double_sided, is_cutout, is_rvt_writer);
         let entry = self.world.surfaces.entries.get_mut(&key).unwrap();
-        entry.cutout = is_cutout;
         entry.interpreted = encoded.program != 0;
         entry.cutout_interpreted = encoded.program != 0
             && m.program
@@ -481,6 +467,40 @@ mod tests {
         ];
         std::array::from_fn(|i| (ids[i], roles[i]))
     }
+    #[test]
+    fn recycled_material_invalidates_old_static_binding_without_resetting_view_history() {
+        let mut pool = SurfacePool::default();
+        let old = MaterialKey::new(AssetId::from_path("cached/static"));
+        let new = MaterialKey::new(AssetId::from_path("incoming/dynamic"));
+        let slot = pool.insert(old);
+        pool.set_slot_flags(slot, false, false, false);
+        let cached = blocks::CachedResolve {
+            mesh_edits: 7,
+            material_revision: pool.binding_revision(slot),
+            mesh: MeshL1Entry::default().info,
+            material: slot,
+            two_sided: false,
+            has_discard: false,
+        };
+        let history = pool.edits;
+        assert!(cached.valid_for(7, &pool));
+        assert!(!cached.valid_for(8, &pool));
+        let other = MaterialKey::new(AssetId::from_path("unrelated"));
+        let unrelated = pool.insert(other);
+        pool.set_slot_flags(unrelated, false, false, true);
+        pool.remove(other, |_| unreachable!());
+        assert!(cached.valid_for(7, &pool));
+        pool.epoch += 1;
+        assert_eq!(pool.victim(), Some(old));
+        pool.remove(old, |_| unreachable!());
+        assert_eq!(pool.insert(new), slot);
+        pool.set_slot_flags(slot, true, true, false);
+        assert!(pool.is_double_sided(slot) && pool.is_cutout(slot));
+        assert!(pool.slot(new).cutout);
+        assert_eq!(pool.edits, history);
+        assert!(!cached.valid_for(7, &pool));
+    }
+
     #[test]
     fn shared_bindings_release_by_usage_and_pin_assembly_slots() {
         let mut pool = SurfacePool::default();

@@ -404,6 +404,7 @@ impl RayScene {
                 wind_base,
                 materials,
                 surface_edits,
+                surface_pool_edits,
                 prep_epoch,
             },
             &mut self.static_emit_cache,

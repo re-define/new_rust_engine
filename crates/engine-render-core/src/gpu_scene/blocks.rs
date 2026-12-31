@@ -28,11 +28,18 @@ pub(super) struct Binding {
 #[derive(Clone, Copy)]
 pub(super) struct CachedResolve {
     pub mesh_edits: u64,
-    pub surface_edits: u32,
+    pub material_revision: u32,
     pub mesh: MeshDrawInfo,
     pub material: u32,
     pub two_sided: bool,
     pub has_discard: bool,
+}
+
+impl CachedResolve {
+    pub(super) fn valid_for(&self, mesh_edits: u64, pool: &surfaces::SurfacePool) -> bool {
+        self.mesh_edits == mesh_edits
+            && self.material_revision == pool.binding_revision(self.material)
+    }
 }
 
 pub(super) struct Block<'a> {
@@ -194,7 +201,7 @@ impl Blocks {
         &self,
         page: &Arc<StaticPage>,
         mesh_edits: u64,
-        surface_edits: u32,
+        surfaces: &surfaces::SurfacePool,
     ) -> Option<(MeshDrawInfo, u32, bool, bool)> {
         let (fast_geo, id) = Self::table_index(page.id);
         let table = if fast_geo {
@@ -208,10 +215,7 @@ impl Blocks {
         }
         let res = &self.current[slot as usize];
         let c = res.cached?;
-        if c.mesh_edits == mesh_edits
-            && c.surface_edits == surface_edits
-            && Arc::ptr_eq(&res.page, page)
-        {
+        if c.valid_for(mesh_edits, surfaces) && Arc::ptr_eq(&res.page, page) {
             Some((c.mesh, c.material, c.two_sided, c.has_discard))
         } else {
             None

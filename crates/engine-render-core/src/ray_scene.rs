@@ -97,7 +97,7 @@ pub(super) fn transform(model: Mat4) -> [f32; 12] {
     cols[..12].try_into().unwrap()
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RayMaterial {
     pub slot: u32,
     pub cutout: bool,

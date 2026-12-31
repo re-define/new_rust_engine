@@ -293,9 +293,8 @@ fn prepare_ray_scene(
         crate::ray_scene::RayInput {
             frame_slot: slot,
             scene_origin,
-            // Resident `StaticPage` materials are touched every frame before `RayScene::prepare`,
-            // so recycling an unrelated off-screen material (`pool_edits`) cannot change them;
-            // only actual material hot-reloads (`edits`) invalidate resident ray bindings.
+            // Hot reload invalidates authored state. Pool churn only requires
+            // rechecking bindings, including pages touched after a slot moved.
             surface_edits: surfaces.edits,
             surface_pool_edits: surfaces.pool_edits,
             wind: config.options.ray_wind,

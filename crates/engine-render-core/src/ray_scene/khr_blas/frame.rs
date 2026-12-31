@@ -84,6 +84,7 @@ impl RayScene {
                 wind_base: None,
                 materials: input.materials,
                 surface_edits: input.surface_edits,
+                surface_pool_edits: input.surface_pool_edits,
                 prep_epoch,
             },
             &mut self.static_emit_cache,

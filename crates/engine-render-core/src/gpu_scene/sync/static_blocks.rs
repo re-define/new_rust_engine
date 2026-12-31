@@ -167,7 +167,7 @@ impl GpuSceneCache {
             .world
             .instances
             .blocks
-            .lookup_cached(page, self.world.mesh_edits, self.world.surfaces.edits)
+            .lookup_cached(page, self.world.mesh_edits, &self.world.surfaces)
         {
             self.touch_mesh_slot(mesh.mesh_idx);
             self.world.surfaces.touch_slot(material);
@@ -190,7 +190,7 @@ impl GpuSceneCache {
         let has_discard = mesh.dag.is_none() && self.world.surfaces.is_cutout(material);
         let cached = blocks::CachedResolve {
             mesh_edits: self.world.mesh_edits,
-            surface_edits: self.world.surfaces.edits,
+            material_revision: self.world.surfaces.binding_revision(material),
             mesh,
             material,
             two_sided,

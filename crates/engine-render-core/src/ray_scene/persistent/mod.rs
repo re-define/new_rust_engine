@@ -272,6 +272,7 @@ pub(super) struct PersistentRayPool {
     dyn_surface: DynSurfaceState,
     force_full_static_rebuild: bool,
     last_surface_edits: u32,
+    last_surface_pool_edits: u32,
 }
 
 impl Default for PersistentRayPool {
@@ -322,6 +323,7 @@ impl Default for PersistentRayPool {
             dyn_surface: DynSurfaceState::default(),
             force_full_static_rebuild: false,
             last_surface_edits: u32::MAX,
+            last_surface_pool_edits: u32::MAX,
         }
     }
 }
