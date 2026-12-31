@@ -51,8 +51,7 @@ impl<'a> RenderContext<'a> {
         rdg: &mut GpuSystemGraph,
         access: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
     ) {
-        self.gpu_scene.world.rays.surface_reads(rdg, access);
-        self.gpu_scene.material_reads(rdg, access);
+        self.ray_hit_accesses(rdg, access);
         let fb = self.frame_buffers();
         for buffer in [
             &fb.world_lights,
@@ -68,6 +67,39 @@ impl<'a> RenderContext<'a> {
         }
     }
 
+    /// Full hit-material evaluation can sample page tables and the physical RVT
+    /// atlases. Traversal-only and lighting-only passes do not consume these.
+    pub fn secondary_surface_reads(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        images: &mut Vec<crate::RdgImageAccess>,
+        access: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
+    ) {
+        self.secondary_reads(rdg, access);
+        self.gpu_scene.rvt_read_accesses(
+            self.frame_slot,
+            rdg,
+            images,
+            access,
+            RdgBufferUsage::ComputeStorageRead,
+        );
+    }
+
+    fn ray_hit_accesses(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        access: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
+    ) {
+        self.gpu_scene.world.rays.surface_reads(rdg, access);
+        self.gpu_scene.material_reads(rdg, access);
+        // Both full hits and alpha coverage fetch triangles through BDA.
+        // Their atomic page touches must precede CopyGeomPageUsedBitsToHost.
+        access.push((
+            rdg.track_buffer(self.frame_buffers().geom_page_used_bits_buf.handle),
+            RdgBufferUsage::ComputeAtomicOverlap,
+        ));
+    }
+
     pub fn shadow_reads(
         &self,
         rdg: &mut GpuSystemGraph,
@@ -75,8 +107,7 @@ impl<'a> RenderContext<'a> {
     ) -> u64 {
         let cutouts = self.gpu_scene.world.rays.cutouts;
         if cutouts != 0 {
-            self.gpu_scene.world.rays.surface_reads(rdg, access);
-            self.gpu_scene.material_reads(rdg, access);
+            self.ray_hit_accesses(rdg, access);
             access.push((
                 rdg.track_buffer(self.frame_buffers().vis_frame_buf.handle),
                 RdgBufferUsage::ComputeStorageRead,

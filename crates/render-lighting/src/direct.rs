@@ -71,11 +71,12 @@ pub enum DirectLighting {
 /// A single entry owns every selected light for one receiver. Visibility
 /// updates the weights in place and publishes all votes in the same pass.
 #[derive(Clone, Copy)]
-pub(super) struct LightProposals {
+struct LightProposals {
+    has_local: bool,
     packets: ComputeBuffer,
     queue: ComputeBuffer,
-    pub(super) votes: ComputeBuffer,
-    pub(super) hashes: PixelHistory,
+    votes: ComputeBuffer,
+    hashes: PixelHistory,
     colors: Option<PixelHistory>,
 }
 
@@ -84,11 +85,55 @@ impl engine_render_core::BlackboardSlot for LightProposals {
     type Value = Self;
 }
 
+struct ProposalLayout {
+    cells: u64,
+    queue_bytes: u64,
+    votes: u64,
+    history_bytes: u64,
+}
+
+impl ProposalLayout {
+    fn new(
+        w: u32,
+        h: u32,
+        opts: &engine_render_core::RenderOptions,
+        has_local: bool,
+    ) -> Result<Self> {
+        let stride = opts.direct.sample_stride();
+        let cells = u64::from(w.div_ceil(stride)) * u64::from(h.div_ceil(stride));
+        // cs_generate packs (index << 2) | slot. reserveJobs64 rounds
+        // the job count up by 63 in uint arithmetic before division.
+        anyhow::ensure!(
+            (1..=1 << 30).contains(&cells),
+            "MegaLights cell count {cells} for {w}x{h} exceeds the packet index range"
+        );
+        let ray_slots = if has_local {
+            cells * opts.light_samples as u64
+        } else {
+            0
+        };
+        anyhow::ensure!(
+            ray_slots <= u64::from(u32::MAX - 63),
+            "MegaLights job count {ray_slots} for {w}x{h} exceeds the indirect counter range"
+        );
+        let tiles = u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8));
+        // With no local lights cs_generate returns, cs_visibility has
+        // zero indirect groups and FilterLightVisibility clears the stamp.
+        // Keep complete sentinel records and the full ping-pong history.
+        Ok(Self {
+            cells: if has_local { cells } else { 1 },
+            queue_bytes: 16 + ray_slots * 4,
+            votes: if has_local { tiles } else { 1 },
+            history_bytes: 16 + tiles * lighting_stride::VISIBILITY_TILE,
+        })
+    }
+}
+
 impl LightProposals {
     fn allocate(env: &RenderContext, rdg: &mut GpuSystemGraph, has_local: bool) -> Result<Self> {
         let t = &env.gpu_scene.viewport.targets;
         let stride = env.config.options.direct.sample_stride();
-        let cells = u64::from(t.width.div_ceil(stride)) * u64::from(t.height.div_ceil(stride));
+        let layout = ProposalLayout::new(t.width, t.height, &env.config.options, has_local)?;
         const _: () = assert!(engine_render_core::layout::LIGHT_INDEX_BITS <= 12);
         // The pool retains a fixed size per name. Switching sampling rate
         // in a live view must never alias an in-flight half-rate allocation.
@@ -103,9 +148,8 @@ impl LightProposals {
                 engine_render_core::buf::MEGA_LIGHT_WORK,
             )
         };
-        let packets = env.transient_buffer_typed(rdg, packet_key, cells)?;
-        let ray_slots = cells * (env.config.options.light_samples as u64).max(1);
-        let queue = env.transient_queue_bytes(rdg, queue_key, 16 + ray_slots * 4)?;
+        let packets = env.transient_buffer_typed(rdg, packet_key, layout.cells)?;
+        let queue = env.transient_queue_bytes(rdg, queue_key, layout.queue_bytes)?;
         rdg.fill_buffer_range(
             "ResetMegaLightWork",
             RdgQueue::AsyncCompute,
@@ -114,12 +158,10 @@ impl LightProposals {
             16,
             0,
         );
-        let tiles = u64::from(t.width.div_ceil(8)) * u64::from(t.height.div_ceil(8));
-        let bytes = tiles * lighting_stride::VISIBILITY_TILE;
         let votes = env.transient_buffer_typed(
             rdg,
             engine_render_core::buf::LIGHT_VISIBILITY_VOTES,
-            tiles,
+            layout.votes,
         )?;
         if has_local {
             rdg.fill_buffer_on_queue("ResetLightVisibility", RdgQueue::AsyncCompute, votes.id, 0);
@@ -137,10 +179,11 @@ impl LightProposals {
             rdg,
             engine_render_core::HistorySignal::Direct,
             engine_render_core::buf::LIGHT_VISIBILITY_HISTORY,
-            16 + bytes,
+            layout.history_bytes,
         )?;
         let colors = direct_history(env, rdg)?;
         Ok(Self {
+            has_local,
             packets,
             queue,
             votes,
@@ -287,7 +330,6 @@ impl StagePass<'_> {
                 samples,
                 history,
                 stride,
-                has_local: self.has_local,
             });
         }
         self.pc.shadow_ao = slots(shadow, rdg.image_info(gtao_filtered).sampled_slot);
@@ -421,7 +463,12 @@ impl RenderSystem for DirectLighting {
         let sampled = opts.direct.sampled();
         let stride = opts.direct.sample_stride();
         let (w, h) = (t.width, t.height);
-        let has_local = has_local_lights(env);
+        let existing = if sampled && !matches!(self, Generate) {
+            Some(*bb.require_slot::<LightProposals>()?)
+        } else {
+            None
+        };
+        let has_local = existing.map_or_else(|| has_local_lights(env), |cells| cells.has_local);
         let tlas = if matches!(self, Visibility) || (matches!(self, Shade) && !sampled && has_local)
         {
             scene.world.rays.local()
@@ -434,10 +481,8 @@ impl RenderSystem for DirectLighting {
             let cells = LightProposals::allocate(env, rdg, has_local)?;
             bb.insert_slot::<LightProposals>(cells);
             Some(cells)
-        } else if sampled {
-            Some(*bb.require_slot::<LightProposals>()?)
         } else {
-            None
+            existing
         };
 
         let mut pc = LightingPush {
@@ -498,8 +543,7 @@ impl RenderSystem for DirectLighting {
                 } else if screen_first {
                     pipes.mega_visibility_screen_rt
                 } else {
-                    crate::pipelines::select_ray_traversal_pipeline(
-                        &scene.world.rays,
+                    scene.world.rays.select_traversal_pipeline(
                         pipes.mega_visibility_fixed_rt,
                         pipes.mega_visibility_no_vm_rt,
                         pipes.mega_visibility_rt,
@@ -526,5 +570,58 @@ impl RenderSystem for DirectLighting {
         };
         rdg.add_system(label, queue, pass.images, pass.buffers, command, false);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_render_core::{DirectMode, LightSamples, RenderOptions};
+
+    #[test]
+    fn inactive_proposals_keep_history_extent_and_only_reset_storage() -> Result<()> {
+        for direct in [DirectMode::Mega, DirectMode::MegaFull] {
+            for light_samples in [LightSamples::One, LightSamples::Two, LightSamples::Four] {
+                let opts = RenderOptions {
+                    direct,
+                    light_samples,
+                    ..Default::default()
+                };
+                let active = ProposalLayout::new(1921, 1081, &opts, true)?;
+                let inactive = ProposalLayout::new(1921, 1081, &opts, false)?;
+                let cells = if direct == DirectMode::Mega {
+                    961 * 541
+                } else {
+                    1921 * 1081
+                };
+                assert_eq!(active.cells, cells);
+                assert_eq!(active.queue_bytes, 16 + cells * light_samples as u64 * 4);
+                assert_eq!(active.votes, 241 * 136);
+                assert_eq!(
+                    active.history_bytes,
+                    16 + active.votes * lighting_stride::VISIBILITY_TILE
+                );
+                assert_eq!(inactive.history_bytes, active.history_bytes);
+                assert_eq!(
+                    (inactive.cells, inactive.queue_bytes, inactive.votes),
+                    (1, 16, 1)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proposals_check_packed_indices_and_indirect_rounding_before_allocation() {
+        let mut opts = RenderOptions {
+            direct: DirectMode::MegaFull,
+            light_samples: LightSamples::One,
+            ..Default::default()
+        };
+        assert!(ProposalLayout::new(32768, 32768, &opts, true).is_ok());
+        assert!(ProposalLayout::new(32768, 32769, &opts, true).is_err());
+        opts.light_samples = LightSamples::Four;
+        assert!(ProposalLayout::new(32768, 32768, &opts, true).is_err());
+        assert!(ProposalLayout::new(u32::MAX, u32::MAX, &opts, true).is_err());
     }
 }

@@ -1,7 +1,7 @@
 //! Direct-lighting filters: demodulated temporal/spatial lobe reconstruction
 //! and cross-tile visibility guide hashing. Only the pre-spatial signal is
 //! eligible for reprojection.
-use super::{LightProposals, has_local_lights};
+use super::LightProposals;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -15,7 +15,6 @@ pub(super) struct DirectSamples {
     pub samples: Option<ComputeBuffer>,
     pub history: PixelHistory,
     pub stride: u32,
-    pub has_local: bool,
 }
 
 impl engine_render_core::BlackboardSlot for DirectSamples {
@@ -82,12 +81,12 @@ impl RenderSystem for DirectFilter {
             samples,
             history,
             stride,
-            has_local,
         }) = bb.slot::<DirectSamples>()
         else {
             // Another direct-light provider can supply complete HDR lighting.
             return Ok(());
         };
+        let has_local = samples.is_some();
         let scene = env.gpu_scene;
         let frame = env.frame_buffers();
         let t = &scene.viewport.targets;
@@ -193,12 +192,12 @@ impl RenderSystem for FilterLightVisibility {
         let LightProposals {
             votes: raw,
             hashes: history,
+            has_local,
             ..
         } = *bb.require_slot::<LightProposals>()?;
         let t = &env.gpu_scene.viewport.targets;
         let fb = env.frame_buffers();
         let camera = rdg.track_buffer(fb.camera_buf.handle);
-        let has_local = has_local_lights(env);
         let pc = FilterLightVisibilityPush {
             camera: fb.camera_buf.device_address,
             votes: if has_local { raw.address } else { 0 },

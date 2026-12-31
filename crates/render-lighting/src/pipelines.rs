@@ -7,17 +7,6 @@ pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
 }
 
-/// Select a pure RayQuery traversal or shadow pipeline from scene cutout capabilities.
-#[inline]
-pub(crate) fn select_ray_traversal_pipeline(
-    rays: &engine_render_core::ray_scene::RayScene,
-    fixed_opaque: engine_rhi::PipelineHandle,
-    no_cutout_vm: engine_rhi::PipelineHandle,
-    full: engine_rhi::PipelineHandle,
-) -> engine_rhi::PipelineHandle {
-    rays.select_traversal_pipeline(fixed_opaque, no_cutout_vm, full)
-}
-
 engine_render_core::define_compute_pipelines! {
     pub(crate) struct SkyGtaoPipelines {
         compute {

@@ -138,6 +138,7 @@ pub fn add_direct_systems(g: &mut RenderSystemGraph) {
                 prod::TLAS::NAME,
                 prod::LightBuffer::NAME,
                 prod::Materials::NAME,
+                prod::TexturePages::NAME,
             ])
             .writes(&[
                 prod::LocalLightSamples::NAME,
@@ -157,6 +158,7 @@ pub fn add_direct_systems(g: &mut RenderSystemGraph) {
                 prod::FilteredShadow::NAME,
                 prod::LocalLightSamples::NAME,
                 prod::Materials::NAME,
+                prod::TexturePages::NAME,
                 prod::LightBuffer::NAME,
                 prod::LightGrid::NAME,
                 prod::View::NAME,

@@ -1,9 +1,9 @@
 //! Gi12 ray tracing: coherent spatial/octahedral ray binning + 3-stage wavefront
 //! hardware tracing (Trace -> EvalFar/Resume -> DecodeHits -> ShadeHits), plus
 //! screen-only and ScreenFirst hybrid fallback paths.
-use super::{GiPush, GiResources, RAYS};
-use crate::pipelines::{Gi12Pipelines, select_ray_traversal_pipeline};
-use anyhow::Result;
+use super::{GiPush, GiResources, ProbeLayout, RAYS};
+use crate::pipelines::Gi12Pipelines;
+use anyhow::{Context, Result};
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DirectionalCache, DispatchSize, DispatchSize::Groups, GpuSystemGraph,
@@ -49,6 +49,12 @@ pub(super) fn record_trace(
 }
 
 impl TraceContext<'_> {
+    fn shade_jobs(&self) -> Result<ComputeBuffer> {
+        self.res
+            .shade_jobs
+            .context("Gi12 hardware trace requires a hit shading queue")
+    }
+
     /// Default hardware-RT path (`!screen_first`): 3-stage wavefront split + spatial/octahedral
     /// ray binning (eliminates 456 KB monolithic uber-kernel & 180-360° divergent RT warps).
     fn record_wavefront(
@@ -148,27 +154,21 @@ impl TraceContext<'_> {
         let jobs = u64::from(self.res.seeds.count) * u64::from(RAYS);
         let sorted_slots =
             env.transient_buffer_typed(rdg, engine_render_core::buf::GI_SORTED_SLOTS, 1024 + jobs)?;
-        let far_miss = env.transient_queue_bytes(
-            rdg,
-            engine_render_core::buf::GI_FAR_MISS_QUEUE,
-            16 + jobs * 4,
-        )?;
-        let resume = env.transient_queue_bytes(
-            rdg,
-            engine_render_core::buf::GI_RESUME_QUEUE,
-            16 + jobs * 4,
-        )?;
+        let far_bytes = ProbeLayout::far_queue_bytes(jobs, self.pc.directional);
+        let far_miss =
+            env.transient_queue_bytes(rdg, engine_render_core::buf::GI_FAR_MISS_QUEUE, far_bytes)?;
+        let resume =
+            env.transient_queue_bytes(rdg, engine_render_core::buf::GI_RESUME_QUEUE, far_bytes)?;
         env.reset_indirect_queues(
             rdg,
             "ResetGiPrimaryWavefront",
             RdgQueue::Graphics,
-            &[pending_hits, far_miss, resume, self.res.shade_jobs],
+            &[pending_hits, far_miss, resume, self.shade_jobs()?],
         )?;
         self.record_ray_binning(env, rdg, sorted_slots);
 
         // Stage 1a: Primary RayQuery only (100% direction-coherent warps, 0 MaterialVM/WorldCache).
-        let primary_pipe = select_ray_traversal_pipeline(
-            rays,
+        let primary_pipe = rays.select_traversal_pipeline(
             self.pipes.gi_trace_primary_fixed,
             self.pipes.gi_trace_primary_no_vm,
             self.pipes.gi_trace_primary,
@@ -231,6 +231,8 @@ impl TraceContext<'_> {
         far_pc.scratch = queues.resume.address;
         let far_bufs = vec![
             (rdg.track_buffer(fb.camera_buf.handle), Read),
+            // viewFeedback resolves the counter address through GpuVisFrameDesc.
+            (rdg.track_buffer(fb.vis_frame_buf.handle), Read),
             (rdg.track_buffer(fb.world_light_grid.handle), Read),
             (self.res.seeds.samples.id, Read),
             (self.res.work.id, Read),
@@ -256,8 +258,7 @@ impl TraceContext<'_> {
             false,
         );
 
-        let resume_pipe = select_ray_traversal_pipeline(
-            &env.gpu_scene.world.rays,
+        let resume_pipe = env.gpu_scene.world.rays.select_traversal_pipeline(
             self.pipes.gi_trace_resume_fixed,
             self.pipes.gi_trace_resume_no_vm,
             self.pipes.gi_trace_resume,
@@ -302,11 +303,10 @@ impl TraceContext<'_> {
             rdg,
             "ResetGiBounceWavefront",
             RdgQueue::Graphics,
-            &[pending_hits, self.res.shade_jobs],
+            &[pending_hits, self.shade_jobs()?],
         )?;
         // Bounce Stage 1: Lightweight RayQuery + sky miss resolve (0 MaterialVM/WorldCache).
-        let bounce_pipe = select_ray_traversal_pipeline(
-            &scene.world.rays,
+        let bounce_pipe = scene.world.rays.select_traversal_pipeline(
             self.pipes.gi_trace_bounce_fixed,
             self.pipes.gi_trace_bounce_no_vm,
             self.pipes.gi_trace_bounce,
@@ -357,9 +357,10 @@ impl TraceContext<'_> {
         } else {
             self.pipes.gi_decode_hits
         };
+        let shade_jobs = self.shade_jobs()?;
         let mut decode_pc = self.pc;
         decode_pc.history_src = pending_hits.address;
-        decode_pc.history_dst = self.res.shade_jobs.address;
+        decode_pc.history_dst = shade_jobs.address;
         decode_pc.scratch = self.res.bounces.address;
         let mut decode_bufs = vec![
             (rdg.track_buffer(fb.camera_buf.handle), Read),
@@ -368,7 +369,7 @@ impl TraceContext<'_> {
             (self.res.work.id, Read),
             (pending_hits.id, Read),
             (self.res.rays.id, Both),
-            (self.res.shade_jobs.id, Both),
+            (shade_jobs.id, Both),
             (
                 rdg.track_buffer(fb.feedback_buf.handle),
                 Buffer::ComputeAtomicOverlap,
@@ -388,11 +389,12 @@ impl TraceContext<'_> {
         if let Some(cache) = bb.slot::<LightingCacheFrame>() {
             decode_bufs.push((cache.cache.id, Read));
         }
-        env.secondary_reads(rdg, &mut decode_bufs);
+        let mut decode_imgs = Vec::from(crate::gbuf_motion_reads(bb));
+        env.secondary_surface_reads(rdg, &mut decode_imgs, &mut decode_bufs);
         rdg.add_system(
             label,
             RdgQueue::Graphics,
-            Vec::from(crate::gbuf_motion_reads(bb)),
+            decode_imgs,
             decode_bufs,
             DispatchSize::indirect(pending_hits.id).command(decode_pipe, &decode_pc, false),
             false,
@@ -411,15 +413,16 @@ impl TraceContext<'_> {
         use Buffer::{ComputeStorageRead as Read, ComputeStorageReadWrite as Both};
         let fb = env.frame_buffers();
         let shade_pipe = self.pipes.gi_shade_rt;
+        let shade_jobs = self.shade_jobs()?;
         let mut shade_pc = self.pc;
-        shade_pc.history_dst = self.res.shade_jobs.address;
+        shade_pc.history_dst = shade_jobs.address;
         let mut shade_imgs = Vec::new();
         env.read_clouds(bb, &mut shade_imgs);
         let mut shade_bufs = vec![
             (rdg.track_buffer(fb.camera_buf.handle), Read),
             (rdg.track_buffer(fb.atmosphere_buf.handle), Read),
             crate::sky_sh_read(env, rdg, bb)?,
-            (self.res.shade_jobs.id, Read),
+            (shade_jobs.id, Read),
             (self.res.rays.id, Both),
             (
                 rdg.track_buffer(fb.feedback_buf.handle),
@@ -437,7 +440,7 @@ impl TraceContext<'_> {
             RdgQueue::Graphics,
             shade_imgs,
             shade_bufs,
-            DispatchSize::indirect(self.res.shade_jobs.id).command(shade_pipe, &shade_pc, true),
+            DispatchSize::indirect(shade_jobs.id).command(shade_pipe, &shade_pc, true),
             false,
         );
         Ok(())
@@ -471,7 +474,7 @@ impl TraceContext<'_> {
             ),
         ];
         if ray_query {
-            env.secondary_reads(rdg, &mut buffers);
+            env.secondary_surface_reads(rdg, &mut images, &mut buffers);
         } else {
             buffers.extend([
                 (
@@ -527,7 +530,8 @@ impl TraceContext<'_> {
         }
 
         // ScreenFirst hybrid fallback: fused HZB screen march + hardware resume + Stage B shade.
-        pc.history_dst = self.res.shade_jobs.address;
+        let shade_jobs = self.shade_jobs()?;
+        pc.history_dst = shade_jobs.address;
         env.reset_indirect_queues(
             rdg,
             if is_bounce {
@@ -536,9 +540,9 @@ impl TraceContext<'_> {
                 "ResetGiPrimaryShade"
             },
             RdgQueue::Graphics,
-            &[self.res.shade_jobs],
+            &[shade_jobs],
         )?;
-        buffers.push((self.res.shade_jobs.id, Both));
+        buffers.push((shade_jobs.id, Both));
         let trace_pipe = if scene.world.rays.fixed_opaque_surfaces() {
             self.pipes.gi_fixed_rt
         } else {

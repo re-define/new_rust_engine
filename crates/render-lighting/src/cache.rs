@@ -242,7 +242,11 @@ impl RenderSystem for LightingCache {
                 .push((rdg.track_buffer(t.hiz_pyramid_buf.handle), Read));
         }
         if ray {
-            env.secondary_reads(rdg, &mut io.buffers);
+            if matches!(self, Trace) {
+                env.secondary_surface_reads(rdg, &mut io.images, &mut io.buffers);
+            } else {
+                env.secondary_reads(rdg, &mut io.buffers);
+            }
         } else if matches!(self, Retire | Trace | Propagate) {
             io.buffers
                 .push((rdg.track_buffer(f.world_light_grid.handle), Read));
@@ -286,8 +290,12 @@ impl RenderSystem for LightingCache {
                 )
             }
             Propagate => {
-                io.buffers
-                    .extend([(work.vertices.id, Read), (work.sums.id, Both)]);
+                // A rejected parent in historyFor increments viewFeedback(cam).
+                io.buffers.extend([
+                    (rdg.track_buffer(f.vis_frame_buf.handle), Read),
+                    (work.vertices.id, Read),
+                    (work.sums.id, Both),
+                ]);
                 ("PropagateWorldCache", p.wc_propagate, hits)
             }
             Publish => {

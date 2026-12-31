@@ -236,8 +236,8 @@ impl RayScene {
         self.interpreted_cutouts = false;
         self.tlas = 0;
     }
-    /// Consumers that reconstruct a surface, unlike any-hit shadow queries,
-    /// read the vertex and material data behind these device addresses.
+    /// Surface reconstruction and cutout coverage fetch attributes behind
+    /// these addresses. Opaque-only visibility queries do not need them.
     pub fn surface_reads(
         &self,
         rdg: &mut GpuSystemGraph,

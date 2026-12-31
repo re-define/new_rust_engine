@@ -172,6 +172,9 @@ pub(super) fn label_rdg_resources(
         atmosphere_buf,
         stylized_buf,
         feedback_buf,
+        geom_page_used_bits_buf,
+        geom_page_used_bits_readback_buf,
+        rvt_table_buf,
         feedback_readback_buf
     );
     for (&name, entry) in targets.compute_buffers.lock().unwrap().iter() {

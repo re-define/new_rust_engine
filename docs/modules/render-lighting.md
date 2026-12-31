@@ -16,12 +16,12 @@
 
 ### 协作模块与运行条件
 
-`render-lighting` 编译 **97 个 Compute 目标**，通过 `FIXED_OPAQUE_SURFACES` 与 `NO_INTERPRETED_MATERIALS` 按场景材质需求选择特化变体，各生产系统通过 `env.has_demand::<engine_render_core::demand::*>()` 按需激活：
+[运行时](../../crates/engine-runtime/src/render_systems.rs)依次注册环境、直接光和间接光系统。[构建脚本](../../crates/render-lighting/build.rs)列出 98 个计算着色器目标。纯求交按遮罩材质能力选择管线，命中解码按完整材质能力选择管线。反射可独立请求方向缓存，两个探针卷按实际表面 TLAS 和需求分别启用。
 
 1. **全异步环境与空间光源结构（`add_environment_systems`，全部运行于 `AsyncCompute`）**
    - Bruneton / Hillaire 2020 物理天空 4 张 LUT + L2 球谐辐照度 + 4 段分帧八面体 GGX 预滤波环境图（太阳/大气未变时整组脏跳过）；
    - 半分辨率 HZB 视界积分环境光遮蔽（GTAO + Bent Normal + Vulkan Y-flip 与纹素中心对齐 + HZB mip 0/1 宽步深度读取 + `3×3` 深度与法线双边滤波）；
-   - 两级对数深度 Froxel 局部光源网格（`LightGrid`，含聚光锥/单面区域光剔除、空父格早退、Wave32 归约与零局部光 `[1,1,1]` 快路径）与世界空间发光/遮挡网格（`WorldLightGridReset` 仅在列表变脏时清全表否则只清 663 KiB 活跃前缀；`WorldOccluders` 的 `OccluderScanY/Z` 采用 X 方向内存合并的 32 线程列扫描与零值跳过）。
+   - `LightGrid` 用两级对数深度 Froxel 筛选局部光源。只有全局光时只写全局头。`WorldLightGridReset` 在有次级光源、初始化或刚清空列表时重置整张表。列表持续为空时只重置列表之后的三段修订号。`WorldOccluders` 对静态与动态遮挡分别累加修订。
 2. **MegaLights 随机多光源直接照明（`add_direct_systems`）**
    - **灯带（`TubeArea`）逐采样点 BRDF 积分（[tube_light.slang](../../shaders/lighting/direct/tube_light.slang)）**　在裁剪至接收面地平线（`dot(N, q(s)) >= -r`）的脊线区间 $[s_{\min}, s_{\max}]$ 上，以无三角函数的双分支 Student-t $(1 + x^2)^{-3/2}$ 混合分布（50% 以垂直投影 $s_\perp$ 为中心的漫反射分支 + 50% 以反射射线最近点 $s_R$ 和局部半程导数 $\|d\mathbf{H}/ds\|$ 标定的高光分支）逐点采样，独立计算前柱面阴影终点并在采样方向 $\mathbf{L}_j$ 上按 $1/(L\cdot p(s_j)\cdot\max(\ell_j^2, r^2))$ 权重积分漫反射与镜面高光（横截面仅保留局部管径 $r$）。无投影灯带在 `Clustered` 采用 8 点确定性积分、在 `MegaLights` 提案与着色采用 4 点确定性积分。
    - **MegaLights 与 Clustered 双路径统一**　`LightPacket`（`STRIDE_LIGHT_PACKET = 40`）复用 `ids` 每条 16-bit 通道的 14..15 位打包 8-bit 接收面粗糙度与地平线裁剪标志，使 `cs_visibility` 与 `cs_main` 无需额外读取 GBuffer 即可复现每个投影灯带槽位的精确样点与混合 PDF（投影灯带置 `LIGHT_INDEPENDENT` 保持分层抽样不合并）。[逐灯参考路径](../../shaders/lighting/direct/mega_lights.slang) 在 `Clustered` 开启直接光滤波时，对长度超过 8 倍直径的投影灯带取 8 个确定性分层样点（4 高光 + 4 漫反射）逐点测阴影并积分 BRDF（不进入随机光照历史）；短灯带取 4 样点，关闭滤波时取 1 随机样点。
@@ -31,12 +31,26 @@
    - **远场方向层 `ProbeUpdate`**　泛型三段式波前追踪（`Trace -> DecodeHits -> ShadeHits`，其中 `RadianceTrace` 位于独立 `AsyncCompute` 节点与直接光并发，含单面背面剔除、`65535u` 溢出守卫与 `limitRadiance(sky)`）同时驱动 32×32 八面体自适应方向 `RadianceCache`（`sRankHist[33]` LDS 直方图 + 波前聚合 `cs_mark`/`cs_scatter` + 4 子瓦片中心 `cs_tiles`，`ProbeUpdate::Filter` 运行于 `AsyncCompute`）与带 Chebyshev 矩和视无关重定位的 `IrradianceVolume`（`fieldVisibility` 直接使用 Chebyshev 可见度无人工下限、64 线程 `radiance_filter`、`AsyncCompute` `IrradianceIntegrate`/`IrradianceOcclusion` 与 WorldCache 补洞扣减重复天空 SH）；
    - **近场屏幕层 `Gi12`**　以 $16\times 16$ 均匀屏幕探针与半数额外自适应探针覆盖几何突变，每探针恒定 64 条射线并按 PDF 将方向 1 拆 4。默认硬件波前路径拆为 1024 桶空间+八面体方向相干计数排序（4×4 屏幕瓦片 × 64 八面体方向锥：`GiBinCount -> GiBinPrefix -> GiBinScatter`）+ 纯射线追踪（`Gi12TraceProbes` / `Gi12EvalFar` / `Gi12TraceResume` / `GiTraceBounces`）+ 命中解码（`Gi12DecodeHits` / `GiBounceDecodeHits`）+ 命中着色（`Gi12ShadeHits` / `GiBounceShadeHits`）；`AsyncCompute` 执行 `Gi12::{Scatter, Filter1..3}`，`cs_scatter` 先钳制再乘倍率。硬件二次弹射通过 `GiPush.sky` 采样 `SkyPrefilter` 并跳过零值续写；滤波与积分共享 `filterProbeBin`，以波内矩规约与寄存器内 L2 SH 卷积重建间接光，接收面保留电介质 Fresnel 权重 `(1 - F)`。
 
+### 分辨率、灯光和缓存切换
+
+[提案容量](../../crates/render-lighting/src/direct.rs)按实际上传的局部光和采样步长计算。每个阴影任务用低两位存样本槽，剩余 30 位存提案索引。申请缓冲前还要保证队列计数加 63 后能用 32 位整数求派发组数。
+
+| 当帧路径 | 瞬态资源与失效规则 |
+| --- | --- |
+| 有局部光的 MegaLights | 每个采样格分配一个数据包和所选样本数对应的任务槽，每个 8×8 像素块有一条可见性投票记录 |
+| 仅全局光的 MegaLights | 保留一个数据包、一条投票记录和 16 B 的间接派发头。提案立即返回，可见性派发组数为零。可见性历史与启用的颜色历史保持完整尺寸，分别清空头部与尾部的有效标记 |
+| Gi12 纯屏幕 | 保留每探针 64 条主射线。放置阶段写入 16 B 空弹射队列头，二次派发组数为零，不申请 `GiShadeQueue` |
+| Gi12 表面 TLAS 可用 | 波前或屏幕优先混合路径都按每条主射线最多一个弹射任务和一个着色任务预留容量。波前路径在方向缓存未发布时，`GiFarMissQueue` 和 `GiResumeQueue` 各只保留 16 B 头 |
+
+[屏幕探针](../../crates/render-lighting/src/gi.rs)按 64 位整数计算网格和一半自适应余量，检查 23 位探针索引后再收窄。[硬件追踪](../../crates/render-lighting/src/gi/wavefront.rs)根据本帧发布的 `DirectionalCache` 决定远场容量。切换时以实际绑定为准，其他功能也可能请求该缓存。瞬态池按尺寸检查复用，历史缓冲按视口、帧号和信号校验。申请字节之差不能直接当成设备显存峰值之差。
+
 ### 图契约、计算方法与适用条件
 
 #### 图资源、缓存有效性与 `DiffuseExitance` 消费约束
 
-- **天空与云场缓存键**　`SkyLut` 的晴天空视、球谐与预滤波缓存键包含地面海拔、夜间地平线辉光强度与三通道颜色。云场按实际上传覆盖率复用（`Overcast` 取 `1.0`），管线创建并记录节点后登记缓存状态（由 `src/tests.rs` 校验）。
+- **天空与云场缓存键**　`SkyLut` 的晴天空视、球谐与预滤波缓存键包含地面海拔、夜间地平线辉光强度与三通道颜色。云场按实际上传覆盖率复用，`Overcast` 取 `1.0`。管线创建并记录节点后登记缓存状态。
 - **跨阶段工作集与 `SkySH` 依赖**　直接光提案与随机样本、世界缓存分配、Gi12 资源与 BRDF、两类探针卷（按常量泛型分槽）、辐照度图集与插值样本均通过 `BlackboardSlot` 发布并接受写审计。光源网格父/子层声明相机与主光缓冲读取，世界缓存直射与 Gi12 硬件命中着色声明经相机间接读取的 `SkySH`（由 `SkyState::bind_frame` 绑定 `sky_sh_buf`）。
+- **间接地址与材质读取**　`GiProjectBrdf` 在判断像素历史有效性前就读取 `world_light_grid`。远场求值 `Gi12EvalFar` 与世界缓存传播 `PropagateWorldCache` 都经 `vis_frame_buf` 取得反馈地址，后者包括父级联查询被拒绝的分支。硬件 `TraceWorldCache`、两种探针卷与 Gi12 的命中解码、Gi12 混合追踪经 [secondary_surface_reads](../../crates/engine-render-core/src/context.rs) 登记 RVT 卷表、页表和物理图集。纯求交和仅着色阶段不增加 RVT 采样依赖。
 - **WorldCache 天空补洞扣减**　[Gi12Resolve](../../shaders/lighting/gi/gi_resolve.slang) 探针缺失时用 `WorldCache` 近期样本补光。由于仅硬件射线确认未命中才在 [queryWorldSurface](../../shaders/lighting/world_cache/world_cache_trace.slang) 中写入天空，表面 TLAS 有效时（含屏幕优先且允许硬件续查的 `Mega`），`Gi12Resolve` 与 `IrradianceResolve` 读取 `sky_sh_buf` 扣除已计入环境光的天空项。纯屏幕射线未命中返回零则直接使用缓存辐射度。模式切换时 `worldStamp` 硬件标志隔离缓存代次，`ViewHistory` 在表面查询能力变化时重置像素与方向历史。
 - **二维派发共享工具**　世界缓存、Gi12 与方向探针共用 [dispatch.rs](../../crates/engine-render-core/src/dispatch.rs)（`dispatch_groups` / `dispatch_64`）与 [dispatch_queue.slang](../../shaders/sampling/dispatch_queue.slang)（按 `DISPATCH_ROW_GROUPS = 65535` 还原线性下标）。
 - **`DiffuseExitance` 消费节点**（与 `RawDirect` 语义分离，详见 [contracts-and-interfaces.md](../contracts-and-interfaces.md)）：
@@ -60,7 +74,7 @@
 
 #### 视差重投影方向缓存与 `Gi12` 恒定 64 射线 PDF 分裂（`shaders/lighting/radiance/radiance_cache.slang`、`shaders/lighting/gi/gi_*.slang`）
 - **方向探针视差重投影**　复用相邻探针命中点重投影至当前着色方向时直接对 `bounce + sky` 做角重采样（不做立体角雅可比缩放），并经 64 线程空间滤波与 `rcBlocked` 局部遮挡门控保持漏光隔离。
-- **`Gi12` 恒定工作量重要性分裂与二次天空弹射（`GiScheduleRays` / `GiTraceBounces`）**　融合归一化时间亮度先验、`farGuide`（未观测方向回退至探针均值）与接收面 L2 余弦瓣密度后，选出 PDF 最高的 **16 个立体角格点各 1 拆 4**（产生 64 条精细子射线，`cs_scatter` 先钳制权重再乘分裂系数保证精确 4× 上限），同时**停用 PDF 最低的 48 个格点**，使每个 $8\times 8$ 探针在无变长发散的前提下严格保持 $64 - 16 - 48 + 16\times 4 = \mathbf{64}$ 条射线。首跳命中后按俄罗斯轮盘赌 $p_{\text{rr}} = \operatorname{clamp}(\max_{\text{rgb}}(\rho_d), 0, 0.75)$ 追踪余弦加权二次漫反射弹射，未命中几何时经 `GiPush.sky` 采样 `SkyPrefilter` 闭合二次天空漫反射。
+- **`Gi12` 方向分裂与弹射**　[方向调度器](../../shaders/lighting/gi/gi_schedule.slang)融合时间亮度先验、远场引导与接收面 L2 余弦瓣密度。每次分裂将一个高权重方向拆成四条子射线，同时停用三个可让出预算的低权重方向。单个探针最多分裂 16 次，始终保留 64 条射线。硬件路径对缺少缓存的漫反射命中按反射率抽样二次弹射，射线未命中几何时采样 `SkyPrefilter`。
 
 ## 修改与扩展
 
@@ -70,11 +84,11 @@
 
 ```text
 crates/render-lighting/
-├── build.rs                # 97 个 Slang Compute 目标，经 ShaderTarget::define 注入特化与变体宏
+├── build.rs                # Slang 计算目标与材质特化宏
 └── src/
     ├── lib.rs              # 天空大气 LUT（SkyLutDirtyKey 脏跳过）与半分辨率 HZB GTAO 系统
     ├── pipelines.rs        # SkyGtao / Direct / WorldCache / Gi12 / Radiance / IrradianceField 六组惰性管线束
-    ├── light_grid.rs       # 两级对数 Froxel 视锥光源裁剪（400 B LDS 双索引位弹出）
+    ├── light_grid.rs       # 两级对数 Froxel 光源裁剪与全局光头
     ├── world_grid.rs       # WorldLightGrid 与 WorldOccluders 世界空间体素光源/遮挡索引
     ├── direct.rs           # MegaLights 提案、可见性追踪与主直接光
     │   └── filter.rs       # 直接光时域/空域重构（72 B FilterPush）与可见性引导哈希滤波
@@ -84,16 +98,16 @@ crates/render-lighting/
     ├── irradiance.rs       # 带探针重定位与 Chebyshev 方差遮挡矩的世界辐照度体积（IrradianceSamples 单帧瞬态池化）
     ├── gi.rs               # Gi12 均匀+自适应屏幕探针、恒定 64 射线重分配与管线编排
     │   └── resolve.rs & wavefront.rs # 方向散射/三遍滤波/解析与 1024 桶空间+方向相干排序波前追踪
-    ├── tests.rs            # SkyLutDirtyKey 与云场覆盖率上传参数回归
+    ├── tests.rs            # 云场覆盖率与上传参数一致性回归
     └── schedule.rs         # add_environment_systems / add_direct_systems 环境与直接光图编排
         └── indirect.rs     # add_indirect_systems 间接光图编排（WorldCache / ProbeVolume / Gi12 / IrradianceField）
 ```
 
 ## 验证与排障
 
-在仓库根目录运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。
+在仓库根目录执行 `cargo test --locked --offline -p render-lighting --lib`，核对奇数尺寸、采样预算、空局部光、表面 TLAS 与方向缓存切换、索引溢出和云场覆盖率。这些 CPU 用例只验证容量与缓存键。
 
-由单灯和已知材质分离漫反射与镜面贡献，随后增加遮挡和环境光。移动镜头时核对缓存重用、漏光与闪烁，并用独立时间戳检查各阶段耗时。
+运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`，在[实际帧图断言](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/graph/contracts.rs)中核查读依赖。首帧检查 `GiProjectBrdf` 的世界光网格读取，启用方向缓存后检查远场求值和续查。比较纯屏幕与硬件路径时同时检查射线计数、资源校验、画面和独立时间戳。设备未执行的路径单列。
 
 ### 关联文档
 

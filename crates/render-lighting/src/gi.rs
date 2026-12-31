@@ -93,7 +93,7 @@ pub(super) struct GiResources {
     pub(super) scratch: ComputeBuffer,
     pub(super) work: ComputeBuffer,
     pub(super) bounces: ComputeBuffer,
-    pub(super) shade_jobs: ComputeBuffer,
+    pub(super) shade_jobs: Option<ComputeBuffer>,
     pub(super) rays: ComputeBuffer,
 }
 
@@ -139,14 +139,45 @@ pub(crate) fn diffuse_guide(
     Ok(guide.address)
 }
 
+struct ProbeLayout {
+    tiles: u32,
+    count: u32,
+    jobs: u64,
+    hardware_jobs: u64,
+}
+
+impl ProbeLayout {
+    fn new(w: u32, h: u32, surface_tlas: u64) -> Result<Self> {
+        let tiles = u64::from(w.div_ceil(PROBE_SPACING)) * u64::from(h.div_ceil(PROBE_SPACING));
+        let count = tiles + tiles / 2;
+        anyhow::ensure!(
+            (1..=1 << 23).contains(&count),
+            "screen probe count {count} for {w}x{h} outside packed ray format"
+        );
+        let jobs = count * u64::from(RAYS);
+        Ok(Self {
+            tiles: tiles as u32,
+            count: count as u32,
+            jobs,
+            hardware_jobs: if surface_tlas == 0 { 0 } else { jobs },
+        })
+    }
+
+    // Only the trace stage knows whether a directional volume was
+    // published. cs_trace_primary checks this address before appending.
+    fn far_queue_bytes(jobs: u64, directional: u64) -> u64 {
+        if directional == 0 { 16 } else { 16 + jobs * 4 }
+    }
+}
+
 fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackboard) -> Result<()> {
     let t = &env.gpu_scene.viewport.targets;
-    let tiles = t.width.div_ceil(PROBE_SPACING) * t.height.div_ceil(PROBE_SPACING);
-    let count = tiles + tiles / 2;
-    anyhow::ensure!(
-        count <= 1 << 23,
-        "screen probe index exceeds packed ray format"
-    );
+    let ProbeLayout {
+        tiles,
+        count,
+        jobs,
+        hardware_jobs,
+    } = ProbeLayout::new(t.width, t.height, env.gpu_scene.world.rays.surface())?;
     let slots = u64::from(count);
     // One contiguous span per tile and a single adaptive allocation head.
     let directory = u64::from(tiles) * 8 + 4;
@@ -173,21 +204,24 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     )?;
     // Eight adaptive candidates per tile retire before directional filtering.
     let scratch = env.transient_buffer_bytes(rdg, engine_render_core::buf::GI_SCRATCH, bytes)?;
-    let jobs = slots * u64::from(RAYS);
     let work =
         env.transient_queue_bytes(rdg, engine_render_core::buf::GI_RAY_QUEUE, 16 + jobs * 4)?;
-    // Only a cache miss with a diffuse receiver can enqueue a second
-    // ray. The worst case is one 24-byte job per primary ray.
+    // Only USE_RAY_QUERY appends bounces or shade jobs. cs_place still
+    // initializes the indirect bounce header for a screen-only trace.
     let bounces = env.transient_queue_bytes(
         rdg,
         engine_render_core::buf::GI_BOUNCE_QUEUE,
-        16 + jobs * lighting_stride::BOUNCE_JOB,
+        16 + hardware_jobs * lighting_stride::BOUNCE_JOB,
     )?;
-    let shade_jobs = env.transient_queue_bytes(
-        rdg,
-        engine_render_core::buf::GI_SHADE_QUEUE,
-        16 + jobs * lighting_stride::GI_SHADE_JOB,
-    )?;
+    let shade_jobs = if hardware_jobs == 0 {
+        None
+    } else {
+        Some(env.transient_queue_bytes(
+            rdg,
+            engine_render_core::buf::GI_SHADE_QUEUE,
+            16 + hardware_jobs * lighting_stride::GI_SHADE_JOB,
+        )?)
+    };
     let rays = env.transient_buffer_typed(rdg, engine_render_core::buf::GI_RAY_LIGHTS, jobs)?;
     bb.insert_slot::<GiResources>(GiResources {
         seeds: ScreenProbeSeeds { samples, count },
@@ -334,8 +368,9 @@ fn record_placement(
             if let Some(old) = pixels.previous {
                 pc.history_src = old.address;
                 buffers.push((old.id, Read));
-                buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
             }
+            // neighborSH evaluates historyLighting before checking historySrc.
+            buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
             bb.insert_slot::<ScreenProbeSeeds>(seeds);
             bb.insert_slot::<ScreenBrdf>(ScreenBrdf(brdf));
             (
@@ -453,5 +488,47 @@ impl RenderSystem for Gi12 {
             Filter3 => resolve::record_filter(FilterStage::Filter3, env, rdg, res, pc),
             Resolve => resolve::record_screen_resolve(env, rdg, bb, res, pc),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_trace_keeps_primary_capacity_without_hardware_payloads() -> Result<()> {
+        for (w, h) in [(1u32, 1u32), (17, 39), (1920, 1080), (3840, 2160)] {
+            let tiles = w.div_ceil(16) * h.div_ceil(16);
+            let expected = u64::from(tiles + tiles / 2) * 64;
+            for tlas in [0, 0x1000, 0, 0x2000] {
+                let layout = ProbeLayout::new(w, h, tlas)?;
+                assert_eq!(layout.jobs, expected);
+                assert_eq!(layout.hardware_jobs, if tlas == 0 { 0 } else { expected });
+                if tlas != 0 {
+                    for directional in [0x3000, 0, 0x4000] {
+                        let bytes = ProbeLayout::far_queue_bytes(layout.jobs, directional);
+                        assert_eq!(
+                            bytes,
+                            if directional == 0 {
+                                16
+                            } else {
+                                16 + expected * 4
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_capacity_rejects_grid_overflow_before_packing() -> Result<()> {
+        let last = (1 << 24) / 3;
+        assert_eq!(ProbeLayout::new(last * 16, 1, 1)?.count, (1 << 23) - 1);
+        for (w, h) in [(0, 1), (last * 16 + 1, 1), (u32::MAX, u32::MAX)] {
+            assert!(ProbeLayout::new(w, h, 0).is_err());
+        }
+        Ok(())
     }
 }

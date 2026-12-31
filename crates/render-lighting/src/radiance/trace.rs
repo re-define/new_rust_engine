@@ -4,7 +4,6 @@
 //! - Stages 2 & 3 (`record_decode_and_shade`, `RdgQueue::Graphics`): Pure-compute hit decode +
 //!   Screen/WorldCache resolve (0 RayQuery VGPRs) followed by compacted uncached diffuse hit shading.
 use super::{ProbePipelines, Push, Resources, WavefrontHits, pick};
-use crate::pipelines::select_ray_traversal_pipeline;
 use anyhow::Result;
 use engine_render_core::buf::IndirectQueueLayout;
 use engine_render_core::layout::draw_flags::{RC_COST_BUDGET, RC_MAX_UPDATES};
@@ -78,8 +77,7 @@ pub(super) fn record_trace_rays<const IRRADIANCE: bool>(
         ),
     ];
     env.secondary_reads(rdg, &mut trace_bufs);
-    let trace_pipe = select_ray_traversal_pipeline(
-        &env.gpu_scene.world.rays,
+    let trace_pipe = env.gpu_scene.world.rays.select_traversal_pipeline(
         pipes.fixed_trace_rays,
         pipes.no_vm_trace_rays,
         pipes.trace_rays,
@@ -127,7 +125,7 @@ pub(super) fn record_decode_and_shade<const IRRADIANCE: bool>(
     input.pc.sky_sh = sky.sky_sh_bda;
 
     // Stage 2: Pure-compute decode + Screen/WorldCache resolve.
-    let decode_imgs = Vec::from(crate::gbuf_motion_reads(bb));
+    let mut decode_imgs = Vec::from(crate::gbuf_motion_reads(bb));
     let mut decode_bufs = vec![
         (rdg.track_buffer(f.camera_buf.handle), Read),
         (work.id, Read),
@@ -148,7 +146,7 @@ pub(super) fn record_decode_and_shade<const IRRADIANCE: bool>(
     if let Some(c) = input.world {
         decode_bufs.push((c.id, Read));
     }
-    env.secondary_reads(rdg, &mut decode_bufs);
+    env.secondary_surface_reads(rdg, &mut decode_imgs, &mut decode_bufs);
     let decode_pipe = if !env.gpu_scene.world.rays.has_interpreted_materials() {
         input.pipes.no_vm_decode_hits
     } else {
