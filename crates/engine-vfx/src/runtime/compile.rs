@@ -56,9 +56,9 @@ pub(super) fn encode_emitter(
             em.forces.curl_strength,
             em.forces.curl_frequency,
             em.forces.curl_speed,
-            em.forces
-                .ground_bounce_y
-                .map_or(-10000.0, |gy| gy - ctx.camera_world_pos.y as f32),
+            em.forces.ground_bounce_y.map_or(-10000.0, |gy| {
+                (f64::from(gy) - ctx.camera_world_pos.y) as f32
+            }),
         ],
         vortex_axis_strength: [
             vortex_axis.x,

@@ -86,7 +86,14 @@ impl VfxWorld {
 
     /// Replacing a named asset affects future spawns. Existing instances retain their
     /// corresponding emitter definitions and burst schedules until retirement.
-    pub fn register_system(&mut self, asset: VfxSystemAsset) -> VfxSystemId {
+    pub fn register_system(&mut self, mut asset: VfxSystemAsset) -> VfxSystemId {
+        // Instances share this immutable schedule. Keep untriggerable NaNs after all
+        // ordered times, including -NaN, so a cursor can stop at the first future burst.
+        for em in &mut asset.emitters {
+            em.spawn.bursts.sort_unstable_by(|(a, _), (b, _)| {
+                a.is_nan().cmp(&b.is_nan()).then_with(|| a.total_cmp(b))
+            });
+        }
         if let Some(&existing) = self.name_to_id.get(&asset.name) {
             self.assets[existing.0 as usize] = Arc::new(asset);
             return existing;
@@ -152,7 +159,7 @@ impl VfxWorld {
                 VfxRenderer::Sprite(_) => VfxEmitterState::Sprite(SpriteEmitterState {
                     spawn_accumulator: 0.0,
                     particles_until_s: 0.0,
-                    fired_bursts: vec![false; em.spawn.bursts.len()],
+                    next_burst: 0,
                     prev_origin: world_offset(position, rotation, em.local_offset, scale),
                     distance_accum: 0.0,
                     emitter_slot: self

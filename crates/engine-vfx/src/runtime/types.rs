@@ -87,7 +87,7 @@ pub(super) enum VfxEmitterState {
 pub(super) struct SpriteEmitterState {
     pub spawn_accumulator: f32,
     pub particles_until_s: f64,
-    pub fired_bursts: Vec<bool>,
+    pub next_burst: usize,
     pub prev_origin: DVec3,
     pub distance_accum: f32,
     /// Persistent GPU emitter constant table slot (`0..GPU_VFX_PERSISTENT_EMITTERS`)
@@ -128,11 +128,11 @@ impl SpriteEmitterState {
 
     fn consume_bursts(&mut self, spawn: &EmitterSpawn, age_s: f32) -> u32 {
         let mut count = 0u32;
-        for (fired, &(trigger, n)) in self.fired_bursts.iter_mut().zip(&spawn.bursts) {
-            if !*fired && age_s >= trigger {
-                *fired = true;
-                count = count.saturating_add(n);
-            }
+        while let Some(&(trigger, n)) = spawn.bursts.get(self.next_burst)
+            && age_s >= trigger
+        {
+            self.next_burst += 1;
+            count = count.saturating_add(n);
         }
         count
     }
@@ -176,7 +176,7 @@ impl VfxSystemInstance {
                 self.age_s %= duration;
                 for es in &mut self.emitter_states {
                     if let VfxEmitterState::Sprite(s) = es {
-                        s.fired_bursts.fill(false);
+                        s.next_burst = 0;
                     }
                 }
             }

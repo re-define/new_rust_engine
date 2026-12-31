@@ -45,14 +45,15 @@
 
 ### 跨模块协议与大世界坐标契约
 
-- **FP64 权威存储 $\to$ 相机相对 FP32 编译**　`VfxWorld` 内部发射器原点、移动历史、刀光采样与闪电端点均采用 `DVec3`。`tick_and_compile(dt, camera_world_pos)` 编译 `VfxFramePacket` 时统一减去 `camera_world_pos`（含地面反弹平面 $y_{\text{rel}} = y_{\text{ground}} - P_{\text{cam},y}$），渲染侧每帧再向存活 GPU 粒子池注入 `cam_shift = prev_cam - cur_cam`，保持大世界远原点精度。
+- **相机相对坐标**　`VfxWorld` 内部发射器原点、移动历史、刀光采样与闪电端点均采用 `DVec3`。[`encode_emitter`](../../crates/engine-vfx/src/runtime/compile.rs) 将资产中的 `ground_bounce_y` 从 `f32` 扩为 `f64`，减去相机高度后才将差值写入 `curl_ground.w`。这能保留相机的亚米位移，地面本身仍受资产精度限制。[`niagara_sim.slang`](../../shaders/effects/niagara_sim.slang) 每帧以 `cam_shift = prev_cam - cur_cam` 更新存活粒子和持久表，世界空间有状态粒子使用该平面反弹。
 - **提取与渲染**　游戏线程的 `engine-sim::VfxExtractor` 依次同步挂载变换、采样丝带、编译帧包，通过 `SnapshotExtensions` 发布 `VfxFramePacket`（有动态灯时同时发布 `DynamicLightPacket`）。首个有 GPU 工作的帧包及空闲后恢复的首包设置 `reset_pool`，仅含灯光的帧不启动粒子计算。
 - **注册与实例版本**　同名注册保留 `VfxSystemId`。运行中实例持有创建时的 `Arc<VfxSystemAsset>`，新实例读取新版本，避免旧实例的爆发记录和发射器布局错配。
 - **持久槽位与单帧预算**　创建前整体检查 Sprite 槽位需求，不足或系统 ID 无效时 `spawn_system` / `spawn_attached_system` 返回 `None` 且不部分占槽。事件通道仅尝试当帧投递。退役时仍有存活粒子的槽位保留至模拟时钟达到最后一批粒子的寿命上界后按需回收。视距外和超出单帧描述符预算的发射器仍推进爆发记录与位移原点，恢复时不补发过期粒子。
 
 ### 计算方法与适用条件
 
-#### 三路发射率分数累加器（`src/runtime/mod.rs`）
+#### 爆发时刻与连续发射（[`src/runtime/types.rs`](../../crates/engine-vfx/src/runtime/types.rs)）
+- **爆发**　`register_system` 将发射时刻排序一次，无法触发的 NaN 排在末尾。每个 Sprite 实例独立维护下一条记录的位置，单帧只消费到期项，同刻计数饱和相加。视距和描述符预算裁剪仍推进位置，循环重启时归零。同名替换的旧实例继续沿旧资产的时间表推进。
 - **连续速率**　$A_r \leftarrow A_r + r_{\text{sec}}\Delta t,\ n_r = \lfloor A_r \rfloor,\ A_r \leftarrow A_r - n_r$。
 - **每米位移发射**　初始原点包含缩放和旋转后的局部偏移，静止实例首帧位移为零。$A_d \leftarrow A_d + \|\mathbf{x}_t - \mathbf{x}_{t-1}\|_2 \cdot r_{\text{meter}},\ n_d = \min(64, \lfloor A_d \rfloor),\ A_d \leftarrow A_d - \lfloor A_d \rfloor$。
 - **4 节点分段线性曲线**　对归一化年龄 $u \in [0, 1]$，令 $t = 3\operatorname{clamp}(u, 0, 1)$，$i = \min(\lfloor t \rfloor, 2)$，$f = t - i$，输出 $(1 - f)S_i + f S_{i+1}$。
@@ -75,7 +76,7 @@ $$\mathbf{p}_i = \operatorname{lerp}(\mathbf{p}_{\text{start}}, \mathbf{p}_{\tex
 
 在仓库根目录运行 `cargo test --locked -p engine-vfx`。
 
-在静止、瞬移和大坐标下检查发射量与丝带断点。用时间切片对照累计粒子数。布局变更还要跑实际上传和绘制，排查跨帧残留。
+[`runtime/tests.rs`](../../crates/engine-vfx/src/runtime/tests.rs) 在 CPU 帧包中核对错峰生成的实例、乱序与同刻爆发、循环和裁剪恢复，还在 $2^{24}$ 米高度对照地面与发射器的相机相对坐标。布局变更还要跑实际上传和绘制，排查跨帧残留。
 
 ### 关联文档
 

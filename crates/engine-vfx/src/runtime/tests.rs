@@ -171,6 +171,67 @@ fn spawn_at_origin(world: &mut VfxWorld, id: VfxSystemId) -> Option<VfxInstanceH
 }
 
 #[test]
+fn unordered_bursts_keep_independent_cursors_across_culling_and_loop_boundaries() {
+    let mut world = VfxWorld::new();
+    let mut asset = VfxSystemAsset::new("cycles", 0.125).with_emitter(VfxEmitterAsset {
+        spawn: EmitterSpawn {
+            bursts: vec![
+                (0.0625, 4),
+                (-f32::NAN, 100),
+                (0.09375, 9),
+                (0., 3),
+                (0.0625, 7),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    asset.loop_behavior = crate::asset::LoopBehavior::Infinite;
+    let id = world.register_system(asset);
+    let step = |world: &mut VfxWorld, camera| {
+        world
+            .tick_and_compile(0.03125, camera)
+            .spawns
+            .into_iter()
+            .map(|batch| (batch.header[0], batch.header[1]))
+            .collect::<Vec<_>>()
+    };
+    spawn_at_origin(&mut world, id).unwrap();
+    assert_eq!(step(&mut world, DVec3::ZERO), [(0, 3)]);
+    spawn_at_origin(&mut world, id).unwrap();
+    assert_eq!(step(&mut world, DVec3::ZERO), [(0, 11), (1, 3)]);
+    assert!(step(&mut world, DVec3::X * 500.).is_empty());
+    assert_eq!(step(&mut world, DVec3::ZERO), [(0, 3), (1, 9)]);
+    assert_eq!(step(&mut world, DVec3::ZERO), [(1, 3)]);
+    assert_eq!(step(&mut world, DVec3::ZERO), [(0, 11)]);
+}
+
+#[test]
+fn ground_plane_stays_aligned_with_emitter_at_large_camera_heights() {
+    let mut world = VfxWorld::new();
+    let height = 16_777_216.0;
+    let id = world.register_system(VfxSystemAsset::new("bounce", 1.0).with_emitter(
+        VfxEmitterAsset {
+            forces: crate::asset::ForceModules {
+                ground_bounce_y: Some(height),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ));
+    let origin = DVec3::Y * f64::from(height);
+    world
+        .spawn_system(id, origin, Quat::IDENTITY, 1.0, [1.0; 3])
+        .unwrap();
+    for offset in [0.25, -0.5] {
+        let packet = world.tick_and_compile(0.01, origin + DVec3::Y * offset);
+        let emitter = &packet.emitters[0];
+        assert_eq!(emitter.origin_scale[1], -offset as f32);
+        assert_eq!(emitter.curl_ground[3], emitter.origin_scale[1]);
+    }
+}
+
+#[test]
 fn slot_reservation_is_atomic_and_respects_lingering_gpu_particles() {
     let mut world = VfxWorld::new();
     let burst = world.register_system(VfxSystemAsset::new("burst", 0.01).with_emitter(
