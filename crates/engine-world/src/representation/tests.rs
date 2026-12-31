@@ -23,6 +23,43 @@ fn leaf(i: u32) -> RepresentationNode {
         children: Vec::new(),
     }
 }
+fn two_leaf_tree(outer_x: f64, error_m: f32) -> Result<RepresentationIndex> {
+    let mut outer = leaf(2);
+    outer.min.x = outer_x;
+    outer.max.x = outer_x;
+    let parent = RepresentationNode {
+        min: outer.min.min(DVec3::ZERO),
+        max: outer.max.max(DVec3::Y),
+        level: 1,
+        error_m,
+        original: 0..0,
+        aggregate: 4..5,
+        children: vec![0, 1],
+        horizon: true,
+    };
+    RepresentationIndex::new(config(), vec![leaf(0), outer, parent], 5)
+}
+
+fn streaming_plan_config(
+    hlod_horizon_m: f32,
+    hlod_ahead_m: f32,
+    retention_s: f32,
+) -> StreamingConfig {
+    StreamingConfig {
+        loading_range_m: 32.,
+        preload_margin_m: 16.,
+        hlod_horizon_m,
+        ring_hysteresis_m: 2.,
+        view_coverage: Some(crate::ViewCoverage {
+            detail_ahead_m: 0.,
+            hlod_ahead_m,
+            prediction_limit_m: 50.,
+            retention_s,
+        }),
+        ..Default::default()
+    }
+}
+
 fn select(index: &mut RepresentationIndex, x: f64, height: u32) -> &RepresentationSelection {
     let view = StreamView::new(-DVec3::X, std::f32::consts::FRAC_PI_2, 1.).with_height(height);
     let cfg = StreamingConfig {
@@ -38,12 +75,7 @@ fn select(index: &mut RepresentationIndex, x: f64, height: u32) -> &Representati
 
 #[test]
 fn exclusive_cut_warms_next_level_and_holds_the_previous_side_in_the_band() -> Result<()> {
-    let mut parent = leaf(4);
-    parent.original = 0..0;
-    parent.aggregate = 4..5;
-    parent.level = 1;
-    parent.children = vec![0, 1];
-    let mut index = RepresentationIndex::new(config(), vec![leaf(0), leaf(2), parent], 5)?;
+    let mut index = two_leaf_tree(0., 0.)?;
     let near = select(&mut index, 37., 720);
     assert_eq!(near.visible, [0, 2]);
     assert_eq!(near.prewarm, [1, 3]);
@@ -75,19 +107,7 @@ fn sparse_forest_visits_local_roots_and_retires_previous_view_after_a_turn() -> 
         })
         .collect();
     let mut index = RepresentationIndex::new(config(), nodes, count * 2)?;
-    let cfg = StreamingConfig {
-        loading_range_m: 32.,
-        preload_margin_m: 16.,
-        hlod_horizon_m: 82.,
-        ring_hysteresis_m: 2.,
-        view_coverage: Some(crate::ViewCoverage {
-            detail_ahead_m: 0.,
-            hlod_ahead_m: 0.,
-            prediction_limit_m: 50.,
-            retention_s: 0.4,
-        }),
-        ..Default::default()
-    };
+    let cfg = streaming_plan_config(82., 0., 0.4);
     let start = cfg.plan(StreamSources::camera(DVec3::ZERO), StreamView::default());
     index.resolve(&start, None);
     assert_eq!(index.selection.visible, [count]);
@@ -113,29 +133,8 @@ fn sparse_forest_visits_local_roots_and_retires_previous_view_after_a_turn() -> 
 
 #[test]
 fn a_split_prewarm_band_includes_the_retained_outer_child() -> Result<()> {
-    let mut outer = leaf(2);
-    outer.min.x = -70.;
-    outer.max.x = -70.;
-    let mut parent = leaf(4);
-    parent.min.x = -70.;
-    parent.level = 1;
-    parent.original = 0..0;
-    parent.aggregate = 4..5;
-    parent.children = vec![0, 1];
-    let mut index = RepresentationIndex::new(config(), vec![leaf(0), outer, parent], 5)?;
-    let cfg = StreamingConfig {
-        loading_range_m: 32.,
-        preload_margin_m: 16.,
-        hlod_horizon_m: 120.,
-        ring_hysteresis_m: 2.,
-        view_coverage: Some(crate::ViewCoverage {
-            detail_ahead_m: 0.,
-            hlod_ahead_m: 0.,
-            prediction_limit_m: 50.,
-            retention_s: 0.5,
-        }),
-        ..Default::default()
-    };
+    let mut index = two_leaf_tree(-70., 0.)?;
+    let cfg = streaming_plan_config(120., 0., 0.5);
     let plan = |x| cfg.plan(StreamSources::camera(DVec3::X * x), StreamView::default());
     index.resolve(&plan(110.), None);
     assert_eq!(index.selection.visible, [4]);
@@ -151,26 +150,8 @@ fn a_split_prewarm_band_includes_the_retained_outer_child() -> Result<()> {
 
 #[test]
 fn a_retiring_subtree_obeys_the_new_lens_without_dropping_its_leaves() -> Result<()> {
-    let mut parent = leaf(4);
-    parent.level = 1;
-    parent.error_m = 0.25;
-    parent.original = 0..0;
-    parent.aggregate = 4..5;
-    parent.children = vec![0, 1];
-    let mut index = RepresentationIndex::new(config(), vec![leaf(0), leaf(2), parent], 5)?;
-    let cfg = StreamingConfig {
-        loading_range_m: 32.,
-        preload_margin_m: 16.,
-        hlod_horizon_m: 82.,
-        ring_hysteresis_m: 2.,
-        view_coverage: Some(crate::ViewCoverage {
-            detail_ahead_m: 0.,
-            hlod_ahead_m: 120.,
-            prediction_limit_m: 50.,
-            retention_s: 0.5,
-        }),
-        ..Default::default()
-    };
+    let mut index = two_leaf_tree(0., 0.25)?;
+    let cfg = streaming_plan_config(82., 120., 0.5);
     let plan = |dir, height| {
         cfg.plan(
             StreamSources::camera(DVec3::X * 110.),

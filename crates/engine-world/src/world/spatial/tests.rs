@@ -195,22 +195,30 @@ fn a_stale_crossing_cannot_rewind_a_transform_or_move_a_reused_slot() -> Result<
     Ok(())
 }
 
+// Reserve all remaining blocks in separate cells, away from the migration route.
+// Removing the last occupant releases exactly one full block.
+fn fill_other_cells(w: &mut World, route_blocks: u32) -> Result<EntityId> {
+    assert_eq!(w.arena().used_blocks_count(), route_blocks);
+    let mut last = None;
+    for i in 0..w.arena().free_blocks_count() {
+        last = Some(mobile(w, DVec3::X * (1024. + f64::from(i) * 256.))?);
+    }
+    assert_eq!(w.arena().free_blocks_count(), 0);
+    Ok(last.expect("expected room for at least one unrelated cell"))
+}
+
 #[test]
 fn blocked_destination_retries_without_losing_the_source() -> Result<()> {
     let mut w = World::new(Default::default(), 1)?;
     let id = mobile(&mut w, DVec3::ONE)?;
     let neighbor = mobile(&mut w, DVec3::ONE)?;
-    let mut occupied = Vec::new();
-    for i in 0..15 {
-        occupied.push(mobile(&mut w, DVec3::X * (1024. + i as f64 * 256.))?);
-    }
-    assert_eq!(w.arena().free_blocks_count(), 0);
+    let releasable = fill_other_cells(&mut w, 1)?;
     w.set_world_transform(id, DVec3::X * 160., Quat::IDENTITY, None);
     assert!(w.migrate_dirty().is_err());
     assert!(w.chunk(IVec3::X).is_none());
     assert_eq!(w.location(id).unwrap().chunk_coord(), IVec3::ZERO);
     assert_eq!(w.world_position(neighbor), Some(DVec3::ONE));
-    w.despawn(occupied.pop().unwrap());
+    w.despawn(releasable);
     assert_eq!(w.migrate_dirty()?, 1);
     w.unload_chunk(IVec3::ZERO);
     assert!(w.is_alive(id));
@@ -266,10 +274,7 @@ fn full_arena_can_rehome_an_isolated_actor_and_hysteresis_avoids_ping_pong() -> 
     let mut w = World::new(Default::default(), 1)?;
     let id = mobile(&mut w, DVec3::ONE)?;
     let addr = w.location(id).unwrap().archetype_row();
-    for i in 0..15 {
-        mobile(&mut w, DVec3::X * (1024. + i as f64 * 256.))?;
-    }
-    assert_eq!(w.arena().free_blocks_count(), 0);
+    fill_other_cells(&mut w, 1)?;
     for _ in 0..50 {
         for (x, count) in [(128.5, 0), (131., 1), (127.5, 0), (125., 1)] {
             w.set_world_transform(id, DVec3::X * x, Quat::IDENTITY, None);
@@ -329,10 +334,7 @@ fn full_runtime_blocks_exchange_rows_without_allocating_another_block() -> Resul
             actors.push((id, tag, w.location(id).unwrap().archetype_row()));
         }
     }
-    for i in 0..14 {
-        mobile(&mut w, DVec3::X * (1024. + i as f64 * 256.))?;
-    }
-    assert_eq!(w.arena().free_blocks_count(), 0);
+    fill_other_cells(&mut w, 2)?;
     for step in 0..12 {
         let pos = |side, n| DVec3::new(4. + 128. * ((side + step + 1) % 2) as f64, n as f64, 0.);
         for &(id, (side, n), _) in actors.iter().rev() {
