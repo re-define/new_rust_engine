@@ -108,8 +108,4 @@
 
 同一条输入分别用不同帧率与暂停单步重放。核对水平位移、落脚点、翻越失败回退和步号。出现抖动时联合检查 [动画](engine-uaf.md) 的根运动与 [仿真](engine-sim.md) 的插值。
 
-### 关联文档
-
-- 同步空间查询世界（`QueryWorld`）：[engine-physics.md](engine-physics.md)
-- UAF 动画框架与 Motion Matching：[engine-uaf.md](engine-uaf.md)
-- 跨模块运动桥接契约：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
+参阅 [engine-physics](engine-physics.md)。

@@ -4,10 +4,7 @@
 
 ## 先跑通一个项目
 
-```powershell
-cargo test --locked -p game-skyway --lib
-cargo run --locked --release -p player-skyway -- --project games/skyway/game.json --assets assets
-```
+在仓库根目录先运行 `cargo test --locked -p game-skyway --lib`，再按[开发和导出游戏](../README.md#开发和导出游戏)启动开发版。
 
 沿中心线穿过门架，在橙色边缘前约 1–2 米起跳。经过最远的橙色门架时相机会自动掉头。继续向前穿过来时的门架，回到起点完成 192 米标称路线。掉落会回到最近的检查点。
 
@@ -47,17 +44,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Motion regression failed' }
 
 ## 发布 Windows x64 目录
 
-```powershell
-$game = Join-Path $env:LOCALAPPDATA "Programs/NewRustEngine-Games/Skyway-$(Get-Date -Format yyyyMMdd-HHmmss)"
-pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -Assets assets -Destination $game
-```
+[快速发布](../README.md#开发和导出游戏)会创建新的 `$game` 目录。以下校验示例沿用同一 PowerShell 7 会话。
 
 [发布脚本](../scripts/export-game.ps1)从清单读取 Cargo 包名，只构建对应二进制。构建指定 MSVC x64、静态 C 运行库、Release 和已锁定依赖。已备齐依赖可加 `-Offline`。发布目标须使用新目录，脚本不会覆盖已有安装。成功时输出 `Ready` 和程序位置。脚本默认用项目旁的 `player/Cargo.toml`，可用 `-CargoManifest` 指向其他入口。[发布构建](../scripts/release-binary.ps1)只采用本次 Cargo 返回的唯一同名二进制，支持自定义构建目录。[窗口验收](../games/skyway/player-process.ps1)在安装目录核对 `data/game.json` 的 `export.executable` 与 `package.json` 的 `executable`，拒绝跨目录路径和链接。
 
 | 位置 | 内容 | 谁写入 |
 | --- | --- | --- |
 | 开发目录 | Rust 项目、场景清单、素材和测试录像 | 项目开发者 |
-| 安装目录根 | `SkywayRelay.exe` 和 `package.json` 文件清单 | 发布时一次生成 |
+| 安装目录根 | 项目清单 `export.executable` 指定的程序和 `package.json` 文件清单 | 发布时一次生成 |
 | 安装目录下的 `data` | 游戏清单、区块、静态渲染归档、声明的模型和动作库、几何与虚拟纹理预烘焙数据 | 发布时生成，游戏只读 |
 | 本机用户缓存 | LocalAppData 下的 `NewRustEngine`、项目 ID、`cache` 三级目录。存放管线及安装包未包含的派生资源 | 可写时按需生成。安装包已有的几何和纹理直接读取 |
 | 测试报告 | 独立的新目录，含参数、帧序列、可选 GPU 时间戳、截图和校验计数 | 仅显式测试时写入 |
@@ -65,7 +59,8 @@ pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -A
 把**整个安装目录**复制到其他位置。运行机需要 Windows x64 和[满足能力要求的 Vulkan 驱动](modules/engine-rhi-vulkan.md)。双击 EXE 使用项目默认值。无需工作区、Rust、GPUI、Slang 编译器或开发资产目录。`--verify` 可以在无渲染设备的环境检查文件和 CPU 装载。PowerShell 下让图形子系统程序经过管道并检查退出码。
 
 ```powershell
-& (Join-Path $game 'SkywayRelay.exe') --verify | Out-Host
+. ./games/skyway/player-process.ps1
+& (Get-InstalledPlayer $game) --verify | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Game verification failed' }
 ```
 
@@ -118,16 +113,3 @@ pwsh -NoProfile -File ../new_rust_engine/scripts/export-game.ps1 -Project ./game
 | `--frames`、`--fixed-hz`、`--replay` | 限制时长、指定固定频率，或使用独立的逻辑输入录像。录像自带帧率和结束上限 |
 
 独立导出验收命令、各渲染路径的实测证据、已知限制与优先级集中在[游戏验收](game-validation.md)。不要把命令行选择当作硬件分支已经执行的证据。
-
-## 接入前的能力审查
-
-开始本次接入时的基线为 `4c3e8479`。下表记录先做样例时复用的接口和需要补足的责任。
-
-| 现有入口 | 可以直接用 | 项目缺口 |
-| --- | --- | --- |
-| [ScenePackage](../crates/engine-sim/src/scene/registry.rs)、[scene.json](../crates/engine-sim/src/scene/manifest.rs) | 验证场景、按注册名构建、CPU 与真机加载共用蓝图 | 场景不描述应用版本、启动入口、按键或导出依赖 |
-| [离线烘焙](../crates/engine-baker/src/lib.rs) | 生成几何 DAG。场景包另可生成 wcell 与 rpack | 缺少可分发目录、依赖闭包与异机启动检查 |
-| [Schedule](../crates/engine-world/src/ecs/schedule.rs)、[世界图](../crates/engine-sim/src/graph/builtin.rs) | 明确阶段、消息和组件生命周期 | 项目自行注册系统，流送实体的组件要随重新发布恢复 |
-| [角色控制](../crates/engine-sim/src/sim_runtime/movement/job.rs) | Mover 固定步胶囊移动、支撑检测、UAF 更新和姿态发布 | 项目负责动作意图、检查点、观察相机和重生 |
-| [Input](modules/engine-input.md)、[HUD](modules/engine-hud.md) | Win32 消息、XInput 和快照叠加 | 窗口与设备的装配在 Studio，缺少独立宿主和项目动作映射 |
-| [Runtime](modules/engine-runtime.md)、[Studio](modules/citadel-studio.md) | 已有 Surface、交互式帧提交、渲染配置与资源退役 | 游戏需要不依赖工作台的窗口、时钟控制和可写缓存 |

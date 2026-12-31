@@ -42,23 +42,11 @@ $$\text{score} = \|\boldsymbol{\Delta}_{xz}\|_2 \cdot \Big(1 - w_{\text{dir}}\ma
 
 新增散布规则需要同时定义局部过滤与相邻区域的冲突顺序。保持种子和区域身份稳定。调整调度评分时保留远离相机后的清退路径，避免重访叠加旧实例。
 
-### 源码布局
-
-| 源码文件 | 核心公开类型与函数 | 职责说明 |
-| :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-procgen/src/lib.rs) | `TerrainSurface` | 顶层导出与共享地形高度/法线查询契约 |
-| [`src/rng.rs`](../../crates/engine-procgen/src/rng.rs) | `Rng` | 确定性 64 位 LCG 伪随机数生成器（乘数 `6364136223846793005`） |
-| [`src/biome.rs`](../../crates/engine-procgen/src/biome.rs) | `BiomeLayerRule`、`PointPattern`、`SurfaceSamplers`、`evaluate_pcg_chunk[_ex]` | 扁平链表 `PoissonGrid` 与 3×3 无缝生物群落散布（单测见 [`src/biome/tests.rs`](../../crates/engine-procgen/src/biome/tests.rs)） |
-| [`src/higen.rs`](../../crates/engine-procgen/src/higen.rs) | `HiGenCellKey`、`HiGenTier`、`HiGenConfig`、`HiGenDelta`、`HiGenScheduler` | 多尺度增量生成与滞回清理调度器（单测见 [`src/higen/tests.rs`](../../crates/engine-procgen/src/higen/tests.rs)） |
-
+变更[随机序列](../../crates/engine-procgen/src/rng.rs)会影响同种子重放。对照[群落规则](../../crates/engine-procgen/src/biome.rs)的候选顺序与[HiGen](../../crates/engine-procgen/src/higen.rs)的区块调度，避免把视角引起的优先级变化误判为种子变化。
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-procgen`。
 
 稀疏区块回归用 128 m 地块和两层候选，在共享与独立排斥之间反复切换，检查重叠点、保留顺序和桶数。远距相机回归覆盖正负坐标边界、原页清退及返回时的种子重放。若重访出现缺口，先查调度层的视线权重、预算和清退顺序，再查同一世界区块内的页标签是否冲突。
 
-### 关联文档
-
-- 世界分区与 `FastGeoPage` 挂载：[engine-world.md](engine-world.md)
-- 运行时 `HiGenRuntime` 桥接：[engine-sim.md](engine-sim.md)
-- 风格化场景 `HiGen` 实机接入：[scene-meadow.md](scene-meadow.md)
+参阅 [engine-world](engine-world.md) · [engine-sim](engine-sim.md) · [scene-meadow](scene-meadow.md)。

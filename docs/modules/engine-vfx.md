@@ -21,25 +21,9 @@
    - `VfxWorld` 通过 $O(1)$ 代际槽位表（`VfxInstanceHandle` 打包 `(generation << 32) | slot_idx`）管理实例，并以 `max_particle_life_remaining_s` 跟踪粒子寿命上界；支持 `VfxRenderer::{Sprite, Ribbon, Light}`、`SimSpace::{World, Local}`、`SimTarget::{GpuCompute, Stateless}`、实体挂载与视距外裁剪；仅为含 `Sprite` 的发射器分配 GPU 持久发射器槽，实体销毁时同步清理附着丝带（`VfxFramePacket::has_gpu_work()` 短路无粒子/丝带帧的 Niagara Pass）。
    - 在 `BoneSockets` 更新后采样附着实体与武器双轨世界坐标，执行三次 Catmull-Rom 曲面细分生成刀光网格，并在 `tick_and_compile` 中统一转换为相机相对 FP32 坐标交付 `render-effects::NiagaraStage`。
 
-###  GPU ABI 布局（`src/gpu_types.rs`）
+### 帧包和设备布局
 
-- **全局 GPU 预算常量**
-  - `GPU_VFX_MAX_PARTICLES = 65_536`（`4.0 MiB`）
-  - `GPU_VFX_PERSISTENT_EMITTERS = 1_024`（持久 GPU 发射器常量表 `256 KiB`，空闲槽 FIFO + 延迟回收）
-  - `GPU_VFX_MAX_EMITTERS = 256`（单帧增量更新上限）
-  - `GPU_VFX_MAX_SPAWN_BATCHES = 512`
-  - `GPU_VFX_MAX_RIBBON_QUADS = 16_384`
-
-| `#[repr(C)]` 结构体 | 精确大小 | 核心字段与布局说明 |
-| :--- | :---: | :--- |
-| `GpuVfxParticle` | **64 B** (`4 × 16 B`) | 逐粒子热状态：相机相对 `pos_age`、`vel_life`、`size_rot`、`meta`（`emitter_slot \| (flags << 16)`、随机种子、半精度打包染色）；曲线与力场常量驻留于持久发射器表 |
-| `GpuVfxEmitterDesc` | **256 B** (`16 × 16 B`) | 持久 1,024 槽发射器常量：相机相对 `origin_scale`、`rotation`、重力/阻力、Curl Noise/相对地面高度、漩涡轴、吸引子、反弹恢复系数、`render_flags[3]`（bit0 地面反弹 / bit1 `SimSpace::Local` / bit2 `SimTarget::Stateless`）、`pad0[0]`（持久槽号按位写入，着色器 `asuint(fresh.pad0.x)` 解码）、`color_stops: [[f32; 4]; 4]`、`size_stops` 与 `extra` |
-| `GpuVfxSpawnBatch` | **112 B** (`7 × 16 B`) | `header: [persistent_emitter_slot, count, shape_kind, vel_kind]`、形状参数、初始速度锥、寿命/尺寸范围与随机种子 |
-| `GpuVfxRibbonQuad` | **112 B** (`7 × 16 B`) | 双边四边形四个相机相对顶点 `(p0, p1, p2, p3)` + `u0/u1`、噪声侵蚀、UV 滚动速度、首尾颜色与材质风格参数 |
-| `VfxDynamicLight` | **48 B** | CPU 结构体，`position: [f64; 3]` (24 B) + `color: [f32; 3]` + `intensity` + `range` + `radius`（注入当帧场景点光源列表） |
-
-跨语言 Rust $\leftrightarrow$ Slang 静态断言汇总见 [数据结构与 ABI](../data-structures-and-abi.md)。
-
+[GPU 类型与容量](../../crates/engine-vfx/src/gpu_types.rs)区分粒子池、持久发射器表、当帧描述符更新、生成批次和丝带四边形。`GpuVfxParticle` 的 `meta.x` 低位是持久槽，高位是标志，负年龄表示死亡。生成批次指向持久槽，丝带四顶点相对当前相机。动态灯在 CPU 保留双精度世界坐标，注入当帧光源列表。结构大小与编译检查见[数据结构与 ABI](../data-structures-and-abi.md)。
 ### 跨模块协议与大世界坐标契约
 
 - **相机相对坐标**　`VfxWorld` 内部发射器原点、移动历史、刀光采样与闪电端点均采用 `DVec3`。[`encode_emitter`](../../crates/engine-vfx/src/runtime/compile.rs) 将资产中的 `ground_bounce_y` 从 `f32` 扩为 `f64`，减去相机高度后才将差值写入 `curl_ground.w`。这能保留相机的亚米位移，地面本身仍受资产精度限制。[`niagara_sim.slang`](../../shaders/effects/niagara_sim.slang) 每帧以 `cam_shift = prev_cam - cur_cam` 更新存活粒子和持久表，世界空间有状态粒子使用该平面反弹。
@@ -76,8 +60,4 @@ $$\mathbf{p}_i = \operatorname{lerp}(\mathbf{p}_{\text{start}}, \mathbf{p}_{\tex
 
 [`runtime/tests.rs`](../../crates/engine-vfx/src/runtime/tests.rs) 在 CPU 帧包中核对错峰生成的实例、乱序与同刻爆发、循环和裁剪恢复，还在 $2^{24}$ 米高度对照地面与发射器的相机相对坐标。布局变更还要跑实际上传和绘制，排查跨帧残留。
 
-### 关联文档
-
-- GPU Compute 粒子模拟与 HDR 光栅化（`NiagaraStage`）：[render-effects.md](render-effects.md)
-- 跨语言 GPU ABI 规范：[../data-structures-and-abi.md](../data-structures-and-abi.md)
-- 场景特效应用：[scene-afterlight.md](scene-afterlight.md)、[scene-meadow.md](scene-meadow.md)
+参阅 [render-effects](render-effects.md) · [scene-afterlight](scene-afterlight.md) · [scene-meadow](scene-meadow.md)。

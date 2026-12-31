@@ -203,18 +203,7 @@
 
 新增动作先选复用子图或动作槽，声明输入、输出骨骼、标记与根运动策略，再接入选择条件和过渡。改步频或远距离降频时同时核对轨迹时间、姿态间隔及接地偏移。
 
-### 子系统布局
-
-| 子系统 | 入口文件 | 核心职责 |
-| :--- | :--- | :--- |
-| **抽象骨骼** | `src/abstract_skeleton.rs` | `LabelGuid`/`SetGuid`、5 模式重定向、多 LOD `AttributeSchema`、`AbstractBlendMask`、`BoneSpace` |
-| **模块编排** | `src/module.rs` | 生命周期事件、三缓冲 `ModuleVariableContainer`、Kahn 线性化与跨 Actor `schedule_module_waves` |
-| **动作库与搜索** | `src/motion_bank.rs`、`src/chooser.rs` | `MotionBank` 共享只读库、多库链接、`JointPlan`、PCA KD-Tree / VP-Tree 与 `ChooserTable<T>` |
-| **求值图与 VM** | `src/program.rs` | 图编译与子图链接、`Walk`、`EvaluationVm`、`StateMachine`、`BlendStack`、`InjectionSite`、同步组、`PoseValues` |
-| **特质与蒙皮** | `src/traits.rs`、`src/graph.rs`、`src/activation.rs` | `UafInstance`、`TraitStack`、惯性化、降频节流 `PoseCadence`、FK/蒙皮矩阵与开放 `AnimState(u32)` |
-| **扭曲与全身 IK** | `src/warping.rs`、`src/traversal.rs`、`src/full_body_ik.rs` | `SkewWarp`、`OffsetRootBone`/`Steering`/`StrafeWarping`、双人对齐、翻越 `TraversalMotion` 与 `FullBodyRig` |
-| **姿态历史** | `src/history.rs` | `Evaluated`/`PostIk`/`Published` 三阶段环形 `PoseHistory`（支持稀疏关节子集） |
-
+[动作库与搜索](../../crates/engine-uaf/src/motion_bank.rs)、[图编译与 VM](../../crates/engine-uaf/src/program.rs)、[特质](../../crates/engine-uaf/src/traits.rs)和[扭曲](../../crates/engine-uaf/src/warping.rs)分别负责候选选择、执行顺序、混合与对齐。上面的 JSON 示例按小节标题由单测装载，修改示例或标题时同步验证正例和非法变体。
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-uaf`。
@@ -223,8 +212,4 @@
 
 对照 24、60、120 Hz 的同一路径，观察脚滑、转向过渡和上下台阶。结合 `cargo test --locked -p engine-sim` 复测唤醒、重采样与多角色状态隔离。
 
-### 关联文档
-
-- Mover 2.0 运动学与 `StepGraph` 耦合：[engine-mover.md](engine-mover.md)
-- 运行时屏幕像素高度自适应动画调度：[engine-runtime.md](engine-runtime.md)
-- 跨模块运动与并行任务契约：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
+参阅 [engine-mover](engine-mover.md) · [engine-runtime](engine-runtime.md)。

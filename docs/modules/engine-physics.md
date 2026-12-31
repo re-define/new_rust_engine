@@ -69,8 +69,4 @@ $$\mathbf{O}_{\text{next}} = \left(\operatorname{round}\!\left(\frac{V_x}{128.0}
 
 对照两分区最近命中和全量扫描，再测同帧删除重建、零步与多步。人物偶发穿透时先检查查询版本和碰撞体生命周期，随后再调整求解参数。
 
-### 关联文档
-
-- 角色运动学与胶囊体扫掠消费端：[engine-mover.md](engine-mover.md)
-- 物理动画与运行时流水线编排：[engine-runtime.md](engine-runtime.md)
-- 跨模块接口契约：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
+参阅 [engine-mover](engine-mover.md) · [engine-runtime](engine-runtime.md)。

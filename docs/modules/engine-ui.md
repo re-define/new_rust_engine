@@ -60,26 +60,11 @@ HUD 合成路径见 [engine-hud](engine-hud.md) 与 [render-post](render-post.md
 
 新增面板注册 `StudioPanel` 并定义订阅和关闭时机。新增控制台命令同步更新帮助、解析、命令协议和宿主回执。禁止在 UI 层直接持有可写世界或设备句柄。
 
-### 模块布局与插件扩展
+### 注册面板
 
-核心模块位于 `crates/engine-ui/src/`：
-- `src/viewport.rs`：原生表面句柄封装、Win32 `WS_POPUP` 子窗口与 DPI 四边舍入布局。
-- `src/studio.rs`：主窗口容器、面板注册、16 ms 遥测/预览轮询与关闭握手。
-- `src/studio/console/`（`mod.rs`、`command.rs`、`editor.rs`）：控制台焦点、快捷键、命令解析、统计格式与单行编辑/历史草稿。
-- `src/studio/scenes_assets/`、`src/studio/preview.rs`、`src/studio/preview_window/`：工程与资产目录、切换确认、异步开窗与独立预览相机。
-- `src/studio/partition/` 与 `src/studio/{controls.rs,environment.rs,gpu.rs,timeline.rs,widgets.rs}`：二维分区地图/实体检视器、其余内置按需面板与共享控件。
+[内置面板与 StudioPanel](../../crates/engine-ui/src/studio.rs)定义标识、标题和绘制接口。`PanelId::parse` 仅解析内置名。`StudioView::register_panel` 注册自定义面板，重复注册相同 ID 会替换原实现。选用不含空白、与现有名称不冲突的 ID，避开 `hide` 和 `list`。在控制台用 `ui list` 检查，再用 `ui <id>` 打开。
 
-`PanelId::parse` 供宿主解析内置面板名；插件通过 `StudioView::register_panel` 注册具备唯一无空白标识（避开 `hide`/`list`）的 `StudioPanel` 后，`ui list` 与 `ui <id>` 自动可发现并打开该面板，经 `TelemetrySections` 读取扩展遥测并经 `CommandSender` 发送自定义命令：
-
-```rust
-pub trait StudioPanel: 'static {
-    fn id(&self) -> PanelId;
-    fn title(&self) -> &'static str;
-    fn render(&mut self, snapshot: &TelemetrySnapshot, cmd_tx: &CommandSender) -> AnyElement;
-}
-```
-
-交互宿主入口见 [citadel-studio](citadel-studio.md)，命令与遥测协议见 [engine-telemetry](engine-telemetry.md)。
+插件经 [TelemetrySections](engine-telemetry.md) 读取遥测，经 `CommandSender` 发命令。验证[宿主](citadel-studio.md)切换前后的焦点、采样开关和关闭握手。
 
 ## 验证与排障
 

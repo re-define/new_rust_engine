@@ -61,11 +61,18 @@ git rev-parse --git-path hooks/pre-push
 
 ## 单独复测 GPU 与阈值维护
 
+从仓库根运行下面的命令。[构建助手](../scripts/release-binary.ps1)按 Cargo 本次返回的产物启动，兼容自定义目标目录。
+
 ```powershell
-cargo build --release --locked -p citadel-studio
-.\target\release\citadel-studio.exe --scene afterlight --quality-gate target/tmp/afterlight
-.\target\release\citadel-studio.exe --scene meadow --quality-gate target/tmp/meadow
-.\target\release\citadel-studio.exe --scene afterlight --hour 13.5 --clouds clear --shadows vsm --validate-resources --benchmark 40 --check-queues vsm
+. ./scripts/release-binary.ps1
+$studio = Build-ReleaseBinary -Name citadel-studio
+$run = Join-Path 'target/tmp' ("quality-" + [guid]::NewGuid().ToString('N'))
+foreach ($scene in 'afterlight','meadow') {
+    & $studio --scene $scene --quality-gate (Join-Path $run $scene) | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Quality gate failed for $scene" }
+}
+& $studio --scene afterlight --hour 13.5 --clouds clear --shadows vsm --validate-resources --benchmark 40 --check-queues vsm | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'VSM check failed' }
 ```
 
 `--quality-gate` 仅接受内置路线（默认 Afterlight）；自定义时钟、机位、分辨率或 HUD 排查使用 `--flicker-audit`，队列超限负例沿用原基准模式单独验证降级与恢复。有意调整美术或采样策略时，须同设备多轮对照基线静帧与运动片段并记录依据，再同步更新[画质判定](../crates/engine-harness/src/capture/quality.rs)、负例与[验证记录](validation.md)；禁止自动用失败结果放宽阈值，生成的证据不得纳入 Git。

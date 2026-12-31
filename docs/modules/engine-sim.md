@@ -70,34 +70,8 @@ $$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}
 
 ### 构建与执行入口
 
-`engine-sim` 是所有场景包与离线构建工具的纯 CPU 底座，无 Vulkan、无渲染内核、无着色器编译传递依赖：
-
-1. **宿主无关的场景装配协议（`SceneHost` / `SceneBuilder` / `ScenePackage<S>`）**
-   - `SceneHost` 抽象世界、资产、渲染配置、执行图、系统与提取器的最小状态访问接口，由 `CpuSceneContext`（离线构建）、`SimRuntime`（无头仿真）与 `engine_runtime::EngineRuntime`（完整 GPU 运行时）共同实现，使 `--bake-dags`、`--cook-cells` 与实机运行共享同一装配闭包；
-   - `ScenePackage<S>::load_into` 与 `build_cpu` 统一处理配置解析、程序化构建、区块烘焙及 `scene.json` 中的 `asset_roots` / `assets` / `placements`；内置数据驱动 `"project"` 构建器（`register_project_builder`）、工程脚手架（`create_new_project`）、本地导入（`copy_asset_into_project`）、清单写回（`save_manifest`）与资产引用扫描（`inventory::build_scene_asset_inventory`）。
-2. **世界执行图与自适应调度（`WorldSystemGraph` / `BuiltinStep`）**
-   - 定义 27 个强类型 `wsys::*` 系统标签、对应 `wprod::*` 产品令牌及 16 个内置步骤枚举 `BuiltinStep`；
-   - 通过 `engine_world::WaveCost` 在线门控并行派发至 `WorkerPool::scoped_dag`，由 `SimRuntime::run_world` 按批次执行内置步骤、场景回调与 ECS 阶段。
-3. **纯 CPU 渲染快照投影与扩展提取（`extract` / `WorldExtractor`）**
-   - `ExtractionCache`、`RenderWorld`、`SnapshotInput` 将 `World` 空间块、ECS 增量绑定（`bindings`）、资产包围球池（`geometry`）、视锥/重要度光源裁剪与 VFX 动态点光源（`lights`）、`FastGeoDelta` 增量编译（含每簇 `max_draw_distance_m` 距离剔除与风场激活）以及 `StaticScene` HLOD 过渡（`Handoffs`）投影为不可变 `engine-render-api::RenderSnapshot`；
-   - `WorldExtractor` / `ExtractContext` / `default_world_extractors()` 按序向 `SnapshotExtensions` 写入环境、VFX、RVT 及自定义子系统帧包。
-4. **独立多帧仿真运行时（`SimRuntime`）**
-   - 在无 GPU 环境下驱动完整游戏线程闭环（`SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`step_frame` / `step_cpu` / `load_scene`），整合异步 `PhysicsThread`、并行 `NpcMoverSystem`、`StepGraph` 根运动握手、屏幕高度自适应 UAF 动画 + `UAFMass` 半帧显示相位别名、`BoneSockets`、`HiGenRuntime` 零实体生态散布、`AgentRoster` / `AgentSets` / `BodyBindings`、`PhysicalPose` / `BoneColliders`、`CameraController` 与 `SceneControls`。
-
-### 模块组织与作者门面
-
-`src/authoring.rs` 集中导出场景构建所需的资产、世界、物理、运动、动画、生态与特效类型。场景包通过 `engine_sim::authoring`、仿真 API 与 `engine_render_api` 访问引擎能力：局部实例染色使用 `TintComponent`，大范围地表调色与积雪通过 `GpuWorldSurfaceParams` 资源由环境提取器写入每帧渲染配置。
-
-| 路径 | 核心类型与职责 |
-| :--- | :--- |
-| `src/lib.rs`、`src/authoring.rs` | 公共纯 CPU 仿真 API 汇总与场景构建门面 |
-| `src/scene/` | `SceneHost`/`SceneBuilder`/`CpuSceneContext`（`mod.rs`）、`scene.json` 校验（`manifest.rs`）、`SceneRegistry`/`ScenePackage`（`registry.rs`）、昼夜时钟（`clock.rs`）与数据驱动工程管理（`project.rs`） |
-| `src/graph.rs`、`src/graph/builtin.rs` | `WorldSystemGraph`、`BuiltinStep`、`wsys::*`/`wprod::*` 默认 27 节点拓扑与 `WaveCost` 并行门控 |
-| `src/sim_runtime.rs` | `SimRuntime`、共享 `create_default_pools` 及子模块：帧推进与流送（`frame.rs`）、异步物理同步（`physics.rs`）、并行 Mover 与 `StepGraph` 握手（`movement.rs`）、UAF 动画求值与人群别名（`animation.rs`） |
-| `src/extract.rs`、`src/extractor.rs` | `ExtractionCache` / `RenderWorld` 列式快照投影（`bindings.rs`、`blocks.rs`、`fast_geo.rs`、`geometry.rs`、`lights.rs`）与 `WorldExtractor` 默认提取器 |
-| `src/simulation.rs`、`src/agent.rs`、`src/physical.rs` | `AgentRoster`、`AgentSets` 4 域激活与 250 桶背景 AI（`simulation/agents.rs`）、`BodyBindings` 刚体生命周期（`simulation/bodies.rs`）、`NpcAgent`、`MoverUafCheckpoint` 与 `PhysicalPose` |
-| `src/higen.rs`、`src/inventory.rs` | `HiGenRuntime` 零实体生态散布桥接；`build_scene_asset_inventory` 跨驻留状态资产引用扫描 |
-| `src/camera.rs`、`src/controls.rs` | 自由飞行/漫游轨迹 `CameraController` 与设备无关 `PlayerInput`/`SceneControls` |
+[场景构建](../../crates/engine-sim/src/scene/mod.rs)、[系统图](../../crates/engine-sim/src/graph.rs)、[无头仿真](../../crates/engine-sim/src/sim_runtime.rs)和[提取器](../../crates/engine-sim/src/extractor.rs)可在不创建设备时验证。系统标签和产物顺序以图声明为准。
+[作者接口](../../crates/engine-sim/src/authoring.rs) 集中导出场景构建所需的资产、世界、物理、运动、动画、生态与特效类型。场景包通过 `engine_sim::authoring`、仿真 API 与 `engine_render_api` 访问引擎能力：局部实例染色使用 `TintComponent`，大范围地表调色与积雪通过 `GpuWorldSurfaceParams` 资源由环境提取器写入每帧渲染配置。
 
 ## 验证与排障
 
@@ -110,9 +84,4 @@ $$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}
 - [跨区回归](../../crates/engine-sim/src/sim_runtime/tests.rs)从 `PreMovement` 连续传送禁用角色，核对根与子部件的区块、提取位置及运动历史。[暂停回归](../../crates/engine-sim/src/sim_runtime/tests/teleports.rs)分别检查普通与固定步动画的脚部锁定，以及运动学和动力学骨骼在跨区当帧、次帧和恢复动画时的查询与局部姿态。
 - [姿态回归](../../crates/engine-sim/src/sim_runtime/animation/publication/tests.rs)交替归还两块缓冲，检查休眠角色的矩阵和恢复次数。[调度回归](../../crates/engine-sim/src/graph/tests.rs)核对注册失败后的同名重试及不连续节点的内联、并行提交顺序。
 
-### 关联文档
-
-- 上游 GPU 总装运行时：[engine-runtime.md](engine-runtime.md)
-- 零 Vulkan 渲染配置与快照扩展契约：[engine-render-api.md](engine-render-api.md)
-- 场景包消费端：[scene-afterlight.md](scene-afterlight.md)、[scene-meadow.md](scene-meadow.md)
-- 全引擎架构与依赖边界：[../architecture.md](../architecture.md)、[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
+参阅 [engine-render-api](engine-render-api.md) · [scene-afterlight](scene-afterlight.md) · [scene-meadow](scene-meadow.md)。

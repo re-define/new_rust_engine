@@ -66,45 +66,10 @@ Studio 从当帧流送统计发布动态休眠与重建计数，入口为 `ecs.s
 
 新增插件需列出注册顺序、同名冲突、启用、禁用和退役规则。修改帧产物先核对无界面、交互与评测三个调用点，再检查队列容量、帧槽复用和错误传播。
 
-### 源码导览
-
-```text
-crates/engine-runtime/
-├── src/
-│   ├── lib.rs                      # 公共运行时类型、仿真门面与 GpuStreamStats 重导出
-│   ├── plugin.rs                   # EnginePlugin (build_render + build)、PluginApp 与 UiCommandRegistry
-│   ├── studio.rs                   # StudioState（选中、区块检视、scene_project 清单、环境与帧时间线）
-│   ├── render_systems.rs           # default_render_systems() 组装 7 个核心 render-* 特性包
-│   ├── render_thread.rs            # 异步快照派发、回执核对与 CPU 缓冲复用
-│   │   ├── connection.rs           # 线程启动、回执通道、异常退出和交换链移交
-│   │   └── worker.rs               # 热重载、帧槽轮转、录制提交与显存回收
-│   └── runtime.rs                  # EngineRuntime (sim + render_thread + reconstruction + studio) 与单帧推进
-│       ├── types.rs                # EngineConfig、FrameOutcome、PreparedSurface
-│       ├── scene_loader.rs         # SceneHost 转发、场景热切换与 recover_scene_switch 事务回滚
-│       └── inspection.rs           # Studio UI 命令分派与区块/实体实时检查遥测发布
-└── tests/
-    ├── module_boundaries.rs        # 六层依赖方向、特性转发与源码泄漏检查
-    ├── documentation.rs            # 模块手册、分层目录与本地路径引用检查
-    └── repo_hygiene.rs             # #[allow] 禁令、环境变量白名单、着色器孤立、行数上限与测试隔离检查
-```
-
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-runtime`。
 
 `cargo test --locked -p engine-runtime --lib render_thread` 用 CPU 夹具覆盖提交失败重试、排空后轮转、反复排空、未消费回执、异常退出与交换链移交失败。边界与文档执行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts`。线程或设备改动需另测真实窗口、GPU 回执和关停，检查是否有迟到回调访问旧场景。
 
-### 仓库契约测试套件
-
-本包 `tests/` 托管全仓库三组纯 CPU 自动化契约测试（统一编排与详细检查项见 [自动化手册](../automation.md) 与 [契约与接口](../contracts-and-interfaces.md)）：
-
-- [`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)：基于离线 Cargo 元数据与共享 [分层表](../../crates/engine-runtime/tests/module_boundaries/layers.rs) 校验六层依赖方向、特性转发与源码隔离（`cargo test -p engine-runtime --test module_boundaries`）。
-- [`documentation.rs`](../../crates/engine-runtime/tests/documentation.rs)：核对模块手册、生成目录、源码树、Markdown 标题锚点、命令中的包名与脚本路径、区分大小写的本地文件引用（`cargo test -p engine-runtime --test documentation`）。
-- [`repo_hygiene.rs`](../../crates/engine-runtime/tests/repo_hygiene.rs)：校验 `#[allow]` 禁令、环境变量白名单、着色器入口与传递依赖可达性、文件行数上限、GPU `#[ignore]` 隔离及[必跑用例](../../scripts/required-tests.json)的分组与源码归属（`cargo test -p engine-runtime --test repo_hygiene`）。
-
-### 关联文档
-
-- 纯 CPU 仿真层与场景构建 API：[engine-sim.md](engine-sim.md)
-- 全引擎架构与四线程并发：[../architecture.md](../architecture.md)
-- 跨模块契约与边界规则：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
-- 下游宿主与 CLI 入口：[citadel-studio.md](citadel-studio.md)
+仓库级检查由[测试目录](../../crates/engine-runtime/tests/module_boundaries.rs)中的分层、[文档](../../crates/engine-runtime/tests/documentation.rs)和[仓库规范](../../crates/engine-runtime/tests/repo_hygiene.rs)三组测试承担。运行方式见[自动化手册](../automation.md)。

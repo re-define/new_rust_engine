@@ -59,53 +59,16 @@
 - **投影抖动与防停帧验证**　固定投影与轮换投影分别要求 0 个和 8 个不同非零采样偏移。冻结组比较相邻帧 reverse-Z 深度变化比例 `depth_change_fraction`（忽略相邻正深度仅 1 ULP 的舍入差异，保留零深度与几何间变化，不计绘制槽重排。原始位变化记录于 `depth_bit_change_fraction`）：固定投影须 $< 1\%$，轮换投影须 $\ge 1\%$。`held_jitter` 与 `steady_jitter` 同时要求每对相邻颜色帧亮度平均绝对差 $> 0$，防止颜色回读停滞。
 - **报告与纯 CPU 负例验证**　门禁在判定失败前写出 `quality.json`（含 `passed`、`failures`、`limits` 与按机位索引的 `cases`）及 `frame8_*.png`、`frame9_*.png`、`heatmap_*.png`、`visibility_*.csv`。`cargo test -p engine-harness capture::quality` 在纯 CPU 上验证单像素反转、黑屏、空深度、深度舍入、伪抖动、重复帧、静止运动组与遗漏对照组等失败条件。
 
-### 计算方法与适用条件
+### 读懂诊断结果
 
-#### 解析视锥球面距离与可见 HLOD 像素误差（`src/stream_report.rs`）
-
-设相机视点 $\mathbf{e}$，正交标架 $(\mathbf{R}, \mathbf{U}, \mathbf{F})$（$\mathbf{F} = \operatorname{normalize\_or}(\mathbf{t} - \mathbf{e}, -\hat{\mathbf{z}})$；当 $|F_y| > 0.999$ 时自动将参考上向量由 $+\hat{\mathbf{y}}$ 切为 $+\hat{\mathbf{z}}$ 避免极点奇异），半视场切线 $t_y = \tan(\text{fov}_y / 2)$、$t_x = t_y \cdot \text{aspect}$，像素焦距 $f_{\text{px}} = \frac{H}{2 t_y}$。对包围球 $(\mathbf{c}, r)$，记 $\boldsymbol{\Delta} = \mathbf{c} - \mathbf{e}$、轴向深度 $z = \boldsymbol{\Delta}\cdot\mathbf{F}$，保守球-视锥相交判据为：
-
-$$
-z + r \ge z_{\text{near}} \;\land\; |\boldsymbol{\Delta}\cdot\mathbf{R}| \le z t_x + r\sqrt{1 + t_x^2} \;\land\; |\boldsymbol{\Delta}\cdot\mathbf{U}| \le z t_y + r\sqrt{1 + t_y^2}
-$$
-
-命中时取最近球面距离 $d_{\text{surf}} = \max(0, \|\boldsymbol{\Delta}\|_2 - r)$。跨帧差分 `(current, previous)` 与 `(previous, current)` 统一以当前帧视锥过滤，排除正常相机平移移出画面造成的误报。对有损简化 HLOD 节点（AABB $[\mathbf{b}_{\min}, \mathbf{b}_{\max}]$，几何误差 $e$ 米），最大屏幕像素误差为：
-
-$$
-d_{\min} = \bigl\|\mathbf{e} - \operatorname{clamp}(\mathbf{e}, \mathbf{b}_{\min}, \mathbf{b}_{\max})\bigr\|_2, \qquad
-\varepsilon_{\text{px},\max} = \max \frac{e \cdot f_{\text{px}}}{\max(d_{\min}, \varepsilon)}
-$$
-
-#### 系统图停用节点穿透投影与传递约简（`src/graphs.html`）
-
-当交互前端隐藏本帧跳过节点（`skipped == true`）时，`project(g, ids)` 沿帧内边（`!e.next_frame`）反向 DFS 穿透非活跃中间节点，收集各活跃节点的最近活跃前驱集合 `sources` 保持因果不断链，再基于记忆化可达集 `ancestors(q)` 删去满足 $\exists q \in \text{sources}: u \in \text{ancestors}(q)$ 的冗余传递边（Transitive Reduction）。
-
-#### OpenH264 NAL 单元与流式 AVCC MP4 封装（`src/video.rs`）
-
-编码器逐帧读取 OpenH264 输出图层与 `nal_unit` 切片，剥离 3/4 字节 Annex-B 起始码：SPS/PPS 写入 `avcC`，AUD 跳过，IDR 标记同步样本，图像单元前置 4 字节大端长度后直接写入 `Mp4Writer<BufWriter<File>>`（参数集到达前暂存的样本与实时样本共用 `write_frame`）。视频轨时基为 `fps × 1000`，单帧时长 `1000`；`finish` 写出 `moov` 并显式刷新缓冲、向上传播最终写盘错误。
-
+- [流送报告](../../crates/engine-harness/src/stream_report.rs)分别记录中心和包围球与视锥相交的物体。高楼或悬挑物中心可能在画外，球相交只代表可能覆盖。[可见简化误差](../../crates/engine-harness/src/stream_report/catalog.rs)按几何误差乘像素焦距、除以相机到 AABB 的最近距离取最大值，分母有正下限。不得把异步旧帧的统计配给当前镜头。
+- [系统图](../../crates/engine-harness/src/graphs.html)隐藏停用节点时，沿本帧依赖查找最近活跃前驱并删除可传递推导的边，跨帧边单列。
+- [视频封装](../../crates/engine-harness/src/video.rs)将 OpenH264 的参数集写入 `avcC`，用 IDR 标记同步样本。轨道时基为 `fps × 1000`，单帧 1000 个刻度。必须调用 `finish` 完成索引并检查最后一次刷盘。
 ## 修改与扩展
 
 新增指标时写清采样端、单位、预热剔除规则与缺样处理。新增质量阈值需先保留可复跑的正反例，再把失败信息写入机器可读报告，避免只输出日志。
 
-### 采集路径与实现文件
-
-`engine-harness` 承载全部无窗口自动化评测、诊断报表导出与原生 H.264 MP4 录制能力，统一通过 `engine-runtime` 与 `engine-render-api` 采集指标：
-
-| 源码文件 | 核心公开类型与函数 | 职责说明 |
-| :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-harness/src/lib.rs) | `ensure_parent_dir`、`mib`、`p95_index` | 顶层导出、字节转 MiB 与分位数下标 |
-| [共享取景入口](../../crates/engine-sim/src/camera/view.rs) | `scene_view`、`prime_view`、`jitter`、`make_camera` | 相机投影、TAA 抖动与初始流送预热 |
-| [`src/benchmark.rs`](../../crates/engine-harness/src/benchmark.rs) + [`benchmark/stats.rs`](../../crates/engine-harness/src/benchmark/stats.rs)（[`sim.rs`](../../crates/engine-harness/src/benchmark/stats/sim.rs)）+ [`benchmark/report.rs`](../../crates/engine-harness/src/benchmark/report.rs)（[`geometry.rs`](../../crates/engine-harness/src/benchmark/report/geometry.rs)、[`lighting.rs`](../../crates/engine-harness/src/benchmark/report/lighting.rs)） | `WARMUP_FRAMES`、`BenchmarkOptions`、`run_benchmark` | 预热 10 帧后汇总 GPU、仿真与区块队列指标，按工作量、世界、耗时、几何、光照与驻留输出报表 |
-| [`src/benchmark/queues.rs`](../../crates/engine-harness/src/benchmark/queues.rs) | `QueueCheck` | 校验完整测量窗口退休帧的丢弃、溢出与 VSM 实际工作量 |
-| [`src/capture.rs`](../../crates/engine-harness/src/capture.rs) | `VideoTiming`、`settle_view`、`run_shots`、`run_video_capture` | 收敛静帧（`settle_view`）与 22 Mbps 离线 H.264 MP4 录制 |
-| [`src/capture/flicker.rs`](../../crates/engine-harness/src/capture/flicker.rs)、[`audit.rs`](../../crates/engine-harness/src/capture/audit.rs)、[`quality.rs`](../../crates/engine-harness/src/capture/quality.rs) | `run_flicker_audit`、`oscillation`、`run_quality_gate` | 共享时域采集、三帧最强亮度反转审计与内置双场景原生 TAA 画质门禁 |
-| [`src/gpu_report.rs`](../../crates/engine-harness/src/gpu_report.rs) | `gpu_report::Report`、`csv_writer` | 连续帧号校验、按 `(queue, family, kind, name, occurrence)` 聚合均值/P95/峰值与 Top-15 汇总 |
-| [`src/memory_report.rs`](../../crates/engine-harness/src/memory_report.rs) | `memory_report::Report`、`summary`、`graph` | 88 列帧对齐显存/流送池追踪（含 14 类 `MemoryClass` 与 RDG 别名节省）及帧末物理堆块 JSON 导出 |
-| [`src/graphs.rs`](../../crates/engine-harness/src/graphs.rs) + [`src/graphs.html`](../../crates/engine-harness/src/graphs.html) | `render_html`、`capture_system_graphs` | 冻结单帧并校验 RDG/RHI 队列一致性，生成带严格 CSP (`default-src 'none'`) 的自包含五维交互系统图 HTML |
-| [`src/stream_report.rs`](../../crates/engine-harness/src/stream_report.rs) + [`stream_report/catalog.rs`](../../crates/engine-harness/src/stream_report/catalog.rs) | `stream_report::Report`、`VideoSample` | 解析视锥球面距离裁剪、三源统一量化目录 `Catalog` 与跨帧覆盖率对称差分 |
-| [`src/video.rs`](../../crates/engine-harness/src/video.rs) | `Mp4VideoRecorder` | 偶数 16 位分辨率校验、OpenH264 编码与流式 AVCC ISO-BMFF 封装 |
-
+从[帧号与队列](../../crates/engine-harness/src/benchmark/queues.rs)、[闪烁审计](../../crates/engine-harness/src/capture/flicker.rs)、[GPU 统计](../../crates/engine-harness/src/gpu_report.rs)或[内存报告](../../crates/engine-harness/src/memory_report.rs)定位采集方。
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-harness`。
@@ -114,8 +77,4 @@ $$
 
 运行 CPU 测试后用 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu` 核对报告中的场景、分辨率和失败项。吞吐、校验、录制和 GPU 时间戳分次采集。
 
-### 关联文档
-
-- CLI 评测与录制入口：[citadel-studio.md](citadel-studio.md)
-- 本地门禁编排与验证流程：[../automation.md](../automation.md)、[../validation.md](../validation.md)
-- 依赖边界：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
+参阅 [citadel-studio](citadel-studio.md)。

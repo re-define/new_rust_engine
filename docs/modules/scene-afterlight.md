@@ -51,26 +51,7 @@ $$\Delta x(t) = L - \Big|\big((x_0 + L + v t) \bmod 4L\big) - 2L\Big| - x_0$$
 
 添加一个街区时先明确静态和可移动内容，核对实例包围盒、资产复用、灯源投影与远景交接。公共玩法经 `authoring` 接入，避免在场景内创建自己的设备或时间源。
 
-### 源码导览
-
-```text
-scenes/afterlight/
-├── scene.json & combat.json # 都市主场景与武术战斗竞技场声明式清单
-├── cameras/*.json           # 7 条预设漫游与基准评测镜头轨迹
-└── src/
-    ├── lib.rs               # register() 入口、load_base_district/publish_district_cells 装配与高架轻轨无界反射轨迹
-    ├── library.rs           # glTF 城市原型全量 DAG_ELIGIBLE + CLUSTER_LOD（水体保留 TRADITIONAL_MESH）、8 套涂装 20 部件 FireflyEV 装配体与动作库加载
-    ├── sky.rs               # 20.65h 蓝调入夜至深夜霓虹的动态昼夜大气与街灯曲线控制器（带步长脏检查）
-    ├── traffic/             # 绿波信号灯、无死锁路口冲突矩阵、Treiber IDM 跟驰、悬挂姿态与斑马线位图
-    ├── dispatch/            # 行人路径规划、社会力避障与 UAF 步态/翻越驱动
-    └── combat/              # 12 秒四幕双人武术舞台与 5 套战斗 Niagara 技能预设
-        ├── mod.rs           # 竞技场碰撞、双战士与武器插槽装配及 VfxWorld/ECS 导演注册
-        ├── choreography.rs & director.rs # 共享时钟、双人动作状态机与 LateTransform 四幕粒子/闪电/刀光导演
-        ├── weapons.rs & clips.rs         # 等离子大剑网格与 30 fps 15 骨骼程序化战斗片段烘焙
-        └── vfx_presets.rs                # 5 套战斗 Niagara 技能预设入口
-            └── strikes.rs & nova.rs & vortex.rs
-```
-
+从[交通](../../scenes/afterlight/src/traffic/mod.rs)追踪路口与跟驰，从[行人调度](../../scenes/afterlight/src/dispatch/mod.rs)追踪规划、避障与步态。战斗变体由[竞技场](../../scenes/afterlight/src/combat/mod.rs)装配，修改[动作时间线](../../scenes/afterlight/src/combat/choreography.rs)时一并检查[导演](../../scenes/afterlight/src/combat/director.rs)和[特效](../../scenes/afterlight/src/combat/vfx_presets.rs)。
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p scene-afterlight`。
@@ -84,8 +65,4 @@ scenes/afterlight/
 - **行人与足锁**　行人名册按注册顺序保留远处休眠者。Pico 行走样本每 24 帧前进 0.8 m（30 Hz），足锁回归在往返两向纵向速度达 1 m/s 且持续 0.5 s 后比对 `display_pose(alpha)` 与蒙皮调色板计算的踝关节世界位置，水平偏移须 $< 4\text{ mm}$。
 - **水域与烘焙区块**　路线往返经过水面与内陆，烘焙区块回归逐段对照 CPU 选出的 `GeometryMode::Traditional` 水面行数与 GPU 索引绘制行数，并校验街灯卸载/回访位置与簇几何驻留。
 
-### 关联文档
-
-- 风格化三季与 RVT/曲面细分场景：[scene-meadow.md](scene-meadow.md)
-- 纯 CPU 场景构建契约与区块烘焙：[engine-sim.md](engine-sim.md)
-- GPU 总装运行时与真机集成测试：[engine-runtime.md](engine-runtime.md)、[engine-gpu-tests.md](engine-gpu-tests.md)
+参阅 [scene-meadow](scene-meadow.md) · [engine-sim](engine-sim.md) · [engine-runtime](engine-runtime.md) · [engine-gpu-tests](engine-gpu-tests.md)。

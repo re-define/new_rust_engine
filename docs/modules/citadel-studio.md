@@ -26,11 +26,7 @@
 | **画质门禁** | `--quality-gate <dir>` | 自动启用资源校验，仅允许 `--scene afterlight`（默认）或 `--scene meadow` 与 `--validate-resources`，拒绝任何自定义相机/时钟/尺寸/渲染覆写（阈值见 [engine-harness.md](engine-harness.md)） |
 | **离线视频录制** | `--record-video <out.mp4>` | 支持 `--keyframes-dir <dir>`、`--fps <rate>`、`--seconds <duration>`、`--stream-report <csv>`；固定步长推进并编码 22 Mbps OpenH264 MP4 |
 
-- **常用运行时修饰开关**（完整枚举见 `--help`）：
-  - **场景与相机**　`--scene`、`--assets <dir>`、`--npcs <count>`、`--camera <path.json>`、`--width` / `--height`（默认 `1280x720`）、`--hour <0..24>`；
-  - **渲染与重构**　`--clouds`、`--exposure`、`--shadows`、`--local-shadows`、`--rays`、`--direct`、`--light-samples`、`--gi`、`--denoise temporal|off|rr`、`--aa taa|dlaa|dlss`、`--dlss-quality`、`--ray-wind near|static`、`--ray-backend auto|khr-tlas|khr`、`--radiance-cache`、`--reflection-cache`、`--reflections`、`--transmission`、`--reflection-resampling`、`--particles`、`--pcg`、`--hud`、`--debug-view`；
-  - **诊断与校验**　`--validate-resources`、`--resource-report <json>`、`--trace <trace.json> [--trace-stride <n>]` 及 `--rdg-clobber` / `--rdg-extend-lifetimes` / `--rdg-no-{async,parallel,transfer,merge}`。
-
+完整参数以 [`--help`](../../apps/citadel-studio/src/cli/mod.rs) 为准。新增开关要检查[参数解析](../../apps/citadel-studio/src/cli/parse.rs)、[跨模式约束](../../apps/citadel-studio/src/cli/validate.rs)和[输出冲突](../../apps/citadel-studio/src/cli/outputs.rs)。
 ## 数据流与生命周期
 
 交互模式建立窗口和表面后装载场景。游戏线程消费命令与输入，推进一帧，再提交对应的音频事件。热切先结束旧场景的音频和输入状态，再移交表面。加载失败时使用回收的表面重建原场景。
@@ -68,28 +64,6 @@
 - **未保存清单拦截与热切换回滚**　`StudioSession::route` 校验命令的 `ProjectSessionId`。当前清单有未保存改动时，打开/新建请求先挂起至 `pending_switch` 供用户在 `ui assets` 选择保存、放弃或取消（保存失败保留挂起请求，放弃仅在目标接管后生效，取消不创建目录）。目标清单解析成功后立即推进会话代次并丢弃旧代次操作与迟到回调；`LiveScene::switch` 移交原交换链、`LiveScene::open` 按当前视口尺寸初始化目标场景。构造、系统校验或首帧预热失败时，经 `EngineRuntime::recover_scene_switch` 回收交换链并从原内存清单回滚重建（保留原 NPC 数、暂停状态、当前面板、HUD 配置与末条手柄回执）。切换前后均调用 `ViewportControls::reset_for_switch` 停振并清空积压按键；回收或回滚失败时上报完整错误链。
 - **只读资产预览与请求合并**　`StudioSession` 管理工程发现、导入、引用和清单写回。[预览线程](../../apps/citadel-studio/src/preview_worker.rs)的每个请求持有发起时的资产注册表。待执行请求和待发布结果各保留最新一项。关闭预览、切换或回滚会推进代次并清空待执行请求，已开始的计算可以完成，旧代次结果不得发布。工作线程意外退出时，游戏线程在发布点报告错误并进入设备收尾流程。
 
-### 源码导览
-
-```text
-apps/citadel-studio/
-├── build.rs                 # 为无 UI 的 MSVC 宿主注入本地清单（图形版使用 GPUI 平台清单）
-├── windows.manifest         # 无界面版 Common Controls v6 清单
-└── src/
-    ├── main.rs              # CLI 分发、内置画质路线加载与资源校验
-    ├── cli/                 # 命令行参数定义、解析与跨选项约束校验
-    │   ├── mod.rs           # HELP、Mode、Options 与解析状态
-    │   ├── parse.rs & render.rs # 参数读取、模式/基准分派与渲染选项解析
-    │   ├── validate.rs      # 跨模式约束与重构组合校验
-    │   └── outputs.rs       # 场景输入、显式输出与采集文件名冲突检查
-    ├── packages.rs          # 内置场景包注册 (project, afterlight, afterlight-combat, meadow)、UiLaunchConfig 与 StudioRun
-    ├── interactive.rs       # #[cfg(feature = "ui")] GPUI 主线程 <-> engine-game-thread 启动器与活体交换链热切换循环
-    ├── interactive/audio.rs    # 世界消息消费、音频控制与场景切换回收
-    ├── interactive/controls.rs # 原生设备与控制台动作帧边界、相机与手柄振动
-    ├── preview_worker.rs    # #[cfg(feature = "ui")] 非阻塞 studio-asset-preview 线程、请求合并与过期回执过滤
-    ├── studio_session.rs    # #[cfg(feature = "ui")] StudioSession 工程管理、本地/外部资产引用与清单写回
-    └── bake.rs              # --bake-dags 纯 CPU 离线 .ndag v13 / .vtex v5 烘焙驱动
-```
-
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p citadel-studio`。
@@ -98,9 +72,4 @@ apps/citadel-studio/
 
 两种构建都检查硬链接、相机或清单与报告同路径、系统图和采集结果冲突、同目录独立输出及诊断写入失败。默认构建另测预览请求合并、旧回执丢弃以及工作线程断开。实际窗口需在预览旋转时切换场景，并确认退出后释放交换链。
 
-### 关联文档
-
-- 无头评测、画质门禁与视频录制：[engine-harness.md](engine-harness.md)
-- 纯 CPU 离线资产烘焙：[engine-baker.md](engine-baker.md)
-- GPUI 工作台、原生输入与 HUD：[engine-ui.md](engine-ui.md)、[engine-input.md](engine-input.md)、[engine-hud.md](engine-hud.md)
-- 独立 GPU 集成与光学测试包：[engine-gpu-tests.md](engine-gpu-tests.md)
+参阅 [engine-baker](engine-baker.md) · [engine-input](engine-input.md) · [engine-hud](engine-hud.md)。

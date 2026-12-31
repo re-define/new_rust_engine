@@ -171,7 +171,7 @@ RVT 由两张 `RGBA8_UNORM` 表面图（sRGB 底色 + 遮罩；八面体法线 X
 
 | 结构 | 大小 | 关键布局 |
 | --- | ---: | --- |
-| `GpuVfxParticle`、`GpuVfxEmitterDesc`、`GpuVfxSpawnBatch`、`GpuVfxRibbonQuad` | 64、256、112、112 B | 共享粒子、发射器、生成批次与丝带四边形，完整字段见 [engine-vfx](modules/engine-vfx.md) |
+| `GpuVfxParticle`、`GpuVfxEmitterDesc`、`GpuVfxSpawnBatch`、`GpuVfxRibbonQuad` | 64、256、112、112 B | 共享粒子、发射器、生成批次与丝带四边形，完整字段见 [gpu_types.rs](../crates/engine-vfx/src/gpu_types.rs) |
 | `GpuHudPrimitive` | 32 B | `x, y, width, height, rgba, mask_lo, mask_hi, glyph_scale` 为连续 `u32`，偏移依次为 0、4、8、12、16、20、24、28 |
 | `GpuHudTile` | 16 B | `x, y, first, count` 分别位于 0、4、8、12，后两个值界定图元索引切片 |
 

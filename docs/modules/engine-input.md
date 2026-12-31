@@ -66,17 +66,5 @@
 
 若出现粘键，按住按键后切入控制台再切回，核对释放和焦点事件。在独立应用中改用切出窗口再返回。
 
-### 源码与验证
-
-| 文件 | 职责 |
-| --- | --- |
-| `src/lib.rs` | 事件、键码与特性边界 |
-| `src/state.rs` | 有界缓冲、逻辑键合并和失焦复位 |
-| `src/gamepad.rs` | 摇杆、扳机和帧时间积分 |
-| `src/native/mod.rs` | 安装端与接收端、控制台焦点仲裁 |
-| `src/native/window.rs` | Win32 子类过程、指针捕获、按键映射 |
-| `src/native/xinput.rs` | XInput 槽位选择、热插拔、双电机输出和截止时间 |
-| `src/unsupported.rs` | 非 Windows 原生接口的可用性报告 |
-| `src/tests.rs`、`src/native/window/tests.rs` | 输入状态与隐藏窗口集成测试 |
-
+从[按键合并与复位](../../crates/engine-input/src/state.rs)、[窗口捕获](../../crates/engine-input/src/native/window.rs)和[手柄采样与输出](../../crates/engine-input/src/native/xinput.rs)分别定位。非 Windows 检查[可用性报告](../../crates/engine-input/src/unsupported.rs)。
 `cargo test --locked -p engine-input --features native` 在 Windows 上运行双窗口和独立隐藏窗口的消息路由与销毁测试。重载回归在窗口线程设置拖拽起点，核对同一按住状态下重载前后的 `WM_MOUSEMOVE`，不抢占桌面鼠标。键盘映射测试在移动键按下和松开之间穿插 128 次调试快捷键，游戏队列应只保留这对移动边缘。手柄测试只替代两个硬件驱动调用，覆盖槽位稀疏、断开、重连、截止归零和失焦停止。物理手柄输出需连接实体设备验证。

@@ -135,16 +135,10 @@ fn install_stamina_hud(builder: &mut SceneBuilder<'_>) {
 
 开启内置诊断时，运行时按输出尺寸追加仪表。注意给左上角仪表预留空间。渲染器在调试视图之后合成 HUD，不将图元写入场景时域历史。像素格式、GPU 上传与调度见 [render-post](render-post.md)。
 
-用 `cargo test --doc -p engine-sim` 编译本页的场景提取器并运行下方绘制示例。
-
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-hud`。
 
 用非整瓦片尺寸、贴近画面边缘的准星和重叠半透明图元检查裁剪。CPU 测试通过后执行 `cargo test --locked -p engine-hud -p engine-sim --doc`，再用真机验证最终合成顺序。
 
-### 源码与验证
-
-- [`diagnostics.rs`](../../crates/engine-hud/src/diagnostics.rs) 组织内置布局、输入快照与显示单位。
-- [`font.rs`](../../crates/engine-hud/src/font.rs) 提供 94 个可见字符的字形和缺字处理。
-- [`tests.rs`](../../crates/engine-hud/src/tests.rs) 核对首次命中的分块顺序、连续区间和完整索引，覆盖跨块半开边界、画面缩放后复用、极端坐标、字形高位、换行、缩略图与准星中心留空。溢出回归构造总计 2³² 次命中的两个矩形，检查拒绝时尚未分配分块和索引。
+[仪表布局](../../crates/engine-hud/src/diagnostics.rs)、[字形回退](../../crates/engine-hud/src/font.rs)与[分块顺序测试](../../crates/engine-hud/src/tests.rs)分别定位遮挡、缺字与透明度异常。

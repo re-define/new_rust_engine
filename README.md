@@ -16,11 +16,12 @@ NewRustEngine 用 Rust 2024、Vulkan 和 Slang 构建实时大世界。可以开
 cargo run --release --locked -p player-skyway -- --project games/skyway/game.json --assets assets
 ```
 
-以下命令将游戏发布到仓库外的新目录。发布后双击 `SkywayRelay.exe` 即可运行。整个目录一起移动，运行机需要兼容的 Vulkan 驱动。
+以下命令将游戏发布到仓库外的新目录。双击脚本输出的 EXE 即可运行。搬迁时复制整个目录，运行机需要兼容的 Vulkan 驱动。见[安装校验与缓存](docs/game-projects.md#发布-windows-x64-目录)。
 
 ```powershell
 $game = Join-Path $env:LOCALAPPDATA "Programs/NewRustEngine-Games/Skyway-$(Get-Date -Format yyyyMMdd-HHmmss)"
 pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -Assets assets -Destination $game
+if ($LASTEXITCODE -ne 0) { throw 'Game export failed' }
 ```
 
 ## 使用 Studio 查看场景
