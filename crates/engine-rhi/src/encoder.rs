@@ -211,7 +211,7 @@ pub trait ExtensionRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceCapabilities, RayTracingCapabilities, RayTracingTier};
+    use super::{RayTracingCapabilities, RayTracingTier};
 
     #[test]
     fn ray_tracing_tiers_classify_all_vendor_profiles() {
@@ -240,11 +240,18 @@ mod tests {
         };
         assert_eq!(ser.tier(), RayTracingTier::PathTracingSer);
 
-        let caps = DeviceCapabilities {
-            max_push_constants_size: 256,
-            ray_tracing: ser,
-            ..Default::default()
-        };
-        assert_eq!(caps.ray_tracing.tier(), RayTracingTier::PathTracingSer);
+        for partial in [
+            RayTracingCapabilities {
+                ray_query: false,
+                ..ser
+            },
+            RayTracingCapabilities {
+                acceleration_structure: false,
+                ..ser
+            },
+        ] {
+            assert_eq!(partial.tier(), RayTracingTier::None, "{partial:?}");
+            assert!(!partial.supports_standard_khr());
+        }
     }
 }

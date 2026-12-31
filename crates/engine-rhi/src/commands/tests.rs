@@ -88,51 +88,28 @@ fn submission_rejects_empty_wait_stages_and_invalid_uploads_before_join() -> Res
 }
 
 #[test]
-fn prepare_submission_preserves_independent_transfer_join_when_graphics_waits_only_compute() {
-    let mut packet = frame_packet(
-        1,
-        vec![
-            empty_batch(RhiQueueKind::Transfer, vec![], false),
-            empty_batch(RhiQueueKind::AsyncCompute, vec![], true),
-            empty_batch(
-                RhiQueueKind::Graphics,
-                vec![(1, StageFlags::ALL_COMMANDS)],
-                false,
-            ),
-        ],
-    );
-    packet.prepare_submission().unwrap();
-    assert!(packet.batches[0].needs_signal);
-    assert!(
-        packet.batches[2]
-            .wait_batches
-            .iter()
-            .any(|&(src, _)| src == 0),
-        "independent Transfer batch 0 must still be joined into final Graphics batch"
-    );
-}
-
-#[test]
-fn prepare_submission_elides_transfer_join_when_transitively_covered_by_compute() {
-    let mut packet = frame_packet(
-        2,
-        vec![
-            empty_batch(RhiQueueKind::Transfer, vec![], true),
-            empty_batch(
-                RhiQueueKind::AsyncCompute,
-                vec![(0, StageFlags::ALL_COMMANDS)],
-                true,
-            ),
-            empty_batch(
-                RhiQueueKind::Graphics,
-                vec![(1, StageFlags::ALL_COMMANDS)],
-                false,
-            ),
-        ],
-    );
-    packet.prepare_submission().unwrap();
-    assert_eq!(packet.batches[2].wait_batches.len(), 1);
-    assert_eq!(packet.batches[2].wait_batches[0].0, 1);
+fn graphics_joins_transfer_only_when_compute_does_not_already_wait() {
+    use RhiQueueKind::{AsyncCompute, Graphics, Transfer};
+    let transfer = (0, StageFlags::ALL_COMMANDS);
+    let compute = (1, StageFlags::ALL_COMMANDS);
+    for (frame, case, waits, expected) in [
+        (1, "independent", vec![], vec![compute, transfer]),
+        (2, "transitive", vec![transfer], vec![compute]),
+    ] {
+        let mut packet = frame_packet(
+            frame,
+            vec![
+                empty_batch(Transfer, vec![], !waits.is_empty()),
+                empty_batch(AsyncCompute, waits, true),
+                empty_batch(Graphics, vec![compute], false),
+            ],
+        );
+        packet
+            .prepare_submission()
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(packet.batches[0].needs_signal, "{case}");
+        assert_eq!(packet.batches[2].wait_batches, expected, "{case}");
+    }
 }
 
 #[test]

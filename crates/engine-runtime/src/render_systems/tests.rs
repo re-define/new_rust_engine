@@ -10,193 +10,171 @@ fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Resu
     assert!(g.replace("BindTargets", LightGrid).is_err());
     assert!(g.replace("Unknown", LightGrid).is_err());
     let view = g.describe()?;
-    let level = |name: &str| view.nodes.iter().find(|n| n.name == name).unwrap().level;
-    for chain in [
-        [
+    let level = |name: &str| {
+        view.nodes
+            .iter()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("missing built-in system {name}"))
+            .level
+    };
+    // These expectations are independent of the registration graph. A proof
+    // based on the generated graph alone cannot detect a missing edge.
+    let chains: &[&[&str]] = &[
+        &[
             "BindTargets",
             "MaterialShadeBin_Terrain",
             "RayShadow",
             "DirectLighting",
         ],
-        ["VsmClearMask", "VsmMark", "VsmAllocate", "ShadowTraversal"],
-        [
+        &["VsmClearMask", "VsmMark", "VsmAllocate", "ShadowTraversal"],
+        &[
             "VsmAllocate",
             "ShadowCheckRetry",
             "VsmResolve",
             "DirectLighting",
         ],
-        [
+        &[
             "ClusterSeed",
             "ClusterTraversal",
             "ClusterOcclusion",
             "HardwareRaster",
         ],
-        [
+        &[
             "RvtBake",
             "SoftTriangles",
             "HiZMid",
             "RecoverySoftTriangles",
         ],
-        ["SoftBricks", "HiZMid", "ClusterRecovery", "ClusterRetest"],
-        [
+        &[
+            "SoftBricks",
+            "HiZMid",
+            "ClusterRecovery",
             "ClusterRetest",
             "RecoverySoftBricks",
             "HiZFinal",
             "MaterialCount",
         ],
-        [
+        &[
             "MaterialCount",
             "MaterialReserve",
             "MaterialScatter",
             "MaterialShadeBin_Pbr",
         ],
-        [
+        &[
             "MaterialScatter",
             "MaterialShadeBin_Foliage",
             "GtaoSample",
             "DirectLighting",
         ],
-        [
+        &[
             "MaterialScatter",
             "MaterialShadeBin_PbrExtended",
             "RayShadow",
-            "DirectLighting",
         ],
-        ["GtaoSample", "GtaoBilateral", "DirectLighting", "GiTrace"],
-        [
+        &["GtaoSample", "GtaoBilateral", "DirectLighting", "GiTrace"],
+        &[
             "MegaLightsGenerate",
             "MegaLightsVisibility",
             "DirectLighting",
             "TemporalDirect",
-        ],
-        [
-            "MegaLightsVisibility",
-            "DirectLighting",
-            "TemporalDirect",
             "SpatialDirect",
+            "GiTrace",
+            "GiResolve",
         ],
-        ["TemporalDirect", "SpatialDirect", "GiTrace", "GiResolve"],
-        [
+        &[
             "WorldLightGrid",
             "WorldOccluders",
             "MegaLightsVisibility",
             "FilterLightVisibility",
         ],
-        [
-            "MegaLightsGenerate",
-            "DirectLighting",
-            "TemporalDirect",
-            "GiTrace",
-        ],
-        [
+        &["MegaLightsGenerate", "DirectLighting"],
+        &["TemporalDirect", "GiTrace"],
+        &[
             "DirectLighting",
             "Atmosphere",
             "ImageReconstruction",
             "FrameOutput",
         ],
-        [
+        &[
             "ReflectionComposite",
             "Transmission",
             "Atmosphere",
             "ParticleComposite",
         ],
-        [
+        &[
             "PrepareWorldCache",
             "RetireWorldCache",
             "DefragWorldCache",
             "TraceWorldCache",
-        ],
-        [
-            "RetireWorldCache",
-            "DefragWorldCache",
-            "TraceWorldCache",
-            "DirectWorldCache",
-        ],
-        [
             "DirectWorldCache",
             "PropagateWorldCache",
             "PublishWorldCache",
             "GiPrepare",
         ],
-        [
+        &[
             "GiPlaceUniform",
             "GiMarkAdaptive",
             "GiSpawnAdaptive",
             "GiProjectBrdf",
         ],
-        [
+        &[
             "GiProjectBrdf",
             "RadianceMark",
             "RadianceRank",
             "RadianceBudget",
-        ],
-        [
-            "RadianceBudget",
             "RadianceCompact",
             "RadianceScatterBrdf",
             "RadianceBuildTiles",
-        ],
-        [
-            "RadianceBuildTiles",
             "RadianceTrace",
             "RadianceFilter",
             "GiScheduleRays",
         ],
-        [
-            "RadianceTrace",
-            "RadianceFilter",
-            "GiScheduleRays",
-            "GiTrace",
-        ],
-        [
+        &[
             "IrradianceMark",
             "IrradianceRank",
             "IrradianceBudget",
             "IrradianceCompact",
-        ],
-        [
-            "IrradianceCompact",
             "IrradianceRelocate",
-            "IrradianceBuildTiles",
-            "IrradianceTrace",
-        ],
-        [
             "IrradianceBuildTiles",
             "IrradianceTrace",
             "IrradianceFilter",
             "IrradianceIntegrate",
         ],
-        [
+        &[
             "IrradianceFilter",
             "IrradianceOcclusion",
             "IrradianceInterpolate",
             "IrradianceResolve",
-        ],
-        [
-            "IrradianceIntegrate",
-            "IrradianceInterpolate",
-            "IrradianceResolve",
             "ImageReconstruction",
         ],
-        ["GiScheduleRays", "GiTrace", "GiBounce", "GiScatter"],
-        ["GiTrace", "GiBounce", "GiScatter", "GiFilter3"],
-        ["GiScatter", "GiFilter1", "GiFilter2", "GiFilter3"],
-        ["GiFilter1", "GiFilter2", "GiFilter3", "GiResolve"],
-        [
+        &["IrradianceIntegrate", "IrradianceInterpolate"],
+        &[
+            "GiScheduleRays",
+            "GiTrace",
+            "GiBounce",
+            "GiScatter",
+            "GiFilter1",
+            "GiFilter2",
+            "GiFilter3",
+            "GiResolve",
+        ],
+        &["GiScatter", "GiFilter3"],
+        &[
             "WorldScatter",
             "ParticleSplat",
             "ParticleComposite",
             "ImageReconstruction",
         ],
-        ["CloudField", "SkyView", "SkyIrradiance", "DirectLighting"],
-        [
+        &["CloudField", "SkyView", "SkyIrradiance", "DirectLighting"],
+        &[
             "ImageReconstruction",
             "ExposureHistogram",
             "ExposureAdapt",
             "Tonemap",
         ],
-        ["BloomDownMip1", "BloomDownMip5", "BloomUpMip0", "Tonemap"],
-    ] {
+        &["BloomDownMip1", "BloomDownMip5", "BloomUpMip0", "Tonemap"],
+    ];
+    for chain in chains {
         for pair in chain.windows(2) {
             assert!(
                 level(pair[0]) < level(pair[1]),
