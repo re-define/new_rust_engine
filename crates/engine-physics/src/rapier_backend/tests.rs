@@ -20,6 +20,75 @@ fn sphere(id: u32, kind: BodyKind, position: DVec3) -> PhysicsBodySpawn {
 }
 
 #[test]
+fn a_removed_trigger_cannot_kick_a_body_after_the_same_entity_returns() {
+    use crate::{PhysicsSceneQuery, QueryWorld};
+
+    let mut backend = RapierBackend::new();
+    let mut queries = QueryWorld::default();
+    let floor = sphere(1, BodyKind::Static, DVec3::ZERO);
+    let id = floor.entity;
+    let mut input = PhysicsInputBuffer::default();
+    input.spawn_bodies.push(floor.clone());
+    input.trigger_zones.push((id, Vec3::Y * 8.));
+    queries.sync_inputs(&input, 0);
+    backend.advance(&input, FIXED_DT, 0);
+    assert_eq!(queries.view().surface_impulse(id), Some(Vec3::Y * 8.));
+
+    input.clear();
+    input.remove_bodies.push(id);
+    input.trigger_zones.push((id, Vec3::Y * 12.));
+    queries.sync_inputs(&input, 0);
+    backend.advance(&input, FIXED_DT, 0);
+    input.clear();
+    input
+        .spawn_bodies
+        .extend([floor, sphere(2, BodyKind::Dynamic, DVec3::Y * 0.15)]);
+    queries.sync_inputs(&input, 1);
+    backend.advance(&input, FIXED_DT, 1);
+    let mut output = PhysicsOutputBuffer::default();
+    backend.write_outputs(&mut output);
+    assert_eq!(queries.view().surface_impulse(id), None);
+    assert!(!output.contacts.is_empty());
+    assert!(
+        output.trigger_events.is_empty(),
+        "{:?}",
+        output.trigger_events
+    );
+}
+
+#[test]
+fn settling_is_reported_once_per_sleep_and_resets_on_recreation() {
+    let mut backend = RapierBackend::new();
+    let mut input = PhysicsInputBuffer::default();
+    let mut output = PhysicsOutputBuffer::default();
+    let body = sphere(2, BodyKind::Dynamic, DVec3::Y);
+    let id = body.entity;
+    input.spawn_bodies.push(body);
+    backend.advance(&input, FIXED_DT, 1);
+    let rb = backend.entity_map[&id].rb;
+    for _ in 0..2 {
+        backend.bodies[rb].wake_up(true);
+        backend.write_outputs(&mut output);
+        assert_eq!(output.bodies.len(), 1);
+        backend.bodies[rb].sleep();
+        backend.write_outputs(&mut output);
+        let [sample] = output.bodies.as_slice() else {
+            panic!("missing settled pose");
+        };
+        assert_eq!(sample.position, sample.prev_position);
+        backend.write_outputs(&mut output);
+        assert!(output.bodies.is_empty());
+    }
+    input.remove_bodies.push(id);
+    input.spawn_bodies[0].position = DVec3::X * 10.;
+    backend.advance(&input, FIXED_DT, 0);
+    backend.bodies[backend.entity_map[&id].rb].sleep();
+    backend.write_outputs(&mut output);
+    assert_eq!(output.bodies.len(), 1);
+    assert_eq!(output.bodies[0].position, DVec3::X * 10.);
+}
+
+#[test]
 fn moving_joint_velocity_is_independent_of_distance_and_rebasing() {
     let mut backend = RapierBackend::new();
     let mut input = PhysicsInputBuffer::default();

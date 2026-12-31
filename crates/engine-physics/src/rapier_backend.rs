@@ -15,7 +15,7 @@ use crate::geometry::{
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
 use rapier3d::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::time::Instant;
 
 const CCD_ENABLE_SPEED_SQ: f32 = 64.0; // Enable CCD on dynamic bodies moving > 8 m/s
@@ -25,6 +25,7 @@ struct BodyRecord {
     rb: RigidBodyHandle,
     col: ColliderHandle,
     kind: BodyKind,
+    awake_last_output: bool,
     owner: Option<EntityId>,
     previous: Option<DynamicSample>,
 }
@@ -71,7 +72,6 @@ pub struct RapierBackend {
     /// Persistent sorted index of `BodyKind::Dynamic` entities eliminating full-map scans & sorts.
     dynamic_entities: Vec<EntityId>,
     trigger_zones: HashMap<EntityId, Vec3>,
-    awake_last_step: HashSet<EntityId>,
     substep: u32,
     last_contacts: Vec<ContactEvent>,
     last_triggers: Vec<TriggerEvent>,
@@ -103,7 +103,6 @@ impl RapierBackend {
             entity_map: HashMap::new(),
             dynamic_entities: Vec::new(),
             trigger_zones: HashMap::new(),
-            awake_last_step: HashSet::new(),
             substep: 0,
             last_contacts: Vec::new(),
             last_triggers: Vec::new(),
@@ -145,14 +144,12 @@ impl RapierBackend {
             let Some(rec) = self.entity_map.remove(&entity) else {
                 continue;
             };
-            if rec.kind == BodyKind::Dynamic {
-                if let Ok(idx) = self
+            if rec.kind == BodyKind::Dynamic
+                && let Ok(idx) = self
                     .dynamic_entities
                     .binary_search_by_key(&entity.to_u64(), |e| e.to_u64())
-                {
-                    self.dynamic_entities.remove(idx);
-                }
-                self.awake_last_step.remove(&entity);
+            {
+                self.dynamic_entities.remove(idx);
             }
             self.trigger_zones.remove(&entity);
             self.bodies.remove(
@@ -168,9 +165,9 @@ impl RapierBackend {
 
     fn spawn_bodies(&mut self, spawns: &[PhysicsBodySpawn]) {
         for spawn in spawns {
-            if self.entity_map.contains_key(&spawn.entity) {
+            let Entry::Vacant(entry) = self.entity_map.entry(spawn.entity) else {
                 continue;
-            }
+            };
             let iso = local_pose(self.physics_origin, spawn.position, spawn.rotation);
             let init_fast = spawn.linear_velocity.length_squared() > CCD_ENABLE_SPEED_SQ;
 
@@ -194,24 +191,20 @@ impl RapierBackend {
                 &mut self.bodies,
             );
 
-            self.entity_map.insert(
-                spawn.entity,
-                BodyRecord {
-                    rb,
-                    col,
-                    kind: spawn.kind,
-                    owner: None,
-                    previous: None,
-                },
-            );
-            if spawn.kind == BodyKind::Dynamic {
-                if let Err(idx) = self
+            entry.insert(BodyRecord {
+                rb,
+                col,
+                kind: spawn.kind,
+                awake_last_output: true,
+                owner: None,
+                previous: None,
+            });
+            if spawn.kind == BodyKind::Dynamic
+                && let Err(idx) = self
                     .dynamic_entities
                     .binary_search_by_key(&spawn.entity.to_u64(), |e| e.to_u64())
-                {
-                    self.dynamic_entities.insert(idx, spawn.entity);
-                }
-                self.awake_last_step.insert(spawn.entity);
+            {
+                self.dynamic_entities.insert(idx, spawn.entity);
             }
         }
     }
@@ -234,7 +227,9 @@ impl RapierBackend {
             }
         }
         for &(entity, impulse) in &inputs.trigger_zones {
-            self.trigger_zones.insert(entity, impulse);
+            if self.entity_map.contains_key(&entity) {
+                self.trigger_zones.insert(entity, impulse);
+            }
         }
         for (entity, shape) in &inputs.shape_changes {
             if let Some(rec) = self.entity_map.get(entity) {
@@ -418,17 +413,17 @@ impl PhysicsBackend for RapierBackend {
         outputs.step_ms = self.last_step_ms;
 
         for &entity in &self.dynamic_entities {
-            let rec = &self.entity_map[&entity];
+            let rec = self
+                .entity_map
+                .get_mut(&entity)
+                .expect("dynamic entity in entity_map");
             let body = &self.bodies[rec.rb];
             let is_sleep = body.is_sleeping();
-            if is_sleep {
-                // Skip steady-state sleeping bodies; emit only 1 final settled transform on sleep transition!
-                if !self.awake_last_step.remove(&entity) {
-                    continue;
-                }
-            } else {
-                self.awake_last_step.insert(entity);
+            // Publish the settled pose once, including a body sleeping on its first output.
+            if is_sleep && !rec.awake_last_output {
+                continue;
             }
+            rec.awake_last_output = !is_sleep;
             let iso = body.position();
             let pose = (
                 local_to_world(self.physics_origin, iso.translation.vector),

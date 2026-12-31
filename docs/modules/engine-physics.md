@@ -14,6 +14,9 @@
 
 仿真整理静态几何和本帧刚体输入，更新查询世界并向物理线程交付固定步任务。回执按提交帧和步号关联，消费端校验实体代次。卸载碰撞体时同步撤销查询索引与后端对象。
 
+- [查询世界](../../crates/engine-physics/src/query/world.rs)和 [Rapier 后端](../../crates/engine-physics/src/rapier_backend.rs)都先移除刚体，再创建、写入元数据。只给当前存在的刚体登记触发器。卸载期间送达的触发器更新随批次丢弃，重建时须重新登记。
+- 动态刚体记录上次输出时的唤醒状态。首次休眠时发布一次最终姿态，后续持续休眠省略输出。唤醒后恢复发布。同一实体重建时重新初始化这一状态。
+
 ### 协作模块与运行条件
 
 `engine-physics` 采用**同步无锁空间查询 + 异步单步在途刚体求解**双轨架构：
@@ -37,7 +40,7 @@
 ### 跨线程帧同步契约
 
 1. **帧首回收（`PhysicsReceive`）**　主线程调用 `PhysicsThread::collect_previous_output()` 取得上一帧异步求解完成的 `PhysicsOutputBuffer`。常规帧通过 `QueryWorld::sync_dynamics_staged(&output)` 暂存刚体位置、旋转和速度，查询仍看到上一份完整姿态及广相包围盒；单步模式通过 `sync_dynamics` 立即发布。
-2. **同步查询准备（`SceneQuery`）**　调用 `QueryWorld::sync_inputs(&inputs, steps)`，在同一轮动态代理遍历中外推动态刚体、清理运动学平台旧样本并重设起始姿态，随后应用本帧编辑并统一更新查询树。瞬移恢复权威旋转、清零线速度与角速度、废弃预测样本。
+2. **同步查询准备（`SceneQuery`）**　调用 `QueryWorld::sync_inputs(&inputs, steps)`，在同一轮动态代理遍历中外推动态刚体、清理运动学平台旧样本并重设起始姿态，随后应用本帧编辑并统一更新查询树。同一平台在这批输入中有多个目标时，从帧初姿态插值到最后一个目标，原地覆盖该平台的中间样本。瞬移恢复权威旋转、清零线速度与角速度、废弃预测样本。
 3. **并发移动与骨骼增量发布**　Mover 在 `WorkerPool` 中并发只读查询 `QueryView`。`CharacterQueries` 在移动后同步角色胶囊体变更，`BoneQueries` 在 `PhysicalPose` 后同步骨骼目标；两者按同一游标调用 `QueryWorld::sync_edits`，仅处理上次同步后追加的姿态目标、瞬移与形状修改。
 4. **物理提交与单步**　`PhysicsThread::submit_step(inputs, time)` 将缓冲移交物理线程。常规帧允许求解器与 `AnimationPostPhysics`、`BoneSockets` 和快照提取重叠；`FrameInput::SINGLE_STEP` 在同一帧等待结果并立即更新查询、刚体变换和显示姿态。下一帧清空已消费的接触与触发事件，避免重放。
 

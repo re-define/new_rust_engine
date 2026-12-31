@@ -266,14 +266,20 @@ impl QueryWorld {
                 if p.pose == pose && p.position == position {
                     continue;
                 }
-                if sample {
-                    p.prev_pose = p.pose;
-                }
                 if sample && self.intermediate_steps > 0 {
-                    let count = self.intermediate_steps as u32 + 1;
-                    p.samples = Some(self.samples.len());
-                    self.samples
-                        .extend((1..count).map(|step| substep_pose(&p.pose, &pose, step, count)));
+                    // Rapier uses the last target, always starting at the frame pose
+                    // captured by sync_inputs. Replace any earlier trajectory in place.
+                    let steps = self.frame_steps;
+                    let poses = (1..steps).map(|i| substep_pose(&p.prev_pose, &pose, i, steps));
+                    if let Some(start) = p.samples {
+                        let range = &mut self.samples[start..start + self.intermediate_steps];
+                        for (dst, next) in range.iter_mut().zip(poses) {
+                            *dst = next;
+                        }
+                    } else {
+                        p.samples = Some(self.samples.len());
+                        self.samples.extend(poses);
+                    }
                 } else {
                     p.samples = None;
                 }

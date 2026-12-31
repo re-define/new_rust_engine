@@ -241,6 +241,36 @@ fn platform_steps_match_the_solver_path_and_ignore_owned_bones() {
 }
 
 #[test]
+fn replacement_platform_targets_keep_the_frame_start_and_other_platform_samples() {
+    let platform = EntityId::new(24, 1);
+    let other = EntityId::new(25, 1);
+    let mut input = PhysicsInputBuffer::default();
+    input.spawn_bodies.extend([
+        body(platform, BodyKind::Kinematic, DVec3::ZERO),
+        body(other, BodyKind::Kinematic, DVec3::Z * 6.),
+    ]);
+    input.pose_targets.extend([
+        (platform, DVec3::X * 30., Quat::from_rotation_y(1.5)),
+        (other, DVec3::Z * 12., Quat::IDENTITY),
+        (platform, DVec3::X * 9., Quat::IDENTITY),
+    ]);
+    for steps in [3, 1] {
+        let mut world = QueryWorld::default();
+        world.sync_inputs(&input, steps);
+        let dx = DVec3::X * (9. / f64::from(steps));
+        for step in 0..steps {
+            let q = world.view().at_substep(step);
+            let start = dx * f64::from(step);
+            assert_eq!(down(q, start + dx), Some(platform));
+            assert_eq!(q.support_delta(platform, start), Some((dx, 0.)));
+            let z = 6. + 6. * f64::from(step + 1) / f64::from(steps);
+            assert_eq!(down(q, DVec3::Z * z), Some(other));
+        }
+        assert_eq!(world.samples.len(), 2 * (steps - 1) as usize);
+    }
+}
+
+#[test]
 fn dynamics_only_import_the_completed_gameplay_pose_without_dirtying_statics() {
     let mut w = QueryWorld::default();
     let id = EntityId::new(13, 3);
