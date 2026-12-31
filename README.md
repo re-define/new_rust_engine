@@ -61,7 +61,7 @@ cargo run --release --locked -p citadel-studio -- --scene afterlight-combat --re
 
 ### 流送与迁移对照
 
-[世界模块](docs/modules/engine-world.md) 将 64 KiB 空间块与分页组件分开。第一个命令比较流送、卸载和按页查询，第二个反复搬移 19,560 个角色并检查位置、行址与块占用。测量条件和局限见[验证记录](docs/validation.md)。
+[世界模块](docs/modules/engine-world.md) 将 64 KiB 空间块与分页组件分开。可流送动态实体远离后按位置休眠，`ecs.stats` 可查看保存与恢复计数。第一个命令比较流送、卸载和按页查询，第二个反复搬移 19,560 个角色并检查位置、行址与块占用。测量条件和局限见[验证记录](docs/validation.md)。
 
 ```powershell
 cargo run --release --locked -p engine-world --example partition_bench -- 100000 4 wcell mesh

@@ -325,7 +325,7 @@ fn npc_sleep_and_resume_unify_pose_body_and_trigger_lifetime() -> anyhow::Result
 fn runtime_relationships_cascade_despawn_and_resource_ticks_wake_sleeping_agents()
 -> anyhow::Result<()> {
     let mut w = World::new(Default::default(), 2)?;
-    register_runtime_ecs_metadata(&mut w);
+    register_runtime_ecs_metadata(&mut w)?;
 
     // 1. Registered `AgentPart` & `BoneCollider` relationships cascade-despawn immediately on
     // owner despawn without waiting for any manual sweep!

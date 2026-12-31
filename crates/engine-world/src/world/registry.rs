@@ -5,7 +5,8 @@ use crate::SystemActivity;
 const LOC_FLAG_ALIVE: u8 = 1 << 0;
 const LOC_FLAG_PERSISTENT: u8 = 1 << 1;
 const LOC_FLAG_AUTHORED: u8 = 1 << 2;
-const SOURCE_ROW_MASK: u32 = (1u32 << 28) - 1;
+const LOC_FLAG_MOVED: u8 = 1 << 3;
+pub(crate) const SOURCE_ROW_MASK: u32 = (1u32 << 28) - 1;
 const SOURCE_LAYER_SHIFT: u32 = 28;
 
 /// Global O(1) indirection table entry mapping `EntityId.index -> (chunk, 64 KiB block, row)`.
@@ -14,7 +15,7 @@ const SOURCE_LAYER_SHIFT: u32 = 28;
 /// - `chunk_xyz: [i16; 3]` spans `-32,768..=32,767` chunks (`±4,194 km` horizontally at 128 m cells).
 /// - `source_packed: u32` packs `source_row` (`28 bits`, up to 268M rows) and `source_layer` (`4 bits`).
 /// - `table: u16` supports up to 65,535 distinct ECS archetypes; `page: u32` supports 4B pages.
-/// - `flags: u8` packs `(alive, persistent, authored)` and `activity_bits: u8` packs `SystemActivity`.
+/// - `flags: u8` packs `(alive, persistent, authored, moved)` and `activity_bits: u8` packs `SystemActivity`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct EntityLocation {
@@ -68,7 +69,17 @@ impl EntityLocation {
     }
 
     #[inline]
+    pub(super) fn mark_moved(&mut self) {
+        self.flags |= LOC_FLAG_MOVED;
+    }
+
+    pub(super) fn moved(&self) -> bool {
+        self.flags & LOC_FLAG_MOVED != 0
+    }
+
+    #[inline]
     pub(crate) fn set_authored(&mut self, authored: bool) {
+        self.flags &= !LOC_FLAG_MOVED;
         if authored {
             self.flags |= LOC_FLAG_AUTHORED;
         } else {

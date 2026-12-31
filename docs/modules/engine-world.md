@@ -47,6 +47,25 @@
 
 运行 `cargo run --release --locked -p engine-world --example migration_bench -- 8192` 可把默认 40 轮采样扩展到 8,192 轮。满池轮转、空行路径与非法重放见[迁移测试](../../crates/engine-world/src/world/spatial/tests.rs)和[路径查找与提交](../../crates/engine-world/src/world/spatial/exchange.rs)。
 
+#### 远距离动态实体
+
+[流送入口](../../crates/engine-world/src/world/partition/actors.rs)按当前空间块计算需求。相机、预测点、权威位置、模拟原点、带权源和多视口共用空间搜索窗。实体只在离开预加载带、滞回带和滞留期后休眠。蓝图包围盒不代替动态实体的当前位置。重访达到 `Activated` 才唤醒，单独预载不会提前生成可见对象。
+
+| 情形 | 行为 |
+| --- | --- |
+| 直接生成、离开原区后晋升，或在原区写过变换的动态行 | `SPATIALLY_LOADED` 且包含 `MOVABLE`、`DYNAMIC_BODY` 或 `KINEMATIC` 时进入候选。普通静态蓝图继续整页退役。 |
+| 仅原区卸载 | 仍在范围内的晋升实体保留原句柄。当前区也离开后，[快照](../../crates/engine-world/src/world/dynamic.rs)编码成功才移除活行。按正常生命周期发退场消息，释放组件、空间索引、块与空槽。 |
+| 目的区没有蓝图 | [休眠索引](../../crates/engine-world/src/persistence/dormant.rs)按实际目的区查询。原区块、层、槽三元组屏蔽蓝图的对应行，重访时原子交给新的晋升句柄。旧 `EntityId` 失效。 |
+| 外部长期持有句柄或存在引用关系 | 外部控制器给直接生成的对象插入稀疏 `KeepResident`，解除时移除。父子、跨实体蒙皮、页片段、未登记组件或描述符无法无损重建的列同样阻止动态行休眠。常驻层保持不变。 |
+| 保存和恢复 | 变换、边界、资源、光源、渲染标志、玩法标签名和登记过的组件进入快照。仿真域在唤醒后由各系统重新激活。原来的 `custom_state` 仍归原槽。 |
+| 分帧和失败 | 创建与存档分别受 `max_spawns_per_frame` 限制，和蓝图共用过渡数及提交时间预算。满池先交换，再尝试直接存到不需要驻留的目的区。额度用尽保留脏行到下一帧。恢复前检查解码器和可用块。失败保留原记录，修复后可重试。 |
+
+对可独立重建的表列和稀疏列，先设存储策略，再用 `world.register_streamed_component::<T>("game.health.v1")?` 登记实现 Serde 的类型。重复登记相同名称与类型是幂等操作，重名或同类型改名返回错误。名称包含结构版本，值不得含跨世界句柄。需要长期持有的对象自行管理生命周期。层级、插件私有对象和运行时闭包没有通用存档语义。
+
+`world.persistence()` 给出已经保存的差分和休眠记录。游戏需要在活跃区保存进度时使用 `world.snapshot_persistence()?.to_bytes()?`，它还会收集可休眠的活动行。加载时先初始化相同资源与组件规则，再调用 `world.load_persistence(WorldPersistenceStore::from_bytes(&bytes)?)?`，随后加载区块。已有动态行或冲突源层会使动态存档安装失败。磁盘保存时机和落盘位置由游戏决定。显式 `despawn`、`unload_chunk` 和替换蓝图与自动远离有不同语义。永久销毁蓝图行使用 `record_authored_destroyed`。
+
+`ecs.stats` 输出休眠总数、本帧存入与恢复数、本次扫描因依赖保留的数量。最后一项随本次扫描更新。用[往返、静止视图与满池测试](../../crates/engine-world/src/world/partition/actors/tests.rs)复现。
+
 #### 查询与回收
 
 `query_activated_batches<T>` 仅返回表列的连续实体与值切片，在单次只读遍历中复用相邻同坐标页的驻留判定。需要兼容稀疏组件时使用 `query_activated<T>`。构建阶段按内置签名把列写入私有页，发布才赋变更刻度和位置索引。取消与卸载都会释放组件值，每种签名最多缓存 8 个清空的载荷页，单行页不缓存。`PageStats.page_slots` 包含保留稳定行址的目录空洞。稀疏叶最后一个槽清空即释放，目录收回空尾。详见[实测与限制](../validation.md)。
@@ -61,7 +80,7 @@ ECS 存储策略、关系、钩子与多消费者消息的跨模块协议总览�
   - `World::spatial_sample` 通过单次代次检查只读返回位置、旋转、边界半径、标签和仿真域（常驻实体保留双精度坐标，常规区块由局部变换恢复）。
 - **静态聚合网格绕序（[`src/static_scene/aggregate.rs`](../../crates/engine-world/src/static_scene/aggregate.rs)）**　按完整三角形读取索引并统一加目标顶点基址，镜像变换按行列式符号反转绕序。每个源网格独立处理，尾部不足三项的索引不与其他网格拼接成面。
 - **差分持久化与暂存续建**
-  - 同步发布与分帧构建共用 `SourceRows` 和 `prepare_row`。原始明细、共享行和运行时存档行使用独立槽号空间（`2`、`3`、`4`），`Layer::Runtime` 复用明细空间块。晋升实体保留原区块与槽位，原区块重载时跳过仍在场的晋升实体；`persisted_custom_state` 按原槽读取，`record_authored_state` 从当前可见性、阴影与几何模式组件还原存档标签。
+  - 同步发布与分帧构建共用 `SourceRows` 和 `prepare_row`。原始明细、共享行和运行时存档行使用独立槽号空间（`2`、`3`、`4`），`Layer::Runtime` 复用明细空间块。晋升实体保留原区块与槽位，原区块重载时跳过仍在场或已休眠的晋升实体；`persisted_custom_state` 按原槽读取，`record_authored_state` 从当前可见性、阴影与几何模式组件还原存档标签。
   - `WorldPersistenceStore` 按坐标保存 `Arc<ChunkDelta>`。同步发布期间只共享当前区块的存档。分帧 `Build` 在帧间仅保留弱引用和运行时行号范围，实际消费时才复制单行描述，避免全量复制名称。每批新构建校验一次[存档差分](../../crates/engine-world/src/persistence.rs)，无效坐标、姿态、常驻标签或无限光源在分配目标块和替换旧层前被拒绝。`Arc::make_mut` 修改、删除或新增存档均使弱引用失效，即使剩余行数相同也会取消隐藏构建并重读（其他区块的变更不中断本次加载）。
 - **静止视图早退与 HLOD 索引**　`StreamPlan::quantized_hash` 包含视口高、宽高比、视场角焦距、相机方向与其他流式源（关闭方向量化时用归一化方向三轴位值）。HLOD 直接查询按 `(z, x, y)` 排序的 `StreamIndex`，对小范围逐行二分定位。
 - **组件注册、只读延迟钩子与逆向索引**
@@ -112,7 +131,7 @@ crates/engine-world/src/
 │   ├── visitor.rs              # 后序像素误差裁剪、预热尺寸计算与 5 帧双向 GPU 预热门控遍历器
 │   └── tests.rs                # 5 帧双向预热门控与 HLOD 切换单元测试
 ├── data_layers.rs              # DataLayerManager 3 态运行时内容叠加层 (page_tag 0x4000_0000+)
-├── persistence.rs & persistence/ # WorldPersistenceStore 区块原始槽位增量存档与运行时实体 (含 tests.rs)
+├── persistence.rs & persistence/ # WorldPersistenceStore 区块增量、dormant.rs 休眠记录及 tests.rs
 ├── lh_grid.rs                  # LooseHierarchicalGrid 0.25 悬挑容差多级松散层级网格
 ├── lod_buckets.rs & lod_buckets/ # LodBucketScheduler O(N) 250 桶硬封顶与 ±10% 错峰变步长仿真 LOD (含 tests.rs)
 ├── spatial_hash.rs             # SpatialHashGrid 2D XZ / 3D 空间哈希与 SpatialIndexed 自动钩子
@@ -124,12 +143,13 @@ crates/engine-world/src/
 ├── scene_graph.rs              # 双链表兄弟 O(1) 摘除与拓扑深度维护的 SceneGraph
 ├── light.rs                    # 7 类光源 LightKind 与 LightComponent
 ├── world.rs                    # World 主门面与核心构造/状态访问
+│   ├── dynamic.rs              # 动态描述符、组件编解码、快照与句柄再绑定
 │   ├── entity_ops.rs           # spawn/despawn/retire_entity、世界变换、可见性 set_visible/is_visible、仿真域活跃与标签写入
 │   ├── registry.rs             # 32 B EntityLocation 与代际 EntityRegistry
 │   ├── spatial.rs & spatial/   # SpatialStore 增量驻留计数、64 KiB 块分配、滞回迁移与 PromotedActor 晋升
 │   ├── hierarchy.rs            # ChildOf / BoneSocketAttachment 挂载与单趟拓扑深度变换传播
 │   ├── inspect.rs              # 块/实体遍历器与 Studio UI 区块网格摘要
-│   └── partition.rs & partition/ # WorldPartition、SourceRows、build.rs (含 build/tests.rs) 多帧暂存、stream.rs 驻留状态与 HLOD 交接
+│   └── partition.rs & partition/ # WorldPartition、SourceRows、build.rs 多帧暂存、actors.rs 动态休眠与恢复、stream.rs 驻留状态与 HLOD 交接
 ├── streaming.rs & streaming/   # 流式配置与源定义 (含 tests.rs)
 │   ├── activation.rs           # SimulationDomain 与 SystemActivity 独立仿真域激活掩码
 │   ├── cell.rs                 # .wcell v1-v3 二进制分层编码、CRC32 校验与按需冷加载

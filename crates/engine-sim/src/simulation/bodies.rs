@@ -45,8 +45,26 @@ impl BodyRecipe {
 }
 #[cfg(test)]
 struct Trigger(Vec3);
-#[derive(Clone, Copy)]
-struct SuspendedVelocity(Vec3, Vec3);
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(super) struct SuspendedVelocity(Vec3, Vec3);
+
+/// Keep the last solver result on independently streamed proxies. A camera cut
+/// can retire a body before the activation pass has a chance to suspend it.
+pub(crate) fn writeback_body(world: &mut World, sample: &engine_physics::DynamicBodySample) {
+    let id = sample.entity;
+    world.set_world_transform(id, sample.position, sample.rotation, None);
+    if world.location(id).is_some_and(|loc| !loc.is_persistent())
+        && world.component::<PhysicsProxyComponent>(id).is_some()
+        && world.component::<BodyRecipe>(id).is_none()
+    {
+        let v = SuspendedVelocity(sample.linear_velocity, sample.angular_velocity);
+        if let Some(current) = world.component_mut::<SuspendedVelocity>(id) {
+            *current = v;
+        } else {
+            world.insert_component(id, v);
+        }
+    }
+}
 
 /// Only build an index when a solver body has to leave or change shape.
 /// Sorting or scanning every previous transform for each dirty body is quadratic.

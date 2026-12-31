@@ -426,6 +426,11 @@ impl Components {
         }
         (dst_page, new)
     }
+    pub(crate) fn has_page_fragments(&self, loc: &EntityLocation) -> bool {
+        self.page(loc)
+            .is_some_and(|page| !page.fragments.is_empty())
+    }
+
     pub(crate) fn entity_component_types(
         &self,
         id: EntityId,

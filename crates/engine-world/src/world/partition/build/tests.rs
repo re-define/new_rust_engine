@@ -99,7 +99,7 @@ fn changing_saved_slots_restarts_only_the_affected_staged_cell() -> Result<()> {
     // A is staged. The new save also has two live rows, but now they are B and C.
     let mut save = crate::WorldPersistenceStore::default();
     save.mark_destroyed(coord, key(0));
-    w.load_persistence(save);
+    w.load_persistence(save)?;
     assert_eq!(w.stream_sync(near)?.total_entities, 2);
     let mut names: Vec<_> = w
         .query::<crate::NameComponent>()
@@ -332,7 +332,17 @@ fn promoted_shared_actor_does_not_hide_detail_slot_with_the_same_index() -> Resu
     let id = w.query::<crate::AssemblyComponent>().next().unwrap().0;
     w.set_tags(id, w.get_row(id).unwrap().tags | EntityTags::MOVABLE);
     w.set_world_transform(id, DVec3::X * 155., Quat::IDENTITY, None);
-    assert_eq!(w.update_streaming(DVec3::Z * 4000.)?.total_entities, 1);
+    // Only the origin leaves. The destination is still within the preload band.
+    assert_eq!(w.update_streaming(DVec3::X * 555.)?.total_entities, 1);
+    assert_eq!(w.world_position(id), Some(DVec3::X * 155.));
+    assert_eq!(w.chunk_residency(IVec3::ZERO), ChunkResidency::Unloaded);
+    // Leaving both cells now releases the actor and remembers its shared slot.
+    assert_eq!(w.update_streaming(DVec3::Z * 4000.)?.total_entities, 0);
+    assert!(!w.is_alive(id));
+    assert_eq!(w.update_streaming(DVec3::X * 440.)?.total_entities, 2);
+    let restored = w.query::<crate::AssemblyComponent>().next().unwrap().0;
+    assert_ne!(restored, id);
+    let id = restored;
     for dst in [DVec3::X * 440., DVec3::ZERO, DVec3::X * 440.] {
         let s = w.update_streaming(dst)?;
         assert_eq!(s.total_entities, 2);

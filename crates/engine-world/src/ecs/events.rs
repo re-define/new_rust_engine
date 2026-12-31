@@ -295,10 +295,14 @@ impl World {
                     self.messages.send(KinematicPoseEvent { entity });
                 }
             }
+            StructuralEvent::ComponentRemoved { entity, .. } => {
+                // Dropping an external owner, relation, or unsupported column may
+                // release a distant actor even if the camera remains stationary.
+                self.refresh_runtime_owner(entity);
+            }
             StructuralEvent::ComponentAdded { .. }
             | StructuralEvent::ComponentInserted { .. }
             | StructuralEvent::ComponentReplaced { .. }
-            | StructuralEvent::ComponentRemoved { .. }
             | StructuralEvent::ResourceChanged { .. }
             | StructuralEvent::ResourceRemoved { .. } => {}
         }

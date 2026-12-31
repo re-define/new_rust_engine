@@ -85,7 +85,7 @@ impl World {
             if !self.prepare_row(coord, slot, delta, &mut d) {
                 continue;
             }
-            let id = self.spawn_inner(d, Some((coord, slot.0)))?;
+            let id = self.spawn_inner(d, SpawnOwner::Streamed(coord, slot.0))?;
             let loc = &mut self.registry.locations[id.index as usize];
             loc.set_source(slot.1 as u32, slot.0 as u8);
             stats.committed_entities += 1;
@@ -97,6 +97,7 @@ impl World {
     }
 
     pub(super) fn collect_resident_stats(&self, stats: &mut StreamingStats) {
+        stats.dormant_entities = self.persistence.dormant_count() as u32;
         stats.activated_chunks = self.spatial.counts.activated;
         stats.loaded_chunks = self.spatial.counts.loaded;
         stats.unloaded_blueprints = self.partition.stream_index.unloaded();
@@ -153,10 +154,7 @@ impl World {
             self.partition.stream_queue.frame = frame;
         }
         let budgeted = budget_frame.is_some();
-        let mut stats = StreamingStats {
-            migrations_this_frame: self.migrate_dirty()?,
-            ..Default::default()
-        };
+        let mut stats = StreamingStats::default();
         self.partition.stream_queue.drain();
 
         let config_tick = self.sync_config_resource()?;
@@ -168,6 +166,8 @@ impl World {
             .map_or(0, |t| t.changed);
         let cfg = self.config;
         let plan = cfg.plan(sources, view);
+        stats.migrations_this_frame =
+            self.migrate_for_stream(&plan, transient_sources, &mut stats, budgeted)?;
         stats.hlod_horizon_m = plan.hlod_horizon();
 
         let rep_version = self
@@ -198,6 +198,7 @@ impl World {
             && !self.partition.stream_queue.has_pending()
             && self.partition.building.is_none()
             && !self.partition.stream_index.has_active_retention()
+            && !self.partition.actors.retaining
             && !hlod_needs_tick;
         if can_skip {
             stats.skipped_updates = 1;
@@ -221,6 +222,7 @@ impl World {
             .visit(&plan, dt, active_origins, &active_sources, |change| {
                 changes.push(change)
             });
+        self.plan_actors(&plan, dt, &active_sources, &mut changes);
         self.prepare_transitions(&mut changes, budgeted)?;
         self.apply_transitions(&changes, budgeted, &mut stats)?;
         if budgeted && stats.deferred_transitions > 0 {
@@ -244,7 +246,7 @@ impl World {
             let coord = build.change.coord;
             let requested = changes
                 .iter()
-                .any(|c| c.coord == coord && c.desired >= Loaded);
+                .any(|c| c.index.is_some() && c.coord == coord && c.desired >= Loaded);
             if !requested || !build.can_resume(self) {
                 self.cancel_build(coord);
             }
@@ -259,7 +261,11 @@ impl World {
                     .then_with(|| b.priority.cmp(&a.priority))
                     .then_with(|| a.sort_priority.total_cmp(&b.sort_priority))
                     .then_with(|| a.distance.total_cmp(&b.distance))
+                    .then_with(|| a.index.is_none().cmp(&b.index.is_none()))
                     .then_with(|| a.index.cmp(&b.index))
+                    .then_with(|| {
+                        (a.coord.z, a.coord.x, a.coord.y).cmp(&(b.coord.z, b.coord.x, b.coord.y))
+                    })
             });
             let staging_bytes = self
                 .partition
@@ -287,7 +293,15 @@ impl World {
                 }
             }
         } else {
-            changes.sort_by_key(|c| c.desired != Unloaded);
+            changes.sort_by_key(|c| {
+                (
+                    c.desired != Unloaded,
+                    c.index.is_none(),
+                    c.coord.z,
+                    c.coord.x,
+                    c.coord.y,
+                )
+            });
             for change in changes.iter().filter(|c| c.cold()) {
                 self.partition.stream_queue.keep(change.coord);
             }
@@ -306,7 +320,7 @@ impl World {
         let cfg = self.config;
         let start = std::time::Instant::now();
         let mut committed = 0;
-        stats.deferred_transitions = changes.len() as u32;
+        stats.deferred_transitions = changes.len() as u32 + u32::from(stats.deferred_migrations);
         for &change in changes {
             let Transition {
                 coord,
@@ -316,13 +330,26 @@ impl World {
                 ..
             } = change;
             if budgeted
-                && (committed > 0 || stats.committed_entities > 0)
+                && (committed > 0 || stats.committed_entities > 0 || stats.archived_this_frame > 0)
                 && (committed >= cfg.max_transitions_per_frame
                     || start.elapsed().as_secs_f32() * 1000. >= cfg.commit_budget_ms)
             {
                 break;
             }
+            let Some(index) = index else {
+                let before = (stats.archived_this_frame, stats.restored_this_frame);
+                if self.stream_actors(change, stats, budgeted.then_some(start))? {
+                    stats.deferred_transitions -= 1;
+                    if before != (stats.archived_this_frame, stats.restored_this_frame) {
+                        committed += 1;
+                    }
+                }
+                continue;
+            };
             if desired == Unloaded {
+                if !self.archive_cell(coord, true, stats, budgeted.then_some(start))? {
+                    continue;
+                }
                 self.retire_blocks(coord, Retire::Authored);
                 stats.chunks_unloaded_this_frame += 1;
             } else if change.toggle() {
@@ -379,8 +406,8 @@ impl World {
         let size = f64::from(cfg.chunk_size_m);
         let edge = DVec3::new(size, cfg.chunk_height_m.map_or(0., f64::from), size);
         for &change in changes {
-            if change.desired != Activated
-                || self.partition.stream_index.state(change.index) == Activated
+            let Some(index) = change.index else { continue };
+            if change.desired != Activated || self.partition.stream_index.state(index) == Activated
             {
                 continue;
             }
@@ -410,7 +437,7 @@ impl World {
                         self.commit_layer(change, stats, None)?;
                         stats.chunks_loaded_this_frame += 1;
                     }
-                    self.partition.stream_index.set(change.index, Activated);
+                    self.partition.stream_index.set(index, Activated);
                     stats.deferred_transitions -= 1;
                     stats.blocking_flushes += 1;
                 }

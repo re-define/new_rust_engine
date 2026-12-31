@@ -220,7 +220,12 @@ impl World {
                     stats.mounted_fast_geo_pages += 1;
                 }
                 for desc in entry.entities {
+                    // The layer owns exactly these handles until its explicit deactivation.
+                    let pin = Self::streamable_tags(desc.tags);
                     let eid = self.spawn(desc)?;
+                    if pin {
+                        self.insert_component(eid, crate::KeepResident);
+                    }
                     live_entities.push(eid);
                     stats.spawned_entities += 1;
                 }

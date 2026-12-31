@@ -12,9 +12,9 @@ use std::collections::HashMap;
 /// Arena blocks with this owner are replaced by streaming. Live actors use separate blocks.
 const AUTHORED: u32 = 1;
 const SHARED: u32 = 2;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
-enum Layer {
+pub(crate) enum Layer {
     Detail = crate::AuthoredLayerKind::Detail as u8,
     Shared = crate::AuthoredLayerKind::Shared as u8,
     // Persisted runtime rows occupy detail blocks but have their own slot namespace.
@@ -28,7 +28,7 @@ impl Layer {
             AUTHORED
         }
     }
-    fn from_source(value: u8) -> Self {
+    pub(crate) fn from_source(value: u8) -> Self {
         match crate::AuthoredLayerKind::from_u8(value) {
             Some(crate::AuthoredLayerKind::Detail) => Self::Detail,
             Some(crate::AuthoredLayerKind::Shared) => Self::Shared,
@@ -39,22 +39,26 @@ impl Layer {
 }
 
 /// Stable across swap-removal in an authored block, for the lifetime of this source.
-struct PromotedActor {
-    source: IVec3,
-    slot: (Layer, usize),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PromotedActor {
+    pub(crate) source: IVec3,
+    pub(crate) slot: (Layer, usize),
 }
 
 pub const PERSISTENT_CHUNK_SLOT: u32 = u32::MAX;
 
+mod dynamic;
 mod entity_ops;
+pub use dynamic::KeepResident;
 mod hierarchy;
 mod inspect;
 mod partition;
-mod registry;
+pub(crate) mod registry;
 mod spatial;
 #[cfg(test)]
 mod tests;
 
+use entity_ops::SpawnOwner;
 use partition::WorldPartition;
 pub use registry::{EntityLocation, EntityRegistry};
 
@@ -65,6 +69,8 @@ pub struct SpatialChunk {
     pub slot_id: u32,
     pub residency: ChunkResidency,
     pub blocks: Vec<BlockId>,
+    has_moved_rows: bool,
+    runtime_hold: crate::streaming::Retention,
     /// Staged zero-entity `FastGeoPage` retained across `Loaded <-> Activated` toggles
     /// so activation mounts in O(1) without disk I/O or entity allocation.
     pub staged_fast_geo: Option<std::sync::Arc<crate::FastGeoPage>>,
@@ -77,6 +83,8 @@ impl SpatialChunk {
             slot_id,
             residency,
             blocks: Vec::new(),
+            has_moved_rows: false,
+            runtime_hold: Default::default(),
             staged_fast_geo: None,
         }
     }
@@ -179,6 +187,7 @@ pub struct World {
     pub(crate) config: StreamingConfig,
     spatial: spatial::SpatialStore,
     partition: WorldPartition,
+    dynamic_components: dynamic::ComponentCodecs,
     pub(crate) registry: EntityRegistry,
     pub(crate) hierarchy: SceneGraph,
     activity: Activity,
@@ -216,12 +225,16 @@ impl World {
             data_layers: Default::default(),
             spatial: spatial::SpatialStore::new(arena_mib)?,
             partition,
+            dynamic_components: Default::default(),
             registry: EntityRegistry::default(),
             hierarchy: Default::default(),
             activity: Default::default(),
             last_streaming_stats: StreamingStats::default(),
         };
         world.register_builtin_relationships();
+        world
+            .register_component::<KeepResident>()
+            .storage(crate::StoragePolicy::Sparse);
         world
             .register_component::<engine_core::GameplayTagContainer>()
             .storage(crate::StoragePolicy::Sparse);
@@ -355,11 +368,40 @@ impl World {
         &self.persistence
     }
     pub fn persistence_mut(&mut self) -> &mut crate::WorldPersistenceStore {
+        self.partition.bump_structural_epoch();
         &mut self.persistence
     }
-    pub fn load_persistence(&mut self, store: crate::WorldPersistenceStore) {
+    /// Install saved deltas before loading the scene. Reject overlapping live
+    /// actors instead of materializing duplicate handles alongside the save.
+    pub fn load_persistence(&mut self, store: crate::WorldPersistenceStore) -> Result<()> {
+        store.dormant.validate_sources(&store)?;
+        if store.dormant_count() != 0 {
+            for (&coord, chunk) in &self.spatial.chunks {
+                anyhow::ensure!(
+                    chunk.residency == ChunkResidency::Unloaded
+                        || store.dormant.slots(coord).is_none(),
+                    "saved source {coord:?} already has a resident layer"
+                );
+                for &bid in &chunk.blocks {
+                    let arena = &self.spatial.arena;
+                    if arena.header(bid).archetype_id == 0 {
+                        anyhow::ensure!(
+                            !block_soa::tags(arena.block_bytes(bid))
+                                .iter()
+                                .copied()
+                                .any(Self::streamable_tags),
+                            "load a dynamic save before spawning spatial actors in {coord:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Two saves may suppress the same number of different source rows.
+        // Discard unpublished columns even if neither source has a ChunkDelta.
+        self.reset_saved_build(&store);
         self.persistence = store;
         self.partition.bump_structural_epoch();
+        Ok(())
     }
 
     /// Return the stable authored chunk coordinate and slot key for a streamed entity.
@@ -396,9 +438,25 @@ impl World {
         let Some(row) = self.get_row(id) else {
             return false;
         };
+        let tags = self.saved_tags(id, row.tags);
+        self.persistence.record_mutation(
+            coord,
+            key,
+            crate::PersistedEntityState {
+                world_position: pos,
+                rotation: row.transform.rot(),
+                scale: row.transform.scl(),
+                tags: Some(tags),
+                custom_state,
+            },
+        );
+        true
+    }
+
+    fn saved_tags(&self, id: EntityId, tags: EntityTags) -> EntityTags {
         // make_row strips presentation flags. Persist their live component values
         // so a later spawn decodes the same visibility, shadow and geometry policy.
-        let mut tags = row.tags;
+        let mut tags = tags.without(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
         if self.is_visible(id) {
             tags.insert(EntityTags::VISIBLE);
         }
@@ -416,18 +474,7 @@ impl World {
                 crate::GeometryMode::ClusterLod => tags.insert(EntityTags::CLUSTER_LOD),
             }
         }
-        self.persistence.record_mutation(
-            coord,
-            key,
-            crate::PersistedEntityState {
-                world_position: pos,
-                rotation: row.transform.rot(),
-                scale: row.transform.scl(),
-                tags: Some(tags),
-                custom_state,
-            },
-        );
-        true
+        tags
     }
 
     // Promotion detaches live pages from the streaming cell. Save data still

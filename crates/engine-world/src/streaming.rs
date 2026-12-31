@@ -18,6 +18,7 @@ use glam::{DVec3, IVec3};
 pub(crate) use index::{StreamIndex, Transition};
 pub(crate) use queue::StreamQueue;
 use view::Demand;
+pub(crate) use view::Retention;
 pub use view::{StreamPlan, StreamView, ViewCoverage};
 
 /// Spatial chunk ownership for both scene authoring and live migration (2D horizontal default).
@@ -361,6 +362,14 @@ pub struct StreamingStats {
     pub skipped_updates: u32,
     pub total_entities: u32,
     pub migrations_this_frame: u32,
+    /// Some crossings need a new streaming budget. The dirty membership is intact.
+    pub deferred_migrations: bool,
+    /// Runtime actors in the save overlay, independent of blueprint residency.
+    pub dormant_entities: u32,
+    pub archived_this_frame: u32,
+    pub restored_this_frame: u32,
+    /// Distant actors kept live because a relationship or component owns their identity.
+    pub retained_dynamic_entities: u32,
     pub chunks_loaded_this_frame: u32,
     pub chunks_unloaded_this_frame: u32,
     pub deferred_transitions: u32,

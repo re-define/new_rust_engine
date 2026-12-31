@@ -14,7 +14,7 @@
 | 想做的改动 | 先看 | 接着核对 |
 | --- | --- | --- |
 | 首次运行、增加控制台命令或面板 | [启动说明](../README.md) · [工作台](modules/engine-ui.md) | [命令和遥测](modules/engine-telemetry.md) · [宿主](modules/citadel-studio.md) |
-| 修改流送预算、区块卸载或高频迁移 | [世界与 ECS](modules/engine-world.md) · [任务池](modules/engine-jobs.md) | [仿真](modules/engine-sim.md) · [基准与边界](validation.md) |
+| 修改流送预算、区块卸载、远处实体休眠或高频迁移 | [世界与 ECS](modules/engine-world.md) · [任务池](modules/engine-jobs.md) | [仿真](modules/engine-sim.md) · [基准与边界](validation.md) |
 | 新增场景行为、定时音效和叠加 | [场景作者入口](modules/engine-sim.md) · [音频](modules/engine-audio.md) | [输入](modules/engine-input.md) · [HUD](modules/engine-hud.md) |
 | 修改运动或动画 | [角色移动](modules/engine-mover.md) · [骨架求值](modules/engine-uaf.md) | [物理查询](modules/engine-physics.md) · [共享时钟](modules/engine-core.md) |
 | 改材质、着色器或渲染阶段 | [渲染接口](modules/engine-render-api.md) · [渲染内核](modules/engine-render-core.md) | [布局与 ABI](data-structures-and-abi.md) · [构建器](modules/engine-shader-build.md) · [渲染图](modules/engine-rdg.md) |

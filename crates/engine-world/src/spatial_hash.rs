@@ -17,7 +17,7 @@ pub enum SpatialGridMode {
 
 /// Opt-in sparse component enabling automatic `SpatialHashGrid` synchronization across
 /// insertion, `set_world_transform`, removal, despawn, and chunk unload without manual `upsert`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpatialIndexed {
     pub radius: f32,
     pub mask: u32,

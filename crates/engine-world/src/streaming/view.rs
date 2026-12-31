@@ -300,15 +300,15 @@ impl StreamPlan {
     }
 }
 
-#[derive(Default, Clone, Copy)]
-pub(super) struct Retention {
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Retention {
     activated: f32,
     loaded: f32,
 }
 
 impl Retention {
     /// Return whether a timer is holding a level above current demand.
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &mut self,
         current: ChunkResidency,
         demand: &mut Demand,

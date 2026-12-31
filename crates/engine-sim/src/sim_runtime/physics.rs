@@ -123,8 +123,7 @@ impl SimRuntime {
         for sample in &self.last_physics_output.bodies {
             let pose = sample.display_pose(alpha);
             self.extraction_cache.display.insert(sample.entity, pose);
-            self.world
-                .set_world_transform(sample.entity, sample.position, sample.rotation, None);
+            crate::simulation::writeback_body(&mut self.world, sample);
         }
 
         Ok(())

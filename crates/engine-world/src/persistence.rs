@@ -11,8 +11,10 @@
 //!
 //! Gameplay reads opaque bytes through `World::persisted_custom_state`. Save files use `postcard`.
 
+mod dormant;
 use crate::EntitySpawnDesc;
 use anyhow::Result;
+pub(crate) use dormant::{ActorState, DormantActor};
 use engine_core::EntityTags;
 use glam::{DVec3, IVec3, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
@@ -53,7 +55,7 @@ pub struct PersistedEntityState {
     pub world_position: DVec3,
     pub rotation: Quat,
     pub scale: Vec3,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub tags: Option<EntityTags>,
     /// Opaque gameplay-defined state bytes (e.g. chest opened flag, door angle, HP).
     #[serde(default)]
@@ -119,17 +121,43 @@ pub struct WorldPersistenceStore {
     // A staged cell observes its delta by allocation identity. Serde writes only
     // the wrapped ChunkDelta, so existing save files have the same wire format.
     chunks: HashMap<IVec3, Arc<ChunkDelta>>,
+    pub(crate) dormant: dormant::DormantActors,
 }
 
 impl WorldPersistenceStore {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+        self.chunks.is_empty() && self.dormant.is_empty()
     }
 
     #[inline]
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
+            + self
+                .dormant
+                .coords()
+                .filter(|c| !self.chunks.contains_key(c))
+                .count()
+    }
+
+    /// Number of saved dynamic actors currently outside the live ECS.
+    pub fn dormant_count(&self) -> usize {
+        self.dormant.len()
+    }
+
+    /// Inspect cold visual assets without materializing entities or allocating arena blocks.
+    pub fn dormant_entities(&self) -> impl Iterator<Item = (IVec3, EntitySpawnDesc)> + '_ {
+        self.dormant.entities()
+    }
+
+    /// An absent authoring cell must not also count this sleeping actor as a blueprint row.
+    pub fn is_dormant_slot(&self, coord: IVec3, slot: AuthoredSlotKey) -> bool {
+        self.dormant.slots(coord).is_some_and(|s| {
+            s.contains_key(&(
+                crate::world::Layer::from_source(slot.layer as u8),
+                slot.index as usize,
+            ))
+        })
     }
 
     pub fn chunk_delta(&self, coord: IVec3) -> Option<&ChunkDelta> {
@@ -153,6 +181,7 @@ impl WorldPersistenceStore {
     }
 
     pub fn mark_destroyed(&mut self, coord: IVec3, slot: AuthoredSlotKey) {
+        self.dormant.forget_slot(coord, slot);
         let delta = self.edit_delta(coord);
         delta.mutated_slots.remove(&slot);
         delta.destroyed_slots.insert(slot);
@@ -170,6 +199,7 @@ impl WorldPersistenceStore {
         slot: AuthoredSlotKey,
         state: PersistedEntityState,
     ) {
+        self.dormant.forget_slot(coord, slot);
         let delta = self.edit_delta(coord);
         delta.destroyed_slots.remove(&slot);
         delta.mutated_slots.insert(slot, state);
@@ -195,22 +225,47 @@ impl WorldPersistenceStore {
     }
 
     pub fn clear_chunk(&mut self, coord: IVec3) {
+        self.dormant.clear_chunk(coord);
         self.chunks.remove(&coord);
     }
 
     pub fn clear_all(&mut self) {
+        self.dormant = Default::default();
         self.chunks.clear();
     }
 
-    /// Serialize all world persistence deltas into compact binary SaveGame bytes (`postcard`).
+    // A noncanonical zero varint cannot prefix a postcard map emitted by the legacy writer.
+    const MAGIC: &'static [u8] = b"\x80\0NREW";
+    const VERSION: u8 = 1;
+
+    /// Serialize an overlay, including sleeping actors. Use World::snapshot_persistence
+    /// first when a save must also capture runtime actors that are currently awake.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        Ok(postcard::to_stdvec(self)?)
+        let mut bytes = Self::MAGIC.to_vec();
+        bytes.push(Self::VERSION);
+        bytes.extend(postcard::to_stdvec(self)?);
+        Ok(bytes)
     }
 
-    /// Deserialize world persistence deltas from binary SaveGame bytes (`postcard`).
+    /// Accept the original single-map format as well as versioned actor archives.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (store, rest) = postcard::take_from_bytes(bytes)?;
+        let (store, rest) = if let Some(data) = bytes.strip_prefix(Self::MAGIC) {
+            let Some((&Self::VERSION, payload)) = data.split_first() else {
+                anyhow::bail!("missing or unsupported persistence save version");
+            };
+            postcard::take_from_bytes::<Self>(payload)?
+        } else {
+            let (chunks, rest) = postcard::take_from_bytes(bytes)?;
+            (
+                Self {
+                    chunks,
+                    ..Default::default()
+                },
+                rest,
+            )
+        };
         anyhow::ensure!(rest.is_empty(), "trailing bytes in persistence save");
+        store.dormant.validate_sources(&store)?;
         Ok(store)
     }
 }

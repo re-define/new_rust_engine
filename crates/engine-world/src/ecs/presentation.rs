@@ -25,9 +25,9 @@ pub struct SkinComponent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaterialComponent(pub AssetId);
 /// Parameter and texture set IDs are independent of the shared base material.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MaterialInstanceComponent(pub AssetId);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TextureOverrideComponent(pub AssetId);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TintComponent(pub [f32; 4]);
@@ -43,7 +43,7 @@ pub struct VisibilityComponent(pub bool);
 /// World residency, simulation and skin ownership do not change at this edge.
 /// Distance is measured from the placement pivot, so separate materials
 /// sharing a transform enter and leave together.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DrawDistance {
     start_m: f32,
     end_m: f32,
@@ -94,6 +94,14 @@ pub(super) fn spawn_columns_for(key: usize) -> impl Iterator<Item = ColumnSpec> 
     COLUMNS
         .iter()
         .filter_map(move |&(mask, column)| (key & mask != 0).then(column))
+}
+
+pub(crate) fn is_spawn_column(ty: TypeId) -> bool {
+    spawn_columns_for(usize::MAX).any(|(column, _, _)| ty == column)
+}
+
+pub(crate) fn descriptor_columns(d: &EntitySpawnDesc) -> impl Iterator<Item = TypeId> {
+    spawn_columns_for(spawn_key(d)).map(|(column, _, _)| column)
 }
 
 /// One key per serialized signature. Slot zero means no component columns.

@@ -364,7 +364,7 @@ fn fast_geo_colliders_sync_directly_to_query_world_without_ecs_entities() -> any
 fn large_static_ground_slab_remains_query_active_when_viewer_moves_across_city()
 -> anyhow::Result<()> {
     let mut w = World::new(Default::default(), 2)?;
-    crate::simulation::register_runtime_ecs_metadata(&mut w);
+    crate::simulation::register_runtime_ecs_metadata(&mut w)?;
     let mut bindings = BodyBindings::default();
     let assets = AssetRegistry::new();
     let road = w.spawn(EntitySpawnDesc {
@@ -411,5 +411,69 @@ fn large_static_ground_slab_remains_query_active_when_viewer_moves_across_city()
         input2.remove_bodies.is_empty(),
         "citywide ground slab must stay resident while viewer is within its horizontal footprint"
     );
+    Ok(())
+}
+
+#[test]
+fn cutting_away_before_physics_suspension_restores_proxy_motion_under_a_new_handle()
+-> anyhow::Result<()> {
+    let mut w = World::new(Default::default(), 1)?;
+    register_runtime_ecs_metadata(&mut w)?;
+    let mut bindings = BodyBindings::default();
+    let assets = AssetRegistry::new();
+    let proxy = assets.insert_named(
+        "ball",
+        PhysicsProxyAsset {
+            name: "ball".into(),
+            shape: ColliderShape::Sphere { radius: 0.5 },
+            mass: 1.,
+            friction: 0.3,
+            restitution: 0.1,
+        },
+    );
+    let old = w.spawn(EntitySpawnDesc {
+        tags: EntityTags::SPATIALLY_LOADED
+            | EntityTags::MOVABLE
+            | EntityTags::DYNAMIC_BODY
+            | EntityTags::PHYSICS_CAPABLE
+            | EntityTags::PHYSICS_ACTIVE,
+        physics_proxy: proxy.id,
+        ..Default::default()
+    })?;
+    let mut packet = PhysicsInputBuffer::default();
+    let cfg = split_activation().physics;
+    bindings.refresh_activity(&mut w, DVec3::ZERO, &cfg);
+    bindings.sync(&mut w, &assets, &Default::default(), &mut packet);
+    assert_eq!(packet.spawn_bodies[0].entity, old);
+    let sample = engine_physics::DynamicBodySample {
+        entity: old,
+        position: DVec3::new(1.25, 2., 0.5),
+        rotation: Quat::from_rotation_z(0.25),
+        linear_velocity: Vec3::Y * -3.,
+        angular_velocity: Vec3::X * 0.25,
+        prev_position: DVec3::ZERO,
+        prev_rotation: Quat::IDENTITY,
+    };
+    writeback_body(&mut w, &sample);
+    let away = DVec3::X * 4000.;
+    assert_eq!(w.update_streaming(away)?.archived_this_frame, 1);
+    packet.clear();
+    bindings.refresh_activity(&mut w, away, &cfg);
+    bindings.sync(&mut w, &assets, &Default::default(), &mut packet);
+    assert_eq!(packet.remove_bodies, [old]);
+    assert!(bindings.tracked.is_empty());
+    assert_eq!(w.update_streaming(DVec3::ZERO)?.restored_this_frame, 1);
+    let id = w.query::<PhysicsProxyComponent>().next().unwrap().0;
+    assert_ne!(id, old);
+    assert!(!w.location(id).unwrap().activity().physics);
+    packet.clear();
+    bindings.refresh_activity(&mut w, DVec3::ZERO, &cfg);
+    bindings.sync(&mut w, &assets, &Default::default(), &mut packet);
+    assert_eq!(packet.spawn_bodies.len(), 1);
+    let body = &packet.spawn_bodies[0];
+    assert_eq!(body.entity, id);
+    assert_eq!(body.position, sample.position);
+    assert_eq!(body.linear_velocity, sample.linear_velocity);
+    assert_eq!(body.angular_velocity, sample.angular_velocity);
     Ok(())
 }

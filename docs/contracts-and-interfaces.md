@@ -48,6 +48,7 @@
 - **多消费者非破坏性消息总线（`MessageCursor<M>`）**：结构变更经 `StructuralEventBus` 汇聚并派生领域事件推入 `MessageBus`；各独立消费方各自持有轻量 `MessageCursor<M>` 推进 `next_seq`，互不抢占，可通过 `world.messages_missed(&cursor)` 检测双 Epoch 溢出以触发保守全量对齐。
 
 ### 1.4 驻留、共享名单与资产生命周期
+- [动态实体](modules/engine-world.md)在有效驻留期间保持代际句柄。远离后，自动快照由当前位置索引，原始槽去重。成功重建后消费记录并分发新句柄的驻留事件。长期外部所有者通过 `KeepResident` 保留对象，组件以稳定版本名注册。落盘与安装分别使用 `snapshot_persistence` 和返回 `Result` 的 `load_persistence`。
 - `Layer::Runtime` 使用独立槽号 4，晋升实体保留原始坐标与槽号。卸载前先收集移除钩子，结构变更完成后再分派。`World::query_activated` 过滤驻留页，`query_domain` 过滤仿真域，二者语义独立。
 - `ChunkBlueprint::write_binary` 返回 `CellFileInfo`（布局与预算计费见[数据结构与 ABI](data-structures-and-abi.md)），随场景清单传入 `World::register_chunk_file`。`IoTicket::wait` 允许同步刷新接管已提交异步请求，解码错误沿调用栈传播。
 - `IoTicket<(CellRows, u64)>` 携带已解码区块的实际逻辑载荷字节，已就绪项在提交或撤销前持续占用队列预算。空间计数涵盖动态独占区块，未加载蓝图数取自 `StreamIndex`；滞留期未结束时静止视角仍推进滞留计时。

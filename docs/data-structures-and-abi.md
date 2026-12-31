@@ -65,6 +65,10 @@ Offset 65344  [ Tail Padding        (   192 B) — 对齐补齐至 65,536 B     
 
 ---
 
+### 世界存档
+
+[世界差分](../crates/engine-world/src/persistence.rs)用字节 `80 00 4E 52 45 57` 加版本 `01` 标识，接 postcard 编码的区块差分和[休眠目录](../crates/engine-world/src/persistence/dormant.rs)。原有无头单映射仍可读取。未知版本、截断、尾随数据、非法来源和重复占用的源槽会被拒绝。可选标签显式写入 Option 判别位。空间目录按 `(z, x, y)` 记录目的区，行存可选来源和紧凑载荷，省略活动句柄和反向索引。加载后重建反向索引。原有 `.wcell` 与 GPU 布局不变。`EntityLocation.flags` 的第 3 位标记写过变换的蓝图动态行，复用槽位或晋升时清除。
+
 ### 场景清单中的音频
 
 场景 JSON v1 新增可选 `audio` 字段，空配置保存时省略。旧资产可继续加载。使用 `deny_unknown_fields` 的旧引擎会明确拒绝带新字段的清单。烘焙时音频文件按相对路径原样复制，最后发布清单，保持 `.wcell` 与 GPU ABI 不变。字段、单位和容量见[音频手册](modules/engine-audio.md)。

@@ -7,6 +7,12 @@ mod exchange;
 mod slots;
 use dirty::DirtyRows;
 
+pub(super) enum Recovery {
+    NoSpace,
+    Archived,
+    Defer,
+}
+
 // Include runtime-only chunks. The streaming index covers authored cells only.
 #[derive(Default)]
 pub(super) struct ResidentCounts {
@@ -83,7 +89,7 @@ impl SpatialStore {
 }
 
 impl SpatialChunk {
-    fn runtime_tail(&self, arena: &WorldMemoryArena) -> Option<BlockId> {
+    pub(super) fn runtime_tail(&self, arena: &WorldMemoryArena) -> Option<BlockId> {
         self.blocks
             .iter()
             .rev()
@@ -228,13 +234,17 @@ impl World {
         self.spatial.arena.free_block(tail);
     }
 
-    fn crossing(&self, entity: EntityId, loc: &EntityLocation) -> Option<MigrationRequest> {
+    pub(super) fn crossing(
+        &self,
+        entity: EntityId,
+        loc: &EntityLocation,
+    ) -> Option<MigrationRequest> {
         if loc.is_persistent() {
             return None;
         }
         let bytes = self.spatial.arena.block_bytes(loc.block_id);
         let row = loc.row_index as usize;
-        if !block_soa::tags(bytes)[row].contains(EntityTags::MOVABLE) {
+        if !Self::mobile_tags(block_soa::tags(bytes)[row]) {
             return None;
         }
         let p = block_soa::transforms(bytes)[row].pos();
@@ -276,12 +286,24 @@ impl World {
     }
 
     pub fn migrate_dirty(&mut self) -> Result<u32> {
+        self.migrate_with_recovery(&mut |_, _| Ok(Recovery::NoSpace))
+    }
+
+    pub(super) fn migrate_with_recovery(
+        &mut self,
+        on_full: &mut dyn FnMut(&mut World, &MigrationRequest) -> Result<Recovery>,
+    ) -> Result<u32> {
         let mut requests = std::mem::take(&mut self.spatial.requests);
         requests.extend(self.crossings());
-        let result = self.apply_crossings_checked::<false>(&requests);
+        let mut deferred = false;
+        let result = self.apply_crossings_checked::<false>(&requests, &mut |w, req| {
+            let outcome = on_full(w, req)?;
+            deferred = matches!(outcome, Recovery::Defer);
+            Ok(outcome)
+        });
         requests.clear();
         self.spatial.requests = requests;
-        if result.is_ok() {
+        if result.is_ok() && !deferred {
             self.spatial.migration_dirty.clear();
         }
         result
@@ -304,6 +326,7 @@ impl World {
         }
         let mut chunk = self.spatial.chunks.remove(&req.from_chunk).unwrap();
         chunk.coord = req.to_chunk;
+        chunk.runtime_hold = Default::default();
         // Ownership, slot and resident counts are unchanged. Bump the block
         // version so readers also see the new origin and corrected local pose.
         let arena = &mut self.spatial.arena;
@@ -319,7 +342,7 @@ impl World {
     /// Caller-held requests may have been invalidated by a second transform
     /// write, a policy change, or a generation rollover. Preserve the newer pose.
     pub fn flush_migrations(&mut self, requests: &[MigrationRequest]) -> Result<u32> {
-        self.apply_crossings_checked::<true>(requests)
+        self.apply_crossings_checked::<true>(requests, &mut |_, _| Ok(Recovery::NoSpace))
     }
 
     fn current_crossing(&self, req: &MigrationRequest, from: &EntityLocation) -> bool {
@@ -328,9 +351,43 @@ impl World {
         })
     }
 
+    pub(super) fn move_to_runtime(
+        &mut self,
+        entity: EntityId,
+        src_loc: EntityLocation,
+        destination: IVec3,
+        row: EntityRowData,
+    ) -> Result<()> {
+        let (dst_bid, dst_row) = self.insert_spatial_row(destination, row, 0)?;
+
+        if src_loc.is_authored() {
+            // Clear `authored` BEFORE `insert_component` so the one promotion transition
+            // relocates the optional ECS columns out of the source cell's page.
+            self.registry.locations[entity.index as usize].set_authored(false);
+            self.bind_promotion(
+                entity,
+                PromotedActor {
+                    source: src_loc.chunk_coord(),
+                    slot: (
+                        Layer::from_source(src_loc.source_layer()),
+                        src_loc.source_row() as usize,
+                    ),
+                },
+            );
+        }
+        self.remove_spatial_row(src_loc);
+        // Update migrated entity's indirection entry
+        let loc = &mut self.registry.locations[entity.index as usize];
+        loc.set_chunk_coord(destination);
+        loc.block_id = dst_bid;
+        loc.row_index = dst_row;
+        Ok(())
+    }
+
     fn apply_crossings_checked<const REVALIDATE: bool>(
         &mut self,
         requests: &[MigrationRequest],
+        on_full: &mut dyn FnMut(&mut World, &MigrationRequest) -> Result<Recovery>,
     ) -> Result<u32> {
         self.last_streaming_stats.migrations_this_frame = 0;
         let mut routes = None;
@@ -367,36 +424,18 @@ impl World {
             );
             row.transform.position = req.new_local_pos.to_array();
 
-            let (dst_bid, dst_row) = self.insert_spatial_row(req.to_chunk, row, 0)?;
-
-            if src_loc.is_authored() {
-                // Clear `authored` BEFORE `insert_component` so the one promotion transition
-                // relocates the optional ECS columns out of the source cell's page.
-                self.registry.locations[req.entity.index as usize].set_authored(false);
-                let slot = (
-                    Layer::from_source(src_loc.source_layer()),
-                    src_loc.source_row() as usize,
-                );
-                self.partition
-                    .promoted
-                    .entry(req.from_chunk)
-                    .or_default()
-                    .insert(slot, req.entity);
-                self.insert_component(
-                    req.entity,
-                    PromotedActor {
-                        source: req.from_chunk,
-                        slot,
-                    },
-                );
+            if let Err(err) = self.move_to_runtime(req.entity, src_loc, req.to_chunk, row) {
+                debug_assert_eq!(self.spatial.arena.free_blocks_count(), 0);
+                match on_full(self, req)? {
+                    Recovery::NoSpace => return Err(err),
+                    Recovery::Archived => {}
+                    Recovery::Defer => break,
+                }
             }
-            self.remove_spatial_row(src_loc);
-            // Update migrated entity's indirection entry
-            let loc = &mut self.registry.locations[req.entity.index as usize];
-            loc.set_chunk_coord(req.to_chunk);
-            loc.block_id = dst_bid;
-            loc.row_index = dst_row;
             self.last_streaming_stats.migrations_this_frame += 1;
+        }
+        if self.last_streaming_stats.migrations_this_frame != 0 {
+            self.partition.bump_structural_epoch();
         }
         Ok(self.last_streaming_stats.migrations_this_frame)
     }

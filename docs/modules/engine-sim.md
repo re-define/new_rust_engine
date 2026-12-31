@@ -18,6 +18,8 @@
 
 `ScenePackage::load_into` 在执行构建器前注入 `AudioTimeline`，`SimRuntime::step_frame` 在推进游戏时间的帧末只读检查到期事件。有事件到期才取得时间线写权限并批量发布 `AudioEvent`，空闲帧不改变该资源的变更刻度。场景通过 `engine_sim::authoring` 取得两者。纯 CPU 执行不实例化混音器。 详见[音频手册](engine-audio.md)。
 
+[代理刚体回写](../../crates/engine-sim/src/simulation/bodies.rs)在流送前把最后一次求解的线速度和角速度写到可流送代理的稀疏列。`register_runtime_ecs_metadata` 注册其版本化编码并返回 `Result`。切镜可早于物理停用，恢复时按新实体代次重新提交代理，旧代次退场。持有独立形状的显式刚体、角色控制器和多实体关系由其所有者管理，见[动态实体规则](engine-world.md)。
+
 ### 协作契约
 
 #### 角色名册、四域迟滞激活与刚体绑定
@@ -31,7 +33,7 @@
 - **构建闭包与宿主分工**　构建函数签名为 `fn(&mut SceneBuilder<'_>, &Path, usize) -> Result<S>`（构建器、资产根目录、NPC 数量）。`ScenePackage::build_cpu` 使用 `CpuSceneContext`，不启动物理或渲染线程，也不执行提取器；`SimRuntime` 支持无头仿真与帧提取；`engine_runtime::load_scene` 使用 `EngineRuntime`。
 - **区块发布与烘焙**　`SceneBuilder::needs_source_cells` 指示是否需生成原始区块。`publish_cells` 按 `(z, x, y)` 合并多次提交（同坐标保留末次，显式 `chunks` 文件优先于程序化来源），存在 `render_blocks` 时直接安装静态目录。`ScenePackage::cook_cells` 将 `ChunkBlueprint::write_binary` 返回的目录信息存入 `chunks[].info`（使跨区块几何在冷加载前参与范围查询），并在所有区块写完后再写出 `scene.json`。
 - **资产引用与只读导入**　`ScenePackage::link_asset` 仅在解析成功后发布引用（重复路径复用 ID，重名文件独立分配 ID）。`unlink_asset` 拒绝解除仍被实例引用的资产以保护 `placements`。导入与预览不生成场景实例。普通文件经 `persist_noclobber` 发布，外部 glTF 在独立暂存目录解析并复制相对依赖，非法路径、越界符号链接或无效 JSON 会中止导入并清理暂存目录。
-- **跨驻留资产盘点（`build_scene_asset_inventory`）**　通过 `query2::<MeshComponent, MaterialComponent>()`、骨骼与装配体组件统计常驻、预加载与激活实体；未加载的内存蓝图按源槽位补齐并排除已提升或持久化销毁物体；文件区块仅统计已驻留数据而不触发冷加载。`StaticScene` 只统计原始页，`FastGeo` 同时统计平铺实例与压缩簇（挂载页优先于内存蓝图副本），并按装配体实例数展开部件引用。纹理引用以材质为单位去重，相同频次的预览材质按 ID 稳定排序。
+- **跨驻留资产盘点（`build_scene_asset_inventory`）**　通过 `query2::<MeshComponent, MaterialComponent>()`、骨骼与装配体组件统计常驻、预加载与激活实体；休眠物体从保存的描述符计入，未加载的内存蓝图排除已晋升、已休眠或持久化销毁的源槽；文件区块仅统计已驻留数据而不触发冷加载。`StaticScene` 只统计原始页，`FastGeo` 同时统计平铺实例与压缩簇（挂载页优先于内存蓝图副本），并按装配体实例数展开部件引用。纹理引用以材质为单位去重，相同频次的预览材质按 ID 稳定排序。
 
 #### `WaveCost` 自适应并行门控（`src/graph.rs`）
 

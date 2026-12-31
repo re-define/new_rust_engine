@@ -96,6 +96,17 @@ fn inventory_counts_each_source_once_across_streaming_and_destruction() -> anyho
     assert_eq!(world.fast_geo_instance_count(), 1);
     verify(&world, 1);
     let actor = world.query::<SkeletonComponent>().next().unwrap().0;
+    world.set_tags(actor, world.get_row(actor).unwrap().tags | Tags::MOVABLE);
+    let destination = DVec3::X * 2200.;
+    world.set_world_transform(actor, destination, glam::Quat::IDENTITY, None);
+    world.update_streaming(DVec3::ZERO)?;
+    assert!(!world.is_alive(actor));
+    verify(&world, 1);
+    world.update_streaming(-destination)?;
+    verify(&world, 1);
+    world.update_streaming(destination)?;
+    verify(&world, 1);
+    let actor = world.query::<SkeletonComponent>().next().unwrap().0;
     assert!(world.record_authored_destroyed(actor));
     verify(&world, 0);
     world.update_streaming(DVec3::splat(5000.))?;

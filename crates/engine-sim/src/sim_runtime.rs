@@ -203,7 +203,7 @@ impl SimRuntime {
     ) -> Result<Self> {
         cfg.simulation.validate()?;
         let mut world = World::new(cfg.streaming, cfg.world_arena_mib)?;
-        simulation::register_runtime_ecs_metadata(&mut world);
+        simulation::register_runtime_ecs_metadata(&mut world)?;
         world.set_io_pool(&io);
         if let Some(dir) = &cfg.dag_cache_dir {
             world.insert_resource(engine_world::static_scene::ReductionCache::new(dir));

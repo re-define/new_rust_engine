@@ -302,6 +302,11 @@ impl SimRuntime {
 
     pub(super) fn migrate(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         self.world.propagate_hierarchy_transforms();
+        // An arena-saturated stream barrier retains the remaining dirty rows
+        // until it can apply next frame's budget with all view sources present.
+        if frame.stream.deferred_migrations {
+            return Ok(());
+        }
         let late = self.world.migrate_dirty()?;
         frame.stream.migrations_this_frame += late;
         self.world.last_streaming_stats.migrations_this_frame = frame.stream.migrations_this_frame;

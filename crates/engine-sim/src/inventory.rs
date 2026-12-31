@@ -90,6 +90,11 @@ impl Usage {
             usage.add(AssetCategory::Skeleton, skel.0, 1);
         }
 
+        for (_, row) in world.persistence().dormant_entities() {
+            usage.visual(row.mesh, row.material, row.assembly, 1);
+            usage.add(AssetCategory::Skeleton, row.skeleton, 1);
+        }
+
         // Loaded and Activated cells already supply ECS rows. FastGeo may still be staged.
         for source in world.blueprints().values() {
             let ChunkSource::Memory { blueprint: bp, .. } = source else {
@@ -114,6 +119,7 @@ impl Usage {
                     };
                     if promoted.contains(&(bp.coord, slot))
                         || world.persistence().is_destroyed(bp.coord, slot)
+                        || world.persistence().is_dormant_slot(bp.coord, slot)
                     {
                         continue;
                     }

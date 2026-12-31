@@ -136,7 +136,7 @@ pub(super) fn stats(t: &TelemetrySnapshot) -> String {
 
 pub(super) fn ecs(t: &TelemetrySnapshot) -> String {
     format!(
-        "Entities {}  ·  Persistent {}  ·  Active agents {}/{}  ·  Blocks {}/{}  ·  Migrations {}",
+        "Entities {}  ·  Persistent {}  ·  Active agents {}/{}  ·  Blocks {}/{}  ·  Migrations {}  ·  Dormant {}  ·  Saved / restored {} / {}  ·  Held this scan {}",
         t.total_entities,
         t.persistent_entities,
         t.active_agents,
@@ -144,6 +144,10 @@ pub(super) fn ecs(t: &TelemetrySnapshot) -> String {
         t.cpu_blocks_used,
         t.cpu_blocks_total,
         t.migrations_this_frame,
+        t.dormant_entities,
+        t.archived_this_frame,
+        t.restored_this_frame,
+        t.retained_dynamic_entities,
     )
 }
 

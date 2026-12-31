@@ -5,6 +5,7 @@
 //! activation (Physics, UAF, Mover, AI) is completely decoupled from `World::stream`.
 
 use super::*;
+mod actors;
 mod build;
 mod stream;
 use crate::streaming::{CellCounts, CellRows, Transition};
@@ -88,6 +89,7 @@ pub(super) struct WorldPartition {
     stream_index: crate::streaming::StreamIndex,
     stream_queue: StreamQueue,
     changes: Vec<Transition>,
+    actors: actors::ActorStreaming,
     frame_sources: Vec<crate::StreamingSource>,
     representations: Option<crate::RepresentationIndex>,
     building: Option<build::Build>,
@@ -112,6 +114,15 @@ impl WorldPartition {
 }
 
 impl World {
+    pub(super) fn reset_saved_build(&mut self, store: &crate::WorldPersistenceStore) {
+        if let Some(build) = &self.partition.building {
+            let coord = build.change.coord;
+            if self.persistence.dormant.slots(coord) != store.dormant.slots(coord) {
+                self.cancel_build(coord);
+            }
+        }
+    }
+
     pub fn install_representations(&mut self, index: crate::RepresentationIndex) {
         self.partition.representations = Some(index);
         self.partition.bump_structural_epoch();
@@ -239,6 +250,7 @@ impl World {
         let mut chunk = self.spatial.take_chunk(coord);
         let was_activated = chunk.residency == ChunkResidency::Activated;
         chunk.staged_fast_geo = None;
+        chunk.has_moved_rows = false;
         self.components.retire_cell(coord, &mut self.registry);
         chunk.blocks.retain(|&bid| {
             let header = self.spatial.arena.header(bid);
@@ -277,11 +289,12 @@ impl World {
     fn register_source(&mut self, coord: IVec3, source: ChunkSource) {
         self.cancel_build(coord);
         self.partition.stream_queue.cancel(coord);
-        self.partition.promoted.remove(&coord);
         let bounds = source.content_bounds();
         if self.partition.blueprints.insert(coord, source).is_none() {
             self.partition.stream_index.add(coord, bounds);
         } else {
+            self.partition.promoted.remove(&coord);
+            self.persistence.dormant.detach_source(coord);
             self.partition.stream_index.reset(coord);
             self.partition.stream_index.update_bounds(coord, bounds);
         }
@@ -373,18 +386,20 @@ impl World {
         let delta = self.persistence.chunk_delta(coord);
         let runtime_len = delta.map_or(0, |d| d.runtime_entities.len());
         count.detail += runtime_len;
-        if let Some(slots) = promoted {
-            for (&(layer, index), &id) in slots {
-                if self.is_alive(id) {
-                    if layer == Layer::Shared && index < total.shared {
-                        count.shared -= 1;
-                    }
-                    if (layer == Layer::Detail && index < total.detail)
-                        || (layer == Layer::Runtime && index < runtime_len)
-                    {
-                        count.detail -= 1;
-                    }
-                }
+        let dormant = self.persistence.dormant.slots(coord);
+        let live_slots = promoted
+            .into_iter()
+            .flat_map(|s| s.iter())
+            .filter_map(|(&key, &id)| self.is_alive(id).then_some(key));
+        let dormant_slots = dormant.into_iter().flat_map(|s| s.keys().copied());
+        for (layer, index) in live_slots.chain(dormant_slots) {
+            if layer == Layer::Shared && index < total.shared {
+                count.shared -= 1;
+            }
+            if (layer == Layer::Detail && index < total.detail)
+                || (layer == Layer::Runtime && index < runtime_len)
+            {
+                count.detail -= 1;
             }
         }
         if let Some(delta) = delta {
@@ -443,11 +458,16 @@ impl World {
         d: &mut EntitySpawnDesc,
     ) -> bool {
         if self
-            .partition
-            .promoted
-            .get(&coord)
-            .and_then(|slots| slots.get(&slot))
-            .is_some_and(|&id| self.is_alive(id))
+            .persistence
+            .dormant
+            .slots(coord)
+            .is_some_and(|s| s.contains_key(&slot))
+            || self
+                .partition
+                .promoted
+                .get(&coord)
+                .and_then(|slots| slots.get(&slot))
+                .is_some_and(|&id| self.is_alive(id))
         {
             return false;
         }

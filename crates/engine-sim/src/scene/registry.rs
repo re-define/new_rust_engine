@@ -334,7 +334,7 @@ impl<S> ScenePackage<S> {
             engine_jobs::PoolConfig::new("cpu-scene-worker", worker_threads),
         ));
         let mut world = World::new(self.manifest.streaming, 128)?;
-        crate::simulation::register_runtime_ecs_metadata(&mut world);
+        crate::simulation::register_runtime_ecs_metadata(&mut world)?;
         world.set_io_pool(&io);
         if let Some(dir) = &dag_cache_dir {
             world.insert_resource(engine_world::static_scene::ReductionCache::new(dir));

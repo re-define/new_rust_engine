@@ -36,6 +36,47 @@ impl Default for StreamIndex {
     }
 }
 
+impl StreamPlan {
+    /// The same conservative search windows bound both the immutable cell
+    /// directory and the mutable, independently indexed sleeping actors.
+    pub(crate) fn search_windows<'a>(
+        &'a self,
+        extra: &'a [DVec3],
+        weighted_sources: &'a [StreamingSource],
+    ) -> impl Iterator<Item = (IVec3, i32)> + 'a {
+        let cfg = &self.cfg;
+        let sources = self.sources;
+        let size = f64::from(cfg.chunk_size_m);
+        let radius = move |rad_m: f32| (f64::from(rad_m) / size).ceil() as i32;
+
+        let r = radius(self.search_radius());
+        let windows = [
+            (cfg.chunk_coord(sources.view), r),
+            (cfg.chunk_coord(sources.predicted), r),
+            (cfg.chunk_coord(sources.authority), r),
+        ];
+        let extra_windows = extra
+            .iter()
+            .map(move |&origin| (cfg.chunk_coord(origin), r))
+            .chain(weighted_sources.iter().map(move |s| {
+                let rad_m = if s.radius_override_m > 0.0 {
+                    s.radius_override_m
+                        + cfg.preload_margin_m
+                        + cfg.ring_hysteresis_m
+                        + cfg.chunk_size_m
+                } else {
+                    self.search_radius()
+                };
+                (cfg.chunk_coord(s.position), radius(rad_m))
+            }));
+        let distinct = windows
+            .into_iter()
+            .enumerate()
+            .filter_map(move |(i, entry)| (!windows[..i].contains(&entry)).then_some(entry));
+        distinct.chain(extra_windows)
+    }
+}
+
 impl StreamIndex {
     pub fn configure_cell_grid(&mut self, chunk_size_m: f32, chunk_height_m: Option<f32>) {
         let want_3d = chunk_height_m.is_some();
@@ -169,39 +210,12 @@ impl StreamIndex {
         plan: &StreamPlan,
         extra: &[DVec3],
         weighted_sources: &[StreamingSource],
-        r: i32,
     ) {
         let cfg = &plan.cfg;
         let sources = plan.sources;
-        let size = f64::from(cfg.chunk_size_m);
-        let radius = |rad_m: f32| (f64::from(rad_m) / size).ceil() as i32;
-
         self.candidates.clear();
         self.candidates.extend(self.resident.iter().copied());
-        let windows = [
-            (cfg.chunk_coord(sources.view), r),
-            (cfg.chunk_coord(sources.predicted), r),
-            (cfg.chunk_coord(sources.authority), r),
-        ];
-        let extra_windows = extra
-            .iter()
-            .map(|&origin| (cfg.chunk_coord(origin), r))
-            .chain(weighted_sources.iter().map(|s| {
-                let rad_m = if s.radius_override_m > 0.0 {
-                    s.radius_override_m
-                        + cfg.preload_margin_m
-                        + cfg.ring_hysteresis_m
-                        + cfg.chunk_size_m
-                } else {
-                    plan.search_radius()
-                };
-                (cfg.chunk_coord(s.position), radius(rad_m))
-            }));
-        let distinct = windows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &entry)| (!windows[..i].contains(&entry)).then_some(entry));
-        for (c, rad) in distinct.chain(extra_windows) {
+        for (c, rad) in plan.search_windows(extra, weighted_sources) {
             let left = c.x.saturating_sub(rad);
             let right = c.x.saturating_add(rad);
             for z in c.z.saturating_sub(rad)..=c.z.saturating_add(rad) {
@@ -281,7 +295,7 @@ impl StreamIndex {
         let width = largest.saturating_mul(2).saturating_add(1);
         let dense = self.cells.len() <= width.saturating_mul(width).saturating_mul(4).max(4096);
         if !dense {
-            self.collect_candidates(plan, extra, weighted_sources, r);
+            self.collect_candidates(plan, extra, weighted_sources);
         }
         let mut consider = |i: usize, c: &mut Cell, retention_active: &mut bool| {
             let mut demand = plan.demand_with_sources(
@@ -293,7 +307,7 @@ impl StreamIndex {
             );
             *retention_active |= c.hold.apply(c.state, &mut demand, cfg, dt);
             if c.state != demand.state {
-                visit(Transition::new(i, c.coord, c.state, demand));
+                visit(Transition::new(Some(i), c.coord, c.state, demand));
             }
         };
         if dense {
@@ -328,7 +342,8 @@ fn collect_lh_candidates(
 
 #[derive(Clone, Copy)]
 pub(crate) struct Transition {
-    pub index: usize,
+    /// None selects the independent runtime population at this coordinate.
+    pub index: Option<usize>,
     pub coord: IVec3,
     pub current: ChunkResidency,
     pub desired: ChunkResidency,
@@ -338,7 +353,12 @@ pub(crate) struct Transition {
 }
 
 impl Transition {
-    pub(super) fn new(index: usize, coord: IVec3, current: ChunkResidency, demand: Demand) -> Self {
+    pub(crate) fn new(
+        index: Option<usize>,
+        coord: IVec3,
+        current: ChunkResidency,
+        demand: Demand,
+    ) -> Self {
         use ChunkResidency::*;
         let desired = demand.state;
         // Activation takes highest priority; zero-I/O Loaded<->Activated toggles beat cold loads;
@@ -380,7 +400,9 @@ impl Transition {
     /// Cold load from `Unloaded` into `Loaded` or `Activated`.
     #[inline]
     pub fn cold(self) -> bool {
-        self.current == ChunkResidency::Unloaded && self.desired >= ChunkResidency::Loaded
+        self.index.is_some()
+            && self.current == ChunkResidency::Unloaded
+            && self.desired >= ChunkResidency::Loaded
     }
 
     pub fn needs_rows(self, source: &ChunkSource) -> bool {

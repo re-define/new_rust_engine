@@ -8,6 +8,7 @@ use engine_world::{Commands, SystemActivity, World};
 use glam::{DVec3, Vec3};
 mod bodies;
 pub use bodies::BodyBindings;
+pub(crate) use bodies::writeback_body;
 
 /// Composite per-module simulation activation policies completely decoupled from
 /// `engine-world` 3-state spatial cell residency (`Unloaded / Loaded / Activated`).
@@ -296,7 +297,11 @@ impl engine_world::InverseLinkList for JointChildren {
 /// Register runtime ECS component metadata, storage policies, and cascading relationships
 /// (`AgentPart` <-> `AgentParts` + auto-`ChildOf`, `BoneCollider` <-> `BoneColliders`,
 /// and `JointLink` <-> `JointChildren`) on `World`.
-pub fn register_runtime_ecs_metadata(world: &mut World) {
+pub fn register_runtime_ecs_metadata(world: &mut World) -> anyhow::Result<()> {
+    world
+        .register_component::<bodies::SuspendedVelocity>()
+        .storage(engine_world::StoragePolicy::Sparse);
+    world.register_streamed_component::<bodies::SuspendedVelocity>("sim.proxy-velocity.v1")?;
     if world.resource::<AgentRoster>().is_none() {
         world.insert_resource(AgentRoster::default());
     }
@@ -340,6 +345,7 @@ pub fn register_runtime_ecs_metadata(world: &mut World) {
             cascade_despawn: false,
         },
     );
+    Ok(())
 }
 mod agents;
 pub use agents::AgentCounts;

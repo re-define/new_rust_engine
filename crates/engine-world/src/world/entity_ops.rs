@@ -3,11 +3,20 @@
 
 use super::*;
 
+pub(super) enum SpawnOwner {
+    Direct,
+    Streamed(IVec3, Layer),
+    Restored(IVec3),
+}
+
 impl World {
     /// Spawn an entity into its owning spatial chunk (or Persistent Layer if `PERSISTENT` / infinite light).
     pub fn spawn(&mut self, desc: EntitySpawnDesc) -> Result<EntityId> {
         let tags = desc.tags;
-        let id = self.spawn_inner(desc, None)?;
+        let id = self.spawn_inner(desc, SpawnOwner::Direct)?;
+        if Self::streamable_tags(tags) {
+            self.partition.bump_structural_epoch();
+        }
         self.emit_structural(crate::StructuralEvent::Spawned {
             entity: id,
             activated: true,
@@ -19,7 +28,7 @@ impl World {
     pub(super) fn spawn_inner(
         &mut self,
         mut desc: EntitySpawnDesc,
-        authored: Option<(IVec3, Layer)>,
+        owner: SpawnOwner,
     ) -> Result<EntityId> {
         if let Some(ref light) = desc.light {
             desc.tags.insert(EntityTags::LIGHT);
@@ -29,7 +38,7 @@ impl World {
         }
 
         let id = self.registry.allocate();
-        let result = self.allocate_row(id, desc, authored);
+        let result = self.allocate_row(id, desc, owner);
         if result.is_err() {
             self.registry.retire(id);
         }
@@ -52,18 +61,16 @@ impl World {
         &mut self,
         id: EntityId,
         mut desc: EntitySpawnDesc,
-        authored: Option<(IVec3, Layer)>,
+        owner: SpawnOwner,
     ) -> Result<EntityId> {
         let is_persistent = desc.tags.contains(EntityTags::PERSISTENT)
             || !desc.tags.contains(EntityTags::SPATIALLY_LOADED);
 
-        let chunk_coord = if is_persistent {
-            IVec3::ZERO
-        } else {
-            authored.map_or_else(
-                || self.chunk_coord_for_pos(desc.world_position),
-                |(coord, _)| coord,
-            )
+        let (chunk_coord, layer) = match owner {
+            SpawnOwner::Direct if is_persistent => (IVec3::ZERO, None),
+            SpawnOwner::Direct => (self.chunk_coord_for_pos(desc.world_position), None),
+            SpawnOwner::Streamed(c, layer) => (c, Some(layer)),
+            SpawnOwner::Restored(c) => (c, None),
         };
         anyhow::ensure!(
             EntityLocation::supports_chunk(chunk_coord) && desc.world_position.is_finite(),
@@ -82,16 +89,12 @@ impl World {
                 .insert(id, desc.world_position);
             location
         } else {
-            self.insert_spatial_row(
-                chunk_coord,
-                row,
-                authored.map_or(0, |(_, layer)| layer.owner()),
-            )?
+            self.insert_spatial_row(chunk_coord, row, layer.map_or(0, Layer::owner))?
         };
 
         let loc = &mut self.registry.locations[id.index as usize];
         loc.set_alive(true);
-        let is_authored = authored.is_some() && !is_persistent;
+        let is_authored = layer.is_some() && !is_persistent;
         loc.set_authored(is_authored);
         // Authored streamed cells start simulation-inert until Physics/UAF/Mover/AI
         // independently activate their own domains over Activated entities.
@@ -104,7 +107,7 @@ impl World {
         loc.set_chunk_coord(chunk_coord);
         loc.block_id = bid;
         loc.row_index = ridx;
-        loc.set_source(0, authored.map_or(0, |(_, layer)| layer as u8));
+        loc.set_source(0, layer.map_or(0, |l| l as u8));
 
         self.components
             .spawn_columns(&mut self.registry, id, &mut desc);
@@ -324,7 +327,15 @@ impl World {
             self.spatial.persistent_positions.insert(id, world_pos);
             DVec3::ZERO
         } else {
-            if tags.contains(EntityTags::MOVABLE) {
+            if Self::mobile_tags(tags) {
+                if loc.is_authored() {
+                    self.registry.locations[id.index as usize].mark_moved();
+                    self.spatial
+                        .chunks
+                        .get_mut(&loc.chunk_coord())
+                        .expect("authored cell")
+                        .has_moved_rows = true;
+                }
                 self.spatial.migration_dirty.insert(id);
             }
             self.chunk_origin(loc.chunk_coord())
@@ -383,13 +394,13 @@ impl World {
             }
         }
         cols[loc.row_index as usize] = tags;
-        if !loc.is_persistent()
-            && !prev.contains(EntityTags::MOVABLE)
-            && tags.contains(EntityTags::MOVABLE)
-        {
+        if !loc.is_persistent() && !Self::mobile_tags(prev) && Self::mobile_tags(tags) {
             self.spatial.migration_dirty.insert(id);
         }
         if prev != tags {
+            if !loc.is_authored() && Self::streamable_tags(prev) != Self::streamable_tags(tags) {
+                self.partition.bump_structural_epoch();
+            }
             self.emit_structural(crate::StructuralEvent::TagsChanged {
                 entity: id,
                 previous: prev,

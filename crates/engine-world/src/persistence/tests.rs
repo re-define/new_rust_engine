@@ -127,7 +127,7 @@ fn persistence_deltas_survive_chunk_unload_reload_and_savegame_roundtrip() -> Re
 
     let restored_store = WorldPersistenceStore::from_bytes(&save_bytes)?;
     let mut world2 = World::new(Default::default(), 2)?;
-    world2.load_persistence(restored_store);
+    world2.load_persistence(restored_store)?;
     world2.register_chunk_blueprint(blueprint);
 
     let mut res_cursor2 = crate::MessageCursor::<crate::ResidencyEvent>::new();
@@ -180,7 +180,7 @@ fn runtime_entities_in_chunk_delta_restore_on_sync_and_staged_reload() -> Result
             },
             2,
         )?;
-        world2.load_persistence(restored);
+        world2.load_persistence(restored)?;
         world2.register_chunk_blueprint(ChunkBlueprint {
             coord: IVec3::ZERO,
             detail_entities: vec![EntitySpawnDesc {
@@ -235,5 +235,186 @@ fn runtime_entities_in_chunk_delta_restore_on_sync_and_staged_reload() -> Result
         world2.stream_sync(StreamSources::camera(DVec3::ZERO))?;
         assert_eq!(world2.last_streaming_stats.total_entities, 3);
     }
+    Ok(())
+}
+
+#[test]
+fn distant_runtime_rows_retire_and_restore_without_a_blueprint() -> Result<()> {
+    use crate::{MeshComponent, NameComponent, ShadowComponent, TintComponent};
+    let mut w = World::new(Default::default(), 1)?;
+    let pos = DVec3::new(-3125.5, 7.25, 2300.);
+    let coord = w.chunk_coord_for_pos(pos);
+    let tags = EntityTags::SPATIALLY_LOADED | EntityTags::MOVABLE;
+    let old = w.spawn(EntitySpawnDesc {
+        name: "torch".into(),
+        world_position: pos,
+        tags: tags | EntityTags::VISIBLE | EntityTags::CAST_SHADOW,
+        mesh: engine_core::AssetId(14),
+        bounds_radius: 0.75,
+        ..Default::default()
+    })?;
+    w.set_visible(old, false);
+    w.component_mut::<TintComponent>(old).unwrap().0 = [0.25; 4];
+    let pinned = w.spawn(EntitySpawnDesc {
+        world_position: pos,
+        tags: tags | EntityTags::PERSISTENT,
+        ..Default::default()
+    })?;
+    let mut events = crate::MessageCursor::<crate::ResidencyEvent>::new();
+    let far = w.update_streaming(DVec3::ZERO)?;
+    assert!(
+        !w.is_alive(old),
+        "out-of-range runtime entity is still alive"
+    );
+    assert_eq!(far.total_entities, 1);
+    assert!(w.is_alive(pinned));
+    assert!(w.chunk(coord).is_none());
+    assert_eq!(w.arena().used_blocks_count(), 1);
+    assert!(w.query::<NameComponent>().next().is_none());
+    assert!(
+        w.read_messages(&mut events)
+            .any(|e| e.entity == old && !e.activated)
+    );
+
+    let bytes = w.persistence().to_bytes()?;
+    let mut restored = World::new(Default::default(), 1)?;
+    restored.load_persistence(WorldPersistenceStore::from_bytes(&bytes)?)?;
+    for world in [&mut w, &mut restored] {
+        for _ in 0..6 {
+            world.update_streaming(pos)?;
+            let mut ids = world.query::<MeshComponent>();
+            let (id, mesh) = ids.next().unwrap();
+            assert!(ids.next().is_none());
+            assert_eq!(mesh.0, engine_core::AssetId(14));
+            assert_eq!(world.name(id), Some("torch"));
+            assert!(!world.is_visible(id));
+            assert!(world.component::<ShadowComponent>(id).unwrap().cast);
+            assert_eq!(world.component::<TintComponent>(id).unwrap().0, [0.25; 4]);
+            assert_eq!(world.world_position(id), Some(pos));
+            assert_eq!(world.spatial_sample(id).unwrap().radius, 0.75);
+            drop(ids);
+            world.update_streaming(DVec3::ZERO)?;
+            assert!(!world.is_alive(id));
+            assert!(world.chunk(coord).is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn distant_promotions_suppress_only_their_source_slots_and_follow_the_last_destination()
+-> Result<()> {
+    use crate::NameComponent;
+    let mut w = World::new(Default::default(), 1)?;
+    let actor = |name: &str| EntitySpawnDesc {
+        name: name.into(),
+        tags: EntityTags::MOVABLE,
+        ..Default::default()
+    };
+    let bp = ChunkBlueprint {
+        detail_entities: vec![actor("detail"), actor("stays")],
+        shared_entities: vec![EntitySpawnDesc {
+            mesh: engine_core::AssetId(14),
+            tags: EntityTags::VISIBLE,
+            ..actor("shared")
+        }],
+        ..Default::default()
+    };
+    w.register_chunk_blueprint(bp.clone());
+    w.persistence_mut()
+        .add_runtime_entity(IVec3::ZERO, actor("loot"), vec![42]);
+    w.update_streaming(DVec3::ZERO)?;
+    let ids = w
+        .query::<NameComponent>()
+        .filter_map(|(id, n)| (n.0 != "stays").then_some(id))
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 3);
+    let pos = DVec3::X * 1800. + DVec3::ONE;
+    for &id in &ids {
+        w.set_tags(id, w.get_row(id).unwrap().tags | EntityTags::MOVABLE);
+        w.set_world_transform(id, pos, Quat::from_rotation_x(0.7), Some(Vec3::splat(2.)));
+        if w.authored_slot_key(id).is_some() {
+            assert!(w.record_authored_state(id, vec![17]));
+        }
+    }
+    // Stream only the original area. Migration and retirement must happen in the same tick.
+    assert_eq!(w.update_streaming(DVec3::ZERO)?.total_entities, 1);
+    assert!(ids.iter().all(|&id| !w.is_alive(id)));
+    let mut fresh = World::new(Default::default(), 1)?;
+    fresh.load_persistence(WorldPersistenceStore::from_bytes(
+        &w.persistence().to_bytes()?,
+    )?)?;
+    fresh.register_chunk_blueprint(bp);
+    for world in [&mut w, &mut fresh] {
+        assert_eq!(world.update_streaming(-pos)?.total_entities, 0);
+        assert_eq!(world.arena().used_blocks_count(), 0);
+        assert_eq!(world.update_streaming(DVec3::ZERO)?.total_entities, 1);
+        assert_eq!(world.query::<NameComponent>().next().unwrap().1.0, "stays");
+        assert_eq!(world.update_streaming(pos)?.total_entities, 3);
+        let actors: Vec<_> = world.query::<NameComponent>().map(|(id, _)| id).collect();
+        for id in actors {
+            let bytes = if world.name(id) == Some("loot") {
+                42
+            } else {
+                17
+            };
+            assert_eq!(world.persisted_custom_state(id), Some([bytes].as_slice()));
+            assert_eq!(world.world_position(id), Some(pos));
+            assert_eq!(world.get_row(id).unwrap().transform.scl(), Vec3::splat(2.));
+            world.set_world_transform(id, -pos, Quat::IDENTITY, None);
+        }
+        assert_eq!(world.update_streaming(pos)?.total_entities, 0);
+        assert_eq!(world.update_streaming(-pos)?.total_entities, 3);
+        let target = world
+            .query::<NameComponent>()
+            .find(|(_, n)| n.0 == "shared")
+            .unwrap()
+            .0;
+        assert!(world.record_authored_destroyed(target));
+        assert_eq!(world.update_streaming(DVec3::ZERO)?.total_entities, 1);
+        assert_eq!(world.update_streaming(-pos)?.total_entities, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_overlay_and_new_optional_tags_round_trip_but_bad_versions_and_truncation_fail()
+-> Result<()> {
+    let coord = IVec3::Z;
+    let mut original = WorldPersistenceStore::default();
+    original.add_runtime_entity(coord, EntitySpawnDesc::default(), vec![7, 3]);
+    let legacy = postcard::to_stdvec(&original.chunks)?;
+    let mut loaded = WorldPersistenceStore::from_bytes(&legacy)?;
+    assert_eq!(
+        loaded.chunk_delta(coord).unwrap().runtime_entities[0].custom_state,
+        [7, 3]
+    );
+    let slot = AuthoredSlotKey {
+        layer: AuthoredLayerKind::Detail,
+        index: 4,
+    };
+    loaded.record_mutation(
+        coord,
+        slot,
+        PersistedEntityState {
+            world_position: DVec3::ONE,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+            tags: None,
+            custom_state: vec![9, 5],
+        },
+    );
+    let mut bytes = loaded.to_bytes()?;
+    let decoded = WorldPersistenceStore::from_bytes(&bytes)?;
+    assert_eq!(
+        decoded.mutated_state(coord, slot),
+        loaded.mutated_state(coord, slot)
+    );
+    assert!(WorldPersistenceStore::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    bytes.push(1);
+    assert!(WorldPersistenceStore::from_bytes(&bytes).is_err());
+    bytes.pop();
+    bytes[WorldPersistenceStore::MAGIC.len()] = 0xff;
+    assert!(WorldPersistenceStore::from_bytes(&bytes).is_err());
     Ok(())
 }

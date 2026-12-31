@@ -27,5 +27,5 @@ pub use engine_vfx::{
 pub use engine_world::{
     BoneSocketAttachment, ChunkBlueprint, DataLayerEntry, DataLayerId, DataLayerState,
     DrawDistance, EntitySpawnDesc, FastGeoInstance, FastGeoPage, FastGeoTransformMode,
-    LightComponent, LightKind, Phase, SkinComponent, TintComponent, World,
+    KeepResident, LightComponent, LightKind, Phase, SkinComponent, TintComponent, World,
 };

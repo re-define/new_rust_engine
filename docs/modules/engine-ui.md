@@ -27,7 +27,7 @@
 | `ui hide` | 关闭侧面检视器 |
 | `hud on`、`hud off` | 开关渲染器合成的诊断 HUD（`hud off` 保留各项配置） |
 | `hud stats\|ecs\|stream\|crosshair on\|off` | 单独开关帧统计、ECS、流送或准星（单项 `on` 同时打开总开关，单项 `off` 不影响其余项） |
-| `stats`、`ecs.stats`、`stream.stats` | 打印帧耗时、实体/角色人数、区块驻留与 I/O 待处理量 |
+| `stats`、`ecs.stats`、`stream.stats` | 打印帧耗时、实体与角色人数、动态休眠和恢复计数、区块驻留与 I/O 待处理量 |
 | `tour`、`pause`、`step` | 切换漫游、暂停或单步 |
 | `rumble` | 请求手柄短振动并通过遥测回报结果 |
 | `view lit`、`view normals`、`view <name>` | 按开放式 `DebugViewRegistry` 名称或别名切换调试视图 |

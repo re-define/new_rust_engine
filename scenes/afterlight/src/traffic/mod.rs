@@ -17,7 +17,8 @@
 use super::{Inventory, library};
 use anyhow::{Context, Result};
 use engine_sim::authoring::{
-    AssetId, DrawDistance, EntityId, EntitySpawnDesc, EntityTags as T, LightComponent, LightKind,
+    AssetId, DrawDistance, EntityId, EntitySpawnDesc, EntityTags as T, KeepResident,
+    LightComponent, LightKind,
 };
 use engine_sim::scene::SceneBuilder;
 use glam::{DVec3, Quat, Vec3};
@@ -291,6 +292,8 @@ fn spawn_vehicle_headlights(
         };
         info.record(&l_desc, 0);
         let lid = builder.world().spawn(l_desc)?;
+        // VehicleAgent holds this handle and updates the headlight on every traffic step.
+        builder.world().insert_component(lid, KeepResident);
         lights.push((lid, local_pos, local_rot));
     }
     Ok(lights)
@@ -333,6 +336,8 @@ fn spawn_vehicle_fleet(
         info.record(&desc, model_tris);
         let world = builder.world();
         let root = world.spawn(desc)?;
+        // The traffic simulation owns the root even when a vehicle is off camera.
+        world.insert_component(root, KeepResident);
         world.insert_component(root, draw);
 
         let lights = if use_hero && hero_lights_spawned < HERO_LIGHT_VEHICLE_COUNT {
