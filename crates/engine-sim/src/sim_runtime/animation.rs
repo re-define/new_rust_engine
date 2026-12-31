@@ -256,22 +256,26 @@ impl SimRuntime {
             .world
             .select_mut::<UafInstance>(&anim.selection)?
             .into_iter();
-        for group in anim.inputs.chunk_by(same_skeleton) {
+        for group in anim.inputs.chunk_by_mut(same_skeleton) {
             let skeleton = group[0].skeleton;
             let binding = anim.rigs.entries.get(&skeleton);
             let stack = self
                 .locomotion_sets
                 .get(&skeleton)
                 .map_or(&self.uaf_stack, |s| &s.1);
-            for (input, instance) in group.iter().zip(&mut selected) {
+            for (input, instance) in group.iter_mut().zip(&mut selected) {
                 let Some(uaf) = instance else { continue };
                 let entity = roster.ids()[input.index];
                 let Some(rig) = binding else {
+                    uaf.defer_display_reset();
                     if let Some(&slice) = anim.publication.current.get(&entity) {
                         anim.publication.previous.insert(entity, slice);
                     }
                     continue;
                 };
+                // Keep animation, crowd eligibility and physical targets on
+                // the same discontinuity, including late rig availability.
+                input.reset |= uaf.take_deferred_display_reset();
                 let mut reset = input.reset;
                 if uaf.simulation().is_none() {
                     if input.reset || resets_history {

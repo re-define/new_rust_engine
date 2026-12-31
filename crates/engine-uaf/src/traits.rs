@@ -121,6 +121,7 @@ pub struct UafInstance {
     pub(crate) chooser_databases: Option<crate::DatabaseSet>,
     pub(crate) databases_changed: bool,
     pub(crate) initialized: bool,
+    deferred_display_reset: bool,
     /// UE6 `EPoseSearchInterruptMode` governing database changes & forced searches.
     pub interrupt_mode: crate::PoseSearchInterruptMode,
     /// Pending one-shot UE6 PoseSearch Event Tag query (consumed on next Motion Matching update).
@@ -193,6 +194,7 @@ impl UafInstance {
             chooser_databases: None,
             databases_changed: false,
             initialized: false,
+            deferred_display_reset: false,
             interrupt_mode: crate::PoseSearchInterruptMode::InterruptOnDatabaseChange,
             pending_event_tag: None,
             wanted_play_rate: None,
@@ -234,6 +236,18 @@ impl UafInstance {
     /// (they remain empty unless the sub-layer graph explicitly triggers inertialization).
     pub(crate) fn new_layer(entity: EntityId, phase_offset: f32, upper_body_overlay: bool) -> Self {
         Self::new(entity, 0, phase_offset, upper_body_overlay)
+    }
+
+    /// Retain a display discontinuity while no pose job can run. Keep the
+    /// frozen palette and its interpolation endpoints intact in the meantime.
+    pub fn defer_display_reset(&mut self) {
+        self.deferred_display_reset = true;
+    }
+
+    /// Consume only once the actor has a valid rig and a scheduled display job.
+    #[must_use]
+    pub fn take_deferred_display_reset(&mut self) -> bool {
+        std::mem::take(&mut self.deferred_display_reset)
     }
 
     pub fn cadence_interval(&self) -> f32 {

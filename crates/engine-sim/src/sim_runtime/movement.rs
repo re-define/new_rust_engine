@@ -408,6 +408,15 @@ impl SimRuntime {
                     ));
                 }
                 if !teleported {
+                    // Activation runs even while paused. Its one-frame resume
+                    // flag can expire before the next display job is built.
+                    if !cold
+                        && res.systems.animation
+                        && (res.pose_reset || res.reset)
+                        && let Some(actor) = self.world.component_mut::<UafInstance>(id)
+                    {
+                        actor.defer_display_reset();
+                    }
                     continue;
                 }
             }

@@ -2,6 +2,7 @@ use super::*;
 use std::thread;
 
 mod crowd;
+mod resume;
 mod teleports;
 
 struct MoveOnce {
