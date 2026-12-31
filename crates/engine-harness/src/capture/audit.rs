@@ -1,6 +1,6 @@
 //! Pair the strongest brightness reversal with visibility from the same three submissions.
 //! A compacted draw slot is not a persistent surface ID. Only compare geometry classes and Z.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     io::{BufWriter, Write},
     path::Path,
@@ -115,13 +115,25 @@ pub(super) struct Audit {
     tracks: Vec<Track>,
 }
 impl Audit {
-    pub fn new(output: [u32; 2], input: [u32; 2], near: f32) -> Self {
-        Self {
+    pub fn new(output: [u32; 2], input: [u32; 2], near: f32) -> Result<Self> {
+        for [w, h] in [output, input] {
+            ensure!(
+                w > 0 && h > 0 && w.checked_mul(h).and_then(|n| n.checked_mul(4)).is_some(),
+                "invalid audit extent {w}x{h}"
+            );
+        }
+        let pixels = (output[0] * output[1]) as usize;
+        let mut tracks = Vec::new();
+        tracks
+            .try_reserve_exact(pixels)
+            .context("allocating audit pixel history")?;
+        tracks.resize(pixels, Track::default());
+        Ok(Self {
             output,
             input,
             near,
-            tracks: vec![Track::default(); output[0] as usize * output[1] as usize],
-        }
+            tracks,
+        })
     }
     pub fn add(&mut self, frame: u32, rgba: &[u8], visibility: &[u64]) -> Result<FrameStats> {
         ensure!(
@@ -150,6 +162,13 @@ impl Audit {
                 (y * self.input[0] + x) as usize
             };
             let current = Sample::new(rgb, visibility[j]);
+            // Vis64 uses unsigned max. Only +0 (clear) and positive,
+            // finite reverse-Z through the near plane have valid keys.
+            ensure!(
+                current.reverse_z.to_bits() <= 1f32.to_bits(),
+                "invalid reverse-Z {} at visibility pixel {j} in sample {frame}",
+                current.reverse_z
+            );
             let luma = f64::from(current.luma);
             sum += luma;
             squares += luma * luma;

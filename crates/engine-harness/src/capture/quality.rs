@@ -1,7 +1,7 @@
 //! Acceptance criteria for registered native-TAA reference tours. Dynamic shots
 //! establish the authored scene state and remain separate from frozen controls.
 use super::audit::DEPTH_ROUNDING_ULPS;
-use super::flicker::{Case, Measurement, SAMPLES, collect};
+use super::flicker::{Case, Measurement, SAMPLES, collect, validate_shots};
 use anyhow::{Context, Result, ensure};
 use engine_render_api::TAA_JITTER_PHASES;
 use engine_runtime::{
@@ -45,9 +45,10 @@ impl QualityProfile {
             "duplicate quality reference for {builder}"
         );
         ensure!(
-            !shots.is_empty() && profile.shots == shots,
+            profile.shots == shots,
             "unexpected audit tour for {builder}: {shots:?}"
         );
+        validate_shots(shots)?;
         for [min, max] in [profile.mean, profile.contrast] {
             ensure!(
                 min.is_finite() && max.is_finite() && 0. <= min && min < max && max <= 255.,

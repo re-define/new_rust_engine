@@ -8,10 +8,10 @@ pub use flicker::run_flicker_audit;
 pub use quality::{QualityProfile, run_quality_gate};
 
 use crate::{mib, stream_report, video};
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use engine_runtime::camera::{jitter, make_camera, prime_view, scene_view};
 use engine_runtime::{
-    EngineRuntime, FrameInput, FrameOutcome,
+    EngineRuntime, FrameInput, FrameOutcome, RenderThreadMetrics,
     scene::{SceneClock, ScenePackage},
 };
 use std::path::Path;
@@ -38,6 +38,35 @@ pub fn settled(stream: &engine_runtime::GpuStreamStats) -> bool {
         && stream.static_blocks.transition_rows == 0
 }
 
+/// A pipelined submission returns the previous RT reply. After a flush or a
+/// synchronous readback that same reply can be observed again. Count it once.
+struct QuietWindow {
+    through: u64,
+    consecutive: u32,
+}
+
+impl QuietWindow {
+    fn observe(&mut self, metrics: &RenderThreadMetrics) -> Result<()> {
+        if metrics.frame_id == self.through {
+            return Ok(());
+        }
+        ensure!(
+            metrics.fresh_delivery && self.through.checked_add(1) == Some(metrics.frame_id),
+            "missing warmup reply after frame {}, received {} (fresh={})",
+            self.through,
+            metrics.frame_id,
+            metrics.fresh_delivery
+        );
+        self.through = metrics.frame_id;
+        self.consecutive = if settled(&metrics.gpu_stream) {
+            self.consecutive + 1
+        } else {
+            0
+        };
+        Ok(())
+    }
+}
+
 /// Complete the jitter cycle and let the last page promotion finish without
 /// advancing gameplay. A continuously oversubscribed pool must still produce
 /// an image. Read back only candidate frames, and recheck their own uploads.
@@ -52,7 +81,10 @@ pub fn settle_view(
     const MIN: u32 = 40;
     let period = engine.reconstruction.jitter_phases().max(1);
     prime_view(&mut engine.world, scene.camera(), view, size)?;
-    let mut quiet = 0;
+    let mut quiet = QuietWindow {
+        through: engine.frame_time().frame_id,
+        consecutive: 0,
+    };
     for frame in 1..=MAX_WARMUP {
         let input = if frame == 1 {
             FrameInput::WARMUP.with_camera_cut()
@@ -74,12 +106,30 @@ pub fn settle_view(
             jitter(frame - 1, size[0], size[1]),
         );
         let candidate = frame == MAX_WARMUP
-            || (frame >= MIN && frame.is_multiple_of(period) && quiet + 1 >= QUIET);
-        let out = engine.step_frame(camera, input, readback && candidate, None, cel.phase)?;
-        let idle = settled(&out.metrics.gpu_stream);
-        quiet = if idle { quiet + 1 } else { 0 };
-        if frame == MAX_WARMUP || (candidate && quiet >= QUIET) {
-            return Ok((frame, quiet >= QUIET, out));
+            || (frame >= MIN && frame.is_multiple_of(period) && quiet.consecutive + 1 >= QUIET);
+        if candidate && readback && quiet.through < engine.frame_time().frame_id {
+            // A synchronous submission would otherwise hide its predecessor.
+            engine.flush_gpu()?;
+            quiet.observe(engine.render_thread.latest_metrics())?;
+        }
+        let mut out = engine.step_frame(camera, input, readback && candidate, None, cel.phase)?;
+        quiet.observe(&out.metrics)?;
+        if !candidate {
+            continue;
+        }
+        if !readback && quiet.through < out.time.frame_id {
+            engine.flush_gpu()?;
+            out.metrics = engine.render_thread.latest_metrics().clone();
+            quiet.observe(&out.metrics)?;
+        }
+        ensure!(
+            quiet.through == out.time.frame_id,
+            "warmup ended on stale render frame {} for {}",
+            quiet.through,
+            out.time.frame_id
+        );
+        if frame == MAX_WARMUP || quiet.consecutive >= QUIET {
+            return Ok((frame, quiet.consecutive >= QUIET, out));
         }
     }
     unreachable!("bounded capture always selects its last frame")
@@ -194,7 +244,16 @@ pub fn run_video_capture(
         );
         let lens = streaming.as_ref().map(|_| cam.clone());
         let mut outcome = engine.step_frame(cam, input, true, None, cel.phase)?;
-        let rgba = outcome.rgba8.take().expect("readback RGBA8 frame");
+        ensure!(
+            outcome.metrics.fresh_delivery && outcome.metrics.frame_id == outcome.time.frame_id,
+            "video sample {f} received render frame {} for simulation frame {}",
+            outcome.metrics.frame_id,
+            outcome.time.frame_id
+        );
+        let rgba = outcome
+            .rgba8
+            .take()
+            .with_context(|| format!("missing video readback at frame {f}"))?;
         let st = engine.world.last_streaming_stats;
         let (mean_luma, dark_frac) = stats.record_frame(f, &outcome, st, &rgba);
 
@@ -285,10 +344,6 @@ fn record_video_stream_sample(
     (mean_luma, dark_frac): (f64, f64),
 ) -> Result<()> {
     let view = stream_report::View::rendered(cam, outcome.rendered_view);
-    anyhow::ensure!(
-        outcome.metrics.frame_id == outcome.time.frame_id,
-        "readback frame mismatch"
-    );
     let blocks = outcome.metrics.gpu_stream.static_blocks;
     report.record(
         outcome.time.frame_id,
@@ -464,4 +519,44 @@ fn print_video_progress(
         st.total_entities,
         outcome.metrics.skeletal_foliage_entities,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_requires_a_contiguous_quiet_window_through_its_own_reply() -> Result<()> {
+        let mut quiet = QuietWindow {
+            through: 31,
+            consecutive: 0,
+        };
+        let mut m = RenderThreadMetrics {
+            fresh_delivery: true,
+            ..Default::default()
+        };
+        for frame in 32..=38 {
+            m.frame_id = frame;
+            quiet.observe(&m)?;
+        }
+        // A duplicate after a flush must not satisfy the eight-frame gate.
+        quiet.observe(&m)?;
+        assert_eq!(quiet.consecutive, 7);
+        m.frame_id = 40;
+        assert!(quiet.observe(&m).is_err());
+        m.frame_id = 39;
+        m.gpu_stream.svt_tiles_uploaded_this_frame = 1;
+        quiet.observe(&m)?;
+        m.gpu_stream.svt_tiles_uploaded_this_frame = 0;
+        for frame in 40..=47 {
+            m.frame_id = frame;
+            quiet.observe(&m)?;
+            assert_eq!(quiet.consecutive >= QUIET, frame == 47);
+        }
+        m.frame_id = 48;
+        m.gpu_stream.static_blocks.transition_rows = 1;
+        quiet.observe(&m)?;
+        assert_eq!(quiet.consecutive, 0);
+        Ok(())
+    }
 }

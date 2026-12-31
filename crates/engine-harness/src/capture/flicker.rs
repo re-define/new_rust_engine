@@ -5,9 +5,9 @@ use anyhow::{Context, Result, ensure};
 use engine_runtime::camera::{jitter, make_camera, prime_view};
 use engine_runtime::{
     EngineRuntime, FrameInput,
-    scene::{SceneClock, ScenePackage},
+    scene::{AuditShot, SceneClock, ScenePackage},
 };
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 pub(super) const SAMPLES: u32 = 16;
 
@@ -75,6 +75,27 @@ pub(super) struct Measurement {
     pub flicker: Flicker,
 }
 
+/// Each label is both a JSON key and part of four file names. Reject
+/// collisions before any artifact can replace evidence from another case.
+pub(super) fn validate_shots(shots: &[AuditShot]) -> Result<()> {
+    ensure!(!shots.is_empty(), "empty audit tour");
+    let mut labels = HashSet::from(Case::CONTROLS.map(|case| case.label().to_owned()));
+    for &(name, progress, _) in shots {
+        ensure!(
+            !name.trim().is_empty()
+                && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+                && !name.contains(char::is_control)
+                && labels.insert(name.to_lowercase()),
+            "invalid or duplicate audit label {name:?}"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&progress),
+            "audit shot {name} is outside the tour at {progress}"
+        );
+    }
+    Ok(())
+}
+
 /// Save the diagnostic artifacts for arbitrary scenes and render settings.
 /// Only capture and I/O failures propagate. No quality thresholds are applied.
 pub fn run_flicker_audit(
@@ -84,6 +105,7 @@ pub fn run_flicker_audit(
     size: [u32; 2],
     out_dir: &Path,
 ) -> Result<()> {
+    validate_shots(clock.audit_shots)?;
     collect(engine, clock, scene, size, out_dir, &mut Vec::new())
 }
 
@@ -147,7 +169,7 @@ fn measure(
         size,
         engine.reconstruction.input,
         scene.camera().near.max(0.05),
-    );
+    )?;
     let mut frames = Vec::with_capacity(SAMPLES as usize);
     let mut warmup_jittered = 0;
     let mut phases = Vec::new();

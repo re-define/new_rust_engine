@@ -82,14 +82,13 @@ pub(super) struct SummaryParams {
     pub(super) raster_audit: bool,
 }
 
-pub(super) fn print_summary(
+/// Sample the live world and I/O queues before any post-measurement drain.
+pub(super) fn print_simulation(
     engine: &engine_runtime::EngineRuntime,
     last: &engine_runtime::RenderThreadMetrics,
-    r: &RenderAccum,
     cpu: &mut CpuSimAccum,
-    params: SummaryParams,
+    frames: u32,
 ) {
-    let n = f64::from(params.frames);
     crate::memory_report::summary(&last.gpu_memory);
     for (lane, stats) in engine.io.stats() {
         println!(
@@ -104,12 +103,22 @@ pub(super) fn print_summary(
             stats.reserved_bytes
         );
     }
+    print_world(engine, cpu, frames);
+    geometry::print_higen(engine, &last.gpu_stream);
+}
+
+pub(super) fn print_summary(
+    last: &engine_runtime::RenderThreadMetrics,
+    r: &RenderAccum,
+    cpu: &mut CpuSimAccum,
+    params: SummaryParams,
+) {
+    let n = f64::from(params.frames);
     print_workload(r, cpu, n, params.raster_audit);
-    print_world(engine, cpu, params.frames);
     print_timings(last, r, cpu, &params, n);
     geometry::print_geometry(&last.gpu_stream, r, &params, n);
     lighting::print_lighting_summary(r, n);
-    geometry::print_residency(engine, last, r, cpu, n);
+    geometry::print_residency(last, r, cpu, n);
 }
 
 fn print_workload(r: &RenderAccum, cpu: &mut CpuSimAccum, n: f64, raster_audit: bool) {

@@ -155,7 +155,6 @@ fn print_scene_and_bins(
 }
 
 pub(super) fn print_residency(
-    engine: &engine_runtime::EngineRuntime,
     last: &engine_runtime::RenderThreadMetrics,
     r: &RenderAccum,
     cpu: &CpuSimAccum,
@@ -169,7 +168,7 @@ pub(super) fn print_residency(
         r.sum_vsm_req as f64 / n,
         vsm_hit_pct,
         r.sum_vsm_dirty as f64 / n,
-        last_stream.vsm_pool_used
+        r.last_vsm_pool
     );
     println!(
         "Nanite Skinning : 12-Bone Hierarchical Dual-Frame Foliage {} instances | GPU Zero-Flatten Assemblies {} insts ({} shared part slots)",
@@ -212,14 +211,9 @@ pub(super) fn print_residency(
         last_stream.rvt_stats.pages_evicted_this_frame,
         last_stream.rvt_stats.dirty_invalidations_total,
     );
+    let [clusters, immediate, split, visible, triangles, occluded] = r.last_tessellation;
     println!(
-        "Nanite Tess     : Clusters {} | Imm Tris {} | Split Patches {} | Vis Patches {} | Patch Tris {} | HZB Occluded {}",
-        last_stream.tess_clusters,
-        last_stream.tess_immediate_tris,
-        last_stream.tess_split_patches,
-        last_stream.tess_visible_patches,
-        last_stream.tess_patch_tris,
-        last_stream.tess_occluded_patches,
+        "Nanite Tess     : Clusters {clusters} | Imm Tris {immediate} | Split Patches {split} | Vis Patches {visible} | Patch Tris {triangles} | HZB Occluded {occluded}"
     );
     println!(
         "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",
@@ -228,6 +222,12 @@ pub(super) fn print_residency(
         cpu.stream.sum_chunks_unloaded,
         cpu.sum_contacts
     );
+}
+
+pub(super) fn print_higen(
+    engine: &engine_runtime::EngineRuntime,
+    last_stream: &engine_runtime::GpuStreamStats,
+) {
     let hg = engine.higen_stats();
     println!(
         "HiGen / FastGeo : enabled={} resident_cells={} generated={} cleaned={} placements={} | FastGeo pages={} instances={} colliders={} | Material VM pooled_programs={}",

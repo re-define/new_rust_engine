@@ -1,6 +1,8 @@
 mod sim;
 
+use super::queues::FeedbackWindow;
 use anyhow::Result;
+use engine_runtime::{GpuStreamStats, RenderThreadMetrics};
 pub(super) use sim::CpuSimAccum;
 use std::{fs::File, io::BufWriter};
 
@@ -38,6 +40,9 @@ fn traversal_counters(dag: engine_runtime::DagTraversalStats) -> [(&'static str,
 
 #[derive(Default)]
 pub(super) struct RenderAccum {
+    pub(super) feedback: Option<FeedbackWindow>,
+    pub(super) last_vsm_pool: u32,
+    pub(super) last_tessellation: [u32; 6],
     pub(super) sum_rt: f64,
     pub(super) sum_rhi: f64,
     pub(super) sum_gpu_wait: f64,
@@ -124,6 +129,13 @@ pub(super) struct RenderAccum {
 }
 
 impl RenderAccum {
+    pub(super) fn checked(warmup: &RenderThreadMetrics, frames: u32) -> Result<Self> {
+        Ok(Self {
+            feedback: Some(FeedbackWindow::new(warmup, frames)?),
+            ..Default::default()
+        })
+    }
+
     pub(super) fn traversal(&self) -> impl Iterator<Item = (&'static str, u64)> {
         traversal_counters(Default::default())
             .into_iter()
@@ -135,7 +147,7 @@ impl RenderAccum {
     /// frame this excludes the final warm-up and includes the reply at flush.
     pub(super) fn record(
         &mut self,
-        metrics: &engine_runtime::RenderThreadMetrics,
+        metrics: &RenderThreadMetrics,
         first_frame: u64,
         index: u32,
         raster_audit: bool,
@@ -154,14 +166,50 @@ impl RenderAccum {
         self.sum_rt += metrics.rt_ms as f64;
         self.sum_rhi += metrics.rhi.last_submit_ms as f64;
         self.sum_gpu_wait += metrics.gpu_wait_ms as f64;
-        self.record_visibility(&metrics.gpu_stream);
-        self.record_streaming(&metrics.gpu_stream, raster_audit);
+        self.record_scene(&metrics.gpu_stream, raster_audit);
+        self.record_feedback(metrics, raster_audit)
+    }
+
+    /// Only the feedback packet and cluster arguments come from the retired slot.
+    /// A drain submission must never contribute its own RT, TLAS or streaming work.
+    pub(super) fn record_feedback(
+        &mut self,
+        metrics: &RenderThreadMetrics,
+        raster_audit: bool,
+    ) -> Result<()> {
+        if let Some(window) = &mut self.feedback
+            && !window.accept(metrics)?
+        {
+            return Ok(());
+        }
+        let gs = &metrics.gpu_stream;
+        self.record_visibility(gs);
+        for (peak, load) in self.dag_peaks.iter_mut().zip(&gs.traversal.queue_demand) {
+            max_u32(peak, load);
+        }
+        self.dag_overflow_frames += u32::from(gs.traversal.overflow != 0);
+        self.dag_worst_overflow = self.dag_worst_overflow.max(gs.traversal.overflow);
+        max_u32(&mut self.shadow_peaks, &gs.shadow_jobs);
+        add_u32(&mut self.shadow_drops, gs.shadow_jobs_dropped);
+        self.overflow_frames += u32::from(gs.shadow_retried);
+        self.sum_mat_pixels += u64::from(gs.material_pixels_binned);
+        if raster_audit {
+            add_u32(&mut self.raster_work, gs.raster_work);
+        }
+        add_u32(&mut self.sum_bin_pixels, gs.material_bin_pixels);
+        self.last_vsm_pool = gs.vsm_pool_used;
+        self.last_tessellation = [
+            gs.tess_clusters,
+            gs.tess_immediate_tris,
+            gs.tess_split_patches,
+            gs.tess_visible_patches,
+            gs.tess_patch_tris,
+            gs.tess_occluded_patches,
+        ];
         Ok(())
     }
 
-    fn record_visibility(&mut self, gs: &engine_runtime::GpuStreamStats) {
-        self.clustered_candidates += gs.candidate_triangles.clustered;
-        self.indexed_candidates += gs.candidate_triangles.indexed;
+    fn record_visibility(&mut self, gs: &GpuStreamStats) {
         self.indexed_main += u64::from(gs.effective_indexed_tris_main);
         self.sum_frustum_vis += gs.frustum_visible as u64;
         self.sum_hiz_culled += gs.hiz_culled_pass1 as u64;
@@ -201,6 +249,22 @@ impl RenderAccum {
         self.sum_tri_cl_rec += gs.tri_clusters_recovered as u64;
         self.sum_soft_tri_cl += gs.soft_tri_clusters_rendered as u64;
         self.sum_bvh_hiz_culled += gs.bvh_nodes_hiz_culled as u64;
+        self.sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
+        self.sum_soft_bricks += gs.soft_bricks_rendered as u64;
+        self.sum_voxel_clusters += gs.voxel_clusters_visible as u64;
+        self.sum_root_early_term += gs.root_early_term_clusters as u64;
+        self.sum_sw_early_z_rej += gs.sw_bricks_early_z_rejected as u64;
+        self.sum_sw_traced_px += gs.sw_bricks_traced_pixels as u64;
+        self.sum_eff_tris_main += gs.effective_cluster_tris_main as u64;
+        self.sum_eff_tris_shadow += gs.effective_cluster_tris_shadow as u64;
+        self.sum_sh_near_cl += gs.shadow_near_clusters as u64;
+        self.sum_sh_far_cl += gs.shadow_far_clusters as u64;
+        self.sum_shadow_bricks += gs.shadow_bricks as u64;
+    }
+
+    fn record_scene(&mut self, gs: &GpuStreamStats, raster_audit: bool) {
+        self.clustered_candidates += gs.candidate_triangles.clustered;
+        self.indexed_candidates += gs.candidate_triangles.indexed;
         self.sum_instances += u64::from(gs.gpu_scene_instances);
         add_u32(&mut self.light_sum, gs.lights);
         max_u32(&mut self.peak_lights, &gs.lights);
@@ -232,27 +296,9 @@ impl RenderAccum {
                 .saturating_sub(gs.dag_instances_active),
         );
         self.sum_dirty_patches += gs.gpu_scene_dirty_patches as u64;
-        self.sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
-        self.sum_soft_bricks += gs.soft_bricks_rendered as u64;
-        self.sum_voxel_clusters += gs.voxel_clusters_visible as u64;
-        self.sum_root_early_term += gs.root_early_term_clusters as u64;
-        self.sum_sw_early_z_rej += gs.sw_bricks_early_z_rejected as u64;
-        self.sum_sw_traced_px += gs.sw_bricks_traced_pixels as u64;
-        self.sum_eff_tris_main += gs.effective_cluster_tris_main as u64;
-        self.sum_eff_tris_shadow += gs.effective_cluster_tris_shadow as u64;
-        self.sum_sh_near_cl += gs.shadow_near_clusters as u64;
-        self.sum_sh_far_cl += gs.shadow_far_clusters as u64;
-        self.sum_shadow_bricks += gs.shadow_bricks as u64;
-    }
-
-    fn record_streaming(&mut self, gs: &engine_runtime::GpuStreamStats, raster_audit: bool) {
-        for (peak, load) in self.dag_peaks.iter_mut().zip(&gs.traversal.queue_demand) {
-            max_u32(peak, load);
+        if raster_audit {
+            self.fixed_opaque_frames += u32::from(gs.fixed_opaque_surfaces);
         }
-        self.dag_overflow_frames += u32::from(gs.traversal.overflow != 0);
-        self.dag_worst_overflow = self.dag_worst_overflow.max(gs.traversal.overflow);
-        max_u32(&mut self.shadow_peaks, &gs.shadow_jobs);
-        add_u32(&mut self.shadow_drops, gs.shadow_jobs_dropped);
         self.shadow_requests += u64::from(gs.geom_shadow_requests);
         self.prefetched += u64::from(gs.geom_prefetched_pages);
         self.shadow_installs += u64::from(gs.geom_shadow_installs);
@@ -273,12 +319,5 @@ impl RenderAccum {
         ];
         add_u32(&mut self.page_sums, demand);
         max_u32(&mut self.page_peaks, &demand);
-        self.overflow_frames += u32::from(gs.shadow_retried);
-        self.sum_mat_pixels += gs.material_pixels_binned as u64;
-        if raster_audit {
-            self.fixed_opaque_frames += u32::from(gs.fixed_opaque_surfaces);
-            add_u32(&mut self.raster_work, gs.raster_work);
-        }
-        add_u32(&mut self.sum_bin_pixels, gs.material_bin_pixels);
     }
 }

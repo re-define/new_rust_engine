@@ -17,7 +17,7 @@ const REFERENCE: QualityProfile = QualityProfile {
 /// Small two-tone image with real RGBA/visibility words. The draw slot churns
 /// even on a fixed projection. Only the depth bits encode a changing sample.
 fn capture(case: Case, mut edit: impl FnMut(u32, &mut [u8], &mut [u64])) -> Measurement {
-    let mut audit = Audit::new([8, 8], [8, 8], 0.065);
+    let mut audit = Audit::new([8, 8], [8, 8], 0.065).unwrap();
     let mut frames = Vec::new();
     let mut phases = Vec::new();
     let warmup_jittered = (0..case.warmup())
@@ -187,6 +187,37 @@ fn depth_noise_and_jitter_phases_require_real_reverse_z_change() {
             .to_string()
             .contains("reverse-Z")
     );
+}
+
+#[test]
+fn evidence_labels_cannot_overwrite_a_shot_or_control() {
+    let invalid: [&[AuditShot]; 5] = [
+        &[("front", 0.1, false), ("FRONT", 0.5, true)],
+        &[("steady_motion", 0.2, false)],
+        &[("  ", 0.2, false)],
+        &[("nested/../front", 0.2, false)],
+        &[("outside", 1.1, false)],
+    ];
+    for shots in invalid {
+        let profile = QualityProfile { shots, ..REFERENCE };
+        assert!(
+            QualityProfile::for_tour(&[profile], "test", shots).is_err(),
+            "accepted ambiguous evidence for {shots:?}"
+        );
+    }
+}
+
+#[test]
+fn invalid_depth_bits_cannot_substitute_for_visible_geometry() {
+    for z in [f32::NAN, f32::INFINITY, -0.25, 1.5] {
+        let mut audit = Audit::new([2, 1], [2, 1], 0.065).unwrap();
+        let vis = [
+            u64::from(1f32.to_bits()) << 32,
+            u64::from(z.to_bits()) << 32,
+        ];
+        let err = audit.add(0, &[125; 8], &vis).unwrap_err();
+        assert!(err.to_string().contains("reverse-Z"), "depth {z}: {err}");
+    }
 }
 
 #[test]

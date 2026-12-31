@@ -5,8 +5,8 @@ mod report;
 mod stats;
 
 use crate::{gpu_report, memory_report, stream_report};
-use anyhow::Result;
-use engine_render_api::GeometryTuning;
+use anyhow::{Context, Result, ensure};
+use engine_render_api::{CameraSnapshot, GeometryTuning};
 use engine_runtime::camera::{jitter, make_camera, prime_view, scene_view};
 use engine_runtime::{
     EngineRuntime, FrameInput, GpuProfileMode, Trace,
@@ -69,7 +69,7 @@ pub fn run_benchmark(
         options,
         stream_report_path,
     } = run;
-    anyhow::ensure!(frames > 0, "benchmark requires at least one measured frame");
+    ensure!(frames > 0, "benchmark requires at least one measured frame");
     let [width, height] = size;
     engine.render_config.page_budgets.shadow_job_limit = options.shadow_limit;
     engine.render_config.gpu_memory_budget_bytes = options.gpu_budget_bytes;
@@ -87,12 +87,24 @@ pub fn run_benchmark(
     let input = FrameInput::BENCHMARK;
     let warmup_s = run_warmup(engine, clock, scene, size, input)?;
     // Keep the warm-up frames out of the GPU sample set.
-    let first_frame = engine.frame_time().frame_id + 1;
+    let first_frame = engine
+        .frame_time()
+        .frame_id
+        .checked_add(1)
+        .context("benchmark frame ID overflow")?;
+    let end_frame = first_frame
+        .checked_add(u64::from(frames))
+        .context("benchmark frame range overflow")?;
+    let mut render = if options.check_queues.is_some() {
+        RenderAccum::checked(engine.render_thread.latest_metrics(), frames)?
+    } else {
+        RenderAccum::default()
+    };
     let resolved_before = engine.reconstruction.evaluations();
     let mut reporters =
         BenchmarkReporters::start(engine, &options, stream_report_path, first_frame)?;
 
-    let mut render = RenderAccum::default();
+    let mut last_view = None;
     let mut cpu = CpuSimAccum::new(engine, frames);
     let t0 = Instant::now();
     for f in 0..frames {
@@ -116,6 +128,12 @@ pub fn run_benchmark(
 
         let lens = reporters.streaming.as_ref().map(|_| cam.clone());
         let out = engine.step_frame(cam, input, false, None, cel.phase)?;
+        if options.check_queues.is_some() && f == frames - 1 {
+            last_view = Some((
+                make_camera(scene.camera(), out.rendered_view, size, size, &cel, offset),
+                cel.phase,
+            ));
+        }
         reporters.record_stream(&engine.world, &out, lens)?;
         if f > 0 {
             render.record(
@@ -143,9 +161,27 @@ pub fn run_benchmark(
         &mut reporters.memory,
     )?;
     print_vtex_io(last, &render);
-    reporters.finish_stream_and_memory(engine, first_frame + u64::from(frames))?;
+    reporters.finish_stream_and_memory(engine, end_frame)?;
+    report::print_simulation(engine, last, &mut cpu, frames);
+    reporters.finish_gpu(frames)?;
+    // Preserve the measured RT, RDG and memory result before the worker
+    // publishes any drain replies. Only their retired counters are in scope.
+    let saved;
+    let last = if let Some((camera, phase)) = last_view {
+        saved = last.clone();
+        drain_feedback(
+            engine,
+            &mut render,
+            camera,
+            phase,
+            geometry.raster_audit,
+            trace,
+        )?;
+        &saved
+    } else {
+        last
+    };
     report::print_summary(
-        engine,
         last,
         &render,
         &mut cpu,
@@ -157,11 +193,58 @@ pub fn run_benchmark(
             raster_audit: geometry.raster_audit,
         },
     );
-    reporters.finish_gpu(frames)?;
     if let Some(check) = options.check_queues {
         check.verify(&render)?;
     }
     Ok(())
+}
+
+/// A GPU flush waits for the work but feedback is mapped on slot reuse.
+/// Freeze the final rendered view and game clock, keeping all extra work
+/// outside throughput, timestamp, streaming and memory measurements.
+fn drain_feedback(
+    engine: &mut EngineRuntime,
+    render: &mut RenderAccum,
+    camera: CameraSnapshot,
+    phase: &str,
+    raster_audit: bool,
+    trace: &Trace,
+) -> Result<()> {
+    let pending = render
+        .feedback
+        .as_ref()
+        .context("missing feedback window")?
+        .pending();
+    ensure!(
+        (1..=WARMUP_FRAMES).contains(&pending),
+        "unexpected feedback backlog {pending}"
+    );
+    let saved_camera = engine.studio.use_scene_camera;
+    engine.studio.use_scene_camera = false;
+    let result = (|| {
+        for step in 0..pending {
+            let out = engine.step_frame(camera.clone(), FrameInput::WARMUP, false, None, phase)?;
+            trace
+                .frame(out.time.frame_id)
+                .mark("Benchmark", "FeedbackDrain", &[]);
+            ensure!(
+                out.rendered_view == (camera.world_pos, camera.target),
+                "camera changed during feedback drain"
+            );
+            if step > 0 {
+                render.record_feedback(&out.metrics, raster_audit)?;
+            }
+        }
+        engine.flush_gpu()?;
+        render.record_feedback(engine.render_thread.latest_metrics(), raster_audit)?;
+        println!(
+            "GPU feedback    measured through frame {} ({pending} untimed drain submissions)",
+            engine.frame_time().frame_id - pending
+        );
+        Ok(())
+    })();
+    engine.studio.use_scene_camera = saved_camera;
+    result
 }
 
 struct BenchmarkReporters<'a> {
@@ -208,7 +291,7 @@ impl<'a> BenchmarkReporters<'a> {
         &mut self,
         world: &engine_world::World,
         out: &engine_runtime::FrameOutcome,
-        lens: Option<engine_render_api::CameraSnapshot>,
+        lens: Option<CameraSnapshot>,
     ) -> Result<()> {
         if let (Some(report), Some(cam)) = (&mut self.streaming, lens) {
             let view = stream_report::View::rendered(&cam, out.rendered_view);
@@ -280,7 +363,7 @@ fn verify_reconstruction(engine: &EngineRuntime, resolved_before: u64, frames: u
             resolve.output[1],
             resolve.failed()
         );
-        anyhow::ensure!(
+        ensure!(
             !resolve.failed() && evaluations == u64::from(frames),
             "incomplete reconstruction during benchmark"
         );
