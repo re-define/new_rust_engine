@@ -175,6 +175,8 @@ pub trait RenderSystem: Send + Sync {
 
 ## 5. 本地依赖边界与源码检查
 
+[工作区](../Cargo.toml)用 `crates/*` 收集引擎包。场景和项目可以只含数据，编译入口仍显式选择。新引擎包要有[分层决策](../crates/engine-runtime/tests/module_boundaries/layers.rs)和[模块手册](writing-guide.md)，本地路径依赖按需声明。
+
 执行 `cargo test -p engine-runtime --test module_boundaries` 可独立运行[边界测试](../crates/engine-runtime/tests/module_boundaries.rs)（完整本地门禁见[自动化手册](automation.md)）。测试读取离线锁定的 Cargo 元数据，覆盖所有目标平台与可选生产依赖（含未启用声明），跨包路径在第三方包名处停止；核查第三方库内部实际依赖和特性可另跑 `cargo tree -e features -p <包名>`。
 
 ### 5.1 生产依赖方向

@@ -189,20 +189,61 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenes");
         let registry = catalog()?;
         let discovered = registry.discover(&root)?;
-        assert!(discovered.len() >= 3);
-        assert!(registry.open(root.join("afterlight")).is_ok());
-        assert!(registry.open(root.join("meadow")).is_ok());
-        assert!(registry.open(root.join("showcase")).is_ok());
-        for package in &discovered {
-            let name = package.directory().file_name().unwrap().to_str().unwrap();
-            let directory = root.join(name);
-            assert!(discovered.iter().any(|p| p.directory() == directory));
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&root)? {
+            let manifest = entry?.path().join("scene.json");
+            if manifest.is_file() {
+                files.push(manifest);
+            }
+        }
+        files.sort();
+        assert_eq!(
+            discovered
+                .iter()
+                .map(StudioScene::manifest_path)
+                .collect::<Vec<_>>(),
+            files,
+            "missing, repeated or unordered scene"
+        );
+        // Each reviewed route and the generic project must keep working by directory.
+        let mut reviewed = std::collections::BTreeSet::new();
+        for profile in QUALITY_PROFILES {
+            let name = profile.builder;
+            assert!(reviewed.insert(name), "duplicate quality profile {name}");
+            assert_eq!(registry.open(root.join(name))?.builder_name(), name);
+        }
+        for required in ["afterlight", "meadow"] {
+            assert!(
+                reviewed.contains(required),
+                "missing quality profile {required}"
+            );
+        }
+        assert_eq!(
+            registry.open(root.join("showcase"))?.builder_name(),
+            "project"
+        );
+        let variants = registry.discover_with_variants(&root);
+        for alias in ["combat", "afterlight-combat"] {
+            let combat = registry.open(resolve_scene(&root, alias))?;
+            assert_eq!(combat.builder_name(), "afterlight-combat");
+            assert!(
+                variants
+                    .iter()
+                    .any(|p| p.manifest_path() == combat.manifest_path()),
+                "{alias}"
+            );
+        }
+        for direct in discovered {
+            let name = direct.directory().file_name().unwrap().to_str().unwrap();
             let package = registry.open(resolve_scene(&root, name))?;
-            let direct = registry.open(directory.join("scene.json"))?;
-            assert_eq!(direct.label(), package.label());
+            assert_eq!(direct.manifest_path(), package.manifest_path(), "{name}");
+            assert_eq!(direct.label(), package.label(), "{name}");
             for i in 0..=100 {
                 let (eye, target) = package.sample_camera(i as f32 / 100.0);
-                assert!(eye.is_finite() && target.is_finite() && eye.distance(target) > 0.001);
+                assert!(
+                    eye.is_finite() && target.is_finite() && eye.distance(target) > 0.001,
+                    "{name} at {i}%"
+                );
             }
         }
         assert!(
