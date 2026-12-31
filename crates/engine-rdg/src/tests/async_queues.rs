@@ -561,3 +561,49 @@ fn reject_misaligned_dispatch_offset_before_submission() {
         );
     }
 }
+
+#[test]
+fn queue_fork_needs_more_than_a_single_group_buffer_initialization() {
+    use RdgBufferUsage::{ComputeStorageRead, ComputeStorageWrite};
+    for groups in [1, 2] {
+        let mut g = GpuSystemGraph::new();
+        g.set_async_compute_enabled(true);
+        let [source, result, header] = [1, 2, 3].map(|h| g.track_buffer(BufferHandle::from_raw(h)));
+        g.add_system(
+            "Produce",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(source, ComputeStorageWrite)],
+            dispatch(),
+            false,
+        );
+        g.add_system(
+            "Candidate",
+            RdgQueue::AsyncCompute,
+            vec![],
+            vec![(source, ComputeStorageRead), (result, ComputeStorageWrite)],
+            dispatch(),
+            false,
+        );
+        g.add_system(
+            "Initialize",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(header, ComputeStorageWrite)],
+            GpuCommand::compute(PipelineHandle::null(), &(), [groups, 1, 1]),
+            false,
+        );
+        g.add_system(
+            "Consume",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(result, ComputeStorageRead), (header, ComputeStorageRead)],
+            dispatch(),
+            true,
+        );
+        let (mut packet, report) = g.compile(1, vec![]).unwrap();
+        packet.prepare_submission().unwrap();
+        assert_eq!(report.async_compute_passes, usize::from(groups > 1));
+        assert_eq!(packet.batches.len(), if groups == 1 { 1 } else { 4 });
+    }
+}

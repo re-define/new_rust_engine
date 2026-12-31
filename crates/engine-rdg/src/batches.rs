@@ -186,10 +186,32 @@ fn select_wave(
     index
 }
 
+// A single workgroup that only initializes buffers is too small to hide a
+// fork and a join. Keep the normal EDF window for indirect work, image
+// processing, acceleration queries, and any pass that consumes GPU inputs.
+fn is_single_group_init(pass: &GpuSystem, buffers: &[RdgBufferRange]) -> bool {
+    !pass.pinned
+        && pass.image_accesses.is_empty()
+        && !pass.buffer_accesses.is_empty()
+        && matches!(
+            pass.kind,
+            GpuCommand::Dispatch {
+                size: DispatchSize::Groups([1, 1, 1]),
+                reads_tlas: false,
+                ..
+            }
+        )
+        && pass
+            .buffer_slice(buffers)
+            .iter()
+            .all(|a| a.usage == RdgBufferUsage::ComputeStorageWrite)
+}
+
 /// Keep independent monotonic fork cursors. Inlining changes Graphics ordinals, so
 /// recompute both windows and wave membership whenever any candidate falls back.
 fn place_multi_wave(
     mut offload_queue: Vec<Option<RhiQueueKind>>,
+    pass_buffers: &[RdgBufferRange],
     systems: &[GpuSystem],
     deps: &Dependencies,
 ) -> (Vec<usize>, Vec<OffloadWave>) {
@@ -222,7 +244,10 @@ fn place_multi_wave(
             let q = offload_queue[i].unwrap();
             // Even external-only readbacks must join before the frame completion signal.
             let join = latest[i].min(final_gfx);
-            if earliest[i] + 1 >= join {
+            let gap = earliest[i] + 1;
+            if gap >= join
+                || (gap + 1 == join && is_single_group_init(&systems[graphics[gap]], pass_buffers))
+            {
                 // No overlapping graphics work between producer and consumer -> keep on Graphics.
                 offload_queue[i] = None;
                 changed = true;
@@ -304,7 +329,7 @@ pub(super) fn schedule_batches(
         .map(|s| offload_queue_for(s, debug))
         .collect();
     if initial.iter().any(Option::is_some) {
-        let (graphics, waves) = place_multi_wave(initial, systems, deps);
+        let (graphics, waves) = place_multi_wave(initial, pass_buffers, systems, deps);
         if !waves.is_empty() {
             return materialize_batches(systems, pass_images, pass_buffers, &graphics, waves);
         }
