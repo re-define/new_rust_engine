@@ -120,6 +120,51 @@ fn rhi_reply_missing_on_clean_disconnect_is_an_error() {
     drop(held);
 }
 
+fn exercise_bindless_pressure(heap: &BindlessHeap, img: &GpuImage) -> Result<()> {
+    use engine_rhi::RhiImageBinding;
+    let ro = ImageLayout::ShaderReadOnlyOptimal;
+    let storage = RhiImageBinding::storage(img.view);
+    let pair = RhiImageBinding::paired(img.view, ro);
+    let mut occupied = vec![storage; BindlessHeap::MAX_STORAGE_IMAGES as usize - 1];
+    heap.register_images(&mut occupied)?;
+    let mut batch = [pair, storage];
+    let full = heap.register_images(&mut batch).unwrap_err();
+    assert!(full.to_string().contains("bindless capacity"), "{full:#}");
+    assert!(
+        batch
+            .iter()
+            .all(|b| b.sampled_slot == u32::MAX && b.storage_slot == u32::MAX)
+    );
+
+    // The failed pair consumed neither kind. Every remaining sampled slot
+    // plus the last storage slot must still fit together.
+    let mut remaining =
+        vec![RhiImageBinding::sampled(img.view, ro); BindlessHeap::MAX_SAMPLED_IMAGES as usize];
+    remaining[0] = pair;
+    heap.register_images(&mut remaining)?;
+    assert!(heap.register_images(&mut remaining[..1]).is_err());
+    let retired = remaining[0];
+    heap.retire_sampled_image(retired.sampled_slot, u64::MAX);
+    heap.retire_storage_image(retired.storage_slot, u64::MAX);
+    assert!(heap.register_images(&mut batch[..1]).is_err());
+    assert_eq!(heap.reclaim_completed(u64::MAX - 1), 0);
+    assert_eq!(heap.reclaim_completed(u64::MAX), 2);
+    heap.register_images(&mut batch[..1])?;
+    assert_eq!(batch[0].sampled_slot, retired.sampled_slot);
+    assert_eq!(batch[0].storage_slot, retired.storage_slot);
+
+    remaining[0] = batch[0];
+    for binding in remaining {
+        heap.retire_sampled_image(binding.sampled_slot, 0);
+    }
+    for binding in occupied.into_iter().chain([batch[0]]) {
+        heap.retire_storage_image(binding.storage_slot, 0);
+    }
+    let capacity = BindlessHeap::MAX_SAMPLED_IMAGES + BindlessHeap::MAX_STORAGE_IMAGES;
+    assert_eq!(heap.reclaim_completed(0), capacity as usize);
+    Ok(())
+}
+
 #[test]
 fn vulkan_staging_secondary_transfer_and_pipelined_rhi_thread() -> Result<()> {
     let device = VulkanDevice::new(false)?;
@@ -216,7 +261,8 @@ fn vulkan_staging_secondary_transfer_and_pipelined_rhi_thread() -> Result<()> {
                 format: Format::R8G8B8A8Unorm,
                 usage: ImageUsage::COLOR_ATTACHMENT
                     | ImageUsage::TRANSFER_SRC
-                    | ImageUsage::SAMPLED,
+                    | ImageUsage::SAMPLED
+                    | ImageUsage::STORAGE,
                 aspect: ImageAspect::COLOR,
                 mip_levels: 1,
                 memory_class: MemoryClass::Target as u8,
@@ -360,7 +406,7 @@ fn vulkan_staging_secondary_transfer_and_pipelined_rhi_thread() -> Result<()> {
         // With auditing disabled, stale or repeated retirement must never duplicate a free slot.
         let register =
             || bindless.register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal);
-        let first = register();
+        let first = register()?;
         bindless.retire_sampled_image(first, 2);
         bindless.retire_sampled_image(first, 1);
         bindless.retire_sampled_image(first + 1, 1);
@@ -368,21 +414,20 @@ fn vulkan_staging_secondary_transfer_and_pipelined_rhi_thread() -> Result<()> {
         assert_eq!(bindless.reclaim_completed(2), 1);
         bindless.retire_sampled_image(first, 2);
         assert_eq!(bindless.reclaim_completed(2), 0);
-        let (reused, next) = (register(), register());
+        let (reused, next) = (register()?, register()?);
         assert_eq!(reused, first);
         assert_ne!(reused, next);
         bindless.retire_sampled_image(reused, 3);
         bindless.retire_sampled_image(next, 3);
         assert_eq!(bindless.reclaim_completed(3), 2);
+        exercise_bindless_pressure(&bindless, &img)?;
     }
 
     // Phase 3: Pipelined async frames in flight interleaved with immediate submits.
     {
         let deletions = Arc::new(DeferredDeletionQueue::default());
         let rhi = RhiThread::spawn(Arc::clone(&device), bindless, deletions, None)?;
-        let mut last_tl = device
-            .graphics_timeline_value
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut last_tl = device.reserved_graphics_timeline();
         rhi.gpu_profiler.set_interval(2);
         for f in 1..=10u64 {
             let pkt = RhiFramePacket {

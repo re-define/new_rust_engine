@@ -75,7 +75,7 @@ pub(crate) struct RvtTickInput<'a> {
     pub surface_edits: u32,
     pub svt_tiles_uploaded: u32,
     pub staging: &'a mut StagingRingBuffer,
-    /// The same graphics timeline as completed_tl, including after scene switches.
+    /// Next submission on the same graphics timeline as completed_tl, including after scene switches.
     pub cur_tl: u64,
     pub completed_tl: u64,
     pub rvt_stamps_buf: &'a mut GpuBuffer,
@@ -264,9 +264,12 @@ impl RvtGpuRuntime {
     /// and populate `rvt_stamps_buf` + `rvt_table_buf` for the current frame slot.
     pub(crate) fn tick_and_upload(&mut self, mut input: RvtTickInput<'_>) -> Result<()> {
         self.pending_bakes.clear();
+        // World tick runs before the RHI reserves the next submission. A failed
+        // tick must never rely on that submission to make room for its retry.
+        let last_submitted = input.cur_tl.saturating_sub(1);
 
         if input.packet.volumes.is_empty() {
-            self.retire_all(input.bindless, input.deletions, input.cur_tl);
+            self.retire_all(input.bindless, input.deletions, last_submitted);
             let empty = GpuRvtVolumeTable::default();
             input
                 .rvt_table_buf
@@ -274,21 +277,26 @@ impl RvtGpuRuntime {
             return Ok(());
         }
 
-        self.reconcile_volumes(
-            input.device,
-            input.bindless,
-            input.deletions,
-            input.packet,
-            input.surface_edits,
-            input.cur_tl,
-        )?;
-
         let stamp_count = input.packet.stamps.len().min(MAX_STAMPS as usize);
         if stamp_count > 0 {
             input
                 .rvt_stamps_buf
                 .write_mapped(0, bytemuck::cast_slice(&input.packet.stamps[..stamp_count]))?;
         }
+
+        let scratch_tl = if self.scratch.is_some() {
+            last_submitted
+        } else {
+            0
+        };
+        let volumes_tl = self.reconcile_volumes(
+            input.device,
+            input.bindless,
+            input.deletions,
+            input.packet,
+            input.surface_edits,
+            last_submitted,
+        )?;
 
         self.ingest_feedback_and_invalidations(
             input.packet,
@@ -309,27 +317,39 @@ impl RvtGpuRuntime {
                 // No submission will consume this partial batch. The CPU page table
                 // has already reassigned slots, so restart at pinned roots on retry.
                 input.copies.truncate(prior_copies);
-                self.pending_bakes.clear();
-                self.retire_all(input.bindless, input.deletions, input.cur_tl);
+                self.retire_set(input.bindless, input.deletions, volumes_tl, scratch_tl);
+                input.deletions.collect(0);
             })
     }
 
-    fn retire_all(
+    pub(crate) fn retire_all(
         &mut self,
         bindless: &BindlessHeap,
         deletions: &DeferredDeletionQueue,
         retire_tl: u64,
     ) {
+        self.retire_set(bindless, deletions, retire_tl, retire_tl);
+    }
+
+    fn retire_set(
+        &mut self,
+        bindless: &BindlessHeap,
+        deletions: &DeferredDeletionQueue,
+        volumes_tl: u64,
+        scratch_tl: u64,
+    ) {
+        self.pending_bakes.clear();
         for old in self.volumes.drain(..) {
-            old.retire_slots(bindless, retire_tl);
-            deletions.push(retire_tl, old);
+            old.retire_slots(bindless, volumes_tl);
+            deletions.push(volumes_tl, old);
         }
         if let Some(old_scratch) = self.scratch.take() {
-            old_scratch.retire_slots(bindless, retire_tl);
-            deletions.push(retire_tl, old_scratch);
+            old_scratch.retire_slots(bindless, scratch_tl);
+            deletions.push(scratch_tl, old_scratch);
         }
     }
 
+    /// Return the last possible submission using the resulting volume set.
     fn reconcile_volumes(
         &mut self,
         device: &Arc<VulkanDevice>,
@@ -337,8 +357,8 @@ impl RvtGpuRuntime {
         deletions: &DeferredDeletionQueue,
         packet: &RvtFramePacket,
         surface_edits: u32,
-        cur_tl: u64,
-    ) -> Result<()> {
+        last_submitted: u64,
+    ) -> Result<u64> {
         if self.volumes.len() == packet.volumes.len()
             && self
                 .volumes
@@ -346,7 +366,7 @@ impl RvtGpuRuntime {
                 .zip(&packet.volumes)
                 .all(|(cur, desc)| cur.desc == *desc)
         {
-            return Ok(());
+            return Ok(last_submitted);
         }
 
         // Validate the entire packet before touching the currently resident set.
@@ -362,28 +382,26 @@ impl RvtGpuRuntime {
                 "RVT volume {idx} physical_tiles_per_row={side} exceeds packed coordinates"
             );
         }
-        if self.scratch.is_none() {
-            self.scratch = Some(RvtScratchTargets::new(device, bindless)?);
-        }
-
+        let mut scratch = self
+            .scratch
+            .is_none()
+            .then(|| RvtScratchTargets::new(device))
+            .transpose()?;
         let mut next: Vec<RvtGpuVolume> = Vec::with_capacity(packet.volumes.len());
         for (idx, desc) in packet.volumes.iter().enumerate() {
-            let mut vol = RvtGpuVolume::new(idx as u16, desc.clone(), device, bindless)
-                .inspect_err(|_| {
-                    // These descriptors have never been submitted.
-                    for partial in next.drain(..) {
-                        partial.retire_slots(bindless, 0);
-                        deletions.push(0, partial);
-                    }
-                })?;
+            let mut vol = RvtGpuVolume::new(idx as u16, desc.clone(), device)?;
             vol.last_surface_edits = surface_edits;
             next.push(vol);
         }
-        for old in std::mem::replace(&mut self.volumes, next) {
-            old.retire_slots(bindless, cur_tl);
-            deletions.push(cur_tl, old);
+        resources::register_images(bindless, scratch.as_mut(), &mut next)?;
+        if scratch.is_some() {
+            self.scratch = scratch;
         }
-        Ok(())
+        for old in std::mem::replace(&mut self.volumes, next) {
+            old.retire_slots(bindless, last_submitted);
+            deletions.push(last_submitted, old);
+        }
+        Ok(0)
     }
 
     fn ingest_feedback_and_invalidations(

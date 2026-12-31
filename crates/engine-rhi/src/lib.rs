@@ -21,7 +21,7 @@ pub use commands::{
     RhiFramePacket, RhiQueueKind, RhiSubmitBatch, StagingCopyCmd, StagingImageCopyCmd,
     StagingImageRegion,
 };
-pub use device::{RhiBuffer, RhiBufferDesc, RhiDevice, RhiImage, RhiImageDesc};
+pub use device::{RhiBuffer, RhiBufferDesc, RhiDevice, RhiImage, RhiImageBinding, RhiImageDesc};
 pub use encoder::{
     DeviceCapabilities, ExtensionRequest, ImmediateEncoder, NativeDeviceHandle, NativeDeviceProbe,
     RayTracingBackend, RayTracingCapabilities, RayTracingTier, RenderEncoder,

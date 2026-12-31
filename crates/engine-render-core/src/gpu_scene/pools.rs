@@ -101,7 +101,7 @@ impl GpuSceneCache {
                 m.touched = m.touched.max(t);
             }
         }
-        let retire = self.retire_value();
+        let retire = self.shared.device.reserved_graphics_timeline();
         let epoch = self.world.frame_stamp;
         let all = self.world.asset_changes.all_meshes;
         let changed = &self.world.asset_changes.meshes;

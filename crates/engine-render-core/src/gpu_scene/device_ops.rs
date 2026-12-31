@@ -98,15 +98,12 @@ impl GpuSceneCache {
             .map(crate::RenderImage::from_rhi)
     }
 
-    pub fn register_sampled_image(&self, image: &crate::RenderImage, layout: ImageLayout) -> u32 {
-        self.shared.rhi.register_sampled_image(image.view(), layout)
+    /// Publish an entire set of feature descriptors together.
+    pub fn register_images(&self, bindings: &mut [engine_rhi::RhiImageBinding]) -> Result<()> {
+        self.shared.rhi.register_images(bindings)
     }
 
-    pub fn register_storage_image(&self, image: &crate::RenderImage) -> u32 {
-        self.shared.rhi.register_storage_image(image.view())
-    }
-
-    /// Submit one-shot synchronous initialization barriers/fills via backend-agnostic `RhiDevice`.
+    /// Submit one-shot synchronous initialization barriers and fills through the RHI.
     pub fn immediate_submit(
         &self,
         f: impl FnOnce(&dyn engine_rhi::ImmediateEncoder),

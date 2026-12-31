@@ -182,7 +182,7 @@ impl GpuSceneCache {
         }
         if !self.world.instances.patches.is_empty() {
             let bytes = bytemuck::cast_slice(&self.world.instances.patches);
-            let retire_tl = self.retire_value();
+            let retire_tl = self.shared.device.reserved_graphics_timeline();
             self.slots.frame_bufs[slot].ensure_dirty_patches_capacity(
                 &self.shared.device,
                 &self.shared.deletions,

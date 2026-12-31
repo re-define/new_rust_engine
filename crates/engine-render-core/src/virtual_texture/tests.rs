@@ -3,6 +3,7 @@ use super::pool::PoolKind;
 use super::*;
 use crate::paging::PageBudgets;
 use engine_assets::{AssetRegistry, SvtMipDesc, TextureAsset};
+use engine_rhi::RhiImageBinding;
 use engine_rhi_vulkan::StagingRingBuffer;
 
 #[test]
@@ -40,8 +41,12 @@ fn disk_and_runtime_tiles_keep_root_fallback_and_discard_stale_generations() -> 
     let mut staging = StagingRingBuffer::new(device.clone(), 4 << 20)?;
 
     verify_disk_svt_and_stale_generation(&device, &heap, &mut staging)?;
+    // Disk fixture leaves a pending direct image in addition to the three
+    // atlases and three placeholders. Tiled entries share their atlas slot.
+    assert_eq!(heap.reclaim_completed(0), 7);
     staging.reclaim(u64::MAX);
     verify_runtime_svt_and_in_place_refresh(device.clone(), heap.clone(), &mut staging)?;
+    assert_eq!(heap.reclaim_completed(0), 6);
     staging.reclaim(u64::MAX);
     verify_rvt_volume_replacement(&device, &heap, &mut staging)
 }
@@ -104,8 +109,46 @@ fn verify_rvt_volume_replacement(
         })?;
         Ok(copies)
     };
+    let target = GpuImage::new_2d(
+        device.clone(),
+        engine_rhi::RhiImageDesc {
+            name: "RvtStoragePressure",
+            width: 1,
+            height: 1,
+            format: Format::R8G8B8A8Unorm,
+            usage: engine_rhi::ImageUsage::STORAGE,
+            aspect: engine_rhi::ImageAspect::COLOR,
+            mip_levels: 1,
+            memory_class: MemoryClass::Target as u8,
+        },
+    )?;
+    let mut pressure =
+        vec![RhiImageBinding::storage(target.view); BindlessHeap::MAX_STORAGE_IMAGES as usize];
+    bindless.register_images(&mut pressure)?;
+    let release = |slots: &[RhiImageBinding]| {
+        for binding in slots {
+            bindless.retire_storage_image(binding.storage_slot, 0);
+        }
+        assert_eq!(bindless.reclaim_completed(0), slots.len());
+    };
+    let full = tick(&mut gpu, &mut table, &[2], 99, staging).unwrap_err();
+    assert!(full.to_string().contains("registering RVT"), "{full:#}");
+    assert_eq!(gpu.volume_count(), 0);
+    assert!(gpu.scratch().is_none());
+    assert_eq!(deletions.stats().pending, 0);
+    // Each default volume requires three pairs. Leave space for one replacement, not two.
+    release(&pressure[..3]);
     tick(&mut gpu, &mut table, &[2], 100, staging)?;
     assert_eq!(gpu.pending_bakes().len(), 1);
+    let scratch = gpu.scratch().unwrap().color_sampled_slot;
+    release(&pressure[3..6]);
+    let full = tick(&mut gpu, &mut table, &[3, 2], 101, staging).unwrap_err();
+    assert!(full.to_string().contains("registering RVT"), "{full:#}");
+    assert_eq!(gpu.volume_count(), 1);
+    assert_eq!(gpu.scratch().unwrap().color_sampled_slot, scratch);
+    assert_eq!(gpu.aggregate_stats().physical_capacity, 4);
+    assert_eq!(deletions.stats().pending, 0);
+    release(&pressure[6..]);
     let invalid = tick(&mut gpu, &mut table, &[3, u32::MAX], 101, staging).unwrap_err();
     assert!(
         invalid.to_string().contains("physical_tiles_per_row"),
@@ -135,16 +178,23 @@ fn verify_rvt_volume_replacement(
             .iter()
             .all(|cmd| cmd.src_buffer != tight.buffer.handle)
     );
-    let pending = deletions.stats().pending;
-    deletions.collect(102);
-    assert_eq!(deletions.stats().pending, pending);
-    deletions.collect(103);
+    // The old atlas was last used by 102. Only the three spill buffers
+    // used by the replacement's transfer remain live through 103.
+    assert_eq!(deletions.collect(101), 0);
+    assert_eq!(bindless.reclaim_completed(101), 0);
+    assert_eq!(bindless.reclaim_completed(102), 6);
+    assert_eq!(deletions.collect(102), 1);
+    assert_eq!(deletions.collect(103), copies.len());
     assert_eq!(deletions.stats().pending, 0);
     assert_eq!(gpu.aggregate_stats().physical_capacity, 13);
     assert_eq!(gpu.pending_bakes().len(), 2);
     tick(&mut gpu, &mut table, &[], 104, staging)?;
     assert_eq!(gpu.volume_count(), 0);
     assert!(gpu.scratch().is_none());
+    assert_eq!(bindless.reclaim_completed(102), 0);
+    assert_eq!(deletions.collect(102), 0);
+    assert_eq!(bindless.reclaim_completed(103), 15);
+    assert_eq!(deletions.collect(103), 3);
     // The mapped volume table is written last. Force it to fail after
     // the page mapping and finalize list have both been staged.
     let mut short = new_buffer("RvtShort", 4)?;
@@ -155,13 +205,32 @@ fn verify_rvt_volume_replacement(
     );
     assert_eq!(gpu.volume_count(), 0);
     assert!(!gpu.has_pending_bakes());
-    let retry = tick(&mut gpu, &mut table, &[2], 106, staging)?;
+    assert_eq!(bindless.reclaim_completed(0), 9);
+    assert_eq!(deletions.stats().pending, 0);
+    let retry = tick(&mut gpu, &mut table, &[2], 105, staging)?;
     assert_eq!(retry.len(), 2);
     assert_eq!(gpu.pending_bakes().len(), 1);
-    tick(&mut gpu, &mut table, &[], 107, staging)?;
-    deletions.collect(107);
+    // Failure after replacing a live volume. The two fresh volumes are
+    // unpublished, while the old volume and reused scratch were used by 105.
+    tick(&mut gpu, &mut short, &[3, 2], 106, staging).unwrap_err();
+    assert_eq!(bindless.reclaim_completed(0), 12);
+    assert_eq!(bindless.reclaim_completed(104), 0);
+    assert_eq!(deletions.collect(104), 0);
+    assert_eq!(bindless.reclaim_completed(105), 9);
+    assert_eq!(deletions.collect(105), 2);
+    // If the packet is unchanged, both resources belong to the earlier frame.
+    tick(&mut gpu, &mut table, &[2], 106, staging)?;
+    tick(&mut gpu, &mut short, &[2], 107, staging).unwrap_err();
+    assert_eq!(bindless.reclaim_completed(105), 0);
+    assert_eq!(deletions.collect(105), 0);
+    assert_eq!(bindless.reclaim_completed(106), 9);
+    assert_eq!(deletions.collect(106), 2);
+    tick(&mut gpu, &mut table, &[2], 107, staging)?;
+    gpu.retire_all(bindless, &deletions, 107);
+    assert_eq!(bindless.reclaim_completed(106), 0);
+    assert_eq!(bindless.reclaim_completed(107), 9);
+    assert_eq!(deletions.collect(107), 2);
     assert_eq!(deletions.stats().pending, 0);
-    assert!(bindless.reclaim_completed(107) > 0);
     Ok(())
 }
 
@@ -184,6 +253,12 @@ fn verify_disk_svt_and_stale_generation(
     assert!(vt.is_empty());
     assert_eq!(vt.len(), 0);
     let assets = AssetRegistry::new();
+    verify_direct_exhaustion(&mut vt, &assets)?;
+    crate::GpuSceneCache::verify_material_texture_retry(&mut vt, &assets)?;
+    assert_eq!(heap.reclaim_completed(3), 1);
+    assert_eq!(vt.deletions.collect(3), 1);
+    assert_eq!(heap.reclaim_completed(4), 2);
+    assert_eq!(vt.deletions.collect(4), 2);
     let usage = TextureUsage::LinearData;
     let source = |name: &str, v: u8| {
         assets
@@ -251,6 +326,50 @@ fn verify_disk_svt_and_stale_generation(
     assert_eq!(mip(&vt), 0);
     assert_eq!(vt.pools[pool].pinned.len(), 1);
     assert_eq!(vt.stats.tiles_resident, 4);
+    let direct = assets.insert_named(
+        "vt/drop-live",
+        TextureAsset::new("live", 1, 1, false, vec![128; 4]),
+    );
+    vt.resolve_or_upload(direct.id, &assets, usage)?;
+    Ok(())
+}
+
+fn verify_direct_exhaustion(vt: &mut VirtualTextureSystem, assets: &AssetRegistry) -> Result<()> {
+    use engine_rhi::ImageLayout;
+    let id = assets
+        .insert_named(
+            "vt/small",
+            TextureAsset::new("small", 1, 1, false, vec![255; 4]),
+        )
+        .id;
+    let usage = TextureUsage::LinearData;
+    let heap = vt.bindless.clone();
+    let binding = RhiImageBinding::sampled(
+        vt._placeholder_white.view,
+        ImageLayout::ShaderReadOnlyOptimal,
+    );
+    let mut pressure = vec![binding; BindlessHeap::MAX_SAMPLED_IMAGES as usize - 6];
+    heap.register_images(&mut pressure)?;
+    let err = vt.resolve_or_upload(id, assets, usage).unwrap_err();
+    assert!(
+        err.to_string().contains("direct texture 'small'"),
+        "{err:#}"
+    );
+    assert_eq!(
+        vt.entries.len() - vt.free_vt_ids.len(),
+        vt.len(),
+        "failed direct texture leaked a logical ID"
+    );
+    assert!(vt.is_empty() && vt.pending_direct.is_empty());
+    assert_eq!(vt.registration_serial, 0);
+    for entry in &pressure {
+        heap.retire_sampled_image(entry.sampled_slot, 0);
+    }
+    assert_eq!(heap.reclaim_completed(0), pressure.len());
+    assert_eq!(vt.resolve_or_upload(id, assets, usage)?, 0);
+    vt.unload_texture(id, usage, 0);
+    assert_eq!(heap.reclaim_completed(0), 1);
+    assert_eq!(vt.deletions.collect(0), 1);
     Ok(())
 }
 

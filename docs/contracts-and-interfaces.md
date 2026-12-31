@@ -85,6 +85,7 @@
 ### 3.1 窄编码器、后端无关设备抽象与帧提交包（`engine-rhi`）
 - `PushConstants::from_pod` 在编译期限制载荷至 128 B 栈内联零堆分配。批内每个声明的 Split 事件槽须设置一次并至少等待一次，提交前校验配对。
 - `engine-rhi` 定义 `RhiDevice`、`RhiBuffer`、`RhiImage` 与无头审计桩 `MockResourceAudit`；生产端由 `engine_rhi_vulkan::VulkanRhiDevice` 实现并托管于 `RenderDeviceShared::rhi`，供 `GpuSceneCache` 统一路由资源创建、Bindless 注册与即时提交。`engine-render-core` 的 `resources.rs`、`signals.rs`、`blackboard.rs`、`reconstruction.rs` 不导入 Vulkan 后端。
+- 绑定申请使用 [`RhiImageBinding`](../crates/engine-rhi/src/device.rs) 和 `register_images`。整批视图共享一次容量判断，失败不占用任何新槽。注册方只在成功后发布编号，撤销或热切换时按最后使用值退役。已预留和已完成的区别见 [RHI 后端](modules/engine-rhi-vulkan.md)。
 - 上层渲染模块经 `RenderEncoder`（光栅次级录制）与 `ImmediateEncoder`（计算/传输录制）发令；`DeviceCapabilities::r11g11b10_storage` 向上层声明 `B10G11R11_UFLOAT` 存储图像支持。
 - **Push Constant 编译期 ABI 校验（`assert_push_abi!`）**：`engine-shader-build` 在内存中反射每个 SPIR-V 的 `StorageClass::PushConstant` 字节跨度导出 `<SYM>_PUSH_BYTES`，`engine-render-core` 导出 `assert_push_abi!` 宏并在 `engine-render-core` 与全部 7 个核心 `render-*` 包中覆盖每一条 GPU 派发与光栅 Push 结构体。
 - `RhiFramePacket::prepare_submission()` 入队前校验因果不变量（前向批次等待、传递规约去重、外部内核回退合法性、32 槽 Split-Event 配对、帧尾 `AsyncCompute/Transfer` 汇合至最末 `Graphics` 批次）。`parallel_record_compute_batches` 折叠连续 Compute/Transfer 为 `ParallelSecondary` 前，逐 Pass 调用 `ResourceAuditFrame::audit_pass(queue, pass)`。

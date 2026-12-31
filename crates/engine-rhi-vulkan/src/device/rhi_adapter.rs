@@ -52,16 +52,8 @@ impl engine_rhi::RhiDevice for VulkanRhiDevice {
         )?))
     }
 
-    fn register_sampled_image(
-        &self,
-        view: engine_rhi::ImageViewHandle,
-        layout: engine_rhi::ImageLayout,
-    ) -> u32 {
-        self.bindless.register_sampled_image(view, layout)
-    }
-
-    fn register_storage_image(&self, view: engine_rhi::ImageViewHandle) -> u32 {
-        self.bindless.register_storage_image(view)
+    fn register_images(&self, bindings: &mut [engine_rhi::RhiImageBinding]) -> Result<()> {
+        self.bindless.register_images(bindings)
     }
 
     fn retire_sampled_image(&self, slot: u32, retire_timeline: u64) {

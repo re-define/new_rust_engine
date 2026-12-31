@@ -2,13 +2,13 @@
 
 use super::encoding::{GpuVtDescriptor, TILE_GRACE, next_bias, unpack_svt_tile_key};
 use crate::paging::PageLru;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engine_assets::{
     CompressedFormat, CompressedTexture, SVT_TILE_STRIDE, SvtMipDesc, SvtTiledData,
 };
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferImageCopy, BufferUsage, Extent3D, Format, ImageAspect,
-    ImageBarrierDesc, ImageHandle, ImageLayout, ImageUsage, StageFlags,
+    ImageBarrierDesc, ImageHandle, ImageLayout, ImageUsage, RhiImageBinding, StageFlags,
 };
 use engine_rhi_vulkan::{
     BindlessHeap, GpuBuffer, GpuImage, MemoryClass, MemoryLocation, StagingImageRegion,
@@ -52,7 +52,6 @@ pub(super) struct SvtPhysicalPool {
 impl SvtPhysicalPool {
     pub(super) fn new_uninitialized(
         device: &Arc<VulkanDevice>,
-        bindless: &BindlessHeap,
         name: &str,
         tiles_per_row: u32,
         vk_format: Format,
@@ -72,12 +71,10 @@ impl SvtPhysicalPool {
                 memory_class: MemoryClass::TexturePool as u8,
             },
         )?;
-        let atlas_slot =
-            bindless.register_sampled_image(atlas.view, ImageLayout::ShaderReadOnlyOptimal);
         let free_tiles: Vec<u32> = (0..capacity).rev().collect();
         Ok(Self {
             atlas,
-            atlas_slot,
+            atlas_slot: u32::MAX,
             tiles_per_row,
             capacity,
             free_tiles,
@@ -295,7 +292,7 @@ pub struct TileFeedback<'a> {
 pub(super) fn init_pools_and_placeholders(
     device: &Arc<VulkanDevice>,
     bindless: &BindlessHeap,
-    pools: [&SvtPhysicalPool; 3],
+    pools: &mut [SvtPhysicalPool; 3],
     vt_table: (engine_rhi::BufferHandle, u64),
     svt_pt: (engine_rhi::BufferHandle, u64),
     specs: [(&str, [u8; 4]); 3],
@@ -329,7 +326,7 @@ pub(super) fn init_pools_and_placeholders(
         enc.fill_buffer(vt_table.0, 0, vt_table.1, 0xFFFF_FFFF);
         enc.fill_buffer(svt_pt.0, 0, svt_pt.1, 0);
         let mut pre_barriers = Vec::with_capacity(6);
-        for p in pools {
+        for p in pools.iter() {
             pre_barriers.push(ImageBarrierDesc::full_range(
                 p.atlas.handle,
                 ImageAspect::COLOR,
@@ -397,9 +394,23 @@ pub(super) fn init_pools_and_placeholders(
             ..Default::default()
         });
     })?;
-    let mut it = imgs.into_iter().map(|img| {
-        let slot = bindless.register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal);
-        (img, slot)
-    });
+    let sampled =
+        |img: &GpuImage| RhiImageBinding::sampled(img.view, ImageLayout::ShaderReadOnlyOptimal);
+    let mut bindings = [
+        sampled(&pools[0].atlas),
+        sampled(&pools[1].atlas),
+        sampled(&pools[2].atlas),
+        sampled(&imgs[0]),
+        sampled(&imgs[1]),
+        sampled(&imgs[2]),
+    ];
+    bindless
+        .register_images(&mut bindings)
+        .context("registering SVT pools and placeholders")?;
+    let mut slots = bindings.into_iter().map(|b| b.sampled_slot);
+    for pool in pools {
+        pool.atlas_slot = slots.next().unwrap();
+    }
+    let mut it = imgs.into_iter().zip(slots);
     Ok([it.next().unwrap(), it.next().unwrap(), it.next().unwrap()])
 }

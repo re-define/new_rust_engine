@@ -24,7 +24,7 @@ impl RenderSystemGraph {
             image_copies,
             mut gpu,
             mut capture,
-            current,
+            last_submitted,
             lifetime_plan,
             viewport_start_idx,
         } = state;
@@ -43,10 +43,10 @@ impl RenderSystemGraph {
             lifetimes::transient_config_hash(lifetime_plan.topology_hash, frame.gpu_scene, config);
         frame
             .gpu_scene
-            .ensure_transient_targets(&lifetime_plan, current, cfg_hash)?;
+            .ensure_transient_targets(&lifetime_plan, last_submitted, cfg_hash)?;
         frame.gpu_scene.viewport.targets.gc_compute_buffers(
             snapshot.time.frame_id,
-            current,
+            last_submitted,
             &frame.gpu_scene.shared.deletions,
         );
         let trace = frame.workers.trace.frame(snapshot.time.frame_id);
@@ -171,13 +171,7 @@ impl RenderSystemGraph {
         effective.options.reconstruction =
             frame.gpu_scene.viewport.reconstruction.effective_request();
         let slot = frame.slot();
-        let current = frame
-            .gpu_scene
-            .shared
-            .device
-            .graphics_timeline_value
-            .load(std::sync::atomic::Ordering::Relaxed)
-            + 1;
+        let last_submitted = frame.gpu_scene.shared.device.reserved_graphics_timeline();
         let lifetime_plan = self.cached_lifetime_plan(&plan.order, effective.rdg.extend_lifetimes);
         let gpu = self.prepare_rdg_graph(
             frame.gpu_scene,
@@ -196,7 +190,7 @@ impl RenderSystemGraph {
             image_copies: Vec::new(),
             gpu,
             capture: None,
-            current,
+            last_submitted,
             lifetime_plan,
             viewport_start_idx,
         };

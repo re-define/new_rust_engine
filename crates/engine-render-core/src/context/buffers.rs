@@ -97,12 +97,7 @@ impl RenderContext<'_> {
                     )?;
                     let old = std::mem::replace(&mut entry.buffer, replacement);
                     entry.last_used_frame = frame_id;
-                    let retire_tl = self
-                        .gpu_scene
-                        .shared
-                        .device
-                        .graphics_timeline_value
-                        .load(std::sync::atomic::Ordering::Relaxed)
+                    let retire_tl = self.gpu_scene.shared.device.reserved_graphics_timeline()
                         + engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT as u64;
                     self.gpu_scene.shared.deletions.push(retire_tl, old);
                     (&entry.buffer, true)

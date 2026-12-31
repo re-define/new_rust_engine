@@ -172,26 +172,39 @@ impl GpuSceneCache {
             reconstruction,
             transient_plan,
         )?;
-        let vtex_dirs = dag_dirs.sibling("baked_vtex");
-        let vt = VirtualTextureSystem::new(
-            Arc::clone(&device),
-            Arc::clone(&bindless),
-            Arc::clone(&deletions),
-            vtex_dirs,
-            io,
-        )?;
-        let geom_streaming =
-            GeometryStreamingSystem::with_ray_backend(Arc::clone(&device), io, ray_backend)?;
+        // No frame can reference this viewport until the rest of the scene
+        // is ready. Return its descriptors even if a later allocation fails.
+        let prepare_world = || -> Result<_> {
+            let vtex_dirs = dag_dirs.sibling("baked_vtex");
+            let vt = VirtualTextureSystem::new(
+                Arc::clone(&device),
+                Arc::clone(&bindless),
+                Arc::clone(&deletions),
+                vtex_dirs,
+                io,
+            )?;
+            let geom_streaming =
+                GeometryStreamingSystem::with_ray_backend(Arc::clone(&device), io, ray_backend)?;
 
-        let world = GpuWorldScene::new(&device, vt, geom_streaming)?;
-        let tess_table = crate::GpuTessellationTable::upload(&device)?;
-        let frame_bufs = DynamicFrameBuffers::new_pair(&device)?;
+            let world = GpuWorldScene::new(&device, vt, geom_streaming)?;
+            let tess_table = crate::GpuTessellationTable::upload(&device)?;
+            let frame_bufs = DynamicFrameBuffers::new_pair(&device)?;
 
-        let tables = lighting_luts::StagedLuts::new(&device)?;
-        device.immediate_submit(|enc| {
-            tables.record(enc);
-        })?;
-        let lighting_luts = tables.publish(&bindless);
+            let tables = lighting_luts::StagedLuts::new(&device)?;
+            device.immediate_submit(|enc| {
+                tables.record(enc);
+            })?;
+            let lighting_luts = tables.publish(&bindless)?;
+            Ok((world, tess_table, frame_bufs, lighting_luts))
+        };
+        let (world, tess_table, frame_bufs, lighting_luts) = match prepare_world() {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                viewport.retire(&bindless, 0, &deletions);
+                deletions.collect(0);
+                return Err(error);
+            }
+        };
 
         let rhi: Arc<dyn engine_rhi::RhiDevice> = Arc::new(
             engine_rhi_vulkan::VulkanRhiDevice::new(Arc::clone(&device), Arc::clone(&bindless)),
@@ -213,5 +226,21 @@ impl GpuSceneCache {
             slots: InFlightSlotPool::new(frame_bufs),
             viewport,
         })
+    }
+}
+
+impl Drop for GpuSceneCache {
+    fn drop(&mut self) {
+        // The worker has joined the RHI (or never submitted). Images can
+        // drop with the scene, but the host may retain its descriptor heap.
+        let shared = &self.shared;
+        let last = shared.device.reserved_graphics_timeline();
+        let heap = &shared.bindless;
+        let deletions = &shared.deletions;
+        self.viewport.features.retire_all(deletions, last);
+        shared.features.retire_all(deletions, last);
+        self.viewport.targets.retire_slots(heap, deletions, last);
+        shared.lighting_luts.retire_slots(heap, last);
+        self.world.rvt.retire_all(heap, deletions, last);
     }
 }

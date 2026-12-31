@@ -18,7 +18,9 @@ impl GpuSceneCache {
         *count -= 1;
         if *count == 0 {
             let (old, _) = self.world.programs.resident.remove(&program).unwrap();
-            self.shared.deletions.push(self.retire_value(), old);
+            self.shared
+                .deletions
+                .push(self.shared.device.reserved_graphics_timeline(), old);
         }
     }
     pub(super) fn bind_program(

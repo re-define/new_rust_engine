@@ -21,6 +21,7 @@
 1. **64 位类型安全句柄与状态掩码（`src/handles.rs`、`src/types.rs`）**　以 7 类 `#[repr(transparent)] u64` 句柄隐藏底层图形 API 指针，提供 24 种像素 `Format`、对齐 Sync2 语义的 64 位 `StageFlags` / `AccessFlags` 及 128 B 栈内联 `PushConstants`。
 2. **纯数据帧提交中间表示（`src/commands.rs`）**　将整帧多队列批次、13 类 `CompiledPassSubmit` 原语、跨批次信号量等待边与批内 32 槽 Split-Barrier 事件编码为可静态校验的数据结构，并在 `RhiFramePacket::prepare_submission` 中闭合因果不变量。
 3. **设备资源、管线与命令编码契约（`src/device.rs`、`src/encoder.rs`、`src/pipeline.rs`、`src/surface.rs`）**　以 `RhiDevice` / `RhiBuffer` / `RhiImage` 抽象缓冲与 2D 图像创建、主机映射写入、Bindless 槽注册/延迟退役与即时提交；以 `RenderEncoder` / `ImmediateEncoder` 抽象 Vertex / Task+Mesh 光栅绘制、单渲染通道内动态视口/裁剪切换（`set_viewport_scissor`）及设备能力探测（含 `DeviceCapabilities::r11g11b10_storage` 与四级光追能力）；以 `RhiPipelineBuilder`、`GraphicsPipelineDesc`（默认 Reverse-Z `GreaterOrEqual`、`ColorWriteMask::RGB` 与 alpha/additive/premultiplied 混合预设）和 `SwapchainConfig`（`PresentMode::FifoLatestReady`、`PresentPacing`、`AcquireStatus::DeviceLost`、SDR/HDR10）统一描述管线与呈现。
+   - [`RhiDevice::register_images`](../../crates/engine-rhi/src/device.rs) 接收可变的 `RhiImageBinding` 切片。`sampled` 指定采样布局，`storage` 请求存储槽，`paired` 同时申请两种槽。输入须为未注册的有效视图。成功后将槽号写回原项，未申请的一侧仍为 `u32::MAX`。任何一项无效或可用容量不足时整批报错，调用方可以安全释放本批未发布的图像和视图。
 4. **无头资源审计桩（`src/mock.rs`）**　无需显卡驱动或 Vulkan Loader 即可在纯 CPU 单元测试中验证 RDG 编译产物的资源导入、别名区间与读写声明。
 
 ### 布局

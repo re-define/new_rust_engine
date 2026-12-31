@@ -19,6 +19,19 @@ pub struct LightingLuts {
     pub blue_noise: u32,
 }
 
+impl LightingLuts {
+    pub(super) fn retire_slots(&self, heap: &BindlessHeap, after: u64) {
+        for slot in [
+            self.brdf,
+            self.ltc_matrix,
+            self.ltc_amplitude,
+            self.blue_noise,
+        ] {
+            heap.retire_sampled_image(slot, after);
+        }
+    }
+}
+
 /// The scene owns submission. Hold both the staging allocation and images
 /// until the copy completes, then publish the immutable descriptors.
 pub(super) struct StagedLuts {
@@ -149,18 +162,20 @@ impl StagedLuts {
         enc.pipeline_barrier(&to_ro);
     }
 
-    pub(super) fn publish(self, bindless: &BindlessHeap) -> LightingLuts {
+    pub(super) fn publish(self, bindless: &BindlessHeap) -> Result<LightingLuts> {
         let images = self.images;
         let ro = ImageLayout::ShaderReadOnlyOptimal;
-        let [brdf, ltc_matrix, ltc_amplitude, blue_noise] = images
+        let mut bindings = images
             .each_ref()
-            .map(|entry| bindless.register_sampled_image(entry.0.view, ro));
-        LightingLuts {
+            .map(|entry| engine_rhi::RhiImageBinding::sampled(entry.0.view, ro));
+        bindless.register_images(&mut bindings)?;
+        let [brdf, ltc_matrix, ltc_amplitude, blue_noise] = bindings.map(|b| b.sampled_slot);
+        Ok(LightingLuts {
             _images: images.map(|entry| entry.0),
             brdf,
             ltc_matrix,
             ltc_amplitude,
             blue_noise,
-        }
+        })
     }
 }

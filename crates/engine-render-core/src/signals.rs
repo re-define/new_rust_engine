@@ -323,19 +323,37 @@ impl SkyState {
                 })?;
 
                 let ro = ImageLayout::ShaderReadOnlyOptimal;
+                let mut bindings = [
+                    &transmittance,
+                    &multiscatter,
+                    &cloud_field,
+                    &view,
+                    &aerial,
+                    &prefilter,
+                ]
+                .map(|image| engine_rhi::RhiImageBinding::paired(image.view(), ro));
+                scene.register_images(&mut bindings)?;
+                let [
+                    transmittance_slots,
+                    multiscatter_slots,
+                    cloud_field_slots,
+                    view_slots,
+                    aerial_slots,
+                    prefilter_slots,
+                ] = bindings;
                 Ok(Self {
-                    transmittance_s: scene.register_sampled_image(&transmittance, ro),
-                    transmittance_u: scene.register_storage_image(&transmittance),
-                    multiscatter_s: scene.register_sampled_image(&multiscatter, ro),
-                    multiscatter_u: scene.register_storage_image(&multiscatter),
-                    cloud_field_s: scene.register_sampled_image(&cloud_field, ro),
-                    cloud_field_u: scene.register_storage_image(&cloud_field),
-                    view_s: scene.register_sampled_image(&view, ro),
-                    view_u: scene.register_storage_image(&view),
-                    aerial_s: scene.register_sampled_image(&aerial, ro),
-                    aerial_u: scene.register_storage_image(&aerial),
-                    prefilter_s: scene.register_sampled_image(&prefilter, ro),
-                    prefilter_u: scene.register_storage_image(&prefilter),
+                    transmittance_s: transmittance_slots.sampled_slot,
+                    transmittance_u: transmittance_slots.storage_slot,
+                    multiscatter_s: multiscatter_slots.sampled_slot,
+                    multiscatter_u: multiscatter_slots.storage_slot,
+                    cloud_field_s: cloud_field_slots.sampled_slot,
+                    cloud_field_u: cloud_field_slots.storage_slot,
+                    view_s: view_slots.sampled_slot,
+                    view_u: view_slots.storage_slot,
+                    aerial_s: aerial_slots.sampled_slot,
+                    aerial_u: aerial_slots.storage_slot,
+                    prefilter_s: prefilter_slots.sampled_slot,
+                    prefilter_u: prefilter_slots.storage_slot,
                     transmittance,
                     multiscatter,
                     cloud_field,

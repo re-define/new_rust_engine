@@ -45,6 +45,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 /// Render-thread owner of descriptors, physical leases and upload publication.
+/// The scene owner drains submitted GPU work before dropping its images and tables.
 pub struct VirtualTextureSystem {
     device: Arc<VulkanDevice>,
     bindless: Arc<BindlessHeap>,
@@ -77,6 +78,30 @@ pub struct VirtualTextureSystem {
     // Snapshot this serial on submission. GPU feedback can arrive after a descriptor ID
     // has been reused, even if several reloads occurred before its slot retired.
     pub(crate) registration_serial: u64,
+}
+
+impl Drop for VirtualTextureSystem {
+    fn drop(&mut self) {
+        // The heap can outlive this scene, including when scene construction fails.
+        // Unloaded entries have already relinquished their slots. A pending direct
+        // image still owns its target even while its descriptor names a placeholder.
+        let last = self.device.reserved_graphics_timeline();
+        for entry in self.entries.iter().flatten() {
+            if let pool::VtBacking::Direct { target_slot, .. } = &entry.backing {
+                self.bindless.retire_sampled_image(*target_slot, last);
+            }
+        }
+        for pool in &self.pools {
+            self.bindless.retire_sampled_image(pool.atlas_slot, last);
+        }
+        for slot in [
+            self.placeholder_white_slot,
+            self.placeholder_normal_slot,
+            self.placeholder_orm_slot,
+        ] {
+            self.bindless.retire_sampled_image(slot, last);
+        }
+    }
 }
 
 impl VirtualTextureSystem {
@@ -115,16 +140,17 @@ impl VirtualTextureSystem {
         let pool = |name, format| {
             SvtPhysicalPool::new_uninitialized(
                 &device,
-                &bindless,
                 name,
                 28,
                 if bc { format } else { Format::R8G8B8A8Unorm },
             )
         };
-        let pool_color = pool("SvtPool_ColorSrgb", Format::Bc7SrgbBlock)?;
-        let pool_normal = pool("SvtPool_NormalBc5", Format::Bc5UnormBlock)?;
-        let pool_linear = pool("SvtPool_LinearUnorm", Format::Bc7UnormBlock)?;
-        let total_cap = pool_color.capacity + pool_normal.capacity + pool_linear.capacity;
+        let mut pools = [
+            pool("SvtPool_ColorSrgb", Format::Bc7SrgbBlock)?,
+            pool("SvtPool_NormalBc5", Format::Bc5UnormBlock)?,
+            pool("SvtPool_LinearUnorm", Format::Bc7UnormBlock)?,
+        ];
+        let total_cap = pools.iter().map(|p| p.capacity).sum();
 
         let [
             (placeholder_white, placeholder_white_slot),
@@ -133,7 +159,7 @@ impl VirtualTextureSystem {
         ] = init_pools_and_placeholders(
             &device,
             &bindless,
-            [&pool_color, &pool_normal, &pool_linear],
+            &mut pools,
             (vt_table_buf.handle, table_bytes),
             (svt_page_table_buf.handle, pt_bytes),
             [
@@ -155,7 +181,7 @@ impl VirtualTextureSystem {
             priority_svt_tiles: VecDeque::new(),
             vtex_dirs,
             reads: TileReads::new(io),
-            pools: [pool_color, pool_normal, pool_linear],
+            pools,
             _placeholder_white: placeholder_white,
             _placeholder_normal: placeholder_normal,
             _placeholder_orm: placeholder_orm,

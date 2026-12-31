@@ -49,14 +49,16 @@
 全引擎 Graphics 与 Compute 管线共享同一 `VkPipelineLayout`：
 - **Push Constants**　`128 Bytes`（`stageFlags = ALL`）。
 - **Set 0（`PARTIALLY_BOUND | UPDATE_AFTER_BIND | UPDATE_UNUSED_WHILE_PENDING`）**
-  - `Binding 0`：`SAMPLED_IMAGE[4096]`（`SHADER_READ_ONLY_OPTIMAL`）；
+  - `Binding 0`：`SAMPLED_IMAGE[4096]`，布局按采样用途选择，可用通用、着色器只读或深度只读布局。
   - `Binding 1`：`STORAGE_IMAGE[1024]`（`GENERAL`）；
   - `Binding 2`：`SAMPLER[64]`（预绑 4 个全局采样器：`0 = Linear+Repeat+8xAniso`、`1 = Nearest+Clamp`、`2 = Linear+Clamp+8xAniso` [SVT 带边框图集]、`3 = Linear+Clamp`）。
 - **共享模式与硬件 DCC 保护**　所有 `GpuBuffer` 启用 `SHADER_DEVICE_ADDRESS` 与跨唯一队列族 `CONCURRENT`。非深度图像启用 `CONCURRENT`，**Depth/Stencil 图像始终保持 `EXCLUSIVE`** 以保留硬件 Hi-Z / Delta Depth Compression。
 
 [瞬态堆](../../crates/engine-rhi-vulkan/src/resources/images.rs)使用独立的非零编号标识物理分配，图像和缓冲缓存都用它区分同偏移的不同堆。设备审计的编号只用于资源账本，关闭审计不影响缓存键。
 
-[描述符槽](../../crates/engine-rhi-vulkan/src/resources/bindless.rs)按绑定分别管理。分配、退役和回收共享同一把状态锁。只有活跃槽可进入待回收队列，完成值到达后才按原顺序进入空闲表。关闭资源审计时也拒绝未分配、已退役或空闲槽的重复归还。槽号是传给着色器的裸 `u32`，复用后无法凭编号分辨新旧所有者。调用方须在退役时清除旧引用，禁止迟到的通知再次归还同一编号。
+[描述符槽](../../crates/engine-rhi-vulkan/src/resources/bindless.rs)按绑定分别管理。批量登记按采样、存储的固定顺序锁住所需的表，先校验布局和双方可用数量，再一起预留。释放状态锁后才更新设备描述符。容量不足时读取实际完成值、回收并重试一次，仍不足则带需求量和余量返回错误。只有活跃槽可进入待回收队列，完成值到达后才按原顺序进入空闲表。关闭资源审计时也拒绝未分配、已退役或空闲槽的重复归还。槽号是传给着色器的裸 `u32`，复用后无法凭编号分辨新旧所有者。调用方须在退役时清除旧引用，禁止迟到的通知再次归还同一编号。
+
+[时间线](../../crates/engine-rhi-vulkan/src/device/mod.rs)的写入归 RHI。`reserved_graphics_timeline()` 返回已预留的最后一帧，可用来安排旧资源的退役。`completed_graphics_timeline()` 读取 GPU 实际进度，决定何时允许复用。录制中的预测值只用于当前提交的资源。满槽时不阻塞等待尚未入队的帧。
 
 #### 瞬态堆重用与绑定检查
 

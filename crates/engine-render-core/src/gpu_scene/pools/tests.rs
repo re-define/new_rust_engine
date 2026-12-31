@@ -200,6 +200,74 @@ fn verify_resize_preserves_last_good_viewport(
     assert!(!view.reset_reconstruction);
     assert_eq!(deferred.stats().pending, 0);
 
+    // Leave only one storage slot for a whole replacement, and check that
+    // neither an early persistent write nor a transient mip escaped the failure.
+    let occupied = 4 + view
+        .targets
+        .transient
+        .items
+        .iter()
+        .map(|item| item.mip_storage_slots.len().max(1))
+        .sum::<usize>();
+    // A complete second viewport fits, its SVT bindings do not. On failed
+    // scene startup the host still owns this descriptor heap and can reuse it.
+    let mut blocked = vec![
+        engine_rhi::RhiImageBinding::sampled(
+            view.targets.gbuf_normal.view,
+            engine_rhi::ImageLayout::ShaderReadOnlyOptimal,
+        );
+        BindlessHeap::MAX_SAMPLED_IMAGES as usize - 2 * occupied
+    ];
+    heap.register_images(&mut blocked)?;
+    let io = engine_jobs::io::IoPool::new(1, Default::default())?;
+    let deletions = Arc::new(DeferredDeletionQueue::default());
+    let failure = GpuSceneCache::new(crate::gpu_scene::GpuSceneInit {
+        device: device.clone(),
+        bindless: heap.clone(),
+        deletions: deletions.clone(),
+        reconstruction: crate::reconstruction::Reconstruction::native(initial),
+        dag_dirs: Default::default(),
+        io: &io,
+        transient_plan: None,
+        ray_backend: Default::default(),
+    })
+    .err()
+    .expect("no room for the additional SVT bindings");
+    assert!(
+        format!("{failure:#}").contains("registering SVT pools"),
+        "{failure:#}"
+    );
+    deletions.collect(0);
+    assert_eq!(heap.reclaim_completed(0), 2 * occupied);
+    for binding in &blocked {
+        heap.retire_sampled_image(binding.sampled_slot, 0);
+    }
+    assert_eq!(heap.reclaim_completed(0), blocked.len());
+
+    let mut pressure = vec![
+        engine_rhi::RhiImageBinding::storage(view.targets.gbuf_normal.view);
+        BindlessHeap::MAX_STORAGE_IMAGES as usize - occupied - 1
+    ];
+    heap.register_images(&mut pressure)?;
+    for _ in 0..2 {
+        let err = view
+            .resize_native(device, &heap, deferred, [96, 48], None, 11)
+            .unwrap_err();
+        assert!(err.to_string().contains("bindless capacity"), "{err:#}");
+        assert_eq!(view.targets.gbuf_normal.handle, old);
+        assert_eq!(view.reconstruction.output, initial);
+        assert!(!view.reset_reconstruction);
+        assert_eq!(deferred.stats().pending, 0);
+    }
+    let mut last = [engine_rhi::RhiImageBinding::storage(
+        view.targets.gbuf_normal.view,
+    )];
+    heap.register_images(&mut last)?;
+    for binding in pressure.iter().chain(&last) {
+        heap.retire_storage_image(binding.storage_slot, 0);
+    }
+    assert_eq!(heap.reclaim_completed(0), pressure.len() + 1);
+
     assert!(view.resize_native(device, &heap, deferred, [96, 48], None, 11)?);
     assert_eq!(view.reconstruction.output, [96, 48]);
     assert_ne!(view.targets.gbuf_normal.handle, old);

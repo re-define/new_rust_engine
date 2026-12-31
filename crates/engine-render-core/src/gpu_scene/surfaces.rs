@@ -30,6 +30,8 @@ pub(crate) struct SurfacePool {
     slot_touched: Vec<u64>,
     slot_textures: Vec<[TextureKey; 8]>,
     references: HashMap<TextureKey, usize>,
+    // Asset changes are consumed once. Keep unfinished uploads until a successful retry or eviction.
+    pending_reloads: BTreeMap<u32, MaterialKey>,
     free: Vec<u32>,
     pub(super) epoch: u64,
     revision: u32,
@@ -173,7 +175,20 @@ impl SurfacePool {
         self.rebind(key, EMPTY, release);
         let old = self.entries.remove(&key).unwrap();
         debug_assert_eq!(old.assemblies, 0);
+        self.pending_reloads.remove(&old.slot);
         self.free.push(old.slot);
+    }
+    fn resolve_textures(
+        &mut self,
+        key: MaterialKey,
+        ids: [TextureKey; 8],
+        vt: &mut VirtualTextureSystem,
+        assets: &AssetRegistry,
+        retire: u64,
+    ) -> Result<[u32; 8]> {
+        let textures = vt.resolve_bindings(ids, assets)?;
+        self.rebind(key, ids, |(id, usage)| vt.release_asset(id, usage, retire));
+        Ok(textures)
     }
     #[inline]
     pub(super) fn textures_for_slot(&self, slot: u32) -> Option<&[TextureKey; 8]> {
@@ -198,12 +213,6 @@ impl SurfacePool {
     }
 }
 impl GpuSceneCache {
-    pub(super) fn retire_value(&self) -> u64 {
-        self.shared
-            .device
-            .graphics_timeline_value
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
     pub fn pooled_material_count(&self) -> usize {
         self.world.surfaces.entries.len()
     }
@@ -233,11 +242,14 @@ impl GpuSceneCache {
     }
     fn recycle_material(&mut self, key: MaterialKey) {
         self.release_program(key);
-        let retire = self.retire_value();
+        let retire = self.shared.device.reserved_graphics_timeline();
         // Recycling an off-screen material slot only invalidates cached slot bindings;
         // never bump `surfaces.edits` (`cam.surfaceEpoch`), which would flush all GI,
         // Radiance/World Cache, temporal denoiser, and TAA/DLSS-RR histories!
         self.world.surfaces.pool_edits = self.world.surfaces.pool_edits.wrapping_add(1);
+        self.world
+            .pending_mat_uploads
+            .remove(&self.world.surfaces.entries[&key].slot);
         let vt = &mut self.world.vt;
         self.world
             .surfaces
@@ -269,7 +281,7 @@ impl GpuSceneCache {
             || !self.world.asset_changes.materials.is_empty()
             || !self.world.asset_changes.textures.is_empty()
         {
-            let retire = self.retire_value();
+            let retire = self.shared.device.reserved_graphics_timeline();
             for &(id, usage) in self.world.surfaces.references.keys() {
                 if all_textures || self.world.asset_changes.textures.contains(&id) {
                     self.world.vt.release_asset(id, usage, retire);
@@ -277,29 +289,28 @@ impl GpuSceneCache {
             }
             let materials = &self.world.asset_changes.materials;
             let textures = &self.world.asset_changes.textures;
-            let mut dirty = self
-                .world
-                .surfaces
-                .entries
-                .iter()
-                .filter_map(|(&k, e)| {
-                    (all_materials
-                        || all_textures
-                        || [k.base, k.parameters, k.textures]
-                            .iter()
-                            .any(|id| materials.contains(id))
-                        || e.textures.iter().any(|(id, _)| textures.contains(id)))
-                    .then_some((e.slot, k))
-                })
-                .collect::<Vec<_>>();
-            if !dirty.is_empty() {
-                self.world.surfaces.edits = self.world.surfaces.edits.wrapping_add(1);
-                self.world.surfaces.pool_edits = self.world.surfaces.pool_edits.wrapping_add(1);
+            let pool = &mut self.world.surfaces;
+            let mut changed = false;
+            for (&key, entry) in &pool.entries {
+                if all_materials
+                    || all_textures
+                    || [key.base, key.parameters, key.textures]
+                        .iter()
+                        .any(|id| materials.contains(id))
+                    || entry.textures.iter().any(|(id, _)| textures.contains(id))
+                {
+                    pool.pending_reloads.insert(entry.slot, key);
+                    changed = true;
+                }
             }
-            dirty.sort_unstable_by_key(|p| p.0);
-            for (slot, key) in dirty {
-                self.upload_material(key, assets, slot)?;
+            if changed {
+                pool.edits = pool.edits.wrapping_add(1);
+                pool.pool_edits = pool.pool_edits.wrapping_add(1);
             }
+        }
+        while let Some((&slot, &key)) = self.world.surfaces.pending_reloads.first_key_value() {
+            self.upload_material(key, assets, slot)?;
+            self.world.surfaces.pending_reloads.pop_first();
         }
         Ok(())
     }
@@ -324,7 +335,8 @@ impl GpuSceneCache {
             self.recycle_material(victim);
         }
         let slot = self.world.surfaces.insert(key);
-        self.upload_material(key, assets, slot)?;
+        self.upload_material(key, assets, slot)
+            .inspect_err(|_| self.recycle_material(key))?;
         Ok(slot)
     }
     fn upload_material(
@@ -348,17 +360,11 @@ impl GpuSceneCache {
         let ids: [TextureKey; 8] = m
             .texture_slots()
             .map(|(h, usage)| (h.map_or(AssetId::INVALID, |v| v.id), usage));
-        let retire = self.retire_value();
-        let vt = &mut self.world.vt;
-        self.world
-            .surfaces
-            .rebind(key, ids, |(id, usage)| vt.release_asset(id, usage, retire));
-        let mut textures = [u32::MAX; 8];
-        for (out, (id, usage)) in textures.iter_mut().zip(ids) {
-            if id.is_valid() {
-                *out = self.world.vt.resolve_or_upload(id, assets, usage)?;
-            }
-        }
+        let retire = self.shared.device.reserved_graphics_timeline();
+        let textures =
+            self.world
+                .surfaces
+                .resolve_textures(key, ids, &mut self.world.vt, assets, retire)?;
         let [
             albedo,
             normal,
@@ -423,6 +429,51 @@ impl GpuSceneCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_assets::TextureAsset;
+    impl GpuSceneCache {
+        pub(crate) fn verify_material_texture_retry(
+            vt: &mut VirtualTextureSystem,
+            assets: &AssetRegistry,
+        ) -> Result<()> {
+            let mut surfaces = SurfacePool::default();
+            let key = MaterialKey::new(AssetId::from_path("vt/material"));
+            let slot = surfaces.insert(key);
+            let image = |name: &str, len| {
+                assets
+                    .insert_named(name, TextureAsset::new(name, 1, 1, false, vec![128; len]))
+                    .id
+            };
+            let mut old = EMPTY;
+            old[0].0 = image("vt/retained", 4);
+            let original = surfaces.resolve_textures(key, old, vt, assets, 1)?;
+            let mut replacement = EMPTY;
+            replacement[0].0 = image("vt/fresh", 4);
+            replacement[1] = (image("vt/invalid", 3), TextureUsage::NormalMap);
+            let err = surfaces
+                .resolve_textures(key, replacement, vt, assets, 2)
+                .unwrap_err();
+            assert!(err.to_string().contains("RGBA8"), "{err:#}");
+            assert_eq!(
+                surfaces.textures_for_slot(slot),
+                Some(&old),
+                "failed material replaced live references"
+            );
+            assert_eq!(surfaces.references, HashMap::from([(old[0], 1)]));
+            assert_eq!(vt.len(), 1);
+            assert_eq!(
+                vt.resolve_or_upload(old[0].0, assets, old[0].1)?,
+                original[0]
+            );
+            replacement[1].0 = image("vt/repaired", 4);
+            surfaces.resolve_textures(key, replacement, vt, assets, 3)?;
+            assert_eq!(surfaces.textures_for_slot(slot), Some(&replacement));
+            assert_eq!(vt.len(), 2);
+            surfaces.remove(key, |(id, usage)| vt.release_asset(id, usage, 4));
+            assert!(vt.is_empty());
+            Ok(())
+        }
+    }
+
     fn bindings(ids: [AssetId; 8], albedo: TextureUsage) -> [TextureKey; 8] {
         use TextureUsage::*;
         let roles = [

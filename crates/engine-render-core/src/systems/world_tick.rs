@@ -33,13 +33,8 @@ impl RenderSystemGraph {
             .shared
             .device
             .completed_graphics_timeline()?;
-        let current = frame
-            .gpu_scene
-            .shared
-            .device
-            .graphics_timeline_value
-            .load(std::sync::atomic::Ordering::Relaxed)
-            + 1;
+        let last_submitted = frame.gpu_scene.shared.device.reserved_graphics_timeline();
+        let current = last_submitted + 1;
         let lifetime_plan = self.cached_lifetime_plan(&plan.order, config.rdg.extend_lifetimes);
         frame.transfer.reclaim(completed);
         let mut copies = Vec::new();
@@ -157,7 +152,7 @@ impl RenderSystemGraph {
             image_copies,
             gpu,
             capture,
-            current,
+            last_submitted,
             lifetime_plan,
             viewport_start_idx,
         })

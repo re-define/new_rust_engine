@@ -14,6 +14,8 @@
 
 主阴影有两类独立的历史。VSM 在视口的物理页池缓存静态深度，按光源投影、页坐标和投影物签名判断复用。[时间滤波](../../crates/render-denoise/src/temporal.rs)按视口保存像素历史，只有启用降噪且存在有效主光源时才运行。[ViewHistory](../../crates/engine-render-core/src/history.rs)在镜头切换、帧号不连续、投影改变、主阴影开关或实际光追模式切换时拒绝旧阴影历史。
 
+[`VsmShadowState`](../../crates/render-shadow/src/vsm_state.rs) 建好图像并完成初始屏障后，一次申请物理页池的采样与存储槽和远景深度图的采样槽。登记失败时不发布该视口的阴影状态。正常销毁经 `FeatureStorage` 按最后一次使用退役。
+
 ### 光追与虚拟阴影图
 
 [RenderConfig](../../crates/engine-render-api/src/config.rs) 分别协商主阴影和二次表面查询。默认 `Auto` 在设备支持光追且 `shadow_job_limit` 未设测试上限时请求光追。显式 `Mega` 在设备不支持时返回错误。`Vsm` 可与硬件反射并存。关闭阴影时两条主阴影路径均不录制。

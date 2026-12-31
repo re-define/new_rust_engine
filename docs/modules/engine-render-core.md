@@ -18,7 +18,7 @@
 
 [槽回读](../../crates/engine-render-core/src/gpu_scene/feedback.rs)在完成值到达后一起检查统计、簇参数、SVT 与几何请求、几何使用位图。映射或长度失败返回缓冲名和所属帧号，保留上一份完整快照。尚未提交的槽清空所有观测，返回空帧号，不能把前一次的请求当成本帧结果。
 
-[原生视口重建](../../crates/engine-render-core/src/viewport.rs)在会话副本上协商尺寸，先建齐[目标与辅助图像](../../crates/engine-render-core/src/gpu_scene/targets.rs)再注册持久描述符。只有成功后才发布新尺寸、重置历史并退役旧目标及尺寸相关特性。失败或返回旧尺寸时原视口仍可用，外部重建会话沿用协商的固定尺寸。
+[原生视口重建](../../crates/engine-render-core/src/viewport.rs)在会话副本上协商尺寸，将[持久目标、重构辅助图和初始瞬态图](../../crates/engine-render-core/src/gpu_scene/targets.rs)的视图放在同一批次登记。只有成功后才发布新尺寸、重置历史并退役旧目标及尺寸相关特性。失败或返回旧尺寸时原视口仍可用，外部重建会话沿用协商的固定尺寸。
 
 ### 协作模块与运行条件
 
@@ -58,6 +58,7 @@
 - **按需显存与瞬态队列**　13 条可见性/细分中间队列与 9 条 VSM 阴影队列通过 `buf::*` 类型键由 `TransientBufferPool` 帧内别名装箱；`TransientTargetPool` / `TransientBufferPool` 内置 `mem_req_cache` 缓存内存需求并在堆收缩时经 `DeferredDeletionQueue` 退役空闲物理堆；`.ndag` 流式页池按 `8 × 32 MiB` Bank 按需增长（启动 0 分配）；`brick_vis/soft_pass1/2_buf` 启动挂载 `64 B` 哑缓冲，存在体素资产时惰性分配；`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 起 $2\times$ 扩容；`FrameRenderTargets::compute_buffers` 支持尺寸/用途变化重分配与 32 帧未访问 LRU GC。
 - **跨帧重排隔离**　编译后 `observe_transient_pools` 仅合并当前配置观测到的生存区间并标记待重排，下一帧 `ensure_transient_targets` 在绑定前才执行重排，避免提前退役在录命令或读回仍在使用的描述符。图拓扑、尺寸、异步模式、体素与细分需求进入 `transient_config_hash`，键变更时丢弃旧细化区间，保留尚未完成的重排请求。
 - **重排中断和重试**　[图像池](../../crates/engine-render-core/src/gpu_scene/transient_pools/images.rs)和[缓冲池](../../crates/engine-render-core/src/gpu_scene/transient_pools/buffers.rs)在解析需求和分配候选堆时保留原有绑定。整批图像和各级视图建成后才登记新槽。绑定失败时撤回部分布局，同一物理堆上已发布的对象回到放置缓存，换堆对象和描述符按完成时间线退役。[图像回归](../../crates/engine-render-core/src/gpu_scene/transient_pools/images/tests.rs)与[缓冲回归](../../crates/engine-render-core/src/gpu_scene/transient_pools/buffers/tests.rs)在真实设备上覆盖命中缓存后第二项失败、换堆与重新绑定。
+- **整景生命周期**　[初始化](../../crates/engine-render-core/src/gpu_scene/init.rs)先建主视口，后续任一步失败时按时间线 0 退役未提交的视口。退出时宿主先排空 GPU，再销毁 `GpuSceneCache`。视口、特性、光照查找表、SVT 和 RVT 都要归还各自的槽，共享堆可以继续存在。
 - **诊断开销与页池统计**　仅 `capture_graph` 或 `capture_timeline` 开启时 [record.rs](../../crates/engine-render-core/src/systems/record.rs) 才复制甘特条（字节统计与缓存命中始终保留）；仅同步回读 + `capture_visibility` 开启时分配可见性回读缓冲。`GpuStreamStats::geom_pool_bytes()` 按已分配根页容量 `× 64 KiB` + 流送页容量 `× 128 KiB`（每组 `512` / `256` 页增长）计费，`geom_resident_vram_bytes` 仅计驻留数据；`DagBlasPool` 在首次光追请求前保持空表。
 - **视口历史与天空状态**　[history.rs](../../crates/engine-render-core/src/history.rs) 按实际可用表面查询与反射模式设置 `CAMERA_FLAG_REFLECTION_SSR`（混合模式下 `Auto`/`Hardware` 互切仅失效反射与显示历史），并单独跟踪原生 TAA 半影调色开关（开关切换仅重置显示历史，连续季节调色保留累积）。`SkyState::bind_frame` 帧内先登记再命名 `sky_sh_buf`，`SkyResources` 共享同一分配的 `sky_sh_id` 与 `sky_sh_bda`。`SkyLutDirtyKey` 包含地面高度、地平线雾与夜光 RGB 5 个浮点位模式以在大气调参时刷新天空 LUT。
 
@@ -84,12 +85,13 @@
 - **原子割集与滞回缩放**　`PageWrites::update_cut` 在同一 Staging 批次内原子执行物理页 DMA 写入、`GpuPagedClusterGroup.resident_page_cluster` 更新与父集群 `MESHLET_FLAG_STREAMING_LEAF` 翻转。流式池压力超载时按 $\text{quality\_scale} = 2^{\text{step}/4} \in [1.0, 8.0]$ 提升误差容忍倍率，连续 30 帧压力 $< 0.70$ 后才降档。
 
 #### SVT 时间渐进页表、RVT 脏页旋转与着色器特化标志
+- **材质与纹理引用**　[材质池](../../crates/engine-render-core/src/gpu_scene/surfaces.rs)先解析整组纹理再替换引用。失败时只撤回本批新增的纹理和材质分配，保留共享引用及待重载记录。同键热重载仍会先使旧内容失效。逻辑纹理表满或直接纹理注册失败会返回错误，并归还新领的编号。缺失资产沿用未绑定哨兵。三个 SVT 图集和三个占位图一起注册。
 - **SVT 槽位复用与发布**　[纹理注销](../../crates/engine-render-core/src/virtual_texture/registry.rs)归还逻辑编号和页表区间，物理瓦片等 GPU 时间线完成后再用。[纹理上传](../../crates/engine-render-core/src/virtual_texture/upload.rs)在同一批次写入新页表切片与描述符。根瓦片延迟时先写无效页，由[采样器](../../shaders/core/svt.slang)返回缺页默认值。主暂存环不足时，表更新共用一个按已分配页数、对齐和脏描述符数限定容量的临时缓冲，随当帧时间线退役。表写入失败保留脏标记并返回错误。瓦片上传仍受原预算限制。
 - **SVT 32-bit 页表项**
   $$\text{Entry} = (\text{tx}\ \&\ \text{0xFF}) \mid ((\text{ty}\ \&\ \text{0xFF}) \ll 8) \mid ((\text{mip}\ \&\ \text{0xF}) \ll 16) \mid (1 \ll 20) \mid (\text{from\_mip} \ll 21) \mid (\text{fade\_left} \ll 25)$$
   新精细页装入时置 `fade_left = 7`，在 8 帧内与祖先粗页做三线性时间淡入。
 - **RVT 图集与逐槽地表参数**　完整地表和高度卷含两张 `RGBA8_UNORM` 表面图集与一张 `RGBA16F` 高度图集（编码见 [render-material.md](render-material.md)）。`RvtScratchTargets` 维护 `8×4` 临时烘焙图集（`1088×544`，单批最多 32 个 `136×136` 脏页）与 `finalize_jobs_buf`，最近 8 次图形提交使用过的局部失效页保持映射直至原地重烘。每个帧槽分配 `168 B` `GpuWorldSurfaceParams`（`src/gpu_scene/view.rs` 写入地表参数、SVT 偏移与步长），实时调色/覆雪变化不占用烘焙预算。
-- **RVT 调度与回收**　[世界更新](../../crates/engine-render-core/src/systems/world_tick.rs)把请求、失效和烘焙记在同一条图形完成时间线上，场景帧号重置不改变槽的安全复用时机。[卷替换](../../crates/engine-render-core/src/virtual_texture/rvt_gpu.rs)先核对整批容量与 8 位物理坐标，再创建候选资源。每卷最多处理 32 页，4 卷共用 128 项任务表。无可用槽或超预算的请求保留原优先级。卷描述无效或候选创建失败时保留原图集。页表与烘焙任务必须整批上传，暂存环满时使用按时间线退役的独立缓冲。调度后若上传失败，撤回本批拷贝、清空待烘焙任务并退役卷，下次由固定根页重新建立映射。
+- **RVT 调度与回收**　[世界更新](../../crates/engine-render-core/src/systems/world_tick.rs)把请求、失效和烘焙记在同一条图形完成时间线上，场景帧号重置不改变槽的安全复用时机。[卷替换](../../crates/engine-render-core/src/virtual_texture/rvt_gpu.rs)先核对整批容量与 8 位物理坐标，再创建候选资源。每卷最多处理 32 页，4 卷共用 128 项任务表。无可用槽或超预算的请求保留原优先级。卷描述无效或候选创建失败时保留原图集。页表与烘焙任务必须整批上传，暂存环满时使用按时间线退役的独立缓冲。新卷与新增临时目标整批登记。调度后若上传失败，撤回本批拷贝和烘焙任务。全新的未提交资源按 0 退役，原有卷和复用目标按之前最后一次预留值退役，下次由固定根页重新建立映射。该保证只覆盖本批上传，后续帧图录制或提交失败仍需宿主处理。
 - **着色器特化标志**　`RayScene` 追踪 `fixed_opaque_surfaces()`、`opaque_geometry()`（供纯追踪/阴影光线启用 `RAY_FLAG_FORCE_OPAQUE`）、`has_interpreted_cutout()` 与 `has_interpreted_materials()`，`GpuSceneCache` 同步暴露 `has_interpreted_cutout()` 与 `has_tessellation()` 供各管线选择特化变体。
 
 #### `TessellationTable` 非等边欧氏嵌入与对称边吸附（`src/tessellation/remesh.rs`）

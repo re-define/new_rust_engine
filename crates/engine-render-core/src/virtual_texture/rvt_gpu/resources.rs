@@ -2,11 +2,11 @@
 
 use crate::layout::rvt::FEEDBACK_SLOT_BASE;
 use crate::virtual_texture::rvt::{GpuRvtVolume, RuntimeVirtualTexture, RvtVolumeDesc};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engine_assets::SVT_TILE_STRIDE;
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferUsage, Format, ImageAspect, ImageBarrierDesc, ImageLayout,
-    ImageUsage, StageFlags,
+    ImageUsage, RhiImageBinding, StageFlags,
 };
 use engine_rhi_vulkan::{
     BindlessHeap, GpuBuffer, GpuImage, MemoryClass, MemoryLocation, VulkanDevice,
@@ -33,7 +33,7 @@ impl RvtScratchTargets {
     pub const MAX_PENDING_JOBS: usize = crate::layout::rvt::MAX_VOLUMES as usize
         * crate::virtual_texture::rvt::RVT_MAX_BAKES_PER_VOLUME;
 
-    pub(super) fn new(device: &Arc<VulkanDevice>, bindless: &BindlessHeap) -> Result<Self> {
+    pub(super) fn new(device: &Arc<VulkanDevice>) -> Result<Self> {
         let width = Self::GRID_COLS * SVT_TILE_STRIDE;
         let height_px = Self::GRID_ROWS * SVT_TILE_STRIDE;
         let make = |name, format, usage, aspect| {
@@ -84,17 +84,13 @@ impl RvtScratchTargets {
             BufferUsage::TRANSFER_DST | BufferUsage::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )?;
-        let ro = ImageLayout::ShaderReadOnlyOptimal;
-        let color_sampled_slot = bindless.register_sampled_image(color.view, ro);
-        let normal_sampled_slot = bindless.register_sampled_image(normal_rough.view, ro);
-        let height_sampled_slot = bindless.register_sampled_image(height.view, ro);
         Ok(Self {
             color,
-            color_sampled_slot,
+            color_sampled_slot: u32::MAX,
             normal_rough,
-            normal_sampled_slot,
+            normal_sampled_slot: u32::MAX,
             height,
-            height_sampled_slot,
+            height_sampled_slot: u32::MAX,
             depth,
             finalize_jobs_buf,
         })
@@ -127,12 +123,7 @@ pub(super) struct RvtGpuVolume {
 }
 
 impl RvtGpuVolume {
-    pub(super) fn new(
-        idx: u16,
-        desc: RvtVolumeDesc,
-        device: &Arc<VulkanDevice>,
-        bindless: &BindlessHeap,
-    ) -> Result<Self> {
+    pub(super) fn new(idx: u16, desc: RvtVolumeDesc, device: &Arc<VulkanDevice>) -> Result<Self> {
         let cpu = RuntimeVirtualTexture::new(idx, desc.config);
         let pt_bytes = std::mem::size_of_val(cpu.page_table_slice()) as u64;
         let page_table_buf = GpuBuffer::new(
@@ -206,33 +197,19 @@ impl RvtGpuVolume {
             })?;
         }
 
-        // Register bindless slots only after all fallible allocations & init barriers succeed.
-        let register_pair = |img: &Option<GpuImage>| -> (u32, u32) {
-            match img {
-                Some(i) => (
-                    bindless.register_sampled_image(i.view, ImageLayout::ShaderReadOnlyOptimal),
-                    bindless.register_storage_image(i.view),
-                ),
-                None => (u32::MAX, u32::MAX),
-            }
-        };
-        let (color_sampled_slot, color_storage_slot) = register_pair(&color_atlas);
-        let (normal_sampled_slot, normal_storage_slot) = register_pair(&normal_atlas);
-        let (height_sampled_slot, height_storage_slot) = register_pair(&height_atlas);
-
         Ok(Self {
             desc,
             cpu,
             page_table_buf,
             color_atlas,
-            color_sampled_slot,
-            color_storage_slot,
+            color_sampled_slot: u32::MAX,
+            color_storage_slot: u32::MAX,
             normal_atlas,
-            normal_sampled_slot,
-            normal_storage_slot,
+            normal_sampled_slot: u32::MAX,
+            normal_storage_slot: u32::MAX,
             height_atlas,
-            height_sampled_slot,
-            height_storage_slot,
+            height_sampled_slot: u32::MAX,
+            height_storage_slot: u32::MAX,
             last_surface_edits: 0,
             pending_svt_refresh_frames: 0,
         })
@@ -309,4 +286,61 @@ impl RvtGpuVolume {
             reserved1: 0,
         }
     }
+}
+
+/// Register a replacement set only after every allocation and initialization succeeded.
+/// A reused scratch set stays live and does not need new descriptors.
+pub(super) fn register_images(
+    bindless: &BindlessHeap,
+    scratch: Option<&mut RvtScratchTargets>,
+    volumes: &mut [RvtGpuVolume],
+) -> Result<()> {
+    let capacity = 3 + 3 * volumes.len();
+    let mut bindings = Vec::with_capacity(capacity);
+    let mut slots = Vec::with_capacity(capacity);
+    let ro = ImageLayout::ShaderReadOnlyOptimal;
+    if let Some(s) = scratch {
+        for (img, sampled) in [
+            (&s.color, &mut s.color_sampled_slot),
+            (&s.normal_rough, &mut s.normal_sampled_slot),
+            (&s.height, &mut s.height_sampled_slot),
+        ] {
+            bindings.push(RhiImageBinding::sampled(img.view, ro));
+            slots.push((sampled, None));
+        }
+    }
+    for v in volumes {
+        for (atlas, sampled, storage) in [
+            (
+                &v.color_atlas,
+                &mut v.color_sampled_slot,
+                &mut v.color_storage_slot,
+            ),
+            (
+                &v.normal_atlas,
+                &mut v.normal_sampled_slot,
+                &mut v.normal_storage_slot,
+            ),
+            (
+                &v.height_atlas,
+                &mut v.height_sampled_slot,
+                &mut v.height_storage_slot,
+            ),
+        ] {
+            if let Some(img) = atlas {
+                bindings.push(RhiImageBinding::paired(img.view, ro));
+                slots.push((sampled, Some(storage)));
+            }
+        }
+    }
+    bindless
+        .register_images(&mut bindings)
+        .context("registering RVT scratch and atlases")?;
+    for ((sampled, storage), binding) in slots.into_iter().zip(bindings) {
+        *sampled = binding.sampled_slot;
+        if let Some(storage) = storage {
+            *storage = binding.storage_slot;
+        }
+    }
+    Ok(())
 }

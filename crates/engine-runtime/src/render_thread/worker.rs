@@ -213,10 +213,12 @@ impl RenderWorker {
 
     fn apply_pending_changes(&mut self, config: &RenderConfig) -> Result<()> {
         let device = &self.device;
-        let retire_at = || device.graphics_timeline_value.load(Ordering::Relaxed) + 1;
+        // Old viewport and pipeline state cannot be used by this next frame.
+        // Retire behind actual submissions, even if reconfiguration fails.
+        let retire_at = device.reserved_graphics_timeline();
         let reload = self.reload_epoch.load(Ordering::Acquire);
         if reload > self.applied_reload_epoch {
-            self.gpu_scene.reload_pipelines(retire_at());
+            self.gpu_scene.reload_pipelines(retire_at);
             self.applied_reload_epoch = reload;
         }
         if self.has_swapchain {
@@ -226,7 +228,7 @@ impl RenderWorker {
                     .pipeline
                     .transient_lifetimes_for(config.rdg.extend_lifetimes)?;
                 self.gpu_scene
-                    .resize_active_viewport(extent, Some(&plan), retire_at())?;
+                    .resize_active_viewport(extent, Some(&plan), retire_at)?;
                 self.rhi.resize_swapchain(extent);
                 self.applied_extent = extent;
             }

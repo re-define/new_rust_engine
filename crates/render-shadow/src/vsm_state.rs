@@ -166,11 +166,18 @@ impl VsmShadowState {
             });
         })?;
 
-        let vsm_pool_s =
-            scene.register_sampled_image(&vsm_pool, ImageLayout::ShaderReadOnlyOptimal);
-        let vsm_pool_u = scene.register_storage_image(&vsm_pool);
-        let shadow_map_far_s =
-            scene.register_sampled_image(&shadow_map_far, ImageLayout::DepthReadOnlyOptimal);
+        let mut bindings = [
+            engine_rhi::RhiImageBinding::paired(
+                vsm_pool.view(),
+                ImageLayout::ShaderReadOnlyOptimal,
+            ),
+            engine_rhi::RhiImageBinding::sampled(
+                shadow_map_far.view(),
+                ImageLayout::DepthReadOnlyOptimal,
+            ),
+        ];
+        scene.register_images(&mut bindings)?;
+        let [pool, far] = bindings;
 
         Ok(Self {
             depth_buf,
@@ -182,9 +189,9 @@ impl VsmShadowState {
             dynamic_mask_buf,
             vsm_pool,
             shadow_map_far,
-            vsm_pool_s,
-            vsm_pool_u,
-            shadow_map_far_s,
+            vsm_pool_s: pool.sampled_slot,
+            vsm_pool_u: pool.storage_slot,
+            shadow_map_far_s: far.sampled_slot,
         })
     }
 }

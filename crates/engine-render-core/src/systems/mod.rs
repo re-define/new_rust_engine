@@ -98,7 +98,8 @@ pub struct WorldTickState {
     pub(super) image_copies: Vec<engine_rhi::StagingImageCopyCmd>,
     pub(super) gpu: crate::GpuSystemGraph,
     pub(super) capture: Option<GraphSnapshot>,
-    pub(super) current: u64,
+    /// Upper bound for references to previous targets, before BindTargets.
+    pub(super) last_submitted: u64,
     pub(super) lifetime_plan: std::sync::Arc<crate::TransientLifetimePlan>,
     pub(super) viewport_start_idx: usize,
 }

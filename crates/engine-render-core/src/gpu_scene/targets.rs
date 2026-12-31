@@ -13,7 +13,8 @@ use anyhow::Result;
 use descriptors::all_transient_descs;
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferHandle, BufferUsage, Extent2D, Format, ImageAspect,
-    ImageBarrierDesc, ImageHandle, ImageLayout, ImageUsage, StageFlags, WHOLE_SIZE,
+    ImageBarrierDesc, ImageHandle, ImageLayout, ImageUsage, RhiImageBinding, StageFlags,
+    WHOLE_SIZE,
 };
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MemoryClass, MemoryLocation,
@@ -77,67 +78,39 @@ impl FrameRenderTargets {
     /// Safely retire all persistent, transient, and reconstruction bindless descriptor slots
     /// and GPU allocations onto `deletions` at `retire_timeline` (zero slot leak on resize!).
     pub fn retire(
-        self,
+        mut self,
         bindless: &BindlessHeap,
         deletions: &DeferredDeletionQueue,
         retire_timeline: u64,
     ) {
-        let Self {
-            compute_buffers,
-            #[cfg(debug_assertions)]
-                compute_buffer_types: _,
-            transient_buffers,
-            width: _,
-            height: _,
-            display_width: _,
-            display_height: _,
-            guides,
-            gbuf_normal,
-            depth,
-            motion,
-            taa_history,
-            transient,
-            readback_rgba8,
-            readback_visibility,
-            vis64_buf,
-            surface_buf,
-            shading_mask_buf,
-            mat_pixel_list_buf,
-            hiz_pyramid_buf,
-            hiz_layout: _,
-            slots,
-        } = self;
-        bindless.retire_sampled_image(slots.gbuf_normal_s, retire_timeline);
-        bindless.retire_storage_image(slots.gbuf_normal_u, retire_timeline);
-        bindless.retire_sampled_image(slots.motion_s, retire_timeline);
-        bindless.retire_storage_image(slots.motion_u, retire_timeline);
-        for i in 0..2 {
-            bindless.retire_sampled_image(slots.taa_s[i], retire_timeline);
-            bindless.retire_storage_image(slots.taa_u[i], retire_timeline);
+        self.retire_slots(bindless, deletions, retire_timeline);
+        deletions.push(retire_timeline, self);
+    }
+
+    pub(super) fn retire_slots(
+        &mut self,
+        bindless: &BindlessHeap,
+        deletions: &DeferredDeletionQueue,
+        retire_timeline: u64,
+    ) {
+        let slots = &self.slots;
+        for slot in [slots.gbuf_normal_s, slots.motion_s]
+            .into_iter()
+            .chain(slots.taa_s)
+        {
+            bindless.retire_sampled_image(slot, retire_timeline);
         }
-        if let Some(g) = &guides {
-            g.retire_slots(bindless, retire_timeline);
+        for slot in [slots.gbuf_normal_u, slots.motion_u]
+            .into_iter()
+            .chain(slots.taa_u)
+        {
+            bindless.retire_storage_image(slot, retire_timeline);
         }
-        transient.retire(bindless, deletions, retire_timeline);
-        deletions.push(
-            retire_timeline,
-            (
-                compute_buffers,
-                transient_buffers,
-                guides,
-                gbuf_normal,
-                depth,
-                motion,
-                taa_history,
-                readback_rgba8,
-                readback_visibility,
-                vis64_buf,
-                surface_buf,
-                shading_mask_buf,
-                mat_pixel_list_buf,
-                hiz_pyramid_buf,
-            ),
-        );
+        if let Some(guides) = &self.guides {
+            guides.retire_slots(bindless, retire_timeline);
+        }
+        self.transient
+            .retire_slots(bindless, deletions, retire_timeline);
     }
 
     /// Retire any persistent `compute_buffers` entry untouched for more than `IDLE_FRAMES` frames
@@ -386,15 +359,32 @@ impl FrameRenderTargets {
             [hiz_pyramid_buf.handle, vis64_buf.handle],
         )?;
 
-        // The transient pool is the last fallible step. No persistent or
-        // guide descriptor has been published if it fails.
+        // Descriptor publication is atomic across all images of the new
+        // viewport. A full heap must leave the old viewport usable.
         let guides = crate::reconstruction::PendingGuides::allocate(&device, resolve)?;
+        let mut bindings =
+            Vec::from([&gbuf_normal, &motion, &taa0, &taa1].map(|image| {
+                RhiImageBinding::paired(image.view, ImageLayout::ShaderReadOnlyOptimal)
+            }));
+        if let Some(set) = &guides {
+            bindings.extend(set.bindings());
+        }
         let descs = all_transient_descs(&device, plan);
-        let transient =
-            TransientTargetPool::allocate(&device, bindless, full, display, &descs, plan)?;
+        let transient = TransientTargetPool::allocate(
+            &device,
+            bindless,
+            full,
+            display,
+            &descs,
+            plan,
+            &mut bindings,
+        )?;
 
-        let guides = guides.map(|set| set.publish(bindless));
-        let slots = register_target_slots(bindless, &gbuf_normal, &motion, &[&taa0, &taa1]);
+        let (persistent, guide_slots) = bindings
+            .split_first_chunk::<4>()
+            .expect("persistent targets");
+        let slots = TargetBindlessSlots::from_bindings(*persistent);
+        let guides = guides.map(|set| set.publish(guide_slots));
 
         Ok(Self {
             width: w,
@@ -477,25 +467,15 @@ fn init_persistent_targets(
     })
 }
 
-fn register_target_slots(
-    bindless: &BindlessHeap,
-    gbuf_normal: &GpuImage,
-    motion: &GpuImage,
-    taa: &[&GpuImage; 2],
-) -> TargetBindlessSlots {
-    let ro = ImageLayout::ShaderReadOnlyOptimal;
-    TargetBindlessSlots {
-        gbuf_normal_s: bindless.register_sampled_image(gbuf_normal.view, ro),
-        gbuf_normal_u: bindless.register_storage_image(gbuf_normal.view),
-        motion_s: bindless.register_sampled_image(motion.view, ro),
-        motion_u: bindless.register_storage_image(motion.view),
-        taa_s: [
-            bindless.register_sampled_image(taa[0].view, ro),
-            bindless.register_sampled_image(taa[1].view, ro),
-        ],
-        taa_u: [
-            bindless.register_storage_image(taa[0].view),
-            bindless.register_storage_image(taa[1].view),
-        ],
+impl TargetBindlessSlots {
+    fn from_bindings([normal, motion, taa0, taa1]: [RhiImageBinding; 4]) -> Self {
+        Self {
+            gbuf_normal_s: normal.sampled_slot,
+            gbuf_normal_u: normal.storage_slot,
+            motion_s: motion.sampled_slot,
+            motion_u: motion.storage_slot,
+            taa_s: [taa0.sampled_slot, taa1.sampled_slot],
+            taa_u: [taa0.storage_slot, taa1.storage_slot],
+        }
     }
 }

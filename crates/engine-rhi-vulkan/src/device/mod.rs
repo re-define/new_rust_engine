@@ -150,9 +150,9 @@ pub struct VulkanDevice {
     pub(crate) graphics_timeline: vk::Semaphore,
     pub(crate) compute_timeline: vk::Semaphore,
     pub(crate) transfer_timeline: vk::Semaphore,
-    pub graphics_timeline_value: AtomicU64,
-    pub compute_timeline_value: AtomicU64,
-    pub transfer_timeline_value: AtomicU64,
+    pub(crate) graphics_timeline_value: AtomicU64,
+    pub(crate) compute_timeline_value: AtomicU64,
+    pub(crate) transfer_timeline_value: AtomicU64,
     /// `VK_EXT_mesh_shader` extension loader (`vkCmdDrawMeshTasksIndirectEXT`), enabled natively on RTX/RDNA2+.
     pub(crate) mesh_shader_fn: Option<ash::ext::mesh_shader::Device>,
     /// Vulkan 1.4 core `maintenance5` or 1.3 `VK_KHR_maintenance5` (enables inline `ShaderModuleCreateInfo`).
@@ -349,6 +349,14 @@ impl VulkanDevice {
         }))
     }
 
+    /// Last value reserved by the RHI handoff. This may be ahead of the
+    /// completed semaphore, but never includes a packet still being recorded.
+    pub fn reserved_graphics_timeline(&self) -> u64 {
+        self.graphics_timeline_value
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Last value signaled by the physical queue. Only this permits reuse.
     pub fn completed_graphics_timeline(&self) -> Result<u64> {
         Ok(unsafe {
             self.device

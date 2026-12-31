@@ -2,7 +2,7 @@
 use super::{Reconstruction, ReconstructionMode};
 use crate::{GpuSystemGraph, RdgImageId, gpu_scene::FrameRenderTargets};
 use anyhow::Result;
-use engine_rhi::{Format, ImageAspect, ImageLayout, ImageUsage};
+use engine_rhi::{Format, ImageAspect, ImageLayout, ImageUsage, RhiImageBinding};
 use engine_rhi_vulkan::{BindlessHeap, GpuImage, MemoryClass, VulkanDevice};
 use std::sync::Arc;
 
@@ -74,17 +74,30 @@ impl PendingGuides {
             rays,
         }))
     }
-    pub(crate) fn publish(self, heap: &BindlessHeap) -> GuideImages {
-        let bind = |image: GpuImage| Target {
-            slot: heap.register_storage_image(image.view),
-            image,
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = RhiImageBinding> {
+        [&self.depth, &self.motion]
+            .into_iter()
+            .chain(self.rays.iter().flatten())
+            .map(|image| RhiImageBinding::storage(image.view))
+    }
+
+    pub(crate) fn publish(self, bindings: &[RhiImageBinding]) -> GuideImages {
+        let mut slots = bindings.iter();
+        let mut bind = |image: GpuImage| {
+            let binding = slots.next().expect("one slot per guide image");
+            debug_assert_eq!(binding.view, image.view);
+            Target {
+                slot: binding.storage_slot,
+                image,
+            }
         };
-        let rays = self.rays.map(|images| images.map(bind));
-        GuideImages {
+        let guides = GuideImages {
             depth: bind(self.depth),
             motion: bind(self.motion),
-            rays,
-        }
+            rays: self.rays.map(|images| images.map(bind)),
+        };
+        debug_assert!(slots.next().is_none());
+        guides
     }
 }
 

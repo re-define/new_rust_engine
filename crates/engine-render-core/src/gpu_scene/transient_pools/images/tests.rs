@@ -19,7 +19,15 @@ impl TransientTargetPool {
         let plan = TransientLifetimePlan::default();
         let input = [256, 256];
         let display = [64, 64];
-        let mut pool = Self::allocate(device, &bindless, input, display, &descs, Some(&plan))?;
+        let mut pool = Self::allocate(
+            device,
+            &bindless,
+            input,
+            display,
+            &descs,
+            Some(&plan),
+            &mut Vec::new(),
+        )?;
         let pyramid = pool.items[0].image.handle;
         let mip_slots = pool.items[0].mip_storage_slots.clone();
         let output = pool.items[1].image.handle;

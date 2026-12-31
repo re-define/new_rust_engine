@@ -9,7 +9,7 @@ use super::encoding::{
 use super::pool::{
     PendingDirectUpload, PoolKind, RuntimeTileProducer, TileSource, VirtualTextureEntry, VtBacking,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engine_assets::{
     AssetRegistry, CompressedFormat, SvtMipDesc, TextureAsset, TextureUsage,
     load_or_compress_texture,
@@ -164,9 +164,9 @@ impl VirtualTextureSystem {
             self.device.supports_bc_compression,
             &self.vtex_dirs,
         )?;
-        let Some(vt_id) = self.allocate_id() else {
-            return Ok(u32::MAX);
-        };
+        let vt_id = self
+            .allocate_id()
+            .with_context(|| format!("VT descriptor table full resolving '{}'", tex.name))?;
 
         let mut base_flags = 0u32;
         if usage.is_color() && tex.srgb {
@@ -201,7 +201,7 @@ impl VirtualTextureSystem {
             CompressedFormat::Bc5Unorm => Format::Bc5UnormBlock,
         };
         let mip_levels = compressed.mips.len().max(1) as u32;
-        let img = GpuImage::new_2d(
+        let (img, target_slot) = GpuImage::new_2d(
             Arc::clone(&self.device),
             engine_rhi::RhiImageDesc {
                 name: &tex.name,
@@ -213,10 +213,15 @@ impl VirtualTextureSystem {
                 mip_levels,
                 memory_class: MemoryClass::Texture as u8,
             },
-        )?;
-        let target_slot = self
-            .bindless
-            .register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal);
+        )
+        .and_then(|img| {
+            let slot = self
+                .bindless
+                .register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal)?;
+            Ok((img, slot))
+        })
+        .with_context(|| format!("creating direct texture '{}'", tex.name))
+        .inspect_err(|_| self.free_vt_ids.push(vt_id))?;
         let placeholder_slot = match usage {
             TextureUsage::NormalMap => self.placeholder_normal_slot,
             TextureUsage::LinearData => self.placeholder_orm_slot,
@@ -256,6 +261,38 @@ impl VirtualTextureSystem {
             compressed,
         });
         Ok(vt_id)
+    }
+
+    /// Only registrations made during this render-thread call are unpublished.
+    /// Existing bindings can still be referenced by other materials or in-flight frames.
+    pub(crate) fn resolve_bindings<const N: usize>(
+        &mut self,
+        keys: [(AssetId, TextureUsage); N],
+        assets: &AssetRegistry,
+    ) -> Result<[u32; N]> {
+        let before = self.registration_serial;
+        let mut textures = [u32::MAX; N];
+        for (out, (id, usage)) in textures.iter_mut().zip(keys) {
+            if !id.is_valid() {
+                continue;
+            }
+            *out = self.resolve_or_upload(id, assets, usage).inspect_err(|_| {
+                if self.registration_serial == before {
+                    return;
+                }
+                for key in keys {
+                    if let Some(&vt_id) = self.asset_to_vt.get(&key)
+                        && let Some(entry) = &self.entries[vt_id as usize]
+                        && entry.registered > before
+                    {
+                        self.unload_texture(key.0, key.1, 0);
+                    }
+                }
+                self.bindless.reclaim_completed(0);
+                self.deletions.collect(0);
+            })?;
+        }
+        Ok(textures)
     }
 
     /// UE 5.10 HLOD prewarm helper: enqueue non-resident coarse SVT tiles for `(id, usage)`

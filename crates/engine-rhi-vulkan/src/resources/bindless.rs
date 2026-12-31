@@ -2,9 +2,11 @@ use crate::convert::{
     from_vk_descriptor_set, from_vk_pipeline_layout, vk_image_layout, vk_image_view,
 };
 use crate::device::VulkanDevice;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ash::vk::{self, TaggedStructure as _};
-use engine_rhi::{DescriptorSetHandle, ImageLayout, ImageViewHandle, PipelineLayoutHandle};
+use engine_rhi::{
+    DescriptorSetHandle, ImageLayout, ImageViewHandle, PipelineLayoutHandle, RhiImageBinding,
+};
 use std::sync::{Arc, Mutex};
 
 struct DescriptorSlots {
@@ -21,6 +23,25 @@ struct SlotState {
     retired: Vec<(u64, u32)>,
 }
 
+impl SlotState {
+    /// Retiring slots remain unavailable until completion has been observed.
+    fn available(&self, capacity: u32) -> usize {
+        capacity as usize - self.active.len() + self.free.len()
+    }
+
+    /// The caller reserved the entire batch under this same lock.
+    fn alloc(&mut self) -> u32 {
+        if let Some(slot) = self.free.pop() {
+            self.active[slot as usize] = true;
+            slot
+        } else {
+            let slot = self.active.len() as u32;
+            self.active.push(true);
+            slot
+        }
+    }
+}
+
 impl DescriptorSlots {
     fn new(binding: u32, capacity: u32) -> Self {
         Self {
@@ -28,21 +49,6 @@ impl DescriptorSlots {
             capacity,
             state: Mutex::new(SlotState::default()),
         }
-    }
-
-    fn alloc(&self, kind: &str) -> u32 {
-        let mut state = self.state.lock().unwrap();
-        if let Some(reused) = state.free.pop() {
-            state.active[reused as usize] = true;
-            return reused;
-        }
-        let slot = state.active.len() as u32;
-        if slot >= self.capacity {
-            drop(state);
-            panic!("Bindless {kind} heap full");
-        }
-        state.active.push(true);
-        slot
     }
 
     fn retire(
@@ -294,36 +300,110 @@ impl BindlessHeap {
         Ok(Arc::new(heap))
     }
 
-    pub fn register_sampled_image(&self, view: ImageViewHandle, layout: ImageLayout) -> u32 {
-        let slot = self.sampled.alloc("sampled image");
-        self.device.validation.binding(self.set, 0, slot, view);
-        self.write_image_descriptor(
-            0,
-            slot,
-            vk::DescriptorType::SAMPLED_IMAGE,
-            view,
-            vk_image_layout(layout),
-        );
-        slot
+    /// Reserve both bindings together. There are no fallible driver calls
+    /// between reservation and publication. Only lock the requested kinds,
+    /// always sampled before storage, and never hold a lock over a driver call.
+    fn reserve_images(
+        &self,
+        bindings: &mut [RhiImageBinding],
+        sampled_count: usize,
+        storage_count: usize,
+    ) -> Result<(), (usize, usize)> {
+        let mut sampled = (sampled_count > 0).then(|| self.sampled.state.lock().unwrap());
+        let mut storage = (storage_count > 0).then(|| self.storage.state.lock().unwrap());
+        let sampled_free = sampled
+            .as_ref()
+            .map_or(0, |s| s.available(self.sampled.capacity));
+        let storage_free = storage
+            .as_ref()
+            .map_or(0, |s| s.available(self.storage.capacity));
+        if sampled_count > sampled_free || storage_count > storage_free {
+            return Err((sampled_free, storage_free));
+        }
+        for request in bindings {
+            if request.sampled_layout.is_some() {
+                request.sampled_slot = sampled.as_mut().unwrap().alloc();
+            }
+            if request.storage {
+                request.storage_slot = storage.as_mut().unwrap().alloc();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn register_images(&self, bindings: &mut [RhiImageBinding]) -> Result<()> {
+        let mut sampled = 0;
+        let mut storage = 0;
+        for binding in bindings.iter() {
+            ensure!(
+                binding.view != ImageViewHandle::null()
+                    && (binding.sampled_layout.is_some() || binding.storage)
+                    && binding.sampled_slot == u32::MAX
+                    && binding.storage_slot == u32::MAX,
+                "invalid or already registered bindless image"
+            );
+            if let Some(layout) = binding.sampled_layout {
+                ensure!(
+                    matches!(
+                        layout,
+                        ImageLayout::General
+                            | ImageLayout::ShaderReadOnlyOptimal
+                            | ImageLayout::DepthReadOnlyOptimal
+                            | ImageLayout::DepthStencilReadOnlyOptimal
+                    ),
+                    "invalid bindless sampled image layout {layout:?}"
+                );
+                sampled += 1;
+            }
+            storage += usize::from(binding.storage);
+        }
+        if self.reserve_images(bindings, sampled, storage).is_err() {
+            // A previous submitted frame may have finished since the last
+            // reclaim. Never wait for a future or unsubmitted timeline value.
+            self.reclaim_completed(self.device.completed_graphics_timeline()?);
+            if let Err((s, u)) = self.reserve_images(bindings, sampled, storage) {
+                anyhow::bail!(
+                    "bindless capacity exhausted: requested {sampled} sampled and {storage} storage, available {s} sampled and {u} storage in requested bindings"
+                );
+            }
+        }
+        for binding in bindings {
+            if let Some(layout) = binding.sampled_layout {
+                self.write_image_descriptor(
+                    0,
+                    binding.sampled_slot,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    binding.view,
+                    vk_image_layout(layout),
+                );
+            }
+            if binding.storage {
+                self.write_image_descriptor(
+                    1,
+                    binding.storage_slot,
+                    vk::DescriptorType::STORAGE_IMAGE,
+                    binding.view,
+                    vk::ImageLayout::GENERAL,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn register_sampled_image(
+        &self,
+        view: ImageViewHandle,
+        layout: ImageLayout,
+    ) -> Result<u32> {
+        let mut binding = RhiImageBinding::sampled(view, layout);
+        self.register_images(std::slice::from_mut(&mut binding))?;
+        Ok(binding.sampled_slot)
     }
 
     /// Schedule a sampled bindless slot for reuse once the GPU reaches `retire_timeline`.
     pub fn retire_sampled_image(&self, slot: u32, retire_timeline: u64) {
         self.sampled
             .retire(&self.device, self.set, slot, retire_timeline);
-    }
-
-    pub fn register_storage_image(&self, view: ImageViewHandle) -> u32 {
-        let slot = self.storage.alloc("storage image");
-        self.device.validation.binding(self.set, 1, slot, view);
-        self.write_image_descriptor(
-            1,
-            slot,
-            vk::DescriptorType::STORAGE_IMAGE,
-            view,
-            vk::ImageLayout::GENERAL,
-        );
-        slot
     }
 
     /// Schedule a storage bindless slot for reuse once the GPU reaches `retire_timeline`.
@@ -349,6 +429,9 @@ impl BindlessHeap {
         view: ImageViewHandle,
         layout: vk::ImageLayout,
     ) {
+        self.device
+            .validation
+            .binding(self.set, binding, slot, view);
         let img = [vk::DescriptorImageInfo::default()
             .image_view(vk_image_view(view))
             .image_layout(layout)];

@@ -6,7 +6,7 @@ use crate::rdg::transient::{
 };
 use crate::rdg::{ObservedPassLifetimes, RdgAliasRegion};
 use anyhow::Result;
-use engine_rhi::{Format, ImageLayout, ImageUsage, ImageViewHandle};
+use engine_rhi::{Format, ImageLayout, ImageUsage, ImageViewHandle, RhiImageBinding};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuImage, TransientImage, TransientMemoryHeap,
     VulkanDevice,
@@ -54,25 +54,29 @@ impl AllocatedTransient {
         self.sampled_slot != u32::MAX || !self.mip_sampled_slots.is_empty()
     }
 
-    /// Only publish after every image and view in the batch has been created.
-    /// Cache hits keep their slots, which may still be referenced by the GPU.
-    fn publish_slots(&mut self, bindless: &BindlessHeap) {
-        if self.has_slots() {
-            return;
-        }
-        let ro = ImageLayout::ShaderReadOnlyOptimal;
+    fn views(&self) -> &[ImageViewHandle] {
         if self.key.per_mip_views {
-            self.mip_sampled_slots.reserve(self.mip_views.len());
-            self.mip_storage_slots.reserve(self.mip_views.len());
-            for &view in &self.mip_views {
-                self.mip_sampled_slots
-                    .push(bindless.register_sampled_image(view, ro));
-                self.mip_storage_slots
-                    .push(bindless.register_storage_image(view));
-            }
+            &self.mip_views
         } else {
-            self.sampled_slot = bindless.register_sampled_image(self.image.view, ro);
-            self.storage_slot = bindless.register_storage_image(self.image.view);
+            std::slice::from_ref(&self.image.view)
+        }
+    }
+
+    fn adopt_slots(&mut self, bindings: &[RhiImageBinding]) {
+        debug_assert!(
+            self.views()
+                .iter()
+                .copied()
+                .eq(bindings.iter().map(|b| b.view))
+        );
+        if self.key.per_mip_views {
+            self.mip_sampled_slots
+                .extend(bindings.iter().map(|b| b.sampled_slot));
+            self.mip_storage_slots
+                .extend(bindings.iter().map(|b| b.storage_slot));
+        } else {
+            self.sampled_slot = bindings[0].sampled_slot;
+            self.storage_slot = bindings[0].storage_slot;
         }
     }
 
@@ -171,6 +175,7 @@ impl TransientTargetPool {
         display_extent: [u32; 2],
         descs: &[TransientImageDesc],
         plan: Option<&TransientLifetimePlan>,
+        attachments: &mut Vec<RhiImageBinding>,
     ) -> Result<Self> {
         let mut pool = Self {
             topology_hash: 0,
@@ -188,16 +193,19 @@ impl TransientTargetPool {
             gantt: Vec::new(),
         };
         let dummy_del = DeferredDeletionQueue::default();
-        pool.repack(TransientTargetRepack {
-            device,
-            bindless,
-            deletions: &dummy_del,
-            input_extent,
-            display_extent,
-            descs,
-            plan,
-            retire_tl: 0,
-        })?;
+        pool.repack_with_attachments(
+            TransientTargetRepack {
+                device,
+                bindless,
+                deletions: &dummy_del,
+                input_extent,
+                display_extent,
+                descs,
+                plan,
+                retire_tl: 0,
+            },
+            attachments,
+        )?;
         Ok(pool)
     }
 
@@ -358,6 +366,44 @@ impl TransientTargetPool {
     /// Repack transient images in place using persistent pooled physical heaps and
     /// `PlacedResourceCache` (avoids reallocating `VkDeviceMemory` or `VkImage` on hit!).
     pub fn repack(&mut self, req: TransientTargetRepack<'_>) -> Result<()> {
+        self.repack_with_attachments(req, &mut Vec::new())
+    }
+
+    // New viewports publish the guides, persistent targets and initial
+    // transient views in one batch. Steady repacks only request cache misses.
+    fn publish_images(
+        &mut self,
+        heap: &BindlessHeap,
+        bindings: &mut Vec<RhiImageBinding>,
+    ) -> Result<()> {
+        let prefix = bindings.len();
+        let ro = ImageLayout::ShaderReadOnlyOptimal;
+        for item in self.items.iter().filter(|item| !item.has_slots()) {
+            bindings.extend(
+                item.views()
+                    .iter()
+                    .map(|&view| RhiImageBinding::paired(view, ro)),
+            );
+        }
+        let result = heap.register_images(bindings);
+        if result.is_ok() {
+            let mut slots = &bindings[prefix..];
+            for item in self.items.iter_mut().filter(|item| !item.has_slots()) {
+                let (current, rest) = slots.split_at(item.views().len());
+                item.adopt_slots(current);
+                slots = rest;
+            }
+            debug_assert!(slots.is_empty());
+        }
+        bindings.truncate(prefix);
+        result
+    }
+
+    fn repack_with_attachments(
+        &mut self,
+        req: TransientTargetRepack<'_>,
+        attachments: &mut Vec<RhiImageBinding>,
+    ) -> Result<()> {
         // Keep the current bindings intact until every required heap is available.
         self.needs_repack = true;
         let mut resolved = self.resolve_specs(&req)?;
@@ -425,10 +471,11 @@ impl TransientTargetPool {
             req.deletions.push(req.retire_tl, evicted);
         }
 
+        self.publish_images(req.bindless, attachments)
+            .inspect_err(|_| self.release_items(&req))?;
         self.topology_hash = req.plan.map_or(0, |p| p.topology_hash);
         self.gantt.reserve(self.items.len());
-        for (item, spec) in self.items.iter_mut().zip(&resolved.specs) {
-            item.publish_slots(req.bindless);
+        for (item, spec) in self.items.iter().zip(&resolved.specs) {
             self.packed_intervals.insert(item.name, spec.interval);
             self.gantt.push(make_gantt_bar(
                 item.name,
@@ -460,6 +507,16 @@ impl TransientTargetPool {
         deletions: &DeferredDeletionQueue,
         retire_tl: u64,
     ) {
+        self.retire_slots(bindless, deletions, retire_tl);
+        deletions.push(retire_tl, self);
+    }
+
+    pub(in crate::gpu_scene) fn retire_slots(
+        &mut self,
+        bindless: &BindlessHeap,
+        deletions: &DeferredDeletionQueue,
+        retire_tl: u64,
+    ) {
         for item in &self.items {
             item.retire_slots(bindless, retire_tl);
         }
@@ -467,6 +524,5 @@ impl TransientTargetPool {
             cached.retire_slots(bindless, retire_tl);
             deletions.push(retire_tl, cached);
         }
-        deletions.push(retire_tl, self);
     }
 }
