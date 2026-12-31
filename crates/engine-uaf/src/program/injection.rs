@@ -89,6 +89,10 @@ pub(super) struct ActiveSlot {
 }
 
 impl ActiveSlot {
+    pub(super) fn belongs_to(&self, graph: &EvaluationGraph, actor: EntityId) -> bool {
+        self.id.graph == graph.id && self.id.actor == actor
+    }
+
     pub(super) fn is_live(&self) -> bool {
         self.source.is_some() || self.dead_blend.is_some()
     }
@@ -266,8 +270,11 @@ impl EvaluationGraph {
             site: site_idx,
             serial: state.serial,
         };
+        // Mounting can precede the next Update. A recycled site index does
+        // not make an older graph's capture compatible with this pose layout.
         let dead_blend = state.slots[site_idx]
             .as_ref()
+            .filter(|old| old.belongs_to(self, actor.entity))
             .and_then(|old| old.source.as_ref())
             .and_then(|src| capture_source_dead_blend(src, blend_in.max(0.12)));
         let dead_duration = if dead_blend.is_some() {
@@ -365,6 +372,9 @@ impl EvaluationGraph {
         let Some(Some(slot)) = state.slots.get_mut(site_idx) else {
             return false;
         };
+        if !slot.belongs_to(self, actor.entity) {
+            return false;
+        }
         let dur = blend_out_s.unwrap_or(def.default_blend_out_s).max(0.0);
         if dur > 1e-4
             && let Some(src) = slot.source.take()
@@ -397,7 +407,7 @@ impl EvaluationGraph {
             .slots
             .get(site_idx)?
             .as_ref()?;
-        if !slot.is_live() {
+        if !slot.belongs_to(self, actor.entity) || !slot.is_live() {
             return None;
         }
         let clip_name = match slot.source.as_ref() {

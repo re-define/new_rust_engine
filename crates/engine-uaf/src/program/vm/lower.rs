@@ -132,7 +132,7 @@ impl EvaluationVm {
                     .as_ref()
                     .and_then(|s| s.slots.get(idx))
                     .and_then(Option::as_ref)
-                    .is_some_and(|slot| slot.is_live())
+                    .is_some_and(|slot| slot.belongs_to(graph, inst.entity) && slot.is_live())
                 {
                     self.pending.push(Work::Run(Task::InjectionSite(idx)));
                 }

@@ -19,6 +19,10 @@
 
 [`CapturePoseHistory`](../../crates/engine-uaf/src/program/vm/eval.rs) 先暂存浮点通道。正向运动学求值后，`record` 仅在采样到期时将通道与姿态写入同一槽，稳定通道复用原有名称。外部显式调用 `record_curves` 仍可修订最新槽。非固定步角色选择 `Published` 时，[物理融合](../../crates/engine-sim/src/sim_runtime/animation/post.rs) 仅能修订同一时间戳的槽。采样间隔内查询关节和曲线，以最近样本的实际年龄作为插值起点。脚部速度的分母为相邻两个样本的时间差。
 
+### 图重载和打断
+
+[动态动作层](../../crates/engine-uaf/src/program/dynamic.rs)和[注入站点](../../crates/engine-uaf/src/program/injection.rs)以实体和图代次区分同名槽。重载会关闭旧通知窗口并清除残姿。Update 后入队的动作等下一次 Update，不能改写当前求值快照。每一个栈独立限制存活层数，连续打断时冻结的过渡源也计入限额。超额层只保留短期衰减的姿态。
+
 ### 自动步态与缺片
 
 `AnimationGraph::locomotion` 根据水平速度给出目标步态。`MotionBank::locomotion_range` 再查可用片段。没有 PoseSearch 和旧式 KD 索引时，缺跑步改用步行，缺步行改用跑步，两者都缺时尝试待机。回退使用实际选中步态的参考速度。没有任何匹配片段时保持无范围约束。状态机仍报告物理状态，实际片段要查 `current_sample` 所在区间。验证动作还要核对最终姿态或蒙皮矩阵，连续变化的样本编号也可能来自待机循环。

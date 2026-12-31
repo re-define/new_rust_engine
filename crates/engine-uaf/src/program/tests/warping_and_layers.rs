@@ -348,3 +348,82 @@ fn chooser_table_continuing_pose_bias_curve_and_two_actor_interaction_alignment(
     assert_eq!(asym.target_a.target_pos, DVec3::new(5.0, 0.0, 0.0));
     assert!((asym.target_b.target_pos - DVec3::new(5.0, 0.0, 1.2)).length() < 1e-4);
 }
+
+const REBIND_SITE: &[u8] = br#"{
+        "root":"socket","nodes":[
+            {"id":"base","op":"sequence","clip":"idle_41"},
+            {"id":"socket","op":"injection_site","site":"hand","input":"base"}
+        ]
+    }"#;
+
+#[test]
+fn injection_rebind_isolates_the_same_site_before_the_new_graphs_first_update() {
+    let mut old_bank = bank();
+    old_bank.set_evaluation_graph(REBIND_SITE).unwrap();
+    let stack = TraitStack::default();
+    let mut a = actor(&old_bank, 24);
+    let graph = old_bank.graph.evaluation();
+    let old = graph
+        .inject_clip(&mut a, "hand", "walk_41", &old_bank, true, Some(0.))
+        .unwrap();
+    stack.tick(&context(&old_bank), &mut a);
+    assert_eq!(graph.active_injection(&a, "hand").unwrap().id, old);
+    let captured = |a: &UafInstance| {
+        a.program.injections.as_ref().unwrap().slots[0]
+            .as_ref()
+            .unwrap()
+            .dead_blend
+            .is_some()
+    };
+    let mut same = a.clone();
+    graph
+        .inject_clip(&mut same, "hand", "run_41", &old_bank, true, Some(0.1))
+        .unwrap();
+    assert!(
+        captured(&same),
+        "same-generation replacements must still decay"
+    );
+    let mut recycled = a.clone();
+    recycled.entity = EntityId::new(24, 2);
+    assert!(graph.active_injection(&recycled, "hand").is_none());
+    assert!(!graph.eject_site(&mut recycled, "hand", Some(0.1)));
+
+    let mut next_bank = bank();
+    next_bank.set_evaluation_graph(REBIND_SITE).unwrap();
+    let next = next_bank.graph.evaluation();
+    assert!(next.active_injection(&a, "hand").is_none());
+    assert!(!next.eject_site(&mut a, "hand", Some(0.1)));
+    let new = next
+        .inject_clip(&mut a, "hand", "run_41", &next_bank, true, Some(0.1))
+        .unwrap();
+    assert!(!captured(&a), "a recompiled site cannot reuse the old pose");
+    assert!(graph.active_injection(&a, "hand").is_none());
+    assert!(!graph.eject_site(&mut a, "hand", None));
+    stack.tick(&context(&next_bank), &mut a);
+    assert_eq!(next.active_injection(&a, "hand").unwrap().id, new);
+}
+
+#[test]
+fn new_injection_waits_for_its_graph_when_mounted_between_update_and_evaluation() {
+    let mut old = bank();
+    old.set_evaluation_graph(REBIND_SITE).unwrap();
+    let mut next = bank();
+    next.set_evaluation_graph(REBIND_SITE).unwrap();
+    let stack = TraitStack::default();
+    let mut a = actor(&old, 25);
+    stack.update(&context(&old), &mut a);
+    let mut baseline = a.clone();
+    stack.evaluate(&context(&old), &mut baseline);
+    next.graph
+        .evaluation()
+        .inject_clip(&mut a, "hand", "run_41", &next, true, Some(0.))
+        .unwrap();
+    stack.evaluate(&context(&old), &mut a);
+    assert_eq!(a.current_pose.rotations, baseline.current_pose.rotations);
+    assert_eq!(a.last_evaluation.samples, baseline.last_evaluation.samples);
+    stack.tick(&context(&next), &mut a);
+    assert_eq!(
+        a.last_evaluation.samples,
+        baseline.last_evaluation.samples + 1
+    );
+}

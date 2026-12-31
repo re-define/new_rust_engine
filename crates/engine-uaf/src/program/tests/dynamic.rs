@@ -398,3 +398,180 @@ fn captured_transitions_follow_evaluations_release_old_windows_and_replay() {
         );
     }
 }
+
+/// Seed the overflow through two *evaluated* actions. A batch of unevaluated
+/// queued layers would have no pose to capture and would miss the hot-swap bug.
+fn actor_with_live_overflow() -> (MotionBank, UafInstance, LayerId) {
+    let mut bank = bank();
+    let mut graph: serde_json::Value = serde_json::from_slice(LAYERS).unwrap();
+    graph["nodes"][1]["max_active_layers"] = serde_json::json!(1);
+    bank.set_evaluation_graph(graph.to_string().as_bytes())
+        .unwrap();
+    let graph = bank.graph.evaluation();
+    let stack = TraitStack::default();
+    let mut a = actor(&bank, 19);
+    graph.push_layer(&mut a, "body", "lift").unwrap();
+    stack.tick(&context(&bank), &mut a);
+    let live = graph.push_layer(&mut a, "body", "lift").unwrap();
+    stack.tick(&context(&bank), &mut a);
+    assert!(a.program.layers.as_ref().unwrap().overflow_blends[0].is_some());
+    assert_eq!(graph.layers(&a).next().unwrap().id, live);
+    (bank, a, live)
+}
+
+#[test]
+fn rebind_after_overflow_retires_removed_stacks_and_closes_the_old_window_once() {
+    let (mut bank, mut a, live) = actor_with_live_overflow();
+    bank.set_evaluation_graph(
+        br#"{"root":"rest","nodes":[{"id":"rest","op":"sequence","clip":"idle_41"}]}"#,
+    )
+    .unwrap();
+    let stack = TraitStack::default();
+    stack.tick(&context(&bank), &mut a);
+    assert_eq!(a.notifies().len(), 1);
+    assert_eq!(
+        (a.notifies()[0].layer, a.notifies()[0].kind),
+        (Some(live), NotifyKind::End)
+    );
+    assert!(
+        a.program
+            .layers
+            .as_ref()
+            .is_none_or(|s| s.entries.is_empty() && s.overflow_blends.is_empty())
+    );
+    stack.tick(&context(&bank), &mut a);
+    assert!(a.notifies().is_empty());
+}
+
+#[test]
+fn rebind_after_overflow_preserves_new_requests_without_reusing_same_named_stack_state() {
+    let (mut bank, mut a, old) = actor_with_live_overflow();
+    bank.set_evaluation_graph(LAYERS).unwrap();
+    let graph = bank.graph.evaluation();
+    let new = graph.push_layer(&mut a, "body", "lift").unwrap();
+    assert!(!graph.stop_layer(&mut a, old));
+    assert!(graph.layer_mut(&mut a, old).is_none());
+    let stack = TraitStack::default();
+    stack.tick(&context(&bank), &mut a);
+    assert!(a.program.layers.as_ref().unwrap().overflow_blends[0].is_none());
+    assert_eq!(graph.layers(&a).map(|l| l.id).collect::<Vec<_>>(), [new]);
+    assert_eq!(
+        a.notifies()
+            .iter()
+            .map(|n| (n.layer, n.kind))
+            .collect::<Vec<_>>(),
+        [(Some(old), NotifyKind::End), (Some(new), NotifyKind::Begin)]
+    );
+    assert!(!graph.stop_layer(&mut a, old));
+    assert!(graph.stop_layer(&mut a, new));
+}
+
+#[test]
+fn every_dynamic_stack_honors_its_limit_beyond_the_first_sixteen_slots() {
+    use serde_json::json;
+    let mut bank = bank();
+    let mut nodes = vec![json!({"id":"base","op":"sequence","clip":"idle_41"})];
+    let mut base = String::from("base");
+    for i in 0..17 {
+        let id = format!("layer_{i}");
+        nodes.push(json!({
+            "id":id,"op":"blend_stack","base":base,"max_active_layers":1,
+            "actions":{"step":{"graph":{
+                "root":"play","nodes":[{"id":"play","op":"sequence","clip":"walk_41"}]
+            }}}
+        }));
+        base = id;
+    }
+    bank.set_evaluation_graph(json!({"root":base,"nodes":nodes}).to_string().as_bytes())
+        .unwrap();
+    let graph = bank.graph.evaluation();
+    let stack = TraitStack::default();
+    let mut a = actor(&bank, 20);
+    let old = graph.push_layer(&mut a, &base, "step").unwrap();
+    stack.tick(&context(&bank), &mut a);
+    let new = graph.push_layer(&mut a, &base, "step").unwrap();
+    stack.tick(&context(&bank), &mut a);
+    assert_eq!(graph.layers(&a).map(|l| l.id).collect::<Vec<_>>(), [new]);
+    assert!(!graph.stop_layer(&mut a, old));
+}
+
+#[test]
+fn queued_transition_waits_for_its_own_update_when_the_previous_graph_still_needs_evaluation() {
+    let mut old = bank();
+    old.set_evaluation_graph(LAYERS).unwrap();
+    let mut next = bank();
+    let mut data = interruption_graph();
+    // The new action index lies outside the old stack's action table. A
+    // non-live method allocates a capture as soon as the request is queued.
+    data["nodes"][1]["actions"]["tap"]["blend"] = serde_json::json!({"method":"dead_blend"});
+    next.set_evaluation_graph(data.to_string().as_bytes())
+        .unwrap();
+    let stack = TraitStack::default();
+    let mut a = actor(&old, 21);
+    stack.update(&context(&old), &mut a);
+    let mut baseline = a.clone();
+    stack.evaluate(&context(&old), &mut baseline);
+    let graph = next.graph.evaluation();
+    let layer = graph.transition_to(&mut a, "body", "tap", 0.25).unwrap();
+    stack.evaluate(&context(&old), &mut a);
+    assert_eq!(a.current_pose.rotations, baseline.current_pose.rotations);
+    assert_eq!(a.last_evaluation.samples, baseline.last_evaluation.samples);
+    assert_eq!(graph.layers(&a).next().unwrap().phase, LayerPhase::Queued);
+    stack.tick(&context(&next), &mut a);
+    let entered = graph.layers(&a).next().unwrap();
+    assert_eq!((entered.id, entered.phase), (layer, LayerPhase::Entering));
+}
+
+#[test]
+fn repeated_live_interruptions_bound_suspended_sources_and_retire_their_windows() {
+    let mut bank = bank();
+    let mut data = interruption_graph();
+    data["nodes"][1]["max_active_layers"] = serde_json::json!(2);
+    bank.set_evaluation_graph(data.to_string().as_bytes())
+        .unwrap();
+    let graph = bank.graph.evaluation();
+    let mut a = actor(&bank, 26);
+    let stack = TraitStack::default();
+    let mut ctx = context(&bank);
+    ctx.dt = 0.05;
+    let lift = graph.push_layer(&mut a, "body", "lift").unwrap();
+    stack.tick(&ctx, &mut a);
+    assert_eq!(
+        (a.notifies()[0].layer, a.notifies()[0].kind),
+        (Some(lift), NotifyKind::Begin)
+    );
+    let mut closed = 0;
+    for i in 0..12 {
+        let next = graph.transition_to(&mut a, "body", "brace", 0.4).unwrap();
+        for _ in 0..2 {
+            stack.tick(&ctx, &mut a);
+            let mut layers = graph.layers(&a);
+            let source = layers.next().unwrap();
+            assert!(source.suspended);
+            assert_eq!(layers.next().unwrap().id, next);
+            assert!(
+                layers.next().is_none(),
+                "unbounded source at interruption {i}"
+            );
+            assert!(
+                a.last_evaluation.samples <= 3,
+                "expected base and at most two actions"
+            );
+            closed += a
+                .notifies()
+                .iter()
+                .filter(|n| n.layer == Some(lift) && n.kind == NotifyKind::End)
+                .count();
+        }
+        if i == 1 {
+            assert!(a.program.layers.as_ref().unwrap().overflow_blends[0].is_some());
+            assert!(!graph.stop_layer(&mut a, lift));
+        }
+    }
+    assert_eq!(closed, 1);
+    for _ in 0..12 {
+        stack.tick(&ctx, &mut a);
+    }
+    assert_eq!(graph.layers(&a).count(), 1);
+    assert!(a.program.layers.as_ref().unwrap().overflow_blends[0].is_none());
+}

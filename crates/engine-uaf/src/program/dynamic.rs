@@ -142,7 +142,9 @@ pub(super) struct StackDeadBlend {
 pub(super) struct State {
     serial: u64,
     pub entries: Vec<Playing>,
-    transitions: Vec<Transition>,
+    /// Newest-first transition state and live layer count for each compiled stack.
+    transitions: Vec<(Transition, usize)>,
+    overflow_graph: u64,
     /// Per-stack `DeadBlend` residual seeded when overflowing `max_active_layers`.
     pub overflow_blends: Vec<Option<StackDeadBlend>>,
 }
@@ -323,7 +325,9 @@ impl Playing {
     }
 
     pub fn needs_pose(&self) -> bool {
-        self.ramp.enter > 0. || self.capture.is_some()
+        // A transition may allocate a capture while the previous graph's
+        // evaluation is still pending. Only Update can admit the new action.
+        self.phase != LayerPhase::Queued && (self.ramp.enter > 0. || self.capture.is_some())
     }
 
     fn release(&mut self, parent: &mut timeline::Clocks) {
@@ -435,8 +439,13 @@ impl State {
         // the same stack, but never later overlays or a different stack.
         self.transitions.clear();
         self.transitions
-            .resize(graph.stacks.len(), Transition::Open);
-        if self.overflow_blends.len() < graph.stacks.len() {
+            .resize(graph.stacks.len(), (Transition::Open, 0));
+        if self.overflow_graph != graph.id {
+            // Captures belong to the old pose layout, even if stack names and
+            // indices are reused. Entries must still retire via Playing::release
+            // to close notify windows and preserve requests queued for this graph.
+            self.overflow_graph = graph.id;
+            self.overflow_blends.clear();
             self.overflow_blends
                 .resize_with(graph.stacks.len(), || None);
         }
@@ -453,14 +462,13 @@ impl State {
                 }
             }
         }
-        let mut live_counts = [0usize; 16];
         for p in self.entries.iter_mut().rev() {
             let slot = p.id.stack;
             if p.id.graph != graph.id || !active.contains(graph.stacks[slot].node) {
                 p.retire = true;
                 continue;
             }
-            let transition = &mut self.transitions[slot];
+            let (transition, live_count) = &mut self.transitions[slot];
             match transition {
                 Transition::Retire => p.retire = true,
                 Transition::Freeze => {
@@ -485,30 +493,30 @@ impl State {
                             Transition::Freeze
                         };
                     }
-                    // Enforce bounded `max_active_layers` (default 4): collapse oldest overflowed
-                    // layer into a `DeadBlend` residual to avoid pops while bounding FK cost.
-                    if !p.retire && slot < live_counts.len() {
-                        let limit = graph.stacks[slot].max_active_layers.max(1);
-                        if live_counts[slot] >= limit {
-                            p.retire = true;
-                            let dur = 0.25f32;
-                            if let Some(cap) = transition::Capture::from_two_poses(
-                                &p.instance.prev_pose,
-                                &p.instance.current_pose,
-                                p.instance.prev_dt,
-                                dur,
-                            ) {
-                                self.overflow_blends[slot] = Some(StackDeadBlend {
-                                    capture: cap,
-                                    elapsed: 0.0,
-                                    duration: dur,
-                                });
-                            }
-                        } else {
-                            live_counts[slot] += 1;
-                        }
-                    }
                 }
+            }
+            // Frozen sources still own clocks, pose buffers and evaluation work.
+            // Charge them against the same budget as live overlays, newest first.
+            if p.retire {
+                continue;
+            }
+            if *live_count < graph.stacks[slot].max_active_layers {
+                *live_count += 1;
+                continue;
+            }
+            p.retire = true;
+            let duration = 0.25;
+            if let Some(capture) = transition::Capture::from_two_poses(
+                &p.instance.prev_pose,
+                &p.instance.current_pose,
+                p.instance.prev_dt,
+                duration,
+            ) {
+                self.overflow_blends[slot] = Some(StackDeadBlend {
+                    capture,
+                    elapsed: 0.0,
+                    duration,
+                });
             }
         }
         refresh
