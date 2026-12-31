@@ -141,9 +141,61 @@ impl MaterialPassRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ShadeBindings;
+    use engine_render_core::{
+        GpuSystemGraph, RdgBufferRange, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+        RenderImageResource,
+    };
+    use engine_rhi::{
+        AccessFlags, BufferHandle, CompiledPassSubmit, Extent3D, Format, ImageAspect, ImageHandle,
+        ImageLayout, ImageViewHandle,
+    };
 
     #[test]
     fn override_uses_the_same_slot_as_the_reserve_shader() {
+        let mut graph = GpuSystemGraph::new();
+        let [albedo, normal, motion, atlas] = [1, 2, 3, 4].map(|id| {
+            graph.register_image(
+                RenderImageResource {
+                    image: ImageHandle::from_raw(id),
+                    view: ImageViewHandle::from_raw(id),
+                    format: Format::R16G16B16A16Sfloat,
+                    aspect: ImageAspect::COLOR,
+                    extent: Extent3D {
+                        width: 8,
+                        height: 8,
+                        depth: 1,
+                    },
+                    mip_levels: 1,
+                    array_layers: 1,
+                    sampled_slot: id as u32,
+                    storage_slot: id as u32,
+                },
+                ImageLayout::Undefined,
+            )
+        });
+        let args = BufferHandle::from_raw(5);
+        let args_buffer = graph.track_buffer(args);
+        let list = BufferHandle::from_raw(6);
+        let pixels = graph.track_buffer(list);
+        graph.fill_buffer("Reserve", args_buffer, 0);
+        graph.fill_buffer("Scatter", pixels, 0);
+        graph.add_system(
+            "Bake",
+            RdgQueue::Graphics,
+            vec![RdgImageAccess::all(atlas, RdgUsage::ComputeStorageWrite)],
+            vec![],
+            GpuCommand::compute(PipelineHandle::null(), &(), [1; 3]),
+            false,
+        );
+        let bindings = ShadeBindings {
+            sampled_images: vec![RdgImageAccess::all(atlas, RdgUsage::ShaderSampledRead)],
+            buffers: vec![RdgBufferRange::whole(
+                pixels,
+                RdgBufferUsage::ComputeStorageRead,
+            )],
+            args_buffer,
+        };
         let mut registry = MaterialPassRegistry::builtin();
         let extended = MaterialBinId::PBR_EXTENDED;
         registry.register(MaterialBinDesc::custom(
@@ -151,10 +203,53 @@ mod tests {
             "CustomPbr",
             |_| unreachable!(),
         ));
-        for (slot, desc) in registry.bins().iter().enumerate() {
-            assert_eq!(desc.id.0, slot);
-            assert_eq!(desc.name == "CustomPbr", desc.id == extended);
+        for desc in registry.bins() {
+            let command = bindings
+                .dispatch(desc.id)
+                .command(PipelineHandle::null(), &(), false);
+            bindings.submit(&mut graph, desc.name, [albedo, normal, motion], command);
         }
+        graph.mark_external_output(albedo);
+        let (packet, _) = graph.compile(1, vec![]).unwrap();
+        let mut dispatched = 0;
+        for pass in packet.batches.iter().flat_map(|batch| &batch.passes) {
+            let CompiledPassSubmit::ComputeDispatchIndirect {
+                name,
+                barriers,
+                args_buffer,
+                args_offset,
+                ..
+            } = pass
+            else {
+                continue;
+            };
+            assert_eq!(*name, registry.bins()[dispatched].name);
+            assert_eq!(*name == "CustomPbr", dispatched == extended.0);
+            assert_eq!(*args_buffer, args);
+            assert_eq!(*args_offset, dispatched as u64 * 16);
+            if dispatched == 0 {
+                assert!(barriers.buffer_barriers.iter().any(|b| b.buffer == args
+                    && b.dst_access.contains(AccessFlags::INDIRECT_COMMAND_READ)));
+                assert!(
+                    barriers.buffer_barriers.iter().any(|b| b.buffer == list
+                        && b.dst_access.contains(AccessFlags::SHADER_STORAGE_READ))
+                );
+                assert!(
+                    barriers
+                        .image_barriers
+                        .iter()
+                        .any(|b| b.image == ImageHandle::from_raw(4)
+                            && b.dst_access.contains(AccessFlags::SHADER_SAMPLED_READ))
+                );
+            } else {
+                assert!(
+                    barriers.image_barriers.is_empty(),
+                    "disjoint bins must overlap"
+                );
+            }
+            dispatched += 1;
+        }
+        assert_eq!(dispatched, registry.bins().len());
     }
 
     #[test]

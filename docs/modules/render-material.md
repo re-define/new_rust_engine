@@ -6,40 +6,37 @@
 
 ## 职责与边界
 
-材质阶段消费可见性、几何与纹理记录，输出供光照使用的表面属性。材质图的编译和持久归档由资产模块处理，驻留请求和物理页分配交给渲染内核。
-
-- **工作区依赖**　`engine-assets`、`engine-render-core`、`engine-rhi`（构建依赖 `engine-shader-build`；依赖边界见 [contracts-and-interfaces.md](../contracts-and-interfaces.md)）
+[默认渲染图](../../crates/engine-runtime/src/render_systems.rs)调用 `add_material_systems`，注册运行时虚拟纹理烘焙、可见像素分类和表面求值。着色阶段从 [VisBuffer64](render-geometry.md) 重建几何并写出供光照使用的表面属性。材质程序编译与持久归档归[资产模块](engine-assets.md)，纹理驻留、物理页分配与上传归[渲染内核](engine-render-core.md)。
 
 ## 数据流与生命周期
 
-可见像素按材质划分工作，求值时重建插值与导数，再执行对应材质路径。缺失的纹理页使用可用层级并上报需求。运行时虚拟纹理在写入后发布给采样阶段。
+### 运行时虚拟纹理
 
-### 协作模块与运行条件
+[页表](../../crates/engine-render-api/src/rvt/page_table.rs)根据优先级和可回收槽位分配任务。默认每卷每帧 8 页，脏页积压时可加倍，单卷上限 32 页。四卷最多合计 128 页。[渲染内核](../../crates/engine-render-core/src/virtual_texture/rvt_gpu.rs)按卷生成本帧 `GpuRvtFinalizeJob` 表，按页裁剪图章。只有存在待烘焙任务和临时图集时才录制 `RvtBake`，它排在 `InstancePatches` 之后、硬件绘制、软件三角形和细分之前。
 
-`render-material` 承接 `VisBuffer64`，将全屏异构图元解码为 **16 B/px Slim GBuffer** 并维护运行时地形虚拟纹理（共 **14 个着色器目标**　12 Compute + 2 Raster）：
+[烘焙阶段](../../crates/render-material/src/rvt_bake.rs)按原顺序每 32 页分批。每批配对以下两个步骤。
 
-1. **`RvtBakeStage` 批量增量运行时虚拟纹理烘焙（`src/rvt_bake.rs`）**　在硬件光栅、软件三角形光栅与曲面细分之前，将本帧最多 32 个脏页合批进单次 `"RvtRasterTiles"` 图形 Pass（通过 `RenderEncoder::set_viewport_scissor` 俯视正交光栅化至 `8×4` 网格 `1088×544` Scratch MRT，每格 `136×136` 含 4 px 环绕边框；`normalMatrix` 处理非均匀缩放法线、不钳制深度、`RVT_BAKE_PASS` 强制 `0.0` 静态湿度并复用 `octEncode`），随后由单次 `[17, 17, batch_len]` `"RvtFinalizeTiles"` 计算 Pass 读取 CPU 逐页 AABB 预裁剪后的 `GpuRvtFinalizeJob` 融合动态 `GpuRvtStamp`（仅在命中图章修改反照率时执行 sRGB/线性往返）写入三层持久 RVT 物理图集；采样端 `shaders/core/rvt.slang` 持直接 `GpuRvtVolumeTable*` 指针、支持 Toon 仅底色采样快路径（跳过法线图集与四倍频噪声）并对 4-tap 高度/梯度模板执行边界钳制与 `.w >= 0.25` 覆盖率守卫。
-2. **8×8 Morton Z 序 7 分箱管线（`MaterialCount -> MaterialReserve -> MaterialScatter`）**　计数与散射采用无 LDS、无原子、无屏障的 8 路 Wave XOR 蝶形规约，按局部空间相关性聚合相同着色模型的像素，并将带 SSA `SurfaceProgram`、Cutout、RVT 或 Nanite 位移的 PBR 材质分流至 `MATERIAL_PBR_EXTENDED`（保持标准 `cs_pbr` 无 VM/RVT/细分分支），通过 2D 间接网格绕过 Vulkan 65535 维调度上限。
-3. **解析重心微分 + 位移微三角形 2 次迭代重心逆解**　常规三角形直接由屏幕边矩阵解析求导（含精确符号 `grad_u/grad_v` 与计算 `lod`）；Nanite 曲面细分位移表面（经 `!is_dag_tri` 门控与世界空间 `invert3x3` 浮雕梯度）从 `VisBuffer64` 深度反推位移前基底重心坐标 `(u, v, w)` 与 `ddx/ddy`，无需额外微三角形编号位；蒙皮角色由 `skinVertexDual<BIN>` 与 `prev_off` 守卫重建前后帧位置，SGGX 体素砖块结合 `inst_scale`、解析 `ddx/ddy` 与 `ASSEMBLY_PART_NONE` 守卫着色。
-4. **16 寄存器 SSA 材质虚拟机、Schüler 余切空间法线与 7 路并发 GBuffer 写出**　`material_eval` 采用带手性符号 `s` 的 Schüler 余切空间（适配 OpenGL/glTF 法线贴图），`shaders/core/svt.slang` 采用 Ben Golus Whiteout `planarNormal` 混合，并在命中 `rvt_cached_terrain` 时跳过重复 `MAT_FLAG_BASE_SCALE` 与 SSA VM 求值；7 个 `MaterialShadeBin_*` 以 `ComputeStorageOverlap` 并发写入不相交像素集，输出 `GBuf_Albedo`、`GBuf_Normal`、`surface_buf`、`MotionVectors` 与 SVT 页请求反馈。
+1. `RvtRasterTiles` 清空临时附件的活动区域。网格为 8 列 4 行，每格为包含四边各 4 像素边框的 136×136 纹素。CPU 以双精度世界坐标测试写入实例与带边框瓦片的相交，保留恰好相切的实例。首个命中设置该格视口和裁剪矩形，后续绘制沿用它。同一次级命令缓冲中，索引缓冲和索引类型均相同即可复用绑定。没有写入实例的格子仍保留清空值。着色器经帧描述符读取 `world_surface_buf`，与相机、实例和网格表一起登记图形阶段读依赖。
+2. [RvtFinalizeTiles](../../shaders/material/rvt_bake.slang) 以 `[17, 17, batch_len]` 派发。每批从临时图集左上角重新排布，`job_offset + tid.z` 仍索引整帧任务表。只登记本批出现的卷及其实际图层，无图章的批次不读取图章缓冲。输出写入持久图集后供几何与材质采样。图章修改反照率时才进行 sRGB 与线性 RGB 的往返转换。
 
-### 模块构成、开放注册表与 RVT 契约
+**RVT 调色与覆雪顺序**　`fs_rvt_bake` 对带 `VERTEX_PALETTE | TOP_COAT` 的普通 Toon 写入材质保存干地颜色，并以坡度、海拔、噪声及材质强度计算静态遮罩（自定义 SSA 程序、`BASE_SCALE` 与覆盖强度 `> 1` 保持原求值顺序）。终态合成时脚印与车辙压低遮罩、步道贴花保留底层。`rvtSampleSurface` 先将图集颜色解码到线性 RGB，对遮罩 $m$ 以 $m\,\operatorname{saturate}(\text{palette\_weight})$ 在原色与三行矩阵变换色间插值，再按 $0.94\,m\,\operatorname{saturate}(\text{coat\_altitude.z})$ 混合底色、粗糙度与 `coat_tint_rough`（草叶叶尖的调色与覆雪权重额外乘以自身 `coat_strength`。缺页时按几何重建静态遮罩以相同顺序求值）。颜色图集 Alpha 与 `GpuWorldSurfaceParams` 布局见 [data-structures-and-abi.md](../data-structures-and-abi.md)。
 
-- **源码分工**　`src/lib.rs`（系统编排、RDG 读写声明、分箱与并发 ShadeBin 调度）、`src/registry.rs`（`MaterialBinId`、`MaterialBinDesc`、`MaterialPassRegistry`）、`src/pipelines.rs`（`MaterialPipelines` 与惰性 `RvtPipelines`）、`src/rvt_bake.rs`（`RvtBakeStage` 光栅烘焙与图章终态合成）、`build.rs`（14 个 Slang 目标）。
-- **Push Constants**　`MaterialReservePush` (16 B)、`MaterialBinScatterPush` (24 B)、`MaterialBinPush` (32 B)、`RvtFinalizeBatchPush` (32 B)、`MaterialResolvePush` (40 B)、`RvtRasterPush` (40 B)。
-- **开放分箱注册表 `MaterialPassRegistry`**　默认注册 7 个内置分箱（`0 = PBR`, `1 = Toon`, `2 = Foliage`, `3 = Water`, `4 = Emitter`, `5 = Terrain`, `6 = PBR_Extended` [当启用 SSA `SurfaceProgram`、Alpha Cutout、`COVERAGE_PAIR`、`UV_LUT`、RVT 或 Nanite 位移细分时自动从 Bin 0 分流至 Bin 6]）。插件通过 `MaterialBinDesc::custom` 与 `MaterialPassRegistry::register` 替换已有槽位（每槽对应 `mat_args_buf` 中的 16 B 间接调度参数，注册时拒绝越界编号与重名 Pass）。扩容槽位须同步更新 GPU ABI、分类/预留/散射着色器与解析管线。
-- **RVT 顺序、预算与读写声明**　`RvtBake` 在 `InstancePatches` 后、`HardwareRaster` / `SoftTriangles` / `TessClusters` 前执行，复用 `RVT_COLOR_FORMATS` 与 `SVT_TILE_STRIDE`。默认每卷每帧烘焙 8 页（脏页突增时追加预算，每批至多 32 页）。`RvtRasterTiles` 通过帧描述符读取当前帧槽 `world_surface_buf`（与帧描述符、相机、实例和网格表一同登记为 `GraphicsStorageRead`）。
-- **RVT 调色与覆雪顺序**　`fs_rvt_bake` 对带 `VERTEX_PALETTE | TOP_COAT` 的普通 Toon 写入材质保存干地颜色，并以坡度、海拔、噪声及材质强度计算静态遮罩（自定义 SSA 程序、`BASE_SCALE` 与覆盖强度 `> 1` 保持原求值顺序）；终态合成时脚印与车辙压低遮罩、步道贴花保留底层。`rvtSampleSurface` 先将图集颜色解码到线性 RGB，对遮罩 $m$ 以 $m\,\operatorname{saturate}(\text{palette\_weight})$ 在原色与三行矩阵变换色间插值，再按 $0.94\,m\,\operatorname{saturate}(\text{coat\_altitude.z})$ 混合底色、粗糙度与 `coat_tint_rough`（草叶叶尖的调色与覆雪权重额外乘以自身 `coat_strength`；缺页时按几何重建静态遮罩以相同顺序求值）。颜色图集 Alpha 与 `GpuWorldSurfaceParams` 布局见 [data-structures-and-abi.md](../data-structures-and-abi.md)。
-- **设备地址与同步**　每个材质计算入口显式读取帧描述符；计数与着色复用 `track_visibility_lists` 并声明相机、实例与装配表依赖；审计计数读取材质程序并写反馈；解析阶段额外读取网格表、骨骼、上帧模型与天气参数；预留阶段写间接参数，RDG 由 `DispatchSize::Indirect` 自动登记间接读取。
+### 可见像素分箱与资源声明
+
+- [计数](../../shaders/material/material_bin_count.slang)按 8×8 瓦片的 Morton 顺序解码可见性，清空天空像素并把法线图的 W 设为 `-1`。每像素的 [4 位分类码](../../shaders/core/visbuf.slang) 以低 3 位存分箱、高 1 位存阴影投射标志，类别 7 保留给天空和越界像素。8 路 Wave XOR 用于打包分类码，像素计数仍按波内相同分箱聚合后原子累加。审计变体另读程序首字并写反馈。
+- [预留](../../shaders/material/material_bin_reserve.slang)按屏幕像素数裁剪并分配连续区间，写回分箱元数据与间接调度参数。[散射](../../shaders/material/material_bin_scatter.slang)广播已缓存的分类码，按波前原子预留列表位置，避免再次读取可见性、实例与材质。
+- [材质解析](../../crates/render-material/src/lib.rs)与计数阶段复用 `track_visibility_lists`。首次执行解析时，`ShadeBindings` 在当前视口的帧黑板中缓存 RDG 资源号，包括驻留材质程序、蒙皮和历史模型、天气、页表、图集、像素列表与反馈。后续分箱复用这些编号，各自登记完整访问，逐次从当前黑板取得输出图。重绑视口目标时会创建[新黑板](../../crates/engine-render-core/src/systems/record.rs)，编号不跨图使用。
+- 七个分箱以 `ComputeStorageOverlap` 写入互斥的颜色、法线和运动矢量像素集，`surface_buf` 与 SVT 请求反馈登记为 `ComputeAtomicOverlap`。每个间接槽占四个 32 位字，前三个为派发维度，第四个为像素数。RDG 从 `DispatchSize::Indirect` 登记间接读取。缓存的访问列表不包含固定分箱偏移。
+- [表面求值](../../shaders/material/material_eval.slang)使用带手性符号的 Schüler 余切空间法线和 16 寄存器 SSA 材质程序。已命中地形 RVT 时跳过重复的 `MAT_FLAG_BASE_SCALE` 和程序求值。蒙皮由 `skinVertexDual` 重建前后帧位置，SGGX 砖块通过装配标记区分已绑定骨骼的部件。
 
 ### 计算方法与适用条件
 
 #### 解析透视重心偏导与 2 次迭代位移重心逆解（`shaders/material/material_resolve.slang`、`shaders/geometry/tessellation.slang`）
-1. **解析重心与屏幕梯度（`computeAnalyticBary`）**　设裁剪空间三顶点逆 $w$ 为 $w_i^{-1} = 1 / c_{i,w}$，由 2D NDC 边矩阵求逆得线性斜率向量 $\mathbf{D}, \mathbf{E}$，透视权重 $\boldsymbol{\lambda} = \frac{\mathbf{w}_{\text{num}}}{\sum w_{\text{num}}}$ 的精确解析屏幕偏导为：
-   $$\frac{\partial \boldsymbol{\lambda}}{\partial x} = \frac{\mathbf{D}_w - \boldsymbol{\lambda}\sum D_w}{\sum w_{\text{num}}}\cdot \frac{2}{W}, \qquad \frac{\partial \boldsymbol{\lambda}}{\partial y} = \frac{\mathbf{E}_w - \boldsymbol{\lambda}\sum E_w}{\sum w_{\text{num}}}\cdot \left(-\frac{2}{H}\right)$$
-2. **位移微表面逆投影重心求解（`computeDisplacedBary`）**　从像素 `(px, py)` 与 `VisBuffer64` 位移后深度 $z_{\text{rev}}$ 反投影得到模型局部 3D 点 $\mathbf{p}_{\text{px}}$，执行 2 次不动点迭代：
-   - 沿基底面法线投影求当前 $\mathbf{uvw}$ 并插值法线 $\mathbf{n}_{\text{interp}} = \sum \mathbf{n}_i\,uvw_i$；
-   - 估算标量位移高度 $h = \frac{(\mathbf{p}_{\text{px}} - \sum \mathbf{p}_i\,uvw_i)\cdot\mathbf{n}_{\text{interp}}}{\|\mathbf{n}_{\text{interp}}\|^2}$；
+1. **解析重心与屏幕梯度**　普通三角形由屏幕边矩阵求得斜率 $\mathbf{D},\mathbf{E}$，分别乘各顶点逆 $w$ 得到 $\mathbf{D}_w,\mathbf{E}_w$。令 $s=\sum_i w_{\text{num},i}$，透视重心为 $\boldsymbol{\lambda}=\mathbf{w}_{\text{num}}/s$。两个屏幕轴在本路径的 NDC 步长均为正。退化三角形回退到等权重和零偏导。
+   $$\frac{\partial \boldsymbol{\lambda}}{\partial x} = \frac{\mathbf{D}_w - \boldsymbol{\lambda}\sum D_w}{s}\cdot \frac{2}{W}, \qquad \frac{\partial \boldsymbol{\lambda}}{\partial y} = \frac{\mathbf{E}_w - \boldsymbol{\lambda}\sum E_w}{s}\cdot\frac{2}{H}$$
+2. **位移微表面逆投影重心求解**　对非基础 PBR 分箱中启用细分的 DAG 三角形，由可见深度反投影得到模型局部点 $\mathbf{p}_{\text{px}}$。[解析着色器](../../shaders/material/material_resolve.slang)调用 `computeDisplacedBary` 做两次不动点迭代。
+   - 沿基底面法线投影求当前 $\mathbf{uvw}$ 并插值法线 $\mathbf{n}_{\text{interp}} = \sum \mathbf{n}_i\,uvw_i$。
+   - 估算标量位移高度 $h = \frac{(\mathbf{p}_{\text{px}} - \sum \mathbf{p}_i\,uvw_i)\cdot\mathbf{n}_{\text{interp}}}{\|\mathbf{n}_{\text{interp}}\|^2}$。
    - 沿各自顶点法线平移虚拟基底三角形 $\tilde{\mathbf{p}}_i = \mathbf{p}_i + h\,\mathbf{n}_i$ 更新投影，最终将右/下相邻像素视线与收敛切平面求交获得无接缝各向异性纹理梯度 `ddx, ddy`。
 
 #### 16 B/px Slim GBuffer 与 2D 间接派发
@@ -48,13 +45,15 @@
 
 ## 修改与扩展
 
-新材质类别从 `MaterialPassRegistry` 接入。为每个分支定义默认输出和未识别类别处理。新增材质指令要同步资产编译、着色器解释、位编码及离线缓存版本。
+[MaterialPassRegistry](../../crates/render-material/src/registry.rs) 固定七个槽位，依次为 PBR、Toon、Foliage、Water、Emitter、Terrain 和 PBR Extended。基础 PBR 带程序、透明裁切、联合覆盖、UV 查表、RVT 或细分标志时分流到扩展槽。插件用 `MaterialBinDesc::custom` 和 `register` 替换已有槽，再通过 `add_material_systems_with` 注册。越界编号或与其他槽重名会在登记时失败。
+
+增加槽位须同步调整 GPU ABI、分类码保留位、阴影投射判断、预留、散射和解析。增改着色器时核对[构建目标](../../crates/render-material/build.rs)与 Rust 推送常量的布局断言。修改材质指令还须同步资产编译、解释器和离线缓存版本。
 
 ## 验证与排障
 
-在仓库根目录运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。
+在仓库根目录运行 `cargo test -p render-material --lib --offline --locked`。CPU 用例检查插件替换后的间接偏移、首个分箱读取像素列表与图集的屏障，以及后续分箱的重叠写入。RVT 用例通过真实页表调度四卷共 128 页及 67 页，检查整帧任务偏移、尾批视口、边框相切、写入顺序和跨批索引重绑。
 
-选择色彩、法线和位移槽共用源图像的资产，核对采样空间。遇到黑材质先查分桶和绑定，再查缺页反馈与导数。用真机检查位移边缘和 RVT 更新。
+真机运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。用 [UHD 单材质覆盖](../../crates/engine-gpu-tests/tests/gpu_suite/blocks.rs) 核查二维派发的最后一行，用 [RVT 测试](../../crates/engine-gpu-tests/tests/gpu_suite/optics/rvt.rs) 核查实时调色和积雪无需重烘、脚印会触发局部更新。遇到黑材质先检查分箱和绑定，再查缺页反馈、采样空间与导数。
 
 ### 关联文档
 
