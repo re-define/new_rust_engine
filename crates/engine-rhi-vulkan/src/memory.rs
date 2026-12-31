@@ -57,6 +57,7 @@ impl State {
 pub(crate) struct DeviceMemory {
     state: Mutex<Option<State>>,
     has_budget: bool,
+    device_local_types: u32,
 }
 
 impl DeviceMemory {
@@ -67,6 +68,19 @@ impl DeviceMemory {
         extensions: &[vk::ExtensionProperties],
     ) -> Result<Self> {
         let has_budget = crate::device::has_extension(extensions, vk::EXT_MEMORY_BUDGET_NAME);
+        let props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+        let mut device_local_types = 0;
+        for (index, ty) in props.memory_types[..props.memory_type_count as usize]
+            .iter()
+            .enumerate()
+        {
+            if ty
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            {
+                device_local_types |= 1 << index;
+            }
+        }
         let allocator = Allocator::new(&AllocatorCreateDesc {
             instance: instance.clone(),
             device: device.clone(),
@@ -82,7 +96,14 @@ impl DeviceMemory {
                 stats: GpuMemoryStats::default(),
             })),
             has_budget,
+            device_local_types,
         })
+    }
+
+    /// Match gpu-allocator's first compatible GpuOnly type. Pin the request to this
+    /// bit because Allocation exposes its properties but not the selected type index.
+    pub(crate) fn transient_type_bit(&self, candidates: u32) -> u32 {
+        (candidates & self.device_local_types).isolate_lowest_one()
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -181,6 +202,10 @@ pub(crate) struct DeviceAllocation {
 }
 
 impl DeviceAllocation {
+    pub(crate) fn belongs_to(&self, device: &Arc<VulkanDevice>) -> bool {
+        Arc::ptr_eq(&self.device, device)
+    }
+
     pub(crate) fn class(&self) -> MemoryClass {
         self.class
     }

@@ -170,7 +170,9 @@ fn vulkan_staging_secondary_transfer_and_pipelined_rhi_thread() -> Result<()> {
                 width: 64,
                 height: 64,
                 format: Format::R8G8B8A8Unorm,
-                usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC,
+                usage: ImageUsage::COLOR_ATTACHMENT
+                    | ImageUsage::TRANSFER_SRC
+                    | ImageUsage::SAMPLED,
                 aspect: ImageAspect::COLOR,
                 mip_levels: 1,
                 memory_class: MemoryClass::Target as u8,
@@ -310,6 +312,24 @@ fn vulkan_staging_secondary_transfer_and_pipelined_rhi_thread() -> Result<()> {
         assert!((px[1] as i32 - 128).abs() <= 2);
         assert!((px[2] as i32 - 191).abs() <= 2);
         assert_eq!(px[3], 255);
+
+        // With auditing disabled, stale or repeated retirement must never duplicate a free slot.
+        let register =
+            || bindless.register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal);
+        let first = register();
+        bindless.retire_sampled_image(first, 2);
+        bindless.retire_sampled_image(first, 1);
+        bindless.retire_sampled_image(first + 1, 1);
+        assert_eq!(bindless.reclaim_completed(1), 0);
+        assert_eq!(bindless.reclaim_completed(2), 1);
+        bindless.retire_sampled_image(first, 2);
+        assert_eq!(bindless.reclaim_completed(2), 0);
+        let (reused, next) = (register(), register());
+        assert_eq!(reused, first);
+        assert_ne!(reused, next);
+        bindless.retire_sampled_image(reused, 3);
+        bindless.retire_sampled_image(next, 3);
+        assert_eq!(bindless.reclaim_completed(3), 2);
     }
 
     // Phase 3: Pipelined async frames in flight interleaved with immediate submits.

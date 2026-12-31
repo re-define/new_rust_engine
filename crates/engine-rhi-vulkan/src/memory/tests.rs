@@ -3,7 +3,7 @@ use crate::TransientMemoryHeap;
 use crate::convert::{vk_buffer, vk_image};
 use crate::{
     BufferUsage, DeferredDeletionQueue, Format, GpuBuffer, GpuImage, ImageAspect, ImageUsage,
-    TransientImage,
+    TransientBuffer, TransientImage,
 };
 
 fn check_ledger(device: &VulkanDevice) -> GpuMemoryStats {
@@ -77,6 +77,19 @@ fn shared_heaps_errors_alignment_and_retirement_match_physical_allocations() -> 
         a.memory_type_bits() & b.memory_type_bits(),
         false,
     )?;
+    let selected = device.memory.transient_type_bit(heap.memory_type_bits);
+    assert!(heap.supports_binding(a.alignment_bytes(), selected));
+    assert!(!heap.supports_binding(a.alignment_bytes(), !selected));
+    // Reject impossible placements before calling the driver or charging another heap.
+    let overflow = TransientImage::color_2d(&device, "image overflow", [64, 64], format, usage, 1)?
+        .at_offset(u64::MAX);
+    assert!(overflow.range().is_empty());
+    assert!(overflow.bind_into_heap(heap.clone()).is_err());
+    let overflow =
+        TransientBuffer::new(&device, "buffer overflow", 64, BufferUsage::STORAGE_BUFFER)?
+            .at_offset(u64::MAX);
+    assert!(overflow.range().is_empty());
+    assert!(overflow.bind_into_heap(heap.clone()).is_err());
     let a = a.bind_into_heap(Arc::clone(&heap))?;
     let b = b.bind_into_heap(Arc::clone(&heap))?;
     assert_eq!(image.memory_class(), MemoryClass::Texture);
@@ -190,6 +203,29 @@ fn shared_heaps_errors_alignment_and_retirement_match_physical_allocations() -> 
     let final_report = device.allocation_report()?;
     assert_eq!(final_report.padding_bytes, 0);
     assert_eq!(final_report.stats.live.allocations, 0);
+    let misplaced = TransientImage::color_2d(&device, "optimal", [64, 64], format, usage, 1)?;
+    let linear = TransientMemoryHeap::allocate_raw(
+        &device,
+        "linear",
+        misplaced.size_bytes(),
+        misplaced.alignment_bytes(),
+        misplaced.memory_type_bits(),
+        true,
+    )?;
+    assert!(misplaced.bind_into_heap(linear).is_err());
+    assert_eq!(check_ledger(&device).live.allocations, 0);
+    let invalid = !device.memory.device_local_types;
+    let before = check_ledger(&device);
+    let rejected =
+        TransientMemoryHeap::allocate_raw(&device, "nonlocal", 4096, 256, invalid, false);
+    assert!(
+        rejected
+            .err()
+            .expect("no device-local memory")
+            .to_string()
+            .contains("nonlocal")
+    );
+    assert_eq!(check_ledger(&device).live, before.live);
     Ok(())
 }
 

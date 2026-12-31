@@ -5,18 +5,20 @@ use crate::device::VulkanDevice;
 use anyhow::Result;
 use ash::vk::{self, TaggedStructure as _};
 use engine_rhi::{DescriptorSetHandle, ImageLayout, ImageViewHandle, PipelineLayoutHandle};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU32, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 struct DescriptorSlots {
     binding: u32,
     capacity: u32,
-    next: AtomicU32,
-    /// Timeline-gated free list preventing descriptor exhaustion on resize / streaming eviction.
-    free: Mutex<Vec<u32>>,
-    retired: Mutex<Vec<(u64, u32)>>,
+    state: Mutex<SlotState>,
+}
+
+#[derive(Default)]
+struct SlotState {
+    /// The length is the next fresh index. A retired or reclaimed slot is inactive.
+    active: Vec<bool>,
+    free: Vec<u32>,
+    retired: Vec<(u64, u32)>,
 }
 
 impl DescriptorSlots {
@@ -24,19 +26,22 @@ impl DescriptorSlots {
         Self {
             binding,
             capacity,
-            next: AtomicU32::new(0),
-            free: Mutex::new(Vec::new()),
-            retired: Mutex::new(Vec::new()),
+            state: Mutex::new(SlotState::default()),
         }
     }
 
     fn alloc(&self, kind: &str) -> u32 {
-        let slot = if let Some(reused) = self.free.lock().unwrap().pop() {
-            reused
-        } else {
-            self.next.fetch_add(1, Ordering::Relaxed)
-        };
-        assert!(slot < self.capacity, "Bindless {kind} heap full");
+        let mut state = self.state.lock().unwrap();
+        if let Some(reused) = state.free.pop() {
+            state.active[reused as usize] = true;
+            return reused;
+        }
+        let slot = state.active.len() as u32;
+        if slot >= self.capacity {
+            drop(state);
+            panic!("Bindless {kind} heap full");
+        }
+        state.active.push(true);
         slot
     }
 
@@ -47,12 +52,28 @@ impl DescriptorSlots {
         slot: u32,
         retire_timeline: u64,
     ) {
-        if slot < self.capacity
-            && device
-                .validation
-                .retire(set, self.binding, slot, retire_timeline)
+        if slot >= self.capacity {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if !device
+            .validation
+            .retire(set, self.binding, slot, retire_timeline)
         {
-            self.retired.lock().unwrap().push((retire_timeline, slot));
+            return;
+        }
+        // The optional audit ledger must not be the only owner of this invariant.
+        if let Some(active) = state.active.get_mut(slot as usize)
+            && *active
+        {
+            *active = false;
+            state.retired.push((retire_timeline, slot));
+        } else {
+            drop(state);
+            eprintln!(
+                "Bindless binding {} slot {slot} is inactive at retirement {retire_timeline}",
+                self.binding
+            );
         }
     }
 
@@ -62,22 +83,21 @@ impl DescriptorSlots {
         set: DescriptorSetHandle,
         completed_timeline: u64,
     ) -> usize {
-        let mut reclaimed = 0usize;
-        let mut retired = self.retired.lock().unwrap();
-        let mut free = self.free.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let SlotState { free, retired, .. } = &mut *state;
+        let pending = retired.len();
         retired.retain(|&(tl, slot)| {
             if tl <= completed_timeline {
                 device
                     .validation
                     .reclaim(set, self.binding, slot, completed_timeline);
                 free.push(slot);
-                reclaimed += 1;
                 false
             } else {
                 true
             }
         });
-        reclaimed
+        pending - retired.len()
     }
 }
 

@@ -236,34 +236,19 @@ impl<'a> TransientBuffer<'a> {
 
     #[inline]
     pub fn range(&self) -> std::ops::Range<u64> {
-        let start = self
-            .offset
-            .next_multiple_of(self.requirements.alignment.max(1));
-        start..start + self.requirements.size
+        TransientMemoryHeap::placement(self.requirements, self.offset)
     }
 
     /// Place and bind this transient buffer inside an existing pooled linear `TransientMemoryHeap`.
     pub fn bind_into_heap(mut self, heap: Arc<TransientMemoryHeap>) -> Result<GpuBuffer> {
         let range = self.range();
-        ensure!(
-            heap.linear,
-            "TransientBuffer '{}' requires a linear TransientMemoryHeap",
-            self.name
-        );
-        ensure!(
-            range.end <= heap.size_bytes,
-            "TransientBuffer '{}' range {:?} exceeds heap capacity {}",
+        heap.validate_placement(
+            &self.buffer.device,
             self.name,
-            range,
-            heap.size_bytes
-        );
-        ensure!(
-            (heap.memory_type_bits & self.requirements.memory_type_bits) != 0,
-            "TransientBuffer '{}' memory_type_bits {:#x} incompatible with heap {:#x}",
-            self.name,
-            self.requirements.memory_type_bits,
-            heap.memory_type_bits
-        );
+            self.requirements,
+            &range,
+            true,
+        )?;
         let alloc_id = heap.allocation.id;
         let raw = self
             .buffer

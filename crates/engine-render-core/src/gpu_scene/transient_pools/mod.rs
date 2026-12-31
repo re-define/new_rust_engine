@@ -60,7 +60,7 @@ pub(super) fn reconcile_heaps(
             .filter(|h| {
                 h.linear == ctx.linear
                     && h.size_bytes >= needed
-                    && (h.memory_type_bits & req_bits) != 0
+                    && h.supports_binding(bucket_align[hi], req_bits)
             })
             .cloned();
         let heap = if let Some(h) = existing {

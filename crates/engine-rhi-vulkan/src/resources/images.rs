@@ -12,7 +12,9 @@ use std::{ops::Range, sync::Arc};
 /// One device allocation shared by images or buffers with compatible memory requirements.
 pub struct TransientMemoryHeap {
     pub(crate) allocation: DeviceAllocation,
+    allocated_type_bit: u32,
     pub size_bytes: u64,
+    /// Original candidates. Reuse decisions must check the allocated type via `supports_binding`.
     pub memory_type_bits: u32,
     pub linear: bool,
 }
@@ -32,10 +34,11 @@ impl TransientMemoryHeap {
             memory_type_bits != 0 && size_bytes > 0,
             "TransientMemoryHeap '{name}' requires non-zero size and memory_type_bits"
         );
+        let allocated_type_bit = device.memory.transient_type_bit(memory_type_bits);
         let heap_reqs = vk::MemoryRequirements {
             size: size_bytes,
             alignment: alignment.max(1),
-            memory_type_bits,
+            memory_type_bits: allocated_type_bit,
         };
         let allocation = device.allocate(
             MemoryClass::Transient,
@@ -46,6 +49,7 @@ impl TransientMemoryHeap {
         )?;
         Ok(Arc::new(Self {
             allocation,
+            allocated_type_bit,
             size_bytes,
             memory_type_bits,
             linear,
@@ -54,6 +58,55 @@ impl TransientMemoryHeap {
 
     pub fn allocation_id(&self) -> u64 {
         self.allocation.id
+    }
+
+    /// A repack can change the allowed types and require a stricter base alignment.
+    pub fn supports_binding(&self, alignment: u64, memory_type_bits: u32) -> bool {
+        (self.allocated_type_bit & memory_type_bits) != 0
+            && self
+                .allocation
+                .raw()
+                .offset()
+                .is_multiple_of(alignment.max(1))
+    }
+
+    /// Invalid placements have no representable byte interval. Keep the public
+    /// range query infallible and reject the empty result before Vulkan binding.
+    pub(super) fn placement(reqs: vk::MemoryRequirements, earliest: u64) -> Range<u64> {
+        earliest
+            .checked_next_multiple_of(reqs.alignment.max(1))
+            .and_then(|start| start.checked_add(reqs.size).map(|end| start..end))
+            .unwrap_or(u64::MAX..u64::MAX)
+    }
+
+    pub(super) fn validate_placement(
+        &self,
+        device: &Arc<VulkanDevice>,
+        name: &str,
+        reqs: vk::MemoryRequirements,
+        range: &Range<u64>,
+        linear: bool,
+    ) -> Result<()> {
+        ensure!(
+            self.allocation.belongs_to(device) && self.linear == linear,
+            "transient '{name}' requires a heap on the same device with linear={linear}"
+        );
+        let base = self.allocation.raw().offset();
+        ensure!(
+            !range.is_empty()
+                && range.end <= self.size_bytes
+                && base.checked_add(range.end).is_some(),
+            "transient '{name}' range {range:?} invalid for heap capacity {} at {base}",
+            self.size_bytes
+        );
+        ensure!(
+            self.supports_binding(reqs.alignment, reqs.memory_type_bits),
+            "transient '{name}' needs alignment {} and types {:#x}, heap base {base} has type {:#x}",
+            reqs.alignment,
+            reqs.memory_type_bits,
+            self.allocated_type_bit
+        );
+        Ok(())
     }
 }
 
@@ -69,11 +122,6 @@ impl ImageMemory {
             Self::Shared(heap) => &heap.allocation,
         }
     }
-}
-
-fn binding_range(reqs: vk::MemoryRequirements, earliest: u64) -> Range<u64> {
-    let start = earliest.next_multiple_of(reqs.alignment.max(1));
-    start..start + reqs.size
 }
 
 /// Device-local 2D Vulkan image + default view backed by `gpu-allocator` or an aliased `TransientMemoryHeap`.
@@ -412,27 +460,20 @@ impl<'a> TransientImage<'a> {
     }
 
     pub fn range(&self) -> Range<u64> {
-        binding_range(self.requirements, self.offset)
+        TransientMemoryHeap::placement(self.requirements, self.offset)
     }
 
     /// Place and bind this unbound transient image at its configured offset inside an
     /// existing pooled `TransientMemoryHeap` (UE `FRHITransientHeap` placed resource model).
     pub fn bind_into_heap(mut self, heap: Arc<TransientMemoryHeap>) -> Result<GpuImage> {
         let range = self.range();
-        ensure!(
-            range.end <= heap.size_bytes,
-            "TransientImage '{}' range {:?} exceeds heap capacity {}",
+        heap.validate_placement(
+            &self.image.device,
             self.name,
-            range,
-            heap.size_bytes
-        );
-        ensure!(
-            (heap.memory_type_bits & self.requirements.memory_type_bits) != 0,
-            "TransientImage '{}' memory_type_bits {:#x} incompatible with heap {:#x}",
-            self.name,
-            self.requirements.memory_type_bits,
-            heap.memory_type_bits
-        );
+            self.requirements,
+            &range,
+            false,
+        )?;
         self.image.bind(
             self.name,
             ImageMemory::Shared(heap),

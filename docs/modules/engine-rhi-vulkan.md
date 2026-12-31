@@ -48,6 +48,14 @@
   - `Binding 2`：`SAMPLER[64]`（预绑 4 个全局采样器：`0 = Linear+Repeat+8xAniso`、`1 = Nearest+Clamp`、`2 = Linear+Clamp+8xAniso` [SVT 带边框图集]、`3 = Linear+Clamp`）。
 - **共享模式与硬件 DCC 保护**　所有 `GpuBuffer` 启用 `SHADER_DEVICE_ADDRESS` 与跨唯一队列族 `CONCURRENT`。非深度图像启用 `CONCURRENT`，**Depth/Stencil 图像始终保持 `EXCLUSIVE`** 以保留硬件 Hi-Z / Delta Depth Compression。
 
+[描述符槽](../../crates/engine-rhi-vulkan/src/resources/bindless.rs)按绑定分别管理。分配、退役和回收共享同一把状态锁。只有活跃槽可进入待回收队列，完成值到达后才按原顺序进入空闲表。关闭资源审计时也拒绝未分配、已退役或空闲槽的重复归还。槽号是传给着色器的裸 `u32`，复用后无法凭编号分辨新旧所有者。调用方须在退役时清除旧引用，禁止迟到的通知再次归还同一编号。
+
+#### 瞬态堆重用与绑定检查
+
+[渲染内核重排瞬态资源](../../crates/engine-render-core/src/gpu_scene/transient_pools/mod.rs)时按堆汇总最大对齐和候选内存类型交集。[堆分配器](../../crates/engine-rhi-vulkan/src/resources/images.rs)把请求限定到首个兼容的设备本地内存类型。`memory_type_bits` 保留初始候选集合，重用时调用 `supports_binding` 检查本次允许的类型是否包含已分配的类型，并验证物理基址对齐。条件不满足时由渲染内核更换堆，原堆依旧按时间线退役。
+
+图像与缓冲绑定前再次检查设备、堆类别、实际类型、对齐和字节区间。最优平铺图像使用非线性堆，缓冲使用线性堆。对齐或区间终点溢出时 `range()` 返回空区间，`bind_into_heap` 携带资源名返回错误，不向驱动提交无效绑定。
+
 #### `StagingRingBuffer` 与双路径图像上传
 
 - **`StagingRingBuffer`**　维护单调 `u64` 的 `head` 和 `tail` 游标；按 `head % capacity` 对齐物理偏移，连续尾空间不足时回绕，空环可立即回收对齐/跨界空隙以接受整环大小的单个请求；同图形时间线目标的多次提交合并至末游标，回收时二分查找。
@@ -90,6 +98,8 @@
 在仓库根目录运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。
 
 运行 `cargo test --locked -p engine-rhi-vulkan` 后核对真机日志的 `live=0`、`faults=0` 和有效提交数。队列停滞时沿信号值回溯等待链，区分 CPU 帧槽等待与 GPU 时间。
+
+[内存账本真机用例](../../crates/engine-rhi-vulkan/src/memory/tests.rs)覆盖类型筛选、无可用类型、非法绑定和共享堆退役。[上传与提交真机用例](../../crates/engine-rhi-vulkan/src/rhi_thread/tests.rs)在关闭资源审计时验证重复退役不会提前或重复回收描述符槽。
 
 ### 关联文档
 
