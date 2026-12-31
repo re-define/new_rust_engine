@@ -57,17 +57,19 @@ pub use motion_bank::{
     MotionBank, MotionPose, PcaKdTree, PoseQuery, PoseSearchIndexMode, PoseSearchInterruptMode,
     SearchHit, SkeletonBankBinding,
 };
+pub(crate) use traits::UpperBodyOverlayTrait;
 pub use traits::{
     CompactPose, ContinuingPoseBiasCurve, FootIkTrait, InertializationTrait,
     InteractionAlignTarget, MotionDecision, MotionMatchingTrait, PhysicsAnimFeedback, PoseJob,
     PoseView, SearchOutcome, SelectionReason, TraitStack, UafEvalContext, UafInstance,
-    UpperBodyOverlayTrait, bake_skin_matrices_bound, evaluate_pose_jobs,
+    bake_skin_matrices_bound, evaluate_pose_jobs,
 };
 pub use warping::{
-    ActorAlignState, MotionWarpingTrait, OffsetRootBoneConfig, OffsetRootBoneTrait, OffsetRootMode,
-    OffsetRootState, SteeringConfig, SteeringTrait, StrafeWarpingConfig, StrafeWarpingTrait,
-    TwoActorAlignResult, WarpMode, WarpTarget, WarpWindow, solve_two_actor_interaction_alignment,
+    ActorAlignState, MotionWarpingTrait, OffsetRootBoneConfig, OffsetRootMode, OffsetRootState,
+    SteeringConfig, SteeringTrait, StrafeWarpingConfig, TwoActorAlignResult, WarpMode, WarpTarget,
+    WarpWindow, solve_two_actor_interaction_alignment,
 };
+pub(crate) use warping::{OffsetRootBoneTrait, StrafeWarpingTrait};
 
 pub(crate) use engine_core::smoothstep;
 

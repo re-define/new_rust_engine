@@ -160,10 +160,12 @@ fn trace(s: &AgentGraphStep<'_>) {
     let pose = actor.current_pose();
     // The recorder requires a complete row in motion-bank order. Never
     // report a sparse display buffer as a complete fixed-step observation.
-    let Some(rotations) = pose
-        .full_rotations()
-        .filter(|rows| rows.len() == s.bank.bone_names.len())
-    else {
+    let Some(rotations) = pose.full_rotations().filter(|rows| {
+        rows.len() == s.bank.bone_names.len()
+            && actor
+                .graph_generation()
+                .is_none_or(|id| id == s.bank.graph.evaluation().generation())
+    }) else {
         eprintln!(
             "Pico review step {} lacks a complete fixed-step pose for {:?}",
             s.id, actor.entity

@@ -20,7 +20,8 @@ pub(crate) use matching::sample_pose;
 pub use matching::{
     ContinuingPoseBiasCurve, MotionDecision, MotionMatchingTrait, SearchOutcome, SelectionReason,
 };
-pub use modifiers::{FootIkTrait, UpperBodyOverlayTrait};
+pub use modifiers::FootIkTrait;
+pub(crate) use modifiers::UpperBodyOverlayTrait;
 use presentation::PoseCadence;
 pub use presentation::{PoseJob, bake_skin_matrices_bound, evaluate_pose_jobs};
 

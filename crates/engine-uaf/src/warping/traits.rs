@@ -18,7 +18,7 @@ pub enum OffsetRootMode {
     Release,
 }
 
-/// Rollback-safe per-actor persistent state for [`OffsetRootBoneTrait`].
+/// Rollback-safe per-actor persistent state for `OffsetRootBoneTrait`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OffsetRootState {
     pub translation_offset: Vec3,
@@ -70,7 +70,7 @@ impl Default for OffsetRootBoneConfig {
 /// UE6 `UAFWarping` `OffsetRootBoneTrait`: decouples visual root bone smoothing from capsule
 /// jitter with `Accumulate`/`Interpolate`/`Release` modes, ground-plane projection, and
 /// automatic teleport discontinuity reset.
-pub struct OffsetRootBoneTrait;
+pub(crate) struct OffsetRootBoneTrait;
 
 impl OffsetRootBoneTrait {
     /// Update `inst.offset_root` against the current capsule world transform and apply the
@@ -271,7 +271,7 @@ impl Default for StrafeWarpingConfig {
 /// UE6 `UAFWarping` `StrafeWarpingTrait`: twists the pelvis/lower-body toward planar travel
 /// velocity and distributes exact counter-rotation across the spine chain so upper-body aim
 /// facing remains locked on target.
-pub struct StrafeWarpingTrait;
+pub(crate) struct StrafeWarpingTrait;
 
 impl StrafeWarpingTrait {
     pub fn apply(cfg: &StrafeWarpingConfig, ctx: &UafEvalContext, inst: &mut UafInstance) {

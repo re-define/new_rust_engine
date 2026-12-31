@@ -294,7 +294,7 @@ impl Signals {
 #[derive(Default, Clone, Debug)]
 pub(crate) struct ProgramState {
     graph_id: u64,
-    pose_graph: u64,
+    pose_published: bool,
     deferred: Option<Box<vm::DeferredEndpoints>>,
     walk: walk::Walk,
     evaluated: u64,

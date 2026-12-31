@@ -241,7 +241,12 @@ fn identical_and_shared_subgraphs_are_sampled_once() {
     stack.update(&ctx, &mut b);
     assert!(b.sample_current(&bank, Default::default()).is_some());
     let base = b.current_pose.clone();
-    UpperBodyOverlayTrait::apply(&ctx, &mut b);
+    UpperBodyOverlayTrait::apply_wave(
+        ctx.bank,
+        UpperBodyOverlayTrait::wave(&b),
+        &mut b.current_pose,
+        Default::default(),
+    );
     assert!(base.rotations != b.current_pose.rotations);
     for ((x, y), out) in base
         .rotations
@@ -320,9 +325,7 @@ fn hit_compression_follows_world_up_and_recovers_across_empty_solver_frames() {
             ctx.physics.impact_end = (i % 2 == 0).then_some(ctx.physics.impact_impulse);
             inst.graph
                 .advance(&bank, &ctx.physics, ctx.dt, &inst.current_pose);
-            inst.current_pose.hip = Vec3::ZERO;
-            FootIkTrait::apply(&ctx, &mut inst);
-            let delta = ctx.mesh_to_world * inst.current_pose.hip;
+            let delta = ctx.mesh_to_world * FootIkTrait::adjustments(&ctx, &inst).0;
             assert!(delta.x.abs() + delta.z.abs() < 1e-6);
             assert!((delta.y - previous).abs() < 0.045);
             previous = delta.y;
@@ -330,8 +333,8 @@ fn hit_compression_follows_world_up_and_recovers_across_empty_solver_frames() {
         }
         assert!(peak > 0.17 && previous == 0.);
         ctx.physics.ground_height_offset = 0.12;
-        FootIkTrait::apply(&ctx, &mut inst);
-        assert!((ctx.mesh_to_world * inst.current_pose.hip).abs_diff_eq(0.12 * Vec3::Y, 1e-6));
+        let delta = ctx.mesh_to_world * FootIkTrait::adjustments(&ctx, &inst).0;
+        assert!(delta.abs_diff_eq(0.12 * Vec3::Y, 1e-6));
     }
 }
 

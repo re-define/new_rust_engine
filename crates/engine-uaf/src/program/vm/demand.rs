@@ -28,6 +28,9 @@ impl DeferredEndpoints {
 impl UafInstance {
     /// Sorted bank rotation channels valid on both endpoints. None means dense.
     pub fn evaluated_channels(&self) -> Option<&[usize]> {
+        if self.program.graph_id != 0 && !self.program.pose_published {
+            return Some(&[]);
+        }
         self.program
             .deferred
             .as_deref()
@@ -44,6 +47,7 @@ impl UafInstance {
     pub(crate) fn retire_deferred_pose(&mut self) {
         if self.program.deferred.take().is_some() {
             // A rebind must reset even when the replacement has the same bone count.
+            self.program.pose_published = false;
             self.current_pose = CompactPose::identity(0);
             self.prev_pose = CompactPose::identity(0);
         }

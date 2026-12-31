@@ -3,9 +3,10 @@
 
 mod traits;
 pub use traits::{
-    OffsetRootBoneConfig, OffsetRootBoneTrait, OffsetRootMode, OffsetRootState, SteeringConfig,
-    SteeringTrait, StrafeWarpingConfig, StrafeWarpingTrait,
+    OffsetRootBoneConfig, OffsetRootMode, OffsetRootState, SteeringConfig, SteeringTrait,
+    StrafeWarpingConfig,
 };
+pub(crate) use traits::{OffsetRootBoneTrait, StrafeWarpingTrait};
 
 use crate::{InteractionAlignTarget, UafEvalContext, UafInstance};
 use engine_core::motion::RootMotionDelta;

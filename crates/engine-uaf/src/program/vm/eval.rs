@@ -200,7 +200,7 @@ impl EvaluationVm {
         debug_assert_eq!(depth, 0);
         self.record_demand(inst);
         inst.last_evaluation = stats;
-        inst.program.pose_graph = graph.id;
+        inst.program.pose_published = true;
         inst.program.evaluated = inst.last_update.revision;
         inst.last_root_motion
     }

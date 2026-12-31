@@ -69,9 +69,10 @@ fn sparse_modifiers_preserve_inactive_joints_and_always_adjust_hips() {
     let mut dense = UafInstance::new(EntityId::new(1, 1), n, 0.2, true);
     let demand = crate::BoneDemand::sparse(&[0, 1, 2, 5, 6, 13, 14]);
     let hip = dense.current_pose.hip;
-    assert!(FootIkTrait::adjustments(&ctx, &dense).1.is_none());
-    FootIkTrait::apply_demanded(&ctx, &mut dense, demand);
-    assert_eq!(dense.current_pose.hip, hip + Vec3::Y * 0.003);
+    let (offset, bend) = FootIkTrait::adjustments(&ctx, &dense);
+    assert!(bend.is_none());
+    assert_eq!(hip + offset, hip + Vec3::Y * 0.003);
+    dense.current_pose.hip += offset;
     assert!(
         dense
             .current_pose
@@ -99,11 +100,23 @@ fn sparse_modifiers_preserve_inactive_joints_and_always_adjust_hips() {
     inertia.apply(&mut dense, Default::default());
     inertia.apply(&mut sparse, demand);
     let before = dense.current_pose.clone();
-    assert!(FootIkTrait::adjustments(&ctx, &dense).1.is_some());
-    FootIkTrait::apply(&ctx, &mut dense);
-    FootIkTrait::apply_demanded(&ctx, &mut sparse, demand);
-    UpperBodyOverlayTrait::apply(&ctx, &mut dense);
-    UpperBodyOverlayTrait::apply_demanded(&ctx, &mut sparse, demand);
+    for (actor, requested) in [(&mut dense, Default::default()), (&mut sparse, demand)] {
+        let (offset, bend) = FootIkTrait::adjustments(&ctx, actor);
+        actor.current_pose.hip += offset;
+        FootIkTrait::adjust_legs(
+            ctx.bank,
+            ctx.leg_bone_lengths,
+            bend.unwrap(),
+            &mut actor.current_pose,
+            requested,
+        );
+        UpperBodyOverlayTrait::apply_wave(
+            ctx.bank,
+            UpperBodyOverlayTrait::wave(actor),
+            &mut actor.current_pose,
+            requested,
+        );
+    }
     assert_ne!(dense.current_pose.hip, before.hip);
     assert_eq!(sparse.current_pose.hip, dense.current_pose.hip);
     for i in [6, 10, 14, 18] {

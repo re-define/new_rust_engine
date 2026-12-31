@@ -63,28 +63,6 @@ impl FootIkTrait {
         (offset, (bend.abs() > 0.005).then_some(bend))
     }
 
-    pub fn apply(ctx: &UafEvalContext, inst: &mut UafInstance) {
-        Self::apply_demanded(ctx, inst, Default::default());
-    }
-
-    pub(crate) fn apply_demanded(
-        ctx: &UafEvalContext,
-        inst: &mut UafInstance,
-        demand: crate::BoneDemand<'_>,
-    ) {
-        let (hip, bend) = Self::adjustments(ctx, inst);
-        inst.current_pose.hip += hip;
-        if let Some(bend) = bend {
-            Self::adjust_legs(
-                ctx.bank,
-                ctx.leg_bone_lengths,
-                bend,
-                &mut inst.current_pose,
-                demand,
-            );
-        }
-    }
-
     pub(crate) fn adjust_legs(
         bank: &crate::MotionBank,
         lengths: [[f32; 2]; 2],
@@ -111,24 +89,9 @@ impl FootIkTrait {
 }
 
 /// The bank resolves the upper body mask once, when loading the skeleton.
-pub struct UpperBodyOverlayTrait;
+pub(crate) struct UpperBodyOverlayTrait;
 
 impl UpperBodyOverlayTrait {
-    pub fn apply(ctx: &UafEvalContext, inst: &mut UafInstance) {
-        Self::apply_demanded(ctx, inst, Default::default());
-    }
-
-    pub(crate) fn apply_demanded(
-        ctx: &UafEvalContext,
-        inst: &mut UafInstance,
-        demand: crate::BoneDemand<'_>,
-    ) {
-        if !inst.upper_body_overlay {
-            return;
-        }
-        Self::apply_wave(ctx.bank, Self::wave(inst), &mut inst.current_pose, demand);
-    }
-
     pub(crate) fn wave(inst: &UafInstance) -> f32 {
         (inst.clip_time_s * 3.0 + inst.phase_offset).sin() * 0.26
     }

@@ -72,10 +72,42 @@ fn read_requests_reject_unpublished_or_same_size_rebound_graphs() {
     assert!(a.request_pose(&bank, &[0]).is_err());
     stack.tick(&context(&bank), &mut a);
     assert!(a.request_full_pose(&bank).is_ok());
+    // A -> B -> A revisits the original generation without publishing a pose.
+    let alternate = crate::test_motion::bank();
+    stack.update(&context(&alternate), &mut a);
+    stack.update(&context(&bank), &mut a);
+    assert!(a.request_pose(&bank, &[0]).is_err());
+    assert_eq!(a.previous_pose().rotation(0), None);
+    assert!(a.current_pose().full_rotations().is_none());
+    stack.evaluate(&context(&bank), &mut a);
+    assert!(a.request_full_pose(&bank).is_ok());
     bank.set_evaluation_graph(br#"{"root":"rest","nodes":[{"id":"rest","op":"reference"}]}"#)
         .unwrap();
     stack.update(&context(&bank), &mut a);
     assert!(a.request_full_pose(&bank).is_err());
     stack.evaluate(&context(&bank), &mut a);
     assert!(a.request_pose(&bank, &[0]).unwrap().rotation(0).is_some());
+}
+
+#[test]
+fn a_rebind_never_interprets_previous_bank_rotations_in_the_new_layout() {
+    let mut old = bank();
+    old.set_evaluation_graph(
+        br#"{"root":"walk","nodes":[{"id":"walk","op":"sequence","clip":"walk_41"}]}"#,
+    )
+    .unwrap();
+    let mut new = bank();
+    new.set_evaluation_graph(br#"{"root":"rest","nodes":[{"id":"rest","op":"reference"}]}"#)
+        .unwrap();
+    with_warm_pose(&old, |_, job| {
+        let mut expanded = job.instance.clone();
+        let original = expanded.request_full_pose(&old).unwrap();
+        assert_ne!(original.rotations[8], Quat::IDENTITY);
+        for a in [&mut *job.instance, &mut expanded] {
+            job.stack.tick(&context(&new), a);
+            assert!(a.request_full_pose(&new).is_ok());
+            assert_eq!(a.previous_pose().rotation(8), Some(Quat::IDENTITY));
+            assert_eq!(a.current_pose().rotation(8), Some(Quat::IDENTITY));
+        }
+    });
 }

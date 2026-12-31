@@ -464,10 +464,15 @@ impl EvaluationGraph {
         inst.program.memory.bind(&self.bindings, self.state_size);
         inst.program.clocks.reset();
         inst.program.routes = self.branches.iter().map(Branch::instantiate).collect();
+        let replacing = inst.program.graph_id != 0;
         inst.program.graph_id = self.id;
+        inst.program.pose_published = false;
+        inst.program.deferred = None;
         inst.history.clear();
         let count = ctx.bank.bone_names.len();
-        if inst.program.deferred.take().is_some() || inst.current_pose.rotations.len() != count {
+        // An equal channel count does not guarantee matching indices. Never
+        // carry the old graph's previous pose or frozen transitions across.
+        if replacing || inst.current_pose.rotations.len() != count {
             inst.current_pose = CompactPose::identity(count);
             inst.prev_pose = inst.current_pose.clone();
             inst.graph = Default::default();

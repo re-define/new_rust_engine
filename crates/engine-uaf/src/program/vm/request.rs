@@ -8,11 +8,11 @@ impl UafInstance {
     fn check_pose_source(&self, bank: &MotionBank) -> Result<()> {
         let generation = bank.graph.evaluation().generation();
         ensure!(
-            self.program.pose_graph == generation && self.graph_generation() == Some(generation),
-            "UAF {:?} has no published pose for graph {generation} (updated {:?}, evaluated {})",
+            self.program.pose_published && self.graph_generation() == Some(generation),
+            "UAF {:?} has no published pose for graph {generation} (updated {:?}, published {})",
             self.entity,
             self.graph_generation(),
-            self.program.pose_graph
+            self.program.pose_published
         );
         let n = bank.bone_names.len();
         ensure!(

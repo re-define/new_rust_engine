@@ -174,7 +174,7 @@
 
 `current_pose()` 和 `previous_pose()` 提供[只读视图](../../crates/engine-uaf/src/traits/pose_view.rs)。`hip()` 和 `channel(handle)` 独立于旋转 LOD。`rotation(i)` 对省略或越界的旋转返回 `None`，`full_rotations()` 只在完整时提供切片。`evaluated_channels()` 列出两个端点都有效的通道，`None` 表示完整。
 
-[按需读取](../../crates/engine-uaf/src/program/vm/request.rs)使用动作库下标。`request_pose(bank, channels)` 同时补齐两个端点的指定通道及父链，返回当前视图。`request_full_pose(bank)` 返回完整的当前姿态引用。首次求值前、换图未完成求值或下标越界时返回错误，两个端点均不变。新增通道在下一次实际求值时重新按展示计划确定。需要更新休眠角色的蒙皮时调用 `complete_display(skeleton, binding, bank)`，它保留冻结时的插值和已解算父骨修正。查看[跳过与恢复回归](../../crates/engine-uaf/src/program/tests/demand.rs)和[切换测试](../../crates/engine-uaf/src/program/tests/lod.rs)。
+[按需读取](../../crates/engine-uaf/src/program/vm/request.rs)使用动作库下标。`request_pose(bank, channels)` 同时补齐两个端点的指定通道及父链，返回当前视图。`request_full_pose(bank)` 返回完整的当前姿态引用。首次求值前、换图未完成求值或下标越界时返回错误，两个端点均不变。新增通道在下一次实际求值时重新按展示计划确定。实例使用的动作库采样、骨序和遮罩须保持不变，重载用新代次。每次重绑都撤销发布，清空旧端点，即使两次切换回到原图也要等首次求值。脚部 IK、叠加与扭转等修饰通过图节点执行，外部代码不能直接覆写端点。需要更新休眠角色的蒙皮时调用 `complete_display(skeleton, binding, bank)`，它保留冻结时的插值和已解算父骨修正。查看[跳过与恢复回归](../../crates/engine-uaf/src/program/tests/demand.rs)和[切换测试](../../crates/engine-uaf/src/program/tests/lod.rs)。
 
 #### 动画 VM 的姿态包与算子
 
