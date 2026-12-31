@@ -27,31 +27,6 @@ uint vsmPageId(GpuVsmFrame f, int2 abs_page, uint l) {
     return l * uint(n * n) + uint(p.y) * uint(n) + uint(p.x);
 }
 
-uint vsmFirstLevel(GpuVsmFrame f, float2 light_xy) {
-    float half_pages = float(f.limits.x) * 0.5;
-    float edge = half_pages - 0.75;
-    [unroll]
-    for (uint l = 0u; l + 1u < VSM_LEVELS; ++l) {
-        float pw = max(vsmPageWidth(f, l), 1.0);
-        // Measure distance from the actual integer-snapped clipmap center `(levels[l].xy + 4) * pw`
-        // so all 4 clipmap edges always keep a symmetric >= 0.75-page SMRT margin.
-        float2 clip_center = (float2(f.levels[l].xy) + half_pages) * pw;
-        float2 d = abs(light_xy - clip_center);
-        if (max(d.x, d.y) < edge * pw) return l;
-    }
-    return VSM_LEVELS - 1u;
-}
-
-bool vsmPageCoords(GpuVsmFrame f, float2 light_xy, uint l, out int2 local_page, out float2 page_uv) {
-    float pw = max(vsmPageWidth(f, l), 1.0);
-    float2 pf = light_xy / pw - float2(f.levels[l].xy);
-    float2 fl = floor(pf);
-    local_page = int2(fl);
-    page_uv = saturate(pf - fl);
-    int n = int(f.limits.x);
-    return local_page.x >= 0 && local_page.y >= 0 && local_page.x < n && local_page.y < n;
-}
-
 // Page-local virtual shadow rendering. A view covers one 8x8 clipmap and
 // fragments translate their virtual coordinates through the current table.
 struct VsmRaster {

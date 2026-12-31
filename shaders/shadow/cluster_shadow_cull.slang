@@ -54,9 +54,8 @@ void emitShadowCluster(
             }
         }
         if (bslot < pc.max_shadow_brick_jobs) {
-            uint last_b = min(bslot + wg_count - 1u, pc.max_shadow_brick_jobs - 1u);
-            publishGridIndirect(args + args_base, last_b);
-            local_shadow_bricks += min(brick_count, (last_b + 1u - bslot) * SHADOW_BRICKS_PER_JOB);
+            uint kept = min(wg_count, pc.max_shadow_brick_jobs - bslot);
+            local_shadow_bricks += min(brick_count, kept * SHADOW_BRICKS_PER_JOB);
         }
     } else {
         uint64_t dst_bda = is_near ? pc.shadow_near_buf_bda : pc.shadow_far_buf_bda;
@@ -65,7 +64,6 @@ void emitShadowCluster(
         InterlockedAdd(args[args_base + 3u], 1u, s);
         if (s < pc.max_shadow_clusters) {
             ((uint2*)dst_bda)[s] = packTriangleJob(inst_idx, mid, level, part_slot);
-            publishGridIndirect(args + args_base, s);
             local_shadow_tris += meshletTriangleCount(m);
         }
     }
@@ -215,19 +213,21 @@ void cs_check(uint lane : SV_GroupIndex) {
         } else {
             stats[FB_SHADOW_DROPPED] = overflow;
         }
-        if (overflow != 0u) {
-            [unroll] for (uint i = 0u; i < 4u; ++i) {
-                bool affected = (overflow & (1u << (i & 1u))) != 0u;
-                if (affected) {
-                    args[bases[i]] = 0u;
-                    args[bases[i] + 1u] = 0u;
-                    args[bases[i] + 2u] = 0u;
-                    if (pc.retry == 0u) args[bases[i] + 3u] = 0u;
-                }
-            }
-            if ((overflow & 1u) != 0u) { stats[FB_NEAR_TRIS] = 0u; stats[FB_NEAR_BRICKS] = 0u; }
-            if ((overflow & 2u) != 0u) { stats[FB_FAR_TRIS] = 0u; stats[FB_FAR_BRICKS] = 0u; }
+        // The preceding dispatch has finished allocating contiguous slots. Publish
+        // each draw grid once, using the same row stride as both mesh shaders.
+        // On a retry the untouched view retains its original count and grid.
+        [unroll] for (uint i = 0u; i < 4u; ++i) {
+            uint base = bases[i];
+            bool affected = (overflow & (1u << (i & 1u))) != 0u;
+            uint jobs = affected ? 0u : args[base + 3u];
+            args[base] = min(jobs, MESH_ROW_GROUPS);
+            args[base + 1u] = (jobs + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
+            args[base + 2u] = jobs == 0u ? 0u : 1u;
+            // Keep a failed root cut's demand for diagnostics.
+            if (affected && pc.retry == 0u) args[base + 3u] = 0u;
         }
+        if ((overflow & 1u) != 0u) { stats[FB_NEAR_TRIS] = 0u; stats[FB_NEAR_BRICKS] = 0u; }
+        if ((overflow & 2u) != 0u) { stats[FB_FAR_TRIS] = 0u; stats[FB_FAR_BRICKS] = 0u; }
         args[CARGS_STAT_SHADOW_TRIS] = stats[FB_NEAR_TRIS] + stats[FB_FAR_TRIS];
         args[CARGS_STAT_SHADOW_BRICKS] = stats[FB_NEAR_BRICKS] + stats[FB_FAR_BRICKS];
         args[CARGS_STAT_SHADOW_NEAR_CLUSTERS] = (overflow & 1u) != 0u ? 0u : args[CARGS_SHADOW_NEAR_TRI + 3u];

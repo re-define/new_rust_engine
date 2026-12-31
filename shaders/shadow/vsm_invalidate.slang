@@ -99,8 +99,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             if (!dynamic && bits != 0u) {
                 while (bits != 0u) {
                     uint vid = word * 32u + firstbitlow(bits);
-                    InterlockedAdd(mask[10u + vid * 2u], key);
-                    InterlockedXor(mask[11u + vid * 2u], mixBits(key));
+                    InterlockedAdd(mask[VSM_MASK_WORDS + vid * 2u], key);
+                    InterlockedXor(mask[VSM_MASK_WORDS + vid * 2u + 1u], mixBits(key));
                     bits &= bits - 1u;
                 }
             }
