@@ -84,11 +84,10 @@ uint vsmDepthKey(VsmRaster raster, float reverseZ) {
     return bits ^ ((bits & 0x80000000u) != 0u ? 0xffffffffu : 0x80000000u);
 }
 
+// The same physical texel can be hit by triangles, indexed draws and bricks.
+// Every access in this raster pass must be atomic, including an early depth test.
 void writeVsmDepthAt(VsmRaster raster, uint index, float reverseZ) {
-    uint key = vsmDepthKey(raster, reverseZ);
-    uint* dst = &((uint*)raster.depth)[index];
-    // Relaxed early-Z pre-check eliminates ~70%+ of contended global InterlockedMax atomics!
-    if (*dst < key) InterlockedMax(*dst, key);
+    InterlockedMax(((uint*)raster.depth)[index], vsmDepthKey(raster, reverseZ));
 }
 
 // Compact 64-bit rectangle in the current clipmap. Both the culler and

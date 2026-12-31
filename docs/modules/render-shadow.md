@@ -18,7 +18,7 @@
 
 [RenderConfig](../../crates/engine-render-api/src/config.rs) 分别协商主阴影和二次表面查询。默认 `Auto` 在设备支持光追且 `shadow_job_limit` 未设测试上限时请求光追。显式 `Mega` 在设备不支持时返回错误。`Vsm` 可与硬件反射并存。关闭阴影时两条主阴影路径均不录制。
 
-1. **硬件光追**　当 `rays.primary() != 0` 时，`MegaGeometryRayShadows` 在异步计算队列按 16×8 Morton 瓦片压紧活跃光线，再通过 `RayQuery` 计算太阳圆盘软阴影。按场景选择 `fixed`、`no_vm` 或完整管线。仅走这条路径的视口不创建 `VsmShadowState`。
+1. **硬件光追**　当 `rays.primary() != 0` 时，`MegaGeometryRayShadows` 提交给异步计算队列，实际归队由 RDG 决定。16×8 Morton 瓦片内每个线程负责一个像素，先判断光源、材质和可见深度，再直接通过 `RayQuery` 求太阳圆盘软阴影。方向种子来自像素与帧号，位移偏置和遮罩测试沿用材质定义。按场景选择 `fixed`、`no_vm` 或完整管线。仅走这条路径的视口不创建 `VsmShadowState`。
 2. **虚拟阴影图**　开启阴影且 `rays.primary() == 0` 时，VSM 最多执行 15 个逻辑阶段。5 层级联的页宽分别为 8、16、32、64、128 m。每层 8×8 页，共 320 个虚拟页映射到 256 个物理瓦片。双切片池为 `2048×4096 R32Sfloat`。`VsmClearMask` 和 `VsmInvalidate` 使用异步计算队列。近景光栅先检查脏页和已记录深度，再做纹理镂空测试或体素步进。SMRT 解析覆盖不足时混合远景 PCF。
 
 无细分时可省去位移偏置所需的材质查询。但[光追着色器](../../shaders/shadow/ray_shadow.slang)仍会读取背光面的表面键与材质来判断次表面散射和薄层透射，因此 RDG 始终保留 `surface_buf` 和材质表读依赖。开启镂空时，[命中覆盖测试](../../shaders/raytracing/ray_coverage.slang)还会读取命中表和虚拟纹理，标记被访问的流送几何页。
@@ -37,6 +37,7 @@
 - **瞬态队列**　节点、候选、可见索引及三角形与砖块任务经 `transient_buffer_typed` 申请，只有生存期互斥时才可共用物理内存。[遍历](../../crates/render-shadow/src/culling.rs)先校验深度。单层 BVH 只读播种队列 A，省去 B 的 524,288 个 16 字节槽位。多层在 A、B 之间交替，最后一层没有输出队列。8 MiB 是单层少申请的逻辑容量，实际物理堆用量还取决于别名和复用。
 - **批次与顺序**　[索引光栅](../../crates/render-shadow/src/raster.rs)按近、远投影标志分别筛选批次。连续区间直接借用原切片，间断时只复制匹配项。保留原始 `batch_idx` 和 `base_instance`，以便复用间接参数与可见索引。近景每实例最多覆盖五层，远景每实例一项。
 - **无序 64-bit 静态签名与波前聚合**　`vsm_invalidate` 与 `vsm_mark` 采用波前聚合原子并带 Clipmap 中心与远景视锥守卫，对落入虚拟页的静态实例计算可交换 `(Add, Xor)` 几何与 Alpha Cutout 版本哈希。相机滚动时命中的静态页复用上切片（`y + 0`），移动角色仅标记下切片（`y + 2048`）重绘并在 `VsmMerge` 中取 `max(static_depth, dynamic_depth)` 合成。`brick_shadow_mesh` 以解析正交 `svp`、`invert3x3(model)` 与 `lane == 0` LDS 广播执行每砖初始化。
+- **物理深度页写入**　仅对有驻留脏页的像素执行覆盖测试或砖块求交。三角形与砖块统一以 `InterlockedMax` 提交反向深度键，光栅阶段不存在与原子写并发的普通深度读取。
 - **队列溢出恢复**　`ShadowCheck` 与 `ShadowCheckRetry` 使用生成时的三角形和砖块容量上限，无体素时砖块上限为 0。剔除阶段只分配连续任务槽，[检查阶段](../../shaders/shadow/cluster_shadow_cull.slang)按最终任务数及网格行宽一次性发布四组绘制参数，无需每个任务争用网格原子计数。两次检查均不申请任务列表。首次溢出时 `cs_check` 作废受影响的间接参数，触发 `CARGS_SHADOW_RETRY` 用常驻根簇重剔除，保留未溢出的另一组队列。重试仍溢出时丢弃受影响绘制，记录溢出并使失败的近景映射失效。
 
 #### SMRT（Shadow Map Ray Tracing）接触硬化锥判据（`shaders/shadow/shadow_mask.slang`）

@@ -31,13 +31,8 @@ void fs_main(Caster v) {
     uint index;
     // Skip material/VT alpha fetch completely on clean or unallocated VSM pages!
     if (!vsmResolveDirtyTexel(pc.raster, v.view, uint2(v.pos.xy), index)) return;
-    // Attachmentless Early-Z pre-check BEFORE `testCoverage`: sole side effect is monotonic
-    // `InterlockedMax(*dst, key)`, so returning when `*dst >= key` is bit-identical.
-    uint key = vsmDepthKey(pc.raster, v.pos.z);
-    uint* dst = &((uint*)pc.raster.depth)[index];
-    if (*dst >= key) return;
     testCoverage(v, duv_dx, duv_dy);
-    if (*dst < key) InterlockedMax(*dst, key);
+    writeVsmDepthAt(pc.raster, index, v.pos.z);
 }
 [shader("fragment")]
 void fs_far(Caster v) {
