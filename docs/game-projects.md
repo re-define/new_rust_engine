@@ -35,7 +35,7 @@ cargo test --locked -p game-skyway --lib
 if ($LASTEXITCODE -ne 0) { throw 'Motion regression failed' }
 ```
 
-将[动作脚本](../games/skyway/bake_motion.py)和生成到 `assets/skyway/runner` 的四份资源一起维护。游戏和城区只共享角色模型。更换动作后重新发布到新目录，运行 `--verify` 和带 `-Capture` 的[窗口验收](game-validation.md)。旧版发布包需整体替换，单独覆盖 EXE 或动作文件会触发完整性检查。
+将[动作脚本](../games/skyway/bake_motion.py)和生成到 `assets/skyway/runner` 的四份资源一起维护。游戏和城区只共享角色模型。更换动作后重新发布到新目录，运行 `--verify` 和带 `-Capture` 的[窗口验收](game-validation.md)。独立工作区在游戏目录中执行 `python bake_motion.py`，默认写入当前目录的 `assets`。也可以用 `--assets` 指定与导出脚本相同的开发资产根。旧版发布包需整体替换，单独覆盖 EXE 或动作文件会触发完整性检查。
 
 ## 发布 Windows x64 目录
 

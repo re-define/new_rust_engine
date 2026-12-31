@@ -1,12 +1,12 @@
 """Bake the Y-up Dispatch rig's in-place Skyway clips. Python 3.10+, no DCC or runtime script."""
 
+import argparse
 import json
 from itertools import pairwise
 from math import acos, atan2, cos, hypot, radians, sin, tau
 from pathlib import Path
 from struct import pack
 
-OUTPUT = Path(__file__).resolve().parents[2] / "assets/skyway/runner"
 FPS = 30
 SIDES = ((1, "_l"), (-1, "_r"))
 BONES = ["pelvis", "spine", "head"]
@@ -152,7 +152,8 @@ def jump(frame):
     return encode((0.0, y, 0.0), joints)
 
 
-def bake():
+def bake(assets: Path):
+    output = assets / "skyway/runner"
     clips, poses = [], bytearray()
     profile = {"actions": {"jump": {"flight": {"takeoff": 0, "landing": 22}}}, "clips": {}}
     for family, period, span in [("idle", 90, 0.0), ("walk", 24, 1.024), ("run", RUN_FRAMES, STRIDE)]:
@@ -163,14 +164,16 @@ def bake():
             poses.extend(gait(i / period, period, span))
     flight = b"".join(jump(i) for i in range(JUMP[-1][0] + 1))
     bank = {"version": 1, "fps": FPS, "bones": BONES, "clips": clips}
-    (OUTPUT / "traversal").mkdir(parents=True, exist_ok=True)
-    (OUTPUT / "poses.bin").write_bytes(poses)
-    (OUTPUT / "traversal/jump.bin").write_bytes(flight)
+    (output / "traversal").mkdir(parents=True, exist_ok=True)
+    (output / "poses.bin").write_bytes(poses)
+    (output / "traversal/jump.bin").write_bytes(flight)
     for name, data in [("bank", bank), ("character-profile", profile)]:
-        (OUTPUT / f"{name}.json").write_text(
+        (output / f"{name}.json").write_text(
             json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n"
         )
 
 
 if __name__ == "__main__":
-    bake()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--assets", type=Path, default=Path("assets"), help="Project asset root")
+    bake(parser.parse_args().assets)
