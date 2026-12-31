@@ -4,13 +4,16 @@ mod debug_view;
 mod hud;
 mod pipelines;
 mod reconstruct;
+#[cfg(test)]
+mod tests;
 
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     BloomSlot, ExposureState, GpuCommand, GpuSystemGraph, GraphProduct, RdgBufferId,
-    RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderContext,
-    RenderSystem, RenderSystemGraph, SystemSpec as S, TaaHistorySlot, TaaHistoryTargets, prod,
+    RdgBufferUsage, RdgImageAccess, RdgImageId, RdgQueue, RdgUsage, RenderBlackboard,
+    RenderContext, RenderSystem, RenderSystemGraph, SystemSpec as S, TaaHistorySlot,
+    TaaHistoryTargets, prod,
 };
 use reconstruct::ReconstructionGuides;
 
@@ -59,6 +62,26 @@ engine_render_core::assert_push_abi!(PostPush =>
 );
 
 impl PostPush {
+    fn bind_history(
+        &mut self,
+        rdg: &GpuSystemGraph,
+        images: &mut Vec<RdgImageAccess>,
+        previous: RdgImageId,
+        motion: RdgImageId,
+        reset: bool,
+    ) {
+        // Mirror cs_taa's doTaa guard. Reset frames still grade the current
+        // sample, but never fetch history or motion.
+        if self.enable_taa != reconstruct::TEMPORAL || reset {
+            return;
+        }
+        self.history_slot = rdg.image_info(previous).sampled_slot;
+        self.guide_slot = rdg.image_info(motion).sampled_slot;
+        images.extend(
+            [previous, motion].map(|id| RdgImageAccess::all(id, RdgUsage::ShaderSampledRead)),
+        );
+    }
+
     fn bind_penumbra(
         &mut self,
         env: &RenderContext,
@@ -184,8 +207,6 @@ impl PostStage {
         let mut taa_pc = PostPush {
             camera_bda: ctx.cam_bda,
             hdr_slot: rdg.image_info(bb.hdr_color).sampled_slot,
-            history_slot: rdg.image_info(ctx.taa.prev).sampled_slot,
-            guide_slot: rdg.image_info(bb.motion_vectors).sampled_slot,
             out_history_slot: rdg.image_info(ctx.taa.next).storage_slot,
             width: ctx.w,
             height: ctx.h,
@@ -210,11 +231,14 @@ impl PostStage {
         if taa_pc.enable_taa == reconstruct::TEMPORAL {
             // Only current samples are graded. Never reapply color to history.
             taa_pc.bind_penumbra(env, rdg, bb, &mut images, &mut buffers);
-            images.extend(
-                [ctx.taa.prev, bb.motion_vectors]
-                    .map(|id| RdgImageAccess::all(id, RdgUsage::ShaderSampledRead)),
-            );
         }
+        taa_pc.bind_history(
+            rdg,
+            &mut images,
+            ctx.taa.prev,
+            bb.motion_vectors,
+            env.gpu_scene.viewport.reset_reconstruction,
+        );
         let pass = if taa_pc.enable_taa == reconstruct::SPATIAL {
             "SpatialResolve"
         } else {

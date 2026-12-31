@@ -1,13 +1,13 @@
 //! Display-space HUD. One workgroup owns each touched tile, including overlap.
 use crate::pipelines;
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use engine_hud::{HudBatch, HudFrame};
 use engine_render_core::{
     GpuCommand, GpuSystemGraph, MemoryClass, MemoryLocation, RdgBufferUsage, RdgImageAccess,
     RdgQueue, RdgUsage, RenderBlackboard, RenderBuffer, RenderContext,
 };
-use engine_rhi::BufferUsage;
+use engine_rhi::{BufferHandle, BufferUsage};
 use std::sync::Mutex;
 
 include!(concat!(env!("OUT_DIR"), "/hud_struct_checks.rs"));
@@ -31,6 +31,83 @@ struct HudUploads {
     slots: Vec<Option<RenderBuffer>>,
 }
 
+impl HudUploads {
+    fn prepare(
+        &mut self,
+        frame: &HudFrame,
+        extent: [u32; 2],
+        slot: usize,
+        ldr_slot: u32,
+        allocate: impl FnOnce(u64) -> Result<RenderBuffer>,
+    ) -> Result<Option<(BufferHandle, HudPush)>> {
+        self.batch.prepare(frame, extent);
+        if self.batch.tiles.is_empty() {
+            return Ok(None);
+        }
+        let tile_count = u32::try_from(self.batch.tiles.len()).context("HUD tile count")?;
+        let primitives = bytemuck::cast_slice(frame.primitives());
+        let tiles = bytemuck::cast_slice(&self.batch.tiles);
+        let indices = bytemuck::cast_slice(&self.batch.indices);
+        let tile_offset = primitives.len();
+        let index_offset = tile_offset
+            .checked_add(tiles.len())
+            .context("HUD index offset")?;
+        let bytes = index_offset
+            .checked_add(indices.len())
+            .context("HUD upload size")? as u64;
+
+        // The host retired only this flight slot. Publish a larger buffer only
+        // after the complete display list has been written successfully.
+        if self.slots.len() <= slot {
+            self.slots.resize_with(slot + 1, || None);
+        }
+        let current = &mut self.slots[slot];
+        let mut replacement = if current.as_ref().is_none_or(|old| old.size < bytes) {
+            let size = bytes
+                .checked_next_power_of_two()
+                .context("HUD capacity")?
+                .max(4096);
+            Some(allocate(size).with_context(|| format!("allocating HUD slot {slot} ({size} B)"))?)
+        } else {
+            None
+        };
+        let buffer = replacement
+            .as_mut()
+            .or(current.as_mut())
+            .context("missing HUD buffer")?;
+        let base = buffer.device_address;
+        ensure!(
+            base != 0 && base.checked_add(bytes - 1).is_some() && buffer.size >= bytes,
+            "invalid HUD slot {slot} address or capacity for {bytes} bytes"
+        );
+        buffer
+            .write_mapped(0, primitives)
+            .context("writing HUD primitives")?;
+        buffer
+            .write_mapped(tile_offset, tiles)
+            .context("writing HUD tiles")?;
+        buffer
+            .write_mapped(index_offset, indices)
+            .context("writing HUD indices")?;
+        let handle = buffer.handle;
+        if replacement.is_some() {
+            *current = replacement;
+        }
+        Ok(Some((
+            handle,
+            HudPush {
+                primitives: base,
+                tiles: base + tile_offset as u64,
+                indices: base + index_offset as u64,
+                ldr_slot,
+                width: extent[0],
+                height: extent[1],
+                tile_count,
+            },
+        )))
+    }
+}
+
 pub(super) fn record(
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
@@ -51,50 +128,28 @@ pub(super) fn record(
         .viewport
         .features
         .get_or_init(|| Ok(Mutex::new(HudUploads::default())))?;
-    let mut uploads = uploads.lock().expect("HUD upload lock poisoned");
-    let HudUploads { batch, slots } = &mut *uploads;
-    batch.prepare(frame, extent);
-    let tile_count = batch.tiles.len() as u32;
-    if tile_count == 0 {
+    let prepared = uploads
+        .lock()
+        .map_err(|_| anyhow::anyhow!("HUD upload lock poisoned"))?
+        .prepare(
+            frame,
+            extent,
+            env.frame_slot(),
+            rdg.image_info(bb.ldr_output).storage_slot,
+            |size| {
+                env.gpu_scene.create_buffer(
+                    MemoryClass::Upload,
+                    "HudDisplayList",
+                    size,
+                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                    MemoryLocation::CpuToGpu,
+                )
+            },
+        )?;
+    let Some((handle, pc)) = prepared else {
         return Ok(());
-    }
-
-    // The render host waits for this flight slot before recording. Its previous
-    // mapped buffer may now be overwritten or grown without touching other slots.
-    let slot = env.frame_slot();
-    if slots.len() <= slot {
-        slots.resize_with(slot + 1, || None);
-    }
-    let primitives = bytemuck::cast_slice(frame.primitives());
-    let tiles = bytemuck::cast_slice(&batch.tiles);
-    let indices = bytemuck::cast_slice(&batch.indices);
-    let tile_offset = primitives.len();
-    let index_offset = tile_offset + tiles.len();
-    let bytes = (index_offset + indices.len()) as u64;
-    let buffer = &mut slots[slot];
-    if buffer.as_ref().is_none_or(|old| old.size < bytes) {
-        *buffer = Some(env.gpu_scene.create_buffer(
-            MemoryClass::Upload,
-            "HudDisplayList",
-            bytes.next_power_of_two().max(4096),
-            BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
-            MemoryLocation::CpuToGpu,
-        )?);
-    }
-    let buffer = buffer.as_mut().expect("HUD buffer allocated above");
-    buffer.write_mapped(0, primitives)?;
-    buffer.write_mapped(tile_offset, tiles)?;
-    buffer.write_mapped(index_offset, indices)?;
-    let pc = HudPush {
-        primitives: buffer.device_address,
-        tiles: buffer.device_address + tile_offset as u64,
-        indices: buffer.device_address + index_offset as u64,
-        ldr_slot: rdg.image_info(bb.ldr_output).storage_slot,
-        width: extent[0],
-        height: extent[1],
-        tile_count,
     };
-    let id = rdg.track_buffer(buffer.handle);
+    let id = rdg.track_buffer(handle);
     rdg.add_system(
         "HudComposite",
         RdgQueue::Graphics,
@@ -106,9 +161,12 @@ pub(super) fn record(
         GpuCommand::compute(
             pipes.hud,
             &pc,
-            engine_render_core::dispatch::dispatch_groups(tile_count),
+            engine_render_core::dispatch::dispatch_groups(pc.tile_count),
         ),
         false,
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
