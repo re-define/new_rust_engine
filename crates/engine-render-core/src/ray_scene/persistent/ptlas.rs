@@ -1,6 +1,6 @@
 //! NVIDIA Partitioned TLAS (PTLAS) dirty-partition emission (`VK_NV_partitioned_acceleration_structure`).
 //!
-//! Steady frames emit only `PTLAS_PARTITION_GLOBAL` dynamic slots plus dirty static slots in 32 m
+//! Steady frames emit only `PTLAS_PARTITION_GLOBAL` dynamic slots plus dirty static slots in 128 m
 //! spatial partitions, routing BLAS-only `rebuilt_aids` updates and 16 m CLOD shell crossings
 //! through compact 16 B `OP_TYPE_UPDATE_INSTANCE` commands instead of full `src_as = 0` rebuilds.
 
@@ -302,8 +302,15 @@ struct PtlasIncrementalPlan {
 }
 
 impl PersistentRayPool {
-    /// Update CPU spatial partition occupancy histogram in O(dirty static patches).
+    /// Track static transforms and collect incremental writes together. Steady frames
+    /// with only dynamic patches skip both scans of the staging array.
     pub(super) fn sync_static_partition_tracking(&mut self) {
+        self.ptlas_dirty_static_scratch.clear();
+        if self.patches.len() == self.dyn_count
+            && self.static_slot_xz.len() + RAY_DYN_RESERVED >= self.static_high_water
+        {
+            return;
+        }
         let static_len = self.static_high_water.saturating_sub(RAY_DYN_RESERVED);
         let has_grid = self.ptlas_partition_count > 0;
         let (mask, shift) = if has_grid {
@@ -338,6 +345,7 @@ impl PersistentRayPool {
             let xz = [p.inst.transform[3], p.inst.transform[11]];
             self.static_slot_xz[idx] = xz;
             if has_grid {
+                self.ptlas_dirty_static_scratch.push(slot as u32);
                 let new_part = ptlas_partition_index(xz[0], xz[1], mask, shift) as u16;
                 let old_part = self.static_slot_part[idx];
                 if new_part != old_part {
@@ -427,12 +435,12 @@ impl PersistentRayPool {
                 for r in &self.residents[res_idx as usize].ranges {
                     for slot in r.clone() {
                         let s = slot as u32;
-                        if self.slot_stamp[slot] == epoch
+                        if self.slot_stamp[slot - RAY_DYN_RESERVED] == epoch
                             || self.wind_hidden_static.contains_key(&s)
                         {
                             continue;
                         }
-                        self.slot_stamp[slot] = epoch;
+                        self.slot_stamp[slot - RAY_DYN_RESERVED] = epoch;
                         if into_writes {
                             self.ptlas_dirty_static_scratch.push(s);
                         } else {
@@ -452,15 +460,8 @@ impl PersistentRayPool {
         clod_diff_active: bool,
         static_count: u32,
     ) -> Result<PtlasIncrementalPlan> {
-        self.ptlas_dirty_static_scratch.clear();
         self.ptlas_update_static_scratch.clear();
         let base = RAY_DYN_RESERVED as u32;
-        for p in &self.patches {
-            let s = p.inst.id_and_mask & 0x00FF_FFFF;
-            if s >= base {
-                self.ptlas_dirty_static_scratch.push(s);
-            }
-        }
         for &s in &self.clear_slots {
             if s >= base {
                 self.ptlas_dirty_static_scratch.push(s);
@@ -556,7 +557,7 @@ impl PersistentRayPool {
         })
     }
 
-    /// Upload dirty patches/clears/motion and emit 32 m spatial-partitioned PTLAS writes/updates
+    /// Upload dirty patches/clears/motion and emit 128 m spatial-partitioned PTLAS writes/updates
     /// (`VK_NV_partitioned_acceleration_structure`). Eliminates full `src_as = 0` rebuilds on 16 m
     /// CLOD crossings once initialized and routes BLAS-only updates through 16 B `UPDATE_INSTANCE`.
     pub(in crate::ray_scene) fn flush_to_ptlas(

@@ -98,7 +98,7 @@ fn fast_geo_id_reuse_removes_stale_blas_until_replacement_is_ready() -> Result<(
             },
             &mut cache,
         )?;
-        pool.finalize_slot_ops();
+        pool.sync_static_partition_tracking();
         Ok(changes)
     };
     assert_eq!(sync(&mut pool, &frame, &bottom, 1)?, (true, 1));
@@ -124,9 +124,22 @@ fn fast_geo_id_reuse_removes_stale_blas_until_replacement_is_ready() -> Result<(
     assert_eq!(pool.static_high_water, RAY_DYN_RESERVED + 1);
     assert_eq!(sync(&mut pool, &frame, &bottom, 4)?, (false, 0));
     assert!(pool.patches.is_empty());
+    // Replace the resident by a different page whose near-field wind immediately
+    // takes the recycled slot back out of the static partition.
+    frame.fast_geo_pages[0] = wind_page(
+        FAST_GEO_PAGE_BIT | 6,
+        old,
+        DVec3::ZERO,
+        GeometryMode::Auto,
+        &[0.],
+    );
+    assert_eq!(sync(&mut pool, &frame, &bottom, 5)?, (true, 1));
+    assert_eq!(pool.clear_slots, [RAY_DYN_RESERVED as u32]);
+    assert_eq!(pool.patches.len(), 1);
+    assert_eq!(pool.patches[0].inst.blas, 0xb0);
     pool.invalidate_all();
     bottom.clear();
-    assert_eq!(sync(&mut pool, &frame, &bottom, 5)?, (true, 0));
+    assert_eq!(sync(&mut pool, &frame, &bottom, 6)?, (true, 0));
     assert_eq!(pool.clear_slots, [RAY_DYN_RESERVED as u32]);
     Ok(())
 }
@@ -163,7 +176,7 @@ fn dag_retirement_rebinds_an_unchanged_page_even_when_the_mesh_remains_active() 
             },
             &mut scene.static_emit_cache,
         )?;
-        scene.persistent.finalize_slot_ops();
+        scene.persistent.sync_static_partition_tracking();
         Ok(changed)
     };
     let old = Blas {
@@ -261,7 +274,7 @@ fn shared_wind_pose_only_patches_near_cluster_rows_and_restores_departures() -> 
             },
             &mut cache,
         )?;
-        pool.finalize_slot_ops();
+        pool.sync_static_partition_tracking();
         assert_eq!(changes, (epoch == 1, if enabled { 3 } else { 0 }));
         assert_eq!(pool.static_high_water, RAY_DYN_RESERVED + 8);
         let mut static_patches = Vec::new();
@@ -335,33 +348,25 @@ fn ray_slot_ops_deduplicate_patches_and_prevent_clear_from_wiping_reused_slots()
     let mut pool = PersistentRayPool::default();
     pool.begin_frame(DVec3::ZERO);
 
-    // Case 1: Wind restore followed by same-frame wind override on slot 10 -> 1 patch (pose).
-    pool.push_patch(patch(10, 0x1000));
-    pool.push_patch(patch(10, 0x2000));
+    let base = RAY_DYN_RESERVED as u32;
+    // Move live entries in both lists and then edit those moved entries again.
+    pool.push_static_patch(patch(base, 0x1000));
+    pool.push_static_patch(patch(base + 1, 0x1100));
+    pool.push_static_clear(base);
+    pool.push_static_patch(patch(base + 1, 0x2100));
+    pool.push_static_clear(base + 2);
+    pool.push_static_patch(patch(base, 0x2000));
+    pool.push_static_patch(patch(base + 2, 0x2200));
+    pool.push_static_clear(base + 2);
+    pool.push_static_clear(base + 2);
+    pool.update_ptlas_config();
+    pool.sync_static_partition_tracking();
 
-    // Case 2: Wind restore followed by eviction (not reused) on slot 11 -> cleared, not patched.
-    pool.push_patch(patch(11, 0x1100));
-    pool.push_clear(11);
-
-    // Case 3: Eviction followed by same-frame reuse on slot 12 -> patched with new BLAS, NOT cleared.
-    pool.push_clear(12);
-    pool.push_patch(patch(12, 0x1200));
-
-    // Case 4: Wind restore -> eviction -> same-frame reuse on slot 13 -> patched with new BLAS only.
-    pool.push_patch(patch(13, 0x1300));
-    pool.push_clear(13);
-    pool.push_patch(patch(13, 0x2300));
-
-    pool.finalize_slot_ops();
-
-    assert_eq!(pool.clear_slots, vec![11]);
-    let mut got: Vec<(u32, u64)> = pool
-        .patches
-        .iter()
-        .map(|p| (p.inst.id_and_mask & 0x00FF_FFFF, p.inst.blas))
-        .collect();
-    got.sort_unstable();
-    assert_eq!(got, vec![(10, 0x2000), (12, 0x1200), (13, 0x2300)]);
+    assert_eq!(pool.clear_slots, [base + 2]);
+    assert_eq!(pool.ptlas_dirty_static_scratch, [base + 1, base]);
+    assert_eq!(pool.patches.len(), 2);
+    assert_eq!(pool.patches[0].inst.blas, 0x2100);
+    assert_eq!(pool.patches[1].inst.blas, 0x2000);
 }
 
 #[test]
@@ -409,7 +414,7 @@ fn dense_static_cut_reuses_fragmented_slots_and_rejects_overflow_before_mutation
             },
             &mut cache,
         )?;
-        pool.finalize_slot_ops();
+        pool.sync_static_partition_tracking();
         Ok(changed)
     };
 
@@ -450,8 +455,10 @@ fn dense_static_cut_reuses_fragmented_slots_and_rejects_overflow_before_mutation
         MAX_RAY_INSTANCES as u32 - 1
     );
     assert!(pool.clear_slots.is_empty() && pool.free_ranges.is_empty());
+    assert_eq!(pool.ptlas_dirty_static_scratch.len(), 5);
     assert!(!sync(&mut pool, &frame, 5)?);
     assert_eq!(pool.patches.len(), 1);
+    assert!(pool.ptlas_dirty_static_scratch.is_empty());
     assert_eq!(pool.update_ptlas_config(), cfg);
     assert!(pool.ptlas_initialized);
     Ok(())

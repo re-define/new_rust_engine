@@ -61,7 +61,7 @@ impl PersistentRayPool {
             for slot in range.clone() {
                 let s = slot as u32;
                 self.wind_hidden_static.remove(&s);
-                self.push_clear(s);
+                self.push_static_clear(s);
             }
             self.free_ranges.push(range);
             self.free_dirty = true;
@@ -273,7 +273,7 @@ impl PersistentRayPool {
         }
         // Restore any overflow-fallback static wind overrides before eviction/replacement.
         while let Some(patch) = self.wind_fallback_restores.pop() {
-            self.push_patch(patch);
+            self.push_static_patch(patch);
         }
 
         let mut topology_changed = force || !pending.is_empty();
@@ -387,9 +387,9 @@ impl PersistentRayPool {
             for (row, slot) in ranges.iter().cloned().flatten().enumerate() {
                 let model = self.residents[idx].page.rows[row].model;
                 if let Some(patch) = data.patch(model, slot as u32) {
-                    self.push_patch(patch);
+                    self.push_static_patch(patch);
                 } else {
-                    self.push_clear(slot as u32);
+                    self.push_static_clear(slot as u32);
                 }
             }
             self.residents[idx].ranges = ranges;
@@ -453,7 +453,7 @@ impl PersistentRayPool {
                             *seen = epoch;
                         } else {
                             // Wind entry: clear static slot once and remember original static patch.
-                            self.push_clear(static_slot);
+                            self.push_static_clear(static_slot);
                             self.wind_hidden_static
                                 .insert(static_slot, (epoch, orig_patch));
                         }
@@ -465,7 +465,7 @@ impl PersistentRayPool {
                         self.wind_fallback_restores.push(orig_patch);
                         orig_patch.inst.blas = pose.address;
                         orig_patch.bind.batch = pose.data;
-                        self.push_patch(orig_patch);
+                        self.push_static_patch(orig_patch);
                     }
                 }
                 self.residents[idx].ranges = ranges;
@@ -484,7 +484,7 @@ impl PersistentRayPool {
             }
         });
         for orig_patch in restores {
-            self.push_patch(orig_patch);
+            self.push_static_patch(orig_patch);
         }
         wind_hits
     }

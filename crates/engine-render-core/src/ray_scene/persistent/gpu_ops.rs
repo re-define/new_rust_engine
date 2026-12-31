@@ -270,12 +270,9 @@ impl PersistentRayPool {
             self.gpu = Some(RayGpuBuffers::new(d)?);
         }
         // Clear any trailing dynamic slots from last frame that are no longer active.
-        if self.dyn_count < self.prev_dyn_count {
-            for slot in self.dyn_count..self.prev_dyn_count {
-                self.push_clear(slot as u32);
-            }
-        }
-        self.finalize_slot_ops();
+        self.clear_slots
+            .extend(self.dyn_count as u32..self.prev_dyn_count as u32);
+        self.sync_static_partition_tracking();
 
         let gpu = self.gpu.as_mut().unwrap();
         let upload = &mut gpu.uploads[frame_slot % MAX_FRAMES_IN_FLIGHT];

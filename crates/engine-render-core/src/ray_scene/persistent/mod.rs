@@ -145,6 +145,9 @@ impl DynSurfaceState {
 
 const ABSENT: u32 = u32::MAX;
 
+// The two disjoint lists each contain at most MAX_RAY_INSTANCES (24-bit) entries.
+const CLEAR_TAG: u32 = 1 << 31;
+
 struct RayResidentPage {
     page: Arc<StaticPage>,
     blas: Blas,
@@ -242,7 +245,7 @@ pub(super) struct PersistentRayPool {
     ptlas_max_per_part: u32,
     ptlas_partition_count: u32,
     ptlas_initialized: bool,
-    /// O(1) CPU spatial partition occupancy histogram matching GPU 32 m wrapped cell assignment.
+    /// O(1) CPU spatial partition occupancy histogram matching GPU 128 m wrapped cell assignment.
     partition_counts: Vec<u32>,
     /// Last GPU-written `(transform[3], transform[11])` per static slot `0..`.
     static_slot_xz: Vec<[f32; 2]>,
@@ -253,12 +256,10 @@ pub(super) struct PersistentRayPool {
     /// Reusable per-frame staging scratch (zero steady-state heap allocations).
     patches: Vec<RayPatch>,
     clear_slots: Vec<u32>,
-    /// Per-slot deduplication table (`slot_stamp[s] == patch_epoch`):
-    /// `slot_patch_idx[s] == ABSENT` => cleared this frame; otherwise index in `self.patches`.
-    /// Prevents parallel GPU threads in `RayScenePatchPass` from racing on the same slot AND
-    /// prevents `RaySceneClearPass` from wiping a slot reused in the same frame!
+    /// For static slots touched this frame, one index into patches or (tagged) clear_slots.
+    /// Dynamic slots are append-only and their retired tail never overlaps a live patch.
     slot_stamp: Vec<u32>,
-    slot_patch_idx: Vec<u32>,
+    slot_op_idx: Vec<u32>,
     patch_epoch: u32,
     motion: Vec<u32>,
     deltas: Vec<[f32; 12]>,
@@ -309,7 +310,7 @@ impl Default for PersistentRayPool {
             patches: Vec::new(),
             clear_slots: Vec::new(),
             slot_stamp: Vec::new(),
-            slot_patch_idx: Vec::new(),
+            slot_op_idx: Vec::new(),
             patch_epoch: 0,
             motion: Vec::new(),
             deltas: Vec::new(),
@@ -373,9 +374,9 @@ impl PersistentRayPool {
         }
         self.patches.clear();
         self.clear_slots.clear();
-        if self.slot_stamp.len() < MAX_RAY_INSTANCES {
-            self.slot_stamp.resize(MAX_RAY_INSTANCES, 0);
-            self.slot_patch_idx.resize(MAX_RAY_INSTANCES, ABSENT);
+        if self.slot_stamp.len() < RAY_STATIC_CAPACITY {
+            self.slot_stamp.resize(RAY_STATIC_CAPACITY, 0);
+            self.slot_op_idx.resize(RAY_STATIC_CAPACITY, 0);
         }
         self.patch_epoch = self.patch_epoch.wrapping_add(1);
         if self.patch_epoch == 0 {
@@ -396,61 +397,54 @@ impl PersistentRayPool {
     }
 
     #[inline]
-    fn push_patch(&mut self, patch: RayPatch) {
+    fn push_static_patch(&mut self, patch: RayPatch) {
         let slot = (patch.inst.id_and_mask & 0x00FF_FFFF) as usize;
-        if slot >= MAX_RAY_INSTANCES {
+        if !(RAY_DYN_RESERVED..MAX_RAY_INSTANCES).contains(&slot) {
             return;
         }
-        let epoch = self.patch_epoch;
-        if self.slot_stamp[slot] == epoch && self.slot_patch_idx[slot] != ABSENT {
-            let idx = self.slot_patch_idx[slot] as usize;
-            self.patches[idx] = patch;
-        } else {
-            self.slot_stamp[slot] = epoch;
-            self.slot_patch_idx[slot] = self.patches.len() as u32;
-            self.patches.push(patch);
+        let s = slot - RAY_DYN_RESERVED;
+        if self.slot_stamp[s] == self.patch_epoch {
+            let prev = self.slot_op_idx[s];
+            if prev & CLEAR_TAG == 0 {
+                self.patches[prev as usize] = patch;
+                return;
+            }
+            // Eviction -> reuse -> wind entry can clear one slot twice in a single frame.
+            // Cancel the earlier clear now so both GPU lists always have one writer per slot.
+            let idx = (prev & !CLEAR_TAG) as usize;
+            self.clear_slots.swap_remove(idx);
+            if let Some(&moved) = self.clear_slots.get(idx) {
+                self.slot_op_idx[moved as usize - RAY_DYN_RESERVED] = prev;
+            }
         }
+        self.slot_stamp[s] = self.patch_epoch;
+        self.slot_op_idx[s] = self.patches.len() as u32;
+        self.patches.push(patch);
     }
 
     #[inline]
-    fn push_clear(&mut self, slot: u32) {
-        let s = slot as usize;
-        if s >= MAX_RAY_INSTANCES {
+    fn push_static_clear(&mut self, slot: u32) {
+        if !(RAY_DYN_RESERVED..MAX_RAY_INSTANCES).contains(&(slot as usize)) {
             return;
         }
-        let epoch = self.patch_epoch;
-        if self.slot_stamp[s] == epoch {
-            let prev = self.slot_patch_idx[s];
-            if prev == ABSENT {
+        let s = slot as usize - RAY_DYN_RESERVED;
+        if self.slot_stamp[s] == self.patch_epoch {
+            let prev = self.slot_op_idx[s];
+            if prev & CLEAR_TAG != 0 {
                 return;
             }
-            // Supersede any earlier patch on this slot (e.g. a `wind_restores`
-            // restore for a static page that was evicted later in this same frame).
             let idx = prev as usize;
             self.patches.swap_remove(idx);
             if let Some(moved) = self.patches.get(idx) {
                 let moved_slot = (moved.inst.id_and_mask & 0x00FF_FFFF) as usize;
-                self.slot_patch_idx[moved_slot] = prev;
+                if moved_slot >= RAY_DYN_RESERVED {
+                    self.slot_op_idx[moved_slot - RAY_DYN_RESERVED] = prev;
+                }
             }
         }
-        self.slot_stamp[s] = epoch;
-        self.slot_patch_idx[s] = ABSENT;
+        self.slot_stamp[s] = self.patch_epoch;
+        self.slot_op_idx[s] = CLEAR_TAG | self.clear_slots.len() as u32;
         self.clear_slots.push(slot);
-    }
-
-    /// Filter out any cleared slots that were subsequently overwritten by a live patch in the same
-    /// frame so `patches` and `clear_slots` are strictly disjoint and duplicate-free, then update
-    /// the O(1) CPU spatial partition occupancy histogram for all patched static slots.
-    fn finalize_slot_ops(&mut self) {
-        let pidx = &self.slot_patch_idx;
-        let epoch = self.patch_epoch;
-        let stamp = &self.slot_stamp;
-        self.clear_slots.retain(|&s| {
-            let idx = s as usize;
-            debug_assert!(idx < stamp.len() && stamp[idx] == epoch);
-            pidx[idx] == ABSENT
-        });
-        self.sync_static_partition_tracking();
     }
 
     /// `[emitted_dyn, capacity, dropped_dyn]` for the current frame.
@@ -492,7 +486,7 @@ impl PersistentRayPool {
         } else {
             0
         };
-        self.push_patch(RayPatch {
+        self.patches.push(RayPatch {
             inst: RayInstance {
                 transform,
                 id_and_mask: slot | (mask << 24),

@@ -1,5 +1,5 @@
 // Persistent `GpuOnly` RayScene Dirty-Slot Patch, Clear, Deterministic TLAS Compaction (KHR Refit),
-// and 32m Spatial Partitioned TLAS (`VK_NV_partitioned_acceleration_structure`) Emission.
+// and 128m Spatial Partitioned TLAS (`VK_NV_partitioned_acceleration_structure`) Emission.
 //
 // - `cs_patch_slots`: scatters ONLY dirty static/wind/dynamic 80-byte `RayPatch`es into
 //   persistent `GpuOnly` `tlas_buf` and `bindings_buf`.
@@ -8,7 +8,7 @@
 //   `compact_tlas_buf` for KHR TLAS build/refit fallback while resolving indirect `.ndag` static
 //   3-tier CLOD and deformed MegaGeometry BLAS handles on GPU.
 // - `cs_ptlas_emit`: emits 104-byte `PtlasWriteInstance` and 16-byte `PtlasUpdateInstance` records
-//   + 2-command `PtlasIndirectCommand[2]` for full builds, $O(\text{dirty slots})$ 32m partition
+//   + 2-command `PtlasIndirectCommand[2]` for full builds, $O(\text{dirty slots})$ 128m partition
 //   updates, and GPU-diffed 16m CLOD shell transitions without full `src_as = 0` rebuilds!
 
 struct RayInstance {
