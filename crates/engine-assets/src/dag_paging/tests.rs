@@ -7,6 +7,53 @@ use std::fs::File;
 use std::io::{Read, Seek};
 
 #[test]
+fn reject_inconsistent_ndag_counts_and_links_even_with_valid_checksums() -> anyhow::Result<()> {
+    let mesh = primitives::uv_sphere(8, 6);
+    let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
+    let paged = pack_dag_into_pages(&mesh, &dag);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("checked.ndag");
+    let open = |p: &PagedClusterDag| -> anyhow::Result<bool> {
+        // The real writer recomputes both CRCs, so only structural checks can fail.
+        p.write_to_file(&path)?;
+        Ok(PagedDagMetadata::load_from_file(&path).is_some())
+    };
+    assert!(open(&paged)?);
+    let mut invalid = paged.clone();
+    invalid.root_group_start = u32::MAX;
+    assert!(!open(&invalid)?, "root span wraps");
+    invalid = paged.clone();
+    invalid.total_meshlets += 1;
+    assert!(!open(&invalid)?, "cluster total disagrees with page states");
+    invalid = paged.clone();
+    invalid.groups[0].count_and_page = pack_group_count_and_page(1, 1);
+    assert!(!open(&invalid)?, "group points outside the directory");
+    invalid = paged.clone();
+    invalid.bvh_nodes[0].first_child_or_group = u32::MAX;
+    assert!(!open(&invalid)?, "BVH references an absent group");
+    invalid = paged.clone();
+    invalid.pages[0].0.part_fixups[0].first_local_cluster = 1;
+    assert!(!open(&invalid)?, "fixup publishes past the page");
+    invalid = paged.clone();
+    invalid.pages[0]
+        .0
+        .parent_fixups
+        .push(ParentFixup::default());
+    assert!(!open(&invalid)?, "root cannot patch an earlier page");
+    invalid = paged.clone();
+    let page = &mut invalid.pages[0].1;
+    let at = std::mem::offset_of!(GpuGeomPageHeader, resource_page_idx);
+    page[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+    assert!(!open(&invalid)?, "payload belongs to another page");
+    let mut bytes = paged.to_bytes();
+    bytes[std::mem::offset_of!(NdagHeader, header_crc32)] ^= 1;
+    std::fs::write(&path, bytes)?;
+    assert!(PagedDagMetadata::load_from_file(&path).is_none());
+    assert!(open(&paged)?);
+    Ok(())
+}
+
+#[test]
 fn generated_vertices_keep_their_skin_and_attributes_in_every_page() {
     let mut mesh = primitives::uv_sphere(40, 32);
     let n = mesh.positions.len();
@@ -133,8 +180,18 @@ fn paged_ndag_v13_fixup_chunk_and_watertight_residency_invariants() {
     }
 
     // 2. Write `.ndag` v13 to disk and verify metadata-only open + targeted seek read.
-    let tmp_path = std::env::temp_dir().join("new_rust_engine_ndag_v13_test.ndag");
-    let _ = std::fs::remove_file(&tmp_path);
+    let dir = tempfile::tempdir().unwrap();
+    let tmp_path = dir.path().join("streaming.ndag");
+    // Group dependencies precede a page's sorted, unique list. A group
+    // cannot name the page itself even when the page-level list is valid.
+    let mut invalid = paged.clone();
+    let first = paged.num_root_pages as usize;
+    let state = invalid.page_states[first];
+    assert!(state.deps_count > 0 && state.deps_start > 0);
+    invalid.page_dependencies[state.deps_start as usize - 1] = first as u32;
+    invalid.write_to_file(&tmp_path).unwrap();
+    assert!(PagedDagMetadata::load_from_file(&tmp_path).is_none());
+    drop(invalid);
     let file_bytes = paged.write_to_file(&tmp_path).expect("write NDAG v13");
     assert!(file_bytes > ROOT_PAGE_BYTES);
 
@@ -167,8 +224,6 @@ fn paged_ndag_v13_fixup_chunk_and_watertight_residency_invariants() {
         assert_eq!(hdr.resource_page_idx, p_idx as u32);
         all_pages.push(dec);
     }
-    let _ = std::fs::remove_file(&tmp_path);
-
     assert!(
         meta.page_states
             .iter()

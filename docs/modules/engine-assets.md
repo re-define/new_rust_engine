@@ -53,6 +53,8 @@
 | `NdagHeader` | **80 B** | `magic = *b"NDAG"`, `version = 13`, `bvh_depth`, `lod_level_count`, `root_group_start/count`, `root_max_error`, `voxel_cluster_count`, `flags`, `header_crc32`, `bvh_nodes_len`, `groups_len`, `num_root_pages`, `num_streaming_pages`, `dependencies_len`, `total_meshlets`, `metadata_and_roots_bytes: u64`, `cuts: CutStats` |
 | `PageStreamingState` | **40 B** | `bulk_offset: u64`, `bulk_size`, `fixup_size`, `page_size`, `deps_start`, `deps_count: u16`, `lod_level: u8`, `flags: u8`, `page_crc32`, `cluster_count` |
 
+[元数据读取器](../../crates/engine-assets/src/dag_paging/archive.rs)先核对头部声明的根组尾区间、页数、表长与文件长度。v13 的 `header_crc32` 从头部结束处开始，覆盖目录与根页，头部字段本身需与 BVH、组和页目录交叉验证。各表直接读入最终数组。读取器核对每页簇数、父页依赖和修订数据长度，再复用一份缓冲逐个解码根页，核对页号、组号及局部簇范围。任一检查失败都不会发布元数据。读取上限止于最后一个根页，流送页的盘上校验由[离线烘焙器](engine-baker.md)或按需读取负责。
+
 - **关键位域编码**
   - `GpuBvhNode.frontier`：`starts | valid_lanes<<8 | expand_mask<<16 | active_interior_mask<<24`；
   - `GpuPagedClusterGroup.resident_page_cluster`：`(is_root<<31) | ((phys_slot & 0x3F_FFFF)<<9) | (first_local_cluster & 0x1FF)`，`count_and_page = count_u16 | (resource_page_idx_u16 << 16)`；
@@ -158,7 +160,7 @@ crates/engine-assets/src/
 
 在仓库根目录运行 `cargo test --locked -p engine-assets`。
 
-先对同一输入执行两次烘焙，核对内容键与页数。再破坏一个流送页并重试，确认错误指出具体页，恢复后产物与干净构建一致。
+[分页测试](../../crates/engine-assets/src/dag_paging/tests.rs)用真实写入器给错配的根组、BVH、页号和修订记录重算 CRC。校验和正确时仍应拒绝越界或错配的归档，恢复原数据后可重新打开。多页蒙皮网格还会逐页比对原始字节，并验证按依赖安装与逆序驱逐的割集。
 
 ### 关联文档
 
