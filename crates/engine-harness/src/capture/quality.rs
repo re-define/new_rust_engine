@@ -111,7 +111,7 @@ impl QualityProfile {
             );
             // A rotating CPU sequence alone cannot prove the projection changed.
             // Check actual reverse-Z readbacks without using transient draw IDs.
-            if case.held() && f > 0 {
+            if f > 0 {
                 ensure!(
                     (stats.depth_change_fraction < DEPTH_CHANGE_BOUNDARY) == fixed,
                     "sample {f} changed reverse-Z fraction {:.4}, expected {} {DEPTH_CHANGE_BOUNDARY} for this projection",

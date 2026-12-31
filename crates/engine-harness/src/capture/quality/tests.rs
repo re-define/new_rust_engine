@@ -80,7 +80,12 @@ fn one_frozen_flash_fails_with_triplet_location_but_movement_is_separate() {
 #[test]
 fn repeated_colors_and_jitter_alone_do_not_prove_live_motion() {
     let profile = REFERENCE;
-    for case in [Case::HeldJitter, Case::SteadyJitter] {
+    for case in [
+        Case::HeldJitter,
+        Case::SteadyJitter,
+        Case::SteadyMotion,
+        Case::Authored("side"),
+    ] {
         let mut previous = Vec::new();
         let repeated = capture(case, |f, pixels, _| match f {
             6 => previous.extend_from_slice(pixels),
@@ -161,6 +166,8 @@ fn depth_noise_and_jitter_phases_require_real_reverse_z_change() {
     for changed in [
         alternate(Case::HeldNoJitter, 2),
         alternate(Case::HeldJitter, 1),
+        alternate(Case::SteadyMotion, 1),
+        alternate(Case::Authored("overlook"), 1),
         capture(Case::HeldNoJitter, |f, _, vis| {
             vis[0] = u64::from(f % 2) << 32;
         }),
