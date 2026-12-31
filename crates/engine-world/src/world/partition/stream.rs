@@ -207,6 +207,9 @@ impl World {
             return Ok(stats);
         }
 
+        // Transitions can retire the old view before a later read fails.
+        // Only a completed pass may publish a reusable view hash below.
+        self.partition.last_stream_hash = None;
         let mut active_sources = std::mem::take(&mut self.partition.frame_sources);
         active_sources.clear();
         active_sources.extend_from_slice(self.streaming_sources());

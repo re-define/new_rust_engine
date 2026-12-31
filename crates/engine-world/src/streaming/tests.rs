@@ -185,6 +185,56 @@ fn vertical_3d_streaming_isolates_stacked_floors_by_altitude() -> Result<()> {
 }
 
 #[test]
+fn failed_teleport_cannot_reuse_the_cached_view_of_an_unloaded_cell() -> Result<()> {
+    let mut w = crate::World::new(
+        StreamingConfig {
+            slow_streaming: SlowStreamingPolicy::strict(),
+            ..Default::default()
+        },
+        1,
+    )?;
+    let away = IVec3::X * 40;
+    w.register_chunk_blueprint(ChunkBlueprint {
+        detail_entities: vec![EntitySpawnDesc {
+            name: "home".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    w.register_chunk_blueprint(ChunkBlueprint {
+        coord: away,
+        detail_entities: vec![EntitySpawnDesc {
+            world_position: w.chunk_origin(away),
+            tags: engine_core::EntityTags::PERSISTENT,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let home = StreamSources::camera(DVec3::ONE);
+    let tick = |w: &mut crate::World, frame| {
+        w.stream_frame_view(home, StreamView::default(), frame, Some(0.016))
+    };
+    assert_eq!(w.stream_sync(home)?.total_entities, 1);
+    let old = w.query::<crate::NameComponent>().next().unwrap().0;
+    assert_eq!(tick(&mut w, 1)?.skipped_updates, 1);
+
+    // Sync loads release obsolete cells before reading the new destination.
+    let error = w.update_streaming(w.chunk_origin(away)).unwrap_err();
+    assert!(error.to_string().contains("invalid spatial entity"));
+    assert!(!w.is_alive(old));
+    assert_eq!(w.arena().used_blocks_count(), 0);
+
+    let retry = tick(&mut w, 2)?;
+    assert_eq!((retry.activated_chunks, retry.total_entities), (1, 1));
+    assert_eq!((retry.pending_read_bytes, retry.ready_bytes), (0, 0));
+    let (id, name) = w.query_activated::<crate::NameComponent>().next().unwrap();
+    assert_ne!(id, old);
+    assert_eq!(name.0, "home");
+    assert_eq!(tick(&mut w, 3)?.skipped_updates, 1);
+    Ok(())
+}
+
+#[test]
 fn strict_stream_reuses_partial_build_and_propagates_bad_payloads() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("source.wcell");
