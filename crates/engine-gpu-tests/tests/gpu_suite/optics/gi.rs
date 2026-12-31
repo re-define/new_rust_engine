@@ -162,6 +162,48 @@ fn check_offscreen_motion(
     Ok(vec![r, wall])
 }
 
+// Check actual submitted ray tiles across cold views, mixed priorities and cuts.
+// A large cold batch must never index the BRDF tail or launch refined tiles.
+pub(super) fn assert_probe_capacity(stats: &GpuStreamStats) {
+    use engine_render_core::layout::draw_flags::{
+        FIELD_RES, RC_COST_BUDGET, RC_MAX_UPDATES, RC_RES, RC_TILE,
+    };
+    let [_, _, traced, cold, ..] = stats.directional;
+    let [base, detail, ..] = stats.radiance_pages;
+    let [
+        _,
+        _,
+        field_traced,
+        field_cold,
+        _,
+        _,
+        _,
+        field_base,
+        field_detail,
+        ..,
+    ] = stats.irradiance_field;
+    for (side, jobs, new, coarse, fine) in [
+        (RC_RES, traced, cold, base, detail),
+        (
+            FIELD_RES,
+            field_traced,
+            field_cold,
+            field_base,
+            field_detail,
+        ),
+    ] {
+        assert!(new <= jobs && jobs <= RC_MAX_UPDATES);
+        assert_eq!(coarse * 4 + fine, jobs * side * side);
+        assert!(coarse + fine <= RC_COST_BUDGET.max(new) * (side / 2).pow(2));
+        if jobs > RC_COST_BUDGET {
+            assert_eq!(jobs, new);
+            assert_eq!(fine, 0);
+        }
+        assert_eq!(coarse % (RC_TILE * RC_TILE), 0);
+        assert_eq!(fine % (4 * RC_TILE * RC_TILE), 0);
+    }
+}
+
 pub(super) fn check_irradiance_overlap_and_cut(
     e: &mut EngineRuntime,
     base_cam: &CameraSnapshot,
@@ -196,6 +238,7 @@ pub(super) fn check_irradiance_overlap_and_cut(
         let Some(frame) = stats.feedback_frame_id else {
             continue;
         };
+        assert_probe_capacity(&stats);
         let [marked, ready, traced, cold, ..] = stats.irradiance_field;
         if Some(frame) == travel {
             assert!(
@@ -288,9 +331,8 @@ fn check_emissive_bounce(
 }
 
 fn assert_warm_gi_counters(stats: &GpuStreamStats) {
-    use engine_render_core::layout::draw_flags::{
-        RC_BUDGET, RC_MAX_UPDATES, RC_PAGES, RC_RES, RC_TILE, WC_CAPACITY,
-    };
+    use engine_render_core::layout::draw_flags::{RC_PAGES, WC_CAPACITY};
+    assert_probe_capacity(stats);
     let counts = stats.radiance;
     let [main, adaptive, _, offers, stored, _] = counts;
     let [
@@ -315,7 +357,7 @@ fn assert_warm_gi_counters(stats: &GpuStreamStats) {
         marked,
         ready,
         traced,
-        cold,
+        _,
         rc_screen,
         rc_world,
         rc_sky,
@@ -358,26 +400,8 @@ fn assert_warm_gi_counters(stats: &GpuStreamStats) {
     assert!(hits > 0 && parents <= hits && hits <= queries);
     assert!(queries <= reads && reads <= 2 * queries);
     assert!(published <= stored && stored <= active && active <= WC_CAPACITY && no_data == 0);
-    assert!(
-        marked >= ready
-            && ready > 0
-            && traced <= marked
-            && traced <= RC_MAX_UPDATES
-            && cold <= traced
-    );
+    assert!(marked >= ready && ready > 0 && traced <= marked);
     let [coarse, fine, stalls, live] = stats.radiance_pages;
-    // A coarse direction covers exactly four texels. A refined tile
-    // replaces the parent and consumes four times as many real rays.
-    assert_eq!(coarse * 4 + fine, traced * RC_RES * RC_RES);
-    // Cold coverage may spill into the temporary atlas, but it can only
-    // buy the minimum rate and it cannot displace any full-rate work.
-    assert!(coarse + fine <= (4 * RC_BUDGET).max(cold) * (RC_RES / 2).pow(2));
-    if cold > 4 * RC_BUDGET {
-        assert_eq!(traced, cold);
-        assert_eq!(fine, 0);
-    }
-    assert_eq!(coarse % (RC_TILE * RC_TILE), 0);
-    assert_eq!(fine % (4 * RC_TILE * RC_TILE), 0);
     assert!(traced > 0 && rc_screen + rc_world + rc_sky <= coarse + fine);
     assert!(stalls == 0 && live >= ready && live <= RC_PAGES);
     assert!(stats.probe_recovery.iter().sum::<u32>() <= gaps);

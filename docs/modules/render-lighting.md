@@ -30,6 +30,7 @@
 3. **三层协同全局光照架构（`add_indirect_systems`）**
    - **世界层 `WorldCache`**　24 级联（$0.128\text{ m} \sim 1073\text{ km}$）毫米级整数锚点 XXHash32 空间哈希辐射缓存，含平面扇区 `worldTag` 防穿墙漏光、过渡带一致 `s -> worldParent` 查询、屏外 `WC_TERMINAL` 终态着色与尾部逆序碎片整理；`!ray` 路径的 `LightingCache::Direct` 运行于 `AsyncCompute`；
    - **远场方向层 `ProbeUpdate`**　泛型三段式波前追踪（`Trace -> DecodeHits -> ShadeHits`，其中 `RadianceTrace` 位于独立 `AsyncCompute` 节点与直接光并发，含单面背面剔除、`65535u` 溢出守卫与 `limitRadiance(sky)`）同时驱动 32×32 八面体自适应方向 `RadianceCache`（`sRankHist[33]` LDS 直方图 + 波前聚合 `cs_mark`/`cs_scatter` + 4 子瓦片中心 `cs_tiles`，`ProbeUpdate::Filter` 运行于 `AsyncCompute`）与带 Chebyshev 矩和视无关重定位的 `IrradianceVolume`（`fieldVisibility` 直接使用 Chebyshev 可见度无人工下限、64 线程 `radiance_filter`、`AsyncCompute` `IrradianceIntegrate`/`IrradianceOcclusion` 与 WorldCache 补洞扣减重复天空 SH）；
+   - **探针容量**　冷启动与热更新共用按代价计算的[工作队列上界](../data-structures-and-abi.md#35-方向与辐照度探针队列)。方向卷与辐照度卷都校验实际射线数、冷启动超额条件和瓦片整除，原始网格与采样预算保持不变。
    - **近场屏幕层 `Gi12`**　以 $16\times 16$ 均匀屏幕探针与半数额外自适应探针覆盖几何突变，每探针恒定 64 条射线并按 PDF 将方向 1 拆 4。默认硬件波前路径拆为 1024 桶空间+八面体方向相干计数排序（4×4 屏幕瓦片 × 64 八面体方向锥：`GiBinCount -> GiBinPrefix -> GiBinScatter`）+ 纯射线追踪（`Gi12TraceProbes` / `Gi12EvalFar` / `Gi12TraceResume` / `GiTraceBounces`）+ 命中解码（`Gi12DecodeHits` / `GiBounceDecodeHits`）+ 命中着色（`Gi12ShadeHits` / `GiBounceShadeHits`）；`AsyncCompute` 执行 `Gi12::{Scatter, Filter1..3}`，`cs_scatter` 先钳制再乘倍率。硬件二次弹射通过 `GiPush.sky` 采样 `SkyPrefilter` 并跳过零值续写；滤波与积分共享 `filterProbeBin`，以波内矩规约与寄存器内 L2 SH 卷积重建间接光，接收面保留电介质 Fresnel 权重 `(1 - F)`。
 
 ### 分辨率、灯光和缓存切换

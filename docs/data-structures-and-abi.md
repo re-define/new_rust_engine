@@ -139,6 +139,17 @@ RVT 由两张 `RGBA8_UNORM` 表面图（sRGB 底色 + 遮罩；八面体法线 X
 
 ---
 
+### 3.5 方向与辐照度探针队列
+
+每卷保留 `RC_MAX_UPDATES` 个任务号。粗采样一次覆盖四个原始纹素，全速采样的代价为四倍。冷启动可超出 `RC_COST_BUDGET`，但此时只允许粗采样。由此得到以下上界，Rust 分配与 Slang 写入、解码及着色共用同一容量。
+
+| 临时数据 | 容量与条件 |
+| --- | --- |
+| 命中和着色队列 | 各含 16 B 间接头，最多 `RC_MAX_UPDATES × (边长 / 2)²` 项。方向卷 704512 项，辐照度卷 176128 项 |
+| 瓦片队列 | 同一射线容量除以 `RC_TILE²`，每项 4 B |
+| BRDF 分箱 | 仅方向卷的全速任务按任务号访问。只要有全速任务，整批任务数就不超过 400，每项 9 个 SH 系数加 1 个权重，共 40 B |
+| 原始网格 | 保留全分辨率。滤波会读取粗采样复制出的全部纹素 |
+
 ## 4. Rust 与 Slang 的共享布局
 
 `engine-gpu-abi` 维护所有共享布局常量。构建期 `compile_crate_shaders` 依据 `engine-shader-build/src/structs.rs` 的三张结构表，为 `engine`、`vfx`、`hud` 分别生成 `*_structs.slang` 与 `*_struct_checks.rs`，在 `engine-render-core/src/snapshot.rs`、`render-effects/src/niagara/state.rs` 与 `render-post/src/hud.rs` 中按 Vulkan Scalar Layout 静态断言共 31 个结构体。下表列出 25 个核心结构体：

@@ -18,7 +18,7 @@ import core.common;
 [numthreads(64, 1, 1)]
 void cs_shade_hits(uint3 id : SV_DispatchThreadID) {
     uint idx = linearThread64(id);
-    if (idx >= ((uint*)pc.brdf)[3]) return;
+    if (idx >= min(((uint*)pc.brdf)[3], pc.probeCount)) return;
     RcShadeJob j = rcShadeJobs()[idx];
 
     uint job = j.jobRay & 4095u;

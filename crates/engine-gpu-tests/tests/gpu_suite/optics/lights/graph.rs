@@ -243,6 +243,7 @@ fn check_direct_sampling_preserves_history(
         if frame < phase_start {
             continue;
         }
+        super::super::gi::assert_probe_capacity(&stats);
         // Every successful reservation contributes a measurement. Many
         // observers may merge into one row, but a row is published only once.
         let [_, _, _, offers, stored, _] = stats.radiance;

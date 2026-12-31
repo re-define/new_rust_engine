@@ -35,15 +35,23 @@ struct VolumeNames {
 struct Volume {
     cells: u32,
     rays: u64,
-    base_rays: u64,
     page: u64,
     names: VolumeNames,
+}
+
+impl Volume {
+    // Rank zero reserves the full requested cost before hot work is admitted.
+    // When cold demand exceeds the cost budget, no hot jobs fit. Cold upgrades
+    // require all cold probes plus the upgrade cost to fit, so any work beyond
+    // the budget is coarse-only. A coarse ray covers four raw texels.
+    const fn max_traced_rays(self) -> u64 {
+        RC_MAX_UPDATES as u64 * (self.rays / 4)
+    }
 }
 
 const DIRECTIONAL: Volume = Volume {
     cells: RC_SIDE * RC_SIDE * RC_SIDE * RC_LEVELS,
     rays: (RC_RES * RC_RES) as u64,
-    base_rays: (RC_BASE_RES * RC_BASE_RES) as u64,
     page: lighting_stride::RC_PAGE,
     names: VolumeNames {
         atlas: "DirectionalRadiance",
@@ -58,7 +66,6 @@ const DIRECTIONAL: Volume = Volume {
 const FIELD: Volume = Volume {
     cells: FIELD_SIDE * FIELD_SIDE * FIELD_SIDE * FIELD_LEVELS,
     rays: (FIELD_RES * FIELD_RES) as u64,
-    base_rays: ((FIELD_RES / 2) * (FIELD_RES / 2)) as u64,
     page: lighting_stride::FIELD_PAGE,
     names: VolumeNames {
         atlas: "IrradianceVolume",
@@ -77,9 +84,9 @@ const _: () = assert!(
         && FIELD_IRR_RES <= RC_TILE
         && RC_COST_BUDGET == 4 * RC_BUDGET
         && RC_MAX_UPDATES >= RC_COST_BUDGET
-        && RC_MAX_UPDATES * (RC_RES / RC_TILE) * (RC_RES / RC_TILE) <= 65535
-        && RC_MAX_UPDATES * 10 <= DIRECTIONAL.cells
-        && RC_MAX_UPDATES * 10 <= FIELD.cells
+        && DIRECTIONAL.max_traced_rays() / (RC_TILE * RC_TILE) as u64 <= 65535
+        && FIELD.max_traced_rays() / (RC_TILE * RC_TILE) as u64 <= 65535
+        && RC_COST_BUDGET as u64 * lighting_stride::PROBE_SH <= DIRECTIONAL.cells as u64 * 4
         && DIRECTIONAL.cells < (1 << 24)
         && FIELD.cells < (1 << 24)
         && RC_PAGES <= DIRECTIONAL.cells
@@ -255,17 +262,22 @@ impl<const IRRADIANCE: bool> Resources<IRRADIANCE> {
             names,
             ..
         } = Self::VOLUME;
-        // The directory and each physical page have a separate ready/free
-        // handle. Only scheduled probes get temporary SH and ray storage.
+        // The directory and each physical page have a separate ready/free handle.
         let updates = u64::from(RC_MAX_UPDATES);
         let bytes = 32
             + u64::from(cells) * (4 + lighting_stride::RC_CELL)
             + u64::from(RC_PAGES) * (4 + page);
-        let queue_bytes = (u64::from(RC_CONTROL_WORDS) + u64::from(cells)) * 4
-            + updates * (4 + lighting_stride::PROBE_SH);
-        let tile_bytes = 16 + updates * rays / u64::from(RC_TILE * RC_TILE) * 4;
-        // Fused `Filter` writes directly into each probe's own persistent page;
-        // only the single raw-ray bank is needed (halves transient VRAM by 33.8 MiB!).
+        // Only directional jobs eligible for refinement use the BRDF tail.
+        let brdf_bytes = if IRRADIANCE {
+            0
+        } else {
+            u64::from(RC_COST_BUDGET) * lighting_stride::PROBE_SH
+        };
+        let queue_bytes =
+            (u64::from(RC_CONTROL_WORDS) + u64::from(cells) + updates) * 4 + brdf_bytes;
+        let max_tiles = Self::VOLUME.max_traced_rays() / u64::from(RC_TILE * RC_TILE);
+        let tile_bytes = 16 + max_tiles * 4;
+        // Filtering addresses the full grid even when coarse samples are replicated.
         let scratch_bytes = updates * rays * lighting_stride::RC_RAY;
         let data = env.compute_buffer_bytes(
             rdg,

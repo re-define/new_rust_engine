@@ -6,7 +6,6 @@
 use super::{Push, Resources, WavefrontHits, pick};
 use anyhow::Result;
 use engine_render_core::buf::IndirectQueueLayout;
-use engine_render_core::layout::draw_flags::{RC_COST_BUDGET, RC_MAX_UPDATES};
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     BufferKey, ComputeBuffer, DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer, RdgQueue,
@@ -38,8 +37,9 @@ pub(super) fn record_trace_rays<const IRRADIANCE: bool>(
     } = resources;
     let f = env.frame_buffers();
     let vol = Resources::<IRRADIANCE>::VOLUME;
-    let max_hits = u64::from(RC_MAX_UPDATES) * vol.base_rays
-        + u64::from(RC_COST_BUDGET / 3 + 1) * (vol.rays - vol.base_rays);
+    // At most one pending hit per traced ray and one shade job per hit.
+    let max_hits = vol.max_traced_rays();
+    pc.probe_count = u32::try_from(max_hits)?;
     let hits_queue = env.transient_queue_bytes(
         rdg,
         BufferKey::<IndirectQueueLayout>::new(vol.names.pending_hits),
@@ -50,10 +50,8 @@ pub(super) fn record_trace_rays<const IRRADIANCE: bool>(
         BufferKey::<IndirectQueueLayout>::new(vol.names.shade_jobs),
         16 + max_hits * lighting_stride::RC_SHADE_JOB,
     )?;
-    let max_hits_u32 = u32::try_from(max_hits)?;
     pc.probes = hits_queue.address;
     pc.brdf = shade_queue.address;
-    pc.probe_count = max_hits_u32;
 
     env.reset_indirect_queues(
         rdg,
@@ -93,7 +91,7 @@ pub(super) fn record_trace_rays<const IRRADIANCE: bool>(
     Ok(WavefrontHits {
         hits_queue,
         shade_queue,
-        max_hits: max_hits_u32,
+        max_hits: pc.probe_count,
     })
 }
 

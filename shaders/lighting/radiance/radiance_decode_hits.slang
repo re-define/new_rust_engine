@@ -24,7 +24,7 @@ import core.common;
 [numthreads(64, 1, 1)]
 void cs_decode_hits(uint3 id : SV_DispatchThreadID) {
     uint idx = linearThread64(id);
-    if (idx >= ((uint*)pc.probes)[3]) return;
+    if (idx >= min(((uint*)pc.probes)[3], pc.probeCount)) return;
     RcPendingHit h = rcPendingHits()[idx];
 
     uint job = h.jobRay & 4095u;

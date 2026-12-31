@@ -1,7 +1,7 @@
 //! Pure RDG frame-read, irradiance field counter, and cache-layer contract assertions.
 use super::super::super::super::{node_reads, pass_ran};
 use engine_core::system_graph::GraphNode;
-use engine_render_core::layout::draw_flags::{FIELD_RES, RC_COST_BUDGET, RC_MAX_UPDATES, RC_PAGES};
+use engine_render_core::layout::draw_flags::RC_PAGES;
 use engine_render_core::{
     CameraSnapshot, GpuStreamStats, IndirectMode, ReflectionCache, RenderOptions, SecondaryRays,
     SurfaceMode,
@@ -178,7 +178,7 @@ fn assert_irradiance_field_stats(
         marked,
         ready,
         traced,
-        cold,
+        _,
         screen,
         world,
         sky,
@@ -193,13 +193,8 @@ fn assert_irradiance_field_stats(
     ] = stats.irradiance_field;
     assert_eq!(marked > 0, field, "{opts:?}");
     if field {
-        assert!(marked >= ready && ready > 0 && traced > 0 && cold <= traced);
-        assert_eq!(base * 4 + detail, traced * FIELD_RES * FIELD_RES);
-        assert!(
-            traced <= RC_MAX_UPDATES
-                && base + detail <= RC_COST_BUDGET.max(cold) * (FIELD_RES / 2).pow(2)
-                && screen + world + sky <= base + detail
-        );
+        assert!(marked >= ready && ready > 0 && traced > 0);
+        assert!(screen + world + sky <= base + detail);
         assert!(moved <= traced && invalid <= traced && pages >= ready && pages <= RC_PAGES);
         assert!(
             pixels > 0 && missing < pixels && stalls == 0,
@@ -275,6 +270,7 @@ pub(super) fn assert_cache_layer_frame(
     }
     let stats = result.metrics.gpu_stream;
     assert_eq!(stats.directional[0] > 0, far, "{opts:?}");
+    super::super::super::gi::assert_probe_capacity(&stats);
     assert_irradiance_field_stats(&stats, opts, surface, field);
     let [redundant, rejected, pairs] = stats.adaptive_allocation;
     let allocated = stats.radiance[1];

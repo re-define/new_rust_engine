@@ -13,7 +13,10 @@ import core.common;
 void cs_begin(uint3 id:SV_DispatchThreadID) {
     uint i=id.x;
     if(i<RC_COUNT)rcDemand()[i]=0;
-    if(i<RC_MAX_UPDATES*RC_PDF_WORDS)rcBrdf(0)[i]=0;
+#ifndef IRRADIANCE_FIELD
+    // A job can request refinement only if the entire batch fits the cost budget.
+    if(i<RC_COST_BUDGET*RC_PDF_WORDS)rcBrdf(0)[i]=0;
+#endif
     if(i<RC_CONTROL_WORDS && i>=4)rcControl()[i]=0;
     if(i!=0)return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
@@ -220,6 +223,7 @@ void cs_compact(uint3 id:SV_DispatchThreadID) {
 
 #ifndef IRRADIANCE_FIELD
 void addBrdfFixed(uint* dst,int3 a,int3 b,int3 c,uint w) {
+    static_assert(STRIDE_PROBE_SH == 10u * 4u, "BRDF bins require nine SH words and one weight");
     [unroll]for(uint j=0;j<3;j++) {
         InterlockedAdd(dst[j],asuint(a[j]));
         InterlockedAdd(dst[j+3],asuint(b[j]));

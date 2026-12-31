@@ -9,11 +9,13 @@ struct RcPush {
 // 8x8 ray tiles. Neither command needs a CPU readback or an upper-bound launch.
 static const uint RC_JOB_MASK=0x00ffffffu;
 static const uint RC_FULL_RATE=0x80000000u;
-static const uint RC_PDF_WORDS=10;
 uint* rcControl() {return (uint*)pc.work;}
 uint* rcDemand() {return rcControl()+RC_CONTROL_WORDS;}
 uint* rcQueue() {return rcDemand()+RC_COUNT;}
+#ifndef IRRADIANCE_FIELD
+static const uint RC_PDF_WORDS=STRIDE_PROBE_SH/4u;
 uint* rcBrdf(uint job) {return rcQueue()+RC_MAX_UPDATES+job*RC_PDF_WORDS;}
+#endif
 uint* rcTiles() {return (uint*)pc.tiles;}
 RcRay* rcRaw(uint job) {return (RcRay*)pc.scratch+job*RC_RAYS;}
 
