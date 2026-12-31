@@ -93,7 +93,9 @@ impl EvaluationVm {
                 }
                 return true;
             }
-            Op::MotionMatch => self.tasks.push(Task::MotionMatch),
+            Op::MotionMatch => self.tasks.push(
+                mover::Sample::matched(ctx.bank, inst).map_or(Task::HoldPrevious, Task::Sequence),
+            ),
             Op::Previous => self.tasks.push(Task::Previous),
             Op::Reference => self.tasks.push(Task::Reference),
             Op::Sequence(clock) => {

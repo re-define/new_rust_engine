@@ -246,10 +246,10 @@ pub struct EvaluationStats {
     pub active: NodeSet,
     pub newly_relevant: NodeSet,
     pub task_count: usize,
-    /// Lowered tasks avoided because a local layer has no demanded outputs.
+    /// Instructions elided after merging demand from all live consumers.
     pub skipped_tasks: usize,
     pub samples: usize,
-    /// Rotation channels requested by the display binding and actually run per pose.
+    /// Requested display rotations and published root width after any full fallback.
     pub requested_rotations: usize,
     pub evaluated_rotations: usize,
     /// Per-operator rotation work, including nested graphs. FK is counted separately.

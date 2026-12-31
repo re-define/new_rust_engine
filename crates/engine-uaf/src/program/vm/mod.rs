@@ -6,12 +6,13 @@ mod eval;
 mod request;
 pub(super) use demand::DeferredEndpoints;
 mod lower;
+mod planner;
 
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Task {
-    MotionMatch,
+    HoldPrevious,
     Previous,
     Reference,
     Sequence(mover::Sample),
@@ -40,6 +41,7 @@ pub(super) enum Task {
 
 #[derive(Default)]
 pub(crate) struct EvaluationVm {
+    planner: Option<Box<planner::Planner>>,
     pub(super) tasks: Vec<Task>,
     pub(super) pending: Vec<Work>,
     pub(super) nested: Option<Box<EvaluationVm>>,

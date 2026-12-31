@@ -49,7 +49,7 @@ impl UafInstance {
         for &i in channels {
             required[i] = true;
         }
-        if let Some(parents) = &bank.bone_parents {
+        if let Some(parents) = bank.bone_parents() {
             close_parents(&mut required, parents);
         }
         let sources: Vec<_> = required

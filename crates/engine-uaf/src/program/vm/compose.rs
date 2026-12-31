@@ -129,6 +129,20 @@ pub(super) fn composite(
     }
 }
 
+impl Mask {
+    pub(super) fn weights<'a>(
+        self,
+        graph: &'a EvaluationGraph,
+        bank: &'a crate::MotionBank,
+    ) -> (f32, Option<&'a [f32]>) {
+        match self {
+            Self::FullBody => (1., None),
+            Self::UpperBody => (0., Some(&bank.upper_body_mask().weights)),
+            Self::Named(i) => (graph.masks[i].hip, Some(&graph.masks[i].weights)),
+        }
+    }
+}
+
 pub(super) fn combine(
     ctx: &mut BlendCtx<'_>,
     a: &CompactPose,
@@ -136,11 +150,7 @@ pub(super) fn combine(
     spec: BlendSpec<'_>,
 ) {
     *ctx.blended += ctx.demand.count(b.rotations.len());
-    let (hip, weights) = match spec.mask {
-        Mask::FullBody => (1., None),
-        Mask::UpperBody => (0., Some(&ctx.bank.upper_body_mask.weights)),
-        Mask::Named(i) => (ctx.graph.masks[i].hip, Some(&ctx.graph.masks[i].weights)),
-    };
+    let (hip, weights) = spec.mask.weights(ctx.graph, ctx.bank);
     let alpha = |bone: Option<usize>| {
         let factor = match spec.map {
             WeightMap::Uniform(w) => w,
@@ -172,7 +182,7 @@ pub(super) fn combine(
     };
     if spec.rotation_space == crate::BlendRotationSpace::MeshSpace
         && !spec.additive
-        && let Some(parents) = ctx.bank.bone_parents.as_deref()
+        && let Some(parents) = ctx.bank.bone_parents()
         && parents.len() == a.rotations.len()
         && parents.len() == b.rotations.len()
     {

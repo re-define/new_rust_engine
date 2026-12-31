@@ -4,6 +4,8 @@ mod interfaces;
 mod link;
 mod lod;
 mod machine;
+mod node_demand;
+mod opaque_demand;
 mod playback;
 mod requests;
 mod search;
@@ -72,6 +74,19 @@ fn actor(bank: &MotionBank, id: u32) -> UafInstance {
     let mut inst = UafInstance::new(EntityId::new(id, 1), bank.bone_names.len(), 0., false);
     inst.desired_clip_range = bank.sample_range_by_prefix("walk");
     inst
+}
+
+fn sample_match(bank: &MotionBank, actor: &mut UafInstance) {
+    let s = mover::Sample::matched(bank, actor).unwrap();
+    sample_pose(
+        bank,
+        s.a,
+        s.b,
+        s.t,
+        s.mirrored,
+        &mut actor.current_pose,
+        Default::default(),
+    );
 }
 
 fn context(bank: &MotionBank) -> UafEvalContext<'_> {
@@ -239,7 +254,7 @@ fn identical_and_shared_subgraphs_are_sampled_once() {
         (1, 1, 1)
     );
     stack.update(&ctx, &mut b);
-    assert!(b.sample_current(&bank, Default::default()).is_some());
+    sample_match(&bank, &mut b);
     let base = b.current_pose.clone();
     UpperBodyOverlayTrait::apply_wave(
         ctx.bank,
@@ -416,7 +431,7 @@ fn bone_and_uniform_masks_cull_hidden_inputs_and_blend_weights() {
     let ctx = context(&bank);
     stack.tick(&ctx, &mut inst);
     stack.update(&ctx, &mut base);
-    assert!(base.sample_current(&bank, Default::default()).is_some());
+    sample_match(&bank, &mut base);
     assert_eq!(inst.last_evaluation.samples, 2);
     assert_eq!(inst.current_pose.hip, base.current_pose.hip);
     let other_rotations = bank.pose_rotations(other_sample);

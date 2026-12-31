@@ -1,18 +1,24 @@
-//! A sparse display records only the pure rotation instructions for its two
-//! interpolation endpoints. No graph memory, clocks or borrowed assets escape.
+//! Each sparse endpoint keeps a rotation recipe and at most one frozen
+//! opaque result. No graph memory, clocks or borrowed assets escape.
 use super::{EvaluationVm, Task};
 use crate::{
     BoneDemand, CompactPose, MotionBank, UafEvalContext, UafInstance, motion_bank::lod::JointPlan,
 };
 use std::sync::Arc;
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct Recipe {
+    tasks: Vec<Task>,
+    pub(super) frozen: Vec<glam::Quat>,
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::program) struct DeferredEndpoints {
     plan: Arc<JointPlan>,
     /// Extra reads live only for this pair of endpoints, never for a rig.
     pub(super) expanded: Vec<usize>,
-    pub(super) previous: Vec<Task>,
-    pub(super) current: Vec<Task>,
+    pub(super) previous: Recipe,
+    pub(super) current: Recipe,
 }
 
 impl DeferredEndpoints {
@@ -74,66 +80,12 @@ impl UafInstance {
 }
 
 impl EvaluationVm {
-    /// Update already advanced sequence clocks and delivered notifies. Only a
-    /// leaf with no arbitrary operation, cache, curves or hip contribution can
-    /// disappear here. Mesh-space interpolation may still depend on its parents.
-    pub(super) fn layer_unused(
-        &self,
-        start: usize,
-        graph: &crate::program::EvaluationGraph,
-        bank: &MotionBank,
-        channels: &[usize],
-    ) -> bool {
-        use crate::program::Mask;
-        let [
-            Task::Push,
-            Task::Sequence(_) | Task::Traversal(_) | Task::Reference,
-            Task::Blend(_, mask, _, crate::BlendRotationSpace::Local),
-            ..,
-        ] = &self.tasks[start..]
-        else {
-            return false;
-        };
-        let weights = match mask {
-            Mask::FullBody => return false,
-            Mask::UpperBody => &bank.upper_body_mask.weights,
-            Mask::Named(i) if graph.masks[*i].hip == 0. => &graph.masks[*i].weights,
-            Mask::Named(_) => return false,
-        };
-        graph.schema.is_empty() && channels.iter().all(|&i| weights[i] == 0.)
-    }
-
     pub(super) fn begin_demand<'a>(
         &mut self,
         ctx: &UafEvalContext,
         inst: &mut UafInstance,
         plan: Option<&'a Arc<JointPlan>>,
     ) -> BoneDemand<'a> {
-        let plan = plan.filter(|p| {
-            p.generation == inst.program.graph_id
-                && p.query == ctx.bank.pose_query_generation()
-                && p.channels.len() < ctx.bank.bone_names.len()
-                && self.tasks.iter().all(|task| match task {
-                    Task::Reference
-                    | Task::Sequence(_)
-                    | Task::Traversal(_)
-                    | Task::Push
-                    | Task::Blend(..)
-                    | Task::Cache(_)
-                    | Task::Restore(_)
-                    | Task::Tracks(_)
-                    | Task::CapturePoseHistory(_) => true,
-                    Task::MotionMatch => !ctx.bank.poses.is_empty(),
-                    Task::Hip(_)
-                    | Task::Legs(..)
-                    | Task::Overlay(_)
-                    | Task::DoubleJump(_)
-                    | Task::Hit(_) => true,
-                    // Captures, procedures and third-party operators can read
-                    // arbitrary channels. Only a live task forces a dense solve.
-                    _ => false,
-                })
-        });
         if inst.pose_demand_changed(plan) {
             self.restore_pose_endpoints(ctx.bank, inst);
         }
@@ -145,16 +97,17 @@ impl EvaluationVm {
             Box::new(DeferredEndpoints {
                 plan: Arc::clone(plan),
                 expanded: Vec::new(),
-                current: Vec::new(),
-                previous: Vec::new(),
+                current: Recipe::default(),
+                previous: Recipe::default(),
             })
         });
         std::mem::swap(&mut endpoints.current, &mut endpoints.previous);
         // Once per physical buffer on entry. No dense reset in steady state.
-        if endpoints.current.is_empty() {
+        if endpoints.current.tasks.is_empty() {
             inst.current_pose.rotations.fill(glam::Quat::IDENTITY);
         }
-        endpoints.current.clear();
+        endpoints.current.tasks.clear();
+        endpoints.current.frozen.clear();
         endpoints.expanded.clear();
         BoneDemand::sparse(&plan.channels)
     }
@@ -162,12 +115,14 @@ impl EvaluationVm {
     pub(super) fn record_demand(&self, inst: &mut UafInstance) {
         if let Some(d) = &mut inst.program.deferred {
             // MotionMatch is already frozen to a concrete sequence sample.
-            d.current.extend(self.tasks.iter().copied().filter(|op| {
-                !matches!(
-                    op,
-                    Task::Tracks(_) | Task::CapturePoseHistory(_) | Task::Hip(_)
-                )
-            }));
+            d.current
+                .tasks
+                .extend(self.tasks.iter().copied().filter(|op| {
+                    !matches!(
+                        op,
+                        Task::Tracks(_) | Task::CapturePoseHistory(_) | Task::Hip(_)
+                    )
+                }));
         }
     }
 
@@ -201,11 +156,11 @@ impl EvaluationVm {
     pub(super) fn recover_rotations(
         &mut self,
         bank: &MotionBank,
-        ops: &[Task],
+        recipe: &Recipe,
         endpoint: &mut CompactPose,
         demand: BoneDemand<'_>,
     ) {
-        if ops.is_empty() {
+        if recipe.tasks.is_empty() {
             return;
         }
         // Only exchange the rotation buffer. Curves, hip and pose history
@@ -213,7 +168,14 @@ impl EvaluationVm {
         let mut pose = CompactPose::identity(0);
         std::mem::swap(&mut pose.rotations, &mut endpoint.rotations);
         let mut depth = 0;
-        for &task in ops {
+        for &task in &recipe.tasks {
+            if let Some(inputs) = task.frozen_inputs(bank.graph.evaluation()) {
+                // Never re-enter a live extension or stateful modifier during
+                // a pose read. Its inputs live on the original stack.
+                depth -= inputs;
+                demand.for_each_mut(&mut pose.rotations, |j, q| *q = recipe.frozen[j]);
+                continue;
+            }
             self.run_pose_task(
                 task,
                 &mut pose,

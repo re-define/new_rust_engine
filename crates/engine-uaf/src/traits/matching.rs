@@ -437,23 +437,6 @@ impl UafInstance {
         std::mem::swap(&mut self.current_pose, &mut self.prev_pose);
         self.prev_dt = dt.max(1. / 120.);
     }
-
-    pub(crate) fn sample_current(
-        &mut self,
-        bank: &MotionBank,
-        demand: crate::BoneDemand<'_>,
-    ) -> Option<(usize, usize, f32)> {
-        if bank.poses.is_empty() {
-            self.current_pose
-                .copy_from_demanded(&self.prev_pose, demand);
-            return None;
-        }
-        let a = self.current_sample.min(bank.poses.len() - 1);
-        let b = bank.next_sample_in_clip(a);
-        let t = self.sample_fraction.clamp(0., 1.);
-        sample_pose(bank, a, b, t, self.mirrored, &mut self.current_pose, demand);
-        Some((a, b, t))
-    }
 }
 
 pub(crate) fn sample_pose(

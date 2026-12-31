@@ -80,6 +80,18 @@ pub(super) struct Sample {
 }
 
 impl Sample {
+    /// Freeze the matching cursor during lowering, even if every consumer
+    /// of the resulting pose is masked out on this display.
+    pub(super) fn matched(bank: &MotionBank, actor: &crate::UafInstance) -> Option<Self> {
+        let a = actor.current_sample.min(bank.poses.len().checked_sub(1)?);
+        Some(Self {
+            a,
+            b: bank.next_sample_in_clip(a),
+            t: actor.sample_fraction.clamp(0., 1.),
+            mirrored: actor.mirrored,
+        })
+    }
+
     #[inline]
     pub(super) fn from_clip_frame(
         start: usize,

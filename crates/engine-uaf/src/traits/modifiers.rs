@@ -102,7 +102,7 @@ impl UpperBodyOverlayTrait {
         pose: &mut crate::CompactPose,
         demand: crate::BoneDemand<'_>,
     ) {
-        let mask = &bank.upper_body_mask.weights;
+        let mask = &bank.upper_body_mask().weights;
         let n = pose.rotations.len().min(mask.len());
         demand.for_each_mut(&mut pose.rotations[..n], |i, joint| {
             let w = mask[i];

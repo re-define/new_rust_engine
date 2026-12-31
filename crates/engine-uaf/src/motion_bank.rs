@@ -94,7 +94,7 @@ pub struct MotionBank {
     style_ranges: HashMap<String, Range<usize>>,
     pub poses: Vec<MotionPose>,
     /// Flat row-major pose rotations (`poses.len() * bone_names.len()` quaternions in a single allocation).
-    pub pose_rotations: Box<[Quat]>,
+    pub(crate) pose_rotations: Box<[Quat]>,
     pub features: Vec<Feature24>,
     /// Precomputed per-sample cumulative local XZ root travel within each clip (for exact SkewWarp!).
     pub cumulative_root_xz: Vec<Vec2>,
@@ -103,7 +103,7 @@ pub struct MotionBank {
     /// Automatic Left/Right bone mirror mapping.
     pub mirror_table: MirrorBoneTable,
     /// Data-driven upper-body bone mask resolved by semantic bone names.
-    pub upper_body_mask: BoneMask,
+    pub(crate) upper_body_mask: BoneMask,
     /// Semantic leg bone indices `[right_thigh, right_knee, left_thigh, left_knee]` resolved by name for 2-Bone IK.
     pub leg_ik_bones: [Option<usize>; 4],
     /// Semantic ankle/foot bone indices `[right_ankle, left_ankle]` resolved by name for bind-pose length derivation.
@@ -116,7 +116,7 @@ pub struct MotionBank {
     /// Baked UE6 `AttributeSchema` for this bank's bone & set layout.
     pub attribute_schema: std::sync::Arc<crate::AttributeSchema>,
     /// Parent-first hierarchy shared by mesh-space blends, attribute sets and pose search.
-    pub bone_parents: Option<Vec<Option<u16>>>,
+    pub(crate) bone_parents: Option<Vec<Option<u16>>>,
     /// Optional source-rig local bind translations per bank bone (used for UE6 5-mode retargeting).
     pub bind_translations: Vec<Vec3>,
 }
@@ -419,14 +419,13 @@ impl MotionBank {
             .unwrap_or(&[])
     }
 
-    /// Mutable flat slice of local bone rotations for `sample_idx`.
-    #[inline]
-    pub fn pose_rotations_mut(&mut self, sample_idx: usize) -> &mut [Quat] {
-        let stride = self.bone_names.len();
-        let start = sample_idx.saturating_mul(stride);
-        self.pose_rotations
-            .get_mut(start..start.saturating_add(stride))
-            .unwrap_or(&mut [])
+    /// Immutable per-bank inputs used by both the live plan and endpoint replay.
+    pub fn upper_body_mask(&self) -> &BoneMask {
+        &self.upper_body_mask
+    }
+
+    pub fn bone_parents(&self) -> Option<&[Option<u16>]> {
+        self.bone_parents.as_deref()
     }
 
     /// Append a procedurally authored clip directly into this `MotionBank` so UAF

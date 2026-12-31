@@ -9,8 +9,9 @@ fn mirrored_sampling_swaps_pairs_and_reflects_the_interpolated_pose_once() {
     bank.mirror_table = crate::MirrorBoneTable::from_bone_names(&names);
     bank.poses[0].hip = Vec3::ZERO;
     bank.poses[1].hip = Vec3::new(2., 4., 6.);
-    bank.pose_rotations_mut(0)[..3].copy_from_slice(&[Quat::IDENTITY; 3]);
-    bank.pose_rotations_mut(1)[..3].copy_from_slice(&[
+    let stride = bank.bone_names.len();
+    bank.pose_rotations[..3].copy_from_slice(&[Quat::IDENTITY; 3]);
+    bank.pose_rotations[stride..stride + 3].copy_from_slice(&[
         Quat::from_rotation_x(0.4),
         Quat::from_rotation_y(0.8),
         Quat::from_rotation_z(1.2),

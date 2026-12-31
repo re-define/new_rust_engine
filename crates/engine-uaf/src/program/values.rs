@@ -136,6 +136,12 @@ pub(super) struct Schema {
     contacts: [Option<usize>; 4],
 }
 impl Schema {
+    pub(super) fn contributes(&self, weights: Option<&[f32]>) -> bool {
+        self.masks
+            .iter()
+            .any(|bone| bone.zip(weights).is_none_or(|(i, w)| w[i] > 0.))
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.defaults.is_empty()
     }

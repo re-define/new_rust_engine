@@ -53,11 +53,11 @@ fn hidden_local_layer_skips_work_but_keeps_its_clock_notify_and_recovery_sample(
                 );
             }
             let skipped = hip == 0. && !curve;
-            let work = if skipped { 0 } else { plan.channels.len() };
             let stats = &sparse.last_evaluation;
             assert_eq!(stats.skipped_tasks, if skipped { 3 } else { 0 });
-            assert_eq!(stats.sampled_rotations, work);
-            assert_eq!(stats.blended_rotations, work);
+            assert_eq!(stats.samples, usize::from(!skipped));
+            assert_eq!(stats.sampled_rotations, 0);
+            assert_eq!(stats.blended_rotations, 0);
             assert_eq!(
                 stats.task_count + stats.skipped_tasks,
                 dense.last_evaluation.task_count

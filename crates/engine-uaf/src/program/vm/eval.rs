@@ -3,7 +3,11 @@
 use super::compose::{
     BlendCtx, BlendSpec, WeightMap, apply_dead_blend, combine, composite, merge_sub_stats,
 };
-use super::{EvaluationVm, Task, pose_slot};
+use super::{
+    EvaluationVm, Task,
+    planner::{Output, Planner, Work},
+    pose_slot,
+};
 use crate::program::*;
 use crate::{BoneDemand, motion_bank::lod::JointPlan};
 
@@ -57,39 +61,49 @@ impl EvaluationVm {
         stats.revision = inst.last_evaluation.revision.wrapping_add(1);
         stats.task_count = self.tasks.len();
         let bones = ctx.bank.bone_names.len();
-        let demand = self.begin_demand(ctx, inst, plan);
         stats.requested_rotations = plan.map_or(bones, |p| p.channels.len());
-        stats.evaluated_rotations = demand.count(bones);
-        let mut depth = 0;
-        let mut cursor = 0;
-        while cursor < self.tasks.len() {
-            let ti = cursor;
-            if matches!(self.tasks[ti], Task::Push)
-                && let Some(channels) = demand.channels()
-                && self.layer_unused(ti, graph, ctx.bank, channels)
-            {
-                // Keep the original instructions for a later full-pose request.
-                cursor += 3;
-                stats.skipped_tasks += 3;
-                stats.task_count -= 3;
-                continue;
+        let plan = plan.filter(|p| {
+            p.generation == graph.id
+                && p.query == ctx.bank.pose_query_generation()
+                && p.channels.len() < bones
+        });
+        let mut planner = self.planner.take();
+        let (output, steps) = match (plan, self.tasks.as_slice()) {
+            (None, _) => (Output::Dense, None),
+            // A single sample, including steady locomotion, has no edges.
+            (Some(_), [Task::Sequence(_) | Task::Traversal(_) | Task::Reference]) => {
+                (Output::Sparse, None)
             }
-            cursor += 1;
+            (Some(p), tasks) => Planner::prepare(&mut planner, tasks, graph, ctx.bank, p),
+        };
+        let root = self.begin_demand(ctx, inst, plan.filter(|_| output != Output::Dense));
+        stats.evaluated_rotations = root.count(bones);
+        let mut depth = 0;
+        for ti in 0..self.tasks.len() {
+            let demand = match steps.map_or(Work::Run(root, &[]), |p| p.work(ti)) {
+                Work::Skip => {
+                    stats.skipped_tasks += 1;
+                    stats.task_count -= 1;
+                    stats.cache_hits -= usize::from(matches!(self.tasks[ti], Task::Restore(_)));
+                    continue;
+                }
+                Work::RestoreLeft(demand) => {
+                    depth -= 1;
+                    inst.current_pose
+                        .copy_from_demanded(&self.stack[depth], demand);
+                    continue;
+                }
+                Work::Run(demand, copy) => {
+                    for &j in copy {
+                        inst.current_pose.rotations[j] = self.stack[depth - 1].rotations[j];
+                    }
+                    demand
+                }
+            };
             match self.tasks[ti] {
                 Task::Operation(i) => self.eval_operation(graph, ctx, inst, i, &mut depth),
-                Task::MotionMatch => {
-                    inst.current_pose.values.reset(&graph.schema);
-                    if let Some((a, b, t)) = inst.sample_current(ctx.bank, demand) {
-                        if demand.channels().is_some() {
-                            self.tasks[ti] = Task::Sequence(mover::Sample {
-                                a,
-                                b,
-                                t,
-                                mirrored: inst.mirrored,
-                            });
-                        }
-                        stats.sampled_rotations += stats.evaluated_rotations;
-                    }
+                Task::HoldPrevious => {
+                    inst.current_pose.copy_from(&inst.prev_pose);
                     stats.samples += 1;
                 }
                 Task::Previous => {
@@ -117,7 +131,7 @@ impl EvaluationVm {
                 | Task::Restore(_)) => {
                     if matches!(task, Task::Traversal(_) | Task::Sequence(_)) {
                         stats.samples += 1;
-                        stats.sampled_rotations += stats.evaluated_rotations;
+                        stats.sampled_rotations += demand.count(bones);
                     }
                     self.run_pose_task(
                         task,
@@ -196,8 +210,16 @@ impl EvaluationVm {
                     self.eval_layers(&frame, inst, slot, &mut stats);
                 }
             }
+            if output == Output::Freeze(ti) {
+                let replay = inst.program.deferred.as_mut().expect("sparse output");
+                replay
+                    .current
+                    .frozen
+                    .clone_from(&inst.current_pose.rotations);
+            }
         }
         debug_assert_eq!(depth, 0);
+        self.planner = planner;
         self.record_demand(inst);
         inst.last_evaluation = stats;
         inst.program.pose_published = true;
