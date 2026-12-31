@@ -2,14 +2,17 @@
   "version": 1,
   "id": "skyway",
   "title": "Skyway Relay",
-  "logic": "relay-v1",
+  "logic": "relay-v2",
   "entry": "route/scene.json",
   "assets": [
     "afterlight/dispatch.glb",
     "skyway/runner/bank.json",
     "skyway/runner/character-profile.json",
     "skyway/runner/poses.bin",
-    "skyway/runner/traversal/jump.bin"
+    "skyway/runner/traversal/jump.bin",
+    "skyway/runner/traversal/dash.bin",
+    "skyway/runner/traversal/slide.bin",
+    "skyway/runner/traversal/mantle.bin"
   ],
   "actions": {
     "forward": ["w", "stick_up"],
@@ -17,8 +20,10 @@
     "left": ["a", "stick_left"],
     "right": ["d", "stick_right"],
     "jump": ["space", "pad_a"],
+    "dash": ["shift", "pad_lb"],
+    "duck": ["ctrl", "pad_rb", "pad_x"],
     "pause": ["p", "pad_start"],
-    "restart": ["ctrl", "pad_b"],
+    "restart": ["r", "pad_b"],
     "home": ["q", "n", "pad_back"],
     "quit": ["e", "f", "pad_y"]
   },

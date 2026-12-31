@@ -4,7 +4,7 @@ use EntityTags as T;
 use anyhow::{Result, ensure};
 use engine_assets::{PhysicsProxyAsset, primitives};
 use engine_sim::{SceneBuilder, authoring::*};
-use glam::{DVec3, IVec3, Vec3};
+use glam::{DVec3, IVec3, Quat, Vec3};
 
 pub const LAST: i32 = 8;
 pub const TILE: f64 = 12.;
@@ -13,6 +13,10 @@ const WIDTH: f32 = 6.;
 const LIP: f32 = 1.;
 const POST: [f32; 3] = [0.5, 5., 0.6];
 const BEAM: [f32; 3] = [6.35, 0.4, 0.76];
+const LEDGE: [f32; 3] = [1.55, 1.5, 2.6];
+const WALL: [f32; 3] = [0.38, 4., 4.2];
+const LOW_BAR: [f32; 3] = [1.65, 0.45, 2.2];
+const RAMP: [f32; 3] = [1.55, 0.2, 4.];
 
 pub fn center(index: i32) -> DVec3 {
     DVec3::new(6., 0., 6. - TILE * f64::from(index))
@@ -55,6 +59,10 @@ struct Kit {
     deck: [AssetId; 2],
     pillar: AssetId,
     beam: AssetId,
+    ledge: AssetId,
+    wall: AssetId,
+    low_bar: AssetId,
+    ramp: AssetId,
 }
 
 impl Kit {
@@ -112,6 +120,10 @@ impl Kit {
             ],
             pillar: proxy("relay/post", Vec3::from_array(POST)),
             beam: proxy("relay/beam", Vec3::from_array(BEAM)),
+            ledge: proxy("relay/ledge", Vec3::from_array(LEDGE)),
+            wall: proxy("relay/wall", Vec3::from_array(WALL)),
+            low_bar: proxy("relay/low_bar", Vec3::from_array(LOW_BAR)),
+            ramp: proxy("relay/ramp", Vec3::from_array(RAMP)),
         }
     }
 
@@ -132,6 +144,7 @@ impl Kit {
         EntitySpawnDesc {
             name,
             world_position: visual.world_position,
+            rotation: visual.rotation,
             bounds_radius: visual.bounds_radius,
             physics_proxy: shape,
             tags: T::SPATIALLY_LOADED | T::STATIC_COLLIDER | T::PHYSICS_CAPABLE,
@@ -211,7 +224,49 @@ impl Kit {
                 ..Default::default()
             });
         }
+        self.side_lanes(&mut cell, i);
         cell
+    }
+
+    // Keep the centre line free for the original two-way route. The side
+    // lanes use the same cell lifetime for the visual and its static proxy.
+    fn side_lanes(&self, cell: &mut ChunkBlueprint, i: i32) {
+        let origin = center(i);
+        let mut add = |name, shape, material, offset: [f64; 3], size, slope| {
+            let mut part = self.block(material, origin + DVec3::from(offset), size);
+            part.rotation = Quat::from_rotation_x(slope);
+            cell.detail_entities
+                .push(Self::collider(format!("{name}/{i}"), shape, &part));
+            cell.shared_entities.push(part);
+        };
+        if i % 2 == 0 && i < LAST {
+            add("kick", self.wall, self.base, [-2.72, 2., -2.9], WALL, 0.);
+            if i % 4 == 0 {
+                add("climb", self.ledge, self.shell, [2., 0.75, -3.4], LEDGE, 0.);
+                cell.shared_entities.push(self.block(
+                    self.gold,
+                    origin + DVec3::new(2., 1.48, -2.09),
+                    [1.55, 0.055, 0.04],
+                ));
+            } else {
+                add("ramp", self.ramp, self.shell, [2., 0.36, -3.1], RAMP, -0.23);
+            }
+        } else if i % 2 == 1 {
+            add(
+                "underpass",
+                self.low_bar,
+                self.base,
+                [-2., 1.49, 1.5],
+                LOW_BAR,
+                0.,
+            );
+            add("kick", self.wall, self.shell, [-2.79, 2., 1.5], WALL, 0.);
+            cell.shared_entities.push(self.block(
+                self.blue,
+                origin + DVec3::new(-2., 1.31, 1.5),
+                [1.68, 0.05, 2.22],
+            ));
+        }
     }
 
     fn district(&self, x: i32, i: i32) -> ChunkBlueprint {

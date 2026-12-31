@@ -43,6 +43,7 @@ pub enum Binding {
     Ctrl,
     P,
     N,
+    R,
     F,
     PadA,
     PadB,
@@ -78,6 +79,7 @@ impl Binding {
             Self::Ctrl => KEY_CTRL,
             Self::P => KEY_PAUSE,
             Self::N => KEY_STEP,
+            Self::R => KEY_R,
             Self::F => KEY_TOGGLE_TOUR,
             Self::PadA => PAD_A,
             Self::PadB => PAD_B,
@@ -105,6 +107,8 @@ pub type ActionMap = BTreeMap<String, Vec<Binding>>;
 pub struct GameInput {
     actions: BTreeMap<String, Action>,
     look_scale: f32,
+    /// A device reset occurred in this batch. Consumers must also drop buffered edges.
+    pub reset: bool,
     pub look: Vec2,
     pub wheel: f32,
 }
@@ -207,12 +211,14 @@ impl GameInput {
         Ok(Self {
             actions,
             look_scale,
+            reset: false,
             look: Vec2::ZERO,
             wheel: 0.,
         })
     }
 
     pub fn update(&mut self, events: impl IntoIterator<Item = InputEvent>) {
+        self.reset = false;
         self.look = Vec2::ZERO;
         self.wheel = 0.;
         for action in self.actions.values_mut() {
@@ -221,6 +227,7 @@ impl GameInput {
         for event in events {
             match event {
                 InputEvent::Reset => {
+                    self.reset = true;
                     self.look = Vec2::ZERO;
                     self.wheel = 0.;
                 }

@@ -21,6 +21,7 @@ struct Player {
     arm: f32,
     distance: f32,
     blocked: bool,
+    lowered: f32,
 }
 
 impl Player {
@@ -31,6 +32,7 @@ impl Player {
             arm: 5.7,
             distance: 5.7,
             blocked: false,
+            lowered: 0.,
         }
     }
     fn forward(&self) -> Vec3 {
@@ -39,7 +41,7 @@ impl Player {
 }
 
 pub(super) struct Run {
-    actor: EntityId,
+    pub(super) actor: EntityId,
     pub(super) checkpoint: i32,
     pub(super) returning: bool,
     pub(super) finished: bool,
@@ -138,7 +140,14 @@ fn control(world: &mut World, _: SystemContext, _: &mut Commands) {
     let restart = input.pressed("restart");
     let home = input.pressed("home");
     let pause = input.pressed("pause");
+    let clear_input = pause || input.reset;
     let actor = world.resource::<Run>().unwrap().actor;
+    if clear_input {
+        world
+            .component_mut::<MoverComponent>(actor)
+            .unwrap()
+            .clear_input();
+    }
     let fell = world
         .component::<MoverComponent>(actor)
         .unwrap()
@@ -189,7 +198,7 @@ fn intent(world: &mut World, ctx: SystemContext, _: &mut Commands) {
     let run = world.resource::<Run>().unwrap();
     let actor = run.actor;
     let mut motion = Vec2::ZERO;
-    let mut jump = false;
+    let mut actions = ActionButtons::default();
     if run.waiting {
         let spawn = course::center(run.checkpoint);
         if platform_below(world, actor, spawn).is_some() {
@@ -204,12 +213,9 @@ fn intent(world: &mut World, ctx: SystemContext, _: &mut Commands) {
             input.value("forward") - input.value("back"),
         )
         .clamp_length_max(1.);
-        jump = input.pressed("jump")
-            && world
-                .component::<MoverComponent>(actor)
-                .unwrap()
-                .state
-                .grounded;
+        for (slot, name) in crate::movement::ACTIONS {
+            actions.set(slot, input.value(name) > 0., input.pressed(name));
+        }
         let orbit = world.component_mut::<Player>(actor).unwrap();
         orbit.yaw = (orbit.yaw + drag.x).rem_euclid(2. * PI);
         orbit.pitch = (orbit.pitch + drag.y).clamp(-0.08, 1.10);
@@ -219,9 +225,7 @@ fn intent(world: &mut World, ctx: SystemContext, _: &mut Commands) {
     let controls = world.resource_mut::<SceneControls>().unwrap();
     controls.input.forward = forward;
     controls.input.movement = motion;
-    if jump {
-        controls.input.pulse(crate::runner::JUMP);
-    }
+    controls.input.actions = actions;
 }
 
 fn collision(world: &mut World, ctx: SystemContext, _: &mut Commands) {
@@ -294,24 +298,61 @@ fn advance(world: &mut World, cursor: &mut MessageCursor<Touch>) {
     flow.paused = paused;
 }
 
+// A high camera pivot starts inside a low lintel. Detect an opening that
+// clears the reduced capsule, then keep the boom beneath the lintel until
+// both the runner and camera have passed it. A solid wall still retracts it.
+fn low_opening(q: &dyn PhysicsSceneQuery, actor: EntityId, feet: DVec3, delta: Vec3) -> bool {
+    let blocked = |height| {
+        q.sweep_sphere(feet + DVec3::Y * height, 0.15, delta, Some(actor))
+            .is_some()
+    };
+    blocked(1.35) && !blocked(0.78)
+}
+
 fn camera(world: &mut World, ctx: SystemContext, _: &mut Commands) {
     let actor = world.resource::<Run>().unwrap().actor;
     let mover = world.component::<MoverComponent>(actor).unwrap();
-    let pivot = mover
+    let feet = mover
         .display_pose(ctx.time.steps.alpha)
-        .map_or(mover.state.position, |p| p.0)
-        + DVec3::Y * 1.24;
+        .map_or(mover.state.position, |p| p.0);
     let orbit = world.component::<Player>(actor).unwrap();
-    let back = -orbit.forward() * orbit.pitch.cos() + Vec3::Y * orbit.pitch.sin();
-    let hit = world
-        .resource::<SceneQueries>()
-        .unwrap()
-        .spatial
-        .view()
-        .sweep_sphere(pivot, 0.19, back * orbit.arm, Some(actor));
+    let q = world.resource::<SceneQueries>().unwrap().spatial.view();
+    let away = -orbit.forward();
+    let tucked = mover.sliding();
+    let ahead = (mover.state.velocity.with_y(0.) * 0.22).clamp_length_max(3.6);
+    // A horizontal cast can start embedded in the lintel. Test the
+    // vertical opening from inside the current capsule as well.
+    let approach = tucked
+        && (q
+            .sweep_sphere(feet + DVec3::Y * 0.72, 0.15, Vec3::Y * 0.65, Some(actor))
+            .is_some()
+            || low_opening(&q, actor, feet, ahead));
+    let behind = orbit.lowered > 0. && low_opening(&q, actor, feet, away * orbit.arm);
+    let mut lowered = if approach || behind {
+        (orbit.lowered + ctx.dt() * 7.).min(1.)
+    } else {
+        (orbit.lowered - ctx.dt() * 4.).max(0.)
+    };
+    let cast = |low: f32| {
+        let pitch = orbit.pitch + (0.012 - orbit.pitch) * low;
+        let back = away * pitch.cos() + Vec3::Y * pitch.sin();
+        let pivot = feet + DVec3::Y * f64::from(1.24 - 0.34 * low);
+        let hit = q.sweep_sphere(pivot, 0.19, back * orbit.arm, Some(actor));
+        let room = hit.map_or(orbit.arm, |h| (h.toi * orbit.arm - 0.08).max(0.12));
+        (pivot, back, room)
+    };
+    let mut target = cast(lowered);
+    if (tucked || lowered > 0.) && lowered < 1. && target.2 < 2.4 {
+        let alternative = cast(1.);
+        if alternative.2 > target.2 + 0.3 {
+            target = alternative;
+            lowered = 1.;
+        }
+    }
+    let (pivot, back, desired) = target;
     let orbit = world.component_mut::<Player>(actor).unwrap();
-    let desired = hit.map_or(orbit.arm, |h| (h.toi * orbit.arm - 0.08).max(0.12));
-    orbit.blocked = hit.is_some();
+    orbit.lowered = lowered;
+    orbit.blocked = desired < orbit.arm;
     // Retract immediately. Ease out only in free space.
     orbit.distance = desired.min(orbit.distance + ctx.dt() * 8.);
     let eye = pivot + (back * orbit.distance).as_dvec3();
@@ -322,7 +363,9 @@ pub fn inspect(world: &World) -> serde_json::Value {
     let run = world.resource::<Run>().unwrap();
     let id = run.actor;
     let orbit = world.component::<Player>(id).unwrap();
-    let m = &world.component::<MoverComponent>(id).unwrap().state;
+    let mover = world.component::<MoverComponent>(id).unwrap();
+    let m = &mover.state;
+    let moves = mover.policy::<crate::movement::Traversal>().unwrap();
     let uaf = world.component::<UafInstance>(id).unwrap();
     let animation = world
         .resource::<crate::runner::RunnerRig>()
@@ -348,11 +391,12 @@ pub fn inspect(world: &World) -> serde_json::Value {
         "player": [id.index,id.generation], "position": m.position.to_array(),
         "chunk": at.to_array(), "active": world.is_entity_activated(id), "sample": uaf.current_sample,
         "animation": animation,
+        "movement": moves.inspect(m), "velocity": m.velocity.to_array(),
         "start_residency": world.chunk_residency(IVec3::ZERO) as u8,
         "local_residency": world.chunk_residency(under) as u8, "platform_mask": active, "support": support,
         "visual_mask":course::visible_decks(world),"active_parts":active_parts,
         "support_entity": support_id.map(|e| [e.index,e.generation]),
-        "arm": orbit.distance, "blocked": orbit.blocked, "yaw": orbit.yaw,
+        "arm": orbit.distance, "blocked": orbit.blocked, "lowered": orbit.lowered, "yaw": orbit.yaw,
         "grounded": m.grounded, "jumps": run.jumps, "landings": run.landings,
         "falls": run.falls, "returning": run.returning, "finished": run.finished,
         "waiting": run.waiting, "paused": run.paused, "checkpoint": run.checkpoint,

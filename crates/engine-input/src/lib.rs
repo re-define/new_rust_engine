@@ -51,6 +51,7 @@ pub mod input_keys {
     pub const PAD_DOWN: u32 = 24;
     pub const PAD_LEFT: u32 = 25;
     pub const PAD_RIGHT: u32 = 26;
+    pub const KEY_R: u32 = 27;
 }
 
 /// Events are delivered in order. Reset clears held keys and axes on every consumer.

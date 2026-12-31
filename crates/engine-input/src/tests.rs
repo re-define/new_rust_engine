@@ -58,11 +58,13 @@ fn project_buttons_keep_independent_sources_and_never_fire_viewport_shortcuts() 
         mixer.submit(frame(inbox), sample, 0., |e| events.push(e));
     };
     inbox.key(KEY_SPACE, 1, true);
+    inbox.key(KEY_R, 1, true);
     inbox.key(KEY_TOGGLE_TOUR, 1, true);
     pump(&mut inbox, Some(pad));
     // Disconnect releases A and Y independently of their keyboard aliases.
     pump(&mut inbox, Some(Pad::default()));
     inbox.key(KEY_SPACE, 1, false);
+    inbox.key(KEY_R, 1, false);
     inbox.key(KEY_TOGGLE_TOUR, 1, false);
     pump(&mut inbox, Some(pad));
     inbox.set_enabled(false);
@@ -77,10 +79,10 @@ fn project_buttons_keep_independent_sources_and_never_fire_viewport_shortcuts() 
     pump(&mut inbox, Some(pad));
     let mut expected = Vec::new();
     for (keys, pressed) in [
-        (&[KEY_SPACE, KEY_TOGGLE_TOUR][..], true),
+        (&[KEY_SPACE, KEY_R, KEY_TOGGLE_TOUR][..], true),
         (&[PAD_A, PAD_X, PAD_Y][..], true),
         (&[PAD_A, PAD_X, PAD_Y][..], false),
-        (&[KEY_SPACE, KEY_TOGGLE_TOUR][..], false),
+        (&[KEY_SPACE, KEY_R, KEY_TOGGLE_TOUR][..], false),
         (&[PAD_A, PAD_X, PAD_Y][..], true),
     ] {
         expected.extend(keys.iter().map(|&code| KeyState { code, pressed }));

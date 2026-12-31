@@ -59,6 +59,7 @@ fn project_and_replay_enforce_action_edges_and_cancel_stale_input() -> Result<()
     for n in 1..=tape.frames {
         tape.events(n, &mut events)?;
         input.update(events.drain(..));
+        assert_eq!(input.reset, n == 5);
         assert_eq!(input.pressed("trigger"), matches!(n, 1 | 2 | 6));
         assert_eq!(
             input.value("trigger"),

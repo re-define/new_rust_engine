@@ -18,12 +18,14 @@
 | 交接 | 写入者 | 约束与失效 |
 | --- | --- | --- |
 | 注册逻辑 | [GameProject](../crates/engine-sim/src/game.rs) | 项目库在新的注册表中绑定构建器。`logic` 选择编译时实现，`entry` 选择场景，重复注册、缺动作或目标不匹配均拒绝 |
+| 角色动作 | `PlayerInput.actions` → [Mover](modules/engine-mover.md#项目移动策略) | 项目指定 0–31 槽位。按下边缘合并到下一个准入固定步，按住状态取当前帧。收到 `GameInput.reset` 时，项目负责清理下游未消费输入 |
+| 移动决策 | [MovementPolicy](../crates/engine-mover/src/mover/policy.rs) → 胶囊 → UAF | 每个角色至多一份。每步只调用一次 `plan`，余时重算只调用只读 `velocity`。事件、落点和姿态由碰撞结果确定。检查点包含策略快照，换策略清旧输入，传送重置状态 |
 | 项目动作 | [Player](../crates/engine-player/src/session.rs) → `GameInput` | 每帧交换一次。保留按住状态、模拟轴和短按边缘。拖动按逻辑像素，滚轮按格。`Reset` 清轴、按键和旧边缘。回放只发输入事件，不能直接写实体 |
 | 玩法状态 | 调度系统 → `GameFlow` | 暂停影响下一帧计划，暂停期间仍处理输入和流送。`camera_cut` 在本帧提取前消费一次，时钟、快照与回复使用同一历史代次。退出在提交本帧后生效 |
 | 区块行为 | 构建器 → 区块提交 → 系统 | 自定义玩法组件须随新行恢复，卸载后不得保留旧平台 ID。当玩家跨区时，更新物理位置和空间行，不替换玩家身份 |
 | 发布与检查 | [包发布器](../crates/engine-player/src/package.rs) → 安装目录 | 暂存区烘焙和校验全部成功才发布。包内归档优先且只读，用户缓存可选。哈希覆盖程序与数据，不包含索引自身。格式见[版本表](data-structures-and-abi.md) |
 
-[开发与发布手册](game-projects.md)维护构建命令和输入例子。独立窗口只接收游戏动作，在本 HWND 上解除输入法关联。项目绑定骨架、动作库和播放范围，Mover 持有世界位姿，UAF 写局部姿态和蒙皮矩阵。[Skyway](modules/game-skyway.md#动画从输入到画面) 的跳跃轨道、骨骼观测与验收阈值归项目持有。[游戏验收](game-validation.md)区分自动回放、真实键鼠和实体手柄。
+[开发与发布手册](game-projects.md)维护构建命令和输入例子。独立窗口只接收游戏动作，在本 HWND 上解除输入法关联。项目绑定骨架、动作库和播放范围，Mover 持有世界位姿，UAF 写局部姿态和蒙皮矩阵。[Skyway](modules/game-skyway.md#动画从输入到画面) 的体力、跳跃及攀爬轨道、骨骼观测与验收阈值归项目持有。[游戏验收](game-validation.md)区分自动回放、真实键鼠和实体手柄。
 
 ## 1. ECS 组件、关系、钩子与多消费者消息契约（`engine-world`）
 

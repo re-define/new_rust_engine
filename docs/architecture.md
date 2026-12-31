@@ -61,7 +61,7 @@ flowchart TD
 
 [Studio](modules/citadel-studio.md)装配 GPUI、工具面板和内置场景注册表，也可以禁用 `ui` 只运行离线工具。[独立宿主](modules/engine-player.md)只创建一个 Win32 窗口。二者都把 HWND 交给输入模块，让渲染运行时管理交换链。关闭时先停止游戏循环并等待设备收尾，窗口线程最后销毁窗口。
 
-独立应用的游戏库实现 [GameProject](../crates/engine-sim/src/game.rs)。入口把泛型参数传给 `engine_player::run`。清单选择匹配的逻辑和场景，注册表创建世界，系统与提取器由项目安装。流送改变行位置和激活集合，玩法只保存有代次的实体标识。时钟、资产闭包和版本责任见[跨模块契约](contracts-and-interfaces.md)。
+独立应用的游戏库实现 [GameProject](../crates/engine-sim/src/game.rs)。入口把泛型参数传给 `engine_player::run`。清单选择匹配的逻辑和场景，注册表创建世界，系统与提取器由项目安装。流送改变行位置和激活集合，玩法只保存有代次的实体标识。项目在 `PreMovement` 将动作表转成按住状态和按下边缘，可为角色注册[固定步移动策略](modules/engine-mover.md#项目移动策略)。策略状态随 Mover 一起迁移和回滚，最终位移经过物理扫掠，UAF 消费实际运动并产生骨骼姿态。时钟、资产闭包和版本责任见[跨模块契约](contracts-and-interfaces.md)。
 
 开发时从项目和源资产目录加载。发布时从同一个 CPU 世界生成区块、静态渲染目录和几何纹理归档，重新打开暂存目录验证后一次性发布。运行时按 EXE 所在目录定位只读数据。[归档目录](modules/engine-assets.md)分离已发布文件和可写缓存，用户目录不可写时允许只读启动。操作命令集中在[开发与导出](game-projects.md)。
 

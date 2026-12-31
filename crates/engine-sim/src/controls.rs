@@ -6,8 +6,7 @@ use glam::{DVec3, Vec2, Vec3};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlayerInput {
-    down: u32,
-    pressed: u32,
+    pub actions: engine_mover::ActionButtons,
     /// Right/forward stick position and signed elevation, retained until neutral or reset.
     pub movement: Vec2,
     pub lift: f32,
@@ -15,21 +14,6 @@ pub struct PlayerInput {
     pub wheel: f32,
     /// Optional scene-defined movement basis. Zero follows the camera.
     pub forward: Vec3,
-}
-impl PlayerInput {
-    /// Deliver a one-frame command to the possessed actor without emulating
-    /// a device. Slots share the same 32-bit space as pressed() key codes.
-    pub fn pulse(&mut self, slot: u32) {
-        assert!(slot < u32::BITS, "invalid player action slot");
-        self.pressed |= 1 << slot;
-    }
-
-    pub fn held(&self, code: u32) -> bool {
-        code < 32 && self.down & (1 << code) != 0
-    }
-    pub fn pressed(&self, code: u32) -> bool {
-        code < 32 && self.pressed & (1 << code) != 0
-    }
 }
 
 pub struct SceneControls {
@@ -54,13 +38,8 @@ impl SceneControls {
         let input = &mut self.input;
         match event {
             InputEvent::KeyState { code, pressed } if code < 32 => {
-                let bit = 1u32 << code;
-                if pressed {
-                    input.pressed |= bit & !input.down;
-                    input.down |= bit;
-                } else {
-                    input.down &= !bit;
-                }
+                let edge = input.actions.pressed(code) || (pressed && !input.actions.held(code));
+                input.actions.set(code, pressed, edge);
             }
             InputEvent::Axes { movement, lift } => {
                 input.movement = Vec2::from_array(movement);
@@ -94,7 +73,7 @@ impl SceneControls {
     }
     pub fn finish_frame(&mut self, playing: bool) {
         if playing {
-            self.input.pressed = 0;
+            self.input.actions.clear_edges();
         }
         self.input.drag = Vec2::ZERO;
         self.input.wheel = 0.;
@@ -111,18 +90,20 @@ fn short_presses_survive_pause_and_focus_loss_releases_buttons() {
             pressed,
         });
     }
-    controls.input.pulse(0);
+    controls.input.actions.set(0, false, true);
     controls.finish_frame(false);
-    assert!(controls.sample().pressed(0) && !controls.sample().held(0));
-    assert!(controls.sample().pressed(KEY_SPACE));
-    assert!(!controls.sample().held(KEY_SPACE));
+    assert!(controls.sample().actions.pressed(0) && !controls.sample().actions.held(0));
+    assert!(controls.sample().actions.pressed(KEY_SPACE));
+    assert!(!controls.sample().actions.held(KEY_SPACE));
     assert_eq!(controls.sample().forward, Vec3::X);
     controls.finish_frame(true);
-    assert!(!controls.sample().pressed(KEY_SPACE) && !controls.sample().pressed(0));
+    assert!(!controls.sample().actions.pressed(KEY_SPACE) && !controls.sample().actions.pressed(0));
     controls.event(InputEvent::KeyState {
         code: KEY_SPACE,
         pressed: true,
     });
     controls.event(InputEvent::Reset);
-    assert!(!controls.sample().held(KEY_SPACE) && !controls.sample().pressed(KEY_SPACE));
+    assert!(
+        !controls.sample().actions.held(KEY_SPACE) && !controls.sample().actions.pressed(KEY_SPACE)
+    );
 }

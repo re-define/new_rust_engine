@@ -128,7 +128,7 @@ impl MoverComponent {
 
     pub(super) fn integrate(
         &mut self,
-        input: &MoverInputCmd,
+        cmd: &mut MoverInputCmd,
         query: Option<&dyn PhysicsSceneQuery>,
         sources: &mut MotionSources<'_>,
         dt: f32,
@@ -144,16 +144,19 @@ impl MoverComponent {
         } else if !initial_grounded {
             self.blackboard.relative_base = None;
         }
-        self.update_traversal(input, query, motion);
-        let mut cmd = *input;
+        let plan = self.plan_control(cmd, query, dt);
+        if plan.launch.is_some() {
+            cmd.jump_pressed = true;
+        }
+        self.update_traversal(cmd, query, motion, &plan);
         if self.state.traversal.is_some() {
             cmd.warped_root_motion = motion.and_then(|m| self.traversal_step(m, dt));
             if cmd.warped_root_motion.is_none() {
                 self.cancel_traversal();
             }
         }
-        let input = &cmd;
-        self.try_consume_jump(input, initial_grounded);
+        let input = &*cmd;
+        self.try_consume_jump(input, initial_grounded, plan.launch);
 
         let traversal = self.state.traversal;
         let traversing = traversal.is_some();
@@ -296,7 +299,12 @@ impl MoverComponent {
         }
     }
 
-    fn try_consume_jump(&mut self, input: &MoverInputCmd, was_grounded: bool) {
+    fn try_consume_jump(
+        &mut self,
+        input: &MoverInputCmd,
+        was_grounded: bool,
+        launch: Option<super::Launch>,
+    ) {
         if !input.jump_pressed
             || !matches!(self.state.active_mode, ModeId::WALKING | ModeId::FALLING)
         {
@@ -307,19 +315,28 @@ impl MoverComponent {
         } else {
             self.state.jumps.max(1)
         };
-        if used < self.max_jumps {
-            let upward_lift = if was_grounded {
-                self.inherit_moving_base_horizontal()
-            } else {
-                0.0
-            };
-            self.state.jumps = used + 1;
-            self.state.velocity.y = self.jump_speed + upward_lift;
-            self.state.grounded = false;
-            self.state.support = None;
-            self.enter_mode(ModeId::FALLING);
-            self.events.jump = self.state.jumps;
-        }
+        let (ordinal, speed) = if let Some(launch) = launch {
+            if !launch.velocity.is_finite() || launch.ordinal == 0 {
+                return;
+            }
+            self.state.velocity = launch.velocity;
+            (launch.ordinal, launch.velocity.y)
+        } else if used < self.max_jumps {
+            (used + 1, self.jump_speed)
+        } else {
+            return;
+        };
+        let upward_lift = if was_grounded {
+            self.inherit_moving_base_horizontal()
+        } else {
+            0.0
+        };
+        self.state.jumps = ordinal;
+        self.state.velocity.y = speed + upward_lift;
+        self.state.grounded = false;
+        self.state.support = None;
+        self.enter_mode(ModeId::FALLING);
+        self.events.jump = ordinal;
     }
 
     fn propose_move(
@@ -345,8 +362,19 @@ impl MoverComponent {
             .active_mode_ref()
             .generate_move(input, &self.state, move_ctx);
 
+        let mut controlled = false;
+        if !traversing
+            && let Some(policy) = &self.policy
+            && let Some(velocity) =
+                policy.velocity(&self.state, input, move_ctx, proposed.linear_velocity)
+            && velocity.linear.is_finite()
+        {
+            proposed.linear_velocity = velocity.linear;
+            self.state.dashing = velocity.dashing;
+            controlled = true;
+        }
         // A layer finishing on this slice still owns its motion until the next slice.
-        let layered = !self.layered_moves.is_empty();
+        let layered = controlled || !self.layered_moves.is_empty();
         if !traversing {
             for active in &self.modifiers {
                 active.modifier.modify_move(&self.state, &mut proposed);

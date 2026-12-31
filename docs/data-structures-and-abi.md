@@ -13,7 +13,7 @@
 
 ## 游戏清单、安装索引与输入录像
 
-三个 JSON 文件独立演进，当前各为 `version = 1`。未知版本、未知结构字段和不合法的路径须在使用前报错。项目清单不改变 [scene.json](../games/skyway/route/scene.json)、区块或渲染归档的版本。
+三个 JSON 文件独立演进，当前各为 `version = 1`。未知版本、未知结构字段和不合法的路径须在使用前报错。项目逻辑另行版本化。Skyway 的 `relay-v2` 新增 `dash`、`duck` 动作和 `r` 绑定，要求完整的七份动作资源。旧 `relay-v1` 必须连同旧程序使用，升级需用新版项目整体重发。[移动录像](../games/skyway/traversal-input.json)沿用相同的输入格式。内存中 `ActionButtons` 的两个 32 位掩码和角色策略快照不写入安装索引或录像。项目清单不改变 [scene.json](../games/skyway/route/scene.json)、区块或渲染归档的版本。
 
 | 文件 | 关键字段 | 读取语义 |
 | --- | --- | --- |

@@ -10,7 +10,7 @@ NewRustEngine 用 Rust 2024、Vulkan 和 Slang 构建实时大世界。可以开
 
 ## 开发和导出游戏
 
-[Skyway Relay](games/skyway/game.json) 是一个第三人称平台跳跃项目。跟随路径前进，在橙色边缘前跳过缺口，到最远门架自动折返，回到起点通关。用 WASD 或左摇杆移动，空格或 A 跳跃，拖动鼠标或右摇杆观察，P 或 Start 暂停。发布包使用 [UAF 骨骼动画](docs/game-projects.md#角色动作与重建)驱动待机、走跑、起跳和落地。
+[Skyway Relay](games/skyway/game.json) 是一个第三人称平台跳跃项目。沿中线跳过橙色缺口，到远端折返，回到起点通关。WASD 或左摇杆移动，拖动鼠标或右摇杆观察。按 Shift 或 LB 冲刺，体力条变蓝时按空格或 A 接长跳。左侧练蹬墙、滑铲，右侧练攀爬、下坡。按 P 或 Start 查看[完整操作](docs/game-projects.md#先跑通一个项目)。发布目录包含 [UAF 骨骼动画](docs/game-projects.md#角色动作与重建)，覆盖走跑、跳跃、冲刺、滑行和攀爬。
 
 ```powershell
 cargo run --release --locked -p player-skyway -- --project games/skyway/game.json --assets assets

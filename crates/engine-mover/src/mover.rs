@@ -1,5 +1,6 @@
 mod ground;
 mod playback;
+mod policy;
 mod simulation;
 mod state;
 mod step;
@@ -20,10 +21,14 @@ use engine_core::{EntityId, GameplayTag, GameplayTagRegistry};
 use engine_physics::PhysicsSceneQuery;
 use glam::{DVec3, Quat, Vec3};
 pub use playback::{MoverCheckpoint, StepReport};
+pub use policy::{
+    ControlPlan, ControlStep, Launch, MovementPolicy, SnapshotPolicy, VelocityOverride,
+};
 pub use simulation::{GraphMove, GraphStep, MotionSources, ResolvedStep, StepGraph};
 use state::add_opt_root_motion;
 pub use state::{
-    GroundReactionConfig, MovementEvents, MoverInputCmd, MoverSyncState, ProposedMove,
+    ActionButtons, GroundReactionConfig, MovementEvents, MoverInputCmd, MoverSyncState,
+    ProposedMove,
 };
 pub(crate) use state::{slerp_yaw_toward, yaw_of};
 use std::collections::HashMap;
@@ -45,6 +50,7 @@ struct MovementFrame {
     prediction: TrajectoryPrediction,
     last_buttons: u8,
     pending_buttons: u8,
+    pending_actions: u32,
     pending_root: Option<RootMotionDelta>,
 }
 
@@ -58,6 +64,7 @@ impl MovementFrame {
             | (u8::from(input.slide_pressed) * BTN_SLIDE);
         self.pending_buttons |= buttons & !self.last_buttons;
         self.last_buttons = buttons;
+        self.pending_actions |= input.actions.pressed;
         if let Some(delta) = input.warped_root_motion {
             add_opt_root_motion(&mut self.pending_root, delta);
         }
@@ -67,6 +74,7 @@ impl MovementFrame {
         cmd.jump_pressed = self.pending_buttons & BTN_JUMP != 0;
         cmd.vault_pressed = self.pending_buttons & BTN_VAULT != 0;
         cmd.slide_pressed = self.pending_buttons & BTN_SLIDE != 0;
+        cmd.actions.pressed = std::mem::take(&mut self.pending_actions);
         self.pending_buttons = 0;
     }
 }
@@ -97,6 +105,7 @@ pub struct MoverComponent {
     next_modifier_handle: u64,
     pending_reactions: Vec<(EntityId, Vec3)>,
     frame: MovementFrame,
+    policy: Option<Box<dyn MovementPolicy>>,
     pub(crate) walking: WalkingMode,
     pub(crate) falling: FallingMode,
     pub(crate) sliding: SlidingMode,
@@ -131,6 +140,7 @@ impl MoverComponent {
             next_modifier_handle: 1,
             pending_reactions: Vec::new(),
             frame: MovementFrame::default(),
+            policy: None,
             walking: WalkingMode::default(),
             falling: FallingMode::default(),
             sliding: SlidingMode::default(),
@@ -376,8 +386,8 @@ impl MoverComponent {
             return self.frame.prediction;
         }
 
-        let mut cmd = *input;
-        cmd.warped_root_motion = self.frame.pending_root.take().map(|mut root| {
+        let mut base_cmd = *input;
+        base_cmd.warped_root_motion = self.frame.pending_root.take().map(|mut root| {
             root.translation /= steps as f32;
             root.yaw_delta /= steps as f32;
             root
@@ -391,13 +401,14 @@ impl MoverComponent {
             .enumerate()
         {
             self.frame.last_step = step_id;
+            let mut cmd = base_cmd;
             self.frame.take_step_buttons(&mut cmd);
             self.frame.previous = Some((self.state.position, self.state.orientation));
             let substep = query.map(|q| engine_physics::SubstepQuery::new(q, index as u32));
             let want_prediction = has_graph || step_pos + 1 == total_steps;
             let accumulated = has_graph.then(|| std::mem::take(&mut self.events));
             if let Some(pred) = self.integrate(
-                &cmd,
+                &mut cmd,
                 substep.as_ref().map(|q| q as &dyn PhysicsSceneQuery),
                 &mut sources,
                 engine_core::time::FIXED_DT,
@@ -454,6 +465,9 @@ impl MoverComponent {
 
     pub fn teleport(&mut self, feet: DVec3) {
         self.reset_frame();
+        if let Some(policy) = &mut self.policy {
+            policy.teleport();
+        }
         self.layered_moves.clear();
         self.instant_effects.clear();
         self.trajectory_history.clear();

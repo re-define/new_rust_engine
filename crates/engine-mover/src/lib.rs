@@ -30,9 +30,10 @@ pub use modifiers::{
     StanceModifier,
 };
 pub use mover::{
-    GraphMove, GraphStep, GroundReactionConfig, MotionSources, MovementEvents, MoverCheckpoint,
-    MoverComponent, MoverInputCmd, MoverSyncState, ProposedMove, ResolvedStep, RootMotionDelta,
-    StepGraph, StepReport, TrajectoryPoint, TrajectoryPrediction,
+    ActionButtons, ControlPlan, ControlStep, GraphMove, GraphStep, GroundReactionConfig, Launch,
+    MotionSources, MovementEvents, MovementPolicy, MoverCheckpoint, MoverComponent, MoverInputCmd,
+    MoverSyncState, ProposedMove, ResolvedStep, RootMotionDelta, SnapshotPolicy, StepGraph,
+    StepReport, TrajectoryPoint, TrajectoryPrediction, VelocityOverride,
 };
 pub use trajectory::{TRAJECTORY_HISTORY_CAPACITY, TrajectoryHistory, TrajectorySample};
 pub use transitions::{MAX_SUBSTEP_REFUNDS, MovementTransition, TransitionEvalResult};

@@ -111,8 +111,38 @@ impl Default for MoverSyncState {
     }
 }
 
+/// Project-defined slots. An edge may be true while held is false, e.g. a
+/// complete tap sampled between presentation frames.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ActionButtons {
+    held: u32,
+    pub(super) pressed: u32,
+}
+
+impl ActionButtons {
+    pub fn set(&mut self, slot: u32, held: bool, pressed: bool) {
+        assert!(slot < u32::BITS, "invalid action slot");
+        let bit = 1 << slot;
+        self.held = (self.held & !bit) | (u32::from(held) << slot);
+        self.pressed = (self.pressed & !bit) | (u32::from(pressed) << slot);
+    }
+
+    pub fn held(self, slot: u32) -> bool {
+        slot < u32::BITS && self.held & (1 << slot) != 0
+    }
+
+    pub fn pressed(self, slot: u32) -> bool {
+        slot < u32::BITS && self.pressed & (1 << slot) != 0
+    }
+
+    pub fn clear_edges(&mut self) {
+        self.pressed = 0;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoverInputCmd {
+    pub actions: ActionButtons,
     pub move_intent: Vec3, // world-space XZ desired direction (magnitude 0..1)
     pub look_dir: Vec3,
     pub jump_pressed: bool,

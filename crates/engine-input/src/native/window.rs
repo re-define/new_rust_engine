@@ -308,6 +308,7 @@ fn key(inbox: &mut Inbox, msg: u32, vk: u16, lp: isize) -> bool {
         VK_TAB => (KEY_TOGGLE_TOUR, 2),
         VK_P => (KEY_PAUSE, 1),
         VK_N => (KEY_STEP, 1),
+        VK_R => (KEY_R, 1),
         VK_0..=VK_8 | VK_NUMPAD0..=VK_NUMPAD8 | VK_V => {
             if pressed && !repeat {
                 let view = match vk {

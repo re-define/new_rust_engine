@@ -30,11 +30,11 @@
   - `orientation: Quat`、`velocity: Vec3`、`active_mode: ModeId`、`grounded: bool`、`ground_normal: Vec3`、`support: Option<EntityId>`、`mode_time: f32`、`jumps: u8`、`traversal: Option<TraversalPath>`、`dashing: bool`。
 - **`MoverComponent` 与 `MovementFrame`**
   - 默认站立胶囊体 `capsule_half_height = 0.55 m`、`capsule_radius = 0.30 m`（总高 `1.70 m`；滑铲半高 `0.20 m`），`max_step_height = 0.28 m`，`max_jumps = 2`，`jump_speed = 5.6 m/s`；激活带 `MoverActivationConfig` 默认 `128 m / 144 m` XZ 滞回。
-  - `MovementFrame` 维护跨 0 步高刷渲染帧的 3 位按键上升沿锁存器 `pending_buttons`（`jump | vault | slide`）、未消费外部根位移 `pending_root`、稳态 `>= 60 FPS` 内联存储 + 溢出复用的 `ReportStorage`、动作游标 `Player` 及供渲染插值 `display_pose(alpha)` 使用的上一子步姿态 `previous`。
+  - `MovementFrame` 维护跨 0 步高刷渲染帧的 3 位按键上升沿锁存器 `pending_buttons`（`jump | vault | slide`）、32 位项目边缘 `pending_actions`、未消费外部根位移 `pending_root`、稳态 `>= 60 FPS` 内联存储 + 溢出复用的 `ReportStorage`、动作游标 `Player` 及供渲染插值 `display_pose(alpha)` 使用的上一子步姿态 `previous`。
 - **`SimBlackboard`、`GroundReactionConfig` 与 `MoverCheckpoint`**
   - `SimBlackboard` 集中存储移动平台锚点 `RelativeBaseAnchor`、聚合标签 `active_tags: GameplayTagContainer`、`speed_scale`、`capsule_half_height_override` 与确定性哈希标量表。
   - `GroundReactionConfig`（默认关闭，`character_mass_kg = 75.0`、`fractional_ground_reaction = 0.85`、`radial_force_limit = 400.0 N`）控制向 `BodyKind::Dynamic` 支撑面与顶推刚体发射限幅反作用冲量；Mover 按实体合并冲量，`engine-sim` 通过 `drain_reactions()` 写入 `PhysicsInputBuffer::impulses`。
-  - `MoverCheckpoint` 深拷贝 `MoverSyncState`、`SimBlackboard`、`TrajectoryHistory`、活跃 `LayeredMove`、队列中的 `InstantMovementEffect`、全部 `MovementModifier` 与 `Player` 游标（不持有物理句柄），支持预测回滚完整重演。
+  - `MoverCheckpoint` 深拷贝 `MoverSyncState`、`SimBlackboard`、`TrajectoryHistory`、活跃 `LayeredMove`、队列中的 `InstantMovementEffect`、全部 `MovementModifier`、项目策略、输入边缘与 `Player` 游标（不持有物理句柄），支持预测回滚完整重演。
 
 ### 根运动与动画协同契约
 
@@ -86,6 +86,15 @@
   - 过去轨：`TrajectoryHistory`（120 帧 = `2.0 s` 环形缓冲）按历史步时回溯线性插值出 `[-0.6, -0.4, -0.2] s` 三个角色局部样本 `past_points`；
   - 未来轨：复制当前 `MoverSyncState`，调用当前 `MovementMode::generate_move` 与 `blackboard.speed_scale` 以 `FIXED_DT` 前向滚动 36 步（`0.6 s`），采样 `[+0.2, +0.4, +0.6] s` 的 `points`；开启 `predict_wall_deflection` 时每 4 步执行前向球体扫掠，遇阻将预测速度切向投影并标记 `wall_deflected = true`；
   - 意图分析（`TrajectoryAnalysis`）：水平速度 $> 0.5\text{ m/s}$ 且期望速度 $< 0.15\text{ m/s}$ 时标记 `is_stopping` 并记录 `time_to_stop_s` 与局部急停落点 `projected_stop_offset`；期望水平方向与当前速度夹角 $|\theta| > 110^\circ$ 时标记 `is_pivoting` 并输出带符号转角 `pivot_angle_rad`。
+
+### 项目移动策略
+
+角色可用 `set_policy` 安装一个可克隆的 [MovementPolicy](../../crates/engine-mover/src/mover/policy.rs)。无策略沿用默认模式。每个角色独占计时器和状态，`policy::<T>()` 只读。按角色安装一次，替换或移除时丢弃旧策略和待消费的按键。回滚用 `MoverCheckpoint` 恢复完整策略，仅序列化 `MoverSyncState` 不含这份状态。
+
+1. `ActionButtons` 的 32 个槽位由项目定义。按住取本帧值，按下按位合并。没有固定步时保留，同一动作的多次短按折叠为一次，首次获准的步消费后清零。失焦或暂停可调用 `clear_input` 清除边缘和待组合手势。传送还调用 `teleport` 重置已接受的运动。
+2. [步进器](../../crates/engine-mover/src/mover/step.rs)在支撑面带动后用 `ControlStep` 提供当前位置、只读查询和起身净空。`plan` 每固定步执行一次，可改写该步命令。普通跳跃仍受 `max_jumps` 限制。项目额外起跳用 `Launch` 提供有限世界速度（米/秒）和从 1 开始的动画序号，项目自行限制次数。
+3. `low = Some(true)` 申请缩短胶囊，`Some(false)` 请求起身，仍须通过顶部球扫掠。`None` 保留内置定时滑行。地面或空中可请求攀上可站立台面，仍须通过 [UAF 路径和胶囊准入](../../crates/engine-mover/src/traversal.rs)，失去支撑时取消。
+4. `velocity` 在默认模式之后、修改器与分层运动之前给出速度，可因落地退还余时而重复调用。此处不能扣体力或推进计时。已接管速度的步不接受动画图替换位移，仍向图回报扫掠后的结果。项目实例见[移动与体力](game-skyway.md#移动与体力)。
 
 ## 修改与扩展
 

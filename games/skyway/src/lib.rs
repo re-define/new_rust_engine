@@ -1,6 +1,7 @@
 //! Skyway Relay is content plus CPU systems. It has no window, Vulkan or editor dependency.
 mod course;
 mod hud;
+mod movement;
 mod runner;
 mod systems;
 #[cfg(test)]
@@ -16,9 +17,10 @@ use std::path::Path;
 pub struct Skyway;
 
 impl GameProject for Skyway {
-    const LOGIC: &'static str = "relay-v1";
+    const LOGIC: &'static str = "relay-v2";
     const ACTIONS: &'static [&'static str] = &[
-        "forward", "back", "left", "right", "jump", "pause", "restart", "home", "quit",
+        "forward", "back", "left", "right", "jump", "dash", "duck", "pause", "restart", "home",
+        "quit",
     ];
 
     fn register(registry: &mut SceneRegistry<SceneClock>) -> Result<()> {

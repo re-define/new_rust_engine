@@ -15,18 +15,26 @@ cargo run --locked --release -p player-skyway -- --project games/skyway/game.jso
 | --- | --- | --- |
 | 相机相对移动 | WASD、方向键 | 左摇杆 |
 | 转动、调节距离 | 左键或右键拖动、滚轮 | 右摇杆转动 |
-| 跳跃 | 空格 | A |
+| 跳跃，空中再按可二段跳，靠墙再按可蹬墙 | 空格 | A |
+| 地面或空中冲刺 | Shift | LB |
+| 冲刺跳 | 体力条变蓝时按空格 | 体力条变蓝时按 A |
+| 蹲下，高速或下坡时滑行 | 按住 Ctrl | 按住 RB 或 X |
+| 滑跳 | 滑行中按空格 | 滑行中按 A |
+| 空中快速下冲 | 双击 Ctrl | 双击 RB 或 X |
+| 攀上台面，到顶时按住蹲键可滑出 | 朝台面移动并按住空格 | 左摇杆朝台面并按住 A |
 | 回到检查点 | Q 或 N | Back |
 | 暂停或继续 | P | Start |
-| 从起点重开 | Ctrl | B |
+| 从起点重开 | R | B |
 | 暂停或完成时退出 | E、F 或 Tab | Y |
 | 随时退出 | Esc、窗口关闭 | 暂停后按 Y |
+
+第一次练习可在起点朝前冲刺，等蓝色 `JUMP NOW` 出现再跳，落地前按住蹲键滑行，再接一次跳跃。中央通道仍能用普通跳跃完成。面向去程，左侧有蹬墙面和低梁，右侧有攀爬台与坡道。底部显示水平速度和三格体力。暂停面板列出组合键。消耗、时机和调参入口见[移动与体力](modules/game-skyway.md#移动与体力)。
 
 动作由 [Binding](../crates/engine-sim/src/game.rs) 的蛇形命名值组成。例如 `"jump": ["space", "pad_a"]` 允许键鼠和手柄分别触发跳跃。按住任意一个来源时，松开另一个不会提前结束。可以把 `pad_a` 与 `space` 拆给不同动作。左摇杆提供 `stick_up/down/left/right` 四个正向分量。相机直接读取每帧的 `look` 和 `wheel`，右摇杆已按视图时间积分。焦点丢失或事件缓冲溢出时清空状态。
 
 ## 角色动作与重建
 
-Skyway 在开发和发布时使用同一套 [UAF 动作与骨架绑定](modules/game-skyway.md#动画从输入到画面)。`game.json` 明确列出模型、动作清单、角色配置、`poses.bin` 和 `traversal/jump.bin`。发布目录已有全部运行数据。只有编辑动作时才需要用 Python 3.10 以上版本从仓库根目录重建，脚本只使用标准库。
+Skyway 在开发和发布时使用同一套 [UAF 动作与骨架绑定](modules/game-skyway.md#动画从输入到画面)。`game.json` 明确列出模型、动作清单、角色配置、`poses.bin` 以及 `traversal` 下的 `jump.bin`、`dash.bin`、`slide.bin` 和 `mantle.bin`。发布目录已有全部运行数据。只有编辑动作时才需要用 Python 3.10 以上版本从仓库根目录重建，脚本只使用标准库。
 
 ```powershell
 python -X utf8 games/skyway/bake_motion.py
@@ -35,7 +43,7 @@ cargo test --locked -p game-skyway --lib
 if ($LASTEXITCODE -ne 0) { throw 'Motion regression failed' }
 ```
 
-将[动作脚本](../games/skyway/bake_motion.py)和生成到 `assets/skyway/runner` 的四份资源一起维护。游戏和城区只共享角色模型。更换动作后重新发布到新目录，运行 `--verify` 和带 `-Capture` 的[窗口验收](game-validation.md)。独立工作区在游戏目录中执行 `python bake_motion.py`，默认写入当前目录的 `assets`。也可以用 `--assets` 指定与导出脚本相同的开发资产根。旧版发布包需整体替换，单独覆盖 EXE 或动作文件会触发完整性检查。
+将[动作脚本](../games/skyway/bake_motion.py)和生成到 `assets/skyway/runner` 的七份资源一起维护。游戏和城区只共享角色模型。更换动作后重新发布到新目录，运行 `--verify`，按[窗口验收](game-validation.md)分别跑 `-Capture` 和 `-Traversal -Capture`。独立工作区在游戏目录中执行 `python bake_motion.py`，默认写入当前目录的 `assets`。也可以用 `--assets` 指定与导出脚本相同的开发资产根。旧版发布包需整体替换，单独覆盖 EXE 或动作文件会触发完整性检查。
 
 ## 发布 Windows x64 目录
 

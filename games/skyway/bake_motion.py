@@ -141,8 +141,36 @@ JUMP = [
 ]
 
 
-def jump(frame):
-    values = [hermite(frame, [(key[0], key[i], 0.0) for key in JUMP]) for i in range(1, 12)]
+# A leading knee and a swept-back arm compress into the acceleration.
+DASH = [
+    (0, -0.095, 24, 0.010, 0.190, 2, 0.080, -0.251, 15, 50, -48, 11),
+    (3, -0.170, 43, 0.220, 0.330, 8, 0.031, -0.366, 28, 70, -71, 14),
+    (8, -0.146, 39, 0.255, 0.215, 5, 0.087, -0.390, 26, 81, -60, 19),
+    (14, -0.110, 31, 0.095, -0.151, 20, 0.157, 0.260, 8, -25, 43, 12),
+    (18, -0.093, 21, 0.119, -0.314, 31, 0.012, 0.246, 2, -43, 62, 10),
+]
+
+# Heel first, trail knee folded. End in a compact crouch while the low
+# capsule is retained under an obstacle.
+SLIDE = [
+    (0, -0.210, 28, 0.010, 0.391, -9, 0.092, -0.177, 25, 40, -30, 10),
+    (4, -0.390, 37, 0.022, 0.524, -23, 0.020, -0.153, 28, -18, 49, 31),
+    (12, -0.373, 32, 0.014, 0.508, -22, 0.018, -0.147, 22, -33, 55, 38),
+    (19, -0.355, 39, 0.010, 0.389, -10, 0.028, -0.147, 18, -17, 35, 29),
+    (23, -0.329, 42, 0.005, 0.115, 0, 0.011, -0.080, 10, -15, 16, 17),
+]
+
+MANTLE = [
+    (0, -0.071, 18, 0.100, 0.149, 0, 0.066, -0.126, 15, -92, -97, 11),
+    (3, -0.094, 24, 0.155, 0.101, 15, 0.091, -0.198, 26, -81, -87, 14),
+    (7, -0.225, 49, 0.280, 0.293, 11, 0.101, -0.208, 31, -32, -28, 24),
+    (10, -0.194, 44, 0.012, 0.235, 0, 0.102, -0.246, 33, 0, 14, 24),
+    (12, -0.085, 15, 0.015, 0.149, 0, 0.087, -0.150, 15, 49, -23, 13),
+]
+
+
+def action_pose(keys, frame):
+    values = [hermite(frame, [(key[0], key[i], 0.0) for key in keys]) for i in range(1, 12)]
     y, lean, *motion = values
     joints = {"pelvis": rotation(), "spine": rotation(radians(lean)), "head": rotation(radians(5 - lean))}
     for i, (s, side) in enumerate(SIDES):
@@ -150,6 +178,13 @@ def jump(frame):
         leg(joints, side, y, lift, z, radians(pitch))
         arm(joints, side, radians(motion[6 + i]), -0.81, radians(s * motion[8]))
     return encode((0.0, y, 0.0), joints)
+
+
+def mantle_root(frame):
+    # UAF warps the approach, lift and transfer onto the queried ledge.
+    y = hermite(frame, [(0, 0, 0), (3, 0.16, 0.095), (7, 1.355, 0), (9, 1.39, 0), (12, 1.3, 0)])
+    z = hermite(frame, [(0, 0, 0), (3, 0.18, 0), (7, 0.24, 0), (12, 1.15, 0)])
+    return pack("<4f", 0, y, z, 0)
 
 
 def bake(assets: Path):
@@ -162,11 +197,23 @@ def bake(assets: Path):
         profile["clips"][name] = "idle" if not span else "steady"
         for i in range(period):
             poses.extend(gait(i / period, period, span))
-    flight = b"".join(jump(i) for i in range(JUMP[-1][0] + 1))
+    profile["actions"]["mantle"] = {
+        "motion": {
+            "kind": "mantle", "height": 1.3, "thickness": 2.4, "speed": 5.0, "rate": 1.0,
+            "markers": [3 / 12, 7 / 12],
+            "contacts": [[0, 0.16, 0.49, 0.73], [0, 0.16, 0.52, 0.76], None, [0.68, 0.83, 0.91, 1]],
+        }
+    }
     bank = {"version": 1, "fps": FPS, "bones": BONES, "clips": clips}
     (output / "traversal").mkdir(parents=True, exist_ok=True)
     (output / "poses.bin").write_bytes(poses)
-    (output / "traversal/jump.bin").write_bytes(flight)
+    for name, keys in [("jump", JUMP), ("dash", DASH), ("slide", SLIDE), ("mantle", MANTLE)]:
+        frames = bytearray()
+        for i in range(keys[-1][0] + 1):
+            if name == "mantle":
+                frames.extend(mantle_root(i))
+            frames.extend(action_pose(keys, i))
+        (output / f"traversal/{name}.bin").write_bytes(frames)
     for name, data in [("bank", bank), ("character-profile", profile)]:
         (output / f"{name}.json").write_text(
             json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n"

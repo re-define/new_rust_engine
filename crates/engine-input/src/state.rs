@@ -8,7 +8,7 @@ pub(crate) struct Inbox {
     pub enabled: bool,
     layout: ButtonLayout,
     // A logical key can have more than one physical source (W and Up, for example).
-    sources: [u8; KEY_STEP as usize + 1],
+    sources: [u8; u32::BITS as usize],
     events: Vec<InputEvent>,
 }
 
@@ -17,7 +17,7 @@ impl Inbox {
         Self {
             layout,
             enabled: false,
-            sources: [0; KEY_STEP as usize + 1],
+            sources: [0; u32::BITS as usize],
             events: Vec::with_capacity(CAPACITY),
         }
     }

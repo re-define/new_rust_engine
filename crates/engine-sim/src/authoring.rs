@@ -10,9 +10,12 @@ pub use engine_assets::{
 pub use engine_audio::{AudioEvent, AudioTicket, AudioTimeline};
 pub use engine_core::{
     AssetHandle, AssetId, EntityId, EntityTags, smoothstep, smoothstep_range, time::EngineClock,
-    time::FrameInput, time::FrameTime,
+    time::FIXED_HZ, time::FrameInput, time::FrameTime,
 };
-pub use engine_mover::{MoverComponent, MoverInputCmd};
+pub use engine_mover::{
+    ActionButtons, ControlPlan, ControlStep, Launch, ModeId, MoveContext, MovementPolicy,
+    MoverComponent, MoverInputCmd, MoverSyncState, VelocityOverride,
+};
 pub use engine_physics::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, QueryWorld};
 pub use engine_procgen::{BiomeEvaluationOptions, BiomeLayerRule, HiGenConfig, HiGenTier};
 pub use engine_uaf::{

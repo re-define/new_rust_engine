@@ -44,7 +44,7 @@ impl MoverComponent {
             .then(|| (self.state.mode_time / self.sliding.duration_s).min(1.))
     }
 
-    fn can_stand(&self, q: &dyn PhysicsSceneQuery) -> bool {
+    pub(crate) fn can_stand(&self, q: &dyn PhysicsSceneQuery) -> bool {
         // The bottom hemisphere stays fixed. Sweeping the top hemisphere covers exactly
         // the space added by standing, including off-centre beams and slanted ceilings.
         let current = self.current_half_height();
@@ -96,6 +96,7 @@ impl MoverComponent {
         input: &MoverInputCmd,
         query: Option<&dyn PhysicsSceneQuery>,
         motion: Option<&dyn TraversalMotion>,
+        plan: &crate::ControlPlan,
     ) {
         if let Some(path) = self.state.traversal {
             let p = &path.probe;
@@ -116,7 +117,9 @@ impl MoverComponent {
         if self.sliding() {
             if (!self.state.grounded
                 || input.jump_pressed
-                || self.state.mode_time >= self.sliding.duration_s)
+                || plan
+                    .low
+                    .map_or(self.state.mode_time >= self.sliding.duration_s, |low| !low))
                 && query.is_none_or(|q| self.can_stand(q))
             {
                 self.events.slide_ended = true;
@@ -128,14 +131,19 @@ impl MoverComponent {
             }
             return;
         }
-        if !self.state.grounded
-            || self.state.active_mode != ModeId::WALKING
-            || !self.layered_moves.is_empty()
-        {
+        let walking = self.state.grounded && self.state.active_mode == ModeId::WALKING;
+        let air_mantle = plan.mantle && self.state.active_mode == ModeId::FALLING;
+        if !(walking || air_mantle) || !self.layered_moves.is_empty() {
+            return;
+        }
+        if walking && plan.low == Some(true) && !input.jump_pressed {
+            self.enter_mode(ModeId::SLIDING);
+            self.events.slide_started = true;
             return;
         }
         let intent = input.move_intent.with_y(0.);
-        if input.slide_pressed
+        if walking
+            && input.slide_pressed
             && !input.jump_pressed
             && let Some(dir) = intent
                 .try_normalize()
@@ -150,7 +158,8 @@ impl MoverComponent {
             self.events.slide_started = true;
             return;
         }
-        if !input.vault_pressed
+        if !plan.mantle
+            && !input.vault_pressed
             && (!input.auto_traverse || input.jump_pressed || intent.length_squared() < 0.04)
         {
             return;
@@ -158,13 +167,20 @@ impl MoverComponent {
         let (Some(q), Some(motion)) = (query, motion) else {
             return;
         };
-        let reach = if input.vault_pressed { 1.55 } else { 1.15 };
+        let reach = if plan.mantle {
+            0.47
+        } else if input.vault_pressed {
+            1.55
+        } else {
+            1.15
+        };
         let probe_dir = if intent.length_squared() >= 1e-4 {
             intent
         } else {
             self.state.orientation * Vec3::Z
         };
         if let Some(probe) = self.probe_traversal(probe_dir, q, reach)
+            && (!plan.mantle || probe.kind == TraversalKind::Mantle)
             && let Some(path) = motion.choose(&probe, &mut |p| self.admissible(p, q, motion))
         {
             let mode = match path.probe.kind {

@@ -1,4 +1,7 @@
-use crate::course;
+use crate::{
+    course,
+    movement::{RUN_SPEED, Traversal},
+};
 use anyhow::{Context, Result, ensure};
 use engine_sim::{
     AgentBehavior, AgentMotion, AgentPart, AgentUpdate, NpcAgent, SceneBuilder, SceneControls,
@@ -6,9 +9,6 @@ use engine_sim::{
 };
 use glam::{Quat, Vec3};
 use std::{path::Path, sync::Arc};
-
-/// Project-owned action slot in the actor's PlayerInput.
-pub const JUMP: u32 = 0;
 
 /// Player intent is written in PreMovement. The fixed-step controller consumes
 /// it here, so collision and pose evaluation stay on the engine's normal path.
@@ -23,8 +23,8 @@ impl AgentBehavior for Controller {
         AgentMotion {
             input: MoverInputCmd {
                 move_intent: intent,
-                look_dir: intent.normalize_or_zero(),
-                jump_pressed: input.pressed(JUMP),
+                look_dir: input.forward,
+                actions: input.actions,
                 ..Default::default()
             },
             ..Default::default()
@@ -92,11 +92,28 @@ pub fn spawn(builder: &mut SceneBuilder<'_>, root: &Path) -> Result<EntityId> {
     )?;
     let rig = *model.skeletons.first().context("runner has no skeleton")?;
     let motion = root.join("skyway/runner");
-    ensure!(
-        motion.join("traversal/jump.bin").try_exists()?,
-        "runner needs the jump track"
-    );
+    for name in ["jump", "dash", "slide", "mantle"] {
+        let path = motion.join("traversal").join(format!("{name}.bin"));
+        let file = std::fs::metadata(&path)
+            .with_context(|| format!("runner needs the {name} track at {}", path.display()))?;
+        ensure!(file.is_file(), "expected a file at {}", path.display());
+    }
     let bank = Arc::new(MotionBank::load_from_dir(&motion)?);
+    let profile = bank
+        .profile
+        .as_ref()
+        .context("runner needs a motion profile")?;
+    ensure!(
+        profile
+            .actions
+            .get("mantle")
+            .is_some_and(|a| a.motion.is_some())
+            && profile
+                .actions
+                .get("jump")
+                .is_some_and(|a| a.flight.is_some()),
+        "runner needs a mantle root track and a jump flight window"
+    );
     for family in ["idle", "walk", "run"] {
         ensure!(
             bank.sample_range_by_prefix(family).is_some(),
@@ -152,12 +169,7 @@ pub fn spawn(builder: &mut SceneBuilder<'_>, root: &Path) -> Result<EntityId> {
         }
     }
     let entity = actor.context("empty runner model")?;
-    let mut mover = MoverComponent::new(entity, feet, Quat::from_rotation_y(std::f32::consts::PI));
-    mover.capsule_radius = 0.33;
-    mover.capsule_half_height = 0.49;
-    mover.set_speeds(7.5, 7.5);
-    mover.jump_speed = 6.4;
-    mover.set_gravity(-18.);
+    let mover = movement_controller(entity, feet);
     let mut uaf = UafInstance::new(entity, bones, 0., false);
     // Scale the baked stride to the mover, including partial analogue stick input.
     uaf.wanted_play_rate = Some((0.45, 1.65));
@@ -176,4 +188,15 @@ pub fn spawn(builder: &mut SceneBuilder<'_>, root: &Path) -> Result<EntityId> {
         ["WASD / LEFT STICK", "SPACE / A", "P / START"],
     ));
     Ok(entity)
+}
+
+pub(super) fn movement_controller(entity: EntityId, feet: glam::DVec3) -> MoverComponent {
+    let mut mover = MoverComponent::new(entity, feet, Quat::from_rotation_y(std::f32::consts::PI));
+    mover.capsule_radius = 0.33;
+    mover.capsule_half_height = 0.49;
+    mover.set_speeds(RUN_SPEED, RUN_SPEED);
+    mover.jump_speed = 6.4;
+    mover.set_policy(Some(Box::<Traversal>::default()));
+    mover.set_gravity(-18.);
+    mover
 }

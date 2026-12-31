@@ -256,7 +256,7 @@ fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction()
     assert_eq!(state["jumps"], 8);
     assert!(state["landings"].as_u64().unwrap() >= 8);
     game.tick([InputEvent::Reset])?;
-    let reset = game.tick(tap(KEY_CTRL))?;
+    let reset = game.tick(tap(KEY_R))?;
     assert!(game.sim.frame_time().resets_history(), "restart history");
     assert_eq!(reset["finished"], false);
     assert_eq!(reset["checkpoint"], 0);
@@ -391,7 +391,7 @@ fn rapid_reversals_and_restart_to_a_cold_cell_keep_the_player_and_controls_live(
     }
     assert_eq!(state["start_residency"], 0, "{state}");
     assert_eq!(state["falls"], 0);
-    state = game.tick([InputEvent::Reset].into_iter().chain(tap(KEY_CTRL)))?;
+    state = game.tick([InputEvent::Reset].into_iter().chain(tap(KEY_R)))?;
     assert!(game.sim.frame_time().resets_history());
     for _ in 0..240 {
         assert_eq!(state["player"], actor);
@@ -413,5 +413,54 @@ fn rapid_reversals_and_restart_to_a_cold_cell_keep_the_player_and_controls_live(
     }
     assert!(state["meters"].as_f64().unwrap() > 1., "{state}");
     assert_eq!(state["falls"], 0);
+    Ok(())
+}
+
+#[test]
+fn project_actions_reach_the_next_fixed_step_unless_cancelled() -> Result<()> {
+    let mut game = Game::load(240)?;
+    game.ready()?;
+    let last = |game: &Game| {
+        let world = &game.sim.world;
+        let id = world.resource::<SceneControls>().unwrap().actor;
+        world
+            .component::<MoverComponent>(id)
+            .unwrap()
+            .last_step_id()
+    };
+    for cancel in [true, false] {
+        let prev = last(&game);
+        for _ in 0..6 {
+            game.tick([])?;
+            if last(&game) != prev {
+                break;
+            }
+        }
+        let step = last(&game);
+        assert_ne!(prev, step);
+        let sampled = game.tick(tap(KEY_SHIFT))?;
+        assert_eq!(last(&game), step);
+        assert_eq!(sampled["movement"]["action"], "idle");
+        if cancel {
+            game.tick([InputEvent::Reset])?;
+        }
+        let mut state = sampled;
+        for _ in 0..6 {
+            state = game.tick([])?;
+            if last(&game) != step {
+                break;
+            }
+        }
+        assert_ne!(last(&game), step);
+        let moves = &state["movement"];
+        if cancel {
+            assert_eq!(moves["action"], "idle");
+            assert_eq!(game.feet().with_y(0.), course::center(0));
+        } else {
+            assert_eq!(moves["action"], "dash");
+            assert_eq!(moves["bars"], 2.);
+            assert!(game.feet().distance(course::center(0)) > 0.2);
+        }
+    }
     Ok(())
 }

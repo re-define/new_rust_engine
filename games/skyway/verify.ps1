@@ -14,6 +14,7 @@ param(
     [switch]$NoCache,
     [ValidateRange(0,240)][int]$GpuStride = 0,
     [switch]$Validate,
+    [switch]$Traversal,
     [switch]$Capture
 )
 Set-StrictMode -Version Latest
@@ -49,6 +50,14 @@ function Invoke-Player([string]$Name, [string[]]$Options) {
     } finally {
         $process.Dispose()
     }
+}
+
+function Assert-RenderSample($rt, $i) {
+    $g = $rt.geometry
+    $l = $rt.lighting
+    Assert-Condition ($rt.overflow -eq 0 -and -not $rt.shadow_retry -and ($rt.shadow_drops -join '') -eq '0000' -and $l.rays[2] -eq 0) "GPU queue overflow at $i"
+    Assert-Condition ($g.dag_misses -eq 0 -and $g.resident -le $g.capacity -and $g.roots -le $g.root_capacity -and $g.tiles -le $g.tile_capacity) "Missing cook or over budget at $i"
+    Assert-Condition (($g.probes_failed -join '') -eq '00' -and $g.pages -gt 0) "Missing geometry feedback at $i"
 }
 
 function Test-RunnerMotion($Frames) {
@@ -143,7 +152,8 @@ if (-not $NoCache) {
 $trace = Join-Path $Report 'trace'
 $tape = Join-Path $Report 'input.json'
 [void][IO.Directory]::CreateDirectory($Report)
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'route-input.json') -Destination $tape
+$inputFile = if ($Traversal) { 'traversal-input.json' } else { 'route-input.json' }
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot $inputFile) -Destination $tape
 $before = Get-Installation
 Invoke-Player 'verify' @('--verify')
 $options = @('--profile',$Profile,'--ray-backend',$RayBackend,'--report',$trace,'--replay',$tape)
@@ -151,8 +161,12 @@ if ($NoCache) { $options += '--no-cache' } else { $options += @('--cache',$Cache
 if ($Validate) { $options += '--validate' }
 if ($GpuStride) { $options += @('--gpu-stride',[string]$GpuStride) }
 if ($Capture) {
-    $strideTicks = @(191,194,197,200,203,206,209,212,215,218,221,224)
-    $captures = @(25,49,123,160) + $strideTicks + @(260,275,286,298,308,315,331,487,514,520,700,1082,1083,1102,1529,1632,1805,1855,1885)
+    if ($Traversal) {
+        $captures = @(12,26,34,39,40,44,60,85,91,99,205,249,357,363,370,376,382,500,515,525,556,603,619,650,834,860,1059,1062,1180,1282,1409,1480)
+    } else {
+        $strideTicks = @(191,194,197,200,203,206,209,212,215,218,221,224)
+        $captures = @(25,49,123,160) + $strideTicks + @(260,275,286,298,308,315,331,487,514,520,700,1082,1083,1102,1529,1632,1805,1855,1885)
+    }
     $options += @('--capture',($captures -join ','))
 }
 $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -173,6 +187,24 @@ if ($coldCache) {
     }
 }
 Assert-Condition ($run.replay -and $run.fixed_hz -eq 60 -and $run.profile -eq $Profile) 'Unexpected presentation parameters'
+$validation = $null
+if ($Validate) {
+    $validation = Get-Content -Raw -LiteralPath "$trace/validation.json" | ConvertFrom-Json -AsHashtable
+    Assert-Condition ($validation.live -eq 0 -and $validation.faults -eq 0 -and $validation.created -eq $validation.destroyed) 'Resource validation failed'
+    Assert-Condition ($validation.submissions -eq $frames.Count -and $validation.checked_references -gt 0) 'Incomplete submission or reference coverage'
+}
+
+if ($Traversal) {
+    . (Join-Path $PSScriptRoot 'check-traversal.ps1')
+    $shots = if ($Capture) { $captures } else { @() }
+    $summary = Test-Traversal $frames $trace $run $shots $GpuStride
+    $summary.validated = $validation
+    $summary.player_sha256 = (Get-FileHash -LiteralPath $exe).Hash
+    $summary.package_sha256 = (Get-FileHash -LiteralPath "$Game/package.json").Hash
+    $summary | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath "$Report/summary.json" -Encoding utf8
+    Write-Host "$Profile/$RayBackend traversal passed. $($frames.Count) frames. $Report/summary.json"
+    return
+}
 Assert-Condition ($frames.Count -eq 1918 -and $last.exit -and $last.game.restarts -eq 1) 'Expected quit action after restart before tape timeout'
 Assert-Condition ($frames[39].game.blocked -and $frames[39].game.arm -lt 3 -and $frames[102].game.arm -gt 5) 'Camera did not retract from pillar and recover'
 Assert-Condition ($frames[78].game.arm -lt $frames[102].game.arm) 'Wheel zoom had no effect'
@@ -256,9 +288,7 @@ foreach ($row in $frames) {
     if ($null -ne $rt.present -and ($rt.present -join 'x') -eq ($run.extent -join 'x')) { $presents++ }
     $g = $rt.geometry
     $l = $rt.lighting
-    Assert-Condition ($rt.overflow -eq 0 -and -not $rt.shadow_retry -and ($rt.shadow_drops -join '') -eq '0000' -and $l.rays[2] -eq 0) "GPU queue overflow at $i"
-    Assert-Condition ($g.dag_misses -eq 0 -and $g.resident -le $g.capacity -and $g.roots -le $g.root_capacity -and $g.tiles -le $g.tile_capacity) "Missing cook or over budget at $i"
-    Assert-Condition (($g.probes_failed -join '') -eq '00' -and $g.pages -gt 0) "Missing geometry feedback at $i"
+    Assert-RenderSample $rt $i
     if ($g.switches -gt 0) { $switchFrames++ }
     $stats = @{
         device_bytes=$rt.memory_peak; staging=$rt.staging; dag=$g.dag; selected=$g.selected; triangles=$g.triangles
@@ -292,13 +322,6 @@ Assert-Condition ($streaming.loads -gt 0 -and $streaming.unloads -gt 0) 'No stre
 Assert-Condition ($peak.skipped -eq 0) 'Static representation transition dropped'
 if ($Profile -eq 'hardware') { Assert-Condition ($peak.hw_shadow_queries -gt 0) 'No hardware local light shadow queries' }
 if ($Profile -eq 'screen') { Assert-Condition ($peak.contact_queries -gt 0 -and $peak.hw_shadow_queries -eq 0) 'Missing contact fallback or unexpected hardware queries' }
-$validation = $null
-if ($Validate) {
-    $validation = Get-Content -Raw -LiteralPath "$trace/validation.json" | ConvertFrom-Json -AsHashtable
-    Assert-Condition ($validation.live -eq 0 -and $validation.faults -eq 0 -and $validation.created -eq $validation.destroyed) 'Resource validation failed'
-    Assert-Condition ($validation.submissions -eq $frames.Count -and $validation.checked_references -gt 0) 'Incomplete submission or reference coverage'
-}
-
 # Same 1,656 samples for each route. Wall time includes the previous frame's
 # presentation work. Queue timestamps can overlap, so keep them separate.
 $steady = $frames[180..1835]

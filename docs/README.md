@@ -4,7 +4,7 @@
 
 ## 先选工作流程
 
-1. **开发和发布**　从[创建游戏项目](game-projects.md)开始，查[玩法示例](modules/game-skyway.md)、[动作重建](game-projects.md#角色动作与重建)和[可执行入口](modules/player-skyway.md)。场景检查和导入使用 [Studio](modules/citadel-studio.md)。
+1. **开发和发布**　从[创建游戏项目](game-projects.md)开始，查[玩法示例](modules/game-skyway.md)、[移动规则](modules/game-skyway.md#移动与体力)、[动作重建](game-projects.md#角色动作与重建)和[可执行入口](modules/player-skyway.md)。场景检查和导入使用 [Studio](modules/citadel-studio.md)。
 2. **理解架构**　沿[单帧交接](architecture.md)追踪输入到画面，按[接口契约](contracts-and-interfaces.md)确认谁能写数据，按[数据布局](data-structures-and-abi.md)维护格式版本。
 3. **修改模块**　在下面的目录查入口，用[模块审查表](module-review.md)选回归，用[文档规范](writing-guide.md)维护本批改动。
 4. **验证和运维**　先查[游戏验收与缺口](game-validation.md)、[引擎实测](validation.md)和[架构风险](architecture-audit.md)。构建环境、检查、报告与缓存维护见[本地自动化](automation.md)。
@@ -86,5 +86,5 @@
 | [`modules/scene-afterlight.md`](modules/scene-afterlight.md) | 赛博朋克海滨都市（投影店招灯带、320 辆 `NaniteAssembly` IDM 车流 + 260 名 UAF 避障行人）与 12 秒四幕 Niagara 武术对决舞台 |
 | [`modules/scene-meadow.md`](modules/scene-meadow.md) | 18 秒夏秋冬三季流转、外包球面法线传递落叶、草丛风浪踩踏恢复与 `3.125 cm/texel` RVT + Nanite 曲面细分 3D 雪地足迹 |
 | [`modules/citadel-studio.md`](modules/citadel-studio.md) | 工作台与 11 模式 CLI 入口（交互 Studio、离线烘焙、`.wcell` 打包、基准/画质门禁、系统图导出、静帧、闪烁审计与离线录屏） |
-| [`modules/game-skyway.md`](modules/game-skyway.md) | 第三人称平台跳跃项目的关卡、角色、玩法系统、HUD 和跨区折返验收 |
+| [`modules/game-skyway.md`](modules/game-skyway.md) | 第三人称平台跳跃的关卡、体力与移动规则、UAF、HUD 和跨区折返验收 |
 | [`modules/player-skyway.md`](modules/player-skyway.md) | 将游戏逻辑静态链接到独立宿主的可执行入口 |
