@@ -1,17 +1,25 @@
 use super::*;
 
-#[test]
-fn sparse_chunks_size_the_grid_by_candidates_and_keep_cross_layer_order() {
-    let trees = BiomeLayerRule {
+fn layer(competition_radius: f32, candidates_per_chunk: usize) -> BiomeLayerRule {
+    BiomeLayerRule {
         layer_id: 1,
         min_altitude: 0.0,
-        max_altitude: 10.0,
+        max_altitude: 100.0,
         min_normal_y: 0.5,
         max_normal_y: 1.0,
         min_shore_dist: 0.0,
-        competition_radius: 1.0,
+        competition_radius,
+        scale_range: [1.0, 1.0],
+        candidates_per_chunk,
+    }
+}
+
+#[test]
+fn sparse_chunks_size_the_grid_by_candidates_and_keep_cross_layer_order() {
+    let trees = BiomeLayerRule {
+        max_altitude: 10.0,
         scale_range: [0.8, 1.2],
-        candidates_per_chunk: 4,
+        ..layer(1.0, 4)
     };
     let shrubs = BiomeLayerRule {
         layer_id: 2,
@@ -62,14 +70,9 @@ fn sparse_chunks_size_the_grid_by_candidates_and_keep_cross_layer_order() {
 fn patterns_keep_terrain_constraints_and_world_seed() {
     let rule = BiomeLayerRule {
         layer_id: 7,
-        min_altitude: 0.0,
         max_altitude: 1.0,
         min_normal_y: 0.8,
-        max_normal_y: 1.0,
-        min_shore_dist: 0.0,
-        competition_radius: 0.0,
-        scale_range: [1.0, 1.0],
-        candidates_per_chunk: 4,
+        ..layer(0.0, 4)
     };
     let scatter = |pattern: &dyn PointPattern, seed| {
         evaluate_pcg_chunk(
@@ -99,17 +102,7 @@ fn patterns_keep_terrain_constraints_and_world_seed() {
 
 #[test]
 fn halo_neighbor_sampling_eliminates_border_dead_zone_without_cross_seam_overlaps() {
-    let rule = BiomeLayerRule {
-        layer_id: 1,
-        min_altitude: 0.0,
-        max_altitude: 100.0,
-        min_normal_y: 0.5,
-        max_normal_y: 1.0,
-        min_shore_dist: 0.0,
-        competition_radius: 4.0,
-        scale_range: [1.0, 1.0],
-        candidates_per_chunk: 256,
-    };
+    let rule = layer(4.0, 256);
     let mut all = Vec::new();
     for cz in 0..2 {
         for cx in 0..2 {
@@ -149,42 +142,48 @@ fn halo_neighbor_sampling_eliminates_border_dead_zone_without_cross_seam_overlap
 
 #[test]
 fn cross_layer_hash_exclusion_and_steepness_density_work() {
-    let canopy = BiomeLayerRule {
-        layer_id: 1,
-        min_altitude: 0.0,
-        max_altitude: 100.0,
-        min_normal_y: 0.5,
-        max_normal_y: 1.0,
-        min_shore_dist: 0.0,
-        competition_radius: 8.0,
-        scale_range: [1.0, 1.0],
-        candidates_per_chunk: 64,
-    };
+    let canopy = layer(8.0, 64);
     let shrub = BiomeLayerRule {
         layer_id: 2,
         competition_radius: 2.0,
         candidates_per_chunk: 256,
         ..canopy.clone()
     };
-    let out = evaluate_pcg_chunk_ex(
-        &Scatter,
-        PcgChunk {
-            origin: [0.0, 0.0],
-            size: 128.0,
-            seed: 123,
-        },
-        &[canopy, shrub],
-        BiomeEvaluationOptions {
-            cross_layer_exclusion: true,
-            steepness_falloff: 0.25,
-        },
-        &SurfaceSamplers {
-            height: |_, _| 10.0,
-            normal: |_, _| Vec3::new(0.0, 0.85, 0.5268).normalize(),
-            shore_dist: |_, _| 50.0,
-            exclude: |_, _| false,
-        },
-    );
+    let rules = [canopy, shrub];
+    let evaluate = |normal: Vec3, steepness_falloff| {
+        evaluate_pcg_chunk_ex(
+            &Scatter,
+            PcgChunk {
+                origin: [0.0, 0.0],
+                size: 128.0,
+                seed: 123,
+            },
+            &rules,
+            BiomeEvaluationOptions {
+                cross_layer_exclusion: true,
+                steepness_falloff,
+            },
+            &SurfaceSamplers {
+                height: |_, _| 10.0,
+                normal: |_, _| normal,
+                shore_dist: |_, _| 50.0,
+                exclude: |_, _| false,
+            },
+        )
+    };
+    // On the same slope, enabling the falloff must thin the canopy before shrubs compete.
+    let slope = Vec3::new(0.0, 0.6, 0.8);
+    let canopy_count = |width| {
+        evaluate(slope, width)
+            .iter()
+            .filter(|p| p.layer_id == 1)
+            .count()
+    };
+    let full = canopy_count(0.0);
+    let thinned = canopy_count(0.25);
+    assert!(0 < thinned && thinned < full, "canopy: {thinned} of {full}");
+
+    let out = evaluate(Vec3::new(0.0, 0.85, 0.5268).normalize(), 0.25);
     let trees: Vec<_> = out.iter().filter(|p| p.layer_id == 1).collect();
     let shrubs: Vec<_> = out.iter().filter(|p| p.layer_id == 2).collect();
     assert!(!trees.is_empty() && !shrubs.is_empty());
@@ -203,15 +202,8 @@ fn cross_layer_hash_exclusion_and_steepness_density_work() {
 #[test]
 fn cross_layer_exclusion_respects_later_radius_even_if_first_is_zero() {
     let first = BiomeLayerRule {
-        layer_id: 1,
-        min_altitude: 0.0,
         max_altitude: 10.0,
-        min_normal_y: 0.5,
-        max_normal_y: 1.0,
-        min_shore_dist: 0.0,
-        competition_radius: 0.0,
-        scale_range: [1.0, 1.0],
-        candidates_per_chunk: 4,
+        ..layer(0.0, 4)
     };
     let second = BiomeLayerRule {
         layer_id: 2,

@@ -516,49 +516,40 @@ fn ranged_indirect_dispatch_tracks_three_words_without_unrelated_bytes() {
 }
 
 #[test]
-fn reject_wrapping_indirect_argument_range_before_submission() {
-    let mut graph = GpuSystemGraph::new();
-    let args = graph.track_buffer(BufferHandle::from_raw(1));
-    graph.add_image_system(
-        "WrappedArgs",
-        vec![],
-        DispatchSize::Indirect {
-            args_buffer: args,
-            args_offset: u64::MAX - 3,
+fn reject_invalid_indirect_argument_offsets_before_submission() {
+    for (name, args_offset, expected) in [
+        (
+            "WrappedArgs",
+            u64::MAX - 3,
+            "indirect argument range overflows",
+        ),
+        ("BadArgs", 3, "indirect offset is not word aligned"),
+    ] {
+        for (imported, ray) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut graph = GpuSystemGraph::new();
+            let args_buffer = if imported {
+                graph.import_graphics_compute(BufferHandle::from_raw(11), true)
+            } else {
+                graph.track_buffer(BufferHandle::from_raw(1))
+            };
+            let size = DispatchSize::Indirect {
+                args_buffer,
+                args_offset,
+            };
+            graph.add_image_system(
+                name,
+                vec![],
+                size.command(PipelineHandle::null(), &(), ray),
+                true,
+            );
+            let Err(err) = graph.compile(0, vec![]) else {
+                panic!("{name} imported={imported} ray={ray} accepted byte offset {args_offset}");
+            };
+            assert!(
+                err.to_string().contains(&format!("{name} {expected}")),
+                "{name} imported={imported} ray={ray} offset={args_offset}: {err:#}"
+            );
         }
-        .command(PipelineHandle::null(), &(), false),
-        true,
-    );
-    let err = graph
-        .compile(0, vec![])
-        .err()
-        .expect("wrapped argument address accepted");
-    assert!(
-        err.to_string()
-            .contains("WrappedArgs indirect argument range overflows")
-    );
-}
-
-#[test]
-fn reject_misaligned_dispatch_offset_before_submission() {
-    for ray in [false, true] {
-        let mut graph = GpuSystemGraph::new();
-        let args = graph.import_graphics_compute(BufferHandle::from_raw(11), true);
-        let size = DispatchSize::Indirect {
-            args_buffer: args,
-            args_offset: 3,
-        };
-        graph.add_image_system(
-            "BadArgs",
-            vec![],
-            size.command(PipelineHandle::null(), &(), ray),
-            true,
-        );
-        let err = graph.compile(0, vec![]).err().unwrap();
-        assert!(
-            err.to_string()
-                .contains("BadArgs indirect offset is not word aligned")
-        );
     }
 }
 
