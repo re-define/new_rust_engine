@@ -38,6 +38,22 @@ pub struct ReconstructionRequest {
     pub quality: ReconstructionQuality,
 }
 
+impl ReconstructionRequest {
+    /// Providers can reject an invalid negotiated extent before allocating
+    /// their native feature. The host rechecks it before publishing a session.
+    pub fn validate_input_size(self, input: [u32; 2], output: [u32; 2]) -> Result<()> {
+        ensure!(
+            input.iter().zip(output).all(|(&n, m)| n >= 16 && n <= m),
+            "invalid reconstruction size {input:?} -> {output:?}"
+        );
+        ensure!(
+            self.quality != ReconstructionQuality::Native || input == output,
+            "native resolve must preserve extent"
+        );
+        Ok(())
+    }
+}
+
 /// All colors are linear. Guides are front-surface signals at the input
 /// resolution, never post-tonemap display colors.
 #[derive(Clone, Copy)]
@@ -115,14 +131,7 @@ impl Reconstruction {
         output: [u32; 2],
     ) -> Result<Self> {
         let input = provider.initialize(device, output)?;
-        ensure!(
-            input.iter().zip(output).all(|(&n, m)| n >= 16 && n <= m),
-            "invalid reconstruction size {input:?} -> {output:?}"
-        );
-        ensure!(
-            request.quality != ReconstructionQuality::Native || input == output,
-            "native resolve must preserve extent"
-        );
+        request.validate_input_size(input, output)?;
         let active = Some(Arc::new(Active {
             provider,
             completed: AtomicU64::new(0),
@@ -283,4 +292,35 @@ pub fn jitter(frame: u64, [w, h]: [u32; 2], phases: u32) -> [f32; 2] {
         (halton(sample, 2) - 0.5) * 2. / w.max(1) as f32,
         (halton(sample, 3) - 0.5) * 2. / h.max(1) as f32,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_dimensions_obey_each_axis_and_native_quality() -> Result<()> {
+        let output = [1920, 1080];
+        for mode in [
+            ReconstructionMode::SuperResolution,
+            ReconstructionMode::RayReconstruction,
+        ] {
+            let native = ReconstructionRequest {
+                mode,
+                quality: ReconstructionQuality::Native,
+            };
+            native.validate_input_size(output, output)?;
+            assert!(native.validate_input_size([1920, 540], output).is_err());
+            let scaled = ReconstructionRequest {
+                quality: ReconstructionQuality::Balanced,
+                ..native
+            };
+            scaled.validate_input_size([16, 16], output)?;
+            scaled.validate_input_size([1280, 720], output)?;
+            for bad in [[15, 540], [960, 15], [1921, 1080], [960, 1081]] {
+                assert!(scaled.validate_input_size(bad, output).is_err(), "{bad:?}");
+            }
+        }
+        Ok(())
+    }
 }

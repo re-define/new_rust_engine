@@ -23,7 +23,7 @@
 3. **逻辑产物、黑板槽位与开放需求协商（`src/products.rs`、`src/products/buf.rs`、`src/products/demands.rs`）**　提供 80+ 强类型 `prod::*` 产物令牌、元素类型绑定的 `BufferKey<T>`（`buf::*`）、强类型黑板契约 `BlackboardSlot`（内置 `GtaoSlot`、`BloomSlot`、`TaaHistorySlot`、`ReflectionScratchSlot` 等）与栈内联 16 槽的开放式 `DemandSet` / `RenderDemand`（`demand::*`）。
 4. **不可变列式快照与扩展包（`src/snapshot.rs`、`src/extractor.rs`）**　提供 `RenderSnapshot`、`RenderScene`、`RenderColumns`（含 64 B `RenderTransform` = `DVec3 + Mat3`）、`SnapshotBuffers`、`GpuLightHistory`、`FrameColumn<T>` / `SkinSlices` 与 `RenderPageStats`；配套 `SnapshotExtensions`（`TypeId -> Arc<dyn Any + Send + Sync>`）及 `DynamicPointLight` / `DynamicLightPacket`，承载 `WorldExtractor` 产出的每帧只读子系统包（VFX、动态光、RVT、HUD 与插件扩展）。
 5. **CPU 分页策略与虚拟纹理契约（`src/paging.rs`、`src/vt.rs`、`src/rvt/`）**　提供 `PageBudgets`、`PageLru`、`QualityScale`、`TableRanges`、`FEEDBACK_*`，SVT 64 B 描述符与 8 步时间淡入页表编码，以及 Runtime Virtual Texture CPU 状态机（`RvtWorld`、`RuntimeVirtualTexture` 与 `GpuRvtStamp` / `GpuRvtVolume` / `GpuRvtVolumeTable`）。
-6. **后端无关重建接口（`src/reconstruction.rs`）**　定义 `ReconstructionProvider`、`Reconstruction`、`ReconstructionFrame`、`RayGuides` 与 Halton `jitter`，供外部超分/光追重建插件（如 `render-ngx`）经 `NativeDeviceHandle` 接入。
+6. **后端无关重建接口（`src/reconstruction.rs`）**　定义 `ReconstructionProvider`、`Reconstruction`、`ReconstructionFrame`、`RayGuides` 与 Halton `jitter`，供外部超分/光追重建插件（如 `render-ngx`）经 `NativeDeviceHandle` 接入。`ReconstructionRequest::validate_input_size` 同时供后端创建特性前和公共初始化时使用。每个输入维度至少 16 像素且不超过对应输出维度，原生质量要求尺寸一致。
 
 ### 帧快照、页反馈与 RVT 契约
 

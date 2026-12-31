@@ -2,6 +2,8 @@
 
 #[cfg(has_ngx)]
 mod native;
+#[cfg(any(has_ngx, all(test, windows)))]
+mod paths;
 
 use engine_render_api::reconstruction::{ReconstructionProvider, ReconstructionRequest};
 

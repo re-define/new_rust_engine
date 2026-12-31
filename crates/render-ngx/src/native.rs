@@ -1,3 +1,4 @@
+use crate::paths::{runtime_dir, wide};
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk::{self, Handle};
 use engine_render_api::{
@@ -12,8 +13,7 @@ use engine_rhi_vulkan::{
 };
 use std::{
     ffi::{CString, c_void},
-    os::windows::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     ptr::{self, NonNull},
     sync::{Arc, Mutex},
 };
@@ -79,60 +79,14 @@ unsafe extern "C" {
     fn nre_ngx_record(session: *mut c_void, cmd: vk::CommandBuffer, input: *mut Frame) -> u32;
 }
 
-/// NGX expects conventional drive or UNC syntax. Canonicalized Windows paths
-/// can have a verbatim prefix. Preserve all original UTF-16 code units.
-fn wide(path: &Path) -> Vec<u16> {
-    use std::path::{Component, Prefix};
-    let mut units: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    if let Some(Component::Prefix(prefix)) = path.components().next() {
-        match prefix.kind() {
-            Prefix::VerbatimDisk(_) => {
-                units.drain(..4);
-            }
-            Prefix::VerbatimUNC(_, _) => {
-                units.drain(2..8);
-            }
-            _ => {}
-        }
-    }
-    units
-}
-
 fn check(result: u32, op: &str) -> Result<()> {
     ensure!(result == 1, "NGX {op} failed (0x{result:08x})");
     Ok(())
 }
 
-fn runtime_dir(binary: &str) -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("NGX_RUNTIME_DIR") {
-        let p = PathBuf::from(path);
-        ensure!(p.is_absolute(), "NGX_RUNTIME_DIR must be absolute");
-        return Ok(p);
-    }
-    let exe = std::env::current_exe()?;
-    let dir = exe.parent().context("executable directory")?;
-    if dir.join(binary).is_file() {
-        return Ok(dir.to_owned());
-    }
-    // Resolve developer builds relative to the executable. A packaged
-    // application must not embed a path to the builder's source checkout.
-    let sdk = std::env::var_os("NGX_SDK_ROOT")
-        .map(PathBuf::from)
-        .or_else(|| {
-            dir.ancestors()
-                .find(|p| p.ends_with("target"))
-                .map(|p| p.join("ngx-sdk"))
-        })
-        .context(
-            "NGX runtime not found. Set NGX_RUNTIME_DIR or install the DLL beside the executable",
-        )?;
-    sdk.join("lib/Windows_x86_64/rel")
-        .canonicalize()
-        .context("NGX runtime not found. Set NGX_RUNTIME_DIR or install the SDK")
-}
-
 struct Session {
     raw: NonNull<c_void>,
+    request: ReconstructionRequest,
     // Driver discovery and initialization may retain both wide-string addresses.
     _data: Vec<u16>,
     _bin: Vec<u16>,
@@ -162,17 +116,17 @@ impl Session {
         } else {
             "nvngx_dlss.dll"
         };
-        let dir = runtime_dir(binary)?;
-        ensure!(
-            dir.join(binary).is_file(),
-            "{binary} missing in {}",
-            dir.display()
-        );
+        let dir = runtime_dir(
+            binary,
+            std::env::var_os("NGX_RUNTIME_DIR").map(PathBuf::from),
+            std::env::var_os("NGX_SDK_ROOT").map(PathBuf::from),
+        )?;
         let data = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join("NewRustEngine/NGX");
-        std::fs::create_dir_all(&data)?;
+        std::fs::create_dir_all(&data)
+            .with_context(|| format!("creating NGX data directory {}", data.display()))?;
         let (_data, _bin) = (wide(&data), wide(&dir));
         use ReconstructionQuality::*;
         let quality = match request.quality {
@@ -189,6 +143,7 @@ impl Session {
         .context("allocating NGX session")?;
         Ok(Self {
             raw,
+            request,
             _data,
             _bin,
             device: None,
@@ -249,10 +204,15 @@ impl Session {
             unsafe { nre_ngx_size(self.raw.as_ptr(), output[0], output[1], size.as_mut_ptr()) },
             "optimal resolution",
         )?;
-        ensure!(
-            size.iter().zip(output).all(|(&v, max)| v > 0 && v <= max),
-            "invalid NGX input size {size:?} for {output:?}"
-        );
+        // Reject an invalid negotiation before recording any feature creation.
+        self.request
+            .validate_input_size(size, output)
+            .with_context(|| {
+                format!(
+                    "NGX {:?} optimal resolution {size:?} -> {output:?}",
+                    self.request
+                )
+            })?;
         let mut rc = 0;
         vulkan_interop::immediate_submit_raw(&device, |cmd| {
             // SAFETY: Called once on an active primary graphics command buffer.
@@ -286,12 +246,16 @@ impl Provider {
             name,
         }))
     }
+
+    fn startup_session(&mut self) -> Result<&mut Session> {
+        self.session
+            .get_mut()
+            .map_err(|_| anyhow::anyhow!("NGX session lock poisoned"))
+    }
 }
 impl ExtensionRequest for Provider {
     fn instance_extensions(&mut self) -> Result<Vec<CString>> {
-        self.session
-            .get_mut()
-            .unwrap()
+        self.startup_session()?
             .extensions(vk::Instance::null(), vk::PhysicalDevice::null())
     }
     fn device_extensions(&mut self, probe: NativeDeviceProbe) -> Result<Vec<CString>> {
@@ -299,7 +263,7 @@ impl ExtensionRequest for Provider {
             instance_raw,
             physical_device_raw,
         } = probe;
-        self.session.get_mut().unwrap().extensions(
+        self.startup_session()?.extensions(
             vk::Instance::from_raw(instance_raw),
             vk::PhysicalDevice::from_raw(physical_device_raw),
         )
@@ -328,7 +292,7 @@ impl ReconstructionProvider for Provider {
         let vk_dev = device
             .downcast_arc::<VulkanDevice>()
             .context("NGX requires a VulkanDevice")?;
-        self.session.get_mut().unwrap().initialize(vk_dev, output)
+        self.startup_session()?.initialize(vk_dev, output)
     }
     unsafe fn record(&self, cmd: CommandBufferHandle, f: &ReconstructionFrame) -> Result<()> {
         let mut frame = Frame {
@@ -361,29 +325,5 @@ impl ReconstructionProvider for Provider {
             unsafe { nre_ngx_record(session.raw.as_ptr(), cmd, &mut frame) },
             "evaluate feature",
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-
-    #[test]
-    fn ngx_paths_keep_network_roots_and_non_unicode_names() {
-        for (source, expected) in [
-            (r"\\?\C:\sdk\rel", r"C:\sdk\rel"),
-            (r"\\?\UNC\server\share\rel", r"\\server\share\rel"),
-            (r"\\server\share\rel", r"\\server\share\rel"),
-        ] {
-            let mut path = OsString::from(source);
-            path.push(OsString::from_wide(&[0xd800]));
-            let actual = wide(Path::new(&path));
-            assert!(
-                actual
-                    .into_iter()
-                    .eq(expected.encode_utf16().chain([0xd800, 0]))
-            );
-        }
     }
 }
