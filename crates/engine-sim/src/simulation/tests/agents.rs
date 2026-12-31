@@ -100,6 +100,18 @@ fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Resul
     sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
     assert!(!w.is_resource_changed::<AgentRoster>(since));
     assert_eq!(sets.lod_buckets.stats().total_entities, 1);
+    // A project can teleport a dormant actor without moving the viewer.
+    // Only that actor and the already awake one need a fresh activity check.
+    let far = w.component::<MoverComponent>(other).unwrap().state.position;
+    for pos in [DVec3::ZERO, far] {
+        w.component_mut::<MoverComponent>(other)
+            .unwrap()
+            .teleport(pos);
+        w.set_world_transform(other, pos, Quat::IDENTITY, None);
+        sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
+        assert_eq!(sets.counts.checked, 2);
+        assert_eq!(sets.work.contains(&2047), pos == DVec3::ZERO);
+    }
     w.set_simulation_origins(&[w.component::<MoverComponent>(other).unwrap().state.position])?;
     sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
     assert_eq!(sets.work, [0, 2047]);
@@ -132,6 +144,40 @@ fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Resul
     assert_eq!(sets.work, [2046]);
     assert!(sets.lod_buckets.state(id).is_none());
     assert_eq!(w.component::<AgentActivity>(other).unwrap().slot, 2046);
+    Ok(())
+}
+
+#[test]
+fn lone_background_tick_time_belongs_to_the_actor_generation() -> anyhow::Result<()> {
+    let mut world = World::new(Default::default(), 1)?;
+    let mut sets = AgentSets::default();
+    let origin = DVec3::X * 35.;
+    let mut install = |world: &mut World| -> anyhow::Result<_> {
+        let id = world.spawn(Default::default())?;
+        assert!(bind_agent(
+            world,
+            NpcAgent {
+                entity: id,
+                mover: MoverComponent::new(id, DVec3::ZERO, Quat::IDENTITY),
+                uaf: UafInstance::new(id, 1, 0., false),
+                mesh_root_rot: Quat::IDENTITY,
+                behavior: Box::new(Idle),
+                warp_targets: vec![],
+            },
+        ));
+        sets.refresh(world, origin, &split_activation());
+        assert_eq!(sets.counts.background, 1);
+        sets.tick_background(world, 0.125, 0.125);
+        assert_eq!(sets.counts.background_ticks, 0);
+        Ok(id)
+    };
+    let first = install(&mut world)?;
+    world.despawn(first);
+    let next = install(&mut world)?;
+    assert_eq!(first.index, next.index);
+    assert_ne!(first, next);
+    sets.tick_background(&mut world, 0.25, 0.125);
+    assert_eq!(sets.counts.background_ticks, 1);
     Ok(())
 }
 

@@ -326,7 +326,7 @@ impl SimRuntime {
 
     /// Install a runtime `engine-procgen` `HiGen` procedural scatter layer mounting into `FastGeoPage`s.
     pub fn install_higen(&mut self, runtime: HiGenRuntime) {
-        self.higen = Some(runtime);
+        runtime.install(&mut self.world, &mut self.higen);
     }
 
     pub fn higen_stats(&self) -> HiGenRuntimeStats {

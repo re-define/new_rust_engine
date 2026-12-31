@@ -29,13 +29,15 @@
 #### 角色名册、四域迟滞激活与刚体绑定
 
 - **`AgentRoster`**　`ids()` 提供按注册顺序排列的共享 `Arc<Vec<EntityId>>` 快照。登记时写时复制，重建时按代次与旧槽位保留幸存者并追加稳定排序的新实体，成员未变时维持原资源变更时间戳。
-- **`AgentSets`（4 域迟滞激活 + 250 桶后台调度）**　对 Physics、Animation、Mover、AI 维护独立进/出距离迟滞阈值防止边界抖动；通过活动队列、事件游标与休眠空间索引筛选候选，LOD 输入按槽序合并全速与后台队列，休眠角色跳过采样。暂停时保留上帧错峰标志；单个后台角色按 `0.25 s` 累计间隔更新，多角色按 250 桶错峰调度。`AgentCounts.active` 从唤醒队列扣除降频姿态，`reduced`、`background` 与 `dormant` 分列统计。灯光提取按 `query_activated` 筛选页，单次实体定位共享位置、旋转与标签。
+- **[四域激活](../../crates/engine-sim/src/simulation/agents.rs)**　`AgentSets` 为 Physics、Animation、Mover、AI 分别维护进入与退出距离。活动队列、事件游标与休眠空间索引共同决定候选。存在休眠角色时再检查 `MoverComponent` 的变更行，只将位置改变的休眠角色补入候选，静止视点也能响应外部传送和检查点恢复。
+- **后台调度**　LOD 输入按槽序合并全速与后台队列，休眠角色跳过采样。暂停保留错峰标志。唯一后台角色每累计 `0.25 s` 更新一次，计时随世界、实体代次和后台成员变化而重置。多人按 250 桶错峰调度。`AgentCounts.active` 从唤醒队列扣除降频姿态，`reduced`、`background` 与 `dormant` 分列统计。
 - **FastGeo 物理绑定**　`FastGeoBindings` 按最终挂载状态生成查询和解算共用的更新包。每次绑定使用单调递增的句柄段，替换时整体退役。碰撞代理未到齐的区块会阻止移动查询，相关资产到达或热更后重建，卸载立即取消等待。只在消息断档和切换世界时全量核对。
 - **[物理激活](../../crates/engine-sim/src/simulation/bodies/activity.rs)**　`BodyBindings::refresh_activity` 消费驻留事件与代理增量，在预加载时撤销跟踪，重入时按实体代次去重。漏读事件后从激活页重建候选。激活距离由 `SpatialSample`、碰撞半径和大型静态地面的 `PhysicsShape::xz_bounding_radius` 确定。直接生成的实体可能已启用物理域但仅带 `PHYSICS_CAPABLE`，批末同时核对域位与 `PHYSICS_ACTIVE`，保留 Mover 所需的静态支撑。
 - **平台位置与碰撞**　`BodyBindings::sync_kinematic_poses` 在角色扫掠前提交静态和运动学物体的最终姿态。若 `KinematicPoseEvent` 超过消息保留期，按已绑定实体恢复查询与解算的共同目标，跳过动态刚体、角色胶囊和骨骼。表面冲量随当前物理绑定退役。
 
 #### `SceneHost` 装配、区块烘焙与资产盘点
 
+- **[灯光提取](../../crates/engine-sim/src/extract/lights.rs)**　`query_activated` 筛选驻留页。每个灯光通过一次空间查询读取位置、旋转与标签，展示姿态存在时再覆盖位置与旋转。
 - **构建闭包与宿主分工**　构建函数签名为 `fn(&mut SceneBuilder<'_>, &Path, usize) -> Result<S>`（构建器、资产根目录、NPC 数量）。`ScenePackage::build_cpu` 使用 `CpuSceneContext`，不启动物理或渲染线程，也不执行提取器；`SimRuntime` 支持无头仿真与帧提取；`engine_runtime::load_scene` 使用 `EngineRuntime`。
 - **区块发布与烘焙**　`SceneBuilder::needs_source_cells` 指示是否需生成原始区块。`publish_cells` 按 `(z, x, y)` 合并多次提交（同坐标保留末次，显式 `chunks` 文件优先于程序化来源），存在 `render_blocks` 时直接安装静态目录。`ScenePackage::cook_cells` 将 `ChunkBlueprint::write_binary` 返回的目录信息存入 `chunks[].info`（使跨区块几何在冷加载前参与范围查询），并在所有区块写完后再写出 `scene.json`。
 - **资产引用与只读导入**　`ScenePackage::link_asset` 仅在解析成功后发布引用（重复路径复用 ID，重名文件独立分配 ID）。`unlink_asset` 拒绝解除仍被实例引用的资产以保护 `placements`。导入与预览不生成场景实例。普通文件经 `persist_noclobber` 发布，外部 glTF 在独立暂存目录解析并复制相对依赖，非法路径、越界符号链接或无效 JSON 会中止导入并清理暂存目录。
@@ -53,7 +55,7 @@ $$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}
 
 #### `HiGenRuntime`、流送视角预测与视口输入 / HUD
 
-- **`HiGenRuntime`**　每帧由 `WorldStreaming` 驱动，将 `engine-procgen::HiGenScheduler` 产出的程序化微散布直接装入 `FastGeoPage` 挂载至 `World`，零 ECS 实体开销。
+- **[程序化散布](../../crates/engine-sim/src/higen.rs)**　`WorldStreaming` 将 `HiGenScheduler` 生成的视觉实例与碰撞代理一起挂为 `FastGeoPage`。世界持有页面，生成器按 `HiGenCellKey` 记录弱引用。离开清理半径或通过 `install_higen` 更换生成器时，仅卸下仍对应原发布对象的页。同键替换的新页保留，提前卸载的页可立即释放。离线装配与实时仿真使用同一交接逻辑。
 - **流送视角预测（`SimRuntime::stream_world`）**　在后期变换前采样相机，`StreamSources.authority` 取仿真原点，`view` 取相机位置。连续帧按位置差乘 $\text{lookahead\_s} / \max(\text{view\_dt}, 0.001)$ 计算预测偏移，并按 `prediction_limit_m` 或区块边长限幅。历史重置、视图时间不前进或单帧跨越 $\ge 1$ 个区块边长时关闭预测。同步与异步路径共享来源与视锥（`stream_sync_view` / `stream_frame_view`），随后推进静态归档与 HiGen。
 - **视口输入**　经 `engine_sim::{InputEvent, input_keys}` 复用 [engine-input](engine-input.md) 纯数据契约。`CameraController::route_input` 在跟随模式且存在 `SceneControls` 时将操作交由场景，否则交由相机。`ToggleTour` 与 `Reset` 同时清空两边输入。合并键盘与摇杆时仅限幅最大长度以保留微调量，鼠标位移单次积分。`SceneControls::sample` 仅向被控实体输出 `PlayerInput`，暂停帧保留按下边缘直至继续，每帧清空拖动与滚轮增量。
 - **独立游戏动作**　[GameInput](../../crates/engine-sim/src/game.rs) 每批更新一次，`reset` 只表示本批发生过复位。先清除上批传给 Mover 的边缘，再处理复位后的新事件。项目在 `PreMovement` 把动作名映射到 `PlayerInput.actions` 的独立槽位，`AgentBehavior` 原样送入 `MoverInputCmd.actions`。暂停是否丢弃待处理手势由项目决定，见[Skyway](game-skyway.md#移动与体力)。
@@ -101,6 +103,7 @@ $$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}
 核对暂停、单步、掉帧补步和镜头切换时的步号、消息与提取顺序。资源缺失先区分尚未发布、已降为 Loaded 和已卸载，再查仿真域是否激活。
 
 - [物理回归](../../crates/engine-sim/src/simulation/tests/bodies.rs)用射线核对事件断档后的平台位置，并通过 `PhysicsInputBuffer`、`QueryWorld` 和 Mover 核对弹跳、支撑保持与重新绑定。测试直接在物理输入包中指定表面冲量。
+- [休眠回归](../../crates/engine-sim/src/simulation/tests/agents.rs)在 2,048 个角色中只传送一个休眠角色，核对检查数与工作队列，并验证槽位复用后的后台计时。[散布回归](../../crates/engine-sim/src/higen.rs)核对更换生成器后查询碰撞体的数量、旧页释放及同键新页是否保留。
 - [姿态回归](../../crates/engine-sim/src/sim_runtime/animation/publication/tests.rs)交替归还两块缓冲，检查休眠角色的矩阵和恢复次数。[调度回归](../../crates/engine-sim/src/graph/tests.rs)核对注册失败后的同名重试及不连续节点的内联、并行提交顺序。
 
 ### 关联文档

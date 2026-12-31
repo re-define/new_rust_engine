@@ -117,7 +117,7 @@ impl SceneHost for CpuSceneContext {
         self.bodies.register(&mut self.world, body);
     }
     fn install_higen(&mut self, runtime: crate::HiGenRuntime) {
-        self.higen = Some(runtime);
+        runtime.install(&mut self.world, &mut self.higen);
     }
     fn world_graph(&mut self) -> &mut crate::WorldSystemGraph {
         &mut self.world_graph

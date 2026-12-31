@@ -7,10 +7,13 @@
 
 use engine_core::{AssetId, EntityTags};
 pub use engine_procgen::TerrainSurface as HiGenSurface;
-use engine_procgen::{HiGenConfig, HiGenDelta, HiGenScheduler, HiGenStats};
+use engine_procgen::{HiGenCellKey, HiGenConfig, HiGenDelta, HiGenScheduler, HiGenStats};
 use engine_world::{FastGeoCollider, FastGeoInstance, FastGeoPage, FastGeoShape, World};
-use glam::{DVec3, IVec3, Quat, Vec3};
-use std::{collections::HashMap, sync::Arc};
+use glam::{DVec3, Quat, Vec3};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
 
 /// Asset and collision descriptor bound to a `BiomeLayerRule::layer_id`.
 #[derive(Clone, Debug)]
@@ -60,7 +63,7 @@ pub struct HiGenRuntime {
     scheduler: HiGenScheduler,
     surface: Arc<dyn HiGenSurface>,
     catalog: HashMap<u32, HiGenAssetSpec>,
-    page_coords: HashMap<u32, IVec3>,
+    publications: HashMap<HiGenCellKey, Weak<FastGeoPage>>,
     stats: HiGenRuntimeStats,
 }
 
@@ -74,7 +77,7 @@ impl HiGenRuntime {
             scheduler: HiGenScheduler::new(config),
             surface,
             catalog,
-            page_coords: HashMap::new(),
+            publications: HashMap::new(),
             stats: HiGenRuntimeStats {
                 enabled: true,
                 ..Default::default()
@@ -84,6 +87,26 @@ impl HiGenRuntime {
 
     pub fn stats(&self) -> HiGenRuntimeStats {
         self.stats
+    }
+
+    pub(crate) fn install(self, world: &mut World, slot: &mut Option<Self>) {
+        if let Some(old) = slot.replace(self) {
+            for page in old.publications.into_values() {
+                Self::retire(world, page);
+            }
+        }
+    }
+
+    // The same key may already name a newer publication. A weak identity
+    // neither pins an externally retired page nor accepts its replacement.
+    fn retire(world: &mut World, published: Weak<FastGeoPage>) {
+        if let Some(page) = published.upgrade()
+            && world
+                .fast_geo_page(page.coord, page.page_tag)
+                .is_some_and(|current| Arc::ptr_eq(current, &page))
+        {
+            world.unmount_fast_geo_page(page.coord, page.page_tag);
+        }
     }
 
     pub fn tick(&mut self, world: &mut World, camera_pos: DVec3, camera_forward: Vec3) {
@@ -104,9 +127,9 @@ impl HiGenRuntime {
 
         for delta in deltas {
             match delta {
-                HiGenDelta::Cleaned { page_tag, .. } => {
-                    if let Some(coord) = self.page_coords.remove(&page_tag) {
-                        world.unmount_fast_geo_page(coord, page_tag);
+                HiGenDelta::Cleaned { key, .. } => {
+                    if let Some(page) = self.publications.remove(&key) {
+                        Self::retire(world, page);
                     }
                 }
                 HiGenDelta::Generated(batch) => {
@@ -163,8 +186,9 @@ impl HiGenRuntime {
                             world.config().chunk_size_m,
                             engine_world::FastGeoTransformMode::Auto,
                         );
-                        self.page_coords.insert(batch.page_tag, coord);
-                        world.mount_fast_geo_page(Arc::new(page));
+                        let page = Arc::new(page);
+                        self.publications.insert(batch.key, Arc::downgrade(&page));
+                        world.mount_fast_geo_page(page);
                     }
                 }
             }
@@ -200,9 +224,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn higen_runtime_mounts_and_cleans_fast_geo_pages_and_colliders() -> anyhow::Result<()> {
-        let mut world = World::new(Default::default(), 2)?;
+    fn scatter_layer() -> HiGenRuntime {
         let cfg = HiGenConfig {
             world_seed: 7,
             tiers: vec![HiGenTier {
@@ -236,7 +258,13 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut higen = HiGenRuntime::new(cfg, Arc::new(FlatSurface), catalog);
+        HiGenRuntime::new(cfg, Arc::new(FlatSurface), catalog)
+    }
+
+    #[test]
+    fn higen_runtime_mounts_and_cleans_fast_geo_pages_and_colliders() -> anyhow::Result<()> {
+        let mut world = World::new(Default::default(), 2)?;
+        let mut higen = scatter_layer();
         higen.tick(&mut world, DVec3::ZERO, Vec3::NEG_Z);
         assert!(world.fast_geo_page_count() > 0);
         assert!(world.fast_geo_instance_count() > 0);
@@ -246,9 +274,64 @@ mod tests {
         );
         assert!(higen.stats().total_placements_generated > 0);
 
-        // Move far away so hysteresis cleanup unmounts all initial pages.
+        // Replace one publication under its old key. A delayed cleanup
+        // belongs to the original allocation, even if it is still in flight.
+        let original = world.fast_geo_pages().next().unwrap().clone();
+        let replacement = Arc::new((*original).clone());
+        world.mount_fast_geo_page(replacement.clone());
         higen.tick(&mut world, DVec3::new(1000.0, 0.0, 1000.0), Vec3::NEG_Z);
         assert!(higen.stats().total_cleaned_cells > 0);
+        assert!(
+            world
+                .fast_geo_page(original.coord, original.page_tag)
+                .is_some_and(|p| Arc::ptr_eq(p, &replacement))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_higen_retires_the_old_layers_geometry_and_collision() -> anyhow::Result<()> {
+        let mut sim = crate::SimRuntime::new(crate::SimConfig {
+            worker_threads: 1,
+            world_arena_mib: 2,
+            ..Default::default()
+        })?;
+        let mut higen = scatter_layer();
+        higen.tick(&mut sim.world, DVec3::ZERO, Vec3::NEG_Z);
+        sim.install_higen(higen);
+        let mut bindings = crate::BodyBindings::default();
+        let mut queries = engine_physics::QueryWorld::default();
+        let mut sync = |sim: &mut crate::SimRuntime| {
+            let mut input = engine_physics::PhysicsInputBuffer::default();
+            bindings.sync(&mut sim.world, &sim.assets, &Default::default(), &mut input);
+            queries.sync_inputs(&input, 0);
+            queries.len()
+        };
+        let resident = sync(&mut sim);
+        assert_eq!(resident, sim.world.fast_geo_instance_count());
+        assert!(resident > 0);
+        sim.install_higen(scatter_layer());
+        assert_eq!(sync(&mut sim), 0);
+        assert_eq!(sim.world.fast_geo_page_count(), 0);
+        assert_eq!(sim.world.fast_geo_instance_count(), 0);
+
+        // An external unload must release the allocation immediately.
+        // Reinstalling the generator cannot then remove a newer page.
+        let mut next = scatter_layer();
+        next.tick(&mut sim.world, DVec3::ZERO, Vec3::NEG_Z);
+        sim.install_higen(next);
+        let page = sim.world.fast_geo_pages().next().unwrap();
+        let expired = Arc::downgrade(page);
+        let manual = Arc::new((**page).clone());
+        assert!(
+            sim.world
+                .unmount_fast_geo_page(manual.coord, manual.page_tag)
+        );
+        assert!(expired.upgrade().is_none());
+        sim.world.mount_fast_geo_page(manual.clone());
+        sim.install_higen(scatter_layer());
+        assert_eq!(sim.world.fast_geo_page_count(), 1);
+        assert_eq!(sync(&mut sim), manual.colliders.len());
         Ok(())
     }
 }

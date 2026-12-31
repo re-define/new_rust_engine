@@ -49,7 +49,7 @@ pub struct AgentSets {
     pub work: Vec<usize>,
     pub counts: AgentCounts,
     pub changed: Vec<EntityId>,
-    background_time: f32,
+    lone_background: Option<(EntityId, f32)>,
     /// UE 5.10 MassLOD 250-bucket count-capped LOD & ±10% staggered tick scheduler.
     pub lod_buckets: engine_world::LodBucketScheduler,
     lod_inputs: Vec<engine_world::LodEntityInput>,
@@ -90,6 +90,16 @@ impl AgentSets {
         self.collect_wakeups(w, origin, sim_cfg);
         let npcs = roster.ids();
         let counts = self.evaluate_candidates(w, npcs, origin, sim_cfg, rebuild);
+        // A recycled roster slot must not inherit its predecessor's time,
+        // even when the membership change happened during a pause.
+        if self.background.len() == 1 {
+            let id = npcs[*self.background.first().unwrap()];
+            if self.lone_background.is_none_or(|(owner, _)| owner != id) {
+                self.lone_background = Some((id, 0.));
+            }
+        } else {
+            self.lone_background = None;
+        }
         for (id, activity) in self.activity_edits.drain(..) {
             w.insert_component(id, activity);
         }
@@ -176,6 +186,9 @@ impl AgentSets {
             }
             let npcs = roster.ids();
             let same_world = self.world_id == w.world_id();
+            if !same_world {
+                self.lone_background = None;
+            }
             self.lod_buckets
                 .retain_entities(|id| same_world && w.component::<AgentActivity>(id).is_some());
             self.world_id = w.world_id();
@@ -194,6 +207,19 @@ impl AgentSets {
             }));
         } else {
             self.candidates.append(&mut self.awake);
+            // A checkpoint restore or project edit can move a sleeper while
+            // all viewers stand still. Recheck only changed sleeping rows.
+            if !self.sleeping.is_empty() {
+                let mut activity = w.column_reader::<AgentActivity>();
+                for (id, mover) in w.delta::<MoverComponent>(self.tick).changed() {
+                    if let Some(a) = activity(id)
+                        && self.cells[a.slot].is_some()
+                        && self.resting[a.slot].0 != mover.state.position
+                    {
+                        self.candidates.push(a.slot);
+                    }
+                }
+            }
             w.delta::<AgentPolicy>(self.tick).apply(|id, _| {
                 if let Some(a) = w.component::<AgentActivity>(id) {
                     self.candidates.push(a.slot);
@@ -368,25 +394,23 @@ impl AgentSets {
             Self::tick_controller(w, npcs[slot], elapsed_s, dt);
         }
         self.schedule_lod(w, npcs, dt);
-        if self.background.len() != 1 {
-            self.background_time = 0.0;
-            for &slot in &self.background {
-                let id = npcs[slot];
-                if let Some(state) = self.lod_buckets.state(id)
-                    && state.should_tick
-                    && Self::tick_controller(w, id, elapsed_s, state.tick_dt.max(dt))
-                {
-                    self.counts.background_ticks += 1;
-                }
+        if let Some((id, accumulated)) = &mut self.lone_background {
+            *accumulated += dt;
+            if *accumulated >= 0.25 {
+                let delta = std::mem::take(accumulated);
+                self.counts.background_ticks =
+                    usize::from(Self::tick_controller(w, *id, elapsed_s, delta));
             }
             return;
         }
-        self.background_time += dt;
-        if self.background_time >= 0.25 {
-            let delta = std::mem::take(&mut self.background_time);
-            let slot = *self.background.first().unwrap();
-            self.counts.background_ticks =
-                usize::from(Self::tick_controller(w, npcs[slot], elapsed_s, delta));
+        for &slot in &self.background {
+            let id = npcs[slot];
+            if let Some(state) = self.lod_buckets.state(id)
+                && state.should_tick
+                && Self::tick_controller(w, id, elapsed_s, state.tick_dt.max(dt))
+            {
+                self.counts.background_ticks += 1;
+            }
         }
     }
 
