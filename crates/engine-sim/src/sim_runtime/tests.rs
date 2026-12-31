@@ -212,6 +212,52 @@ fn sim_runtime_steps_physics_mover_and_extracts_snapshot_pure_cpu() -> Result<()
         last_instances >= 2,
         "pure-CPU SimRuntime must emit extracted RenderSnapshot instances, got {last_instances}"
     );
+
+    // Between simulation steps a project can move an ECS component directly.
+    // Publish the final request even without elapsed time or an active domain.
+    use engine_physics::PhysicsSceneQuery;
+    let paused = FrameInput::interactive(0.1, 0.);
+    for (enabled, x) in [(true, 4.), (false, 8.), (false, 9.), (true, 12.)] {
+        let feet = DVec3::X * x;
+        let policy = crate::AgentPolicy {
+            enabled,
+            ..Default::default()
+        };
+        if sim
+            .world
+            .component::<crate::AgentPolicy>(actor)
+            .is_none_or(|a| a.enabled != enabled)
+        {
+            sim.world.insert_component(actor, policy);
+        }
+        let mover = sim.world.component_mut::<MoverComponent>(actor).unwrap();
+        mover.teleport(DVec3::Y * 5.);
+        mover.teleport(feet);
+        // Resuming from a different activation band discards interpolation, not the warp.
+        mover.reset_frame();
+        for _ in 0..2 {
+            let out = sim.step_cpu(cam.clone(), paused)?;
+            assert_eq!(out.time.steps.count, 0);
+            assert_eq!(sim.world.world_position(actor), Some(feet));
+            assert_eq!(out.active_npcs, u32::from(enabled));
+            let hit = sim
+                .world
+                .resource::<SceneQueries>()
+                .unwrap()
+                .spatial
+                .view()
+                .raycast(feet + DVec3::Y * 4., Vec3::NEG_Y, 6., None)
+                .expect("collider in scene query");
+            assert_eq!(hit.hit_entity, Some(if enabled { actor } else { floor }));
+            sim.recycle_snapshot_buffers(out.snapshot.into_buffers());
+        }
+    }
+    let out = sim.step_cpu(cam, FrameInput::BENCHMARK)?;
+    assert!(out.time.steps.count > 0);
+    assert!(
+        sim.world.world_position(actor).unwrap().z > 0.,
+        "the teleport must only be consumed once"
+    );
     Ok(())
 }
 

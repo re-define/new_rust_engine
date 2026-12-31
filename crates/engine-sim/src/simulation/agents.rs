@@ -46,6 +46,9 @@ pub struct AgentSets {
     activity_edits: Vec<(EntityId, AgentActivity)>,
     simulation_edits: Vec<(EntityId, SystemActivity)>,
     thinking: Vec<usize>,
+    // Teleports must reach ECS rows even when a mover outside all active
+    // domains will neither simulate nor animate. Keep activity counts unchanged.
+    pub(crate) sync_only: Vec<usize>,
     pub work: Vec<usize>,
     pub counts: AgentCounts,
     pub changed: Vec<EntityId>,
@@ -119,6 +122,9 @@ impl AgentSets {
             self.work.extend_from_slice(&self.cold);
             self.work.sort_unstable();
             self.work.dedup();
+            // A cold actor is already selected for its first palette.
+            self.sync_only
+                .retain(|i| self.cold.binary_search(i).is_err());
         }
         self.counts = AgentCounts {
             active: self.awake.len(),
@@ -206,15 +212,18 @@ impl AgentSets {
                     .is_some_and(|a| a.palette.is_empty())
             }));
         } else {
+            let has_inactive = self.awake.len() != self.size;
             self.candidates.append(&mut self.awake);
             // A checkpoint restore or project edit can move a sleeper while
             // all viewers stand still. Recheck only changed sleeping rows.
-            if !self.sleeping.is_empty() {
+            if has_inactive {
                 let mut activity = w.column_reader::<AgentActivity>();
                 for (id, mover) in w.delta::<MoverComponent>(self.tick).changed() {
                     if let Some(a) = activity(id)
-                        && self.cells[a.slot].is_some()
-                        && self.resting[a.slot].0 != mover.state.position
+                        && !a.systems.any()
+                        && (mover.has_pending_teleport()
+                            || (self.cells[a.slot].is_some()
+                                && self.resting[a.slot].0 != mover.state.position))
                     {
                         self.candidates.push(a.slot);
                     }
@@ -296,6 +305,7 @@ impl AgentSets {
         let mut counts = AgentCounts::default();
         self.candidates.sort_unstable();
         self.candidates.dedup();
+        self.sync_only.clear();
         self.activity_edits.clear();
         self.simulation_edits.clear();
         {
@@ -363,6 +373,11 @@ impl AgentSets {
                         self.background.remove(&slot);
                     }
                 } else {
+                    if mover.is_some_and(MoverComponent::has_pending_teleport)
+                        && controllers(id).is_some()
+                    {
+                        self.sync_only.push(slot);
+                    }
                     let cell = chunk_coord(feet, cfg.chunk_size_m);
                     self.set_cell(slot, enabled.then_some((cell.x, cell.z)));
                     let nearby = enabled

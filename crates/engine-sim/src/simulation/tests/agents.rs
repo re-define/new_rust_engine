@@ -111,6 +111,10 @@ fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Resul
         sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
         assert_eq!(sets.counts.checked, 2);
         assert_eq!(sets.work.contains(&2047), pos == DVec3::ZERO);
+        assert_eq!(
+            sets.sync_only.as_slice(),
+            if pos == far { &[2047][..] } else { &[] }
+        );
     }
     w.set_simulation_origins(&[w.component::<MoverComponent>(other).unwrap().state.position])?;
     sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);

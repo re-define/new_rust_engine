@@ -112,6 +112,32 @@ fn build_active_actor_input(
     }
 }
 
+impl MovementResult {
+    /// Keep the query body and subsequent simulation target in the same
+    /// coordinate system. Mover stores feet, physics stores capsule centers.
+    fn publish_body(&mut self, dst: &mut PhysicsInputBuffer, id: EntityId, mover: &MoverComponent) {
+        if !self.systems.physics {
+            return;
+        }
+        let center = mover.state.position + mover.body_offset();
+        let teleport = self.motion.teleport.is_some();
+        if teleport {
+            dst.teleports.push((id, center));
+        }
+        if teleport || mover.events.slide_started || mover.events.slide_ended {
+            dst.shape_changes.push((
+                id,
+                engine_physics::PhysicsShape::capsule_y(
+                    mover.current_half_height(),
+                    mover.capsule_radius,
+                ),
+            ));
+        }
+        dst.pose_targets.push((id, center, mover.state.orientation));
+        dst.impulses.append(&mut self.reactions);
+    }
+}
+
 impl SimRuntime {
     pub(super) fn refresh_agents(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         // Authoritative activation bands live directly in `World` resources (single source of
@@ -165,7 +191,7 @@ impl SimRuntime {
             .world
             .column_reader::<engine_world::SkeletonComponent>();
         let mut poses = self.world.column_reader::<UafInstance>();
-        for &npc_idx in &self.agents.work {
+        for &npc_idx in self.agents.work.iter().chain(&self.agents.sync_only) {
             let id = roster[npc_idx];
             let Some(activity) = activity(id) else {
                 continue;
@@ -178,7 +204,11 @@ impl SimRuntime {
                     .bodies
                     .query_ready(&self.world, mover.state.position, activity.support);
             let pose = poses(id);
-            if !ready && !activity.systems.animation && pose.is_none_or(|a| !a.palette.is_empty()) {
+            if !ready
+                && !activity.systems.animation
+                && !mover.has_pending_teleport()
+                && pose.is_none_or(|a| !a.palette.is_empty())
+            {
                 continue;
             }
             let skeleton = skeletons(id)
@@ -326,12 +356,19 @@ impl SimRuntime {
                 facing: rot,
                 mesh_rot: visual_rot,
             };
-            if res.active {
-                active_npc_count += 1;
+            active_npc_count += u32::from(res.active);
+            let teleported = res.motion.teleport.is_some();
+            if res.active || teleported {
                 anim.children.clear();
                 anim.children.extend(self.world.children(id));
-                // Rebuild display overrides even when paused. The cache is transient.
-                if let Some((p, q)) = mover.display_pose(view.alpha) {
+                if teleported {
+                    // Invalidate reprojection of the whole character before extraction.
+                    for entity in std::iter::once(id).chain(anim.children.iter().copied()) {
+                        self.extraction_cache.invalidate_motion(entity);
+                        self.extraction_cache.display.remove(&entity);
+                    }
+                } else if let Some((p, q)) = mover.display_pose(view.alpha) {
+                    // Rebuild the transient display overrides even when paused.
                     display = DisplayPose {
                         pos: p,
                         facing: q,
@@ -350,7 +387,9 @@ impl SimRuntime {
                 .map_or((false, 0.0), |a| {
                     (a.palette.is_empty(), a.cadence_interval())
                 });
-            if !res.active && (!res.systems.animation || cold) || frame.ctx.dt() == 0. {
+            let skip_simulation =
+                !res.active && (!res.systems.animation || cold) || frame.ctx.dt() == 0.;
+            if skip_simulation {
                 if cold {
                     anim.inputs.push(cold_actor_input(
                         res.npc_idx,
@@ -360,34 +399,11 @@ impl SimRuntime {
                         mover.state.grounded,
                     ));
                 }
-                continue;
-            }
-            if let Some(feet) = res.motion.teleport {
-                // A discontinuity invalidates reprojection on the entire character.
-                self.extraction_cache.invalidate_motion(id);
-                for &child in &anim.children {
-                    self.extraction_cache.invalidate_motion(child);
-                }
-                if res.systems.physics {
-                    phys_in.teleports.push((id, feet + mover.body_offset()));
+                if !teleported {
+                    continue;
                 }
             }
-            let body_offset = mover.body_offset();
-            if res.systems.physics
-                && res.active
-                && (mover.events.slide_started
-                    || mover.events.slide_ended
-                    || res.motion.teleport.is_some())
-            {
-                phys_in.shape_changes.push((
-                    id,
-                    engine_physics::PhysicsShape::capsule_y(
-                        mover.current_half_height(),
-                        mover.capsule_radius,
-                    ),
-                ));
-            }
-            if res.systems.animation || cold {
+            if !skip_simulation && (res.systems.animation || cold) {
                 let policy = self
                     .world
                     .component::<crate::AgentPolicy>(id)
@@ -411,15 +427,18 @@ impl SimRuntime {
                 }
                 anim.inputs.push(input);
             }
-            if res.active {
+            if res.active || teleported {
+                res.publish_body(phys_in, id, mover);
                 self.world.set_world_transform(id, pos, visual_rot, None);
                 for &child in &anim.children {
                     self.world.set_world_transform(child, pos, visual_rot, None);
                 }
-                if res.systems.physics {
-                    phys_in.pose_targets.push((id, pos + body_offset, rot));
-                    phys_in.impulses.extend(res.reactions);
-                }
+            }
+            if teleported
+                && (skip_simulation || !res.systems.animation)
+                && let Some(uaf) = self.world.component_mut::<UafInstance>(id)
+            {
+                uaf.history.clear();
             }
         }
 

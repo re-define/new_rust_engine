@@ -30,6 +30,7 @@
 
 - **`AgentRoster`**　`ids()` 提供按注册顺序排列的共享 `Arc<Vec<EntityId>>` 快照。登记时写时复制，重建时按代次与旧槽位保留幸存者并追加稳定排序的新实体，成员未变时维持原资源变更时间戳。
 - **[四域激活](../../crates/engine-sim/src/simulation/agents.rs)**　`AgentSets` 为 Physics、Animation、Mover、AI 分别维护进入与退出距离。活动队列、事件游标与休眠空间索引共同决定候选。存在休眠角色时再检查 `MoverComponent` 的变更行，只将位置改变的休眠角色补入候选，静止视点也能响应外部传送和检查点恢复。
+- **跨区传送**　[稀疏激活](../../crates/engine-sim/src/simulation/agents.rs)从增量中筛出有传送请求的休眠和禁用角色。与冷姿态队列去重后只同步位姿，不增加活跃或后台模拟数。[移动提交](../../crates/engine-sim/src/sim_runtime/movement.rs)在零步、暂停或目的地尚未就绪时也能同步角色和子部件，清除旧插值、运动和 UAF 历史。启用物理时，查询和解算使用同一胶囊中心及形状，禁用时不复活碰撞体。传送当帧跳过移动积分，后续仍按目标区域碰撞驻留判定是否恢复。
 - **后台调度**　LOD 输入按槽序合并全速与后台队列，休眠角色跳过采样。暂停保留错峰标志。唯一后台角色每累计 `0.25 s` 更新一次，计时随世界、实体代次和后台成员变化而重置。多人按 250 桶错峰调度。`AgentCounts.active` 从唤醒队列扣除降频姿态，`reduced`、`background` 与 `dormant` 分列统计。
 - **FastGeo 物理绑定**　`FastGeoBindings` 按最终挂载状态生成查询和解算共用的更新包。每次绑定使用单调递增的句柄段，替换时整体退役。碰撞代理未到齐的区块会阻止移动查询，相关资产到达或热更后重建，卸载立即取消等待。只在消息断档和切换世界时全量核对。
 - **[物理激活](../../crates/engine-sim/src/simulation/bodies/activity.rs)**　`BodyBindings::refresh_activity` 消费驻留事件与代理增量，在预加载时撤销跟踪，重入时按实体代次去重。漏读事件后从激活页重建候选。激活距离由 `SpatialSample`、碰撞半径和大型静态地面的 `PhysicsShape::xz_bounding_radius` 确定。直接生成的实体可能已启用物理域但仅带 `PHYSICS_CAPABLE`，批末同时核对域位与 `PHYSICS_ACTIVE`，保留 Mover 所需的静态支撑。

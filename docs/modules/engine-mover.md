@@ -31,6 +31,7 @@
 - **`MoverComponent` 与 `MovementFrame`**
   - 默认站立胶囊体 `capsule_half_height = 0.55 m`、`capsule_radius = 0.30 m`（总高 `1.70 m`；滑铲半高 `0.20 m`），`max_step_height = 0.28 m`，`max_jumps = 2`，`jump_speed = 5.6 m/s`；激活带 `MoverActivationConfig` 默认 `128 m / 144 m` XZ 滞回。
   - `MovementFrame` 维护跨 0 步高刷渲染帧的 3 位按键上升沿锁存器 `pending_buttons`（`jump | vault | slide`）、32 位项目边缘 `pending_actions`、未消费外部根位移 `pending_root`、稳态 `>= 60 FPS` 内联存储 + 溢出复用的 `ReportStorage`、动作游标 `Player` 及供渲染插值 `display_pose(alpha)` 使用的上一子步姿态 `previous`。
+  - `teleport(feet)` 立即更新脚底位置，清除旧插值、支撑和分层运动，通知项目策略复位。多次传送合并到最后一次。`reset_frame` 清空固定步历史，保留尚待发布的传送。宿主用 `has_pending_teleport` 选取待同步项，在积分前调用 `take_teleport` 消费一次。该标志与其他移动状态一起进入检查点。
 - **`SimBlackboard`、`GroundReactionConfig` 与 `MoverCheckpoint`**
   - `SimBlackboard` 集中存储移动平台锚点 `RelativeBaseAnchor`、聚合标签 `active_tags: GameplayTagContainer`、`speed_scale`、`capsule_half_height_override` 与确定性哈希标量表。
   - `GroundReactionConfig`（默认关闭，`character_mass_kg = 75.0`、`fractional_ground_reaction = 0.85`、`radial_force_limit = 400.0 N`）控制向 `BodyKind::Dynamic` 支撑面与顶推刚体发射限幅反作用冲量；Mover 按实体合并冲量，`engine-sim` 通过 `drain_reactions()` 写入 `PhysicsInputBuffer::impulses`。

@@ -69,6 +69,7 @@
 `engine-physics`、`engine-mover` 与 `engine-uaf` 无循环编译依赖，仅通过三条窄契约协同：
 
 1. **同步只读空间查询契约（`PhysicsSceneQuery`）**：
+   - 项目在移动作业前调用 `MoverComponent::teleport`，或由行为返回 `AgentMotion::teleport`。同一次提交只发布最终脚底坐标。[移动作业](../crates/engine-sim/src/sim_runtime/movement/job.rs)负责消费，暂停不积步，物理未激活时只同步世界及显示。相机是否切镜由项目定义。
    - `QueryView<'a>` 受 `&'a QueryWorld` 共享借用保护，编译期阻断查询期写操作；内部静/动分离双 `Qbvh`（静态原点 4 km 阈值、动态原点三维 128 m 量化）无锁供多 Worker 并发执行 `Mover` 扫掠。
    - `SubstepQuery::new(&view, substep_idx)` 将当前固定子步序号注入 `QueryFilter`，自动对多子步运动学平台轨迹与高速动态刚体速度外推包络求交，并经 `support_delta` / `support_delta_at` 返回支撑面单步刚体位移与偏航增量，驱动 `MoverComponent::apply_support_carry` 实现移动/旋转平台无滑移跟随。
 2. **只读几何翻越选择契约（`engine_core::motion::TraversalMotion`）**：

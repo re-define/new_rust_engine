@@ -47,6 +47,7 @@ struct MovementFrame {
     reports: playback::ReportStorage,
     last_step: u64,
     previous: Option<(DVec3, Quat)>,
+    pending_teleport: bool,
     prediction: TrajectoryPrediction,
     last_buttons: u8,
     pending_buttons: u8,
@@ -449,9 +450,14 @@ impl MoverComponent {
         self.pending_reactions.clear();
     }
 
+    /// Discard simulation history on wake. A pending transform still needs
+    /// publication to the world and physics even if a step never runs.
     pub fn reset_frame(&mut self) {
         self.events = MovementEvents::default();
-        self.frame = MovementFrame::default();
+        self.frame = MovementFrame {
+            pending_teleport: self.frame.pending_teleport,
+            ..MovementFrame::default()
+        };
         self.pending_reactions.clear();
     }
 
@@ -463,8 +469,22 @@ impl MoverComponent {
         ))
     }
 
+    /// True until the host has synchronized this discontinuity to its other
+    /// representations. Independent of fixed steps and animation cadence.
+    pub fn has_pending_teleport(&self) -> bool {
+        self.frame.pending_teleport
+    }
+
+    /// Consume the final transform once, including while simulation is paused.
+    pub fn take_teleport(&mut self) -> Option<DVec3> {
+        std::mem::take(&mut self.frame.pending_teleport).then_some(self.state.position)
+    }
+
+    /// Move immediately. Multiple changes before the host commits collapse to
+    /// the final pose. No displacement from the previous pose is interpolated.
     pub fn teleport(&mut self, feet: DVec3) {
         self.reset_frame();
+        self.frame.pending_teleport = true;
         if let Some(policy) = &mut self.policy {
             policy.teleport();
         }

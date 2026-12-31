@@ -20,12 +20,28 @@ impl<'a> ControllerJob<'a> {
         }
     }
 
+    fn commit_teleport(&mut self) {
+        let job = &mut *self.output;
+        job.motion.teleport = self.mover.take_teleport();
+        job.reset = true;
+        *self.smoothed_ground_offset = 0.0;
+        if let Some(fixed) = &mut self.fixed {
+            fixed.actor.begin_simulation_frame(1., true);
+        }
+    }
+
     pub(in crate::sim_runtime) fn run(
         &mut self,
         query: QueryView<'_>,
         time: FrameTime,
         player: Option<(EntityId, crate::PlayerInput)>,
     ) {
+        // An ECS system can teleport between steps. Consume before a reset
+        // clears the frame and before either inactive or paused early return.
+        if self.mover.has_pending_teleport() {
+            self.commit_teleport();
+            return;
+        }
         let job = &mut *self.output;
         if let Some(fixed) = &mut self.fixed {
             fixed
@@ -64,13 +80,8 @@ impl<'a> ControllerJob<'a> {
         }
         if let Some(feet) = job.motion.teleport {
             mover.teleport(feet);
-            *self.smoothed_ground_offset = 0.0;
-            if let Some(fixed) = &mut self.fixed {
-                fixed.actor.begin_simulation_frame(1., true);
-            }
-            // The new cell may not be resident until the next streaming
-            // commit. Never integrate gravity against the old query area.
-            job.reset = true;
+            self.commit_teleport();
+            // Never integrate against the old query area while the new cell loads.
             return;
         }
         if let Some((walk, run)) = job.motion.speeds {
