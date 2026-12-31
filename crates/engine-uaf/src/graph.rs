@@ -55,6 +55,9 @@ pub struct GraphPlayer {
     initialized: bool,
 }
 
+const WALK: (&str, f32) = ("walk", 1.28);
+const RUN: (&str, f32) = ("run", 2.75);
+
 impl AnimationGraph {
     pub fn evaluation(&self) -> &crate::EvaluationGraph {
         &self.evaluation
@@ -199,12 +202,33 @@ impl AnimationGraph {
 
     pub fn locomotion(&self, speed: f32) -> (&'static str, f32) {
         if speed >= self.rules.run_threshold {
-            ("run", 2.75)
+            RUN
         } else if speed >= self.rules.walk_threshold {
-            ("walk", 1.28)
+            WALK
         } else {
             ("idle", 1.)
         }
+    }
+}
+
+impl MotionBank {
+    /// Resolve an automatic gait and its authored speed. A sparse bank without
+    /// an index cannot search its way out of the previous clip. Prefer another
+    /// moving family in that case. Explicit clip requests bypass this policy.
+    pub fn locomotion_range(&self, speed: f32) -> (Option<std::ops::Range<usize>>, f32) {
+        let (family, natural) = self.graph.locomotion(speed);
+        let range = self.sample_range_by_prefix(family);
+        if family == "idle" {
+            return (range, 0.);
+        }
+        if range.is_some() || self.kd_tree.is_some() || self.pose_search_dimensions().is_some() {
+            return (range, natural);
+        }
+        let (alternate, speed) = if family == RUN.0 { WALK } else { RUN };
+        if let Some(range) = self.sample_range_by_prefix(alternate) {
+            return (Some(range), speed);
+        }
+        (self.sample_range_by_prefix("idle"), 0.)
     }
 }
 

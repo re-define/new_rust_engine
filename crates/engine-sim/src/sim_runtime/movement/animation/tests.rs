@@ -43,6 +43,33 @@ fn bank() -> MotionBank {
     bank
 }
 
+#[test]
+fn a_fast_start_uses_the_available_stride_without_overriding_an_explicit_family() {
+    use crate::sim_runtime::animation::set_gait;
+
+    let bank = bank();
+    let mut actor = UafInstance::new(EntityId::new(0, 1), bank.bone_names.len(), 0., false);
+    // No run clip or search index. A single physics step can skip the walk band.
+    actor.current_sample = bank.sample_range_by_prefix("guard").unwrap().start;
+    let sprint = Vec3::new(0., 6.4, 7.5);
+    assert!(set_gait(&mut actor, &bank, None, sprint));
+    assert_eq!(
+        actor.desired_clip_range,
+        bank.sample_range_by_prefix("walk")
+    );
+    assert!(actor.playback_speed > 1.);
+    assert!(!set_gait(&mut actor, &bank, None, Vec3::Z));
+    assert!(actor.playback_speed < 1.);
+
+    assert!(set_gait(&mut actor, &bank, Some(("guard", 1.)), sprint));
+    assert_eq!(
+        actor.desired_clip_range,
+        bank.sample_range_by_prefix("guard")
+    );
+    assert!(set_gait(&mut actor, &bank, Some(("run", 2.75)), sprint));
+    assert!(actor.desired_clip_range.is_none());
+}
+
 fn arena() -> QueryWorld {
     let mut world = QueryWorld::default();
     let mut input = PhysicsInputBuffer::default();

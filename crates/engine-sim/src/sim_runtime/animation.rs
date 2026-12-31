@@ -85,18 +85,19 @@ pub(super) fn set_gait(
     let speed = Vec3::new(velocity.x, 0., velocity.z).length();
     // An explicit action family is a hard constraint. Otherwise a
     // configured database chooses the gait from the live query.
-    let (clip, natural) = if bank.pose_search_dimensions().is_some() && hint.is_none() {
+    let (clip, natural) = if let Some((style, natural)) = hint {
+        (
+            bank.sample_range_by_prefix(style),
+            if style == "idle" { 0. } else { natural },
+        )
+    } else if bank.pose_search_dimensions().is_some() {
         let natural = bank
             .poses
             .get(uaf.current_sample)
             .map_or(0., |p| p.ground_velocity.length());
         (None, natural)
     } else {
-        let (style, natural) = hint.unwrap_or_else(|| bank.graph.locomotion(speed));
-        (
-            bank.sample_range_by_prefix(style),
-            if style == "idle" { 0. } else { natural },
-        )
+        bank.locomotion_range(speed)
     };
     let changed = uaf.desired_clip_range != clip;
     uaf.desired_clip_range = clip;
