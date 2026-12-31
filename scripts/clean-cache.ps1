@@ -34,26 +34,25 @@ if ($active.Count -gt 0) {
     throw "Active build or studio processes detected ($names); stop them before cleaning caches."
 }
 
-$preserved = @(
-    'target\ngx-sdk',
-    'target\release\citadel-studio.exe',
-    'assets\baked_dag'
-)
+# Never delegate deletion to Cargo. CARGO_TARGET_DIR and build.target-dir can
+# point outside this checkout. Validate every root before deleting the first.
+$paths = @('target\debug')
+$preserved = @('target\ngx-sdk', 'assets\baked_dag')
+foreach ($profile in 'target\release', 'target\x86_64-pc-windows-msvc\release') {
+    $release = Assert-SafeTargetPath $profile
+    if (-not (Test-Path -LiteralPath $release -PathType Container)) { continue }
+    foreach ($exe in Get-ChildItem -LiteralPath $release -Filter '*.exe' -File) {
+        $preserved += Join-Path $profile $exe.Name
+    }
+    foreach ($cache in 'deps', 'build', 'incremental', '.fingerprint', 'examples') {
+        $paths += Join-Path $profile $cache
+    }
+}
 $hadPreserved = @{}
 foreach ($rel in $preserved) {
     $hadPreserved[$rel] = Test-Path -LiteralPath (Join-Path $root $rel)
 }
 
-# Never delegate deletion to Cargo. CARGO_TARGET_DIR and build.target-dir can
-# point outside this checkout. Validate every root before deleting the first.
-$paths = @(
-    'target\debug',
-    'target\release\deps',
-    'target\release\build',
-    'target\release\incremental',
-    'target\release\.fingerprint',
-    'target\release\examples'
-)
 if (-not $KeepChecks) {
     $checksRoot = Assert-SafeTargetPath 'target\tmp\checks'
     if (Test-Path -LiteralPath $checksRoot -PathType Container) {

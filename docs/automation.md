@@ -32,7 +32,7 @@ git rev-parse --git-path hooks/pre-push
 | 套件 | 执行内容 |
 | --- | --- |
 | `Contracts` | 解析 PowerShell 文件，检查架构、文档与仓库规则。单独执行时追加 UAF、音频场景烘焙及 HUD 和仿真文档测试。无需创建 GPU 设备 |
-| `Workspace`（默认） | 格式、所有目标 Clippy 零警告、三组契约、无界面 Studio、原生输入与内存音频、全工作区测试。工作区已覆盖上述示例，含少量底层 Vulkan 设备测试 |
+| `Workspace`（默认） | 格式、所有目标 Clippy 零警告、三组契约、无界面 Studio、原生输入与内存音频、全工作区测试。工作区覆盖上述示例，全套用 `--test-threads=1` 串行，避免底层 Vulkan 设备测试互相争用 |
 | `Streaming` | Release 下分别对 10 万行 mesh 和 linked 区块运行 `partition_bench`，再对集中、交错和独立区块对三条路线各运行 240 轮 `migration_bench`。校验顺序、容量与句柄，耗时只记录，不以单次波动判退化 |
 | `Gpu` | 串行运行光学与 GPU 测试、Release 宿主、双场景队列与画质门禁、日间 VSM、两项 GPUI 窗口验收 |
 | `Game` | [临时发布脚本](../games/skyway/check-export.ps1)新建仓库外的 Windows x64 Release 目录，校验原包、缺文件、等长改写与恢复。隔离搜索路径，分开执行两条路线的资源校验和抓图，覆盖冷缓存、热缓存、禁写缓存。报告保留在仓库，结束时清理本轮临时包 |
@@ -52,7 +52,7 @@ git rev-parse --git-path hooks/pre-push
 - **[架构边界](../crates/engine-runtime/tests/module_boundaries.rs)**：基于离线锁定 Cargo 元数据校验六层拓扑、直接与传递依赖、可选特性转发及后端泄漏，先查报错依赖链再对照[接口契约](contracts-and-interfaces.md)。
 - **[文档一致性](../crates/engine-runtime/tests/documentation.rs)** 根据 Cargo 元数据检查手册、分层表、架构图、源码树、相对链接的实际大小写及 Markdown 锚点。检查直接写出的 Cargo 包名和 PowerShell 脚本路径，不执行文档里的任意命令。[编写规范](writing-guide.md)区分已执行示例与需人工核实的说明。
 - **[仓库卫生](../crates/engine-runtime/tests/repo_hygiene.rs)** 一次读取 `crates/`、`apps/`、`scenes/` 和 `games/` 的 Rust 文件。按词法单元检查直接和条件 `allow`、环境变量字面量白名单、测试忽略属性、测试设备创建与固定用例名。生产文件上限 700 行，测试文件 800 行。着色器由编译目标和设备测试入口沿 [Slang 依赖](modules/engine-shader-build.md)检查可达性。宏展开、别名和运行时行为仍须结合编译与实测。
-- **[缓存清理](../scripts/clean-cache.ps1)** 默认预演，`-Apply` 执行，`-KeepChecks` 保留报告。先检查构建与 Studio 进程、目标及其父目录和子树的重解析点。只清理本仓库 `target/debug`、`target/release/{deps,build,incremental,.fingerprint,examples}` 与 `target/tmp/checks/*`，不跟随自定义 Cargo 输出目录。核对 NGX SDK、Studio 可执行文件与烘焙资产仍在。
+- **[缓存清理](../scripts/clean-cache.ps1)** 默认预演，`-Apply` 执行，`-KeepChecks` 保留报告。先检查构建与 Studio 进程、目标及其父目录和子树的重解析点。只清理本仓库 `target/debug`、`target/tmp/checks/*` 以及 `target/release` 和 `target/x86_64-pc-windows-msvc/release` 下的 `deps`、`build`、`incremental`、`.fingerprint` 与 `examples`，不跟随自定义 Cargo 输出目录。核对 NGX SDK、Release 可执行文件及烘焙资产仍在。
 - **[GPU 验收脚本](../scripts/check-gpu.ps1)**：基准同时启用 `--validate-resources` 与 `--check-queues standard`，要求 `live = 0, faults = 0` 且零溢出/丢弃；晴天 13.5 时 VSM 路线额外核对阴影页命中与体素投影，独立[日间对照](../crates/engine-gpu-tests/tests/gpu_suite/optics/daylight.rs)验证同机位开关与恢复前后的受光差异。
 - **画质门禁（`--quality-gate`）**：固定原生 1280×720 TAA，校验亮度、对比度、几何覆盖、深度变化（含原始与排除 1 ULP 舍入）、抖动相位、运动与三帧反转。排查先看 `quality.json` 的 `failures` / `limits` / `cases`，再查 PNG、热力图与可见性 CSV；阈值详见[采集手册](modules/engine-harness.md)。
 - **GPUI 窗口验收**：校验主窗口有效视口、默认无面板、`--ui-tab assets` 显示资产面板及退出零残留资源；单进程超 5 分钟自动终止并判失败，结合 stdout/stderr 日志定位。

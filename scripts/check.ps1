@@ -70,7 +70,8 @@ function Invoke-WorkspaceChecks {
         'decoded_samples_obey_transport_pause_volume_seek_and_retirement'
         'stream_decodes_off_thread_and_stops_while_game_is_paused'
     )
-    Invoke-CargoCheck 'workspace' @('test', '--locked', '--workspace', '--quiet')
+    # Some non-ignored low-level tests create real Vulkan devices.
+    Invoke-CargoCheck 'workspace' @('test', '--locked', '--workspace', '--quiet', '--', '--test-threads=1')
 }
 
 Push-Location (Join-Path $PSScriptRoot '..')
