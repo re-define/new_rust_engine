@@ -30,14 +30,16 @@ impl DepthPass {
         images: Vec<RdgImageAccess>,
         accesses: Vec<(RdgBufferId, RdgBufferUsage)>,
         secondary_cmds: Vec<CommandBufferHandle>,
+        last_in_phase: bool,
     ) {
         let load_op = if std::mem::replace(&mut self.depth_cleared, true) {
             LoadOp::Load
         } else {
             LoadOp::Clear
         };
-        // Pass 2 (`Recovery`) is the final consumer of `Depth_ReverseZ`: discard ROP write-back.
-        let store_op = if self.phase == Phase::Recovery {
+        // RDG can leave the indexed and mesh draws in separate rendering scopes.
+        // The next Load must see their shared depth, including in Recovery.
+        let store_op = if self.phase == Phase::Recovery && last_in_phase {
             StoreOp::DontCare
         } else {
             StoreOp::Store
@@ -233,17 +235,26 @@ impl Geometry<'_> {
             if !indexed_cmds.is_empty() {
                 accesses.extend([
                     self.access(&fb.camera_buf, GraphicsStorageRead),
+                    self.access(&scene.world.mesh_table_buf, GraphicsStorageRead),
                     self.access(lists.indirect, IndirectArgsRead),
                     self.access(lists.visible, GraphicsStorageRead),
                 ]);
                 self.surface_reads(&mut images, &mut accesses, GraphicsStorageRead);
             }
-            depth.emit(self.gpu, lists.hw_name, images, accesses, indexed_cmds);
+            depth.emit(
+                self.gpu,
+                lists.hw_name,
+                images,
+                accesses,
+                indexed_cmds,
+                dag_cmd.is_none(),
+            );
         }
         if let Some(cluster_cmd) = dag_cmd {
-            let mut accesses = Vec::with_capacity(14);
+            let mut accesses = Vec::with_capacity(16);
             accesses.push(self.access(&fb.camera_buf, GraphicsStorageRead));
             accesses.extend(base_accesses);
+            accesses.extend(scene.cluster_tables(self.gpu, GraphicsStorageRead));
             accesses.push(self.access(&fb.cluster_args_buf, IndirectAndGraphicsRead));
             let mut images = vec![depth_image];
             self.surface_reads(&mut images, &mut accesses, GraphicsStorageRead);
@@ -261,6 +272,7 @@ impl Geometry<'_> {
                 images,
                 accesses,
                 vec![cluster_cmd],
+                true,
             );
         }
         Ok(())
@@ -302,7 +314,7 @@ impl Geometry<'_> {
             pass_bit: phase.bit(),
         };
         let mut images = Vec::new();
-        let mut buffers = Vec::with_capacity(if bricks { 6 } else { 12 });
+        let mut buffers = Vec::with_capacity(if bricks { 8 } else { 14 });
         buffers.extend([
             self.compute_read(&fb.camera_buf),
             self.compute_read(&scene.world.instances_gpu_buf),
@@ -311,6 +323,7 @@ impl Geometry<'_> {
             self.access(&fb.cluster_args_buf, args),
             self.access(&scene.viewport.targets.vis64_buf, ComputeAtomicOverlap),
         ]);
+        buffers.extend(scene.cluster_tables(self.gpu, ComputeStorageRead));
         if !bricks {
             buffers.push(self.compute_read(&scene.world.material_table_buf));
             // The foliage deformation path samples RVT even when shading uses no texture.
@@ -400,4 +413,88 @@ fn mip_chunk_name(phase: Phase, chunk: usize) -> &'static str {
         "HiZBuildFinal_Mips15",
     ];
     phase.choose(&MID, &FINAL)[chunk.min(3)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_render_core::{RdgDebugConfig, RenderImageResource};
+    use engine_rhi::{CompiledPassSubmit, Extent3D, ImageAspect, ImageHandle};
+
+    #[test]
+    fn recovery_keeps_depth_between_indexed_and_cluster_draws_when_unmerged() {
+        for merge in [true, false] {
+            let mut graph = GpuSystemGraph::new();
+            graph.set_debug_config(RdgDebugConfig {
+                enable_render_pass_merge: merge,
+                ..Default::default()
+            });
+            let extent = Extent2D {
+                width: 16,
+                height: 16,
+            };
+            let depth = graph.register_image(
+                RenderImageResource {
+                    image: ImageHandle::from_raw(1),
+                    view: ImageViewHandle::from_raw(2),
+                    format: Format::D32Sfloat,
+                    aspect: ImageAspect::DEPTH,
+                    extent: Extent3D {
+                        width: extent.width,
+                        height: extent.height,
+                        depth: 1,
+                    },
+                    mip_levels: 1,
+                    array_layers: 1,
+                    sampled_slot: u32::MAX,
+                    storage_slot: u32::MAX,
+                },
+                ImageLayout::DepthAttachmentOptimal,
+            );
+            let mut pass = DepthPass::new(&graph, depth, extent, Phase::Recovery);
+            for (name, handle, last) in [("Indexed", 3, false), ("Cluster", 4, true)] {
+                pass.emit(
+                    &mut graph,
+                    name,
+                    vec![RdgImageAccess::all(depth, RdgUsage::DepthAttachmentWrite)],
+                    vec![],
+                    vec![CommandBufferHandle::from_raw(handle)],
+                    last,
+                );
+            }
+            graph.mark_external_output(depth);
+            let (packet, _) = graph.compile(1, vec![]).unwrap();
+            let scopes: Vec<_> = packet
+                .batches
+                .iter()
+                .flat_map(|b| &b.passes)
+                .filter_map(|p| match p {
+                    CompiledPassSubmit::GraphicsSecondary {
+                        rendering,
+                        secondary_cmds,
+                        ..
+                    } => {
+                        let attachment = rendering.depth_attachment.unwrap();
+                        Some((
+                            attachment.load_op,
+                            attachment.store_op,
+                            secondary_cmds.len(),
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if merge {
+                assert_eq!(scopes, [(LoadOp::Load, StoreOp::DontCare, 2)]);
+            } else {
+                assert_eq!(
+                    scopes,
+                    [
+                        (LoadOp::Load, StoreOp::Store, 1),
+                        (LoadOp::Load, StoreOp::DontCare, 1),
+                    ]
+                );
+            }
+        }
+    }
 }

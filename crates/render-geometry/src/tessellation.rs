@@ -29,7 +29,7 @@ impl Geometry<'_> {
     fn tess_inputs(&mut self, extra_cap: usize) -> Vec<(RdgBufferId, RdgBufferUsage)> {
         let (fb, scene) = (self.fb, self.scene);
         let table = &scene.shared.tess_table;
-        let mut buffers = Vec::with_capacity(5 + extra_cap);
+        let mut buffers = Vec::with_capacity(7 + extra_cap);
         buffers.extend([
             self.compute_read(&fb.camera_buf),
             self.compute_read(&scene.world.instances_gpu_buf),
@@ -37,6 +37,7 @@ impl Geometry<'_> {
             self.compute_read(&table.offsets_buf),
             self.compute_read(&table.verts_and_indices_buf),
         ]);
+        buffers.extend(scene.cluster_tables(self.gpu, ComputeStorageRead));
         buffers
     }
 

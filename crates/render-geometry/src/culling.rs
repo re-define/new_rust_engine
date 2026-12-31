@@ -3,13 +3,39 @@
 use super::*;
 use engine_render_core::{RdgBufferRange, gpu_scene::BvhPass};
 
+fn recovery_feedback(id: RdgBufferId) -> [RdgBufferRange; 2] {
+    use engine_render_core::layout::feedback;
+
+    // appendDraw adds the triangle count even when invoked by the recovery pass.
+    // Keep the read separate so unrelated atomic writers can overlap this pass.
+    const WORD: u64 = size_of::<u32>() as u64;
+    const _: () = assert!(feedback::INDEXED_TRIS == feedback::HIZ_RECOVERED + 1);
+    [
+        RdgBufferRange::range(
+            id,
+            ComputeStorageRead,
+            feedback::HIZ_DEFERRED as u64 * WORD,
+            WORD,
+        ),
+        RdgBufferRange::range(
+            id,
+            ComputeAtomicOverlap,
+            feedback::HIZ_RECOVERED as u64 * WORD,
+            2 * WORD,
+        ),
+    ]
+}
+
 impl Geometry<'_> {
     // Seed, BVH traversal and cluster selection all project bounds into the same view.
-    fn cluster_accesses(&mut self) -> [(RdgBufferId, RdgBufferUsage); 7] {
+    fn cluster_accesses(&mut self) -> [(RdgBufferId, RdgBufferUsage); 9] {
         let (fb, scene) = (self.fb, self.scene);
+        let [meshes, assemblies] = scene.cluster_tables(self.gpu, ComputeStorageRead);
         [
             self.compute_read(&fb.camera_buf),
             self.compute_read(&scene.world.instances_gpu_buf),
+            meshes,
+            assemblies,
             self.compute_read(&scene.world.material_table_buf),
             self.compute_read(&fb.skins_gpu_buf),
             self.compute_read(&fb.prev_models_buf),
@@ -64,24 +90,14 @@ impl Geometry<'_> {
             ),
         ]);
         if matches!(phase, Phase::Main) {
+            // Only the first phase tests instMesh(...) before appending or deferring a draw.
+            ranges.push(RdgBufferRange::whole(
+                self.track(&scene.world.mesh_table_buf),
+                ComputeStorageRead,
+            ));
             ranges.push(RdgBufferRange::whole(fb_id, ComputeAtomicOverlap));
         } else {
-            // Pass 2 reads `FB_HIZ_DEFERRED` written by Pass 1 and atomically increments
-            // `FB_VISIBLE_PASS2`; keep Pass 1 atomic-overlap so unrelated AsyncCompute feedback
-            // writers never serialize against `GpuCullPass1`.
-            let deferred_off = (engine_render_core::layout::feedback::HIZ_DEFERRED * 4) as u64;
-            ranges.push(RdgBufferRange::range(
-                fb_id,
-                ComputeStorageRead,
-                deferred_off,
-                4,
-            ));
-            ranges.push(RdgBufferRange::range(
-                fb_id,
-                ComputeAtomicOverlap,
-                deferred_off + 4,
-                4,
-            ));
+            ranges.extend(recovery_feedback(fb_id));
         }
         self.gpu.add_system_ranged(
             phase.choose(
@@ -297,5 +313,63 @@ impl Geometry<'_> {
             buffers,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_render_core::{GpuCommand, layout::feedback};
+    use engine_rhi::{AccessFlags, BufferHandle, CompiledPassSubmit};
+
+    #[test]
+    fn recovery_feedback_synchronizes_both_counters_before_readback() {
+        let mut graph = GpuSystemGraph::new();
+        let id = graph.track_buffer(BufferHandle::from_raw(1));
+        let dispatch = || GpuCommand::compute(PipelineHandle::null(), &(), [1; 3]);
+        graph.add_system_ranged(
+            "Recover",
+            RdgQueue::Graphics,
+            vec![],
+            recovery_feedback(id).to_vec(),
+            dispatch(),
+            true,
+        );
+        let read = |word| RdgBufferRange::range(id, ComputeStorageRead, (word * 4) as u64, 4);
+        graph.add_system_ranged(
+            "Readback",
+            RdgQueue::Graphics,
+            vec![],
+            vec![
+                read(feedback::HIZ_DEFERRED),
+                read(feedback::HIZ_RECOVERED),
+                read(feedback::INDEXED_TRIS),
+                read(feedback::CACHE_MERGED),
+            ],
+            dispatch(),
+            true,
+        );
+        let (packet, _) = graph.compile(1, vec![]).unwrap();
+        let CompiledPassSubmit::ComputeDispatch {
+            name: "Readback",
+            barriers,
+            ..
+        } = packet.batches[0].passes.last().unwrap()
+        else {
+            panic!("missing feedback consumer");
+        };
+        let synchronized: Vec<_> = barriers
+            .buffer_barriers
+            .iter()
+            .filter(|b| b.src_access.contains(AccessFlags::SHADER_STORAGE_WRITE))
+            .map(|b| (b.offset, b.size))
+            .collect();
+        assert_eq!(
+            synchronized,
+            [
+                (read(feedback::HIZ_RECOVERED).offset, 4),
+                (read(feedback::INDEXED_TRIS).offset, 4),
+            ]
+        );
     }
 }

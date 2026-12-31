@@ -70,6 +70,7 @@ pub(super) struct GeometryPush {
 assert_push_abi!(GeometryPush =>
     shaders::GEOMETRY_VIS_VERT_PUSH_BYTES,
     shaders::GEOMETRY_VIS_FRAG_PUSH_BYTES,
+    shaders::GEOMETRY_VIS_NO_VM_FRAG_PUSH_BYTES,
     shaders::GEOMETRY_VIS_OPAQUE_FRAG_PUSH_BYTES,
 );
 
@@ -183,6 +184,7 @@ assert_push_abi!(ClusterMeshPush =>
     shaders::CLUSTER_MESH_MESH_PUSH_BYTES,
     shaders::CLUSTER_OPAQUE_MESH_PUSH_BYTES,
     shaders::VIS_TRI_FRAG_PUSH_BYTES,
+    shaders::VIS_TRI_NO_VM_FRAG_PUSH_BYTES,
     shaders::VIS_TRI_AUDIT_FRAG_PUSH_BYTES,
     shaders::VIS_OPAQUE_FRAG_PUSH_BYTES,
     shaders::VIS_OPAQUE_AUDIT_FRAG_PUSH_BYTES,

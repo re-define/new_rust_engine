@@ -387,6 +387,7 @@ impl GpuSceneCache {
     ) -> Result<()> {
         let site = engine_rhi::ResourceSiteDesc::new("InstanceSync", "Mesh table", "Graphics");
         frame.audit_buffer(self.world.mesh_table_buf.handle, site, false)?;
+        frame.audit_buffer(self.world.assembly_transforms_buf.handle, site, false)?;
         frame.audit_buffer(self.world.material_table_buf.handle, site, false)?;
         self.declare_programs(frame, site)?;
         for mesh in self.world.meshes.values() {
@@ -400,6 +401,20 @@ impl GpuSceneCache {
         self.world.geom_streaming.declare_resources(frame)?;
         self.world.rvt.declare_resources(frame)?;
         self.world.vt.declare_resources(frame)
+    }
+
+    /// Mesh then assembly transforms, both reached through GpuCamera addresses
+    /// by openPart / resolveAssemblyEffective. Use the consuming shader stage.
+    pub fn cluster_tables(
+        &self,
+        rdg: &mut crate::GpuSystemGraph,
+        usage: crate::RdgBufferUsage,
+    ) -> [(crate::RdgBufferId, crate::RdgBufferUsage); 2] {
+        [
+            &self.world.mesh_table_buf,
+            &self.world.assembly_transforms_buf,
+        ]
+        .map(|buf| (rdg.track_buffer(buf.handle), usage))
     }
 
     /// Track all active RVT physical atlases & page tables for read-only sampling in an RDG pass.
