@@ -32,6 +32,62 @@ fn frame_packet(frame_index: u64, batches: Vec<RhiSubmitBatch>) -> RhiFramePacke
 }
 
 #[test]
+fn submission_rejects_empty_wait_stages_and_invalid_uploads_before_join() -> Result<()> {
+    let mut packet = frame_packet(
+        7,
+        vec![
+            empty_batch(RhiQueueKind::Transfer, vec![], true),
+            empty_batch(
+                RhiQueueKind::AsyncCompute,
+                vec![(0, StageFlags::NONE)],
+                false,
+            ),
+        ],
+    );
+    assert!(packet.prepare_submission().is_err());
+    packet.batches[1].wait_batches[0].1 = StageFlags::COMPUTE_SHADER;
+    packet.transfer_copies.push(StagingCopyCmd {
+        src_buffer: BufferHandle::from_raw(1),
+        src_offset: u64::MAX - 3,
+        dst_buffer: BufferHandle::from_raw(2),
+        dst_offset: 0,
+        size: 4,
+    });
+    assert!(packet.prepare_submission().is_err());
+    packet.transfer_copies[0].src_offset = 0;
+    packet.transfer_copies[0].size = crate::WHOLE_SIZE;
+    assert!(packet.prepare_submission().is_err());
+    packet.transfer_copies[0].size = 4;
+    packet.image_copies.push(StagingImageCopyCmd {
+        src_buffer: BufferHandle::from_raw(1),
+        dst_image: ImageHandle::from_raw(3),
+        mip_levels: 1,
+        old_layout: ImageLayout::Undefined,
+        regions: vec![],
+    });
+    assert!(packet.prepare_submission().is_err());
+    packet.image_copies[0].regions.push(StagingImageRegion {
+        buffer_offset: 16,
+        mip_level: 1,
+        dst_offset: [0; 3],
+        extent: Extent3D {
+            width: 1,
+            height: 1,
+            depth: 1,
+        },
+    });
+    assert!(packet.prepare_submission().is_err());
+    assert_eq!(packet.batches.len(), 2);
+    packet.image_copies[0].regions[0].mip_level = 0;
+    packet.prepare_submission()?;
+    assert_eq!(
+        packet.batches[2].wait_batches,
+        [(1, StageFlags::ALL_COMMANDS)]
+    );
+    Ok(())
+}
+
+#[test]
 fn prepare_submission_preserves_independent_transfer_join_when_graphics_waits_only_compute() {
     let mut packet = frame_packet(
         1,

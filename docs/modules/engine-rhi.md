@@ -38,14 +38,16 @@
   `External`（DLSS/NGX 等原生内核 + 内联回退）、`Acceleration`、`GraphicsSecondary`、`ParallelSecondary`、`ComputeDispatch`、`ComputeDispatchIndirect`、`CopyImageToBuffer`、`BarrierOnly`、`ClearColorImage`、`FillBuffer`、`CopyBuffer`、`SetSplitEvent`、`WaitSplitEvent`。
 - **审计、管线构建与原生桥接契约**　`ResourceAuditFrame` 提供 `import_image` / `image_slot` / `import_buffer` / `record_rejection` / `audit_image` / `audit_buffer` / `audit_sampled_slot` / `audit_pass(queue, pass)` / `before_execute`；`RhiPipelineBuilder` 封装管线编译；`NativeDeviceHandle` 以类型擦除 `Arc<dyn Any + Send + Sync>` 桥接外部原生插件（如 `render-ngx`）。
 
-### `RhiFramePacket::prepare_submission` 四项因果不变量
+### `RhiFramePacket::prepare_submission` 的提交前检查
 
-在将编译后的 `RhiFramePacket` 送入后端提交线程前，`prepare_submission(&mut self)` 强制验证并正规化：
+在将帧包送入后端提交线程前，`prepare_submission(&mut self)` 先检查上传命令和批次，再补全帧尾等待。拒绝非法输入时不追加批次，也不预留时间线值。无上传的空帧仍可提交。
 
-1. **严格前向批次等待**　每条跨队列等待边满足 `wait.source_batch < batch_idx`，且目标源批次已置位 `needs_signal = true`。
+1. **严格前向批次等待**　每条跨队列等待边满足 `wait.source_batch < batch_idx`，源批次已置位 `needs_signal = true`，且消费者等待阶段非空。只有满足这些条件的边才可计入帧尾汇合。
 2. **外部内核契约**　`CompiledPassSubmit::External` 仅允许驻留 `RhiQueueKind::Graphics`，须声明至少一个写入目标、提供非空回退管线且三个调度维度均大于零。
 3. **Split-Barrier 事件配对**　每批至多使用 32 个槽；每个声明槽必须先执行一次 `SetSplitEvent`，再在同批执行至少一次 `WaitSplitEvent`；重复 Set、越界、未使用或未等待的槽在分配时间线值前被拒绝。
 4. **帧尾多队列汇合**　当批次列表为空或末尾批次不在 `Graphics` 队列时，追加空 `Graphics` 批次；从帧尾逆序扫描一次，按队列记录已覆盖的 FIFO 前缀并沿显式等待边扩展覆盖，仅对尚未覆盖的 `AsyncCompute` 与 `Transfer` 尾批次追加 `StageFlags::ALL_COMMANDS` 等待。处理 $B$ 个批次与 $E$ 条等待边耗时 $O(B + E)$，除输出等待边外仅需三个队列计数器。
+
+上传检查在资源审计关闭时也执行。上传两端都须提供有效的非空句柄。缓冲复制用明确的正字节数，禁止 `WHOLE_SIZE` 和两端的偏移加长度溢出。图像仅接受 `Undefined` 新建上传与 `ShaderReadOnlyOptimal` 常驻更新，至少有一个区域，且每个区域的偏移非负、各维尺寸非零、mip 位于声明范围内。实际分配大小、压缩块边界和资源存活期由[设备资源审计](engine-rhi-vulkan.md)核对。
 
 边界回归见 [commands/tests.rs](../../crates/engine-rhi/src/commands/tests.rs)；无头测试通过 `MockResourceAudit::strict()` 核对 RDG 资源导入映射、别名区间与读写审计。
 

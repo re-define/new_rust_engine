@@ -2,7 +2,7 @@
 
 use crate::handles::{
     BufferHandle, CommandBufferHandle, DeviceSize, ImageHandle, ImageViewHandle, PipelineHandle,
-    REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS,
+    REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, WHOLE_SIZE,
 };
 use crate::types::{
     AccessFlags, ClearValue, Extent2D, Extent3D, ImageAspect, ImageLayout, LoadOp, PushConstants,
@@ -430,14 +430,59 @@ impl RhiSubmitBatch {
 }
 
 impl RhiFramePacket {
+    // Check command shape even when the optional device resource audit is disabled.
+    // Backing sizes, compressed block footprints and lifetimes need the device ledger.
+    fn validate_uploads(&self) -> Result<()> {
+        for (index, copy) in self.transfer_copies.iter().enumerate() {
+            ensure!(
+                !copy.src_buffer.is_null()
+                    && !copy.dst_buffer.is_null()
+                    && (1..WHOLE_SIZE).contains(&copy.size)
+                    && copy.src_offset.checked_add(copy.size).is_some()
+                    && copy.dst_offset.checked_add(copy.size).is_some(),
+                "frame {} invalid buffer upload {index}: {copy:?}",
+                self.frame_index
+            );
+        }
+        for (index, copy) in self.image_copies.iter().enumerate() {
+            ensure!(
+                !copy.src_buffer.is_null()
+                    && !copy.dst_image.is_null()
+                    && matches!(
+                        copy.old_layout,
+                        ImageLayout::Undefined | ImageLayout::ShaderReadOnlyOptimal
+                    )
+                    && !copy.regions.is_empty(),
+                "frame {} invalid image upload {index} for {:?} in {:?} ({} regions)",
+                self.frame_index,
+                copy.dst_image,
+                copy.old_layout,
+                copy.regions.len()
+            );
+            for (region_index, region) in copy.regions.iter().enumerate() {
+                let extent = region.extent;
+                ensure!(
+                    region.mip_level < copy.mip_levels
+                        && ![extent.width, extent.height, extent.depth].contains(&0)
+                        && region.dst_offset.iter().all(|&offset| offset >= 0),
+                    "frame {} invalid image upload {index} region {region_index} for {} mips: {region:?}",
+                    self.frame_index,
+                    copy.mip_levels
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Validate submission invariants before reserving timeline values. Ensures the final graphics
     /// signal transitively covers ALL outstanding AsyncCompute and Transfer batches.
     pub fn prepare_submission(&mut self) -> Result<()> {
+        self.validate_uploads()?;
         for (i, batch) in self.batches.iter().enumerate() {
-            for &(source, _) in &batch.wait_batches {
+            for &(source, stage) in &batch.wait_batches {
                 ensure!(
-                    source < i && self.batches[source].needs_signal,
-                    "batch {i} waits on invalid producer {source}"
+                    source < i && self.batches[source].needs_signal && !stage.is_empty(),
+                    "batch {i} waits on invalid producer {source} or stage {stage:?}"
                 );
             }
             batch.validate_passes(i)?;
