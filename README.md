@@ -83,7 +83,7 @@ cargo run --release --locked -p engine-world --example migration_bench
 
 ## 修改与验证
 
-从[模块索引](docs/README.md)找到责任包，先看[接口契约](docs/contracts-and-interfaces.md)和[数据布局](docs/data-structures-and-abi.md)。改动后按[文档规范](docs/writing-guide.md)同步手册。高风险场景的追加要求见[工程约定](AGENTS.md)。
+从[模块索引](docs/README.md)找到责任包，先看[接口契约](docs/contracts-and-interfaces.md)和[数据布局](docs/data-structures-and-abi.md)。改动后按[文档规范](docs/writing-guide.md)同步手册。协作与交付见[工程约定](AGENTS.md)，选用套件和高风险场景的对照方法见[本地验证](docs/automation.md)。
 
 ```powershell
 pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts

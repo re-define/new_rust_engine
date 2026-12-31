@@ -18,10 +18,11 @@ function Assert-SafeTargetPath {
     if (-not $full.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing path outside target/: $full"
     }
-    if (Test-Path -LiteralPath $full) {
-        $item = Get-Item -LiteralPath $full -Force
+    for ($path = $full; $path -ne $root; $path = Split-Path -LiteralPath $path) {
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        $item = Get-Item -LiteralPath $path -Force
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing reparse point / symlink: $full"
+            throw "Refusing reparse point / symlink: $path"
         }
     }
     return $full
@@ -43,60 +44,42 @@ foreach ($rel in $preserved) {
     $hadPreserved[$rel] = Test-Path -LiteralPath (Join-Path $root $rel)
 }
 
-$releaseDirs = @(
+# Never delegate deletion to Cargo. CARGO_TARGET_DIR and build.target-dir can
+# point outside this checkout. Validate every root before deleting the first.
+$paths = @(
+    'target\debug',
     'target\release\deps',
     'target\release\build',
     'target\release\incremental',
     'target\release\.fingerprint',
     'target\release\examples'
 )
-
-$checkDirs = @()
 if (-not $KeepChecks) {
     $checksRoot = Assert-SafeTargetPath 'target\tmp\checks'
     if (Test-Path -LiteralPath $checksRoot -PathType Container) {
-        $checkDirs = @(
-            Get-ChildItem -LiteralPath $checksRoot -Force |
-                ForEach-Object {
-                    if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                        throw "Refusing reparse point under checks: $($_.FullName)"
-                    }
-                    Join-Path 'target\tmp\checks' $_.Name
-                }
-        )
-    }
-}
-
-$mode = if ($Apply) { 'APPLY' } else { 'DRY-RUN' }
-Write-Host "clean-cache [$mode] | repo: $root"
-
-Push-Location $root
-try {
-    $cleanArgs = if ($Apply) { @('clean', '--profile', 'dev') } else { @('clean', '--profile', 'dev', '--dry-run', '--verbose') }
-    Write-Host "==> cargo $cleanArgs"
-    $cleanOut = & cargo @cleanArgs 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        $cleanOut | Write-Host
-        throw "cargo clean failed (exit $LASTEXITCODE)"
-    }
-    if ($Apply) {
-        $cleanOut | Write-Host
-    } else {
-        $cleanOut | Select-Object -Last 5 | Write-Host
-    }
-
-    foreach ($rel in ($releaseDirs + $checkDirs)) {
-        $full = Assert-SafeTargetPath $rel
-        if (-not (Test-Path -LiteralPath $full)) { continue }
-        if ($Apply) {
-            Remove-Item -LiteralPath $full -Recurse -Force
-            Write-Host "Removed: $rel"
-        } else {
-            Write-Host "Would remove: $rel"
+        foreach ($entry in Get-ChildItem -LiteralPath $checksRoot -Force) {
+            $paths += Join-Path 'target\tmp\checks' $entry.Name
         }
     }
-} finally {
-    Pop-Location
+}
+$mode = if ($Apply) { 'APPLY' } else { 'DRY-RUN' }
+Write-Host "clean-cache [$mode] | repo: $root"
+$targets = foreach ($rel in $paths) {
+    $full = Assert-SafeTargetPath $rel
+    if (Test-Path -LiteralPath $full) {
+        $link = Get-ChildItem -LiteralPath $full -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1
+        if ($link) { throw "Refusing nested reparse point: $($link.FullName)" }
+        $rel
+    }
+}
+foreach ($rel in $targets) {
+    if ($Apply) {
+        $full = Assert-SafeTargetPath $rel
+        Remove-Item -LiteralPath $full -Recurse -Force
+        Write-Host "Removed: $rel"
+    } else {
+        Write-Host "Would remove: $rel"
+    }
 }
 
 Write-Host '==> Preserved deliverables check'

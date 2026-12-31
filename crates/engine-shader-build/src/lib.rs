@@ -119,22 +119,25 @@ fn clean_watch_path(path: &Path) -> PathBuf {
 /// only watches real existing shader files on disk (never emitting Cargo watch paths for
 /// `OUT_DIR`-generated headers such as `engine_layout.slang` or `engine_structs.slang`,
 /// which would otherwise force Cargo to treat `build.rs` as permanently dirty).
-fn collect_transitive_shader_watches(
+/// Entries are paths relative to `shader_dir` including `.slang`. The build and
+/// repository audit use the same dependency closure, including local includes.
+pub fn shader_dependencies(
     shader_dir: &Path,
-    targets: &[ShaderTarget],
-) -> BTreeSet<PathBuf> {
+    entries: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> std::io::Result<BTreeSet<PathBuf>> {
     let mut watched = BTreeSet::new();
-    let mut queue: Vec<PathBuf> = targets
-        .iter()
-        .map(|t| shader_dir.join(format!("{}.slang", t.source)))
-        .collect();
+    let mut queue: Vec<_> = entries.into_iter().map(|p| shader_dir.join(p)).collect();
     while let Some(path) = queue.pop() {
         let clean = clean_watch_path(&path);
         if !watched.insert(clean.clone()) {
             continue;
         }
-        let src = fs::read_to_string(&clean)
-            .unwrap_or_else(|e| panic!("read shader dependency {}: {e}", clean.display()));
+        let src = fs::read_to_string(&clean).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("read shader dependency {}: {e}", clean.display()),
+            )
+        })?;
         let parent = clean.parent().unwrap_or(shader_dir);
         for line in src.lines() {
             let trimmed = line.trim();
@@ -163,11 +166,12 @@ fn collect_transitive_shader_watches(
             }
         }
     }
-    watched
+    Ok(watched)
 }
 
 fn emit_transitive_shader_watches(shader_dir: &Path, targets: &[ShaderTarget]) {
-    for clean in collect_transitive_shader_watches(shader_dir, targets) {
+    let entries = targets.iter().map(|t| format!("{}.slang", t.source));
+    for clean in shader_dependencies(shader_dir, entries).expect("resolve shader dependencies") {
         println!("cargo:rerun-if-changed={}", clean.display());
     }
 }

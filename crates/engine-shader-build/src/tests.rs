@@ -17,8 +17,7 @@ fn output_stem_preserves_raster_vs_compute_extension() {
 #[test]
 fn transitive_watches_ignore_missing_generated_headers() {
     let shader_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
-    let watched =
-        collect_transitive_shader_watches(&shader_dir, &[ShaderTarget::cs("geometry/hiz_build")]);
+    let watched = shader_dependencies(&shader_dir, ["geometry/hiz_build.slang"]).unwrap();
     assert!(
         watched.len() >= 2,
         "expected hiz_build and imported core.common"

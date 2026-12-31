@@ -21,7 +21,7 @@
 | 排查画质或性能回归 | [评测工具](modules/engine-harness.md) · [验收数据](validation.md) | [真机夹具](modules/engine-gpu-tests.md) · [自动化](automation.md) |
 | 拆包、重构或交接维护 | [架构与线程](architecture.md) · [跨包契约](contracts-and-interfaces.md) | [逐包审查](module-review.md) · [架构审计](architecture-audit.md) |
 
-[工程约定](../AGENTS.md)说明基线、测试、提交与交付要求。在仓库根目录执行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts` 可复查索引、分层、源码引用和全部手册。
+[工程约定](../AGENTS.md)说明基线、测试、提交与交付要求。在仓库根目录执行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts` 可复查索引、分层、源码引用、手册及可执行示例。流送、独立导出与整机检查见[验证套件](automation.md)。
 
 ## 六层模块目录
 

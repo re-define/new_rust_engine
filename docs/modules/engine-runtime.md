@@ -102,8 +102,8 @@ crates/engine-runtime/
 本包 `tests/` 托管全仓库三组纯 CPU 自动化契约测试（统一编排与详细检查项见 [自动化手册](../automation.md) 与 [契约与接口](../contracts-and-interfaces.md)）：
 
 - [`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)：基于离线 Cargo 元数据与共享 [分层表](../../crates/engine-runtime/tests/module_boundaries/layers.rs) 校验六层依赖方向、特性转发与源码隔离（`cargo test -p engine-runtime --test module_boundaries`）。
-- [`documentation.rs`](../../crates/engine-runtime/tests/documentation.rs)：核对模块手册、分层清单、架构图、源码树与大小写敏感的本地文件引用（`cargo test -p engine-runtime --test documentation`）。
-- [`repo_hygiene.rs`](../../crates/engine-runtime/tests/repo_hygiene.rs)：校验 `#[allow]` 禁令、环境变量白名单、着色器目录与孤立检测、文件行数上限、GPU `#[ignore]` 隔离及门禁过滤名（`cargo test -p engine-runtime --test repo_hygiene`）。
+- [`documentation.rs`](../../crates/engine-runtime/tests/documentation.rs)：核对模块手册、分层清单、架构图、源码树、Markdown 标题锚点、命令中的包名与脚本路径、区分大小写的本地文件引用（`cargo test -p engine-runtime --test documentation`）。
+- [`repo_hygiene.rs`](../../crates/engine-runtime/tests/repo_hygiene.rs)：校验 `#[allow]` 禁令、环境变量白名单、着色器入口与传递依赖可达性、文件行数上限、GPU `#[ignore]` 隔离及门禁过滤名（`cargo test -p engine-runtime --test repo_hygiene`）。
 
 ### 关联文档
 

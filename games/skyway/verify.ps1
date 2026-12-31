@@ -24,33 +24,7 @@ function Assert-Condition([bool]$Passed, [string]$Reason) {
     if (-not $Passed) { throw $Reason }
 }
 
-function Invoke-Player([string]$Name, [string[]]$Options) {
-    $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = $exe
-    $info.WorkingDirectory = $Game
-    $info.UseShellExecute = $false
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $info.StandardOutputEncoding = $info.StandardErrorEncoding = [Text.Encoding]::UTF8
-    if ($Options -contains '--verify') { $info.WindowStyle = 'Hidden' }
-    $info.Environment.Clear()
-    foreach ($key in 'SystemRoot','WINDIR','LOCALAPPDATA','USERPROFILE','TEMP','TMP','APPDATA','PROGRAMDATA','COMSPEC','SystemDrive','ProgramFiles') {
-        $info.Environment[$key] = [Environment]::GetEnvironmentVariable($key)
-    }
-    $info.Environment['PATH'] = "$env:WINDIR\System32;$env:WINDIR"
-    foreach ($option in $Options) { $info.ArgumentList.Add($option) }
-    $process = [Diagnostics.Process]::Start($info)
-    try {
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        $process.WaitForExit()
-        $log = Join-Path $Report "$Name.log"
-        Set-Content -LiteralPath $log -Value ($stdout.Result + $stderr.Result) -Encoding utf8
-        Assert-Condition ($process.ExitCode -eq 0) "$Name returned $($process.ExitCode). See $log"
-    } finally {
-        $process.Dispose()
-    }
-}
+. (Join-Path $PSScriptRoot 'player-process.ps1')
 
 function Assert-RenderSample($rt, $i) {
     $g = $rt.geometry

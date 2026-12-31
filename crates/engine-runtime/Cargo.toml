@@ -28,6 +28,8 @@ render-post.workspace = true
 render-shadow.workspace = true
 
 [dev-dependencies]
+engine-shader-build.workspace = true
+proc-macro2 = { version = "1", features = ["span-locations"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

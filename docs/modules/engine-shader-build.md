@@ -42,7 +42,7 @@ $$
 
 #### 传递着色器依赖闭包扫描与并行 `slangc` 调度
 
-1. **DFS 依赖扫描（`collect_transitive_shader_watches` / `emit_transitive_shader_watches`）**　从目标列表对应的 `shaders/` 分类路径 `.slang` 文件出发，逐行解析 `#include "..."`（优先当前目录，回退至 `shaders/` 根目录）与 `import core.common;`（映射为 `shaders/core/common.slang`），仅对物理存在的文件（`path.is_file()`）剥离 Windows `\\?\` Verbatim 前缀后输出 `cargo:rerun-if-changed=`，跳过生成于 `OUT_DIR` 的 `engine_layout.slang`、`engine_structs.slang`、`vfx_structs.slang` 与 `hud_structs.slang`。通过 `BTreeSet` 去重并确定输出顺序；源码或已发现依赖读取失败时显式报错。`ShaderTarget::output_stem` 按阶段生成 `.comp.spv`（Compute）与 `.spv`（Raster）。
+1. **DFS 依赖扫描（`shader_dependencies` / `emit_transitive_shader_watches`）**　从目标列表对应的 `shaders/` 分类路径 `.slang` 文件出发，逐行解析 `#include "..."`（优先当前目录，回退至 `shaders/` 根目录）与 `import core.common;`（映射为 `shaders/core/common.slang`），仅对物理存在的文件（`path.is_file()`）剥离 Windows `\\?\` Verbatim 前缀后输出 `cargo:rerun-if-changed=`，跳过生成于 `OUT_DIR` 的 `engine_layout.slang`、`engine_structs.slang`、`vfx_structs.slang` 与 `hud_structs.slang`。通过 `BTreeSet` 去重并确定输出顺序；源码或已发现依赖读取失败时显式报错。`ShaderTarget::output_stem` 按阶段生成 `.comp.spv`（Compute）与 `.spv`（Raster）。
 2. **并行编译**　调度前校验同一目标列表内 SPIR-V 输出路径与 Rust 符号名均唯一。线程数取 `NUM_JOBS`（缺省为系统可用并行度）并夹限在 `1..=targets.len()`，在 `std::thread::scope` 内通过共享 `AtomicUsize` 游标动态领取目标调用 `slangc`，随后直接在工作线程内存中执行 `reflect_push_constant_bytes` 反射：
    ```text
    slangc [-fp-mode precise] [-DK=V ...] <src> -I shaders -I <OUT_DIR> -O2 -target spirv -profile spirv_1_6 \
@@ -73,7 +73,7 @@ $$
 
 | 源码文件 | 核心公开类型与函数 | 职责说明 |
 | :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-shader-build/src/lib.rs) | `ShaderTarget`（含 `.define(k, v)` / `.precise()`）、`compile_crate_shaders` | 编译目标 DSL、传递依赖追踪、并发 `slangc` 调度与单目标编译入口 `compile_target` |
+| [`src/lib.rs`](../../crates/engine-shader-build/src/lib.rs) | `ShaderTarget`（含 `.define(k, v)` / `.precise()`）、`compile_crate_shaders`、`shader_dependencies` | 编译目标 DSL、传递依赖追踪、并发 `slangc` 调度与单目标编译入口 `compile_target` |
 | [`src/spirv.rs`](../../crates/engine-shader-build/src/spirv.rs) | `inject_per_primitive_ext`、`reflect_push_constant_bytes` | 32 位 SPIR-V 字流解码、`PushLayout` 推送常量跨度反射（`<= 128 B`）与 `PerPrimitiveEXT` 字节码重写 |
 | [`src/tests.rs`](../../crates/engine-shader-build/src/tests.rs) | 构建契约测试 | 覆盖阶段文件名、传递依赖、缺失逐图元输入与结构体偏移 |
 | [`src/structs.rs`](../../crates/engine-shader-build/src/structs.rs) | `FieldType`、`FieldSpec`、`StructSpec`、`write_engine_structs` | 校验 Vulkan Scalar Layout 对齐，生成 Slang 定义及 Rust `size_of` / `offset_of!` 断言 |
@@ -83,5 +83,7 @@ $$
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-shader-build`。
+
+新增目标时在构建脚本使用 `ShaderTarget` 的源路径参数。构建和仓库孤立文件检查共用 `shader_dependencies`，入口相对 `shaders/` 且带后缀，返回去重后的绝对文件路径。新增构造形式时同步迁移[入口识别](../../crates/engine-runtime/tests/repo_hygiene/lexer.rs)。
 
 反射失败时先定位目标与首个不一致字段，再看布局模式和编译参数。改公共头时重建全部依赖包，确认没有遗漏的着色器目标。

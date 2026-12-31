@@ -58,7 +58,10 @@
 
 ```powershell
 cargo test --locked -p game-skyway --lib
+pwsh -NoProfile -File scripts/check.ps1 -Suite Game
 ```
+
+[发布检查](../../games/skyway/check-export.ps1)只向本轮新建的外部临时包注入文件损坏。恢复后核对每轮的 EXE 与清单哈希。[启动器](../../games/skyway/player-process.ps1)从游戏目录启动，单次进程超时五分钟。按阶段查看 `game/` 内各目录的 `summary.json` 及运行日志。
 
 [移动回归](../../games/skyway/src/movement/tests.rs)覆盖 30、60、144、240 Hz 一致性、回滚、时机边界、次数与体力、低顶阻力和双击失效。[组合动作录像](../../games/skyway/traversal-input.json)由 `-Traversal` 选择，[断言](../../games/skyway/check-traversal.ps1)检查位移、胶囊、关节和相机。抓图时还检查冲刺跳蓝条及低梁下的遮挡。
 

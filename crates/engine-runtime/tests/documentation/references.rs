@@ -1,6 +1,7 @@
 use super::{Workspace, markdown};
 use anyhow::{Context, Result, bail, ensure};
 use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -54,19 +55,111 @@ fn resolve(root: &Path, base: &Path, target: &str, allow_glob: bool) -> Result<P
     Ok(path)
 }
 
-fn link(root: &Path, document: &Path, url: &str) -> Result<()> {
-    let target = url.split(['#', '?']).next().unwrap();
-    if target.is_empty()
-        || target.starts_with("//")
+// Match the local manual's heading convention, including inline code, CJK
+// and repeated headings. Never use a line inside a fenced example as a title.
+fn anchors(source: &str) -> BTreeSet<String> {
+    let mut result = BTreeSet::new();
+    let mut title = None;
+    for event in markdown(source) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => title = Some(String::new()),
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(title) = &mut title {
+                    title.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                let slug: String = title
+                    .take()
+                    .unwrap()
+                    .trim()
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' '))
+                    .map(|c| if c == ' ' { '-' } else { c })
+                    .collect();
+                if !result.insert(slug.clone()) {
+                    let mut n = 1;
+                    while !result.insert(format!("{slug}-{n}")) {
+                        n += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+fn link(root: &Path, document: &Path, source: &str, url: &str) -> Result<()> {
+    let (path, fragment) = url.split_once('#').unwrap_or((url, ""));
+    let target = path.split('?').next().unwrap();
+    if target.starts_with("//")
         || target.contains("://")
         || target.starts_with("mailto:")
         || target.starts_with("data:")
     {
         return Ok(());
     }
-    let decoded =
-        urlencoding::decode(target).with_context(|| format!("invalid URL encoding: {target}"))?;
-    resolve(root, document.parent().unwrap(), &decoded, false)?;
+    let path = if target.is_empty() {
+        document.to_owned()
+    } else {
+        let decoded = urlencoding::decode(target)
+            .with_context(|| format!("invalid URL encoding: {target}"))?;
+        resolve(root, document.parent().unwrap(), &decoded, false)?
+    };
+    if !fragment.is_empty() && path.extension().is_some_and(|e| e == "md") {
+        let contents;
+        let page = if path == document {
+            source
+        } else {
+            contents = super::read(&root.join(path))?;
+            &contents
+        };
+        let id = urlencoding::decode(fragment)?;
+        ensure!(
+            anchors(page).contains(id.as_ref()),
+            "missing heading: {url}"
+        );
+    }
+    Ok(())
+}
+
+// Limit interpretation to literal root commands. Never execute the Markdown.
+fn command(repo: &Workspace, line: &str) -> Result<()> {
+    let mut words = line.split_whitespace();
+    match words.next() {
+        Some("cargo") => {
+            let mut args = words.take_while(|w| *w != "--");
+            while let Some(arg) = args.next() {
+                let name = match arg {
+                    "-p" | "--package" => Some(args.next().context("missing Cargo package")?),
+                    _ => arg.strip_prefix("--package="),
+                };
+                if let Some(name) = name
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                {
+                    ensure!(
+                        repo.packages.contains_key(name),
+                        "unknown package in command: {name}"
+                    );
+                }
+            }
+        }
+        Some("pwsh") => {
+            if let Some(file) = words
+                .skip_while(|w| *w != "-File")
+                .nth(1)
+                .map(|s| s.trim_matches(['"', '\'']))
+                && (file.starts_with("scripts/") || file.starts_with("games/"))
+            {
+                resolve(&repo.root, Path::new(""), file, false)?;
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -196,15 +289,17 @@ pub(super) fn check(repo: &Workspace, document: &Path, source: &str) -> Vec<Stri
         };
         let result = match event {
             Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
-                link(&repo.root, document, &dest_url).with_context(|| location(0))
+                link(&repo.root, document, source, &dest_url).with_context(|| location(0))
             }
-            Event::Code(code) if range.start < history => {
-                source_path(repo, package, &code).with_context(|| location(0))
-            }
+            Event::Code(code) if range.start < history => command(repo, &code)
+                .and_then(|()| source_path(repo, package, &code))
+                .with_context(|| location(0)),
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(kind)))
-                if kind.as_ref() == "text" =>
+                if matches!(
+                    kind.as_ref(),
+                    "text" | "powershell" | "pwsh" | "sh" | "bash"
+                ) =>
             {
-                let Some(package) = package else { continue };
                 let mut block = String::new();
                 for (event, _) in events
                     .by_ref()
@@ -214,7 +309,14 @@ pub(super) fn check(repo: &Workspace, document: &Path, source: &str) -> Vec<Stri
                         block.push_str(&text);
                     }
                 }
-                source_tree(&repo.root, package, &block, location)
+                if kind.as_ref() == "text" {
+                    let Some(package) = package else { continue };
+                    source_tree(&repo.root, package, &block, location)
+                } else {
+                    block.lines().enumerate().try_for_each(|(i, line)| {
+                        command(repo, line).with_context(|| location(i + 1))
+                    })
+                }
             }
             _ => continue,
         };
@@ -229,7 +331,11 @@ pub(super) fn check(repo: &Workspace, document: &Path, source: &str) -> Vec<Stri
 fn markdown_checks_local_links_images_and_case_but_skips_examples() {
     let repo = &super::WORKSPACE;
     let doc = Path::new("docs/README.md");
-    let good = r#"[`cargo`][manifest] [docs](./modules/) [fragment](#heading) [remote](https://example.org)
+    let good = r#"# Heading
+## 单元 `Test_Name`
+## 单元 `Test_Name`
+[duplicate](#单元-test_name-1) [encoded](#%E5%8D%95%E5%85%83-test_name) [cross](modules/game-skyway.md#移动与体力)
+[`cargo`][manifest] [docs](./modules/) [fragment](#heading) [remote](https://example.org)
 
 [manifest]: ../Cargo%2Etoml?raw=1#workspace "manifest"
 
@@ -237,9 +343,20 @@ fn markdown_checks_local_links_images_and_case_but_skips_examples() {
 
 ```rust
 [dummy](missing.md)
+cargo test -p this-is-not-a-shell-command
+```
+
+```powershell
+cargo test --locked -p engine-world --lib -- -p not-a-package
+pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts
 ```"#;
     assert!(check(repo, doc, good).is_empty());
     for bad in [
+        "# Actual\n\n[x](#retired)",
+        "```text\n# example\n```\n[x](#example)",
+        "[x](modules/engine-sim.md?plain=1#missing-title)",
+        "`cargo test -p missing-library --lib`",
+        "```powershell\npwsh -NoProfile -File scripts/missing.ps1\n```",
         "[x](../cargo.toml)",
         "[x](Modules/engine-ui.md)",
         "[x](README.md/)",

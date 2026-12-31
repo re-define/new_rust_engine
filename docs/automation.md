@@ -4,9 +4,9 @@
 
 | 当前改动 | 首次运行 | 如何判断下一步 |
 | --- | --- | --- |
-| 文档、依赖或目录 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts` | 查看包名、层级、链接和手册结构。改示例还需运行对应包测试 |
-| 流送与跨区 | `cargo test --locked -p engine-world -p engine-sim` | 核对取消、重访、顺序和容量，再按[实测方法](validation.md)运行两种基准 |
-| 独立游戏与发布 | `cargo test --locked -p engine-player -p game-skyway --lib` | 完成[发布](game-projects.md)后从游戏目录执行[窗口路线验收](game-validation.md)。工作区单测不包含此独立步骤 |
+| 文档、依赖或目录 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts` | 查手册、边界、脚本和可执行示例。外链和说明是否符合行为仍需人工核对 |
+| 流送与跨区 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Streaming` | 对照收敛、P95、卸载、激活查询和迁移，再核对[流送实测](validation.md)条件 |
+| 独立游戏与发布 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Game` | 查[发布](game-projects.md)完整性与[两条窗口路线](game-validation.md)，物理输入单列 |
 | 场景音频 | `cargo test --locked -p engine-audio --features native` | 采样验证使用内存后端。真实设备用[播放探针](modules/engine-audio.md)单独验证 |
 | 图形与窗口 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu` | 读取每个场景的资源、队列、画质和窗口日志，缺设备时记录未覆盖项 |
 | 准备交付 | `pwsh -NoProfile -File scripts/check.ps1 -Suite All` | 确认真机套件实际运行，带 SDK 时加 `-Dlss` |
@@ -23,36 +23,36 @@ git config --local core.hooksPath .githooks
 git rev-parse --git-path hooks/pre-push
 ```
 
-钩子仅对含待推送内容的引用运行（纯删除跳过 GPU）。推送目标树必须与当前检出树一致；验证前后均核对已跟踪文件，并拒绝源码、脚本、资产、文档与着色器目录存在未跟踪且未忽略的输入文件。不同分支须分别检出验证。
+钩子跳过纯删除。非删除引用要求目标树与当前 HEAD 相同，已有远端引用还要通过 `git diff --check`。核对实际工作树和待推送对象，验证前后都拒绝未提交修改及输入目录内未跟踪且未忽略的文件，包括 `games/`。不同版本分别检出验证。
 
 ## 手动执行与检查套件
 
-在仓库根目录用 PowerShell 7（钩子以 `pwsh -NoProfile -NonInteractive` 调用，可用 `pwsh --version` 确认）执行：
-
-```powershell
-.\scripts\check.ps1 -Suite Contracts
-.\scripts\check.ps1 -Suite Workspace
-.\scripts\check.ps1 -Suite Gpu
-.\scripts\check.ps1 -Suite All -Dlss
-```
+在仓库根目录用 PowerShell 7 运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite <套件>`。脚本校验每步退出码与关键用例，避免过滤名失效时空跑成功。
 
 | 套件 | 执行内容 |
 | --- | --- |
-| `Contracts` | 依赖边界（`module_boundaries`）、文档一致性（`documentation`）与仓库卫生（`repo_hygiene`），不创建 GPU 设备。 |
-| `Workspace`（默认） | `cargo fmt --check`、全工作区 Clippy 零警告、`Contracts`、无界面 `citadel-studio`（`--no-default-features`）Clippy/单测、`engine-input --features native`、`engine-audio --features native`（采样验证使用内存输出）及全工作区单测（含少量低层 Vulkan 单测）。 |
-| `Gpu` | 串行执行 `optical_shader_contracts`、`engine-gpu-tests`、Release 宿主构建、双场景基准与画质门禁、日间 VSM 及两项 GPUI 窗口开关验收。 |
-| `All`（推送默认） | 依次执行 `Workspace` 与 `Gpu`；检测到 `NGX_SDK_ROOT` 或 `target/ngx-sdk` 时，钩子自动附加 `-Dlss`（追加 `dlss` 特性 Clippy 与全套 GPU 测试）。 |
+| `Contracts` | 解析 PowerShell 文件，检查架构、文档与仓库规则。单独执行时追加 UAF、音频场景烘焙及 HUD 和仿真文档测试。无需创建 GPU 设备 |
+| `Workspace`（默认） | 格式、所有目标 Clippy 零警告、三组契约、无界面 Studio、原生输入与内存音频、全工作区测试。工作区已覆盖上述示例，含少量底层 Vulkan 设备测试 |
+| `Streaming` | Release 下分别对 10 万行 mesh 和 linked 区块运行 `partition_bench`，再运行 240 轮 `migration_bench`。校验顺序、容量与句柄，耗时只记录，不以单次波动判退化 |
+| `Gpu` | 串行运行光学与 GPU 测试、Release 宿主、双场景队列与画质门禁、日间 VSM、两项 GPUI 窗口验收 |
+| `Game` | [临时发布脚本](../games/skyway/check-export.ps1)新建仓库外的 Windows x64 Release 目录，校验原包、缺文件、等长改写与恢复。隔离搜索路径，分开执行两条路线的资源校验和抓图，覆盖冷缓存、热缓存、禁写缓存。报告保留在仓库，结束时清理本轮临时包 |
+| `All` | 按顺序执行 `Workspace`、`Streaming`、`Gpu` 和 `Game`。推送前钩子在本地执行全套，检测到 `NGX_SDK_ROOT` 或 `target/ngx-sdk` 时追加 `-Dlss` 的特性检查及 GPU 测试 |
 
 每轮输出写入独占目录 `target/tmp/checks/<时间>/`（`-ReportName` 可自定义新名，禁止复用旧目录）。窗口验证会短暂弹出 Studio 并自动关闭，期间保持桌面可用且勿手动提前关闭；脚本直接启动 Cargo JSON 返回的本次构建产物，校验时的 FPS 不作性能对照。
 
-[仓库卫生测试](../crates/engine-runtime/tests/repo_hygiene.rs)在同一进程内按路径排序读取一次 `crates`、`apps`、`scenes`、`games` 的 Rust 源码。各规则独立报告错误，读文件失败会带出路径。运行中改动源码后要重新执行检查。
+### 何时还要做对照
+
+- **交互与设备**。逻辑回放能验证调度和渲染。改宿主与输入时另查失焦、控制台切换、场景热切、重载、手柄断连，分别记录模拟事件、窗口操作和物理设备。
+- **流送与内存**。用全量查询对照结果与顺序，覆盖限额、取消、收敛、卸载和重访。驻留问题追加至少 240 帧路线。区分活跃字节、池保留、容量高水位和进程内存，局部测速不能换算成整帧收益。
+- **GPU 与光照**。核对 `live = 0`、`faults = 0`，正常负载零溢出帧、零队列溢出和实例丢弃。超限另验回退、重试和恢复。改阴影或光追时按设备选 `--ray-backend khr-tlas`、`--ray-backend khr`、`--rays screen` 并核对实际后端。涉及 NGX 时另验初始化与运行中失败回退。
+- **画质与性能**。同机位检查亮度、裂缝、遮挡、残影和 HUD 顺序。记录版本、资产格式、设备驱动、特性、分辨率、机位、时钟、缓存、预热与样本。一次只改一项，同路线交替新旧，报告中位数、波动、尾部与显存。区分游戏线程、渲染线程、帧槽等待和 GPU 时间，不能累加并发队列。详见[实测方法](validation.md)。
 
 ## 根据失败日志定位责任包
 
 - **[架构边界](../crates/engine-runtime/tests/module_boundaries.rs)**：基于离线锁定 Cargo 元数据校验六层拓扑、直接与传递依赖、可选特性转发及后端泄漏，先查报错依赖链再对照[接口契约](contracts-and-interfaces.md)。
-- **[文档一致性](../crates/engine-runtime/tests/documentation.rs)**：按 Cargo 元数据核对每个包的手册、分层表与架构图，检查本地链接、源码树和大小写。[结构检查](../crates/engine-runtime/tests/documentation/maintenance.rs)按[文档规范](writing-guide.md)要求四个有正文的章节、本包实现入口及验证命令。外链、锚点与自然语言仍需人工复核。UAF 动画图示例由 `engine-uaf` 测试验证。
-- **[仓库卫生](../crates/engine-runtime/tests/repo_hygiene.rs)**：扫描 `crates/`、`apps/`、`scenes/` 与 `shaders/`，禁止 `#[allow(dead_code/too_many_arguments/warnings)]`，限制 `env::var*` / `env!` 为工具链与 SDK 白名单字面量，校验 `.slang` 位于规范子目录且零孤立，强制生产文件 `<= 700` 行 / 测试文件 `<= 800` 行，强制 `engine-gpu-tests` 全量 `#[ignore]` 并禁止非 GPU 单测滥用 `#[ignore]` 或新增 `VulkanDevice::new`，同时验证 `scripts/check.ps1` 与 `scripts/check-gpu.ps1` 必跑测试名存在。
-- **[安全缓存清理](../scripts/clean-cache.ps1)**：推送核实后运行，默认 dry-run，`-Apply` 执行（`-KeepChecks` 保留报告）。存在活跃 `cargo`/`rustc`/`citadel-studio` 进程或越界/重解析点路径时拒绝执行，仅清理 `target/debug`、`target/release/{deps,build,incremental,.fingerprint,examples}` 与 `target/tmp/checks/*`，并核验 `target/ngx-sdk`、`target/release/citadel-studio.exe` 与 `assets/baked_dag` 完好。
+- **[文档一致性](../crates/engine-runtime/tests/documentation.rs)** 根据 Cargo 元数据检查手册、分层表、架构图、源码树、相对链接的实际大小写及 Markdown 锚点。检查直接写出的 Cargo 包名和 PowerShell 脚本路径，不执行文档里的任意命令。[编写规范](writing-guide.md)区分已执行示例与需人工核实的说明。
+- **[仓库卫生](../crates/engine-runtime/tests/repo_hygiene.rs)** 一次读取 `crates/`、`apps/`、`scenes/` 和 `games/` 的 Rust 文件。按词法单元检查直接和条件 `allow`、环境变量字面量白名单、测试忽略属性、测试设备创建与固定用例名。生产文件上限 700 行，测试文件 800 行。着色器由编译目标和设备测试入口沿 [Slang 依赖](modules/engine-shader-build.md)检查可达性。宏展开、别名和运行时行为仍须结合编译与实测。
+- **[缓存清理](../scripts/clean-cache.ps1)** 默认预演，`-Apply` 执行，`-KeepChecks` 保留报告。先检查构建与 Studio 进程、目标及其父目录和子树的重解析点。只清理本仓库 `target/debug`、`target/release/{deps,build,incremental,.fingerprint,examples}` 与 `target/tmp/checks/*`，不跟随自定义 Cargo 输出目录。核对 NGX SDK、Studio 可执行文件与烘焙资产仍在。
 - **[GPU 验收脚本](../scripts/check-gpu.ps1)**：基准同时启用 `--validate-resources` 与 `--check-queues standard`，要求 `live = 0, faults = 0` 且零溢出/丢弃；晴天 13.5 时 VSM 路线额外核对阴影页命中与体素投影，独立[日间对照](../crates/engine-gpu-tests/tests/gpu_suite/optics/daylight.rs)验证同机位开关与恢复前后的受光差异。
 - **画质门禁（`--quality-gate`）**：固定原生 1280×720 TAA，校验亮度、对比度、几何覆盖、深度变化（含原始与排除 1 ULP 舍入）、抖动相位、运动与三帧反转。排查先看 `quality.json` 的 `failures` / `limits` / `cases`，再查 PNG、热力图与可见性 CSV；阈值详见[采集手册](modules/engine-harness.md)。
 - **GPUI 窗口验收**：校验主窗口有效视口、默认无面板、`--ui-tab assets` 显示资产面板及退出零残留资源；单进程超 5 分钟自动终止并判失败，结合 stdout/stderr 日志定位。

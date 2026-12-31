@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Contracts', 'Workspace', 'Gpu', 'All')]
+    [ValidateSet('Contracts', 'Workspace', 'Streaming', 'Gpu', 'Game', 'All')]
     [string]$Suite = 'Workspace',
     [switch]$Dlss,
     [ValidatePattern('^[A-Za-z0-9_-]+$')]
@@ -27,6 +27,11 @@ function Invoke-CargoCheck {
 }
 
 function Invoke-ContractChecks {
+    foreach ($script in Get-ChildItem -LiteralPath 'scripts', 'games' -Filter '*.ps1' -File -Recurse) {
+        $parseErrors = $null
+        [void][Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$parseErrors)
+        if ($parseErrors.Count) { throw "Invalid PowerShell in $($script.FullName) `n$parseErrors" }
+    }
     Invoke-CargoCheck 'boundaries' @('test', '--locked', '-p', 'engine-runtime', '--test', 'module_boundaries') @(
         'feature_packages_do_not_import_their_consumers_or_peers', 'rdg_core_has_zero_vulkan_imports',
         'render_features_and_reconstruction_have_zero_vulkan_leaks'
@@ -37,8 +42,16 @@ function Invoke-ContractChecks {
     )
     Invoke-CargoCheck 'hygiene' @('test', '--locked', '-p', 'engine-runtime', '--test', 'repo_hygiene') @(
         'no_forbidden_allow_attributes', 'env_vars_restricted_to_toolchain_allowlist',
-        'shader_directory_layout_and_no_orphans'
+        'shader_directory_layout_and_no_orphans', 'test_ignore_and_vulkan_device_isolation',
+        'rust_source_file_size_ceiling', 'gate_scripts_pinned_tests_exist'
     )
+}
+
+function Invoke-StreamingChecks {
+    foreach ($profile in 'mesh', 'linked') {
+        Invoke-CargoCheck "partition-$profile" @('run', '--locked', '--release', '-p', 'engine-world', '--example', 'partition_bench', '--', '100000', '4', 'wcell', $profile)
+    }
+    Invoke-CargoCheck 'migration' @('run', '--locked', '--release', '-p', 'engine-world', '--example', 'migration_bench', '--', '240')
 }
 
 function Invoke-WorkspaceChecks {
@@ -66,11 +79,22 @@ try {
     # Never let a previous passing report satisfy a new run.
     New-Item -ItemType Directory -Path $reports | Out-Null
     Write-Host "PowerShell $($PSVersionTable.PSVersion) | $Suite | $reports"
-    if ($Suite -eq 'Contracts') { Invoke-ContractChecks }
+    if ($Suite -eq 'Contracts') {
+        Invoke-ContractChecks
+        # The workspace suite already runs these unit tests and doctests.
+        Invoke-CargoCheck 'movement' @('test', '--locked', '-p', 'engine-uaf')
+        $audioCook = 'build_cpu_and_cook_cells_run_without_vulkan'
+        Invoke-CargoCheck 'audio-example' @('test', '--locked', '-p', 'engine-sim', '--lib', $audioCook) @($audioCook)
+        Invoke-CargoCheck 'examples' @('test', '--locked', '-p', 'engine-hud', '-p', 'engine-sim', '--doc')
+    }
     if ($Suite -in @('Workspace', 'All')) { Invoke-WorkspaceChecks }
+    if ($Suite -in @('Streaming', 'All')) { Invoke-StreamingChecks }
     if ($gpu) {
         . (Join-Path $PSScriptRoot 'check-gpu.ps1')
         Invoke-GpuChecks
+    }
+    if ($Suite -in @('Game', 'All')) {
+        & (Join-Path $PSScriptRoot '../games/skyway/check-export.ps1') -Report (Join-Path $reports 'game')
     }
     Write-Host "Passed $Suite. Reports: $reports"
 } finally {

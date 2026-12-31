@@ -67,14 +67,6 @@ const ALLOWED_UNIGNORED_VULKAN_TEST_FILES: &[&str] = &[
     "crates/engine-rhi-vulkan/src/rhi_thread/tests.rs",
 ];
 
-const FORBIDDEN_ALLOW_LINTS: &[&str] = &[
-    "dead_code",
-    "too_many_arguments",
-    "clippy::too_many_arguments",
-    "warnings",
-    "clippy::all",
-];
-
 static WORKSPACE_ROOT: LazyLock<PathBuf> = LazyLock::new(|| {
     #[derive(Deserialize)]
     struct Meta {
@@ -112,7 +104,8 @@ fn walk_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result<()> {
 // All hygiene tests in this process inspect one deterministic source snapshot.
 struct Source {
     rel: String,
-    text: String,
+    lines: usize,
+    facts: lexer::Facts,
 }
 
 fn rust_sources() -> Result<&'static [Source]> {
@@ -126,10 +119,15 @@ fn rust_sources() -> Result<&'static [Source]> {
         files
             .into_iter()
             .map(|path| {
+                let rel = rel_slash(root, &path);
+                let text = fs::read_to_string(&path)
+                    .with_context(|| format!("read {}", path.display()))?;
+                let facts = lexer::scan(&text, is_test_file(&rel))
+                    .with_context(|| format!("scan {rel}"))?;
                 Ok(Source {
-                    rel: rel_slash(root, &path),
-                    text: fs::read_to_string(&path)
-                        .with_context(|| format!("read {}", path.display()))?,
+                    rel,
+                    lines: text.lines().count(),
+                    facts,
                 })
             })
             .collect()
@@ -140,10 +138,10 @@ fn rust_sources() -> Result<&'static [Source]> {
         .map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
-fn check_rust_sources(check: impl Fn(&str, &str, &mut Vec<String>)) -> Result<()> {
+fn check_rust_sources(check: impl Fn(&Source, &mut Vec<String>)) -> Result<()> {
     let mut errors = Vec::new();
     for source in rust_sources()? {
-        check(&source.rel, &source.text, &mut errors);
+        check(source, &mut errors);
     }
     ensure!(errors.is_empty(), "{}", errors.join("\n"));
     Ok(())
@@ -153,21 +151,16 @@ fn is_test_file(rel: &str) -> bool {
     rel.ends_with("/tests.rs") || rel.contains("/tests/") || rel.ends_with("_tests.rs")
 }
 
-fn check_allow_source(rel: &str, src: &str, errors: &mut Vec<String>) {
-    let stripped = lexer::strip_comments_and_strings(src);
-    for (line, body) in lexer::allow_attributes(&stripped) {
-        for lint in body.split(',') {
-            if FORBIDDEN_ALLOW_LINTS.contains(&lint) {
-                errors.push(format!(
-                    "{rel}:{line}: forbidden `#[allow({lint})]` — delete dead code or group long parameter lists into a typed struct"
-                ));
-            }
-        }
+fn check_allow_source(facts: &lexer::Facts, rel: &str, errors: &mut Vec<String>) {
+    for line in &facts.allow {
+        errors.push(format!(
+            "{rel}:{line}: forbidden `#[allow]` — fix the lint or remove the unused code"
+        ));
     }
 }
 
-fn check_env_source(rel: &str, src: &str, errors: &mut Vec<String>) {
-    for (line, var) in lexer::env_var_invocations(src) {
+fn check_env_source(facts: &lexer::Facts, rel: &str, errors: &mut Vec<String>) {
+    for (line, var) in &facts.env {
         match var {
             Some(name) if ALLOWED_ENV_VARS.contains(&name.as_str()) => {}
             Some(name) => errors.push(format!(
@@ -180,59 +173,53 @@ fn check_env_source(rel: &str, src: &str, errors: &mut Vec<String>) {
     }
 }
 
-fn check_gpu_tests_ignored_source(rel: &str, src: &str, errors: &mut Vec<String>) {
-    let stripped = lexer::strip_comments_and_strings(src);
-    let lines: Vec<&str> = stripped.lines().collect();
-    let is_attr_or_blank = |line: &str| {
-        let t = line.trim();
-        t.is_empty() || t.starts_with('#')
-    };
-    for (idx, line) in lines.iter().enumerate() {
-        let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-        if compact.contains("#[test]") {
-            let mut start = idx;
-            while start > 0 && is_attr_or_blank(lines[start - 1]) {
-                start -= 1;
-            }
-            let mut end = idx;
-            while end + 1 < lines.len() && is_attr_or_blank(lines[end + 1]) {
-                end += 1;
-            }
-            let has_ignore = (start..=end).any(|j| {
-                let c: String = lines[j].chars().filter(|ch| !ch.is_whitespace()).collect();
-                c.contains("#[ignore")
-            });
-            if !has_ignore {
+fn check_isolation(facts: &lexer::Facts, rel: &str, errors: &mut Vec<String>) {
+    if rel.starts_with("crates/engine-gpu-tests/tests/") {
+        for test in &facts.tests {
+            if test.ignore.is_none() {
                 errors.push(format!(
-                    "{rel}:{}: `#[test]` in engine-gpu-tests must carry `#[ignore]` for serial GPU execution",
-                    idx + 1
+                    "{rel}:{}: test `{}` requires unconditional `#[ignore]` for serial GPU execution",
+                    test.line, test.name
                 ));
             }
         }
+        return;
     }
-}
-
-fn check_non_gpu_ignore_source(rel: &str, src: &str, errors: &mut Vec<String>) {
-    let stripped = lexer::strip_comments_and_strings(src);
-    for (idx, line) in stripped.lines().enumerate() {
-        let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-        if compact.contains("#[ignore") {
+    let optics = rel == "crates/engine-render-core/src/optics_tests.rs";
+    let optical_test = facts
+        .tests
+        .iter()
+        .position(|t| t.name == "optical_shader_contracts");
+    let optical_ignore = optical_test.and_then(|i| facts.tests[i].ignore);
+    if optics && optical_ignore.is_none() {
+        errors.push(format!(
+            "{rel}: optical_shader_contracts requires `#[ignore]`"
+        ));
+    }
+    for (i, line) in facts.ignore.iter().enumerate() {
+        if !optics || Some(i) != optical_ignore {
             errors.push(format!(
-                "{rel}:{}: unexpected `#[ignore]` outside engine-gpu-tests / optical_shader_contracts",
-                idx + 1
+                "{rel}:{line}: unexpected `#[ignore]` outside the serial GPU gates"
             ));
+        }
+    }
+    if !ALLOWED_UNIGNORED_VULKAN_TEST_FILES.contains(&rel) {
+        for &(line, owner) in &facts.vulkan {
+            if !optics || owner != optical_test {
+                errors.push(format!("{rel}:{line}: merge new test device startups into an existing device suite or engine-gpu-tests"));
+            }
         }
     }
 }
 
 #[test]
 fn no_forbidden_allow_attributes() -> Result<()> {
-    check_rust_sources(check_allow_source)
+    check_rust_sources(|s, errors| check_allow_source(&s.facts, &s.rel, errors))
 }
 
 #[test]
 fn env_vars_restricted_to_toolchain_allowlist() -> Result<()> {
-    check_rust_sources(check_env_source)
+    check_rust_sources(|s, errors| check_env_source(&s.facts, &s.rel, errors))
 }
 
 #[test]
@@ -262,24 +249,20 @@ fn shader_directory_layout_and_no_orphans() -> Result<()> {
         }
     }
 
-    let mut corpus = String::new();
+    let sources = rust_sources()?;
+    let entries = sources.iter().flat_map(|s| {
+        s.facts
+            .shader_targets
+            .iter()
+            .filter(|_| s.rel.ends_with("/build.rs"))
+            .chain(s.facts.test_shaders.iter().filter(|_| is_test_file(&s.rel)))
+    });
+    let reachable = engine_shader_build::shader_dependencies(&shaders_root, entries)?;
     for path in &shaders {
-        corpus.push_str(&fs::read_to_string(path)?);
-        corpus.push('\n');
-    }
-    for source in rust_sources()? {
-        corpus.push_str(&source.text);
-        corpus.push('\n');
-    }
-    for path in &shaders {
-        let rel = rel_slash(root, path);
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .context("utf-8 shader stem")?;
-        if !corpus.contains(&rel) && !corpus.contains(stem) {
+        if !reachable.contains(path) {
             errors.push(format!(
-                "{rel}: orphan shader is not referenced by any build.rs, Rust source, or .slang file"
+                "{}: orphan shader is unreachable from ShaderTarget entries or device tests",
+                rel_slash(root, path)
             ));
         }
     }
@@ -289,8 +272,9 @@ fn shader_directory_layout_and_no_orphans() -> Result<()> {
 
 #[test]
 fn rust_source_file_size_ceiling() -> Result<()> {
-    check_rust_sources(|rel, src, errors| {
-        let lines = src.lines().count();
+    check_rust_sources(|src, errors| {
+        let rel = &src.rel;
+        let lines = src.lines;
         let limit = if is_test_file(rel) {
             MAX_TEST_RS_LINES
         } else {
@@ -306,102 +290,67 @@ fn rust_source_file_size_ceiling() -> Result<()> {
 
 #[test]
 fn test_ignore_and_vulkan_device_isolation() -> Result<()> {
-    let allowed_vk: BTreeSet<&str> = ALLOWED_UNIGNORED_VULKAN_TEST_FILES
-        .iter()
-        .copied()
-        .collect();
-    check_rust_sources(|rel, src, errors| {
-        if rel.starts_with("crates/engine-gpu-tests/tests/") {
-            check_gpu_tests_ignored_source(rel, src, errors);
-            return;
-        }
-        if rel == "crates/engine-render-core/src/optics_tests.rs" {
-            return;
-        }
-        check_non_gpu_ignore_source(rel, src, errors);
-        if is_test_file(rel) && !allowed_vk.contains(rel) {
-            let stripped = lexer::strip_comments_and_strings(src);
-            if stripped.contains("VulkanDevice::new(") {
-                errors.push(format!(
-                    "{rel}: new un-ignored `VulkanDevice::new(` in workspace tests; merge into existing device tests or move to engine-gpu-tests"
-                ));
-            }
-        }
-    })
+    check_rust_sources(|s, errors| check_isolation(&s.facts, &s.rel, errors))
 }
 
 #[test]
 fn gate_scripts_pinned_tests_exist() -> Result<()> {
     let root = &*WORKSPACE_ROOT;
     let sources = rust_sources()?;
-    let pinned_in_scripts = [
+    let pinned: &[(&str, &[&str])] = &[
         (
             "scripts/check.ps1",
-            "feature_packages_do_not_import_their_consumers_or_peers",
-        ),
-        ("scripts/check.ps1", "rdg_core_has_zero_vulkan_imports"),
-        (
-            "scripts/check.ps1",
-            "render_features_and_reconstruction_have_zero_vulkan_leaks",
-        ),
-        ("scripts/check.ps1", "manuals_and_layers_match_workspace"),
-        (
-            "scripts/check.ps1",
-            "local_links_and_source_references_resolve",
-        ),
-        ("scripts/check.ps1", "no_forbidden_allow_attributes"),
-        (
-            "scripts/check.ps1",
-            "env_vars_restricted_to_toolchain_allowlist",
-        ),
-        (
-            "scripts/check.ps1",
-            "shader_directory_layout_and_no_orphans",
-        ),
-        (
-            "scripts/check.ps1",
-            "reference_tours_reject_overrides_in_either_order",
-        ),
-        (
-            "scripts/check.ps1",
-            "owned_and_standalone_windows_release_hooks_and_route_keyboard_and_mouse",
-        ),
-        ("scripts/check-gpu.ps1", "optical_shader_contracts"),
-        (
-            "scripts/check-gpu.ps1",
-            "afterlight_daylight_vsm_shades_the_market_and_recovers",
+            &[
+                "build_cpu_and_cook_cells_run_without_vulkan",
+                "test_ignore_and_vulkan_device_isolation",
+                "rust_source_file_size_ceiling",
+                "gate_scripts_pinned_tests_exist",
+                "module_manuals_follow_maintenance_guide",
+                "decoded_samples_obey_transport_pause_volume_seek_and_retirement",
+                "stream_decodes_off_thread_and_stops_while_game_is_paused",
+                "feature_packages_do_not_import_their_consumers_or_peers",
+                "rdg_core_has_zero_vulkan_imports",
+                "render_features_and_reconstruction_have_zero_vulkan_leaks",
+                "manuals_and_layers_match_workspace",
+                "local_links_and_source_references_resolve",
+                "no_forbidden_allow_attributes",
+                "env_vars_restricted_to_toolchain_allowlist",
+                "shader_directory_layout_and_no_orphans",
+                "reference_tours_reject_overrides_in_either_order",
+                "owned_and_standalone_windows_release_hooks_and_route_keyboard_and_mouse",
+            ],
         ),
         (
             "scripts/check-gpu.ps1",
-            "parent_culling_preserves_ordered_froxel_lists",
-        ),
-        (
-            "scripts/check-gpu.ps1",
-            "startup_and_evaluation_failure_leave_a_complete_native_frame",
-        ),
-        (
-            "scripts/check-gpu.ps1",
-            "ngx_evaluates_both_resolutions_and_resets_on_camera_cuts",
-        ),
-        (
-            "scripts/check-gpu.ps1",
-            "swapchain_receives_the_full_resolved_image",
+            &[
+                "optical_shader_contracts",
+                "afterlight_daylight_vsm_shades_the_market_and_recovers",
+                "parent_culling_preserves_ordered_froxel_lists",
+                "startup_and_evaluation_failure_leave_a_complete_native_frame",
+                "ngx_evaluates_both_resolutions_and_resets_on_camera_cuts",
+                "swapchain_receives_the_full_resolved_image",
+            ],
         ),
     ];
-
+    let tests: BTreeSet<_> = sources
+        .iter()
+        .flat_map(|s| s.facts.tests.iter().map(|t| t.name.as_str()))
+        .collect();
     let mut errors = Vec::new();
-    for (script, test_name) in pinned_in_scripts {
-        let script_src = fs::read_to_string(root.join(script))?;
-        if !script_src.contains(test_name) {
-            errors.push(format!(
-                "{script}: missing expected gate entry `{test_name}`"
-            ));
-        }
-        let fn_decl = format!("fn {test_name}(");
-        if !sources.iter().any(|src| src.text.contains(&fn_decl)) {
-            errors.push(format!(
-                "{script}: pinned test `{test_name}` has no `{fn_decl}` definition in workspace"
-            ));
+    for &(script, names) in pinned {
+        let text = fs::read_to_string(root.join(script))?;
+        for &name in names {
+            if !text
+                .lines()
+                .any(|line| !line.trim_start().starts_with('#') && line.contains(name))
+            {
+                errors.push(format!("{script}: missing expected gate entry `{name}`"));
+            }
+            if !tests.contains(name) {
+                errors.push(format!(
+                    "{script}: pinned test `{name}` has no `#[test]` definition in workspace"
+                ));
+            }
         }
     }
     ensure!(errors.is_empty(), "{}", errors.join("\n"));
@@ -421,9 +370,15 @@ fn hygiene_guards_reject_real_violations_and_skip_literals() {
         fn wide() {}
         #[allow(warnings)]
         fn noisy() {}
+        #[cfg_attr(windows, allow(clippy::all))]
+        fn hidden() {}
     "##;
-    check_allow_source("sample.rs", sample_allow, &mut errs);
-    assert_eq!(errs.len(), 3, "expected 3 allow violations, got {errs:?}");
+    check_allow_source(
+        &lexer::scan(sample_allow, false).unwrap(),
+        "sample.rs",
+        &mut errs,
+    );
+    assert_eq!(errs.len(), 4, "expected 4 allow violations, got {errs:?}");
 
     // 2. Disallowed env vars & dynamic lookups caught; allowlisted & comments ignored
     errs.clear();
@@ -434,24 +389,63 @@ fn hygiene_guards_reject_real_violations_and_skip_literals() {
         let _ = std::env::var("USE_OLD_SHADOW");
         let k = "DYNAMIC";
         let _ = std::env::var(k);
+        let _ = std :: env :: var_os /* literal */ ("NEW_RENDER_FLAG");
+        let _ = option_env! ("BRANCH_DISABLED");
     "#;
-    check_env_source("sample.rs", sample_env, &mut errs);
-    assert_eq!(errs.len(), 2, "expected 2 env violations, got {errs:?}");
+    check_env_source(
+        &lexer::scan(sample_env, false).unwrap(),
+        "sample.rs",
+        &mut errs,
+    );
+    assert_eq!(errs.len(), 4, "expected 4 env violations, got {errs:?}");
 
     // 3. GPU test ignore enforcement and non-GPU stray ignore rejection
     errs.clear();
-    check_gpu_tests_ignored_source(
-        "gpu.rs",
-        "#[test]\nfn missing_ignore() {}\n#[test]\n#[ignore]\nfn ok() {}",
-        &mut errs,
-    );
-    assert_eq!(errs.len(), 1, "expected 1 missing ignore, got {errs:?}");
+    let gpu = lexer::scan(
+        "#[test] #[cfg_attr(windows, ignore)] fn missing_ignore() {}
+        #[test] #[ignore] fn ok() {}
+        #[test] fn not_ignored() {} #[test] #[ignore] fn next() {}",
+        true,
+    )
+    .unwrap();
+    check_isolation(&gpu, "crates/engine-gpu-tests/tests/gpu.rs", &mut errs);
+    assert_eq!(errs.len(), 2, "expected 2 missing ignores, got {errs:?}");
+    assert!(errs[1].contains("not_ignored"));
 
     errs.clear();
-    check_non_gpu_ignore_source(
-        "cpu.rs",
-        "// #[ignore]\n#[test]\n#[ignore = \"flaky\"]\nfn skipped() {}",
-        &mut errs,
+    let cpu = lexer::scan(
+        "// #[ignore]\n#[test]\n#[ignore = \"flaky\"]\nfn skipped() {}
+        #[cfg(test)] mod probes { fn setup() { VulkanDevice :: new(false); } }
+        fn runtime() { VulkanDevice::new(true); }",
+        false,
+    )
+    .unwrap();
+    check_isolation(&cpu, "cpu.rs", &mut errs);
+    assert_eq!(
+        errs.len(),
+        2,
+        "expected stray ignore and test-only device startup, got {errs:?}"
     );
-    assert_eq!(errs.len(), 1, "expected 1 stray ignore, got {errs:?}");
+}
+
+#[test]
+fn shader_entries_use_the_source_argument_and_skip_comments_and_symbol_names() {
+    let build = lexer::scan(
+        r#"
+        // ShaderTarget::cs("unreachable/header")
+        ShaderTarget::cs_entry("duplicate", "geometry/duplicate", "cs_main");
+        ShaderTarget::raster("spec", "post/output", "vs_main", "vertex", "artifact", &[]);
+        ShaderTarget::cs("effects/trace").precise();
+    "#,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        build.shader_targets,
+        [
+            "geometry/duplicate.slang",
+            "post/output.slang",
+            "effects/trace.slang"
+        ]
+    );
 }
