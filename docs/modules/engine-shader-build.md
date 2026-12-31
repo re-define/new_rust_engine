@@ -1,6 +1,5 @@
 # `engine-shader-build` — Slang 编译、布局生成与 SPIR-V 检查
 
-- **所属层级**　Layer 0
 - **Crate 路径**　[`crates/engine-shader-build`](../../crates/engine-shader-build/Cargo.toml)
 - **实现入口**　[lib.rs](../../crates/engine-shader-build/src/lib.rs) · [structs.rs](../../crates/engine-shader-build/src/structs.rs) · [spirv.rs](../../crates/engine-shader-build/src/spirv.rs)
 

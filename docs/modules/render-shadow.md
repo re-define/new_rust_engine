@@ -1,6 +1,5 @@
 # `render-shadow` — 光追阴影与虚拟阴影图
 
-- **所属层级**　Layer 3
 - **Crate 路径**　[`crates/render-shadow`](../../crates/render-shadow/Cargo.toml)
 - **实现入口**　[schedule.rs](../../crates/render-shadow/src/schedule.rs) · [culling.rs](../../crates/render-shadow/src/culling.rs) · [raster.rs](../../crates/render-shadow/src/raster.rs) · [vsm_state.rs](../../crates/render-shadow/src/vsm_state.rs)
 

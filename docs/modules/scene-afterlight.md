@@ -1,6 +1,5 @@
 # `scene-afterlight` — 港城主场景、交通与战斗变体
 
-- **所属层级**　Layer 5
 - **Crate 路径**　[`scenes/afterlight`](../../scenes/afterlight/Cargo.toml)
 - **实现入口**　[lib.rs](../../scenes/afterlight/src/lib.rs) · [library.rs](../../scenes/afterlight/src/library.rs) · [sky.rs](../../scenes/afterlight/src/sky.rs)
 

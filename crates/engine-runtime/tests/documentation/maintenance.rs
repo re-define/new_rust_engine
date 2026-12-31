@@ -27,7 +27,7 @@ fn check(directory: &Path, source: &str) -> Result<()> {
     let mut heading = None;
     let mut title = String::new();
     let mut body = [false; SECTIONS.len()];
-    let (mut layer, mut implementation, mut command) = (false, false, false);
+    let (mut implementation, mut command) = (false, false);
     for event in markdown(source) {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
@@ -58,9 +58,7 @@ fn check(directory: &Path, source: &str) -> Result<()> {
             Event::Text(text) | Event::Code(text) => {
                 if heading.is_some() {
                     title.push_str(&text);
-                } else if sections == 0 {
-                    layer |= text.as_ref() == "所属层级";
-                } else {
+                } else if sections > 0 {
                     body[sections - 1] |= !text.trim().is_empty();
                     command |= sections == SECTIONS.len() && is_command(&text);
                 }
@@ -68,10 +66,7 @@ fn check(directory: &Path, source: &str) -> Result<()> {
             _ => {}
         }
     }
-    ensure!(
-        layer && implementation,
-        "missing layer or local implementation link"
-    );
+    ensure!(implementation, "missing local implementation link");
     for (section, has_body) in SECTIONS.iter().zip(body) {
         ensure!(has_body, "missing or empty section {section}");
     }
@@ -101,7 +96,7 @@ fn module_manuals_follow_maintenance_guide() -> Result<()> {
 
 #[test]
 fn examples_and_foreign_links_cannot_stand_in_for_a_manual() {
-    let valid = "# `engine-world`\n\n- **所属层级** Layer 1\n- **Crate 路径** [`crates/engine-world`](../../crates/engine-world/Cargo.toml)\n- [入口](../../crates/engine-world/src/lib.rs)\n\n## 职责与边界\n实体\n## 数据流与生命周期\n整页卸载\n## 修改与扩展\n新增组件\n## 验证与排障\n`cargo test -p engine-world`\n";
+    let valid = "# `engine-world`\n\n- **Crate 路径** [`crates/engine-world`](../../crates/engine-world/Cargo.toml)\n- [入口](../../crates/engine-world/src/lib.rs)\n\n## 职责与边界\n实体\n## 数据流与生命周期\n整页卸载\n## 修改与扩展\n新增组件\n## 验证与排障\n`cargo test -p engine-world`\n";
     let validate = |s: &str| check(Path::new("crates/engine-world"), s);
     validate(valid).unwrap();
     for bad in [

@@ -1,6 +1,5 @@
 # `engine-world` — 流式世界、组件存储与跨区迁移
 
-- **所属层级**　Layer 1
 - **Crate 路径**　[`crates/engine-world`](../../crates/engine-world/Cargo.toml)
 - **实现入口**　[world/partition/stream.rs](../../crates/engine-world/src/world/partition/stream.rs) · [world/partition/build.rs](../../crates/engine-world/src/world/partition/build.rs) · [world/spatial.rs](../../crates/engine-world/src/world/spatial.rs) · [ecs/pages.rs](../../crates/engine-world/src/ecs/pages.rs) · [ecs/archetype/world_ops.rs](../../crates/engine-world/src/ecs/archetype/world_ops.rs)
 
@@ -187,6 +186,10 @@ crates/engine-world/src/
 在仓库根目录运行 `cargo test --locked -p engine-world`。
 
 重复取消、重载、边缘抖动与满池跨区，核对旧代次失效、关系保留、已发布行数、空闲块和缓存页上限。运行 `cargo run --release --locked -p engine-world --example migration_bench`，并用 [分区基准](../validation.md) 分开量收敛、提交 P95、卸载与查询。
+
+[灯光提取](../../crates/engine-sim/src/extract/lights.rs)和[物理激活](../../crates/engine-sim/src/simulation/bodies/activity.rs)调用 `query_activated<T>`。稠密组件可以按整页跳过未激活区块，稀疏组件仍需逐行过滤。基准先核对实体与顺序，再比较 `page_us` 与 `row_us`。FastGeo 不计入 ECS 行。
+
+`pending_read_bytes` 积压时查 I/O 和解码。`ready_bytes`、`pending_builds` 或 `deferred_transitions` 上升时看提交预算、钩子与整区发布。另查 `blocking_flushes`，单次加载收敛不代表重复进入时的等待上界。
 
 ### 关联文档
 

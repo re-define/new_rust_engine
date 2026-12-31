@@ -1,6 +1,5 @@
 # `engine-physics` — 碰撞查询与异步刚体求解
 
-- **所属层级**　Layer 1
 - **Crate 路径**　[`crates/engine-physics`](../../crates/engine-physics/Cargo.toml)
 - **实现入口**　[backend.rs](../../crates/engine-physics/src/backend.rs) · [geometry.rs](../../crates/engine-physics/src/geometry.rs) · [rapier_backend.rs](../../crates/engine-physics/src/rapier_backend.rs) · [thread.rs](../../crates/engine-physics/src/thread.rs)
 

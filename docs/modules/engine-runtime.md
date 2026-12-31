@@ -1,6 +1,5 @@
 # `engine-runtime` — 运行时总装、线程交接与插件
 
-- **所属层级**　Layer 4
 - **Crate 路径**　[`crates/engine-runtime`](../../crates/engine-runtime/Cargo.toml)
 - **实现入口**　[runtime/inspection.rs](../../crates/engine-runtime/src/runtime/inspection.rs) · [runtime.rs](../../crates/engine-runtime/src/runtime.rs) · [plugin.rs](../../crates/engine-runtime/src/plugin.rs) · [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs)
 
@@ -85,7 +84,7 @@ crates/engine-runtime/
 │       └── inspection.rs           # Studio UI 命令分派与区块/实体实时检查遥测发布
 └── tests/
     ├── module_boundaries.rs        # 六层依赖方向、特性转发与源码泄漏检查
-    ├── documentation.rs            # 模块手册、分层索引、架构图与本地路径引用检查
+    ├── documentation.rs            # 模块手册、分层目录与本地路径引用检查
     └── repo_hygiene.rs             # #[allow] 禁令、环境变量白名单、着色器孤立、行数上限与测试隔离检查
 ```
 
@@ -100,7 +99,7 @@ crates/engine-runtime/
 本包 `tests/` 托管全仓库三组纯 CPU 自动化契约测试（统一编排与详细检查项见 [自动化手册](../automation.md) 与 [契约与接口](../contracts-and-interfaces.md)）：
 
 - [`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)：基于离线 Cargo 元数据与共享 [分层表](../../crates/engine-runtime/tests/module_boundaries/layers.rs) 校验六层依赖方向、特性转发与源码隔离（`cargo test -p engine-runtime --test module_boundaries`）。
-- [`documentation.rs`](../../crates/engine-runtime/tests/documentation.rs)：核对模块手册、分层清单、架构图、源码树、Markdown 标题锚点、命令中的包名与脚本路径、区分大小写的本地文件引用（`cargo test -p engine-runtime --test documentation`）。
+- [`documentation.rs`](../../crates/engine-runtime/tests/documentation.rs)：核对模块手册、生成目录、源码树、Markdown 标题锚点、命令中的包名与脚本路径、区分大小写的本地文件引用（`cargo test -p engine-runtime --test documentation`）。
 - [`repo_hygiene.rs`](../../crates/engine-runtime/tests/repo_hygiene.rs)：校验 `#[allow]` 禁令、环境变量白名单、着色器入口与传递依赖可达性、文件行数上限、GPU `#[ignore]` 隔离及[必跑用例](../../scripts/required-tests.json)的分组与源码归属（`cargo test -p engine-runtime --test repo_hygiene`）。
 
 ### 关联文档

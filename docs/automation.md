@@ -52,7 +52,7 @@ git rev-parse --git-path hooks/pre-push
 ## 根据失败日志定位责任包
 
 - **[架构边界](../crates/engine-runtime/tests/module_boundaries.rs)**：基于离线锁定 Cargo 元数据校验六层拓扑、直接与传递依赖、可选特性转发及后端泄漏，先查报错依赖链再对照[接口契约](contracts-and-interfaces.md)。
-- **[文档一致性](../crates/engine-runtime/tests/documentation.rs)** 根据 Cargo 元数据检查手册、分层表、架构图、源码树、相对链接的实际大小写及 Markdown 锚点。检查直接写出的 Cargo 包名和 PowerShell 脚本路径，不执行文档里的任意命令。[编写规范](writing-guide.md)区分已执行示例与需人工核实的说明。
+- **[文档一致性](../crates/engine-runtime/tests/documentation.rs)** 根据 Cargo 元数据检查手册、生成目录、源码树、相对链接的实际大小写及 Markdown 锚点。检查直接写出的 Cargo 包名和 PowerShell 脚本路径，不执行文档里的任意命令。[编写规范](writing-guide.md)区分已执行示例与需人工核实的说明。
 - **[仓库卫生](../crates/engine-runtime/tests/repo_hygiene.rs)** 一次读取 `crates/`、`apps/`、`scenes/` 和 `games/` 的 Rust 文件。按词法单元检查直接和条件 `allow`、环境变量字面量白名单、测试忽略属性、测试设备创建与固定用例名。生产文件上限 700 行，测试文件 800 行。着色器由编译目标和设备测试入口沿 [Slang 依赖](modules/engine-shader-build.md)检查可达性。宏展开、别名和运行时行为仍须结合编译与实测。
 - **[缓存清理](../scripts/clean-cache.ps1)** 默认预演，`-Apply` 执行，`-KeepChecks` 保留报告。先检查构建与 Studio 进程、目标及其父目录和子树的重解析点。只清理本仓库 `target/debug`、`target/tmp/checks/*` 以及 `target/release` 和 `target/x86_64-pc-windows-msvc/release` 下的 `deps`、`build`、`incremental`、`.fingerprint` 与 `examples`，不跟随自定义 Cargo 输出目录。核对 NGX SDK、Release 可执行文件及烘焙资产仍在。
 - **[GPU 验收脚本](../scripts/check-gpu.ps1)**：基准同时启用 `--validate-resources` 与 `--check-queues standard`，要求 `live = 0, faults = 0` 且零溢出/丢弃；晴天 13.5 时 VSM 路线额外核对阴影页命中与体素投影，独立[日间对照](../crates/engine-gpu-tests/tests/gpu_suite/optics/daylight.rs)验证同机位开关与恢复前后的受光差异。

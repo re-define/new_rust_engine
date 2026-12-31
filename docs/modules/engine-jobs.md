@@ -1,6 +1,5 @@
 # `engine-jobs` — 计算调度、异步读取与三缓冲
 
-- **所属层级**　Layer 0
 - **Crate 路径**　[`crates/engine-jobs`](../../crates/engine-jobs/Cargo.toml)
 - **实现入口**　[dag.rs](../../crates/engine-jobs/src/dag.rs) · [io.rs](../../crates/engine-jobs/src/io.rs) · [triple_buffer.rs](../../crates/engine-jobs/src/triple_buffer.rs)
 

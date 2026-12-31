@@ -1,6 +1,5 @@
 # `render-post` — 图像重构、曝光、色调映射与 HUD
 
-- **所属层级**　Layer 3
 - **Crate 路径**　[`crates/render-post`](../../crates/render-post/Cargo.toml)
 - **实现入口**　[系统注册与录制](../../crates/render-post/src/lib.rs) · [reconstruct.rs](../../crates/render-post/src/reconstruct.rs) · [bloom.rs](../../crates/render-post/src/bloom.rs) · [hud.rs](../../crates/render-post/src/hud.rs) · [debug_view.rs](../../crates/render-post/src/debug_view.rs)
 

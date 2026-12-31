@@ -12,14 +12,16 @@
 | 这项功能跨哪些包 | [模块索引](README.md) 与 [系统架构](architecture.md) | 索引负责定位，架构解释方向、线程和帧顺序 |
 | 一个字段能否共享、缓存或复用 | [接口契约](contracts-and-interfaces.md) 与 [数据布局](data-structures-and-abi.md) | 协议记录生产者和消费者，布局记录单位、偏移、版本与迁移 |
 | 具体要改哪段代码 | [模块手册](README.md) | 写到真实的注册点、调用点、失效点和验证入口 |
-| 对哪些风险已有证据 | [模块审查](module-review.md)、[架构审计](architecture-audit.md) 与 [实测记录](validation.md) | 分开写当前保证、剩余风险和特定条件下的测量 |
+| 对哪些风险已有证据 | [架构风险](architecture.md#已知边界与排障) 与 [实测记录](validation.md) | 分开写当前保证、剩余风险和特定条件下的测量 |
 | 提交前如何验证 | [自动化](automation.md) 与 [工程约定](../AGENTS.md) | 命令以本地脚本为准，人工判断和交付要求以工程约定为准 |
 
 同一个数值表只维护一份。其他页面用相对链接指向它。正文优先写为什么存在这个边界、谁受影响、失败后怎样恢复，避免抄写完整类型定义或命令行帮助。
 
 ## 模块手册怎样帮助维护
 
-按 `docs/modules/<包名>.md` 建立手册。首段写层级、包目录与本包实现链接。包目录直接链接本包 `Cargo.toml`，由[目录检查](../crates/engine-runtime/tests/documentation/catalog.rs)核对归属。依赖清单由 Cargo 维护，手册只解释约束及特性选择的影响。下面四节用作手册的二级标题，其他主题收在对应节下。[结构测试](../crates/engine-runtime/tests/documentation/maintenance.rs)负责格式，评审时重点确认读者能从真实调用点完成一次修改。
+每个工作区包有一份 `docs/modules/<包名>.md`。一级标题为 `#`、反引号中的包名、` — ` 和一行职责。首项“Crate 路径”直链本包 `Cargo.toml`，再链接实现。下面四节是必需的二级标题，其他主题放在对应节下，见[结构检查](../crates/engine-runtime/tests/documentation/maintenance.rs)。
+
+[模块目录](README.md#六层模块目录)取自 Cargo 成员、[显式层级策略](../crates/engine-runtime/tests/module_boundaries/layers.rs)与标题。增删、改名或调整职责后运行 `cargo test --locked -p engine-runtime --test documentation manuals_and_layers_match_workspace`。不匹配时用[检查器](../crates/engine-runtime/tests/documentation/catalog.rs)输出的整节替换索引末节。检查器只读文件，不根据现有依赖推断合法边界。
 
 ### 职责与边界
 

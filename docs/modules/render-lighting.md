@@ -1,6 +1,5 @@
 # `render-lighting` — 直接光、间接光与世界空间缓存
 
-- **所属层级**　Layer 3
 - **Crate 路径**　[`crates/render-lighting`](../../crates/render-lighting/Cargo.toml)
 - **实现入口**　[schedule.rs](../../crates/render-lighting/src/schedule.rs) · [direct.rs](../../crates/render-lighting/src/direct.rs) · [gi.rs](../../crates/render-lighting/src/gi.rs) · [light_grid.rs](../../crates/render-lighting/src/light_grid.rs) · [world_grid.rs](../../crates/render-lighting/src/world_grid.rs)
 

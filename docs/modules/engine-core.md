@@ -1,6 +1,5 @@
 # `engine-core` — 实体句柄、内存池与帧时钟
 
-- **所属层级**　Layer 0
 - **Crate 路径**　[`crates/engine-core`](../../crates/engine-core/Cargo.toml)
 - **实现入口**　[arena.rs](../../crates/engine-core/src/arena.rs) · [handles.rs](../../crates/engine-core/src/handles.rs) · [system_graph.rs](../../crates/engine-core/src/system_graph.rs) · [time.rs](../../crates/engine-core/src/time.rs)
 

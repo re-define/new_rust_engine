@@ -1,6 +1,5 @@
 # `engine-rdg` — 渲染依赖图的编译与同步
 
-- **所属层级**　Layer 2
 - **Crate 路径**　[`crates/engine-rdg`](../../crates/engine-rdg/Cargo.toml)
 - **实现入口**　[builder.rs](../../crates/engine-rdg/src/builder.rs) · [plan.rs](../../crates/engine-rdg/src/plan.rs) · [batches.rs](../../crates/engine-rdg/src/batches.rs) · [transient.rs](../../crates/engine-rdg/src/transient.rs) · [lower.rs](../../crates/engine-rdg/src/lower.rs)
 

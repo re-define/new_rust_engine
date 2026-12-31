@@ -1,6 +1,5 @@
 # `engine-procgen` — 生物群落散布与分层生成调度
 
-- **所属层级**　Layer 1
 - **Crate 路径**　[`crates/engine-procgen`](../../crates/engine-procgen/Cargo.toml)
 - **实现入口**　[biome.rs](../../crates/engine-procgen/src/biome.rs) · [higen.rs](../../crates/engine-procgen/src/higen.rs) · [rng.rs](../../crates/engine-procgen/src/rng.rs)
 

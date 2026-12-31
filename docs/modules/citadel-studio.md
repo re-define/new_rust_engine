@@ -1,6 +1,5 @@
 # `citadel-studio` — 交互宿主、无界面评测与离线工具
 
-- **所属层级**　Layer 5
 - **Crate 路径**　[`apps/citadel-studio`](../../apps/citadel-studio/Cargo.toml)
 - **实现入口**　[main.rs](../../apps/citadel-studio/src/main.rs) · [packages.rs](../../apps/citadel-studio/src/packages.rs) · [interactive.rs](../../apps/citadel-studio/src/interactive.rs) · [interactive/audio.rs](../../apps/citadel-studio/src/interactive/audio.rs) · [studio_session.rs](../../apps/citadel-studio/src/studio_session.rs)
 

@@ -1,6 +1,5 @@
 # `engine-gpu-abi` — CPU 与 GPU 共用的布局常量
 
-- **所属层级**　Layer 0
 - **Crate 路径**　[`crates/engine-gpu-abi`](../../crates/engine-gpu-abi/Cargo.toml)
 - **实现入口**　[lib.rs](../../crates/engine-gpu-abi/src/lib.rs)
 

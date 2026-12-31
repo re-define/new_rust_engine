@@ -1,4 +1,4 @@
-//! Shared by dependency checks and the manual/diagram consistency test.
+//! Shared by dependency checks and the generated manual catalog.
 //! New engine packages need a layer decision. New renderers and scenes
 //! inherit their role regardless of their manifest directory.
 pub(crate) fn layer(name: &str) -> Option<u8> {

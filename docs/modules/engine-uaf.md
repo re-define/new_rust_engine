@@ -1,6 +1,5 @@
 # `engine-uaf` — 动画图、动作选择与骨架求值
 
-- **所属层级**　Layer 1
 - **Crate 路径**　[`crates/engine-uaf`](../../crates/engine-uaf/Cargo.toml)
 - **实现入口**　[graph.rs](../../crates/engine-uaf/src/graph.rs) · [program.rs](../../crates/engine-uaf/src/program.rs) · [motion_bank.rs](../../crates/engine-uaf/src/motion_bank.rs) · [traversal.rs](../../crates/engine-uaf/src/traversal.rs) · [warping.rs](../../crates/engine-uaf/src/warping.rs)
 

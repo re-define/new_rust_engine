@@ -1,6 +1,5 @@
 # `engine-rhi-vulkan` — Vulkan 设备、队列与资源退役
 
-- **所属层级**　Layer 2
 - **Crate 路径**　[`crates/engine-rhi-vulkan`](../../crates/engine-rhi-vulkan/Cargo.toml)
 - **实现入口**　[rhi_thread.rs](../../crates/engine-rhi-vulkan/src/rhi_thread.rs) · [commands.rs](../../crates/engine-rhi-vulkan/src/commands.rs) · [memory.rs](../../crates/engine-rhi-vulkan/src/memory.rs) · [swapchain.rs](../../crates/engine-rhi-vulkan/src/swapchain.rs) · [validation.rs](../../crates/engine-rhi-vulkan/src/validation.rs)
 

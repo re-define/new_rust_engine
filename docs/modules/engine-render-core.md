@@ -1,6 +1,5 @@
 # `engine-render-core` — 渲染调度、GPU 场景与跨帧缓存
 
-- **所属层级**　Layer 2
 - **Crate 路径**　[`crates/engine-render-core`](../../crates/engine-render-core/Cargo.toml)
 - **实现入口**　[context.rs](../../crates/engine-render-core/src/context.rs) · [blackboard.rs](../../crates/engine-render-core/src/blackboard.rs) · [gpu_scene.rs](../../crates/engine-render-core/src/gpu_scene.rs) · [ray_scene.rs](../../crates/engine-render-core/src/ray_scene.rs) · [history.rs](../../crates/engine-render-core/src/history.rs)
 

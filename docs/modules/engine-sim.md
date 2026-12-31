@@ -1,6 +1,5 @@
 # `engine-sim` — 仿真帧、场景构建与快照提取
 
-- **所属层级**　Layer 4
 - **Crate 路径**　[`crates/engine-sim`](../../crates/engine-sim/Cargo.toml)
 - **实现入口**　[sim_runtime/frame.rs](../../crates/engine-sim/src/sim_runtime/frame.rs) · [scene/registry.rs](../../crates/engine-sim/src/scene/registry.rs) · [graph.rs](../../crates/engine-sim/src/graph.rs) · [authoring.rs](../../crates/engine-sim/src/authoring.rs)
 

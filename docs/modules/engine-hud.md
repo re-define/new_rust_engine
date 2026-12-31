@@ -1,6 +1,5 @@
 # `engine-hud` — 场景叠加图元与瓦片批次
 
-- **所属层级**　Layer 0
 - **Crate 路径**　[`crates/engine-hud`](../../crates/engine-hud/Cargo.toml)
 - **实现入口**　[lib.rs](../../crates/engine-hud/src/lib.rs) · [batch.rs](../../crates/engine-hud/src/batch.rs) · [diagnostics.rs](../../crates/engine-hud/src/diagnostics.rs)
 

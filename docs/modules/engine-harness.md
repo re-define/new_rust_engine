@@ -1,6 +1,5 @@
 # `engine-harness` — 无界面评测、质量门禁与采集
 
-- **所属层级**　Layer 4
 - **Crate 路径**　[`crates/engine-harness`](../../crates/engine-harness/Cargo.toml)
 - **实现入口**　[benchmark.rs](../../crates/engine-harness/src/benchmark.rs) · [capture.rs](../../crates/engine-harness/src/capture.rs) · [gpu_report.rs](../../crates/engine-harness/src/gpu_report.rs) · [video.rs](../../crates/engine-harness/src/video.rs)
 

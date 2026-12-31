@@ -1,6 +1,5 @@
 # `engine-player` — 独立游戏的装载、发布与窗口
 
-- **所属层级**　Layer 4
 - **Crate 路径**　[`crates/engine-player`](../../crates/engine-player/Cargo.toml)
 - **实现入口**　[运行入口](../../crates/engine-player/src/lib.rs) · [清单](../../crates/engine-player/src/project.rs) · [发布与校验](../../crates/engine-player/src/package.rs) · [游戏线程](../../crates/engine-player/src/session.rs)
 

@@ -1,6 +1,5 @@
 # `game-skyway` — 跨区平台跳跃的玩法库
 
-- **所属层级**　Layer 5
 - **Crate 路径**　[`games/skyway`](../../games/skyway/Cargo.toml)
 - **实现入口**　[项目注册](../../games/skyway/src/lib.rs) · [关卡](../../games/skyway/src/course.rs) · [玩家和动作](../../games/skyway/src/runner.rs) · [移动策略](../../games/skyway/src/movement.rs) · [速度与接触](../../games/skyway/src/movement/kinetics.rs) · [系统](../../games/skyway/src/systems.rs) · [HUD](../../games/skyway/src/hud.rs)
 

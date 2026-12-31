@@ -1,6 +1,5 @@
 # `engine-vfx` — 粒子发射器、丝带与灯光数据
 
-- **所属层级**　Layer 1
 - **Crate 路径**　[`crates/engine-vfx`](../../crates/engine-vfx/Cargo.toml)
 - **实现入口**　[asset.rs](../../crates/engine-vfx/src/asset.rs) · [gpu_types.rs](../../crates/engine-vfx/src/gpu_types.rs) · [lib.rs](../../crates/engine-vfx/src/lib.rs)
 

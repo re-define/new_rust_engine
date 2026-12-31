@@ -1,6 +1,5 @@
 # `engine-mover` — 角色移动、分层运动与翻越
 
-- **所属层级**　Layer 1
 - **Crate 路径**　[`crates/engine-mover`](../../crates/engine-mover/Cargo.toml)
 - **实现入口**　[mover.rs](../../crates/engine-mover/src/mover.rs) · [modes.rs](../../crates/engine-mover/src/modes.rs) · [layered.rs](../../crates/engine-mover/src/layered.rs) · [trajectory.rs](../../crates/engine-mover/src/trajectory.rs) · [traversal.rs](../../crates/engine-mover/src/traversal.rs)
 

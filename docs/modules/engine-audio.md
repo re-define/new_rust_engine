@@ -1,6 +1,5 @@
 # `engine-audio` — 场景音频与游戏时间事件
 
-- **所属层级**　Layer 0
 - **Crate 路径**　[`crates/engine-audio`](../../crates/engine-audio/Cargo.toml)
 - **实现入口**　[事件协议](../../crates/engine-audio/src/lib.rs) · [清单](../../crates/engine-audio/src/plan.rs) · [时间线](../../crates/engine-audio/src/timeline.rs) · [原生输出](../../crates/engine-audio/src/native.rs)
 

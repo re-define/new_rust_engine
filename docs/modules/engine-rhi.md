@@ -1,6 +1,5 @@
 # `engine-rhi` — 设备抽象、帧包与命令编码
 
-- **所属层级**　Layer 2
 - **Crate 路径**　[`crates/engine-rhi`](../../crates/engine-rhi/Cargo.toml)
 - **实现入口**　[device.rs](../../crates/engine-rhi/src/device.rs) · [commands.rs](../../crates/engine-rhi/src/commands.rs) · [encoder.rs](../../crates/engine-rhi/src/encoder.rs) · [mock.rs](../../crates/engine-rhi/src/mock.rs)
 

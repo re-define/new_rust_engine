@@ -1,6 +1,5 @@
 # `render-denoise` — 阴影、漫反射与镜面历史过滤
 
-- **所属层级**　Layer 3
 - **Crate 路径**　[`crates/render-denoise`](../../crates/render-denoise/Cargo.toml)
 - **实现入口**　[schedule.rs](../../crates/render-denoise/src/schedule.rs) · [temporal.rs](../../crates/render-denoise/src/temporal.rs) · [pipelines.rs](../../crates/render-denoise/src/pipelines.rs)
 

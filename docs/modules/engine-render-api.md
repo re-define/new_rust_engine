@@ -1,6 +1,5 @@
 # `engine-render-api` — 渲染快照、反馈与重构接口
 
-- **所属层级**　Layer 2
 - **Crate 路径**　[`crates/engine-render-api`](../../crates/engine-render-api/Cargo.toml)
 - **实现入口**　[snapshot.rs](../../crates/engine-render-api/src/snapshot.rs) · [extractor.rs](../../crates/engine-render-api/src/extractor.rs) · [products.rs](../../crates/engine-render-api/src/products.rs) · [reconstruction.rs](../../crates/engine-render-api/src/reconstruction.rs)
 

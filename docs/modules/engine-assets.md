@@ -1,6 +1,5 @@
 # `engine-assets` — 资产注册、几何分页与材质归档
 
-- **所属层级**　Layer 1
 - **Crate 路径**　[`crates/engine-assets`](../../crates/engine-assets/Cargo.toml)
 - **实现入口**　[registry.rs](../../crates/engine-assets/src/registry.rs) · [dag_paging.rs](../../crates/engine-assets/src/dag_paging.rs) · [bcn.rs](../../crates/engine-assets/src/bcn.rs) · [material_graph.rs](../../crates/engine-assets/src/material_graph.rs)
 

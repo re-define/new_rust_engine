@@ -99,12 +99,6 @@ fn manuals_and_layers_match_workspace() -> Result<()> {
         };
         anyhow::bail!("{problem} manual: {}", path.display());
     }
-    for path in manuals {
-        let name = path.file_stem().unwrap().to_str().unwrap();
-        let source = read(&path)?;
-        catalog::manual(name, &repo.packages[name], &source)
-            .with_context(|| path.display().to_string())?;
-    }
     catalog::check(repo)
 }
 

@@ -1,6 +1,5 @@
 # `engine-baker` — 离线几何与纹理烘焙
 
-- **所属层级**　Layer 4
 - **Crate 路径**　[`crates/engine-baker`](../../crates/engine-baker/Cargo.toml)
 - **实现入口**　[lib.rs](../../crates/engine-baker/src/lib.rs) · [tests.rs](../../crates/engine-baker/src/tests.rs)
 

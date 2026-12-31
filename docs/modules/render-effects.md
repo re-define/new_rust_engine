@@ -1,6 +1,5 @@
 # `render-effects` — 反射、透射、大气与粒子合成
 
-- **所属层级**　Layer 3
 - **Crate 路径**　[`crates/render-effects`](../../crates/render-effects/Cargo.toml)
 - **实现入口**　[schedule.rs](../../crates/render-effects/src/schedule.rs) · [reflections.rs](../../crates/render-effects/src/reflections.rs) · [transmission.rs](../../crates/render-effects/src/transmission.rs) · [particles.rs](../../crates/render-effects/src/particles.rs)
 

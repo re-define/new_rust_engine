@@ -2,7 +2,7 @@
 
 NewRustEngine 用 Rust 2024、Vulkan 和 Slang 构建实时大世界。可以开发独立游戏，在 Studio 检查场景，或用无界面工具烘焙资源和测量画质。
 
-[开发与导出](docs/game-projects.md) · [架构与单帧交接](docs/architecture.md) · [模块与契约](docs/README.md) · [游戏验收](docs/game-validation.md) · [逐包审查](docs/module-review.md) · [实测记录](docs/validation.md) · [本地检查与运维](docs/automation.md)
+[开发与导出](docs/game-projects.md) · [架构与单帧交接](docs/architecture.md) · [模块与契约](docs/README.md) · [游戏验收](docs/game-validation.md) · [实测记录](docs/validation.md) · [本地检查与运维](docs/automation.md)
 
 ## 开发环境
 
@@ -67,19 +67,6 @@ cargo run --release --locked -p citadel-studio -- --scene afterlight-combat --re
 cargo run --release --locked -p engine-world --example partition_bench -- 100000 4 wcell mesh
 cargo run --release --locked -p engine-world --example migration_bench
 ```
-
-## 架构分层
-
-工作区共有 **40 个 Crate**。游戏线程把已发布的 ECS 数据提取成只读快照，渲染系统通过 RDG 组织几何、材质、阴影、光照、反射、降噪和后处理。默认[反射](docs/modules/render-effects.md)优先查屏幕空间。可用的硬件射线负责补查。设备、队列和历史的交接见[系统架构](docs/architecture.md)。
-
-| 层级 | 模块（Crates） | 说明 |
-| :--- | :--- | :--- |
-| **Layer 0 · 基础底座 (8)** | `engine-core` · `engine-gpu-abi` · `engine-jobs` · `engine-telemetry` · `engine-shader-build` · `engine-input` · `engine-audio` · `engine-hud` | 内存与代次句柄、GPU 布局常量、任务与 I/O 池、遥测协议、Slang 编译与布局校验、视口输入、音频事件和 HUD 绘制列表 |
-| **Layer 1 · 资产与模拟 (7)** | `engine-assets` · `engine-procgen` · `engine-world` · `engine-physics` · `engine-mover` · `engine-uaf` · `engine-vfx` | 资产注册表与 `.ndag`/`.vtex` 烘焙、多尺度 `HiGen` 散布、三态流式世界 + `StaticScene`/`FastGeo` + 并行 ECS、双轨物理、Mover 2.0、UAF 动画 VM 与 Niagara 特效编译 |
-| **Layer 2 · RHI 与渲染核心 (5)** | `engine-rhi` · `engine-rhi-vulkan` · `engine-rdg` · `engine-render-api` · `engine-render-core` | 后端无关 RHI 契约、Vulkan 1.4/1.3 Bindless + BDA + CLAS/PTLAS 后端、四阶段多队列 RDG 编译器、渲染公共快照/黑板契约、1024 m LWC `GPUScene`/MegaGeometry `RayScene` 与特性宿主 |
-| **Layer 3 · 渲染特性包 (8)** | `render-geometry` · `render-material` · `render-shadow` · `render-lighting` · `render-denoise` · `render-effects` · `render-post` · `render-ngx` | 互不依赖的自治 `RenderSystem` 特性插件（7 个核心包无 Vulkan 后端依赖，`render-ngx` 承载原生 NGX C++17 桥接） |
-| **Layer 4 · 仿真、运行时与工具 (7)** | `engine-sim` · `engine-baker` · `engine-harness` · `engine-ui` · `engine-runtime` · `engine-gpu-tests` · `engine-player` | CPU 仿真、烘焙、评测、工作台、渲染运行时、真机测试和独立游戏宿主 |
-| **Layer 5 · 场景与应用 (5)** | `scene-afterlight` · `scene-meadow` · `citadel-studio` · `game-skyway` · `player-skyway` | 两个场景包、Studio、独立游戏逻辑库和可执行入口 |
 
 ## 修改与验证
 
