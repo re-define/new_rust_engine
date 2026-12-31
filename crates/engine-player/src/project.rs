@@ -192,7 +192,9 @@ impl GameManifest {
             "entry collides with reserved data directory"
         );
         ensure!(
-            self.entry.file_name().is_some_and(|s| s == "scene.json")
+            self.entry
+                .file_name()
+                .is_some_and(|s| s == engine_sim::scene::SCENE_MANIFEST)
                 && self.entry.components().count() >= 2,
             "entry must name a scene.json in its own directory"
         );

@@ -1,6 +1,8 @@
 //! Built-in data-driven `"project"` studio scene builder and folder scaffolding (`scene.json` + `assets/`).
 
-use super::super::{CelestialFrame, SceneBuilder, SceneClock, SceneRegistry};
+use super::super::{
+    CelestialFrame, SCENE_MANIFEST, SceneBuilder, SceneClock, SceneRegistry, manifest::Manifest,
+};
 use anyhow::{Context, Result, ensure};
 use engine_assets::{MaterialAsset, MeshAsset, MeshFlags, ShadingModel, TextureAsset};
 use engine_core::EntityTags as T;
@@ -150,10 +152,12 @@ fn build_generic_project(
     })
 }
 
+const PROJECT_BUILDER: &str = "project";
+
 /// Register the built-in data-driven `"project"` builder so any folder with `scene.json`
 /// can load local and external assets without custom Rust code.
 pub fn register_project_builder(registry: &mut SceneRegistry<SceneClock>) -> Result<()> {
-    registry.register("project", build_generic_project, |eye| eye)
+    registry.register(PROJECT_BUILDER, build_generic_project, |eye| eye)
 }
 
 /// Scaffold a brand-new folder-based scene project (`<dir>/scene.json` + `<dir>/assets/`).
@@ -162,15 +166,15 @@ pub fn create_new_project(dir: &Path, title: &str) -> Result<PathBuf> {
     ensure!(!title.is_empty(), "project title cannot be empty");
     std::fs::create_dir_all(dir.join("assets"))
         .with_context(|| format!("create scene project directory {}", dir.display()))?;
-    let manifest_path = dir.join("scene.json");
+    let manifest_path = dir.join(SCENE_MANIFEST);
     ensure!(
         !manifest_path.exists(),
-        "scene.json already exists in {}",
+        "{SCENE_MANIFEST} already exists in {}",
         dir.display()
     );
     let spec = serde_json::json!({
-        "version": 1,
-        "builder": "project",
+        "version": Manifest::VERSION,
+        "builder": PROJECT_BUILDER,
         "title": title,
         "npcs": 0,
         "asset_roots": ["assets"],

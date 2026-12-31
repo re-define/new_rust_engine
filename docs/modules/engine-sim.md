@@ -38,6 +38,8 @@
 
 #### `SceneHost` 装配、区块烘焙与资产盘点
 
+[场景入口](../../crates/engine-sim/src/scene/mod.rs)的 `SCENE_MANIFEST` 供目录发现、烘焙和宿主共用。新建工程与加载共用 `Manifest::VERSION`，注册与模板共用项目构建器名。清单中的构建器仍由各应用显式注册，拒绝全空白或重复名字。Studio 的测试另从仓库场景目录枚举带 `builder` 的 JSON，防止界面悄悄漏掉损坏的变体。
+
 - **[灯光提取](../../crates/engine-sim/src/extract/lights.rs)**　`query_activated` 筛选驻留页。每个灯光通过一次空间查询读取位置、旋转与标签，展示姿态存在时再覆盖位置与旋转。
 - **构建闭包与宿主分工**　构建函数签名为 `fn(&mut SceneBuilder<'_>, &Path, usize) -> Result<S>`（构建器、资产根目录、NPC 数量）。`ScenePackage::build_cpu` 使用 `CpuSceneContext`，不启动物理或渲染线程，也不执行提取器；`SimRuntime` 支持无头仿真与帧提取；`engine_runtime::load_scene` 使用 `EngineRuntime`。
 - **区块发布与烘焙**　`SceneBuilder::needs_source_cells` 指示是否需生成原始区块。`publish_cells` 按 `(z, x, y)` 合并多次提交（同坐标保留末次，显式 `chunks` 文件优先于程序化来源），存在 `render_blocks` 时直接安装静态目录。`ScenePackage::cook_cells` 将 `ChunkBlueprint::write_binary` 返回的目录信息存入 `chunks[].info`（使跨区块几何在冷加载前参与范围查询），并在所有区块写完后再写出 `scene.json`。

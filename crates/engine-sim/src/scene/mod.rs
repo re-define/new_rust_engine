@@ -28,6 +28,9 @@ pub use registry::{ScenePackage, SceneRegistry};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// Default file for a scene directory. Named variants are opened by explicit path.
+pub const SCENE_MANIFEST: &str = "scene.json";
+
 /// Resolve ownership in source coordinates before a row can migrate into a
 /// different render tile. Multiple builder submissions form a single catalog.
 #[derive(Default)]

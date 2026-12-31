@@ -75,9 +75,11 @@ pub(super) struct Manifest {
 }
 
 impl Manifest {
+    pub(super) const VERSION: u32 = 1;
+
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
-            self.version == 1,
+            self.version == Self::VERSION,
             "unsupported scene version {}",
             self.version
         );

@@ -63,7 +63,9 @@ fn manifest_validates_chunk_coords_and_rejects_invalid_specs() -> Result<()> {
     let mut r = SceneRegistry::default();
     let no_op: Build<()> = |_, _, _| Ok(());
     r.register("example", no_op, |eye| eye)?;
-    assert!(r.register("example", no_op, |eye| eye).is_err());
+    for name in ["example", "", "   "] {
+        assert!(r.register(name, no_op, |eye| eye).is_err(), "{name:?}");
+    }
     let spec = serde_json::json!({
         "version":1,"title":"Test","builder":"example","npcs":0,
         "streaming":{"loading_range_m":50},
@@ -222,6 +224,7 @@ fn scene_project_folder_resolves_local_and_external_assets_and_saves_manifest() 
 
     let proj_dir = tmp.path().join("my_scene");
     let manifest_path = create_new_project(&proj_dir, "My Studio Scene")?;
+    assert_eq!(manifest_path, proj_dir.join("scene.json"));
     let mut reg = SceneRegistry::default();
     register_project_builder(&mut reg)?;
     let mut pkg = reg.open(&manifest_path)?;

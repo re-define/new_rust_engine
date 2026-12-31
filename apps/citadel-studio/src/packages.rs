@@ -71,7 +71,7 @@ pub fn resolve_scene(root: &Path, arg: &str) -> PathBuf {
     if path.is_absolute()
         || path.components().count() > 1
         || path.is_file()
-        || path.join("scene.json").is_file()
+        || path.join(engine_runtime::scene::SCENE_MANIFEST).is_file()
     {
         return path.to_owned();
     }
@@ -191,8 +191,33 @@ mod tests {
         let registry = catalog()?;
         let discovered = registry.discover(&root)?;
         let mut files = Vec::new();
+        let mut expected_variants = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(&root)? {
-            let manifest = entry?.path().join("scene.json");
+            let folder = entry?.path();
+            if !folder.is_dir() {
+                continue;
+            }
+            // Discovery tolerates unrelated JSON. A checked-in scene with a broken
+            // builder or schema must not disappear from Studio unnoticed.
+            for file in std::fs::read_dir(&folder)? {
+                let path = file?.path();
+                if !path.is_file()
+                    || !path
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path)?;
+                let object: serde_json::Value =
+                    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+                        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+                if object.get("builder").is_some() {
+                    registry.open(&path)?;
+                    expected_variants.insert(path);
+                }
+            }
+            let manifest = folder.join("scene.json");
             if manifest.is_file() {
                 files.push(manifest);
             }
@@ -224,6 +249,14 @@ mod tests {
             "project"
         );
         let variants = registry.discover_with_variants(&root);
+        assert_eq!(variants.len(), expected_variants.len());
+        for scene in &variants {
+            assert!(
+                expected_variants.remove(scene.manifest_path()),
+                "duplicate or unexpected manifest {}",
+                scene.manifest_path().display()
+            );
+        }
         for alias in ["combat", "afterlight-combat"] {
             let combat = registry.open(resolve_scene(&root, alias))?;
             assert_eq!(combat.builder_name(), "afterlight-combat");

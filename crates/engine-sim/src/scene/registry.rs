@@ -1,5 +1,6 @@
 //! Scene builder registry, package discovery, manifest editing, offline cell cooking, and CPU/GPU loading.
 
+use super::SCENE_MANIFEST;
 use super::manifest::{ExternalChunk, Manifest};
 use super::{
     CellBatch, CpuSceneContext, ProjectAssetBindings, SceneAssetEntry, SceneBuilder, SceneHost,
@@ -41,6 +42,7 @@ impl<S> SceneRegistry<S> {
         build: Build<S>,
         adjust_eye: fn(DVec3) -> DVec3,
     ) -> Result<()> {
+        ensure!(!name.trim().is_empty(), "empty scene builder name");
         ensure!(
             !self.builders.contains_key(name),
             "duplicate scene builder {name}"
@@ -53,7 +55,7 @@ impl<S> SceneRegistry<S> {
     pub fn open(&self, path: impl AsRef<Path>) -> Result<ScenePackage<S>> {
         let path = path.as_ref();
         let file = if path.is_dir() {
-            path.join("scene.json")
+            path.join(SCENE_MANIFEST)
         } else {
             path.to_owned()
         };
@@ -88,7 +90,7 @@ impl<S> SceneRegistry<S> {
         for entry in
             std::fs::read_dir(root).with_context(|| format!("cannot list {}", root.display()))?
         {
-            let manifest = entry?.path().join("scene.json");
+            let manifest = entry?.path().join(SCENE_MANIFEST);
             if manifest.is_file() {
                 entries.push(manifest);
             }
@@ -126,8 +128,8 @@ impl<S> SceneRegistry<S> {
                 }
             }
             dir_jsons.sort_by(|a, b| {
-                let a_main = a.file_name().and_then(|n| n.to_str()) == Some("scene.json");
-                let b_main = b.file_name().and_then(|n| n.to_str()) == Some("scene.json");
+                let a_main = a.file_name().and_then(|n| n.to_str()) == Some(SCENE_MANIFEST);
+                let b_main = b.file_name().and_then(|n| n.to_str()) == Some(SCENE_MANIFEST);
                 b_main.cmp(&a_main).then_with(|| a.cmp(b))
             });
             manifests.extend(dir_jsons);
@@ -303,7 +305,7 @@ impl<S> ScenePackage<S> {
             });
         }
         self.manifest.validate()?;
-        let mut manifest = std::fs::File::create_new(out.join("scene.json"))?;
+        let mut manifest = std::fs::File::create_new(out.join(SCENE_MANIFEST))?;
         serde_json::to_writer_pretty(&mut manifest, &self.manifest)?;
         Ok(self.manifest.chunks.len())
     }

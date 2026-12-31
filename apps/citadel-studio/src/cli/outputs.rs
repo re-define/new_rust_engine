@@ -183,7 +183,7 @@ impl Options {
         let root = packages::resolve_root("scenes");
         let (_, scene) = self.scene_location(&root);
         let manifest = if scene.is_dir() {
-            scene.join("scene.json")
+            scene.join(engine_runtime::scene::SCENE_MANIFEST)
         } else {
             scene
         };
