@@ -2,8 +2,8 @@
 //!
 //! Static HLOD and `FastGeoStaticCluster` pages occupy the top end of `instances_gpu_buf`,
 //! completely isolated from dynamic ECS entities (`[0 .. dyn_high_water)`). Dynamic spawns
-//! or despawns never shift or invalidate static GPU slots, and departing static ranges are
-//! tombstoned in-place and coalesced for O(1) reuse.
+//! or despawns affect only colliding blocks. Departing ranges are tombstoned
+//! before the dynamic prefix is published, then coalesced for reuse.
 use super::instances::TOMBSTONE_INSTANCE;
 use super::*;
 #[cfg(test)]
@@ -423,12 +423,11 @@ impl Blocks {
 pub(super) fn sync(
     cache: &mut instances::Instances,
     blocks: &[Block<'_>],
+    dynamic_rows: &[(bool, GpuDrawInstance)],
     origin: DVec3,
     force: bool,
     stats: &mut StaticBlockStats,
 ) {
-    let capacity = cache.blocks.capacity();
-    cache.ensure_previous_len(capacity);
     let dyn_high_water = cache.dyn_high_water;
     cache.blocks.reserve(
         blocks,
@@ -437,6 +436,9 @@ pub(super) fn sync(
         &mut cache.patches,
         &mut cache.patch_tracker,
     );
+    // A growing dynamic prefix may reclaim a slot released by reserve. Publish
+    // its live row after the old static tombstone so the scatter has one winner.
+    cache.publish_dynamic(dynamic_rows, force);
     let states = &mut cache.blocks;
     for idx in 0..states.current.len() {
         let source = std::mem::replace(&mut states.current[idx].source, ABSENT);
@@ -444,7 +446,7 @@ pub(super) fn sync(
         let page = b.page;
         let moved = states.current[idx].ranges.is_empty();
         if moved {
-            let mut allocated = Vec::new();
+            let mut allocated = std::mem::take(&mut states.current[idx].ranges);
             states.allocate_top_down(page.rows.len(), dyn_high_water, &mut allocated);
             states.current[idx].ranges = allocated;
         }

@@ -62,6 +62,7 @@
 
 #### 光追加速结构生命周期、风场与 KHR 复用
 
+- **光栅实例的槽位交接**　[动态分配器](../../crates/engine-render-core/src/gpu_scene/instances.rs)按实际静态行数预留尾段，动态与静态行数之和超限时在换槽前返回错误。幸存实体沿用原槽，只有落在新尾段的实体需要移到较低空槽。运动键、前帧模型及蒙皮历史随行迁移。同一代次表同时判定占用与重复，无增减或纯重排时省去退役和分配两轮扫描。[静态块同步](../../crates/engine-render-core/src/gpu_scene/blocks.rs)先退役和合并旧区间，再写动态行与静态页。散射表按目标槽保留最后一次写，避免旧页清理覆盖新实例。光追槽位由独立的 `PersistentRayPool` 管理。
 - **帧槽与后端绑定**　渲染线程按提交序号轮转帧槽并等待该槽上次 GPU 时间线完成，`systems/world_tick.rs` 将同一槽号写入 `RayInput.frame_slot`（`last_tlas_slot` 仅记录上次实际构建的顶层结构）。`GpuSceneCache` 创建时将 `RenderOptions::ray_backend` 传入 [GeometryStreamingSystem::with_ray_backend](../../crates/engine-render-core/src/geometry_streaming.rs)，由设备能力与配置共同决定 `clas_tracking_enabled`、页事件跟踪、非体素根页 KHR 三角形预解包与 [RayScene::prepare](../../crates/engine-render-core/src/ray_scene.rs) 路径。[RenderSystemGraph::tick_world_scene](../../crates/engine-render-core/src/systems/world_tick.rs) 在同步上传前校验配置与场景绑定一致，更换后端必须重建 GPU 场景。
 - **几何间接读取**　[GpuSceneCache::cluster_tables](../../crates/engine-render-core/src/gpu_scene.rs) 按调用者的计算或图形阶段登记网格表与装配变换表。簇剔除、光栅、细分和 VSM 遍历在解引用相机中的地址前声明两表。只读取传统网格的图形通道单独登记网格表。资源审计覆盖两张表。
 - **次级命中与反馈**　[RenderContext](../../crates/engine-render-core/src/context.rs) 的 `secondary_reads` 登记求交与命中数据，完整材质解码用 `secondary_surface_reads` 同时登记 RVT 卷表、页表与物理图集。解码三角形和裁切透明覆盖都可能原子更新几何页使用位，必须先于 `CopyGeomPageUsedBitsToHost`。纯屏幕追踪不需要这些命中数据。

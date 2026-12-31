@@ -49,13 +49,14 @@ fn prepare(
                 index: i as u32,
                 generation: 1,
             }),
-            cap,
+            blocks.iter().map(|b| b.page.rows.len()).sum(),
         )
         .unwrap();
     let mut stats = StaticBlockStats::default();
     sync(
         cache,
         blocks,
+        &vec![(false, GpuDrawInstance::default()); prefix],
         DVec3::new(1e10 + offset, 0., -1e10),
         force,
         &mut stats,
@@ -103,7 +104,7 @@ fn prepare(
     dag.sort_unstable();
     assert_eq!(actual, dag);
     // Every `dst_slot` in `cache.patches` must be strictly unique and match `cache.previous`
-    // so parallel threads in `GpuSceneDirtyScatterPass` never race on the same 112-byte slot.
+    // so parallel threads in `GpuSceneDirtyScatterPass` never race on the same 96-byte slot.
     let mut patched_slots = vec![false; cap];
     for p in &cache.patches {
         let s = p.dst_slot as usize;
@@ -148,7 +149,7 @@ fn block_slots_survive_rollback_reorder_prefix_growth_and_mixed_mesh_rebinding()
         prepare(&mut cache, &blocks, prefix, offset, frame % 32 == 0);
         blocks.reverse();
         prepare(&mut cache, &blocks, prefix, offset, false);
-        // Changing dynamic prefix size must NEVER cause static rows to be patched or relocated!
+        // A prefix change below the static region must leave every static slot untouched.
         let bigger_prefix = prefix + 7;
         let stable = prepare(&mut cache, &blocks, bigger_prefix, offset, false);
         assert_eq!(stable.reused_rows as usize, static_rows);
@@ -227,4 +228,159 @@ fn fast_geo_pages_share_persistent_blocks_without_colliding_with_hlod_ids() {
     let steady = prepare(&mut cache, &blocks, 20, 0., false);
     assert_eq!(steady.reused_rows, 9);
     assert_eq!(steady.patched_rows, 0);
+}
+
+#[test]
+fn dynamic_claim_of_retiring_static_slot_keeps_live_instance() -> Result<()> {
+    let mut cache = instances::Instances::with_capacity(4);
+    let old = make_page(17, 2);
+    let block = Block {
+        page: &old,
+        binding: Binding::default(),
+        resolved: None,
+    };
+    prepare(&mut cache, &[block], 0, 0., false);
+    assert_eq!(cache.blocks.static_low_water(), 2);
+    let live = GpuDrawInstance {
+        bounds_sphere: [1., 2., 3., 4.],
+        ..Default::default()
+    };
+    cache.assign((0..3).map(|i| EntityId::new(i, 1)), 0)?;
+    sync(
+        &mut cache,
+        &[],
+        &[(false, live); 3],
+        DVec3::ZERO,
+        false,
+        &mut Default::default(),
+    );
+    assert_eq!(cache.previous[2], live);
+    assert_eq!(cache.previous[3], TOMBSTONE_INSTANCE);
+    let mut writes = cache.patches.iter().filter(|p| p.dst_slot == 2);
+    assert_eq!(writes.next().unwrap().inst, live);
+    assert!(writes.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn static_growth_reclaims_fragmented_dynamic_tail_at_exact_capacity() -> Result<()> {
+    let mut cache = instances::Instances::with_capacity(4);
+    cache.assign((0..4).map(|i| EntityId::new(i, 1)), 0)?;
+    let keep = [EntityId::new(1, 1), EntityId::new(3, 1)];
+    let page = make_page(23, 2);
+    cache.assign(keep.into_iter(), page.rows.len())?;
+    let block = Block {
+        page: &page,
+        binding: Binding::default(),
+        resolved: None,
+    };
+    sync(
+        &mut cache,
+        &[block],
+        &[(false, GpuDrawInstance::default()); 2],
+        DVec3::ZERO,
+        false,
+        &mut Default::default(),
+    );
+    assert_eq!(cache.slots, [1, 0]);
+    assert_eq!(cache.blocks.static_low_water(), 2);
+    cache.assign(keep.into_iter(), page.rows.len())?;
+    assert_eq!(cache.slots, [1, 0]);
+    cache.assign((0..4).map(|i| EntityId::new(i, 1)), 0)?;
+    assert_eq!(cache.slots, [2, 1, 3, 0]);
+    Ok(())
+}
+
+#[test]
+fn mixed_churn_preserves_live_rows_history_and_scatter_at_capacity() -> Result<()> {
+    const CAP: usize = 31;
+    let pages = [
+        make_page(9, 8),
+        make_page(FAST_GEO_PAGE_BIT | 9, 14),
+        make_page(12, 9),
+    ];
+    let mut cache = instances::Instances::with_capacity(CAP);
+    let mut gpu = [TOMBSTONE_INSTANCE; CAP];
+    let mut old_slots = [None; 41];
+    for frame in 0usize..96 {
+        let blocks = pages
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| frame & (1 << *i) != 0)
+            .map(|(_, page)| Block {
+                page,
+                binding: Binding {
+                    dag: true,
+                    ..Default::default()
+                },
+                resolved: None,
+            })
+            .collect::<Vec<_>>();
+        let static_rows = blocks.iter().map(|b| b.page.rows.len()).sum::<usize>();
+        let limit = CAP - static_rows;
+        let n = limit.saturating_sub(frame % 3);
+        let ids = (0..n).map(|row| EntityId::new(((row + frame * 5) % 41) as u32, 1));
+        let rows = ids
+            .clone()
+            .enumerate()
+            .map(|(row, id)| {
+                let inst = GpuDrawInstance {
+                    bounds_sphere: [id.index as f32, 0., frame as f32, 1.],
+                    prev_model_and_group: GpuDrawInstance::pack_prev_model_and_group(row as u32, 0),
+                    prev_skin_offset: id.index + 40,
+                    skin_offset: id.index,
+                    motion_key: instances::history_key(id, 1),
+                    ..Default::default()
+                };
+                (true, inst)
+            })
+            .collect::<Vec<_>>();
+
+        // Actual overflow must fail before retiring any previous occupant.
+        let too_many = (0..limit + 1).map(|row| EntityId::new(row as u32, 1));
+        assert!(cache.assign(too_many, static_rows).is_err());
+        if frame > 0 {
+            assert_eq!(cache.previous, gpu);
+        }
+        cache.assign(ids.clone(), static_rows)?;
+        sync(
+            &mut cache,
+            &blocks,
+            &rows,
+            DVec3::ZERO,
+            false,
+            &mut Default::default(),
+        );
+        let mut written = [false; CAP];
+        for patch in &cache.patches {
+            let dst = patch.dst_slot as usize;
+            assert!(!std::mem::replace(&mut written[dst], true));
+            gpu[dst] = patch.inst;
+        }
+        assert_eq!(cache.previous, gpu);
+        let mut new_slots = [None; 41];
+        for ((id, &slot), &(_, expected)) in ids.zip(&cache.slots).zip(&rows) {
+            let key = id.index as usize;
+            if let Some(before) = old_slots[key]
+                && before < limit as u32
+            {
+                assert_eq!(slot, before);
+            }
+            new_slots[key] = Some(slot);
+            assert!(slot < limit as u32);
+            assert_eq!(gpu[slot as usize], expected);
+        }
+        old_slots = new_slots;
+        let expected = gpu
+            .iter()
+            .enumerate()
+            .filter(|(_, inst)| inst.bounds_sphere[3] >= 0.0)
+            .map(|(slot, _)| slot as u32)
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), n + static_rows);
+        let mut dag = cache.dag.finish().to_vec();
+        dag.sort_unstable();
+        assert_eq!(dag, expected);
+    }
+    Ok(())
 }

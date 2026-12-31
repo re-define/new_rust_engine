@@ -2,9 +2,8 @@
 //!
 //! Dynamic / ECS entities occupy `[0 .. dyn_high_water)` growing upward via a stable
 //! free-list, while `StaticPage` / `FastGeoStaticCluster` blocks occupy
-//! `[static_low_water .. MAX_INSTANCES)` growing downward. Adding or removing dynamic
-//! entities never shifts or invalidates static GPU slots, eliminating cascading static
-//! dirty patches on every streaming/spawn frame.
+//! `[static_low_water .. MAX_INSTANCES)` growing downward. Keep destinations stable
+//! except where the regions collide as one side grows.
 use super::{
     DrawIndexedIndirectCmd, GpuDrawInstance, GpuInstancePatch, GpuPrevModel,
     INST_FLAG_MOTION_INVALID, PREV_MODEL_NONE,
@@ -44,7 +43,7 @@ pub(super) fn history_key(id: EntityId, revision: u32) -> u32 {
 ///
 /// Guarantees every `dst_slot` appears at most once per frame in `patches`, preventing
 /// parallel GPU threads in `GpuSceneDirtyScatterPass` (`shaders/geometry/gpu_scene_scatter.slang`) from
-/// performing torn 112-byte struct writes when a departing slot is tombstoned and reused
+/// performing torn 96-byte instance writes when a departing slot is tombstoned and reused
 /// by an incoming entity or static/HLOD page in the same frame.
 #[derive(Default)]
 pub(super) struct PatchTracker {
@@ -69,10 +68,7 @@ impl PatchTracker {
     #[inline]
     pub fn push(&mut self, patches: &mut Vec<GpuInstancePatch>, slot: u32, inst: GpuDrawInstance) {
         let s = slot as usize;
-        if s >= self.stamp.len() {
-            self.stamp.resize(s + 1, 0);
-            self.pos.resize(s + 1, 0);
-        }
+        debug_assert!(s < self.stamp.len());
         if self.stamp[s] == self.epoch {
             let idx = self.pos[s] as usize;
             patches[idx].inst = inst;
@@ -91,10 +87,10 @@ impl PatchTracker {
 pub(super) struct Instances {
     current: FrameColumn<u32>,
     active_entities: Vec<(EntityId, u32)>,
-    slot_seen_epoch: Vec<u64>,
-    occupied: Vec<bool>,
+    /// A slot is live iff it was kept or assigned in this epoch.
+    slot_seen_epoch: Vec<u32>,
     free_slots: BinaryHeap<Reverse<u32>>,
-    assign_epoch: u64,
+    assign_epoch: u32,
     pub dyn_high_water: usize,
     pub slots: Vec<u32>,
     pub dag: DagOrder,
@@ -116,40 +112,42 @@ impl Instances {
         }
     }
 
-    #[inline]
-    pub fn ensure_previous_len(&mut self, len: usize) {
-        if self.previous.len() < len {
-            self.previous.resize(len, TOMBSTONE_INSTANCE);
-        }
-    }
-
-    /// Assign stable persistent slots inside `[0 .. dyn_high_water)` for every live
-    /// dynamic/ECS entity. Surviving entities never move, even when neighboring entities
-    /// spawn or despawn; departing slots emit a tombstone patch and return to the min-heap.
+    /// Reserve the required static suffix before retaining dynamic slots. Only
+    /// survivors in that suffix must move, reusing lower holes in snapshot order.
     pub fn assign(
         &mut self,
         ids: impl ExactSizeIterator<Item = EntityId> + Clone,
-        limit: usize,
+        static_rows: usize,
     ) -> Result<()> {
         let n = ids.len();
+        let capacity = self.blocks.capacity();
+        let total = n.saturating_add(static_rows);
         ensure!(
-            n <= limit,
-            "frame needs {n} GPU instances, capacity is {limit}"
+            total <= capacity,
+            "frame needs {total} GPU instances, capacity is {capacity}"
         );
-        self.ensure_previous_len(limit);
+        let limit = capacity - static_rows;
+        if self.previous.len() < capacity {
+            self.previous.resize(capacity, TOMBSTONE_INSTANCE);
+        }
         self.patches.clear();
-        self.patch_tracker.begin(limit);
+        self.patch_tracker.begin(capacity);
         self.motion.clear();
         self.indirect.clear();
         self.dag
             .begin(self.dyn_high_water, self.blocks.static_low_water());
 
-        self.assign_epoch = self.assign_epoch.wrapping_add(1).max(1);
+        self.assign_epoch = self.assign_epoch.wrapping_add(1);
+        if self.assign_epoch == 0 {
+            self.slot_seen_epoch.fill(0);
+            self.assign_epoch = 1;
+        }
         let epoch = self.assign_epoch;
         self.slots.clear();
         self.slots.reserve(n);
 
-        // 1. Keep every surviving entity at its exact previous slot.
+        // 1. Keep surviving entities whose slots still fit below the static suffix.
+        let mut incoming = 0;
         for id in ids.clone() {
             if let Some(&old_slot) = self.current.get(&id) {
                 let s = old_slot as usize;
@@ -163,33 +161,42 @@ impl Instances {
                     continue;
                 }
             }
+            incoming += 1;
             self.slots.push(u32::MAX);
         }
 
-        // 2. Retire departed entities, returning their slots and emitting GPU tombstones.
-        let mut write = 0usize;
-        for read in 0..self.active_entities.len() {
-            let (old_id, old_slot) = self.active_entities[read];
-            let s = old_slot as usize;
-            if s < self.slot_seen_epoch.len() && self.slot_seen_epoch[s] == epoch {
-                self.active_entities[write] = (old_id, old_slot);
-                write += 1;
-            } else {
-                self.current.remove(&old_id);
-                if s < self.occupied.len() {
-                    self.occupied[s] = false;
+        // If the set did not change, even a reordering needs neither pass.
+        if n - incoming < self.active_entities.len() {
+            self.active_entities.retain(|&(id, slot)| {
+                let i = slot as usize;
+                if self.slot_seen_epoch[i] == epoch {
+                    return true;
                 }
-                self.free_slots.push(Reverse(old_slot));
-                if s < self.previous.len() && self.previous[s] != TOMBSTONE_INSTANCE {
-                    self.previous[s] = TOMBSTONE_INSTANCE;
+                self.current.remove(&id);
+                self.free_slots.push(Reverse(slot));
+                if self.previous[i] != TOMBSTONE_INSTANCE {
+                    self.previous[i] = TOMBSTONE_INSTANCE;
                     self.patch_tracker
-                        .push(&mut self.patches, old_slot, TOMBSTONE_INSTANCE);
+                        .push(&mut self.patches, slot, TOMBSTONE_INSTANCE);
                 }
-            }
+                false
+            });
         }
-        self.active_entities.truncate(write);
+        if incoming > 0 {
+            self.assign_incoming(ids, limit)?;
+        }
+        while self.dyn_high_water > 0 && self.slot_seen_epoch[self.dyn_high_water - 1] != epoch {
+            self.dyn_high_water -= 1;
+        }
+        ensure!(
+            self.current.len() == n,
+            "render snapshot contains a duplicate, invalid or recycled entity"
+        );
+        Ok(())
+    }
 
-        // 3. Allocate lowest available persistent slots for incoming entities.
+    fn assign_incoming(&mut self, ids: impl Iterator<Item = EntityId>, limit: usize) -> Result<()> {
+        // All surviving slots were stamped before consulting the free list.
         for (slot_out, id) in self.slots.iter_mut().zip(ids) {
             if *slot_out != u32::MAX {
                 continue;
@@ -202,7 +209,7 @@ impl Instances {
             let assigned = loop {
                 if let Some(Reverse(cand)) = self.free_slots.pop() {
                     let c = cand as usize;
-                    if c < limit && c < self.occupied.len() && !self.occupied[c] {
+                    if c < limit && self.slot_seen_epoch[c] != self.assign_epoch {
                         break c;
                     }
                 } else {
@@ -212,8 +219,7 @@ impl Instances {
                         "dynamic GPU instance span exhausted capacity {limit}"
                     );
                     self.dyn_high_water = next + 1;
-                    if self.occupied.len() < self.dyn_high_water {
-                        self.occupied.resize(self.dyn_high_water, false);
+                    if self.slot_seen_epoch.len() < self.dyn_high_water {
                         self.slot_seen_epoch.resize(self.dyn_high_water, 0);
                     }
                     break next;
@@ -222,23 +228,28 @@ impl Instances {
             if assigned >= self.dyn_high_water {
                 self.dyn_high_water = assigned + 1;
             }
-            self.occupied[assigned] = true;
-            self.slot_seen_epoch[assigned] = epoch;
+            self.slot_seen_epoch[assigned] = self.assign_epoch;
             let s32 = assigned as u32;
             self.current.insert(id, s32);
             self.active_entities.push((id, s32));
             *slot_out = s32;
         }
 
-        // 4. Trim trailing retired slots to keep `dyn_high_water` tight.
-        while self.dyn_high_water > 0 && !self.occupied[self.dyn_high_water - 1] {
-            self.dyn_high_water -= 1;
-        }
-        ensure!(
-            self.current.len() == n,
-            "render snapshot contains a duplicate, invalid or recycled entity"
-        );
         Ok(())
+    }
+
+    pub(super) fn publish_dynamic(&mut self, rows: &[(bool, GpuDrawInstance)], force: bool) {
+        debug_assert_eq!(rows.len(), self.slots.len());
+        for ((is_dag, inst), &slot) in rows.iter().zip(&self.slots) {
+            if *is_dag {
+                self.dag.add(slot, inst);
+            }
+            let previous = &mut self.previous[slot as usize];
+            if force || *previous != *inst {
+                *previous = *inst;
+                self.patch_tracker.push(&mut self.patches, slot, *inst);
+            }
+        }
     }
 }
 

@@ -253,16 +253,11 @@ impl GpuSceneCache {
             self.bind_static_blocks(&ctx, snapshot, assets, workers, &mut acc)?;
 
         let total = self.world.sync_entities.len() + stats.rows as usize;
-        anyhow::ensure!(
-            total <= Self::MAX_INSTANCES,
-            "frame needs {total} GPU instances, capacity is {}",
-            Self::MAX_INSTANCES
-        );
         {
             let world = &mut self.world;
             world
                 .instances
-                .assign(world.sync_entities.iter().copied(), Self::MAX_INSTANCES)?;
+                .assign(world.sync_entities.iter().copied(), stats.rows as usize)?;
             std::mem::swap(&mut world.instances.motion, &mut world.sync_motion);
         }
         acc.indexed.finish(
@@ -270,27 +265,10 @@ impl GpuSceneCache {
             &mut self.world.instances.groups,
         )?;
         let force_full = self.world.force_full_instance_sync;
-        {
-            let world = &mut self.world;
-            let cache = &mut world.instances;
-            cache.ensure_previous_len(Self::MAX_INSTANCES);
-            let dirty_patches = &mut cache.patches;
-            let patch_tracker = &mut cache.patch_tracker;
-
-            for (&(is_dag, inst), &slot_idx) in world.sync_rows.iter().zip(&cache.slots) {
-                let s_usize = slot_idx as usize;
-                if is_dag {
-                    cache.dag.add(slot_idx, &inst);
-                }
-                if force_full || cache.previous[s_usize] != inst {
-                    cache.previous[s_usize] = inst;
-                    patch_tracker.push(dirty_patches, slot_idx, inst);
-                }
-            }
-        }
         blocks::sync(
             &mut self.world.instances,
             &blocks,
+            &self.world.sync_rows,
             ctx.scene_origin,
             force_full,
             &mut stats,

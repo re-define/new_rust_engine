@@ -5,9 +5,9 @@ fn id(index: u32) -> EntityId {
 }
 
 #[test]
-fn stable_dynamic_slots_never_shift_survivors_and_tombstone_departures() -> Result<()> {
-    let mut insts = Instances::default();
-    insts.assign([id(1), id(2), id(3)].into_iter(), 64)?;
+fn dynamic_churn_keeps_surviving_slots_and_tombstones_departures() -> Result<()> {
+    let mut insts = Instances::with_capacity(64);
+    insts.assign([id(1), id(2), id(3)].into_iter(), 0)?;
     assert_eq!(insts.slots, [0, 1, 2]);
     assert_eq!(insts.dyn_high_water, 3);
     insts.previous[1] = GpuDrawInstance {
@@ -15,8 +15,14 @@ fn stable_dynamic_slots_never_shift_survivors_and_tombstone_departures() -> Resu
         ..Default::default()
     };
 
+    // Reordering across the epoch wrap leaves all destinations intact.
+    insts.assign_epoch = u32::MAX;
+    insts.assign([id(3), id(1), id(2)].into_iter(), 0)?;
+    assert_eq!(insts.slots, [2, 0, 1]);
+    assert!(insts.patches.is_empty());
+
     // Removing entity 2 keeps entity 3 at slot 2 and emits a tombstone for slot 1.
-    insts.assign([id(1), id(3)].into_iter(), 64)?;
+    insts.assign([id(1), id(3)].into_iter(), 0)?;
     assert_eq!(insts.slots, [0, 2]);
     assert_eq!(insts.dyn_high_water, 3);
     assert_eq!(insts.patches.len(), 1);
@@ -24,7 +30,7 @@ fn stable_dynamic_slots_never_shift_survivors_and_tombstone_departures() -> Resu
     assert!(insts.patches[0].inst.bounds_sphere[3] < 0.0);
 
     // New entity 4 reuses freed slot 1 without bumping high-water.
-    insts.assign([id(1), id(3), id(4)].into_iter(), 64)?;
+    insts.assign([id(1), id(3), id(4)].into_iter(), 0)?;
     assert_eq!(insts.slots, [0, 2, 1]);
     assert_eq!(insts.dyn_high_water, 3);
     let live4 = GpuDrawInstance {
@@ -37,7 +43,7 @@ fn stable_dynamic_slots_never_shift_survivors_and_tombstone_departures() -> Resu
 
     // Same-frame depart + reuse of slot 1 must emit ONLY ONE patch (the live entity),
     // never both a tombstone and a live instance racing in `GpuSceneDirtyScatterPass`.
-    insts.assign([id(1), id(3), id(5)].into_iter(), 64)?;
+    insts.assign([id(1), id(3), id(5)].into_iter(), 0)?;
     assert_eq!(insts.slots, [0, 2, 1]);
     let live5 = GpuDrawInstance {
         bounds_sphere: [8.0, 9.0, 10.0, 3.0],
@@ -144,11 +150,11 @@ fn spatial_merge_matches_full_sort_during_reorder_and_slot_reuse() {
 
 #[test]
 fn duplicate_and_recycled_ids_are_rejected() {
-    let mut insts = Instances::default();
-    assert!(insts.assign([id(4), id(4)].into_iter(), 8).is_err());
+    let mut insts = Instances::with_capacity(8);
+    assert!(insts.assign([id(4), id(4)].into_iter(), 0).is_err());
     assert!(
         insts
-            .assign([id(4), EntityId::new(4, 2)].into_iter(), 8)
+            .assign([id(4), EntityId::new(4, 2)].into_iter(), 0)
             .is_err()
     );
 }
