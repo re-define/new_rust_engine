@@ -649,6 +649,27 @@ fn mixed_graph_clocks_count_actual_work() -> Result<()> {
         assert!(actor.uaf.simulation().is_none());
         assert_eq!(actor.mover.last_step_id(), Some(plan.last_step));
     }
+    // An independently active animation ring still presents the fixed pose,
+    // but it must neither report phantom evaluations nor consume step time.
+    let active = sim.simulation();
+    let mut outer = active;
+    outer.mover.active = engine_core::ActivationBand::new(1., 2.);
+    sim.set_simulation(outer)?;
+    let last = sim.agent(lead).unwrap().mover.last_step_id();
+    let before = sim.agent(lead).unwrap().uaf.last_evaluation.revision;
+    advance(&mut sim, FrameInput::offline(30)?)?;
+    let activity = sim.world.component::<AgentActivity>(lead).unwrap();
+    assert!(activity.systems.animation && !activity.systems.mover);
+    let sleeping = sim.agent(lead).unwrap();
+    assert_eq!(sleeping.mover.last_step_id(), last);
+    assert_eq!(sleeping.uaf.last_evaluation.revision, before);
+    assert_eq!(sleeping.uaf.simulation().unwrap().steps_this_frame(), 0);
+    sim.set_simulation(active)?;
+    let resumed = advance(&mut sim, FrameInput::BENCHMARK)?;
+    let step = sim.agent(lead).unwrap().uaf.simulation().unwrap();
+    assert_eq!(step.steps_this_frame(), 1);
+    assert_eq!(step.latest().unwrap().step_id, resumed.last_step);
+    assert_eq!(step.display_alpha(), 1.);
     for id in [lead, other] {
         sim.world
             .component_mut::<UafInstance>(id)

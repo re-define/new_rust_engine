@@ -52,10 +52,19 @@ pub struct MoverUafCheckpoint {
 
 impl AgentView<'_> {
     pub fn checkpoint(&self) -> MoverUafCheckpoint {
+        let step_id = self.mover.last_step_id();
+        let accepted = self.uaf.simulation().and_then(|s| s.latest());
+        // A freshly enabled graph may not have accepted a step yet. An
+        // external teleport clears the mover clock immediately and carries
+        // the matching UAF reset in the pending publication to the host.
+        let aligned = self.mover.has_pending_teleport()
+            || accepted.is_none_or(|step| Some(step.step_id) == step_id);
         MoverUafCheckpoint {
-            step_id: self.mover.last_step_id(),
+            step_id,
             // AgentView is public. Its rows may not have been selected together.
-            source_matches: self.entity == self.mover.entity && self.entity == self.uaf.entity,
+            source_matches: self.entity == self.mover.entity
+                && self.entity == self.uaf.entity
+                && aligned,
             mover: self.mover.checkpoint(),
             animation: self.uaf.clone(),
         }

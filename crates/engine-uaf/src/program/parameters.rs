@@ -80,7 +80,7 @@ impl Layout {
 
 #[derive(Clone, Debug, Default)]
 pub struct GraphInputs {
-    graph: u64,
+    pub(super) graph: u64,
     pub(super) values: Vec<Parameter>,
     pub(super) events: Vec<bool>,
     pub(super) slots: Vec<super::slot::Request>,

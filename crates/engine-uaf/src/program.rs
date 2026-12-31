@@ -278,12 +278,18 @@ pub(crate) struct ProgramState {
 
 impl UafInstance {
     /// Checkpoint compatibility includes the entity generation and compiled
-    /// graph generation. Never splice handles from two graph layouts.
+    /// graph generation. The next graph's inputs can already be staged
+    /// before Update binds its nodes, so compare both generations.
     pub fn can_restore(&self, other: &Self) -> bool {
         self.entity == other.entity
-            && self.simulation.is_some() == other.simulation.is_some()
             && self.program.graph_id == other.program.graph_id
+            && self.program.inputs.graph == other.program.inputs.graph
             && self.current_pose.rotations.len() == other.current_pose.rotations.len()
+            && match (self.simulation(), other.simulation()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.can_restore(b),
+                _ => false,
+            }
     }
 
     pub fn notify_serial(&self) -> u64 {

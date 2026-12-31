@@ -151,6 +151,8 @@
 
 `MotionBank` 实现 `engine_core::motion::MotionProgram`，`AnimationGraph` 实现同一模块的 `TraversalMotion`。Mover 持有播放游标，按固定步请求根运动提案，并将采纳后的游标交给展示层。编译动作时，`Actions::compile` 把片段名解析为帧区间，播放器只保留区间、播放速率、混合策略和朝向控制。`MotionProgram::step` 与 `EvaluationGraph::motion_pose` 共用 `player_at` 校验图标识、动作索引和帧游标，最后一帧仍可采样。固定步只计算根位移和可选的偏航变化，无需提前求出整套骨骼姿态。
 
+固定步图的 [PoseWorker](../../crates/engine-uaf/src/traits/presentation.rs) 仅展示已提交端点。移动器休眠而动画仍在激活范围时使用最新端点，恢复活动后按固定步时钟插值。展示阶段不重复更新足锁、写入姿态历史、发通知或计入新的图求值。
+
 #### 动画 VM 的姿态包与算子
 
 `channels` 定义随 `CompactPose` 一同在 `EvaluationVm` 姿态栈中混合与传播的类型化附加通道（`PoseValues`：`f32`、`Vec3`、`bool`），可直接绑定手部接触角色或骨骼局部平移偏移：

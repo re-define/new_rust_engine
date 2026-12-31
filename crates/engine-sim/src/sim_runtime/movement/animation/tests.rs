@@ -324,6 +324,46 @@ fn checkpoint_mid_interruption_replays_node_state_contacts_and_events_after_paus
 }
 
 #[test]
+fn paired_checkpoint_rejects_mixed_steps_and_preserves_a_pending_teleport() {
+    let bank = bank();
+    let mut run = Run::new(&bank, DRIVE);
+    let mut clock = EngineClock::default();
+    let checkpoint = |mover: &MoverComponent, uaf: &UafInstance| {
+        AgentView {
+            entity: mover.entity,
+            mover,
+            uaf,
+        }
+        .checkpoint()
+    };
+    assert!(checkpoint(&run.mover, &run.actor).can_restore(&run.mover, &run.actor));
+    run.run(clock.advance(FrameInput::BENCHMARK));
+    let older = run.actor.clone();
+    run.run(clock.advance(FrameInput::BENCHMARK));
+    let invalid = checkpoint(&run.mover, &older);
+    run.run(clock.advance(FrameInput::BENCHMARK));
+    let before = run.mover.state.position;
+    assert!(!invalid.restore(&mut run.mover, &mut run.actor));
+    assert_eq!(run.mover.state.position, before);
+    assert_eq!(run.mover.last_step_id(), Some(3));
+    assert_eq!(run.actor.simulation().unwrap().latest().unwrap().step_id, 3);
+
+    // The host consumes a teleport on its next frame, even during a pause.
+    let target = DVec3::X * 2.;
+    run.mover.teleport(target);
+    let teleported = checkpoint(&run.mover, &run.actor);
+    run.mover.teleport(DVec3::Y);
+    assert!(teleported.restore(&mut run.mover, &mut run.actor));
+    assert!(run.mover.has_pending_teleport());
+    assert_eq!(run.mover.state.position, target);
+    run.run(clock.advance(FrameInput::interactive(0.1, 0.)));
+    assert!(!run.mover.has_pending_teleport());
+    assert!(run.actor.simulation().unwrap().latest().is_none());
+    run.run(clock.advance(FrameInput::BENCHMARK));
+    assert_eq!(run.actor.simulation().unwrap().display_alpha(), 1.);
+}
+
+#[test]
 fn mesh_root_rot_transforms_step_graph_root_motion_dual_pose_and_atomic_checkpoint() {
     let bank = bank();
     let id = EntityId::new(7, 1);

@@ -24,7 +24,7 @@ pub enum MotionCommand {
     Stop,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum MotionMix {
     Additive,

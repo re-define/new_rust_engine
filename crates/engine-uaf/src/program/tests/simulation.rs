@@ -197,6 +197,108 @@ fn display_cadence_cannot_advance_nodes_duplicate_events_or_change_fixed_history
 }
 
 #[test]
+fn animation_only_ring_presents_the_endpoint_without_touching_fixed_history() {
+    let bank = rigged_bank();
+    let skeleton = lod::hierarchy(&bank);
+    let binding = SkeletonBankBinding::build(&skeleton, &bank);
+    let rig = Some(StepRig {
+        skeleton: &skeleton,
+        binding: &binding,
+    });
+    let stack = TraitStack::default();
+    let pool = WorkerPool::new("inactive-mover", 1);
+    let mut a = actor(&bank, 19);
+    a.history.request(crate::HistoryScope::Full);
+    a.enable_simulation(GraphDrive::FollowMover);
+    for id in 1..=2 {
+        let ctx = context(&bank);
+        let root = stack.update_step(id, &ctx, &mut a, rig).unwrap();
+        assert!(stack.evaluate_step(id, &ctx, &mut a, rig, root));
+    }
+    a.begin_simulation_frame(0.25, false);
+    let mut endpoint = a.clone();
+    endpoint.begin_simulation_frame(1., false);
+    let before = a.history.frame(0).unwrap().1.to_vec();
+    let len = a.history.len();
+    let locks = a.foot_lock_world;
+    let mut jobs =
+        [(&mut a, false), (&mut endpoint, true)].map(|(instance, mover_active)| PoseJob {
+            instance,
+            mover_active,
+            ctx: context(&bank),
+            skeleton: &skeleton,
+            binding: &binding,
+            stack: &stack,
+            interval: 0.,
+            reset: false,
+            force_full_skeleton: false,
+            bone_lod: 0,
+        });
+    for _ in 0..2 {
+        assert_eq!(evaluate_pose_jobs(&pool, &mut jobs), 0);
+    }
+    assert_eq!(a.palette, endpoint.palette);
+    assert_eq!(a.history.len(), len);
+    assert_eq!(a.history.frame(0).unwrap().1, before);
+    assert_eq!(a.foot_lock_world, locks);
+    assert_eq!(a.last_update.revision, 2);
+    assert_eq!(a.last_evaluation.revision, 2);
+    assert!(a.notifies().is_empty());
+}
+
+#[test]
+fn restore_requires_committed_steps_matching_authority_and_staged_graph_inputs() {
+    use engine_core::motion::MotionMix;
+    let mut bank = bank();
+    let stack = TraitStack::default();
+    let mut a = actor(&bank, 18);
+    a.enable_simulation(GraphDrive::RootMotion {
+        mix: MotionMix::Blend(0.5),
+        drive_facing: true,
+    });
+    let ctx = context(&bank);
+    let root = stack.update_step(1, &ctx, &mut a, None).unwrap();
+    let pending = a.clone();
+    assert!(stack.evaluate_step(1, &ctx, &mut a, None, root));
+    assert!(!a.can_restore(&pending));
+    assert!(!pending.can_restore(&a));
+    let committed = a.clone();
+    let mut alternate = a.clone();
+    for drive in [
+        GraphDrive::FollowMover,
+        GraphDrive::RootMotion {
+            mix: MotionMix::Blend(0.25),
+            drive_facing: true,
+        },
+        GraphDrive::RootMotion {
+            mix: MotionMix::Blend(0.5),
+            drive_facing: false,
+        },
+    ] {
+        alternate.enable_simulation(drive);
+        assert!(!a.can_restore(&alternate));
+    }
+    assert!(a.can_restore(&committed));
+    bank.set_evaluation_graph(
+        br#"{
+        "parameters":{"speed":0.0},"root":"base","nodes":[{"id":"base","op":"reference"}]
+    }"#,
+    )
+    .unwrap();
+    let next = bank.graph.evaluation();
+    let speed = next.parameter("speed").unwrap();
+    next.set_parameter(&mut a, speed, Parameter::Float(0.75))
+        .unwrap();
+    assert!(!a.can_restore(&committed));
+    let ctx = context(&bank);
+    let root = stack.update_step(2, &ctx, &mut a, None).unwrap();
+    assert!(stack.evaluate_step(2, &ctx, &mut a, None, root));
+    assert_eq!(a.program.inputs.get(speed), Some(Parameter::Float(0.75)));
+    assert_eq!(a.simulation().unwrap().display_alpha(), 1.);
+    assert!(!a.can_restore(&committed));
+}
+
+#[test]
 fn cloned_nodes_and_an_interrupted_stack_replay_without_rebuilding_the_graph() {
     let bank = rigged_bank();
     let stack = TraitStack::default();

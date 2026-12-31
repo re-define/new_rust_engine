@@ -13,7 +13,7 @@
 
 [项目接口](../../crates/engine-sim/src/game.rs)在 CPU 侧定义动作映射、运行请求与[回放事件](../../crates/engine-sim/src/game/replay.rs)。场景系统可以在提取前请求本帧切镜。[投影、抖动和流送预热](../../crates/engine-sim/src/camera/view.rs)由 Studio、采集工具和独立宿主共用。注册与消费时序见[接口契约](../contracts-and-interfaces.md)。
 
-[移动与动画检查点](../../crates/engine-sim/src/agent.rs)把移动器和姿态作为一对恢复。源视图、两份源组件和目标必须指向同一实体及代次，图代次、固定步模式和骨架容量也须匹配。失败时两边均保持原状。检查点不回放外部动作副作用。
+[移动与动画检查点](../../crates/engine-sim/src/agent.rs)把移动器和姿态作为一对恢复。源视图、两份源组件和目标必须指向同一实体及代次，求值图与输入布局的代次、根运动驱动与混合参数、骨架容量也须匹配。两端都不能在提议与解算之间。源动画已接受的步号须匹配源移动器。首次启用尚无端点、外部传送有待同步标志时可无步号。失败时两边均保持原状。检查点不回放外部动作副作用。
 
 [步态选择](../../crates/engine-sim/src/sim_runtime/animation.rs)使用 Mover 水平速度。显示求值和固定步求值共用选择逻辑。显式 `AgentMotion.clip` 优先，缺失时不替换成其他动作族。没有显式请求时，PoseSearch 继续自由检索，其余动作库采用 [UAF 的步态规则](engine-uaf.md#自动步态与缺片)。需要按实测水平速度同步单循环步幅的角色通过 `UafInstance.wanted_play_rate` 启用。
 

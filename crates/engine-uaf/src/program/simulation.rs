@@ -6,7 +6,7 @@ use crate::SkeletonBankBinding;
 use engine_assets::SkeletonAsset;
 use engine_core::{motion::MotionMix, time::FIXED_DT};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum GraphDrive {
     /// Update with the accepted movement and contact signals.
     #[default]
@@ -41,6 +41,12 @@ pub struct SimulationState {
     pub(super) changes: Vec<StateChange>,
 }
 impl SimulationState {
+    /// A proposal belongs to a live sweep. Neither a rollback source nor its
+    /// destination may be between Update and the matching accepted result.
+    pub(super) fn can_restore(&self, other: &Self) -> bool {
+        self.pending.is_none() && other.pending.is_none() && self.drive == other.drive
+    }
+
     pub fn drive(&self) -> GraphDrive {
         self.drive
     }

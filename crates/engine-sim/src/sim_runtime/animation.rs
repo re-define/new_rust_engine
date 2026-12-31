@@ -352,7 +352,9 @@ impl SimRuntime {
             let actor = job.instance;
             anim.publication.stats.solved_joints += actor.solved_joints;
             anim.publication.stats.total_joints += actor.palette.len();
-            if actor.simulation().is_some() && job.mover_active {
+            // Fixed-step notifications are collected only at the movement
+            // boundary, including frames where the Mover is now dormant.
+            if actor.simulation().is_some() {
                 continue;
             }
             anim.events

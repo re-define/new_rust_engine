@@ -76,7 +76,7 @@
    - `Mover` 完成四阶段障碍探测产出 `TraversalProbe`，调用 `motion.choose(&probe, &mut |path| mover.admissible(path))`；UAF 仅按姿态代价排序候选并采样扭曲根轨迹，碰撞准入裁决权完全归 `Mover`。
 3. **固定步根运动双阶段握手与成对原子回滚（`MotionProgram`、`engine_mover::StepGraph`、`MoverUafCheckpoint`）**：
    - 简单覆盖动作走无状态 `MotionProgram`（游标与 `SimBlackboard` / `TrajectoryHistory` / `MovementModifier` 由 `MoverCheckpoint` 托管支持回滚）。
-   - 有状态 UAF 求值图走 `StepGraph`：扫掠前 `propose(GraphStep) -> Option<GraphMove>` 提议根运动并经全 3D `mesh_root_rot` 共轭（$R_{\text{world}} R_{\text{mount}} R_{\text{world}}^{-1}\Delta$）转换至世界空间；扫掠与地面吸附（及步内 `RemainingMs` 退还）裁决后每个固定子步精确调用一次 `resolve(ResolvedStep)`，逆变换回传真实接受位移 `accepted`、着地事件与 `TrajectoryPrediction`，驱动 UAF 推进双端点姿态（展示端按 `display_alpha()` 最短弧 `nlerp` 插值）与 `PoseHistory`。双向动力交互经 `MoverComponent::drain_reactions()` 汇入 `PhysicsInputBuffer::impulses`，跨模块预测回滚统一使用原子校验的 `MoverUafCheckpoint`。
+   - 有状态 UAF 求值图走 `StepGraph`：扫掠前 `propose(GraphStep) -> Option<GraphMove>` 提议根运动并经全 3D `mesh_root_rot` 共轭（$R_{\text{world}} R_{\text{mount}} R_{\text{world}}^{-1}\Delta$）转换至世界空间；扫掠与地面吸附（及步内 `RemainingMs` 退还）裁决后每个固定子步精确调用一次 `resolve(ResolvedStep)`，逆变换回传真实接受位移 `accepted`、着地事件与 `TrajectoryPrediction`，驱动 UAF 推进双端点姿态（展示端按 `display_alpha()` 最短弧 `nlerp` 插值）与 `PoseHistory`。双向动力交互经 `MoverComponent::drain_reactions()` 汇入 `PhysicsInputBuffer::impulses`，跨模块预测回滚只接受[同代次、完整固定步的检查点](modules/engine-sim.md)，拒绝半步和混用输入布局的快照。
 
 ---
 

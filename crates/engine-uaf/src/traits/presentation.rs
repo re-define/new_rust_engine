@@ -178,8 +178,8 @@ pub struct PoseJob<'a> {
     /// Per-actor skeletal bone LOD tier (`0` = full required skeleton, `>= 1` = distant
     /// core-silhouette plan pruning depth >= 3 extremities and distant IK).
     pub bone_lod: u8,
-    /// Whether this actor's fixed-step `Mover` actually ran this frame. When `false`, fixed-step
-    /// UAF actors in the animation-only ring fall back to display advancement instead of freezing.
+    /// When the Mover is inactive, fixed-step graphs display their last
+    /// committed endpoint without advancing their clock or contact history.
     pub mover_active: bool,
 }
 
@@ -474,9 +474,17 @@ impl PoseWorker {
         evaluations
     }
     fn advance(&mut self, task: &mut PoseJob<'_>) -> usize {
-        let simulated_active = task.instance.simulation().is_some() && task.mover_active;
-        let (evaluations, alpha) = if simulated_active {
-            (0, task.instance.simulation().unwrap().display_alpha())
+        let (evaluations, alpha) = if let Some(simulation) = task.instance.simulation() {
+            // Only an active Mover owns a live interpolation clock. When
+            // the Mover sleeps the world transform is already at its endpoint.
+            (
+                0,
+                if task.mover_active {
+                    simulation.display_alpha()
+                } else {
+                    1.
+                },
+            )
         } else {
             self.advance_display(task)
         };
@@ -484,7 +492,6 @@ impl PoseWorker {
         evaluations
     }
     fn solve(&mut self, task: &mut PoseJob<'_>) {
-        let simulated_active = task.instance.simulation().is_some() && task.mover_active;
         let inst = &mut *task.instance;
         let count = task.skeleton.joint_names.len();
         let plan = (!task.force_full_skeleton && inst.history.scope() != crate::HistoryScope::Full)
@@ -513,7 +520,7 @@ impl PoseWorker {
         // Only simulated actors need a disposable copy at presentation.
         // Ordinary jobs own the locks and can update them in place.
         let mut display_locks;
-        let (locks, history) = if simulated_active {
+        let (locks, history) = if inst.simulation().is_some() {
             display_locks = inst.foot_lock_world;
             (&mut display_locks, None)
         } else {
