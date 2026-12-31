@@ -187,10 +187,15 @@ bool preferBrickHit(GpuCamera cam, uint4* jobs, uint candidate, uint incumbent) 
     return (candidate & 63u) > (incumbent & 63u);
 }
 
+// Raster invocations compete for a single packed key. Only the racing
+// prechecks need an atomic read; subsequent render passes read after a barrier.
+uint64_t loadContestedVisibility(uint64_t* vis, uint pixel) {
+    return ((Atomic<uint64_t>*)vis)[pixel].load();
+}
+
 void writeBrickHit(uint64_t camera_bda, uint64_t* vis64, uint px, uint4* jobs, float depth, uint id) {
     uint64_t hit = packVis64(depth, id);
-    // Relaxed read avoids an unnecessary L2 write-allocate `InterlockedOr(..., 0)` on rejected hits.
-    uint64_t old = vis64[px];
+    uint64_t old = loadContestedVisibility(vis64, px);
     for (;;) {
         if ((hit >> 28ull) == (old >> 28ull)) {
             if (!preferBrickHit(*(GpuCamera*)camera_bda, jobs, id, uint(old))) return;
@@ -214,40 +219,38 @@ void markGeomPageUsed(GpuCamera cam, uint packed) {
     uint word_idx = phys_slot >> 5u;
     uint bit_mask = 1u << (phys_slot & 31u);
     uint* bits = (uint*)cam.geom_page_used_bits_bda;
+    Atomic<uint>* used = (Atomic<uint>*)bits;
     if (WaveActiveAllEqual(word_idx)) {
         uint combined = WaveActiveBitOr(bit_mask);
-        if (WaveIsFirstLane() && (bits[word_idx] & combined) != combined) {
+        if (WaveIsFirstLane() && (used[word_idx].load() & combined) != combined) {
             uint dummy;
             InterlockedOr(bits[word_idx], combined, dummy);
         }
-    } else if ((bits[word_idx] & bit_mask) == 0u) {
+    } else if ((used[word_idx].load() & bit_mask) == 0u) {
         uint dummy;
         InterlockedOr(bits[word_idx], bit_mask, dummy);
     }
 }
 
 // Independent feedback tables share this format. Slot zero counts failed
-// probes. Relaxed pre-checks skip global atomics on steady-state hits.
+// probes. All concurrent key and weight accesses are device-scope atomics.
 void requestPageConst<let ACCUMULATE:bool>(uint64_t bda, uint mask, uint key, uint weight) {
     uint* table = (uint*)bda;
+    Atomic<uint>* cells = (Atomic<uint>*)table;
     uint hash = key * 2654435761u;
     hash ^= hash >> 16u;
     for (uint p = 0u; p < 32u; ++p) {
         uint offset = 2u + 2u * ((hash + p) & mask);
-        uint existing = table[offset];
-        if (existing == key) {
-            if (ACCUMULATE) InterlockedAdd(table[offset + 1u], weight);
-            else if (table[offset + 1u] < weight) InterlockedMax(table[offset + 1u], weight);
-            return;
+        uint existing = cells[offset].load();
+        if (existing != key) {
+            if (existing != 0u) continue;
+            uint prev;
+            InterlockedCompareExchange(table[offset], 0u, key, prev);
+            if (prev != 0u && prev != key) continue;
         }
-        if (existing != 0u) continue;
-        uint prev;
-        InterlockedCompareExchange(table[offset], 0u, key, prev);
-        if (prev == key || prev == 0u) {
-            if (ACCUMULATE) InterlockedAdd(table[offset + 1u], weight);
-            else if (table[offset + 1u] < weight) InterlockedMax(table[offset + 1u], weight);
-            return;
-        }
+        if (ACCUMULATE) InterlockedAdd(table[offset + 1u], weight);
+        else if (cells[offset + 1u].load() < weight) InterlockedMax(table[offset + 1u], weight);
+        return;
     }
     InterlockedAdd(table[0], 1u);
 }
@@ -564,36 +567,25 @@ void decodeVisInstanceAndPart(
     }
 }
 
-// Mesh and compute consumers map padded 2D groups back to the same linear queue.
-// Coalesces to one atomic per wave when all active lanes target the same args buffer,
-// with monotone relaxed pre-checks skipping redundant L2 InterlockedMax traffic.
-void publishGridIndirect(uint* args, uint slot) {
-    uint64_t ptr = uint64_t(args);
-    bool uniformArgs = WaveActiveAllEqual(uint(ptr)) && WaveActiveAllEqual(uint(ptr >> 32ull));
-    if (uniformArgs) {
-        slot = WaveActiveMax(slot);
-        if (!WaveIsFirstLane()) return;
-    }
-    uint total = slot + 1u;
-    uint gx = min(total, MESH_ROW_GROUPS);
-    uint gy = (total + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
-    uint dummy;
-    if (args[0] < gx) InterlockedMax(args[0], gx, dummy);
-    if (args[1] < gy) InterlockedMax(args[1], gy, dummy);
-    if (args[2] == 0u) InterlockedMax(args[2], 1u, dummy);
+// The reservation leader owns [first, end). Ranges are disjoint but may be
+// published out of order. Only growth needs an atomic max; the reservation
+// starting at zero is the sole writer of dimensions that stay at one.
+void growGridIndirect(uint* args, uint first, uint end) {
+    if (end <= first) return;
+    if (first < MESH_ROW_GROUPS)
+        InterlockedMax(args[0], min(end, MESH_ROW_GROUPS));
+    uint oldRows = (first + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
+    uint newRows = (end + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
+    if (newRows > oldRows) InterlockedMax(args[1], newRows);
+    if (first == 0u) args[2] = 1u;
 }
 
-// Publish indirect compute dispatch X dimension (`ceil((slot + 1) / group_size)`).
-void publishComputeIndirect(uint* args, uint slot, uint group_size) {
-    uint64_t ptr = uint64_t(args);
-    bool uniformArgs = WaveActiveAllEqual(uint(ptr)) && WaveActiveAllEqual(uint(ptr >> 32ull));
-    if (uniformArgs) {
-        slot = WaveActiveMax(slot);
-        if (!WaveIsFirstLane()) return;
+// Scatter and software-brick passes consume 64 jobs per group on X.
+void growBrickIndirect(uint* args, uint first, uint end) {
+    uint groups = (end + 63u) / 64u;
+    if (groups > (first + 63u) / 64u) InterlockedMax(args[0], groups);
+    if (first == 0u) {
+        args[1] = 1u;
+        args[2] = 1u;
     }
-    uint groups = (slot + 1u + group_size - 1u) / group_size;
-    uint dummy;
-    if (args[0] < groups) InterlockedMax(args[0], groups, dummy);
-    if (args[1] == 0u) InterlockedMax(args[1], 1u, dummy);
-    if (args[2] == 0u) InterlockedMax(args[2], 1u, dummy);
 }

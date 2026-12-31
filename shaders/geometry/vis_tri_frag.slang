@@ -47,7 +47,7 @@ void drawClusterMasked<let AUDIT : bool>(ClusterVisFragIn inp) {
     // occluded fragments (including Pass-2 hits behind Pass-1 SW micro-triangles or tessellation).
     if (!AUDIT) {
         if (!in_bounds) discard;
-        if (vis64[flat_px] >= key) discard;
+        if (loadContestedVisibility(vis64, flat_px) >= key) discard;
     }
 
     GpuMaterial* mat = &((GpuMaterial*)pc.materials_bda)[inp.vis_meta.y];

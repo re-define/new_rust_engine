@@ -51,13 +51,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
 
     // Systematic RVT Height/Displacement vertex offset (`MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER`)
     // or GPU foliage trampling flatten (`MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE`, non-writer).
-    float3 origin_delta = cam->scene_origin_delta.xyz;
-    float4x4 model_rel = float4x4(
-        float4(inst.model_row0.xyz, inst.model_row0.w - origin_delta.x),
-        float4(inst.model_row1.xyz, inst.model_row1.w - origin_delta.y),
-        float4(inst.model_row2.xyz, inst.model_row2.w - origin_delta.z),
-        float4(0.0, 0.0, 0.0, 1.0)
-    );
+    float4x4 model_rel = instModelRel(inst, *cam);
     uint mflags = mat->extra_slots.w;
     if ((mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
         == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
@@ -96,7 +90,7 @@ void fs_main(VsOut inp, uint prim_id : SV_PrimitiveID) {
     uint flat_px = px.y * scr.x + px.x;
     uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
     uint64_t key = packVis64(inp.clip_pos.z, vis_id);
-    if (vis64[flat_px] >= key) discard;
+    if (loadContestedVisibility(vis64, flat_px) >= key) discard;
 
     GpuMaterial* mat = &((GpuMaterial*)pc.materials_bda)[inp.vis_meta.z];
     float cutoff = mat->pbr_params.z;

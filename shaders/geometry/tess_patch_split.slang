@@ -114,12 +114,11 @@ void loadPatchBaseTriangle(
     uint meshlet_idx = job.y;
 
     out_inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
-    GpuMeshTableEntry eff_mesh;
     uint eff_mat_idx;
     float4 tint_unused;
     resolveAssemblyEffectiveDual(
         cam, out_inst, pc.skin_mats_bda, job.w,
-        eff_mesh, eff_mat_idx, out_model, out_prev_model, tint_unused
+        eff_mat_idx, out_model, out_prev_model, tint_unused
     );
     out_mat = ((GpuMaterial*)pc.materials_bda)[eff_mat_idx];
 
@@ -426,7 +425,7 @@ void cs_patch_split(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) 
                     InterlockedAdd(args[vis_args_word + 3u], vis_cnt, vis_base);
                     uint accepted = min(vis_cnt, pc.max_visible_patches - min(vis_base, pc.max_visible_patches));
                     if (accepted > 0u) {
-                        publishGridIndirect(args + vis_args_word, vis_base + accepted - 1u);
+                        growGridIndirect(args + vis_args_word, vis_base, vis_base + accepted);
                         InterlockedAdd(args[CARGS_STAT_TESS_VISIBLE_PATCHES], accepted);
                     }
                     if (accepted < vis_cnt) {

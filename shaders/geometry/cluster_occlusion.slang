@@ -37,7 +37,7 @@ uint reserveTriangles(uint* args, uint word, bool active, bool main, bool softwa
         InterlockedAdd(args[word+3u], count, base);
         uint accepted = min(count, limit - min(base, limit));
         if (accepted != 0u) {
-            publishGridIndirect(args + word, base + accepted - 1u);
+            growGridIndirect(args + word, base, base + accepted);
             if (main) InterlockedAdd(args[CARGS_STAT_TRI_CLUSTERS_P1], accepted);
             if (software) InterlockedAdd(args[CARGS_STAT_SW_TRI_CLUSTERS], accepted);
         }
@@ -290,7 +290,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
             uint accepted = min(sw_total, max_soft_brick - min(sw_base, max_soft_brick));
             if (accepted < sw_total) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], sw_total - accepted);
             if (accepted > 0u) {
-                publishComputeIndirect(args + sw_args_base, sw_base + accepted - 1u, 64u);
+                growBrickIndirect(args + sw_args_base, sw_base, sw_base + accepted);
                 uint dummy;
                 InterlockedAdd(args[CARGS_STAT_SW_BRICKS], accepted, dummy);
             }
@@ -332,11 +332,11 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
             uint accepted = min(hw_wg_total, pc.max_vis_brick - min(hw_base, pc.max_vis_brick));
             if (accepted < hw_wg_total) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], hw_wg_total - accepted);
             if (accepted > 0u) {
-                uint last_b = hw_base + accepted - 1u;
-                publishGridIndirect(args + brick_args_base, last_b);
+                uint end = hw_base + accepted;
+                growGridIndirect(args + brick_args_base, hw_base, end);
                 uint dummy;
                 InterlockedAdd(args[hw_scat_args + 3u], accepted, dummy);
-                publishComputeIndirect(args + hw_scat_args, last_b, 64u);
+                growBrickIndirect(args + hw_scat_args, hw_base, end);
                 InterlockedAdd(args[CARGS_STAT_HW_BRICKS], hw_bricks_total, dummy);
             }
         }

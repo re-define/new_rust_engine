@@ -249,7 +249,6 @@ void resolveTriangleSurface<let BIN : uint>(
     GpuCamera cam,
     GpuVisFrameDesc vf,
     GpuDrawInstance inst,
-    GpuMeshTableEntry mesh,
     GpuMaterial mat,
     float4x4 inst_model,
     float4x4 inst_prev_model,
@@ -280,6 +279,8 @@ void resolveTriangleSurface<let BIN : uint>(
         i1 = m_voff + ((packed >> 8u) & 0xFFu);
         i2 = m_voff + ((packed >> 16u) & 0xFFu);
     } else {
+        // Traditional hits carry no assembly part. DAG pages own their vertex streams.
+        GpuMeshTableEntry mesh = instMesh(inst, cam);
         raw_verts = (VertexData*)mesh.vertex_bda;
         skin_verts_bda = mesh.skin_verts_bda;
         i0 = loadMeshIndex(mesh, tri_idx * 3u + 0u);
@@ -450,14 +451,13 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
     }
 
     GpuDrawInstance inst = ((GpuDrawInstance*)vf.instances_bda)[inst_idx];
-    GpuMeshTableEntry mesh;
     uint eff_mat_idx;
     float4x4 inst_model;
     float4x4 inst_prev_model;
     float4 tint;
     resolveAssemblyEffectiveDual(
         cam, inst, vf.skin_mats_bda, part_slot,
-        mesh, eff_mat_idx, inst_model, inst_prev_model, tint
+        eff_mat_idx, inst_model, inst_prev_model, tint
     );
     GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[eff_mat_idx];
 
@@ -483,7 +483,7 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         );
     } else {
         resolveTriangleSurface<BIN>(
-            cam, vf, inst, mesh, mat, inst_model, inst_prev_model,
+            cam, vf, inst, mat, inst_model, inst_prev_model,
             kind, meshlet_idx, tri_idx, part_slot, px, pixel_ndc, inv_screen, hit, world_pos, g
         );
     }

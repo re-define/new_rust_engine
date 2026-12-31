@@ -32,6 +32,8 @@
 ### 计算方法与适用条件
 
 #### 解析透视重心偏导与 2 次迭代位移重心逆解（`shaders/material/material_resolve.slang`、`shaders/geometry/tessellation.slang`）
+装配解析共享材质、染色和前后帧变换。簇三角形与体素从所属页取几何，传统索引三角形才读取实例网格表。
+
 1. **解析重心与屏幕梯度**　普通三角形由屏幕边矩阵求得斜率 $\mathbf{D},\mathbf{E}$，分别乘各顶点逆 $w$ 得到 $\mathbf{D}_w,\mathbf{E}_w$。令 $s=\sum_i w_{\text{num},i}$，透视重心为 $\boldsymbol{\lambda}=\mathbf{w}_{\text{num}}/s$。两个屏幕轴在本路径的 NDC 步长均为正。退化三角形回退到等权重和零偏导。
    $$\frac{\partial \boldsymbol{\lambda}}{\partial x} = \frac{\mathbf{D}_w - \boldsymbol{\lambda}\sum D_w}{s}\cdot \frac{2}{W}, \qquad \frac{\partial \boldsymbol{\lambda}}{\partial y} = \frac{\mathbf{E}_w - \boldsymbol{\lambda}\sum E_w}{s}\cdot\frac{2}{H}$$
 2. **位移微表面逆投影重心求解**　对非基础 PBR 分箱中启用细分的 DAG 三角形，由可见深度反投影得到模型局部点 $\mathbf{p}_{\text{px}}$。[解析着色器](../../shaders/material/material_resolve.slang)调用 `computeDisplacedBary` 做两次不动点迭代。

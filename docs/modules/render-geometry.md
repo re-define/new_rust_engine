@@ -17,11 +17,15 @@
 1. [帧内准备](../../crates/render-geometry/src/lib.rs)将脏补丁散射到持久实例表，清零可见性、反馈和计数器，按传统批次模板复位间接绘制参数。实例剔除只遍历动态和静态有效区间。主遍借用上一帧 Hi-Z，将暂时不可见的实例、BVH 节点和簇送入各自的延迟队列。
 2. [簇播种](../../shaders/geometry/cluster_instances.slang)按 Morton 单元、实例和装配部件展开根节点。[BVH 遍历](../../shaders/geometry/cluster_bvh.slang)按烘焙的 `frontier` 掩码分配 64 个线程，决定沿 8 叉树推进一层或两层。恢复遍以 `HiZMid` 重测延迟任务，包含整棵树可在根部截断的实例。
 3. [簇选择](../../shaders/geometry/cluster_occlusion.slang)结合屏幕误差和驻留标记取舍细节。仍需细分但替代页缺失时，`MESHLET_FLAG_STREAMING_LEAF` 保留粗簇。`visibleClusterPage` 标记已使用页，必要时按优先级请求子页。此时即使后续测试认为投影不覆盖像素，也会保留细节需求。[页安装](../../crates/engine-render-core/src/geometry_streaming/install.rs)在预算内保护待处理的父页、提交就绪页并更新链接。
-4. [硬件绘制](../../crates/render-geometry/src/raster.rs)按单面不透明、双面不透明、透明裁切或 HLOD 过渡分箱。传统索引和簇命令可由 RDG 合并。软件微三角形与细分光栅共用 [24.8 定点边界](../../shaders/geometry/soft_rast_24_8.slang)。跨管线对照深度时需同时检查 [FMA 变换](../../shaders/core/common.slang)、`precise` 编译选项和裁切前的屏幕导数。
+4. [硬件绘制](../../crates/render-geometry/src/raster.rs)按单面不透明、双面不透明、透明裁切或 HLOD 过渡分箱。传统索引和簇命令可由 RDG 合并。硬件网格两个入口共享页解码、蒙皮、踩踏和绕序，分别输出不透明与覆盖测试的载荷。软件光栅在变换顶点之前按原线程顺序预取最多两个三角索引。软件微三角形与细分光栅共用 [24.8 定点边界](../../shaders/geometry/soft_rast_24_8.slang)。跨管线对照深度时需同时检查 [FMA 变换](../../shaders/core/common.slang)、`precise` 编译选项和裁切前的屏幕导数。
 5. 低倍细分走 `ClusterTessRast`，高倍走六层补丁分裂与 `TessPatchRasterize`，可见性都指回基底三角形。SGGX 体素砖块按 64 个对数深度桶从前往后散射，再按投影跨度分流到硬件和软件 DDA。场景没有相应内容时不录制砖块排序与光栅或细分阶段。
 6. 主遍产出 `HiZMid`，恢复遍补绘后产出 `HiZFinal`。空视图仍清零深度并保留中间金字塔供下一帧使用。最终金字塔按屏幕追踪需求增加最近深度层。
 
 ### 计算方法与适用条件
+
+竞争同一 `VisBuffer64` 像素时，裁切与砖块的深度预查通过设备级原子读取完成。页使用位图和反馈哈希表同样对并发读写使用原子访问。后续只读阶段由 RDG 屏障保护。
+
+间接参数由成功预留连续区间的首线程发布。多个区间允许乱序完成，变化的维度用原子最大值更新，恒为一的维度仅由从零开始的区间写入。软件三角形只读取表的下半区，细分使用上半区。位移采样和法线扰动共用 `displacementAtlasUv` 的虚拟纹理回退与接缝处理。
 
 #### `VisBuffer64` 64 位原子编码（`shaders/core/common.slang`）
 $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}})) \ll 32\big) \mid \text{vis\_id}$$

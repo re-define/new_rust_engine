@@ -306,7 +306,6 @@ void resolveAssemblyEffectiveDual(
     GpuDrawInstance inst,
     uint64_t skin_mats_bda,
     uint part_slot,
-    out GpuMeshTableEntry out_mesh,
     out uint out_mat_idx,
     out float4x4 out_model,
     out float4x4 out_prev_model,
@@ -316,7 +315,6 @@ void resolveAssemblyEffectiveDual(
     float4x4 base_prev = instPrevModelRel(inst, cam);
     float4 base_tint = instTint(inst);
     if (part_slot == ASSEMBLY_PART_NONE || cam.assembly_transforms_bda == 0) {
-        out_mesh = instMesh(inst, cam);
         out_mat_idx = instMaterialIdx(inst);
         out_model = base_model;
         out_prev_model = base_prev;
@@ -324,7 +322,6 @@ void resolveAssemblyEffectiveDual(
         return;
     }
     GpuAssemblyPart ap = ((GpuAssemblyPart*)cam.assembly_transforms_bda)[part_slot];
-    out_mesh = ((GpuMeshTableEntry*)cam.mesh_table_bda)[ap.part_mesh_idx];
     out_mat_idx = ap.part_material_idx;
     out_tint = base_tint * unpackColorU8x4(ap.tint_packed);
     float4x4 part_local = assemblyPartMat4(ap);

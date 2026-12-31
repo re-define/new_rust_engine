@@ -211,7 +211,7 @@ uint prepareBrickTile(
                     any_vis = false;
                     for (int py = y0; py <= y1 && !any_vis; ++py) {
                         for (int px = x0; px <= x1; ++px) {
-                            if (vis64[uint(py) * scr_w + uint(px)] < nkey) {
+                            if (loadContestedVisibility(vis64, uint(py) * scr_w + uint(px)) < nkey) {
                                 any_vis = true;
                                 break;
                             }
@@ -346,7 +346,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 uint64_t nearest_key = uint64_t(br_rect.z) << 32ull;
                 if (!hlodCovers(br_rect.w, pixel)) {
                     active = false;
-                } else if (vis64[pixel.y * scr_w + pixel.x] >= nearest_key) {
+                } else if (loadContestedVisibility(vis64, pixel.y * scr_w + pixel.x) >= nearest_key) {
                     local_early_z_rej += 1u;
                     active = false;
                 } else {

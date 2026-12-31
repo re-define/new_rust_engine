@@ -264,6 +264,58 @@ float proceduralMicroRelief3D(float3 p, float freq) {
     return saturate(n1 * n1 * 0.56 + n2 * n2 * 0.28 + n3 * 0.16);
 }
 
+// Domain vertices and material normals must use identical mip fallback and seam wrapping.
+// Keep texture indexing in each caller, since only the domain path is wave-uniform.
+float2 displacementAtlasUv(
+    uint64_t svt_page_table_bda,
+    uint page_base,
+    uint width,
+    uint height,
+    uint max_mip,
+    float inv_atlas,
+    float2 uv,
+    float uniform_lod
+) {
+    uint req_mip = min(uint(max(floor(uniform_lod), 0.0)), max_mip);
+    uint gx = vtTilesDim(width, req_mip);
+    uint gy = vtTilesDim(height, req_mip);
+    uint mip_w = max(width >> req_mip, 1u);
+    uint mip_h = max(height >> req_mip, 1u);
+    float2 uv_wrap = saturate(uv - floor(uv));
+    if (uv_wrap.x >= 1.0 - 1e-5) uv_wrap.x = 0.0;
+    if (uv_wrap.y >= 1.0 - 1e-5) uv_wrap.y = 0.0;
+    uint tx = min(uint(floor(uv_wrap.x * float(mip_w) * (1.0 / SVT_TILE_INNER_F))), gx - 1u);
+    uint ty = min(uint(floor(uv_wrap.y * float(mip_h) * (1.0 / SVT_TILE_INNER_F))), gy - 1u);
+
+    uint pt_idx = page_base + vtMipTableOffset(width, height, req_mip) + ty * gx + tx;
+    uint entry = ((uint*)svt_page_table_bda)[pt_idx];
+    if ((entry & (1u << 20u)) == 0u) {
+        uint root_idx = page_base + vtMipTableOffset(width, height, max_mip);
+        entry = ((uint*)svt_page_table_bda)[root_idx];
+        req_mip = max_mip;
+        tx = 0u;
+        ty = 0u;
+    }
+    uint phys_tx = entry & 0xFFu;
+    uint phys_ty = (entry >> 8u) & 0xFFu;
+    uint res_mip = (entry >> 16u) & 0xFu;
+    float res_mw = float(max(width >> res_mip, 1u));
+    float res_mh = float(max(height >> res_mip, 1u));
+    uint res_gx = vtTilesDim(width, res_mip);
+    uint res_gy = vtTilesDim(height, res_mip);
+    uint mip_shift = (res_mip >= req_mip) ? (res_mip - req_mip) : 0u;
+    uint res_tx = min(tx >> mip_shift, res_gx - 1u);
+    uint res_ty = min(ty >> mip_shift, res_gy - 1u);
+    float2 in_tile = clamp(
+        uv_wrap * float2(res_mw, res_mh) - float2(float(res_tx), float(res_ty)) * SVT_TILE_INNER_F,
+        float2(-SVT_TILE_BORDER_F + 0.5),
+        float2(SVT_TILE_INNER_F + SVT_TILE_BORDER_F - 0.5)
+    );
+    float2 phys_uv = (float2(float(phys_tx), float(phys_ty)) * SVT_TILE_STRIDE_F
+                    + SVT_TILE_BORDER_F + in_tile) * inv_atlas;
+    return phys_uv;
+}
+
 /// Explicit-mip heightmap sampler using an already-loaded `GpuVtDescriptor` (eliminates duplicate
 /// 64 B descriptor loads and `NonUniformResourceIndex` waterfalls on uniform waves).
 float sampleDisplacementTextureDesc(
@@ -278,60 +330,12 @@ float sampleDisplacementTextureDesc(
         uint atlas_tpr = (d.flags >> 8u) & 0xFFu;
         float inv_atlas = 1.0 / (float(max(atlas_tpr, 1u)) * SVT_TILE_STRIDE_F);
         uint max_mip = max(d.mip_levels, 1u) - 1u;
-        uint req_mip = min(uint(max(floor(uniform_lod), 0.0)), max_mip);
-        uint gx = vtTilesDim(d.width, req_mip);
-        uint gy = vtTilesDim(d.height, req_mip);
-        uint mip_w = max(d.width >> req_mip, 1u);
-        uint mip_h = max(d.height >> req_mip, 1u);
-        float2 uv_wrap = saturate(uv - floor(uv));
-        if (uv_wrap.x >= 1.0 - 1e-5) uv_wrap.x = 0.0;
-        if (uv_wrap.y >= 1.0 - 1e-5) uv_wrap.y = 0.0;
-        uint tx = min(uint(floor(uv_wrap.x * float(mip_w) * (1.0 / SVT_TILE_INNER_F))), gx - 1u);
-        uint ty = min(uint(floor(uv_wrap.y * float(mip_h) * (1.0 / SVT_TILE_INNER_F))), gy - 1u);
-
-        uint pt_idx = d.vt_page_base + vtMipTableOffset(d.width, d.height, req_mip) + ty * gx + tx;
-        uint entry = ((uint*)svt_page_table_bda)[pt_idx];
-        if ((entry & (1u << 20u)) == 0u) {
-            uint root_idx = d.vt_page_base + vtMipTableOffset(d.width, d.height, max_mip);
-            entry = ((uint*)svt_page_table_bda)[root_idx];
-            req_mip = max_mip;
-            tx = 0u;
-            ty = 0u;
-        }
-        uint phys_tx = entry & 0xFFu;
-        uint phys_ty = (entry >> 8u) & 0xFFu;
-        uint res_mip = (entry >> 16u) & 0xFu;
-        float res_mw = float(max(d.width >> res_mip, 1u));
-        float res_mh = float(max(d.height >> res_mip, 1u));
-        uint res_gx = vtTilesDim(d.width, res_mip);
-        uint res_gy = vtTilesDim(d.height, res_mip);
-        uint mip_shift = (res_mip >= req_mip) ? (res_mip - req_mip) : 0u;
-        uint res_tx = min(tx >> mip_shift, res_gx - 1u);
-        uint res_ty = min(ty >> mip_shift, res_gy - 1u);
-        float2 in_tile = clamp(
-            uv_wrap * float2(res_mw, res_mh) - float2(float(res_tx), float(res_ty)) * SVT_TILE_INNER_F,
-            float2(-SVT_TILE_BORDER_F + 0.5),
-            float2(SVT_TILE_INNER_F + SVT_TILE_BORDER_F - 0.5)
+        float2 phys_uv = displacementAtlasUv(
+            svt_page_table_bda, d.vt_page_base, d.width, d.height, max_mip, inv_atlas, uv, uniform_lod
         );
-        float2 phys_uv = (float2(float(phys_tx), float(phys_ty)) * SVT_TILE_STRIDE_F
-                        + SVT_TILE_BORDER_F + in_tile) * inv_atlas;
         return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[3], phys_uv, 0.0).r;
     }
     return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[0], uv, max(uniform_lod, 0.0)).r;
-}
-
-/// Explicit-mip heightmap sampler supporting BOTH direct bindless textures AND tiled SVT atlases.
-/// Uses uniform `mip_lod` (never triangle-varying gradients) so shared edges evaluate bit-identically!
-float sampleDisplacementTextureUniform(
-    GpuCamera cam,
-    uint64_t vt_table_bda,
-    uint disp_vt_id,
-    float2 uv,
-    float uniform_lod
-) {
-    if (disp_vt_id == 0xFFFFFFFFu || vt_table_bda == 0) return 0.5;
-    GpuVtDescriptor d = ((GpuVtDescriptor*)vt_table_bda)[disp_vt_id];
-    return sampleDisplacementTextureDesc(cam.svt_page_table_bda, d, uv, uniform_lod);
 }
 
 // =============================================================================
@@ -446,43 +450,10 @@ TessDomainState initTessDomainState(
 float sampleDisplacementFromState(TessDomainState s, float2 uv, float uniform_lod) {
     uint phys_slot = WaveReadLaneFirst(s.disp_phys_slot);
     if (s.disp_mode == 4u) {
-        uint req_mip = min(uint(max(floor(uniform_lod), 0.0)), s.disp_max_mip);
-        uint gx = vtTilesDim(s.disp_w, req_mip);
-        uint gy = vtTilesDim(s.disp_h, req_mip);
-        uint mip_w = max(s.disp_w >> req_mip, 1u);
-        uint mip_h = max(s.disp_h >> req_mip, 1u);
-        float2 uv_wrap = saturate(uv - floor(uv));
-        if (uv_wrap.x >= 1.0 - 1e-5) uv_wrap.x = 0.0;
-        if (uv_wrap.y >= 1.0 - 1e-5) uv_wrap.y = 0.0;
-        uint tx = min(uint(floor(uv_wrap.x * float(mip_w) * (1.0 / SVT_TILE_INNER_F))), gx - 1u);
-        uint ty = min(uint(floor(uv_wrap.y * float(mip_h) * (1.0 / SVT_TILE_INNER_F))), gy - 1u);
-
-        uint pt_idx = s.disp_page_base + vtMipTableOffset(s.disp_w, s.disp_h, req_mip) + ty * gx + tx;
-        uint entry = ((uint*)s.svt_page_table_bda)[pt_idx];
-        if ((entry & (1u << 20u)) == 0u) {
-            uint root_idx = s.disp_page_base + vtMipTableOffset(s.disp_w, s.disp_h, s.disp_max_mip);
-            entry = ((uint*)s.svt_page_table_bda)[root_idx];
-            req_mip = s.disp_max_mip;
-            tx = 0u;
-            ty = 0u;
-        }
-        uint phys_tx = entry & 0xFFu;
-        uint phys_ty = (entry >> 8u) & 0xFFu;
-        uint res_mip = (entry >> 16u) & 0xFu;
-        float res_mw = float(max(s.disp_w >> res_mip, 1u));
-        float res_mh = float(max(s.disp_h >> res_mip, 1u));
-        uint res_gx = vtTilesDim(s.disp_w, res_mip);
-        uint res_gy = vtTilesDim(s.disp_h, res_mip);
-        uint mip_shift = (res_mip >= req_mip) ? (res_mip - req_mip) : 0u;
-        uint res_tx = min(tx >> mip_shift, res_gx - 1u);
-        uint res_ty = min(ty >> mip_shift, res_gy - 1u);
-        float2 in_tile = clamp(
-            uv_wrap * float2(res_mw, res_mh) - float2(float(res_tx), float(res_ty)) * SVT_TILE_INNER_F,
-            float2(-SVT_TILE_BORDER_F + 0.5),
-            float2(SVT_TILE_INNER_F + SVT_TILE_BORDER_F - 0.5)
+        float2 phys_uv = displacementAtlasUv(
+            s.svt_page_table_bda, s.disp_page_base, s.disp_w, s.disp_h,
+            s.disp_max_mip, s.disp_inv_atlas, uv, uniform_lod
         );
-        float2 phys_uv = (float2(float(phys_tx), float(phys_ty)) * SVT_TILE_STRIDE_F
-                        + SVT_TILE_BORDER_F + in_tile) * s.disp_inv_atlas;
         return gTextures[phys_slot].SampleLevel(gSamplers[3], phys_uv, 0.0).r;
     }
     return gTextures[phys_slot].SampleLevel(gSamplers[0], uv, max(uniform_lod, 0.0)).r;

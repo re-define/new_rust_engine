@@ -25,7 +25,7 @@ groupshared float  sDepth[DAG_MAX_VERTICES];
 
 void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     uint slot = groupID.x + groupID.y * MESH_ROW_GROUPS;
-    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], DAG_TRI_LIMIT);
+    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], DAG_TRI_LIMIT >> 1u);
     if (slot >= total) return;
 
     uint4 job = unpackTriangleJob(((uint2*)pc.soft_tri_jobs_bda)[slot]);
@@ -55,6 +55,14 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
     VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
 
+    // Immutable page data. Start both bounded index reads while the vertex
+    // transform is still independent, keeping the original lane/triangle order.
+    static_assert(DAG_MAX_TRIANGLES <= 128u, "at most two triangles per lane");
+    uint* m_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
+    uint first = 0u, second = 0u;
+    if (gtid.x < tcnt) first = m_tris[m_toff + gtid.x];
+    if (gtid.x + 64u < tcnt) second = m_tris[m_toff + gtid.x + 64u];
+
     // Phase A: Transform & snap all vertices to exact 24.8 pixel grid (1/256 px).
     bool has_trample = hasClusterRvtFoliageTrample(cam, eff_mat_idx);
     for (uint i = gtid.x; i < vcnt; i += 64u) {
@@ -76,7 +84,6 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     GroupMemoryBarrierWithGroupSync();
 
     // Phase B: UE `SetupTriangle<256>` Rebased FP32 + `RasterizeTri_Adaptive` (Rect / Scanline)!
-    uint* m_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
     uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
     bool two_sided = (eff_mesh.mesh_flags & MESH_FLAG_BACKFACE_CULLABLE) == 0u
         || cam.cull_materials_bda == 0ull
@@ -86,7 +93,7 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
 
     uint box = 0u, covered = 0u, lost = 0u;
     for (uint t = gtid.x; t < tcnt; t += 64u) {
-        uint packed = m_tris[m_toff + t];
+        uint packed = t < 64u ? first : second;
         uint i0 = packed & 0xFFu;
         uint i1 = (packed >> 8u) & 0xFFu;
         uint i2 = (packed >> 16u) & 0xFFu;

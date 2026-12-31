@@ -100,11 +100,10 @@ void previousPart(GpuCamera cam, inout GpuDrawInstance inst, uint64_t skins,
     if (d.simple) return;
     if (part == ASSEMBLY_PART_NONE) d.model = instPrevModelRel(inst,cam);
     else {
-        GpuMeshTableEntry mesh;
         uint material;
         float4x4 unused;
         float4 tint;
-        resolveAssemblyEffectiveDual(cam,inst,skins,part,mesh,material,unused,d.model,tint);
+        resolveAssemblyEffectiveDual(cam,inst,skins,part,material,unused,d.model,tint);
     }
     inst.skin_offset = previousSkinOffset(inst);
     d.scale = extentScale(d.model);
@@ -371,14 +370,7 @@ uint reserveDag(uint* args, uint word, uint count, uint limit, uint expansion, b
         if (base < accepted) {
             uint old_groups = dagGroupCount(base, expansion, nodes);
             uint new_groups = dagGroupCount(accepted, expansion, nodes);
-            uint old_gx = min(old_groups, MESH_ROW_GROUPS);
-            uint new_gx = min(new_groups, MESH_ROW_GROUPS);
-            uint old_gy = (old_groups + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
-            uint new_gy = (new_groups + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
-            uint dummy;
-            if (new_gx > old_gx) InterlockedMax(args[word + 0u], new_gx, dummy);
-            if (new_gy > old_gy) InterlockedMax(args[word + 1u], new_gy, dummy);
-            if (old_groups == 0u) InterlockedMax(args[word + 2u], 1u, dummy);
+            growGridIndirect(args + word, old_groups, new_groups);
         }
         if (base+total > limit) {
             uint stat = word >= CARGS_DAG_SHADOW_NODES ? CARGS_STAT_SHADOW_SPILL : CARGS_STAT_QUEUE_OVERFLOW;
