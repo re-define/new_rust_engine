@@ -33,6 +33,33 @@ fn manifest(dir: &Path) -> Result<BankManifest> {
         "invalid motion bank {}",
         path.display()
     );
+    ensure!(
+        data.bones.len() <= usize::from(u16::MAX),
+        "too many bones for u16 attribute indices in {}",
+        path.display()
+    );
+    if let Some(parents) = &data.bone_parents {
+        ensure!(
+            parents.len() == data.bones.len(),
+            "bone_parents count must match bones in {}",
+            path.display()
+        );
+        for (child, &parent) in parents.iter().enumerate() {
+            ensure!(
+                parent.is_none_or(|p| usize::from(p) < child),
+                "bone_parents[{child}] for '{}' must be null or an earlier bone in {}",
+                data.bones[child],
+                path.display()
+            );
+        }
+    }
+    ensure!(
+        data.bind_translations.is_empty()
+            || (data.bind_translations.len() == data.bones.len()
+                && data.bind_translations.iter().flatten().all(|v| v.is_finite())),
+        "bind_translations must be empty or one finite local translation per bone in {}",
+        path.display()
+    );
     Ok(data)
 }
 

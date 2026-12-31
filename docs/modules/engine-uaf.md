@@ -25,6 +25,12 @@
 
 对于无索引、只匹配到一条循环片段的角色，可在 `UafInstance.wanted_play_rate` 给出正的播放倍率区间。仿真调用 `MotionBank::loop_playback_rate`，用整周期水平位移和时长估算参考速度，按实际移动速度调节节奏。静止片段、多个片段、无效范围或未设置倍率的实例沿用默认规则。显式指定动作仍以场景给出的速度为准。
 
+### 姿态搜索的骨骼位置
+
+[骨骼位置通道](../../crates/engine-uaf/src/motion_bank/pose_search/features/position.rs)在建库与查询时共用源骨架前向运动学。`bank.json` 可按 `bones` 顺序提供 `bone_parents`（根为 `null`，父索引小于子索引）与 `bind_translations`（逐骨局部绑定平移，米）。旧库未指定父表时沿用语义骨链推断。
+
+`bone_position` 取骨骼相对骨盆的位置。无骨盆时依次使用 Root 标签或唯一根节点。参考骨本身总是零。其他骨骼需要完整的平移和连通的父链，缺失时拒绝本次建库并保留当前索引。若原库曾用估算骨长，请补齐绑定数据后重新校准权重。
+
 ### 求值环境与骨架
 
 `engine-uaf` 采用 Unreal Animation Framework（AnimNext）架构，将角色动画解耦为五大正交子系统：

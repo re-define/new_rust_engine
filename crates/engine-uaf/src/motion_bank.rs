@@ -34,6 +34,8 @@ struct BankManifest {
     #[serde(default)]
     libraries: Vec<library::Library>,
     #[serde(default)]
+    bone_parents: Option<Vec<Option<u16>>>,
+    #[serde(default)]
     bind_translations: Vec<[f32; 3]>,
 }
 
@@ -111,7 +113,7 @@ pub struct MotionBank {
     pub abstract_skeleton: crate::DefaultAbstractSkeleton,
     /// Baked UE6 `AttributeSchema` for this bank's bone & set layout.
     pub attribute_schema: std::sync::Arc<crate::AttributeSchema>,
-    /// Optional bank-space parent indices for `BlendRotationSpace::MeshSpace` conversion.
+    /// Parent-first hierarchy shared by mesh-space blends, attribute sets and pose search.
     pub bone_parents: Option<Vec<Option<u16>>>,
     /// Optional source-rig local bind translations per bank bone (used for UE6 5-mode retargeting).
     pub bind_translations: Vec<Vec3>,
@@ -192,10 +194,13 @@ impl MotionBank {
         let abs_cfg: Option<crate::AbstractSkeletonConfig> =
             load_optional_json(&dir.join("abstract-skeleton.json"))?;
         let abstract_skeleton = crate::create_default_bindings(&manifest.bones, abs_cfg.as_ref())?;
+        let bone_parents = manifest.bone_parents.or_else(|| {
+            infer_default_bone_parents(&abstract_skeleton.label_binding, &manifest.bones)
+        });
         let attribute_schema = std::sync::Arc::new(crate::AttributeSchema::bake(
             &abstract_skeleton.set_binding,
             &manifest.bones,
-            None,
+            bone_parents.as_deref(),
             &[],
         ));
 
@@ -221,8 +226,6 @@ impl MotionBank {
             attribute_schema: Some(&attribute_schema),
         };
         let graph = crate::AnimationGraph::load(dir, profile.as_ref(), fps, compile_env)?;
-        let bone_parents =
-            infer_default_bone_parents(&abstract_skeleton.label_binding, &manifest.bones);
         let bind_translations: Vec<Vec3> = manifest
             .bind_translations
             .into_iter()

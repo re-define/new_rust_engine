@@ -1,5 +1,7 @@
 //! Decode the authored bank and a live character through the same channel
 //! layout. All trajectory samples are in actor-local XZ, in metres/seconds.
+mod position;
+
 use super::*;
 use crate::MotionPose;
 use engine_core::motion::TrajectoryPrediction;
@@ -96,8 +98,8 @@ enum Feature {
     BoneRotation {
         bone: String,
     },
-    /// Hip-relative bone position along the skeleton kinematic chain
-    /// (resolved via `AbstractSkeletonLabelBinding` or concrete bone name).
+    /// Bank-space FK displacement from the pelvis, or the rig root when
+    /// no pelvis is bound. Both indexing and live queries use the source rig.
     BonePosition {
         bone: String,
         #[serde(default = "xyz")]
@@ -128,6 +130,7 @@ struct Bound {
     source: Feature,
     range: Range<usize>,
     joint: usize,
+    position: position::Binding,
     weight: f32,
 }
 
@@ -252,10 +255,7 @@ impl Bound {
                 out[..3].copy_from_slice(&(q * Vec3::X).to_array());
                 out[3..].copy_from_slice(&(q * Vec3::Y).to_array());
             }
-            BonePosition { axes, .. } => {
-                let pos = bone_chain_position(frame, bank, self.joint);
-                axes.write(pos, out);
-            }
+            BonePosition { axes, .. } => axes.write(self.position.sample(frame, bank), out),
             VariableFloat {
                 name,
                 default,
@@ -408,6 +408,7 @@ fn bind_channels(channels: Vec<Channel>, bank: &MotionBank) -> Result<(Vec<Bound
             "expected positive channel weight"
         );
         let mut joint = 0;
+        let mut position = position::Binding::default();
         let count = match &ch.feature {
             TrajectoryPosition { time_s, axes }
             | TrajectoryHeading { time_s, axes }
@@ -423,21 +424,19 @@ fn bind_channels(channels: Vec<Channel>, bank: &MotionBank) -> Result<(Vec<Bound
                 axes.indices().len()
             }
             Hip { axes } => axes.indices().len(),
-            BoneRotation { bone } => {
+            BoneRotation { bone } | BonePosition { bone, .. } => {
                 joint = bank
                     .abstract_skeleton
                     .label_binding
                     .resolve_bone_index(bone, &bank.bone_names)
                     .with_context(|| format!("unknown pose search bone or label '{bone}'"))?;
-                6
-            }
-            BonePosition { bone, axes } => {
-                joint = bank
-                    .abstract_skeleton
-                    .label_binding
-                    .resolve_bone_index(bone, &bank.bone_names)
-                    .with_context(|| format!("unknown pose search bone or label '{bone}'"))?;
-                axes.indices().len()
+                if let BonePosition { axes, .. } = &ch.feature {
+                    position = position::Binding::compile(bank, joint)
+                        .with_context(|| format!("bone_position '{bone}'"))?;
+                    axes.indices().len()
+                } else {
+                    6
+                }
             }
             VariableFloat {
                 name,
@@ -470,6 +469,7 @@ fn bind_channels(channels: Vec<Channel>, bank: &MotionBank) -> Result<(Vec<Bound
             source: ch.feature,
             range: size..size + count,
             joint,
+            position,
             weight: ch.weight,
         });
         size += count;
@@ -524,30 +524,4 @@ fn phase(bank: &MotionBank, sample: usize, fraction: f32) -> f32 {
 fn sample_bone_rot(frame: &Frame, bank: &MotionBank, joint: usize) -> Quat {
     bank.mirror_table
         .sample_rotation(frame.rotations, joint, frame.mirrored)
-}
-
-/// Deterministic hip-relative bone position accumulated along the bone parent chain.
-fn bone_chain_position(frame: &Frame, bank: &MotionBank, joint: usize) -> Vec3 {
-    const SEGMENT_LEN: f32 = 0.25;
-    let Some(parents) = bank.bone_parents.as_deref() else {
-        return sample_bone_rot(frame, bank, joint) * (Vec3::Y * SEGMENT_LEN);
-    };
-    let mut chain = [0usize; 32];
-    let mut len = 0usize;
-    let mut cur = Some(joint);
-    while let Some(idx) = cur {
-        if len >= chain.len() || idx >= parents.len() {
-            break;
-        }
-        chain[len] = idx;
-        len += 1;
-        cur = parents[idx].map(usize::from);
-    }
-    let mut world_rot = Quat::IDENTITY;
-    let mut pos = Vec3::ZERO;
-    for &idx in chain[..len].iter().rev() {
-        world_rot = (world_rot * sample_bone_rot(frame, bank, idx)).normalize();
-        pos += world_rot * (Vec3::Y * SEGMENT_LEN);
-    }
-    pos
 }
