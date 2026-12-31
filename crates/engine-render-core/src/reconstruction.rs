@@ -4,3 +4,4 @@
 mod images;
 pub use engine_render_api::reconstruction::*;
 pub use images::GuideImages;
+pub(crate) use images::PendingGuides;

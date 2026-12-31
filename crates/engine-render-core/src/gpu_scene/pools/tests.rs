@@ -58,5 +58,42 @@ fn retained_dag_and_skinned_mesh_buffers_live_until_their_last_submission() -> R
     assert_eq!(live(), baseline + 3);
     deferred.collect(8);
     assert_eq!(live(), baseline);
+    verify_resize_preserves_last_good_viewport(&device, &deferred)
+}
+
+fn verify_resize_preserves_last_good_viewport(
+    device: &Arc<VulkanDevice>,
+    deferred: &DeferredDeletionQueue,
+) -> Result<()> {
+    use crate::{RenderViewport, ViewportId};
+    let heap = engine_rhi_vulkan::BindlessHeap::new(device.clone())?;
+    let initial = [64, 64];
+    let mut view = RenderViewport::new(ViewportId::PRIMARY, device, &heap, initial, None)?;
+    view.reset_reconstruction = false;
+    let old = view.targets.gbuf_normal.handle;
+    let err = view
+        .resize_native(device, &heap, deferred, [65536, 64], None, 10)
+        .unwrap_err();
+    assert!(err.to_string().contains("packed visibility"), "{err:#}");
+    assert!(!view.resize_native(device, &heap, deferred, initial, None, 10)?);
+    assert_eq!(view.targets.gbuf_normal.handle, old);
+    assert_eq!(view.reconstruction.input, initial);
+    assert_eq!(view.reconstruction.output, initial);
+    assert!(!view.reset_reconstruction);
+    assert_eq!(deferred.stats().pending, 0);
+
+    assert!(view.resize_native(device, &heap, deferred, [96, 48], None, 11)?);
+    assert_eq!(view.reconstruction.output, [96, 48]);
+    assert_ne!(view.targets.gbuf_normal.handle, old);
+    assert!(view.reset_reconstruction);
+    assert!(deferred.stats().pending > 0);
+    deferred.collect(10);
+    assert_eq!(heap.reclaim_completed(10), 0);
+    deferred.collect(11);
+    assert!(heap.reclaim_completed(11) > 0);
+    view.retire(&heap, 12, deferred);
+    deferred.collect(12);
+    assert!(heap.reclaim_completed(12) > 0);
+    assert_eq!(deferred.stats().pending, 0);
     Ok(())
 }

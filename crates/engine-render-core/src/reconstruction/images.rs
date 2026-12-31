@@ -25,18 +25,24 @@ pub struct GuideImages {
     motion: Target,
     rays: Option<[Target; 6]>,
 }
-impl GuideImages {
+/// Keep all fallible creation ahead of descriptor registration.
+pub(crate) struct PendingGuides {
+    depth: GpuImage,
+    motion: GpuImage,
+    rays: Option<[GpuImage; 6]>,
+}
+
+impl PendingGuides {
     pub(crate) fn allocate(
         device: &Arc<VulkanDevice>,
-        heap: &BindlessHeap,
         resolve: &Reconstruction,
     ) -> Result<Option<Self>> {
         if resolve.name().is_none() {
             return Ok(None);
         }
         let [w, h] = resolve.input;
-        let target = |name, format| -> Result<Target> {
-            let image = GpuImage::new_2d(
+        let target = |name, format| {
+            GpuImage::new_2d(
                 device.clone(),
                 engine_rhi::RhiImageDesc {
                     name,
@@ -48,9 +54,7 @@ impl GuideImages {
                     mip_levels: 1,
                     memory_class: MemoryClass::Target as u8,
                 },
-            )?;
-            let slot = heap.register_storage_image(image.view);
-            Ok(Target { image, slot })
+            )
         };
         let rays = if resolve.request.mode == ReconstructionMode::RayReconstruction {
             Some([
@@ -70,6 +74,21 @@ impl GuideImages {
             rays,
         }))
     }
+    pub(crate) fn publish(self, heap: &BindlessHeap) -> GuideImages {
+        let bind = |image: GpuImage| Target {
+            slot: heap.register_storage_image(image.view),
+            image,
+        };
+        let rays = self.rays.map(|images| images.map(bind));
+        GuideImages {
+            depth: bind(self.depth),
+            motion: bind(self.motion),
+            rays,
+        }
+    }
+}
+
+impl GuideImages {
     pub fn declare(
         &self,
         rdg: &mut GpuSystemGraph,

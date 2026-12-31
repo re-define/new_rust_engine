@@ -18,42 +18,20 @@ impl GpuSceneCache {
         transient_plan: Option<&crate::TransientLifetimePlan>,
         retire_timeline: u64,
     ) -> Result<bool> {
-        let output = [display_extent[0].max(16), display_extent[1].max(16)];
-        if output
-            == [
-                self.viewport.targets.display_width,
-                self.viewport.targets.display_height,
-            ]
-        {
-            return Ok(false);
-        }
-        // External reconstruction providers (e.g. DLSS) bind fixed NGX handles at init;
-        // keep their negotiated internal/output extent instead of corrupting provider state.
-        if !self.viewport.reconstruction.resize_native(output) {
-            return Ok(false);
-        }
-        self.shared
-            .features
-            .retire_extent_dependent(&self.shared.deletions, retire_timeline);
-        self.viewport
-            .features
-            .retire_extent_dependent(&self.shared.deletions, retire_timeline);
-        let new_targets = FrameRenderTargets::new(
-            Arc::clone(&self.shared.device),
-            &self.shared.bindless,
-            &self.viewport.reconstruction,
-            transient_plan,
-        )?;
-        let old_targets = std::mem::replace(&mut self.viewport.targets, new_targets);
-        old_targets.retire(
+        let resized = self.viewport.resize_native(
+            &self.shared.device,
             &self.shared.bindless,
             &self.shared.deletions,
+            display_extent,
+            transient_plan,
             retire_timeline,
-        );
-        self.viewport.view_history = crate::history::ViewHistory::default();
-        self.viewport.key_history = light_history::KeyHistory::default();
-        self.viewport.reset_reconstruction = true;
-        Ok(true)
+        )?;
+        if resized {
+            self.shared
+                .features
+                .retire_extent_dependent(&self.shared.deletions, retire_timeline);
+        }
+        Ok(resized)
     }
 
     /// Retire all feature-owned pipeline bundles and pipeline pools safely behind `retire_timeline`

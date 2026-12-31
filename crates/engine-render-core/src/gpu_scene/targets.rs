@@ -331,10 +331,6 @@ impl FrameRenderTargets {
         )?;
         let motion = make_color("MotionVectors", full, compute_s_u)?;
 
-        let descs = all_transient_descs(&device, plan);
-        let transient =
-            TransientTargetPool::allocate(&device, bindless, full, display, &descs, plan)?;
-
         let hiz_layout = HiZLayout::for_extent(w, h);
         let pixels = u64::from(w) * u64::from(h);
         let vis_buf = |name, bytes, usage| {
@@ -390,8 +386,14 @@ impl FrameRenderTargets {
             [hiz_pyramid_buf.handle, vis64_buf.handle],
         )?;
 
-        // Allocate guides before registering bindless slots so any `?` error leaks zero slots.
-        let guides = crate::reconstruction::GuideImages::allocate(&device, bindless, resolve)?;
+        // The transient pool is the last fallible step. No persistent or
+        // guide descriptor has been published if it fails.
+        let guides = crate::reconstruction::PendingGuides::allocate(&device, resolve)?;
+        let descs = all_transient_descs(&device, plan);
+        let transient =
+            TransientTargetPool::allocate(&device, bindless, full, display, &descs, plan)?;
+
+        let guides = guides.map(|set| set.publish(bindless));
         let slots = register_target_slots(bindless, &gbuf_normal, &motion, &[&taa0, &taa1]);
 
         Ok(Self {
