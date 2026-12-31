@@ -202,6 +202,41 @@ fn simultaneous_expiry_and_tag_cancellation_preserve_other_stances() {
 }
 
 #[test]
+fn trajectory_interpolates_across_the_ring_seam_and_clamps_to_retained_samples() {
+    use crate::TRAJECTORY_HISTORY_CAPACITY;
+
+    let mut history = TrajectoryHistory::default();
+    let dt = 1.0 / 64.0;
+    let push = |history: &mut TrajectoryHistory, i: usize| {
+        history.push(
+            DVec3::X * i as f64,
+            Quat::from_rotation_y(i as f32 * 0.01),
+            Vec3::Z * i as f32,
+            dt,
+        );
+    };
+    let n = TRAJECTORY_HISTORY_CAPACITY;
+    for i in 0..n {
+        push(&mut history, i);
+    }
+    assert_eq!(history.sample_ago(0.).unwrap().position.x, (n - 1) as f64);
+    push(&mut history, n);
+    let mid = history.sample_ago(dt * 0.5).unwrap();
+    let expected = n as f32 - 0.5;
+    assert_eq!(mid.position.x, f64::from(expected));
+    assert_eq!(mid.velocity.z, expected);
+    assert!(
+        mid.orientation
+            .abs_diff_eq(Quat::from_rotation_y(expected * 0.01), 1e-5)
+    );
+    assert_eq!(history.sample_ago(10.).unwrap().position.x, 1.);
+    history.clear();
+    assert_eq!(history.sample_ago(0.), None);
+    push(&mut history, 42);
+    assert_eq!(history.sample_ago(10.).unwrap().position.x, 42.);
+}
+
+#[test]
 fn trajectory_history_mode_prediction_wall_deflection_and_stop_pivot_analysis() {
     let mut mover = MoverComponent::new(EntityId::new(5, 1), DVec3::ZERO, Quat::IDENTITY);
     mover.set_speeds(4.0, 6.0);

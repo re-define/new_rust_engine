@@ -68,33 +68,18 @@ impl TrajectoryHistory {
         }
     }
 
-    #[inline]
-    fn ordered_get(&self, age_index_from_newest: usize) -> Option<TrajectorySample> {
-        let len = self.samples.len();
-        if len == 0 || age_index_from_newest >= len {
-            return None;
-        }
-        let newest = (self.head + len - 1) % len;
-        let idx = (newest + len - age_index_from_newest) % len;
-        Some(self.samples[idx])
-    }
-
     /// Interpolated historical sample at `seconds_ago >= 0.0` (`0.0` = most recent fixed step).
     pub fn sample_ago(&self, seconds_ago: f32) -> Option<TrajectorySample> {
-        let len = self.samples.len();
-        if len == 0 {
-            return None;
-        }
+        // The write head splits the ring into two contiguous runs, even before the first wrap.
+        let (recent, previous) = self.samples.split_at(self.head);
+        let mut history = recent.iter().rev().chain(previous.iter().rev());
+        let mut prev = history.next()?;
         let clamped_s = seconds_ago.max(0.0);
-        let target_time = self.sim_time_s - clamped_s;
-        let newest = self.ordered_get(0)?;
-        if clamped_s <= 1e-5 || len == 1 {
-            return Some(newest);
+        if clamped_s <= 1e-5 {
+            return Some(*prev);
         }
-        // Walk backwards until bracketing `target_time` (fast linear scan <= 120 samples).
-        let mut prev = newest;
-        for age in 1..len {
-            let older = self.ordered_get(age)?;
+        let target_time = self.sim_time_s - clamped_s;
+        for older in history {
             if older.sim_time_s <= target_time {
                 let span = (prev.sim_time_s - older.sim_time_s).max(1e-6);
                 let t = ((target_time - older.sim_time_s) / span).clamp(0.0, 1.0);
@@ -107,7 +92,7 @@ impl TrajectoryHistory {
             }
             prev = older;
         }
-        Some(prev)
+        Some(*prev)
     }
 
     /// Sample `[-0.6 s, -0.4 s, -0.2 s]` past points expressed in current character-local space.

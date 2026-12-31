@@ -69,7 +69,9 @@
 - **斜坡切面偏转（`ComputeDeflectedMoveOntoRamp`）**　接地且 `toi > 0`、`n_y >= 0.65` 时先推进 $\Delta\mathbf{p}_{\text{safe}}$，再将剩余水平位移 $\Delta\mathbf{h} = (d_x, 0, d_z)$ 投影至斜坡切平面 $\Delta y = -(n_x d_x + n_z d_z)/n_y$（对 $H_{\text{step}}$ 限幅）。
 - **接地自动跨阶与踏面法线探针（`TryMoveToStepUp` + `probe_walkable_tread`）**　凡接地受阻（$n_y < 0.65$ 或 $\text{toi} = 0$）且接触点高度位于 $(y_{\text{feet}} + 0.002,\ y_{\text{feet}} + r + 2h]$ 内，先推进 $\Delta\mathbf{p}_{\text{safe}}$ 贴近阶面，再依次执行：① 向上扫掠 $H_{\text{step}}$ 得净空 $L$；② 沿水平剩余位移前探（撞击侧墙/扶手时按水平投影法线在抬升态侧滑推进）；③ 向下扫掠 $L + 0.03$，并通过 `probe_walkable_tread` 向接触棱边内侧推进 `1.5 cm` 垂直采样真实踏面法线（确认 $n_{\text{tread},y} \ge 0.65$ 且抬升高度 $\le H_{\text{step}}$），以精确切点高度 $y_{\text{new}} = y_{\text{bot}} - (r + 0.005)$ 攀升。
 - **不可走立面滑移与 `5 mm` 皮肤退穿（`TryWalkToSlideAlongSurface`）**　跨阶被拒的高墙或陡坡若满足 $0 < n_y < 0.65$，将滑移法线水平投影并归一化。起始处于 Parry `target_distance = 0.005 m` 皮肤带内（$\text{toi} = 0$ 且 $\mathbf{d}_{\text{rem}}\cdot\hat{\mathbf{n}}_{\text{slide}} \ge -10^{-6}$）时，同步向 `origin` 与 `total_delta` 施加 `5.5 mm` 退穿微推。
-- **胶囊体向下地面扫掠、立面缩径回退与栖息判定（`resolve_ground_support`）**　以 `QueryFilter::walkable_only()` 过滤掉邻居角色胶囊体与物理骨骼后，以完整胶囊体向下扫掠 `down + 0.015`（接地时 $\text{down} = \max(H_{\text{step}}, 0.22) + 0.02$）：① 若外缘接触点超出内栖息半径 $r_{\text{perch}} = \operatorname{clamp}(0.60 r, 0.08, r)$，追加 $r_{\text{perch}}$ 内核向下扫掠验证下方 `max_step_height` 内存在下级踏面（跨阶保持接地，走出高崖则进入 `FALLING`）；② 若完整胶囊体刮蹭相邻垂直墙面导致踏面校验失败，先缩径 $r - 0.04\text{ m}$ 重试，仍被立面阻挡时回退至中心向下射线验证脚底真地面；`try_step_up` 跳过 `!can_step_up` 的非踏面实体，避免向其他角色胶囊体抬升。
+- **地面支撑与边缘判定**　[地面查询](../../crates/engine-mover/src/mover/ground.rs)用 `walkable_only()` 排除邻居角色和骨骼。胶囊体向下扫掠 `down + 0.015 m`，已接地时 `down = max(max_step_height, 0.22) + 0.02 m`。
+  - 边缘接触点超出支撑半径 `min(r, max(0.60 × r, 0.08 m))` 时，再向下扫掠内圈确认有下级踏面。没有踏面就进入 `FALLING`。半径不足 8 厘米的胶囊直接使用自身半径。
+  - 胶囊擦到相邻墙面时，尝试缩小 4 厘米重试。缩径后至少保留 8 厘米，无法缩小或仍未找到踏面时改用中心射线。`try_step_up` 跳过禁止踩踏的实体。
 
 #### 四阶段几何翻越探测与无漂移差分步进（`src/traversal.rs`）
 1. **Stage 1（迎面与吊顶过滤）**　前向胶囊体扫掠命中迎面墙体（$\hat{\mathbf{n}}\cdot\hat{\mathbf{f}} \le -0.55$）后，在膝盖高度 $y = r + 0.04$ 追加球扫掠排除下方可滑铲穿过的悬空梁，再向下射线确认顶面高度 $H \in [0.25, 1.60]\text{ m}$。
@@ -83,7 +85,7 @@
 - **转换优先级**　先按注册顺序检查全局转换，再检查当前模式局部转换；首个指向其他模式的结果触发 `on_trigger` 并切换模式；扫掠后未命中时才检查模式自身的 `evaluate_transition`。
 - **步内时间退还（`RemainingMs`）**　空中角色在 $\text{toi} \in (0.05, 0.95)$ 触地时可仅消费 $\Delta t_{\text{used}} = \max(\Delta t \cdot \text{toi},\ 10^{-4})$。若转换允许退还，或未发生转换且已接地，且剩余时长 $> 10^{-4}\text{ s}$，则继续积分。`refund_time = true` 本身不产生额外时间。每固定步最多退还 `MAX_SUBSTEP_REFUNDS = 3` 次，`StepGraph::propose` 仅在首个子片调用。
 - **过去 + 未来模式推演与运动意图分析（`predict_with_query`）**
-  - 过去轨：`TrajectoryHistory`（120 帧 = `2.0 s` 环形缓冲）按历史步时回溯线性插值出 `[-0.6, -0.4, -0.2] s` 三个角色局部样本 `past_points`；
+  - [历史轨迹](../../crates/engine-mover/src/trajectory.rs)保留最近 120 个固定步。以写入位置为界，倒序遍历两段连续样本，按时间插值位置、速度和朝向。超出历史范围时取最旧样本。动画使用 `[-0.6, -0.4, -0.2] s` 三个局部样本 `past_points`。
   - 未来轨：复制当前 `MoverSyncState`，调用当前 `MovementMode::generate_move` 与 `blackboard.speed_scale` 以 `FIXED_DT` 前向滚动 36 步（`0.6 s`），采样 `[+0.2, +0.4, +0.6] s` 的 `points`；开启 `predict_wall_deflection` 时每 4 步执行前向球体扫掠，遇阻将预测速度切向投影并标记 `wall_deflected = true`；
   - 意图分析（`TrajectoryAnalysis`）：水平速度 $> 0.5\text{ m/s}$ 且期望速度 $< 0.15\text{ m/s}$ 时标记 `is_stopping` 并记录 `time_to_stop_s` 与局部急停落点 `projected_stop_offset`；期望水平方向与当前速度夹角 $|\theta| > 110^\circ$ 时标记 `is_pivoting` 并输出带符号转角 `pivot_angle_rad`。
 

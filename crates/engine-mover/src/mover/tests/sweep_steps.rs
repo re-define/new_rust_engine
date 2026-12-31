@@ -77,6 +77,36 @@ fn a_hold_cannot_consume_the_second_jump_and_landing_rearms_both() {
 }
 
 #[test]
+fn small_capsule_lands_then_loses_support_beyond_the_platform() {
+    let floor = static_cuboid(100, -DVec3::Y * 0.25, [1., 0.25, 1.]);
+    let id = floor.entity;
+    let world = world_with_bodies([floor]);
+    let mut mover = MoverComponent::new(EntityId::new(1, 1), DVec3::Y * 0.02, Quat::IDENTITY);
+    mover.capsule_radius = 0.05;
+    mover.state.grounded = false;
+    mover.state.active_mode = ModeId::FALLING;
+    let mut clock = EngineClock::default();
+    mover.simulate_frame(
+        &MoverInputCmd::default(),
+        Some(&world.view()),
+        clock.advance(FrameInput::BENCHMARK).steps,
+    );
+    assert!(mover.events.landed && mover.state.grounded);
+    assert_eq!(mover.state.support, Some(id));
+    assert!(mover.state.position.y.abs() < 1e-5);
+
+    mover.state.position.x = 1.06;
+    mover.simulate_frame(
+        &MoverInputCmd::default(),
+        Some(&world.view()),
+        clock.advance(FrameInput::BENCHMARK).steps,
+    );
+    assert!(!mover.state.grounded);
+    assert_eq!(mover.state.support, None);
+    assert_eq!(mover.state.active_mode, ModeId::FALLING);
+}
+
+#[test]
 fn slow_and_diagonal_walkers_climb_and_descend_narrow_tread_staircase_without_sticking() {
     let mut bodies = vec![
         // Ground floor at y = 0.0

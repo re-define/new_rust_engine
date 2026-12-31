@@ -10,6 +10,8 @@ use glam::{DVec3, Vec3};
 
 /// Radius reduction for adjacent-wall rejection during downward floor sweeps (`UFloorQueryUtils`).
 const FLOOR_EDGE_REJECT_M: f32 = 0.04;
+/// Bound the reduction of a floor probe without growing a smaller character's capsule.
+const MIN_REDUCED_RADIUS_M: f32 = 0.08;
 
 #[derive(Clone, Copy)]
 struct FloorSupport {
@@ -86,7 +88,9 @@ impl MoverComponent {
         let capsule = SweepCapsule::for_mover(self);
         let origin = capsule.hover_origin(self.state.position);
         let sweep_dist = down + CAPSULE_SWEEP_HOVER_M + SHAPE_CAST_TARGET_DIST_M;
-        let perch_rad = (capsule.rad * 0.60).clamp(0.08, capsule.rad);
+        let perch_rad = (capsule.rad * 0.60)
+            .max(MIN_REDUCED_RADIUS_M)
+            .min(capsule.rad);
         let floor_filter = QueryFilter::ignoring(Some(self.entity)).walkable_only();
 
         let full_hit = q.sweep_capsule_filtered(
@@ -138,7 +142,7 @@ impl MoverComponent {
 
         // Full-radius sweep grazed an adjacent vertical wall or unwalkable obstacle:
         // retry with a slightly narrower capsule (`SWEEP_EDGE_REJECT_DISTANCE`).
-        let inner_rad = (capsule.rad - FLOOR_EDGE_REJECT_M).max(0.08);
+        let inner_rad = (capsule.rad - FLOOR_EDGE_REJECT_M).max(MIN_REDUCED_RADIUS_M);
         if inner_rad < capsule.rad
             && let Some(inner_hit) = q.sweep_capsule_filtered(
                 origin,
