@@ -17,6 +17,11 @@ pub(super) struct RigCache {
 }
 
 impl RigCache {
+    pub(super) fn invalidate_binding(&mut self, id: AssetId) {
+        self.consumers.dirty |=
+            self.entries.remove(&id).is_some() || self.consumers.tracked.contains(&id);
+    }
+
     pub(super) fn invalidate_changed(&mut self, assets: &AssetRegistry) {
         let skel_delta = assets.poll_changes_of::<SkeletonAsset>(&mut self.skeleton_cursor);
         let mesh_delta = assets.poll_changes_of::<engine_assets::MeshAsset>(&mut self.mesh_cursor);
@@ -26,7 +31,7 @@ impl RigCache {
         match skel_delta.as_slice() {
             Some(ids) => {
                 for &id in ids {
-                    self.consumers.dirty |= self.entries.remove(&id).is_some();
+                    self.invalidate_binding(id);
                 }
             }
             None => {
@@ -53,12 +58,17 @@ impl RigCache {
         skeleton: AssetId,
         bank: Option<&Arc<MotionBank>>,
     ) {
-        if let Some(bank) = bank
-            && skeleton.is_valid()
-            && self
-                .entries
-                .get(&skeleton)
-                .is_none_or(|rig| !Arc::ptr_eq(&rig.bank, bank))
+        if !skeleton.is_valid() {
+            return;
+        }
+        let Some(bank) = bank else {
+            self.consumers.dirty |= self.entries.remove(&skeleton).is_some();
+            return;
+        };
+        if self
+            .entries
+            .get(&skeleton)
+            .is_none_or(|rig| !Arc::ptr_eq(&rig.bank, bank))
             && let Some(asset) = assets.get(AssetHandle::<SkeletonAsset>::new(skeleton))
         {
             self.consumers.dirty = true;
@@ -184,11 +194,11 @@ impl SimRuntime {
                 }
             }
         }
-        anim.rigs.consumers.refresh(
+        anim.rigs.refresh_consumers(
             &mut self.world,
             &self.assets,
             roster,
-            &mut anim.rigs.entries,
+            &self.locomotion_sets,
         )?;
         Ok(resize)
     }
@@ -289,14 +299,14 @@ impl SimRuntime {
                         reset |= set_gait(uaf, &rig.bank, input.clip, input.physics.velocity);
                     }
                 }
-                let force_full = anim.rigs.consumers.needs_full_skeleton(entity);
+                let (binding, force_full) = anim.rigs.consumers.resolve(entity, rig);
                 let has_previous = !resets_history
                     && !uaf.palette.is_empty()
                     && uaf.palette.len() == rig.skeleton.joint_names.len();
                 let job = PoseJob {
                     instance: uaf,
                     skeleton: &rig.skeleton,
-                    binding: &rig.binding,
+                    binding,
                     stack,
                     interval: input.interval,
                     reset,
@@ -312,7 +322,7 @@ impl SimRuntime {
                         warp_targets: &anim.warps[input.targets.clone()],
                         physics: input.physics,
                         bank: &rig.bank,
-                        leg_bone_lengths: rig.binding.leg_bone_lengths,
+                        leg_bone_lengths: binding.leg_bone_lengths,
                     },
                 };
                 if has_previous

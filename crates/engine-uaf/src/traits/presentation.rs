@@ -251,7 +251,8 @@ impl PoseJob<'_> {
                 // Binding identity is local to this batch. Hash order never
                 // determines a winner or escapes into the snapshot.
                 let key = (
-                    std::ptr::from_ref(job.binding),
+                    Arc::as_ptr(&job.binding.set_binding),
+                    std::ptr::from_ref(job.skeleton),
                     std::ptr::from_ref(job.ctx.bank),
                     job.instance.cadence.plan.as_ref().map(Arc::as_ptr),
                     phase,

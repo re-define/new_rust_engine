@@ -1,7 +1,9 @@
 //! Drive the production animation, publication and attachment stages with
 //! exact clocks and ground contacts, independently of physics variability.
 use super::*;
-use engine_world::{BoneSocketAttachment, EntitySpawnDesc, SkeletonComponent};
+use engine_world::{
+    BoneSocketAttachment, EntitySpawnDesc, MeshComponent, SkeletonComponent, SkinComponent,
+};
 
 #[test]
 fn scene_radius_gates_throttling_without_overriding_screen_size_or_critical_moves() -> Result<()> {
@@ -161,6 +163,206 @@ fn tick(sim: &mut SimRuntime, camera: &CameraSnapshot) -> Result<Vec<Mat4>> {
     sim.publish_poses(&mut frame)?;
     sim.attach_sockets(&mut frame)?;
     Ok(frame.skins)
+}
+
+fn weighted(joint: u16) -> engine_assets::MeshAsset {
+    let mut mesh = engine_assets::primitives::unit_cube();
+    mesh.joints = vec![[joint, 0, 0, 0]; mesh.positions.len()];
+    mesh.weights = vec![[1., 0., 0., 0.]; mesh.positions.len()];
+    mesh
+}
+
+#[test]
+fn owner_mesh_demand_moves_with_a_sleeping_skin_part_and_retires_on_unload() -> Result<()> {
+    let (mut sim, camera, ids) = actors(false)?;
+    let [first, next, _] = ids;
+    let body = sim.assets.insert_named("owners/body", weighted(1));
+    let glove = sim.assets.insert_named("owners/glove", weighted(4));
+    for id in ids {
+        sim.world.insert_component(id, MeshComponent(body.id));
+    }
+    for input in &mut sim.animation.inputs {
+        input.interval = 0.;
+    }
+    let part = sim.world.spawn(EntitySpawnDesc {
+        mesh: glove.id,
+        ..Default::default()
+    })?;
+    sim.world
+        .insert_component(part, SkinComponent { pose_source: first });
+    let counts =
+        |sim: &SimRuntime| ids.map(|id| sim.agent(id).unwrap().uaf.displayed_joint_count());
+    tick(&mut sim, &camera)?;
+    assert_eq!(counts(&sim), [5, 2, 2]);
+
+    let inputs = std::mem::take(&mut sim.animation.inputs);
+    let revision = sim.agent(next).unwrap().uaf.last_update.revision;
+    sim.world
+        .insert_component(part, SkinComponent { pose_source: next });
+    tick(&mut sim, &camera)?;
+    let actor = sim.agent(next).unwrap().uaf;
+    let hand = actor.palette[1] * Mat4::from_rotation_z(0.4) * Mat4::from_rotation_x(0.6);
+    assert!(actor.palette[4].abs_diff_eq(hand, 1e-5));
+    assert_eq!(actor.last_update.revision, revision);
+    assert_eq!(counts(&sim)[2], 2);
+    sim.animation.inputs = inputs;
+    tick(&mut sim, &camera)?;
+    assert_eq!(counts(&sim), [2, 5, 2]);
+
+    sim.world.despawn(part);
+    let replacement = sim.world.spawn(EntitySpawnDesc {
+        mesh: glove.id,
+        ..Default::default()
+    })?;
+    assert_eq!(replacement.index, part.index);
+    assert_ne!(replacement.generation, part.generation);
+    tick(&mut sim, &camera)?;
+    assert_eq!(counts(&sim), [2; 3]);
+    Ok(())
+}
+
+#[test]
+fn owner_mesh_demand_shares_only_matching_plans_and_recovers_a_late_asset() -> Result<()> {
+    let (mut sim, camera, ids) = actors(false)?;
+    let [left, changing, right] = ids;
+    // Root and spine demands both close to the same pelvis + spine IK plan.
+    let root = sim.assets.insert_named("owners/root", weighted(0));
+    let spine = sim.assets.insert_named("owners/spine", weighted(1));
+    let missing = AssetId(0xfacade);
+    for (id, mesh) in [(left, root.id), (changing, missing), (right, spine.id)] {
+        sim.world.insert_component(id, MeshComponent(mesh));
+    }
+    let check = |sim: &SimRuntime, middle, aliases| {
+        let publication = &sim.animation.publication;
+        assert_eq!(publication.stats.crowd_aliased, aliases);
+        let slot = |id| *publication.current.get(&id).unwrap();
+        assert_eq!(slot(left), slot(right));
+        assert_eq!(slot(left) == slot(changing), aliases == 2);
+        assert_eq!(
+            ids.map(|id| sim.agent(id).unwrap().uaf.displayed_joint_count()),
+            [2, middle, 2]
+        );
+    };
+    tick(&mut sim, &camera)?;
+    check(&sim, 5, 1);
+    for (joint, count, aliases) in [(1, 2, 2), (4, 3, 1), (99, 5, 1), (0, 2, 2)] {
+        sim.assets.insert_with_id(missing, weighted(joint));
+        tick(&mut sim, &camera)?;
+        check(&sim, count, aliases);
+    }
+    Ok(())
+}
+
+#[test]
+fn owner_mesh_demand_shares_a_silhouette_without_hiding_new_sleeping_consumers() -> Result<()> {
+    let (mut sim, camera, ids) = actors(false)?;
+    let [bare, arm, shoulder] = ids;
+    let glove = sim.assets.insert_named("owners/hand", weighted(4));
+    let sleeve = sim.assets.insert_named("owners/elbow", weighted(3));
+    let vest = sim.assets.insert_named("owners/shoulder", weighted(2));
+    sim.world.insert_component(arm, MeshComponent(sleeve.id));
+    sim.world.insert_component(shoulder, MeshComponent(vest.id));
+    let counts =
+        |sim: &SimRuntime| ids.map(|id| sim.agent(id).unwrap().uaf.displayed_joint_count());
+    tick(&mut sim, &camera)?;
+    assert_eq!(counts(&sim), [3; 3]);
+    assert_eq!(sim.animation.publication.stats.crowd_aliased, 2);
+    let mut inputs = std::mem::take(&mut sim.animation.inputs);
+    let revisions = ids.map(|id| sim.agent(id).unwrap().uaf.last_update.revision);
+    sim.world.insert_component(bare, MeshComponent(glove.id));
+    tick(&mut sim, &camera)?;
+    assert_eq!(counts(&sim), [5, 3, 3]);
+    sim.world.insert_component(arm, MeshComponent(glove.id));
+    let skins = tick(&mut sim, &camera)?;
+    assert_eq!(counts(&sim), [5, 5, 3]);
+    assert_eq!(
+        ids.map(|id| sim.agent(id).unwrap().uaf.last_update.revision),
+        revisions
+    );
+    for id in [bare, arm] {
+        let offset = sim.animation.publication.current.get(&id).unwrap().0 as usize;
+        let hand = skins[offset + 1] * Mat4::from_rotation_z(0.4) * Mat4::from_rotation_x(0.6);
+        assert!(skins[offset + 4].abs_diff_eq(hand, 1e-5));
+    }
+    sim.world.insert_component(arm, MeshComponent(sleeve.id));
+    for input in &mut inputs {
+        input.interval = 0.;
+    }
+    sim.animation.inputs = inputs;
+    tick(&mut sim, &camera)?;
+    assert_eq!(counts(&sim), [5, 4, 3]);
+    assert_eq!(sim.animation.publication.stats.crowd_aliased, 0);
+    Ok(())
+}
+
+#[test]
+fn owner_mesh_demand_rebinds_sleeping_palettes_on_skeleton_reload_and_late_arrival() -> Result<()> {
+    let (mut sim, camera, ids) = actors(false)?;
+    let rig = sim.animation.inputs[0].skeleton;
+    let mut replaced = (*sim.animation.rigs.entries[&rig].skeleton).clone();
+    let extend = |skeleton: &mut SkeletonAsset, name: &str| {
+        skeleton.joint_names.push(name.into());
+        skeleton.parents.push(Some(4));
+        skeleton.bind_local_transforms.push(Mat4::IDENTITY);
+        skeleton.inverse_bind_matrices.push(Mat4::IDENTITY);
+    };
+    extend(&mut replaced, "tool");
+    let revisions = ids.map(|id| sim.agent(id).unwrap().uaf.last_update.revision);
+    sim.animation.inputs.clear();
+    sim.assets.insert_with_id(rig, replaced.clone());
+    let skins = tick(&mut sim, &camera)?;
+    for id in ids {
+        let &(offset, len) = sim.animation.publication.current.get(&id).unwrap();
+        assert_eq!(len, 6);
+        let start = offset as usize;
+        let hand = skins[start + 1] * Mat4::from_rotation_z(0.4) * Mat4::from_rotation_x(0.6);
+        assert!(skins[start + 5].abs_diff_eq(hand, 1e-5));
+    }
+    let late = AssetId(0x1abe);
+    sim.locomotion_sets.insert(
+        late,
+        (
+            Arc::clone(&sim.locomotion_sets[&rig].0),
+            TraitStack::default(),
+        ),
+    );
+    sim.world.insert_component(ids[1], SkeletonComponent(late));
+    tick(&mut sim, &camera)?;
+    extend(&mut replaced, "tool2");
+    sim.assets.insert_with_id(late, replaced);
+    tick(&mut sim, &camera)?;
+    assert_eq!(
+        ids.map(|id| sim.animation.publication.current.get(&id).unwrap().1),
+        [6, 7, 6]
+    );
+    // A new bank for a sleeping owner must also invalidate the rig, even
+    // without another skeleton edit or activity change.
+    let (other, _, _) = actors(true)?;
+    let new_bank = Arc::clone(&other.locomotion_sets[&other.animation.inputs[0].skeleton].0);
+    crate::SceneHost::set_locomotion_for_skeleton(
+        &mut sim,
+        AssetHandle::new(late),
+        Arc::clone(&new_bank),
+        TraitStack::default(),
+    );
+    tick(&mut sim, &camera)?;
+    assert!(Arc::ptr_eq(
+        &sim.animation.rigs.entries[&late].bank,
+        &new_bank
+    ));
+    assert!(
+        sim.agent(ids[1])
+            .unwrap()
+            .uaf
+            .palette
+            .iter()
+            .all(|m| *m == Mat4::IDENTITY)
+    );
+    assert_eq!(
+        ids.map(|id| sim.agent(id).unwrap().uaf.last_update.revision),
+        revisions
+    );
+    Ok(())
 }
 
 #[test]

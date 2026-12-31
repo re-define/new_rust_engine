@@ -44,13 +44,7 @@ impl BankDependencies {
             for &i in channels.iter() {
                 needed[i] = true;
             }
-            for (j, &parent) in parents.iter().enumerate().rev() {
-                if needed[j]
-                    && let Some(p) = parent
-                {
-                    needed[usize::from(p)] = true;
-                }
-            }
+            crate::demand::close_parents(&mut needed, parents);
             channels.clear();
             channels.extend(
                 needed
@@ -79,12 +73,13 @@ impl SkeletonBankBinding {
         Ok(self)
     }
 
-    /// Recompile only when a consumer changes. The dense path needs no table.
-    pub fn set_required_joints(
-        &mut self,
+    /// Canonical dependency set for grouping independent owners of this
+    /// skeleton. Compute only on a change to meshes, roles or rig data.
+    pub fn required_joint_mask(
+        &self,
         skeleton: &SkeletonAsset,
         required: impl IntoIterator<Item = usize>,
-    ) -> Result<()> {
+    ) -> Result<Vec<bool>> {
         let n = skeleton.joint_names.len();
         ensure!(
             self.joint_to_bank_bone.len() == n && skeleton.parents.len() == n,
@@ -117,6 +112,17 @@ impl SkeletonBankBinding {
                 keep[j] = true;
             }
         }
+        Ok(keep)
+    }
+
+    /// Recompile only when a consumer changes. The dense path needs no table.
+    pub fn set_required_joints(
+        &mut self,
+        skeleton: &SkeletonAsset,
+        required: impl IntoIterator<Item = usize>,
+    ) -> Result<()> {
+        let keep = self.required_joint_mask(skeleton, required)?;
+        let n = keep.len();
         let dense = keep.iter().all(|&k| k);
         if self.lod.as_deref().map_or(dense, |plan| {
             plan.joints
@@ -218,6 +224,23 @@ impl SkeletonBankBinding {
             &self.bank_dependencies,
             None,
         )));
+    }
+
+    /// Share the same distant solve across different skin requirements on
+    /// one rig. The near plan and its attribute layout remain owner-specific.
+    pub fn reuse_distant_lod(&mut self, other: &Self) -> bool {
+        let (Some(ours), Some(theirs)) = (&mut self.distant_lod, &other.distant_lod) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&self.set_binding, &other.set_binding)
+            || ours.joints != theirs.joints
+            || ours.channels != theirs.channels
+            || ours.inherited != theirs.inherited
+        {
+            return false;
+        }
+        ours.clone_from(theirs);
+        true
     }
 
     /// Mesh-space indices in FK order. None denotes a dense binding.

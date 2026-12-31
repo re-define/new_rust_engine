@@ -1,4 +1,4 @@
-//! Project all consumers of a shared rig, including off-camera meshes used
+//! Resolve mesh requirements per pose source, including off-camera parts used
 //! by shadows and ray tracing. A missing asset must never narrow the plan.
 use super::*;
 #[cfg(test)]
@@ -8,26 +8,84 @@ use engine_world::{
     AssemblyComponent, BoneSocketAttachment, MeshComponent, RelationshipTarget, SkeletonComponent,
     SkinComponent,
 };
-use std::collections::HashSet;
+use std::collections::{HashSet, hash_map::Entry};
+
+// A binding clone shares the immutable rig identity with the original. Only
+// its LOD plans and attribute schema depend on the closed joint mask.
+type Variants = HashMap<(AssetId, Box<[bool]>), Arc<SkeletonBankBinding>>;
+type Silhouettes = HashMap<(AssetId, Box<[usize]>), Arc<SkeletonBankBinding>>;
+
+#[derive(Clone)]
+enum Selection {
+    /// A declared mesh needs every joint up close. Normal distance policy applies.
+    Base,
+    /// A socket, collider, assembly or unreadable mesh needs an exact pose.
+    Full,
+    Narrow(Arc<SkeletonBankBinding>),
+}
+
+impl Selection {
+    // A newly equipped mesh can ask for more bones even though both outfits
+    // share the same distant plan. Reconcile the paused display in that case.
+    fn expands(&self, previous: Option<&Self>) -> bool {
+        match (self, previous) {
+            (Self::Base | Self::Narrow(_), None) | (Self::Base, Some(Self::Narrow(_))) => true,
+            (Self::Narrow(next), Some(Self::Narrow(old))) if !Arc::ptr_eq(next, old) => {
+                let old = old.required_joints().expect("narrow plan");
+                next.required_joints()
+                    .expect("narrow plan")
+                    .iter()
+                    .any(|j| old.binary_search(j).is_err())
+            }
+            _ => false,
+        }
+    }
+}
+
+// Seed only for this rebuild. A newly seen outfit may precede the old
+// representative in the roster, or outlive that representative's mesh.
+fn silhouettes(variants: &Variants) -> Silhouettes {
+    variants
+        .iter()
+        .filter_map(|(&(key, _), binding)| {
+            let joints = binding.distant_lod_joints()?;
+            Some(((key, Box::from(joints)), Arc::clone(binding)))
+        })
+        .collect()
+}
+
+fn share_distant(
+    mut binding: SkeletonBankBinding,
+    key: AssetId,
+    base: &SkeletonBankBinding,
+    silhouettes: &mut Silhouettes,
+) -> Arc<SkeletonBankBinding> {
+    if !binding.reuse_distant_lod(base)
+        && let Some(joints) = binding.distant_lod_joints()
+    {
+        let entry = silhouettes.entry((key, Box::from(joints)));
+        if let Entry::Occupied(previous) = &entry
+            && binding.reuse_distant_lod(previous.get())
+        {
+            return Arc::new(binding);
+        }
+        // An occupied but incompatible entry belonged to another rig generation.
+        return Arc::clone(entry.insert_entry(Arc::new(binding)).get());
+    }
+    Arc::new(binding)
+}
 
 #[derive(Default)]
 pub(super) struct RigConsumers {
     source: u64,
     tick: u64,
+    // Includes frozen owners still waiting for an unavailable skeleton.
+    pub(super) tracked: HashSet<AssetId>,
     meshes: HashMap<AssetId, Option<Box<[usize]>>>,
-    /// Specific actors requiring full-skeleton FK (sockets, colliders or assemblies),
-    /// allowing sibling actors sharing the same skeleton to retain reduced skeletal LOD.
-    full_skeleton_actors: HashSet<EntityId>,
+    variants: Variants,
+    owners: HashMap<EntityId, Selection>,
     pub(super) dirty: bool,
 }
-
-#[derive(Default)]
-struct Demand {
-    actors: HashSet<EntityId>,
-    full_actors: HashSet<EntityId>,
-    meshes: HashSet<AssetId>,
-}
-
 // Collect each mesh once, independent of the actor count and bone numbering.
 // Treat incomplete or non-normalizable vertex data conservatively.
 fn influences(mesh: &MeshAsset) -> Option<Box<[usize]>> {
@@ -70,10 +128,21 @@ impl RigConsumers {
         self.dirty |= self.meshes.remove(&id).is_some();
     }
 
-    pub(super) fn needs_full_skeleton(&self, entity: EntityId) -> bool {
-        self.full_skeleton_actors.contains(&entity)
+    pub(super) fn resolve<'a>(
+        &'a self,
+        entity: EntityId,
+        rig: &'a RigBinding,
+    ) -> (&'a SkeletonBankBinding, bool) {
+        match self.owners.get(&entity) {
+            Some(Selection::Narrow(binding))
+                if Arc::ptr_eq(&binding.label_binding, &rig.binding.label_binding) =>
+            {
+                (binding, false)
+            }
+            Some(Selection::Full | Selection::Narrow(_)) => (&rig.binding, true),
+            Some(Selection::Base) | None => (&rig.binding, false),
+        }
     }
-
     fn needs_refresh(&self, world: &World) -> bool {
         let tick = self.tick;
         let actor_part = |id| {
@@ -96,147 +165,212 @@ impl RigConsumers {
             || world.delta::<BoneSocketAttachment>(tick).has_any()
             || world.delta::<crate::BoneCollider>(tick).has_any()
     }
+}
 
-    pub(super) fn refresh(
+impl RigCache {
+    pub(super) fn refresh_consumers(
         &mut self,
         world: &mut World,
         assets: &AssetRegistry,
         ids: &[EntityId],
-        rigs: &mut HashMap<AssetId, RigBinding>,
+        locomotion: &HashMap<AssetId, (Arc<MotionBank>, TraitStack)>,
     ) -> Result<()> {
-        if rigs.is_empty() {
-            self.meshes.clear();
-            self.full_skeleton_actors.clear();
-            self.dirty = true;
+        if ids.is_empty() {
+            self.entries = HashMap::new();
+            self.consumers = RigConsumers::default();
             return Ok(());
         }
-        let rebuild = self.needs_refresh(world);
-        self.tick = world.change_tick();
-        if !rebuild {
+        if !self.consumers.needs_refresh(world) {
+            self.consumers.tick = world.change_tick();
             return Ok(());
         }
-        self.source = world.world_id();
-        self.dirty = false;
-        let demand = collect(world, ids, |id| rigs.contains_key(&id));
-        self.full_skeleton_actors.clear();
-        for set in demand.values() {
-            self.full_skeleton_actors
-                .extend(set.full_actors.iter().copied());
+        // Move forward only entries still referenced by this roster. An error
+        // leaves a dirty cache, so the next tick cannot use a partial rebuild.
+        let mut old = std::mem::take(&mut self.consumers);
+        self.consumers.source = world.world_id();
+        self.consumers.tick = world.change_tick();
+        self.consumers.dirty = true;
+        if old.source != self.consumers.source {
+            old = RigConsumers::default();
         }
-        self.meshes
-            .retain(|id, _| demand.values().any(|set| set.meshes.contains(id)));
-        for (key, rig) in rigs.iter_mut() {
-            let joints = demand
-                .get(key)
-                .and_then(|set| self.required(set, assets, rig.skeleton.joint_names.len()));
-            if let Some(joints) = joints {
-                rig.binding.set_required_joints(&rig.skeleton, joints)?;
-            } else if rig.binding.required_joints().is_some() {
-                // A previously narrowed mask can also constrain distant LOD.
-                // Rebuild its parent closure when removing that upper bound.
-                let count = rig.skeleton.joint_names.len();
-                rig.binding.set_required_joints(&rig.skeleton, 0..count)?;
-            }
-        }
-        // Reconcile even sleeping actors when demand grows. Do this before
-        // taking the previous frame's slices and without stepping their graph.
+        let exact = exact_sources(world);
+        let mut groups = HashMap::<_, Selection>::new();
+        let mut silhouettes = silhouettes(&old.variants);
         for &id in ids {
-            let key = world
-                .component::<SkeletonComponent>(id)
-                .map(|s| s.0)
-                .filter(|id| id.is_valid());
-            let force_full = self.needs_full_skeleton(id);
-            if let Some(rig) = key.and_then(|key| rigs.get(&key))
-                && world
-                    .component::<UafInstance>(id)
-                    .is_some_and(|a| a.needs_display_refresh_for(&rig.binding, force_full))
+            let Some(&SkeletonComponent(key)) = world.component::<SkeletonComponent>(id) else {
+                continue;
+            };
+            // A sleeping actor has no ActorInput, yet its last palette can
+            // still be visible. Rebind it on reload without admitting a job.
+            // Leave cold, never-displayed rigs to the normal activation path.
+            if key.is_valid()
+                && !self.consumers.tracked.contains(&key)
+                && (self.entries.contains_key(&key)
+                    || world
+                        .component::<UafInstance>(id)
+                        .is_some_and(|a| !a.palette.is_empty()))
+            {
+                self.consumers.tracked.insert(key);
+                self.ensure(assets, key, locomotion.get(&key).map(|s| &s.0));
+            }
+            let Some(rig) = self.entries.get(&key) else {
+                continue;
+            };
+            let current = &mut self.consumers;
+            if let Some(parts) = mesh_parts(world, id, &exact) {
+                if !parts.is_empty() {
+                    let selection = match groups.entry((key, parts)) {
+                        Entry::Occupied(group) => group.get().clone(),
+                        Entry::Vacant(group) => {
+                            let selected = current.compile(
+                                &mut old,
+                                assets,
+                                key,
+                                rig,
+                                &group.key().1,
+                                &mut silhouettes,
+                            )?;
+                            group.insert(selected).clone()
+                        }
+                    };
+                    current.owners.insert(id, selection);
+                }
+            } else {
+                current.owners.insert(id, Selection::Full);
+            }
+            // Resolve before the previous slice is taken. Frozen actors must
+            // not run Update, IK, animation clocks or notifications again.
+            let (binding, force_full) = current.resolve(id, rig);
+            let expand = current
+                .owners
+                .get(&id)
+                .is_some_and(|s| s.expands(old.owners.get(&id)));
+            if world
+                .component::<UafInstance>(id)
+                .is_some_and(|a| a.needs_display_refresh_for(binding, force_full || expand))
                 && let Some(a) = world.component_mut::<UafInstance>(id)
             {
-                a.complete_display(&rig.skeleton, &rig.binding, &rig.bank);
+                a.complete_display(&rig.skeleton, binding, &rig.bank);
             }
         }
+        self.entries
+            .retain(|k, _| self.consumers.tracked.contains(k));
+        if self.entries.capacity() > self.entries.len().saturating_mul(4).max(64) {
+            self.entries.shrink_to_fit();
+        }
+        self.consumers.dirty = false;
         Ok(())
+    }
+}
+
+impl RigConsumers {
+    fn compile(
+        &mut self,
+        old: &mut Self,
+        assets: &AssetRegistry,
+        key: AssetId,
+        rig: &RigBinding,
+        parts: &[AssetId],
+        silhouettes: &mut Silhouettes,
+    ) -> Result<Selection> {
+        let count = rig.skeleton.joint_names.len();
+        let Some(joints) = self.required(&mut old.meshes, assets, parts, count) else {
+            return Ok(Selection::Full);
+        };
+        let mask = rig
+            .binding
+            .required_joint_mask(&rig.skeleton, joints.iter().copied())?;
+        if mask.iter().all(|&keep| keep) {
+            return Ok(Selection::Base);
+        }
+        let binding = match self.variants.entry((key, mask.into_boxed_slice())) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                // An asset ID may be reused after a skeleton or bank reload.
+                let cached = old
+                    .variants
+                    .remove(entry.key())
+                    .filter(|b| Arc::ptr_eq(&b.label_binding, &rig.binding.label_binding));
+                let binding = match cached {
+                    Some(binding) => binding,
+                    None => share_distant(
+                        rig.binding
+                            .clone()
+                            .with_required_joints(&rig.skeleton, joints)?,
+                        key,
+                        &rig.binding,
+                        silhouettes,
+                    ),
+                };
+                entry.insert(binding)
+            }
+        };
+        Ok(Selection::Narrow(Arc::clone(binding)))
     }
 
     fn required(
         &mut self,
-        set: &Demand,
+        previous: &mut HashMap<AssetId, Option<Box<[usize]>>>,
         assets: &AssetRegistry,
+        parts: &[AssetId],
         count: usize,
     ) -> Option<Vec<usize>> {
-        let all_full =
-            !set.actors.is_empty() && set.actors.iter().all(|a| set.full_actors.contains(a));
-        if all_full || set.meshes.is_empty() {
-            return None;
-        }
         let mut required = Vec::new();
-        for &id in &set.meshes {
+        for &id in parts {
             let indices = self.meshes.entry(id).or_insert_with(|| {
-                let mesh = assets.get(AssetHandle::<MeshAsset>::new(id))?;
-                influences(&mesh)
+                previous.remove(&id).unwrap_or_else(|| {
+                    let mesh = assets.get(AssetHandle::<MeshAsset>::new(id))?;
+                    influences(&mesh)
+                })
             });
-            required.extend_from_slice(indices.as_deref()?);
+            let indices = indices.as_deref()?;
+            if indices.last().is_some_and(|&j| j >= count) {
+                return None;
+            }
+            required.extend_from_slice(indices);
         }
-        required.iter().all(|&j| j < count).then_some(required)
+        Some(required)
     }
 }
 
-fn collect(
-    world: &World,
-    ids: &[EntityId],
-    loaded: impl Fn(AssetId) -> bool,
-) -> HashMap<AssetId, Demand> {
-    let mut demand = HashMap::<AssetId, Demand>::new();
-    let mut skeletons = world.column_reader::<SkeletonComponent>();
-    let mut rig_of = |owner| {
-        skeletons(owner)
-            .map(|s| s.0)
-            .filter(|id| id.is_valid())
-            .filter(|s| loaded(*s))
-    };
-    {
-        let mut meshes = world.column_reader::<MeshComponent>();
-        let mut part = |id, owner| {
-            let Some(key) = rig_of(owner) else {
-                return;
-            };
-            let set = demand.entry(key).or_default();
-            set.actors.insert(owner);
-            if world.component::<AssemblyComponent>(id).is_some() {
-                set.full_actors.insert(owner);
-            }
-            if let Some(mesh) = meshes(id) {
-                set.meshes.insert(mesh.0);
-            }
-        };
-        for &id in ids {
-            part(id, id);
-            if let Some(children) = world.component::<engine_world::SkinChildren>(id) {
-                for &child in children.sources() {
-                    part(child, id);
-                }
-            }
-        }
-    }
+fn exact_sources(world: &World) -> HashSet<EntityId> {
+    let mut exact = HashSet::new();
     for (_, attachment) in world.query::<BoneSocketAttachment>() {
         let parent = attachment.parent;
-        let source = world
-            .component::<SkinComponent>(parent)
-            .map_or(parent, |s| s.pose_source);
-        if let Some(key) = rig_of(source) {
-            // A mesh demand is still pruned at the distant tier. A socket, however,
-            // consumes an exact joint and its complete parent chain on this actor only.
-            demand.entry(key).or_default().full_actors.insert(source);
+        exact.insert(
+            world
+                .component::<SkinComponent>(parent)
+                .map_or(parent, |s| s.pose_source),
+        );
+    }
+    exact.extend(
+        world
+            .query::<crate::BoneCollider>()
+            .map(|(_, body)| body.owner),
+    );
+    exact
+}
+
+// A part without a MeshComponent can be a transform-only parent. A declared
+// mesh with no usable weights takes the full fallback in compile() instead.
+fn mesh_parts(world: &World, owner: EntityId, exact: &HashSet<EntityId>) -> Option<Vec<AssetId>> {
+    if exact.contains(&owner) {
+        return None;
+    }
+    let mut meshes = Vec::new();
+    let children = world
+        .component::<engine_world::SkinChildren>(owner)
+        .into_iter()
+        .flat_map(|children| children.sources().iter().copied());
+    for id in std::iter::once(owner).chain(children) {
+        if world.component::<AssemblyComponent>(id).is_some() {
+            return None;
+        }
+        if let Some(mesh) = world.component::<MeshComponent>(id) {
+            meshes.push(mesh.0);
         }
     }
-    for (_, body) in world.query::<crate::BoneCollider>() {
-        if let Some(key) = rig_of(body.owner) {
-            demand
-                .entry(key)
-                .or_default()
-                .full_actors
-                .insert(body.owner);
-        }
-    }
-    demand
+    meshes.sort_unstable();
+    meshes.dedup();
+    Some(meshes)
 }

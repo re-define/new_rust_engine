@@ -147,6 +147,8 @@ pub struct SimRuntime {
     contact_scratch: HashMap<EntityId, engine_physics::StepImpulses>,
     animation: AnimationScratch,
     modules: modules::ModuleDispatch,
+    /// Register or replace a live bank through `SceneHost::set_locomotion_for_skeleton`
+    /// so sleeping actors also retire their previous binding.
     pub locomotion_sets: HashMap<AssetId, (Arc<MotionBank>, TraitStack)>,
     /// Actual graph evaluations across simulation and presentation this frame.
     pub evaluated_poses: usize,
@@ -431,6 +433,13 @@ impl crate::SceneHost for SimRuntime {
         bank: Arc<MotionBank>,
         stack: TraitStack,
     ) {
+        if self
+            .locomotion_sets
+            .get(&skeleton.id)
+            .is_none_or(|(old, _)| !Arc::ptr_eq(old, &bank))
+        {
+            self.animation.rigs.invalidate_binding(skeleton.id);
+        }
         self.locomotion_sets.insert(skeleton.id, (bank, stack));
     }
     fn add_extractor(&mut self, extractor: Box<dyn crate::WorldExtractor>) {
