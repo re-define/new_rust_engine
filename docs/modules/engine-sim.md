@@ -22,6 +22,8 @@
 
 [代理刚体回写](../../crates/engine-sim/src/simulation/bodies.rs)在流送前把最后一次求解的线速度和角速度写到可流送代理的稀疏列。`register_runtime_ecs_metadata` 注册其版本化编码并返回 `Result`。切镜可早于物理停用，恢复时按新实体代次重新提交代理，旧代次退场。持有独立形状的显式刚体、角色控制器和多实体关系由其所有者管理，见[动态实体规则](engine-world.md)。
 
+[骨骼调色板](../../crates/engine-sim/src/sim_runtime/animation/publication.rs)只复用最近两次同布局提交的缓冲。远处跟随者共享领队姿态时，其独立槽没有写入。跟随者进入休眠后，首次恢复独立槽还需保留一次修复机会，以覆盖第二块稍晚归还的缓冲。随后休眠帧直接复用该槽。布局变化和更早的回执仍需完整回填。
+
 ### 协作契约
 
 #### 角色名册、四域迟滞激活与刚体绑定
@@ -29,7 +31,8 @@
 - **`AgentRoster`**　`ids()` 提供按注册顺序排列的共享 `Arc<Vec<EntityId>>` 快照。登记时写时复制，重建时按代次与旧槽位保留幸存者并追加稳定排序的新实体，成员未变时维持原资源变更时间戳。
 - **`AgentSets`（4 域迟滞激活 + 250 桶后台调度）**　对 Physics、Animation、Mover、AI 维护独立进/出距离迟滞阈值防止边界抖动；通过活动队列、事件游标与休眠空间索引筛选候选，LOD 输入按槽序合并全速与后台队列，休眠角色跳过采样。暂停时保留上帧错峰标志；单个后台角色按 `0.25 s` 累计间隔更新，多角色按 250 桶错峰调度。`AgentCounts.active` 从唤醒队列扣除降频姿态，`reduced`、`background` 与 `dormant` 分列统计。灯光提取按 `query_activated` 筛选页，单次实体定位共享位置、旋转与标签。
 - **FastGeo 物理绑定**　`FastGeoBindings` 按最终挂载状态生成查询和解算共用的更新包。每次绑定使用单调递增的句柄段，替换时整体退役。碰撞代理未到齐的区块会阻止移动查询，相关资产到达或热更后重建，卸载立即取消等待。只在消息断档和切换世界时全量核对。
-- **`BodyBindings::refresh_activity`**　先消费驻留事件与物理代理增量再统一调整跟踪表；预加载状态撤销活动与跟踪，重入时同代实体只留一份；错过事件保留期时查询激活页重建候选。激活判定仅读取 `SpatialSample` 与碰撞半径，并通过 `PhysicsShape::xz_bounding_radius` 扩展大尺寸地面/路面静态刚体的流式保护足迹，变更在批末提交。
+- **[物理激活](../../crates/engine-sim/src/simulation/bodies/activity.rs)**　`BodyBindings::refresh_activity` 消费驻留事件与代理增量，在预加载时撤销跟踪，重入时按实体代次去重。漏读事件后从激活页重建候选。激活距离由 `SpatialSample`、碰撞半径和大型静态地面的 `PhysicsShape::xz_bounding_radius` 确定。直接生成的实体可能已启用物理域但仅带 `PHYSICS_CAPABLE`，批末同时核对域位与 `PHYSICS_ACTIVE`，保留 Mover 所需的静态支撑。
+- **平台位置与碰撞**　`BodyBindings::sync_kinematic_poses` 在角色扫掠前提交静态和运动学物体的最终姿态。若 `KinematicPoseEvent` 超过消息保留期，按已绑定实体恢复查询与解算的共同目标，跳过动态刚体、角色胶囊和骨骼。表面冲量随当前物理绑定退役。
 
 #### `SceneHost` 装配、区块烘焙与资产盘点
 
@@ -41,6 +44,8 @@
 - **跨驻留资产盘点（`build_scene_asset_inventory`）**　通过 `query2::<MeshComponent, MaterialComponent>()`、骨骼与装配体组件统计常驻、预加载与激活实体；休眠物体从保存的描述符计入，未加载的内存蓝图排除已晋升、已休眠或持久化销毁的源槽；文件区块仅统计已驻留数据而不触发冷加载。`StaticScene` 只统计原始页，`FastGeo` 同时统计平铺实例与压缩簇（挂载页优先于内存蓝图副本），并按装配体实例数展开部件引用。纹理引用以材质为单位去重，相同频次的预览材质按 ID 稳定排序。
 
 #### `WaveCost` 自适应并行门控（`src/graph.rs`）
+
+[世界系统图](../../crates/engine-sim/src/graph.rs)在注册 UAF 事件前先解析所有外部世界系统依赖。缺失目标时保留原批次和回调，补齐目标后可同名重试。已编译批次按节点序号排序，并行分发时按序跳过不属于本批的任务，省去每波临时引用数组和全图扫描。
 
 对同一拓扑波前内的多个场景系统，复用 `engine_world::WaveCost` 在线跟踪单任务耗时 $t_i$ 与实测墙钟耗时 $t_{\text{wall}}$：
 $$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}\right), \quad \text{gain} = \max\!\left(0,\ \sum_i t_i - \text{span}\right), \quad \text{overhead} = \max(0,\ t_{\text{wall}} - \text{span})$$
@@ -94,6 +99,9 @@ $$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}
 在仓库根目录运行 `cargo test --locked -p engine-sim`。
 
 核对暂停、单步、掉帧补步和镜头切换时的步号、消息与提取顺序。资源缺失先区分尚未发布、已降为 Loaded 和已卸载，再查仿真域是否激活。
+
+- [物理回归](../../crates/engine-sim/src/simulation/tests/bodies.rs)用射线核对事件断档后的平台位置，并通过 `PhysicsInputBuffer`、`QueryWorld` 和 Mover 核对弹跳、支撑保持与重新绑定。测试直接在物理输入包中指定表面冲量。
+- [姿态回归](../../crates/engine-sim/src/sim_runtime/animation/publication/tests.rs)交替归还两块缓冲，检查休眠角色的矩阵和恢复次数。[调度回归](../../crates/engine-sim/src/graph/tests.rs)核对注册失败后的同名重试及不连续节点的内联、并行提交顺序。
 
 ### 关联文档
 

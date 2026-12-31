@@ -185,5 +185,20 @@ fn uaf_mass_distant_crowd_aliases_shared_skin_slices_and_restores_on_approach_or
     assert_eq!(anim.publication.stats.written, 2);
     assert_eq!(anim.publication.stats.crowd_aliased, 0);
     assert_eq!(anim.publication.stats.restored, 1);
+
+    // The retired frame still holds the follower's unused private slot.
+    // Remaining asleep must not swap the restored pose back to stale storage.
+    let mut frame4 = anim.prepare_palettes(&world, &ids, 4, 0, false, (Some(2), frame2))?;
+    anim.publication
+        .copy_current(ids[0], 0, &[matrix(12.)], &mut frame4);
+    anim.publication
+        .copy_current(ids[1], 1, &[matrix(23.)], &mut frame4);
+    anim.publication.finish(&world);
+    assert_eq!(frame4, [matrix(12.), matrix(23.), matrix(3.)]);
+    assert_eq!(anim.publication.current.get(&ids[2]), Some(&(2, 1)));
+    assert_eq!(anim.publication.stats.restored, 1);
+    let frame5 = anim.prepare_palettes(&world, &ids, 5, 0, false, (Some(3), frame3))?;
+    assert_eq!(frame5[2], matrix(3.));
+    assert_eq!(anim.publication.stats.restored, 0);
     Ok(())
 }

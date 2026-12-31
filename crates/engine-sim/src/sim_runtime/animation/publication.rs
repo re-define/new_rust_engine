@@ -46,7 +46,7 @@ pub(crate) struct PosePublication {
     resident: usize,
     // Last two compatible snapshots. Older returns get a complete refill.
     frames: [Option<u64>; 2],
-    active: Vec<usize>,
+    restore_candidates: Vec<usize>,
 }
 
 impl PosePublication {
@@ -122,6 +122,15 @@ impl PosePublication {
         physical: &HashMap<EntityId, crate::physical::PhysicalPose>,
         reusable: bool,
     ) {
+        if reusable
+            && self
+                .restore_candidates
+                .iter()
+                .copied()
+                .eq(inputs.iter().map(|i| i.index))
+        {
+            return;
+        }
         let mut poses = world.column_reader::<UafInstance>();
         let mut now = inputs.iter().map(|i| i.index).peekable();
         let mut restore = |index: usize| {
@@ -129,11 +138,11 @@ impl PosePublication {
                 now.next();
             }
             if now.peek() == Some(&index) {
-                return;
+                return false;
             }
             let slot = self.slots[index];
             if slot.count == 0 {
-                return;
+                return false;
             }
             let id = ids[index];
             let pose = poses(id).expect("validated resident pose");
@@ -143,24 +152,28 @@ impl PosePublication {
                 .filter(|p| p.len() == slot.count as usize)
                 .unwrap_or(&pose.palette);
             scratch[slot.range()].copy_from_slice(previous);
+            // An aliased follower left its own slot unwritten in the last
+            // submission. When that second buffer returns it needs one more
+            // repair, even if the follower is still asleep.
+            let was_aliased = self.current.get(&id).is_some_and(|&s| s != slot.slice());
             self.current.insert(id, slot.slice());
             self.previous.insert(id, slot.slice());
             self.stats.restored += 1;
+            was_aliased
         };
-        if !reusable {
-            (0..ids.len()).for_each(restore);
-        } else if !self
-            .active
-            .iter()
-            .copied()
-            .eq(inputs.iter().map(|i| i.index))
-        {
-            for &index in &self.active {
-                restore(index);
-            }
+        if reusable {
+            self.restore_candidates.retain(|&index| restore(index));
+        } else {
+            self.restore_candidates.clear();
+            self.restore_candidates
+                .extend((0..ids.len()).filter(|&index| restore(index)));
         }
-        self.active.clear();
-        self.active.extend(inputs.iter().map(|i| i.index));
+        let repair_aliases = !self.restore_candidates.is_empty();
+        self.restore_candidates
+            .extend(inputs.iter().map(|i| i.index));
+        if repair_aliases {
+            self.restore_candidates.sort_unstable();
+        }
     }
 
     pub(super) fn copy_current<'a>(

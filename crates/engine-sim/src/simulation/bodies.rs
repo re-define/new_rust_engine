@@ -43,8 +43,6 @@ impl BodyRecipe {
         })
     }
 }
-#[cfg(test)]
-struct Trigger(Vec3);
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct SuspendedVelocity(Vec3, Vec3);
 
@@ -271,10 +269,6 @@ impl BodyBindings {
         let row = row.unwrap();
         if let Some(&current) = self.live.get(&id) {
             if !first && current == source && !source.is_some_and(|k| ctx.reload(k)) {
-                #[cfg(test)]
-                if let Some(t) = world.component::<Trigger>(id) {
-                    input.trigger_zones.push((id, t.0));
-                }
                 return;
             }
             self.live.remove(&id);
@@ -285,10 +279,6 @@ impl BodyBindings {
         let Some(body) = self.build_body_spawn(world, ctx, &row, source, first) else {
             return;
         };
-        #[cfg(test)]
-        if let Some(t) = world.component::<Trigger>(id) {
-            input.trigger_zones.push((id, t.0));
-        }
         self.waiting.remove(&id);
         let is_bone = world.component::<crate::BoneCollider>(id);
         if let Some(bone) = is_bone {
@@ -385,11 +375,15 @@ impl BodyBindings {
     /// All other authored colliders follow world transform edits before any character sweeps.
     fn sync_kinematic_poses(&mut self, world: &World, input: &mut PhysicsInputBuffer) {
         self.pose_changes.clear();
-        self.pose_changes.extend(
-            world
-                .read_messages(&mut self.kinematic_pose_cursor)
-                .map(|ev| ev.entity),
-        );
+        let missed = world.messages_missed(&self.kinematic_pose_cursor);
+        let edits = world.read_messages(&mut self.kinematic_pose_cursor);
+        if missed {
+            // The cursor already points past the retained edits. Reconcile
+            // against final poses without respawning bodies or their joints.
+            self.pose_changes.extend(self.live.keys().copied());
+        } else {
+            self.pose_changes.extend(edits.map(|ev| ev.entity));
+        }
         self.pose_changes.sort_unstable_by_key(|id| id.to_u64());
         self.pose_changes.dedup();
         for &id in &self.pose_changes {

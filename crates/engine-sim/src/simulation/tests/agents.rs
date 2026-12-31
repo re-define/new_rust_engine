@@ -210,7 +210,7 @@ fn streamed_agent_joins_at_commit_and_leaves_with_its_generation() -> anyhow::Re
 }
 
 #[test]
-fn npc_sleep_and_resume_unify_pose_body_and_trigger_lifetime() -> anyhow::Result<()> {
+fn npc_sleep_and_resume_restore_pose_and_non_walkable_body() -> anyhow::Result<()> {
     let mut w = World::new(Default::default(), 2)?;
     let id = w.spawn(EntitySpawnDesc {
         tags: EntityTags::HAS_SKELETON | EntityTags::MOVABLE | EntityTags::SPATIALLY_LOADED,
@@ -244,7 +244,6 @@ fn npc_sleep_and_resume_unify_pose_body_and_trigger_lifetime() -> anyhow::Result
             angular_velocity: Vec3::ZERO,
         },
     );
-    bindings.trigger(&mut w, id, Vec3::Y);
     let mut backend = RapierBackend::new();
     let mut previous = PhysicsOutputBuffer::default();
     let mut submit = |world: &mut World, expected| {
@@ -310,7 +309,7 @@ fn npc_sleep_and_resume_unify_pose_body_and_trigger_lifetime() -> anyhow::Result
             .velocity,
         Vec3::X
     );
-    assert_eq!(resumed.trigger_zones, vec![(id, Vec3::Y)]);
+    assert_eq!(resumed.non_walkable, [id]);
     sets.refresh(&mut w, feet, &sim_cfg);
     assert!(!w.component::<AgentActivity>(id).unwrap().resumed);
     assert!(submit(&mut w, 1).spawn_bodies.is_empty());

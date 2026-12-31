@@ -117,7 +117,11 @@ impl BodyBindings {
             } else {
                 cfg.body_active(row.position, origin, extras, was_active)
             };
-            let toggle = want_active != was_active || row.activity.physics != want_active;
+            // Direct spawns start with all ECS domains enabled, but the
+            // descriptor may only carry PHYSICS_CAPABLE. Reconcile both
+            // representations so the first solver binding is published.
+            let toggle = row.activity.physics != want_active
+                || tags.contains(EntityTags::PHYSICS_ACTIVE) != want_active;
             if needs_tag || toggle {
                 self.activity_edits.push((
                     id,
@@ -140,13 +144,6 @@ impl BodyBindings {
 
     pub fn queue_spawn(&mut self, id: EntityId) {
         self.dirty.push(id);
-    }
-
-    #[cfg(test)]
-    pub fn trigger(&mut self, world: &mut World, id: EntityId, impulse: Vec3) {
-        if world.insert_component(id, Trigger(impulse)) {
-            self.dirty.push(id);
-        }
     }
 
     pub fn query_ready(&self, world: &World, feet: DVec3, support: Option<glam::IVec3>) -> bool {

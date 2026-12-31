@@ -126,30 +126,9 @@ impl WorldSystemGraph {
             .event_index(event_name)
             .with_context(|| format!("unknown UAF module event '{event_name}'"))?;
         let compiled = &module.events()[idx];
-        match compiled.kind.tick_group() {
-            engine_uaf::TickGroup::PrePhysics => {
-                self.graph
-                    .constrain(wsys::CharacterQueries::NAME, node_name);
-                self.graph
-                    .constrain(node_name, wsys::PhysicsSimulation::NAME);
-            }
-            engine_uaf::TickGroup::StartPhysics => {
-                self.graph.constrain(wsys::BoneQueries::NAME, node_name);
-                self.graph
-                    .constrain(node_name, wsys::PhysicsSimulation::NAME);
-            }
-            engine_uaf::TickGroup::DuringPhysics => {
-                self.graph
-                    .constrain(wsys::PhysicsSimulation::NAME, node_name);
-                self.graph.constrain(node_name, wsys::ExtractSnapshot::NAME);
-            }
-            engine_uaf::TickGroup::EndPhysics | engine_uaf::TickGroup::PostPhysics => {
-                self.graph
-                    .constrain(wsys::PhysicsSimulation::NAME, node_name);
-                self.graph.constrain(node_name, wsys::BoneSockets::NAME);
-            }
-        }
-        // Honor explicit `FRigVMTrait_ModuleEventDependency` edges targeting World systems.
+        // Resolve every target first. A failed registration must leave the
+        // compiled plan and its callbacks intact so a caller can retry.
+        let mut edges = Vec::with_capacity(compiled.dependencies.len());
         for dep in &compiled.dependencies {
             if let engine_uaf::DependencyTarget::WorldSystem { name: target } = &dep.target {
                 let target_name = self
@@ -163,15 +142,27 @@ impl WorldSystemGraph {
                             "UAF event '{event_name}' references unknown World system '{target}'"
                         )
                     })?;
-                match dep.ordering {
-                    engine_uaf::EventDependencyOrdering::Before => {
-                        self.graph.constrain(target_name, node_name);
-                    }
-                    engine_uaf::EventDependencyOrdering::After => {
-                        self.graph.constrain(node_name, target_name);
-                    }
-                }
+                edges.push(match dep.ordering {
+                    engine_uaf::EventDependencyOrdering::Before => (target_name, node_name),
+                    engine_uaf::EventDependencyOrdering::After => (node_name, target_name),
+                });
             }
+        }
+        use engine_uaf::TickGroup;
+        let (before, after) = match compiled.kind.tick_group() {
+            TickGroup::PrePhysics => (wsys::CharacterQueries::NAME, wsys::PhysicsSimulation::NAME),
+            TickGroup::StartPhysics => (wsys::BoneQueries::NAME, wsys::PhysicsSimulation::NAME),
+            TickGroup::DuringPhysics => {
+                (wsys::PhysicsSimulation::NAME, wsys::ExtractSnapshot::NAME)
+            }
+            TickGroup::EndPhysics | TickGroup::PostPhysics => {
+                (wsys::PhysicsSimulation::NAME, wsys::BoneSockets::NAME)
+            }
+        };
+        self.graph.constrain(before, node_name);
+        self.graph.constrain(node_name, after);
+        for (from, to) in edges {
+            self.graph.constrain(from, to);
         }
         self.batches.take();
         self.costs.clear();
@@ -189,13 +180,10 @@ impl WorldSystemGraph {
         writes: &'static [&'static str],
         f: impl FnMut(&World, SystemContext, &mut Commands) + Send + Sync + 'static,
     ) -> Result<()> {
-        // Validate event existence before mutating the graph.
-        let _ = module
-            .event_index(event_name)
-            .with_context(|| format!("unknown UAF module event '{event_name}'"))?;
+        self.apply_uaf_event_constraints(name, module, event_name)?;
         let spec = SystemSpec::new(name).reads(reads).writes(writes);
         self.add(spec, f);
-        self.apply_uaf_event_constraints(name, module, event_name)
+        Ok(())
     }
     /// Engine tasks and undeclared callbacks are fences. Within a run of
     /// declared scene jobs, schedule every job in its earliest legal wave,
@@ -248,20 +236,16 @@ impl WorldSystemGraph {
         let start = Instant::now();
         let trace = workers.trace.clone();
         if parallel {
-            // Dispatch scene jobs onto the counter-driven `ScopedJobGraph` so independent
-            // jobs steal work seamlessly without an extra wrapper array allocation.
+            // Compiled batches are sorted. Skip directly to each disjoint
+            // task without scanning unrelated nodes or allocating a work list.
             let tasks = self.graph.tasks_mut();
-            let mut selected: Vec<&mut Node> = Vec::with_capacity(batch.len());
-            let mut iter = batch.iter().copied().peekable();
-            for (idx, node) in tasks.iter_mut().enumerate() {
-                if iter.peek() == Some(&idx) {
-                    iter.next();
-                    selected.push(node);
-                }
-            }
             let world_ref: &World = &*world;
-            workers.scoped_dag(|dag| {
-                for node in selected {
+            workers.scoped_dag(move |dag| {
+                let mut iter = tasks.iter_mut();
+                let mut next = 0;
+                for &i in batch {
+                    let node = iter.nth(i - next).expect("compiled scene job");
+                    next = i + 1;
                     let Task::Scene(job) = &node.task else {
                         unreachable!()
                     };

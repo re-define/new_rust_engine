@@ -7,6 +7,130 @@ use glam::Quat;
 use std::collections::HashSet;
 
 #[test]
+fn missed_platform_pose_rebuilds_queries_from_live_bodies() -> anyhow::Result<()> {
+    use engine_physics::{PhysicsSceneQuery, QueryWorld};
+
+    let mut world = World::new(Default::default(), 1)?;
+    let assets = AssetRegistry::new();
+    let proxy = assets.insert_named(
+        "platform",
+        PhysicsProxyAsset {
+            name: "platform".into(),
+            shape: ColliderShape::Box {
+                half_extents: [1.; 3],
+            },
+            mass: 1.,
+            friction: 0.5,
+            restitution: 0.,
+        },
+    );
+    let mut spawn = |x, kind| {
+        world.spawn(EntitySpawnDesc {
+            tags: EntityTags::PHYSICS_CAPABLE | EntityTags::PHYSICS_ACTIVE | kind,
+            physics_proxy: proxy.id,
+            world_position: DVec3::X * x,
+            ..Default::default()
+        })
+    };
+    let platform = spawn(0., EntityTags::KINEMATIC)?;
+    let floor = spawn(10., EntityTags::STATIC_COLLIDER)?;
+    let _ball = spawn(20., EntityTags::DYNAMIC_BODY)?;
+    let mut bindings = BodyBindings::default();
+    let mut queries = QueryWorld::default();
+    let mut sync = |world: &mut World| {
+        let mut input = PhysicsInputBuffer::default();
+        bindings.sync(world, &assets, &Default::default(), &mut input);
+        queries.sync_inputs(&input, 1);
+        let hits = [0., 4., 10., 14.].map(|x| {
+            queries
+                .view()
+                .raycast_down(DVec3::new(x, 3., 0.), 5., None)
+                .and_then(|hit| hit.hit_entity)
+        });
+        (hits, input)
+    };
+    assert_eq!(
+        sync(&mut world).0,
+        [Some(platform), None, Some(floor), None]
+    );
+    world.set_world_transform(platform, DVec3::X * 4., Quat::IDENTITY, None);
+    for _ in 0..4 {
+        world.advance_message_epoch();
+    }
+    // A newer edit is still in the channel. The recovery must also include
+    // the expired platform edit, exactly once, without driving dynamic bodies.
+    world.set_world_transform(floor, DVec3::X * 14., Quat::IDENTITY, None);
+    let (hits, input) = sync(&mut world);
+    assert_eq!(hits, [None, Some(platform), None, Some(floor)]);
+    assert_eq!(input.pose_targets.len(), 2);
+    assert!(input.spawn_bodies.is_empty() && input.remove_bodies.is_empty());
+    assert!(sync(&mut world).1.pose_targets.is_empty());
+    Ok(())
+}
+
+#[test]
+fn mover_only_receives_the_impulse_of_the_current_platform_binding() -> anyhow::Result<()> {
+    use engine_core::time::{EngineClock, FrameInput};
+    use engine_mover::{MoverComponent, MoverInputCmd};
+    use engine_physics::QueryWorld;
+
+    let mut world = World::new(Default::default(), 1)?;
+    let assets = AssetRegistry::new();
+    let actor = world.spawn(Default::default())?;
+    let platform = world.spawn(EntitySpawnDesc {
+        world_position: -DVec3::Y * 0.25,
+        tags: EntityTags::STATIC_COLLIDER | EntityTags::PHYSICS_CAPABLE,
+        physics_proxy: assets
+            .insert_named(
+                "pad",
+                PhysicsProxyAsset {
+                    name: "pad".into(),
+                    shape: ColliderShape::Box {
+                        half_extents: [2., 0.25, 2.],
+                    },
+                    mass: 0.,
+                    friction: 0.5,
+                    restitution: 0.,
+                },
+            )
+            .id,
+        ..Default::default()
+    })?;
+    let mut bindings = BodyBindings::default();
+    let mut queries = QueryWorld::default();
+    let mut clock = EngineClock::default();
+    let mut land = |world: &mut World, origin, spring| {
+        let mut input = PhysicsInputBuffer::default();
+        bindings.refresh_activity(world, origin, &split_activation().physics);
+        bindings.sync(world, &assets, &Default::default(), &mut input);
+        // Surface metadata lives for one binding of the platform.
+        if spring {
+            assert_eq!(input.spawn_bodies.len(), 1);
+            assert_eq!(input.spawn_bodies[0].entity, platform);
+            input.trigger_zones.push((platform, Vec3::Y * 8.));
+        }
+        let steps = clock.advance(FrameInput::BENCHMARK).steps;
+        queries.sync_inputs(&input, steps.count);
+        let mut mover = MoverComponent::new(actor, DVec3::ZERO, Quat::IDENTITY);
+        mover.simulate_frame(&MoverInputCmd::default(), Some(&queries.view()), steps);
+        mover
+    };
+    let kicked = land(&mut world, DVec3::ZERO, true);
+    assert_eq!(kicked.events.jump, 1);
+    assert!(kicked.state.velocity.y > 7. && !kicked.state.grounded);
+    // Static support remains bound while the Mover domain is active.
+    let away = DVec3::X * 500.;
+    assert_eq!(land(&mut world, away, false).events.jump, 1);
+    world.set_entity_domain_active(platform, engine_world::SimulationDomain::Mover, false);
+    let absent = land(&mut world, away, false);
+    assert!(!absent.state.grounded && absent.events.jump == 0);
+    let normal = land(&mut world, DVec3::ZERO, false);
+    assert_eq!(normal.state.support, Some(platform));
+    assert!(normal.state.grounded && normal.events.jump == 0);
+    Ok(())
+}
+
+#[test]
 fn independent_rigid_body_resumes_with_both_velocities() -> anyhow::Result<()> {
     let mut w = World::new(Default::default(), 2)?;
     let phys_cfg = split_activation().physics;
@@ -246,10 +370,9 @@ fn delayed_proxy_and_cancelled_spawns_respect_generation() -> anyhow::Result<()>
         ..Default::default()
     };
     let old = w.spawn(row())?;
-    bindings.trigger(&mut w, old, Vec3::Y);
     let mut input = PhysicsInputBuffer::default();
     bindings.sync(&mut w, &assets, &PhysicsOutputBuffer::default(), &mut input);
-    assert!(input.trigger_zones.is_empty() && input.spawn_bodies.is_empty());
+    assert!(input.spawn_bodies.is_empty());
     assert!(bindings.waiting.contains(&old));
     assert!(!bindings.query_ready(&w, DVec3::ZERO, None));
     assert!(bindings.query_ready(&w, DVec3::X * 500., None));

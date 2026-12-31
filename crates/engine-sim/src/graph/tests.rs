@@ -100,6 +100,55 @@ fn named_systems_have_hard_boundaries_and_one_feedback_edge() -> Result<()> {
 }
 
 #[test]
+fn missing_world_target_does_not_register_the_uaf_callback() -> Result<()> {
+    use engine_uaf::{EventDependencyOrdering, ModuleEventDependency, UafModule, UafModuleSpec};
+
+    let mut graph = WorldSystemGraph::default();
+    let initial = graph.batches()?.clone();
+    let module = UafModule::compile(UafModuleSpec {
+        events: vec![engine_uaf::UserEventSpec {
+            name: "FootIK".into(),
+            tick_group: engine_uaf::TickGroup::PrePhysics,
+            end_tick_group: None,
+            sort_order: 0,
+            is_game_thread_task: false,
+        }],
+        dependencies: vec![ModuleEventDependency::world_system(
+            "FootIK",
+            EventDependencyOrdering::Before,
+            "GroundProbe",
+        )],
+        ..Default::default()
+    })?;
+    let register = |graph: &mut WorldSystemGraph| {
+        graph.add_uaf_module_event(
+            "ApplyFootIK",
+            &module,
+            "FootIK",
+            &["Ground"],
+            &["Pose"],
+            |_, _, _| {},
+        )
+    };
+    let err = register(&mut graph).unwrap_err();
+    assert!(err.to_string().contains("GroundProbe"));
+    assert!(Arc::ptr_eq(&initial, graph.batches()?));
+    graph.add(
+        SystemSpec::new("GroundProbe")
+            .after(&["CharacterQueries"])
+            .before(&["PhysicsSimulation"])
+            .writes(&["Ground"]),
+        |_, _, _| {},
+    );
+    register(&mut graph)?;
+    let view = graph.describe(&Schedule::default())?;
+    let level = |name: &str| view.nodes.iter().find(|n| n.name == name).unwrap().level;
+    assert!(level("GroundProbe") < level("ApplyFootIK"));
+    assert!(level("ApplyFootIK") < level("PhysicsSimulation"));
+    Ok(())
+}
+
+#[test]
 fn dispatch_is_based_on_savable_work_and_measured_overhead() {
     let mut cost = WaveCost::default();
     assert!(!cost.dispatch(1));
@@ -143,9 +192,15 @@ fn independent_scene_jobs_share_the_read_view_and_commit_in_plan_order() -> Resu
                 w.insert_component(id, index);
             });
         });
+        if index == 0 {
+            // A and B share a wave but their node indices are not contiguous.
+            graph.add(anchor("consume A").reads(&["AResult"]), |_, _, _| {
+                unreachable!("consumer may not run in the producers' wave")
+            });
+        }
     }
     let initial = graph.batches()?.clone();
-    graph.add(anchor("consume A").reads(&["AResult"]), |_, _, _| {});
+    graph.add(anchor("consume B").reads(&["BResult"]), |_, _, _| {});
     let runs = graph.batches()?.clone();
     assert!(!Arc::ptr_eq(&initial, &runs));
     let pair = runs.iter().find(|r| r.len() > 1).unwrap();
