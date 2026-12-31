@@ -47,12 +47,15 @@ pub struct MoverUafCheckpoint {
     mover: engine_mover::MoverCheckpoint,
     animation: UafInstance,
     step_id: Option<u64>,
+    source_matches: bool,
 }
 
 impl AgentView<'_> {
     pub fn checkpoint(&self) -> MoverUafCheckpoint {
         MoverUafCheckpoint {
             step_id: self.mover.last_step_id(),
+            // AgentView is public. Its rows may not have been selected together.
+            source_matches: self.entity == self.mover.entity && self.entity == self.uaf.entity,
             mover: self.mover.checkpoint(),
             animation: self.uaf.clone(),
         }
@@ -67,17 +70,15 @@ impl MoverUafCheckpoint {
 
     #[inline]
     pub fn can_restore(&self, mover: &MoverComponent, animation: &UafInstance) -> bool {
-        mover.entity == animation.entity
-            && mover.entity == self.animation.entity
+        self.source_matches
+            && mover.entity == animation.entity
             && animation.can_restore(&self.animation)
     }
 
     pub fn restore(&self, mover: &mut MoverComponent, animation: &mut UafInstance) -> bool {
-        if !self.can_restore(mover, animation) {
+        if !self.can_restore(mover, animation) || !mover.restore(&self.mover) {
             return false;
         }
-        let restored = mover.restore(&self.mover);
-        debug_assert!(restored);
         animation.clone_from(&self.animation);
         true
     }

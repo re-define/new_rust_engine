@@ -41,7 +41,25 @@ fn paired_checkpoint_restores_both_components_or_neither() {
     assert!(!checkpoint.restore(&mut mover, &mut uaf));
     assert_eq!(mover.state.position, DVec3::Y);
     assert_eq!(uaf.current_sample, 42);
+    // A public view can also be assembled from unrelated source rows. Returning
+    // false must not depend on debug assertions in the paired restore.
     uaf.entity = id;
+    let other = EntityId::new(id.index, id.generation + 1);
+    let stale_mover = MoverComponent::new(other, DVec3::X, Quat::IDENTITY);
+    let source_pose = UafInstance::new(id, 1, 0., false);
+    let source_mover = MoverComponent::new(id, DVec3::X, Quat::IDENTITY);
+    for (entity, source) in [(id, &stale_mover), (other, &source_mover)] {
+        let invalid = AgentView {
+            entity,
+            mover: source,
+            uaf: &source_pose,
+        }
+        .checkpoint();
+        assert!(!invalid.can_restore(&mover, &uaf));
+        assert!(!invalid.restore(&mut mover, &mut uaf));
+        assert_eq!(mover.state.position, DVec3::Y);
+        assert_eq!(uaf.current_sample, 42);
+    }
     assert!(checkpoint.restore(&mut mover, &mut uaf));
     assert_eq!(mover.state.position, DVec3::ZERO);
     assert_eq!(uaf.current_sample, 0);
