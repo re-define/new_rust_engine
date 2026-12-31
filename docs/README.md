@@ -4,7 +4,7 @@
 
 ## 先选工作流程
 
-1. **开发和发布**　从[创建游戏项目](game-projects.md)开始，查[玩法示例](modules/game-skyway.md)和[可执行入口](modules/player-skyway.md)。场景检查和导入使用 [Studio](modules/citadel-studio.md)。
+1. **开发和发布**　从[创建游戏项目](game-projects.md)开始，查[玩法示例](modules/game-skyway.md)、[动作重建](game-projects.md#角色动作与重建)和[可执行入口](modules/player-skyway.md)。场景检查和导入使用 [Studio](modules/citadel-studio.md)。
 2. **理解架构**　沿[单帧交接](architecture.md)追踪输入到画面，按[接口契约](contracts-and-interfaces.md)确认谁能写数据，按[数据布局](data-structures-and-abi.md)维护格式版本。
 3. **修改模块**　在下面的目录查入口，用[模块审查表](module-review.md)选回归，用[文档规范](writing-guide.md)维护本批改动。
 4. **验证和运维**　先查[游戏验收与缺口](game-validation.md)、[引擎实测](validation.md)和[架构风险](architecture-audit.md)。构建环境、检查、报告与缓存维护见[本地自动化](automation.md)。

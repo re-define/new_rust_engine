@@ -24,6 +24,19 @@ cargo run --locked --release -p player-skyway -- --project games/skyway/game.jso
 
 动作由 [Binding](../crates/engine-sim/src/game.rs) 的蛇形命名值组成。例如 `"jump": ["space", "pad_a"]` 允许键鼠和手柄分别触发跳跃。按住任意一个来源时，松开另一个不会提前结束。可以把 `pad_a` 与 `space` 拆给不同动作。左摇杆提供 `stick_up/down/left/right` 四个正向分量。相机直接读取每帧的 `look` 和 `wheel`，右摇杆已按视图时间积分。焦点丢失或事件缓冲溢出时清空状态。
 
+## 角色动作与重建
+
+Skyway 在开发和发布时使用同一套 [UAF 动作与骨架绑定](modules/game-skyway.md#动画从输入到画面)。`game.json` 明确列出模型、动作清单、角色配置、`poses.bin` 和 `traversal/jump.bin`。发布目录已有全部运行数据。只有编辑动作时才需要用 Python 3.10 以上版本从仓库根目录重建，脚本只使用标准库。
+
+```powershell
+python -X utf8 games/skyway/bake_motion.py
+if ($LASTEXITCODE -ne 0) { throw 'Motion bake failed' }
+cargo test --locked -p game-skyway --lib
+if ($LASTEXITCODE -ne 0) { throw 'Motion regression failed' }
+```
+
+将[动作脚本](../games/skyway/bake_motion.py)和生成到 `assets/skyway/runner` 的四份资源一起维护。游戏和城区只共享角色模型。更换动作后重新发布到新目录，运行 `--verify` 和带 `-Capture` 的[窗口验收](game-validation.md)。旧版发布包需整体替换，单独覆盖 EXE 或动作文件会触发完整性检查。
+
 ## 发布 Windows x64 目录
 
 ```powershell

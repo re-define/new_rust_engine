@@ -51,6 +51,66 @@ function Invoke-Player([string]$Name, [string[]]$Options) {
     }
 }
 
+function Test-RunnerMotion($Frames) {
+    # Fixed 60 Hz route. Check the actual clip and skinning palette before the
+    # first gap, after recovery, on gamepad input, and after the start reloads.
+    Assert-Condition ($Frames[24].game.animation.base_clip -eq 'idle_01' -and
+        $Frames[1903].game.animation.base_clip -eq 'idle_01') 'No idle on spawn or restart'
+    $frozen = $Frames[104].game.animation | ConvertTo-Json -Compress
+    foreach ($i in 105..138) {
+        Assert-Condition (($Frames[$i].game.animation | ConvertTo-Json -Compress) -eq $frozen) 'Pose changed during pause'
+    }
+    $strides = [ordered]@{}
+    foreach ($window in @(@(191,260), @(716,770), @(1200,1250), @(1760,1810))) {
+        $left = $right = 0
+        foreach ($tick in $window[0]..$window[1]) {
+            $pose = $Frames[$tick-1].game.animation
+            Assert-Condition ($pose.state -eq 'run' -and $pose.base_clip -eq 'run_01') "Missing run at $tick"
+            if ($pose.feet_dz_m -gt 0.35 -and $pose.hands_dz_m -lt -0.2) { $left++ }
+            if ($pose.feet_dz_m -lt -0.35 -and $pose.hands_dz_m -gt 0.2) { $right++ }
+        }
+        Assert-Condition ($left -ge 4 -and $right -ge 4) "Missing opposite arm and leg swings at $window"
+        $strides[$window -join '-'] = @{ left_leads=$left; right_leads=$right }
+    }
+    $phases = [Collections.Generic.List[string]]::new()
+    $tucks = [Collections.Generic.HashSet[int]]::new()
+    foreach ($row in $Frames) {
+        $pose = $row.game.animation
+        if (-not $phases.Count -or $phases[-1] -ne $pose.state) { $phases.Add($pose.state) }
+        if ($pose.state -eq 'jump' -and ($pose.ankles_y_m[0] -gt 0.24 -and $pose.ankles_y_m[1] -gt 0.24)) {
+            [void]$tucks.Add($row.game.jumps)
+        }
+    }
+    $jumps = [regex]::Matches(($phases -join ' '), '\bjump fall land run\b').Count
+    Assert-Condition ($jumps -eq 8 -and $tucks.Count -eq 8) 'Expected all eight jumps, tucks, falls, landings and recoveries'
+    return @{ strides=$strides; complete_jumps=$jumps; tucks=$tucks.Count; phases=$phases }
+}
+
+function Get-LegCoverage($Image) {
+    # Fixed 1280x720 chase view. Count the dark leg and sole pixels against
+    # the bright deck, omitting the centre stripe, HUD and most of the shadow.
+    $halves = foreach ($start in 616,642) {
+        $dark = 0
+        for ($y = 430; $y -lt 495; $y++) {
+            for ($x = $start; $x -lt $start + 22; $x++) {
+                $p = $Image.GetPixel($x,$y)
+                if ((0.2126*$p.R + 0.7152*$p.G + 0.0722*$p.B) -lt 42) { $dark++ }
+            }
+        }
+        $dark
+    }
+    return @{ left=$halves[0]; right=$halves[1]; difference=$halves[0]-$halves[1] }
+}
+
+function Test-VisibleStride($Coverage, $Ticks) {
+    $deltas = @($Ticks | ForEach-Object { $Coverage["$_"].difference })
+    $peak = $Coverage['286']
+    $rest = $Coverage['25']
+    Assert-Condition (@($deltas | Where-Object { $_ -gt 150 }).Count -ge 2 -and
+        @($deltas | Where-Object { $_ -lt -150 }).Count -ge 2) 'No alternating leg silhouette during the first run'
+    Assert-Condition (($peak.left + $peak.right) -lt 0.8 * ($rest.left + $rest.right)) 'No visible tuck near the jump apex'
+}
+
 function Get-Distribution([double[]]$Samples) {
     Assert-Condition ($Samples.Count -gt 0) 'Empty timing series'
     [Array]::Sort($Samples)
@@ -90,7 +150,11 @@ $options = @('--profile',$Profile,'--ray-backend',$RayBackend,'--report',$trace,
 if ($NoCache) { $options += '--no-cache' } else { $options += @('--cache',$Cache) }
 if ($Validate) { $options += '--validate' }
 if ($GpuStride) { $options += @('--gpu-stride',[string]$GpuStride) }
-if ($Capture) { $options += @('--capture','25,49,123,160,286,487,514,520,700,1082,1083,1102,1529,1632,1805,1855,1885') }
+if ($Capture) {
+    $strideTicks = @(191,194,197,200,203,206,209,212,215,218,221,224)
+    $captures = @(25,49,123,160) + $strideTicks + @(260,275,286,298,308,315,331,487,514,520,700,1082,1083,1102,1529,1632,1805,1855,1885)
+    $options += @('--capture',($captures -join ','))
+}
 $watch = [Diagnostics.Stopwatch]::StartNew()
 Invoke-Player 'route' $options
 $watch.Stop()
@@ -276,13 +340,17 @@ if ($GpuStride) {
     if ($peak.ray_instances -gt 0) { Assert-Condition ($passes.Contains('HybridReflections')) 'Missing hardware reflection tracing' }
 }
 
+$animation = Test-RunnerMotion $frames
 $images = [ordered]@{}
 if ($Capture) {
     Add-Type -AssemblyName System.Drawing
+    $coverage = [ordered]@{}
+    Assert-Condition (($run.captures -join ',') -eq ($captures -join ',')) 'Missing requested motion captures'
     foreach ($n in $run.captures) {
         $image = [Drawing.Bitmap]::new((Join-Path $trace ('{0:D6}.png' -f $n)))
         try {
             Assert-Condition ($image.Width -eq 1280 -and $image.Height -eq 720) 'Wrong capture size'
+            if ($n -in $strideTicks -or $n -in 25,286) { $coverage["$n"] = Get-LegCoverage $image }
             $accent = $image.GetPixel(22,28)
             $rgb = if ($frames[$n-1].game.returning) { '255,185,86' } else { '101,244,224' }
             Assert-Condition ((@($accent.R,$accent.G,$accent.B) -join ',') -eq $rgb) "Missing or stale HUD at $n"
@@ -304,9 +372,12 @@ if ($Capture) {
             $image.Dispose()
         }
     }
+    Test-VisibleStride $coverage $strideTicks
+    $animation.leg_pixels = $coverage
 }
 
 $summary = [ordered]@{
+    animation=$animation
     device=$run.device; profile=$run.profile; backend=$run.ray_backend; new_cache=$coldCache; writable_cache=$run.writable_cache; gpu_stride=$GpuStride
     route_s=$watch.Elapsed.TotalSeconds; frames=$frames.Count; present_samples=$presents; sampled_gpu_passes=@($passes | Sort-Object)
     validated=$validation; screenshots=$images; checkpoints=$gates; start_residency=$residency; milestones=$hits

@@ -323,7 +323,11 @@ pub fn inspect(world: &World) -> serde_json::Value {
     let id = run.actor;
     let orbit = world.component::<Player>(id).unwrap();
     let m = &world.component::<MoverComponent>(id).unwrap().state;
-    let sample = world.component::<UafInstance>(id).unwrap().current_sample;
+    let uaf = world.component::<UafInstance>(id).unwrap();
+    let animation = world
+        .resource::<crate::runner::RunnerRig>()
+        .unwrap()
+        .inspect(uaf);
     let active = world
         .query_activated::<Platform>()
         .map(|(_, p)| 1u32 << p.0)
@@ -342,7 +346,8 @@ pub fn inspect(world: &World) -> serde_json::Value {
         .count();
     serde_json::json!({
         "player": [id.index,id.generation], "position": m.position.to_array(),
-        "chunk": at.to_array(), "active": world.is_entity_activated(id), "sample": sample,
+        "chunk": at.to_array(), "active": world.is_entity_activated(id), "sample": uaf.current_sample,
+        "animation": animation,
         "start_residency": world.chunk_residency(IVec3::ZERO) as u8,
         "local_residency": world.chunk_residency(under) as u8, "platform_mask": active, "support": support,
         "visual_mask":course::visible_decks(world),"active_parts":active_parts,

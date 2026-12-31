@@ -6,9 +6,10 @@
   "entry": "route/scene.json",
   "assets": [
     "afterlight/dispatch.glb",
-    "afterlight/dispatch/bank.json",
-    "afterlight/dispatch/character-profile.json",
-    "afterlight/dispatch/poses.bin"
+    "skyway/runner/bank.json",
+    "skyway/runner/character-profile.json",
+    "skyway/runner/poses.bin",
+    "skyway/runner/traversal/jump.bin"
   ],
   "actions": {
     "forward": ["w", "stick_up"],

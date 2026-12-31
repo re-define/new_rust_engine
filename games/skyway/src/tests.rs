@@ -176,6 +176,9 @@ fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction()
     let mut recovered = false;
     let mut visited = std::collections::BTreeSet::new();
     let mut samples = std::collections::BTreeSet::new();
+    let mut strides = [false; 2];
+    let mut jump_states = Vec::new();
+    let mut tucked = false;
     let mut jump_at = 15.5;
     let mut returning = false;
     for _ in 0..2400 {
@@ -194,6 +197,25 @@ fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction()
         let cell = state["chunk"][2].as_i64().unwrap();
         visited.insert(cell);
         samples.insert(state["sample"].as_u64().unwrap());
+        let anim = &state["animation"];
+        if (3.0..14.0).contains(&progress) && !recovered && !returning {
+            assert_eq!(anim["state"], "run", "{state}");
+            assert_eq!(anim["base_clip"], "run_01", "{state}");
+            let feet = anim["feet_dz_m"].as_f64().unwrap();
+            let hands = anim["hands_dz_m"].as_f64().unwrap();
+            strides[0] |= feet > 0.35 && hands < -0.2;
+            strides[1] |= feet < -0.35 && hands > 0.2;
+        }
+        if state["jumps"] == 1 && progress < 25.0 {
+            let phase = anim["state"].as_str().unwrap();
+            if jump_states.last().map(String::as_str) != Some(phase) {
+                jump_states.push(phase.to_string());
+            }
+            if matches!(phase, "jump" | "fall") {
+                let ankles = &anim["ankles_y_m"];
+                tucked |= (0..2).all(|i| ankles[i].as_f64().unwrap() > 0.24);
+            }
+        }
         if state["grounded"] == true && state["waiting"] == false && state["support"].is_null() {
             // The capsule can touch a lip even when the center ray is over a gap.
             let gap = (game.feet().z + 12.).rem_euclid(24.);
@@ -217,6 +239,14 @@ fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction()
             break;
         }
     }
+    assert_eq!(strides, [true; 2], "missing reciprocal strides");
+    assert!(
+        jump_states
+            .windows(4)
+            .any(|p| p == ["jump", "fall", "land", "run"]),
+        "{jump_states:?}"
+    );
+    assert!(tucked, "the jump did not lift both feet in model space");
     assert!(recovered && returned && returning, "{state}");
     assert!(
         visited.len() >= 9 && samples.len() > 5,
@@ -232,6 +262,57 @@ fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction()
     assert_eq!(reset["checkpoint"], 0);
     assert_eq!(reset["player"], player);
     assert!(game.feet().distance(course::center(0)) < 0.01);
+    Ok(())
+}
+
+#[test]
+fn partial_stick_travel_matches_the_authored_stride_across_display_and_fixed_ticks() -> Result<()> {
+    let mut game = Game::load(120)?;
+    game.ready()?;
+    for (strength, name) in [(0.18, "walk_01"), (0.5, "run_01")] {
+        game.tick([InputEvent::Axes {
+            movement: [0., strength],
+            lift: 0.,
+        }])?;
+        // Ignore acceleration and the initial crossfade. Compare distances
+        // between actual loop wraps with the asset's authored root track.
+        for _ in 0..65 {
+            game.tick([])?;
+        }
+        let (bank, _) = game.sim.locomotion_sets.values().next().unwrap();
+        let clip = bank.sample_range_by_prefix(name).unwrap();
+        let distance = bank
+            .remaining_authored_travel(
+                clip.start,
+                clip.len() as f32 / bank.fps,
+                glam::Quat::IDENTITY,
+            )
+            .length() as f64;
+        let mut last = None;
+        let mut wraps = Vec::new();
+        for _ in 0..330 {
+            let frame = game.tick([])?;
+            assert_eq!(frame["animation"]["base_clip"], name, "{frame}");
+            assert_eq!(frame["grounded"], true);
+            let sample = frame["sample"].as_u64().unwrap();
+            if last.is_some_and(|n| n > sample) {
+                wraps.push(game.feet());
+                if wraps.len() == 3 {
+                    break;
+                }
+            }
+            last = Some(sample);
+        }
+        assert_eq!(wraps.len(), 3, "{name} failed to loop");
+        for pair in wraps.windows(2) {
+            let moved = pair[0].distance(pair[1]);
+            // The display can observe the contact one physics tick later.
+            assert!(
+                (moved - distance).abs() < 0.08,
+                "{name} moved {moved} m for {distance} m of stride"
+            );
+        }
+    }
     Ok(())
 }
 

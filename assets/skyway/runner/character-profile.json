@@ -1,0 +1,15 @@
+{
+  "actions": {
+    "jump": {
+      "flight": {
+        "takeoff": 0,
+        "landing": 22
+      }
+    }
+  },
+  "clips": {
+    "idle_01": "idle",
+    "walk_01": "steady",
+    "run_01": "steady"
+  }
+}

@@ -32,6 +32,56 @@ impl AgentBehavior for Controller {
     }
 }
 
+/// Measure the same model-space joints the skinned meshes consume. A changing
+/// cursor alone cannot distinguish a successful run from a looping idle clip.
+pub(super) struct RunnerRig {
+    bank: Arc<MotionBank>,
+    joints: [(usize, Vec3); 4],
+}
+
+impl RunnerRig {
+    fn bind(bank: Arc<MotionBank>, rig: &SkeletonAsset) -> Result<Self> {
+        let joint = |name: &str| -> Result<_> {
+            let id = rig
+                .joint_names
+                .iter()
+                .position(|n| n == name)
+                .with_context(|| format!("runner is missing joint {name}"))?;
+            let bind = rig.inverse_bind_matrices[id].inverse().w_axis.truncate();
+            ensure!(bind.is_finite(), "runner has invalid bind pose for {name}");
+            Ok((id, bind))
+        };
+        Ok(Self {
+            bank,
+            joints: [
+                joint("foot_l")?,
+                joint("foot_r")?,
+                joint("hand_l")?,
+                joint("hand_r")?,
+            ],
+        })
+    }
+
+    pub(super) fn inspect(&self, uaf: &UafInstance) -> serde_json::Value {
+        let clip = self
+            .bank
+            .clips()
+            .iter()
+            .find(|(range, _)| range.contains(&uaf.current_sample))
+            .map(|(_, name)| name);
+        let [left, right, lh, rh] = self
+            .joints
+            .map(|(id, bind)| uaf.palette.get(id).map(|skin| skin.transform_point3(bind)));
+        serde_json::json!({
+            "state": uaf.graph.state,
+            "base_clip": clip,
+            "feet_dz_m": left.zip(right).map(|(l, r)| l.z - r.z),
+            "ankles_y_m": left.zip(right).map(|(l, r)| [l.y, r.y]),
+            "hands_dz_m": lh.zip(rh).map(|(l, r)| l.z - r.z),
+        })
+    }
+}
+
 pub fn spawn(builder: &mut SceneBuilder<'_>, root: &Path) -> Result<EntityId> {
     let assets = builder.assets();
     let model = load_gltf_scene(
@@ -41,15 +91,31 @@ pub fn spawn(builder: &mut SceneBuilder<'_>, root: &Path) -> Result<EntityId> {
         ShadingModel::PBR,
     )?;
     let rig = *model.skeletons.first().context("runner has no skeleton")?;
-    let bank = Arc::new(MotionBank::load_from_dir(
-        &root.join("afterlight/dispatch"),
-    )?);
-    let bones = bank.bone_names.len();
+    let motion = root.join("skyway/runner");
     ensure!(
-        assets.get(rig).is_some_and(|s| s.joint_names.len() == bones
-            && bank.bone_names.iter().all(|n| s.joint_names.contains(n))),
+        motion.join("traversal/jump.bin").try_exists()?,
+        "runner needs the jump track"
+    );
+    let bank = Arc::new(MotionBank::load_from_dir(&motion)?);
+    for family in ["idle", "walk", "run"] {
+        ensure!(
+            bank.sample_range_by_prefix(family).is_some(),
+            "runner needs a {family} clip"
+        );
+    }
+    let bones = bank.bone_names.len();
+    let skeleton = assets.get(rig).context("missing runner skeleton")?;
+    ensure!(
+        skeleton.joint_names.len() == bones
+            && bank
+                .bone_names
+                .iter()
+                .all(|n| skeleton.joint_names.contains(n)),
         "runner skeleton does not match motion bank"
     );
+    builder
+        .world()
+        .insert_resource(RunnerRig::bind(Arc::clone(&bank), &skeleton)?);
     builder.set_locomotion_for_skeleton(rig, bank, TraitStack::default());
 
     let feet = course::center(0);
@@ -92,11 +158,14 @@ pub fn spawn(builder: &mut SceneBuilder<'_>, root: &Path) -> Result<EntityId> {
     mover.set_speeds(7.5, 7.5);
     mover.jump_speed = 6.4;
     mover.set_gravity(-18.);
+    let mut uaf = UafInstance::new(entity, bones, 0., false);
+    // Scale the baked stride to the mover, including partial analogue stick input.
+    uaf.wanted_play_rate = Some((0.45, 1.65));
     builder.add_agent(NpcAgent {
         entity,
         mover,
         mesh_root_rot: Quat::IDENTITY,
-        uaf: UafInstance::new(entity, bones, 0., false),
+        uaf,
         warp_targets: vec![],
         behavior: Box::new(Controller),
     });
