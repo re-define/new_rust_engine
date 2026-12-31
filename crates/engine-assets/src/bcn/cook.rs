@@ -2,8 +2,8 @@
 
 use super::{
     CompressedFormat, CompressedTexture, SVT_TILE_BORDER, SVT_TILE_INNER, SVT_TILE_STRIDE,
-    SvtMipDesc, SvtTiledData, TextureUsage, VTEX_MAGIC, VTEX_VERSION, archive,
-    compress_rgba8_to_bc5, compress_rgba8_to_bc7, coverage, mip,
+    SvtMipDesc, SvtTiledData, TextureUsage, VTEX_MAGIC, VTEX_VERSION, archive, coverage,
+    encode::encode_into, mip,
 };
 use crate::types::TextureAsset;
 use sha2::{Digest, Sha256};
@@ -124,25 +124,20 @@ impl TextureLayout {
 
 fn encode_direct_mips(
     tex: &TextureAsset,
-    rgba_mips: Vec<(u32, u32, Vec<u8>)>,
+    rgba_mips: &[mip::RgbaMip<'_>],
     format: CompressedFormat,
     gen_mips: bool,
     response: [u16; 16],
 ) -> CompressedTexture {
-    let mut data = Vec::new();
     let mips = archive::direct_mips(tex.width, tex.height, format, gen_mips);
     debug_assert_eq!(mips.len(), rgba_mips.len());
+    let last = mips.last().expect("direct images include the base level");
+    // Each transfer starts on a 16-byte boundary. Leave the gaps zeroed.
+    let mut data = vec![0; (last.byte_offset + last.byte_len) as usize];
     for (m, (mw, mh, rgba)) in mips.iter().zip(rgba_mips) {
-        data.resize(m.byte_offset as usize, 0);
-        let encoded = match format {
-            CompressedFormat::Rgba8Unorm => rgba,
-            CompressedFormat::Bc7Srgb | CompressedFormat::Bc7Unorm => {
-                compress_rgba8_to_bc7(&rgba, mw, mh)
-            }
-            CompressedFormat::Bc5Unorm => compress_rgba8_to_bc5(&rgba, mw, mh),
-        };
-        debug_assert_eq!(encoded.len() as u64, m.byte_len);
-        data.extend_from_slice(&encoded);
+        let start = m.byte_offset as usize;
+        let dst = &mut data[start..start + m.byte_len as usize];
+        encode_into(rgba, *mw, *mh, format, dst);
     }
     CompressedTexture {
         response,
@@ -212,8 +207,9 @@ fn load_texture(
             tiled_svt: Some(encode_tiles(svt_mips, &rgba_mips, format, audit)),
         }
     } else {
-        encode_direct_mips(tex, rgba_mips, format, gen_mips, response)
+        encode_direct_mips(tex, &rgba_mips, format, gen_mips, response)
     };
+    drop(rgba_mips);
 
     if let TextureUsage::Cutout(threshold) = usage {
         coverage::calibrate(&mut compressed, &tex.rgba8, threshold);
@@ -249,7 +245,7 @@ fn load_texture(
 
 fn encode_tiles(
     svt_mips: &[SvtMipDesc],
-    rgba_mips: &[(u32, u32, Vec<u8>)],
+    rgba_mips: &[mip::RgbaMip<'_>],
     format: CompressedFormat,
     audit: bool,
 ) -> SvtTiledData {
@@ -277,23 +273,17 @@ fn encode_tiles(
             .min(total_tiles.max(1))
     };
     let encode_range = |start_tile: usize, out_chunk: &mut [u8]| {
-        let count = out_chunk.len() / tile_byte_size;
-        let mut scratch = vec![0u8; (SVT_TILE_STRIDE as usize) * (SVT_TILE_STRIDE as usize) * 4];
-        for local_i in 0..count {
+        let mut scratch = format
+            .is_bc()
+            .then(|| vec![0u8; CompressedFormat::Rgba8Unorm.svt_tile_bytes()]);
+        for (local_i, dst) in out_chunk.chunks_exact_mut(tile_byte_size).enumerate() {
             let (mip_idx, tx, ty) = tile_jobs[start_tile + local_i];
             let (mw, mh, ref mip_buf) = rgba_mips[mip_idx];
-            extract_bordered_mip_tile(mip_buf, mw, mh, tx, ty, &mut scratch);
-            let dst = &mut out_chunk[local_i * tile_byte_size..(local_i + 1) * tile_byte_size];
-            match format {
-                CompressedFormat::Rgba8Unorm => dst.copy_from_slice(&scratch),
-                CompressedFormat::Bc7Srgb | CompressedFormat::Bc7Unorm => {
-                    let enc = compress_rgba8_to_bc7(&scratch, SVT_TILE_STRIDE, SVT_TILE_STRIDE);
-                    dst.copy_from_slice(&enc);
-                }
-                CompressedFormat::Bc5Unorm => {
-                    let enc = compress_rgba8_to_bc5(&scratch, SVT_TILE_STRIDE, SVT_TILE_STRIDE);
-                    dst.copy_from_slice(&enc);
-                }
+            if let Some(rgba) = scratch.as_deref_mut() {
+                extract_bordered_mip_tile(mip_buf, mw, mh, tx, ty, rgba);
+                encode_into(rgba, SVT_TILE_STRIDE, SVT_TILE_STRIDE, format, dst);
+            } else {
+                extract_bordered_mip_tile(mip_buf, mw, mh, tx, ty, dst);
             }
         }
     };

@@ -79,22 +79,33 @@ impl TileBlock {
     }
 
     pub fn decode(self, bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let mut tile = Vec::new();
+        self.verify_and_expand(bytes, &mut tile)?;
+        if self.stored == self.expanded {
+            return Ok(bytes.to_vec());
+        }
+        Ok(tile)
+    }
+
+    /// Raw tiles only need a CRC check. Offline audits can discard expanded
+    /// bytes immediately and reuse this scratch for all compressed tiles.
+    fn verify_and_expand(self, bytes: &[u8], scratch: &mut Vec<u8>) -> anyhow::Result<()> {
         anyhow::ensure!(
             bytes.len() == self.stored_bytes() && crate::crc32(bytes) == self.crc,
             "VTEX tile CRC32 or size mismatch at {}",
             self.offset
         );
         if self.stored == self.expanded {
-            return Ok(bytes.to_vec());
+            return Ok(());
         }
-        let mut tile = vec![0; self.expanded_bytes()];
-        let n = lz4_flex::block::decompress_into(bytes, &mut tile)?;
+        scratch.resize(self.expanded_bytes(), 0);
+        let n = lz4_flex::block::decompress_into(bytes, scratch)?;
         anyhow::ensure!(
-            n == tile.len(),
+            n == scratch.len(),
             "VTEX decoded length mismatch at {}",
             self.offset
         );
-        Ok(tile)
+        Ok(())
     }
 }
 
@@ -237,10 +248,11 @@ pub(super) fn open(
         f.read_exact(&mut bytes).ok()?;
         let payload = root.decode(&bytes).ok()?;
         if audit {
+            let mut scratch = Vec::new();
             for block in &blocks {
                 bytes.resize(block.stored_bytes(), 0);
                 f.read_exact(&mut bytes).ok()?;
-                block.decode(&bytes).ok()?;
+                block.verify_and_expand(&bytes, &mut scratch).ok()?;
             }
         }
         tex.tiled_svt = Some(SvtTiledData {

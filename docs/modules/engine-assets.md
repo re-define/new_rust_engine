@@ -67,6 +67,8 @@
 #### `.vtex` v5 虚拟纹理与 BC5/BC7 格式
 
 - **`TextureBake` 缓存契约**　`TextureBake::new(Arc<TextureAsset>, usage, allow_bc)` 固定像素版本与编码布局，`key()` 与交互路径的 128 位归档键一致，`bake(dir)` 校验全部块并报告命中或重烘焙。编码前均校验 RGBA8 数据长度。
+- **烘焙期间的像素所有权**　[缩略图生成器](../../crates/engine-assets/src/bcn/mip.rs)借用完整的 RGBA8 基层，只为缩小后的各级分配像素。独立调用 `generate_rgba8_mip_chain` 仍返回可独立修改的数组，并将短输入缺少的字节补为 255。资产加载与离线烘焙会在进入该步骤前拒绝短输入。
+- **临时缓冲**　[纹理烘焙](../../crates/engine-assets/src/bcn/cook.rs)按预定偏移直接写入完整 mip 链或瓦片。BC5 和 BC7 每个编码任务只保留一个环绕边框缓冲，RGBA8 直接填充目标。所有缩略级源像素在覆盖率校准与存盘前释放。[归档审计](../../crates/engine-assets/src/bcn/archive.rs)对原始块核对长度和 CRC，对压缩块还要核对 LZ4 实际展开长度。每份归档共用一份细节瓦片解压缓冲，审计结束即释放。
 - **SVT 瓦片与归档布局**　任一维 `> 128` 且非 `LutPalette` 的贴图自动切分为 SVT 金字塔（上限 `16,384 × 16,384`）：逻辑内尺寸 `SVT_TILE_INNER = 128`，四边各加 `SVT_TILE_BORDER = 4` 环绕边框，物理步长 `SVT_TILE_STRIDE = 136`（BC5/BC7 为 `34 × 34` 块 = **18,496 B/瓦片**；RGBA8 为 **73,984 B/瓦片**）。76 B `Header` 布局见[数据结构与 ABI](../data-structures-and-abi.md)；最粗 Mip 的 Root Tile 物理置顶在 `Record[0]`，启动一次顺序读即可注册占位，细节瓦片以 16 B `TileBlock` 描述符按需异步读取。
 
 ### 公共接口契约
@@ -163,6 +165,8 @@ crates/engine-assets/src/
 在仓库根目录运行 `cargo test --locked -p engine-assets`。
 
 [分页测试](../../crates/engine-assets/src/dag_paging/tests.rs)用真实写入器给错配的根组、BVH、页号和修订记录重算 CRC。校验和正确时仍应拒绝越界或错配的归档，恢复原数据后可重新打开。多页蒙皮网格还会逐页比对原始字节，并验证按依赖安装与逆序驱逐的割集。
+
+[纹理归档测试](../../crates/engine-assets/src/bcn/archive/tests.rs)逐级检查直接纹理的字节与对齐填充，逐瓦片对照内存和文件结果。复用解压缓冲时，第二块即使 CRC 正确，只要展开长度短一个字节，审计也必须失败。
 
 ### 关联文档
 

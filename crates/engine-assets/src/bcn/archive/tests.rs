@@ -21,6 +21,38 @@ fn pattern(width: u32, height: u32) -> TextureAsset {
 }
 
 #[test]
+fn audit_rejects_short_lz4_output_after_a_full_tile_with_matching_crcs() -> anyhow::Result<()> {
+    let size = CompressedFormat::Bc5Unorm.svt_tile_bytes();
+    let mut scratch = Vec::new();
+    for length in [size, size - 1, size] {
+        let src = vec![length as u8; length];
+        let stored = lz4_flex::block::compress(&src);
+        let block = TileBlock {
+            offset: 901,
+            stored: stored.len() as u32,
+            crc: crate::crc32(&stored),
+            expanded: size as u32,
+        };
+        let result = block.verify_and_expand(&stored, &mut scratch);
+        if length == size {
+            result?;
+            assert_eq!(scratch, src);
+        } else {
+            // A previous tile filled the entire destination. Its final byte
+            // cannot complete a truncated second tile.
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("decoded length mismatch")
+            );
+            assert!(block.decode(&stored).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn warm_and_fresh_cooks_keep_only_the_root_and_read_every_tile_exactly() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let tex = pattern(513, 171);
@@ -144,6 +176,7 @@ fn direct_images_preserve_aligned_mips_and_luts_and_cache_failures_are_explicit(
     let dir = tempfile::tempdir()?;
     for (w, h, usage, bc) in [
         (31, 17, TextureUsage::Color, true),
+        (19, 9, TextureUsage::NormalMap, true),
         (87, 67, TextureUsage::LinearData, false),
         (257, 2, TextureUsage::LutPalette, true),
     ] {
@@ -156,9 +189,29 @@ fn direct_images_preserve_aligned_mips_and_luts_and_cache_failures_are_explicit(
         assert_eq!(disk.data, expected.data);
         assert_eq!(disk.mips.len(), expected.mips.len());
         assert!(disk.mips.iter().all(|m| m.byte_offset.is_multiple_of(16)));
-        for m in &disk.mips {
+        let source = crate::generate_rgba8_mip_chain(
+            &tex.rgba8,
+            w,
+            h,
+            tex.srgb && usage.is_color(),
+            usage == TextureUsage::NormalMap,
+            disk.mips.len() > 1,
+        );
+        assert_eq!(source.len(), disk.mips.len());
+        let mut end = 0;
+        for (m, (width, height, rgba)) in disk.mips.iter().zip(source) {
             assert!(m.byte_offset + m.byte_len <= disk.data.len() as u64);
+            let start = m.byte_offset as usize;
+            assert!(disk.data[end..start].iter().all(|&b| b == 0));
+            end = start + m.byte_len as usize;
+            let expected = match disk.format {
+                CompressedFormat::Rgba8Unorm => rgba,
+                CompressedFormat::Bc5Unorm => crate::compress_rgba8_to_bc5(&rgba, width, height),
+                _ => crate::compress_rgba8_to_bc7(&rgba, width, height),
+            };
+            assert_eq!(&disk.data[start..end], expected);
         }
+        assert_eq!(end, disk.data.len());
     }
     let file = dir.path().join("file");
     fs::write(&file, b"do not overwrite")?;

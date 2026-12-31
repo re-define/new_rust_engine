@@ -1,5 +1,7 @@
 //! Khronos spec-compliant BC5 (RGTC2) and BC7 Mode-6 block encoders.
 
+use super::CompressedFormat;
+
 // =============================================================================
 // Khronos Spec-Compliant BC5 (RGTC2) Normal Map Block Compressor (16 B / 4×4)
 // =============================================================================
@@ -337,15 +339,24 @@ pub fn encode_bc7_mode6_block(block: &[[u8; 4]; 16]) -> [u8; 16] {
     bc7_pack_mode6(c0, p0, c1, p1, idx)
 }
 
-fn compress_rgba8_blocks(
+/// Write into the final mip or tile range. All BC variants occupy 16 bytes
+/// per 4x4 block, including partial blocks at the right and bottom edges.
+pub(super) fn encode_into(
     rgba: &[u8],
     width: u32,
     height: u32,
-    encode: fn(&[[u8; 4]; 16]) -> [u8; 16],
-) -> Vec<u8> {
+    format: CompressedFormat,
+    out: &mut [u8],
+) {
+    let encode = match format {
+        CompressedFormat::Rgba8Unorm => return out.copy_from_slice(rgba),
+        CompressedFormat::Bc5Unorm => encode_bc5_block,
+        CompressedFormat::Bc7Srgb | CompressedFormat::Bc7Unorm => encode_bc7_mode6_block,
+    };
     let bx_cnt = width.div_ceil(4);
     let by_cnt = height.div_ceil(4);
-    let mut out = Vec::with_capacity((bx_cnt * by_cnt * 16) as usize);
+    let (blocks, tail) = out.as_chunks_mut::<16>();
+    debug_assert!(tail.is_empty() && blocks.len() == bx_cnt as usize * by_cnt as usize);
     for by in 0..by_cnt {
         for bx in 0..bx_cnt {
             let mut block = [[0u8; 4]; 16];
@@ -353,21 +364,31 @@ fn compress_rgba8_blocks(
                 let sy = (by * 4 + py).min(height - 1);
                 for px in 0..4u32 {
                     let sx = (bx * 4 + px).min(width - 1);
-                    let off = ((sy * width + sx) * 4) as usize;
+                    let off = (sy as usize * width as usize + sx as usize) * 4;
                     block[(py * 4 + px) as usize] =
                         [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
                 }
             }
-            out.extend_from_slice(&encode(&block));
+            blocks[by as usize * bx_cnt as usize + bx as usize] = encode(&block);
         }
     }
+}
+
+fn compress_rgba8_blocks(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: CompressedFormat,
+) -> Vec<u8> {
+    let mut out = vec![0; width.div_ceil(4) as usize * height.div_ceil(4) as usize * 16];
+    encode_into(rgba, width, height, format, &mut out);
     out
 }
 
 pub fn compress_rgba8_to_bc5(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
-    compress_rgba8_blocks(rgba, width, height, encode_bc5_block)
+    compress_rgba8_blocks(rgba, width, height, CompressedFormat::Bc5Unorm)
 }
 
 pub fn compress_rgba8_to_bc7(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
-    compress_rgba8_blocks(rgba, width, height, encode_bc7_mode6_block)
+    compress_rgba8_blocks(rgba, width, height, CompressedFormat::Bc7Unorm)
 }

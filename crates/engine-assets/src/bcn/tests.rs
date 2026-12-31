@@ -139,6 +139,20 @@ fn bc5_normal_roundtrip_accurate() {
 }
 
 #[test]
+fn texture_cook_borrows_input_while_public_mips_are_owned_and_pad_short_sources() {
+    let pixels = [10, 20, 30, 40, 50, 60, 70, 80];
+    let (chain, _) = mip::build(&pixels, 2, 1, false, TextureUsage::LinearData, true);
+    assert!(std::ptr::eq(chain[0].2.as_ref(), pixels.as_slice()));
+    let mut owned = generate_rgba8_mip_chain(&pixels, 2, 1, false, false, true);
+    assert_eq!(owned[1].2, chain[1].2.as_ref());
+    owned[0].2.fill(0);
+    assert_eq!(chain[0].2.as_ref(), pixels);
+    let padded = generate_rgba8_mip_chain(&pixels[..6], 2, 1, false, false, true);
+    assert_eq!(padded[0].2, [10, 20, 30, 40, 50, 60, 255, 255]);
+    assert_eq!(padded[1].2, [30, 40, 143, 148]);
+}
+
+#[test]
 fn linear_mip_chain_covers_odd_extents_and_preserves_energy() {
     for (w, h) in [(3, 1), (1, 3), (3, 3), (5, 3), (4, 1), (7, 5)] {
         for bright in 0..w * h {

@@ -2,6 +2,7 @@
 use super::{TextureUsage, linear_to_srgb_u8, srgb_u8_to_linear_lut};
 use crate::{MaterialAsset, material_graph::Input};
 use glam::{Vec3, Vec4};
+use std::borrow::Cow;
 
 /// If W = 2w + 1, output column i covers [2i+i/w, 2i+2+(i+1)/w).
 /// The three overlaps in units of 1/w are w-i, w and i+1.
@@ -21,7 +22,7 @@ fn axis_weights(src: u32, i: u32) -> [f32; 3] {
     }
 }
 
-type Chain = Vec<(u32, u32, Vec<u8>)>;
+pub(super) type RgbaMip<'a> = (u32, u32, Cow<'a, [u8]>);
 
 struct Filter {
     srgb: Option<&'static [f32; 256]>,
@@ -130,6 +131,9 @@ pub fn generate_rgba8_mip_chain(
         gen_mips,
     )
     .0
+    .into_iter()
+    .map(|(w, h, bytes)| (w, h, bytes.into_owned()))
+    .collect()
 }
 
 pub(super) fn build(
@@ -139,12 +143,19 @@ pub(super) fn build(
     is_srgb: bool,
     usage: TextureUsage,
     gen_mips: bool,
-) -> (Chain, [u16; 16]) {
+) -> (Vec<RgbaMip<'_>>, [u16; 16]) {
     let is_normal_map = usage == TextureUsage::NormalMap;
     let (w, h) = (width.max(1), height.max(1));
     let size = w as usize * h as usize * 4;
-    let mut base = rgba[..rgba.len().min(size)].to_vec();
-    base.resize(size, 255);
+    // The cooker owns an immutable source for the whole operation. Only
+    // the public mip helper permits a short input and needs a padded copy.
+    let base = if let Some(bytes) = rgba.get(..size) {
+        Cow::Borrowed(bytes)
+    } else {
+        let mut padded = rgba.to_vec();
+        padded.resize(size, 255);
+        Cow::Owned(padded)
+    };
     let mut response = [0; 16];
     let mut chain = vec![(w, h, base)];
     if gen_mips {
@@ -157,7 +168,7 @@ pub(super) fn build(
             if *w == 1 && *h == 1 {
                 break;
             }
-            let next = filter.downsample(src, *w, *h);
+            let (nw, nh, next) = filter.downsample(src, *w, *h);
             if is_normal_map && chain.len() < response.len() {
                 // The mip describes directions. The removed dispersion is
                 // carried separately as a contribution to roughness squared.
@@ -166,7 +177,7 @@ pub(super) fn build(
                 let variance = ((1. - r) / r.max(1e-6)).clamp(0., 1.);
                 response[chain.len()] = (variance * 65535.).round() as u16;
             }
-            chain.push(next);
+            chain.push((nw, nh, Cow::Owned(next)));
         }
     }
     (chain, response)
