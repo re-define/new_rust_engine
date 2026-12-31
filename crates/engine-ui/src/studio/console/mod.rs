@@ -65,7 +65,9 @@ impl Console {
             return false;
         }
         self.last_console_reply = Some(seq);
-        self.write(OUTPUT, message.to_owned());
+        for line in message.lines().take(LOG_LINES) {
+            self.write(OUTPUT, line.to_owned());
+        }
         true
     }
 
@@ -304,5 +306,10 @@ mod tests {
         assert!(console.console_reply(Some((1, "Gamepad connected"))));
         assert_eq!(console.output.len(), 1);
         assert_eq!(console.output[0].1, "Gamepad connected");
+        assert!(console.console_reply(Some((2, "graph\nnotify"))));
+        assert!(!console.console_reply(Some((2, "graph\nnotify"))));
+        assert_eq!(console.output.len(), 3);
+        assert_eq!(console.output[1].1, "graph");
+        assert_eq!(console.output[2].1, "notify");
     }
 }

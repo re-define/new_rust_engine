@@ -325,6 +325,17 @@ impl PoseJob<'_> {
 }
 
 impl UafInstance {
+    /// Independent of local FK work, including when a shared palette was displayed.
+    pub fn displayed_joint_count(&self) -> usize {
+        if self.palette.is_empty() {
+            return 0;
+        }
+        self.cadence
+            .plan
+            .as_ref()
+            .map_or(self.palette.len(), |plan| plan.joints.len())
+    }
+
     /// Age of the pose interpolated for display relative to the actor clock.
     /// This excludes time spent asleep, simulation interpolation and GPU delay.
     pub fn display_age_s(&self) -> f32 {

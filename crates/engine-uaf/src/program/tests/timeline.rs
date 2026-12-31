@@ -150,6 +150,8 @@ fn update_delivers_wrapping_windows_and_closes_them_on_rebind() {
     bank.set_evaluation_graph(json.to_string().as_bytes())
         .unwrap();
     let mut a = actor(&bank, 0);
+    assert_eq!(a.graph_generation(), None);
+    let generation = bank.graph.evaluation().generation();
     let mut ctx = context(&bank);
     let stack = TraitStack::default();
     let events = |a: &UafInstance| {
@@ -169,6 +171,11 @@ fn update_delivers_wrapping_windows_and_closes_them_on_rebind() {
     ctx.dt = 2. * range.len() as f32 / bank.fps;
     stack.update(&ctx, &mut a);
     assert_eq!(a.notifies().len(), 8);
+    let (node, start, clock) = bank.graph.evaluation().active_sequences(&a).next().unwrap();
+    assert_eq!(
+        (node, start, clock.loops_this_update),
+        ("loop", range.start, 2)
+    );
     assert!(
         a.notifies()
             .windows(2)
@@ -182,7 +189,20 @@ fn update_delivers_wrapping_windows_and_closes_them_on_rebind() {
     assert!(a.notifies().is_empty());
     bank.set_evaluation_graph(br#"{"root":"pose","nodes":[{"id":"pose","op":"reference"}]}"#)
         .unwrap();
+    assert_eq!(a.graph_generation(), Some(generation));
+    assert!(
+        bank.graph
+            .evaluation()
+            .active_sequences(&a)
+            .next()
+            .is_none()
+    );
+    assert_ne!(bank.graph.evaluation().generation(), generation);
     stack.tick(&context(&bank), &mut a);
+    assert_eq!(
+        a.graph_generation(),
+        Some(bank.graph.evaluation().generation())
+    );
     assert_eq!(events(&a), vec![("contact".into(), NotifyKind::End)]);
     assert_eq!(a.dropped_notifies(), 0);
 }

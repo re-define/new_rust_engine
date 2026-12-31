@@ -230,6 +230,8 @@
 [动作库与搜索](../../crates/engine-uaf/src/motion_bank.rs)、[图编译与 VM](../../crates/engine-uaf/src/program.rs)、[特质](../../crates/engine-uaf/src/traits.rs)和[扭曲](../../crates/engine-uaf/src/warping.rs)分别负责候选选择、执行顺序、混合与对齐。上面的 JSON 示例按小节标题由单测装载，修改示例或标题时同步验证正例和非法变体。
 ## 验证与排障
 
+在 Studio 用 [`anim.inspect`](engine-runtime.md) 对比角色的更新、求值和模块发布进度。
+
 在仓库根目录运行 `cargo test --locked -p engine-uaf`。
 
 修改历史采样时，用[环形历史测试](../../crates/engine-uaf/src/history/tests.rs)检查跨帧物理修订、脚速和插值，再用[固定步动画图](../../crates/engine-uaf/src/program/tests/simulation.rs)观察曲线随采样更新和槽位复用。

@@ -200,6 +200,29 @@ impl EvaluationGraph {
         }
     }
 
+    /// Identity of this compiled graph layout. Recompilation issues a new generation.
+    pub fn generation(&self) -> u64 {
+        self.id
+    }
+
+    /// Active sequence node, first bank sample and live clock. A different
+    /// graph generation cannot decode the actor's clocks.
+    pub fn active_sequences<'a>(
+        &'a self,
+        actor: &'a UafInstance,
+    ) -> impl Iterator<Item = (&'a str, usize, SequenceState)> {
+        let sequences = if actor.program.graph_id == self.id {
+            self.sequences.as_slice()
+        } else {
+            &[]
+        };
+        sequences
+            .iter()
+            .zip(&actor.program.clocks.states)
+            .filter(|(_, clock)| clock.active)
+            .map(move |(seq, &clock)| (self.nodes[seq.node].name.as_ref(), seq.start, clock))
+    }
+
     pub fn active_nodes<'a>(&'a self, mask: &'a NodeSet) -> impl Iterator<Item = &'a str> {
         self.nodes
             .iter()
@@ -277,6 +300,11 @@ pub(crate) struct ProgramState {
 }
 
 impl UafInstance {
+    /// The graph that produced the instance's update mask, if it has been bound.
+    pub fn graph_generation(&self) -> Option<u64> {
+        (self.program.graph_id != 0).then_some(self.program.graph_id)
+    }
+
     /// Checkpoint compatibility includes the entity generation and compiled
     /// graph generation. The next graph's inputs can already be staged
     /// before Update binds its nodes, so compare both generations.

@@ -16,9 +16,10 @@ pub(super) enum Action {
 }
 
 const HUD_USAGE: &str = "Use hud on|off or hud stats|ecs|stream|crosshair on|off";
-pub(super) const HELP: [&str; 5] = [
+pub(super) const HELP: [&str; 6] = [
     "ui <panel>  ·  ui list  ·  ui hide  ·  hud on|off  ·  hud stats|ecs|stream|crosshair on|off",
     "stats  ·  ecs.stats  ·  stream.stats  ·  tour  ·  pause  ·  step  ·  rumble  ·  view <name>  ·  reload",
+    "anim.inspect [player|selected|<index>:<generation>]  ·  Inspect one animation instance",
     "audio list  ·  audio status  ·  audio play|pause|resume|stop <clip>  ·  audio stop-all",
     "audio at <game_s> <clip>  ·  audio seek <clip> <s>  ·  audio volume <clip> <dB>  ·  audio master <dB>",
     "Up / Down  History     Ctrl+U  Erase line     clear  Clear output     Esc  Return to viewport",
@@ -74,11 +75,36 @@ pub(super) fn parse(
         ["pause"] => UiCommand::new(cmd::TogglePause),
         ["step"] => UiCommand::new(cmd::Step),
         ["tour"] => UiCommand::new(cmd::ToggleTour),
+        ["anim.inspect", args @ ..] => UiCommand::new(animation_target(args)?),
         ["audio", args @ ..] => UiCommand::new(audio_command(args)?),
         ["rumble"] => UiCommand::new(cmd::TestRumble),
         _ => return Err("Unknown command or arguments. Type help for the command list."),
     };
     Ok(Send(command))
+}
+
+fn animation_target(args: &[&str]) -> Result<cmd::InspectAnimation, &'static str> {
+    use cmd::InspectAnimation::*;
+    const USAGE: &str = "Use anim.inspect [player|selected|<index>:<generation>]";
+    let number = |s: &str| {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(USAGE);
+        }
+        s.parse::<u32>().map_err(|_| USAGE)
+    };
+    match args {
+        [] | ["player"] => Ok(Player),
+        ["selected"] => Ok(Selected),
+        [id] => {
+            // Accept the chunk inspector's #12:g3 as well as 12:3.
+            let (index, generation) = id.split_once(':').ok_or(USAGE)?;
+            Ok(Entity {
+                index: number(index.strip_prefix('#').unwrap_or(index))?,
+                generation: number(generation.strip_prefix('g').unwrap_or(generation))?,
+            })
+        }
+        _ => Err(USAGE),
+    }
 }
 
 fn audio_command(args: &[&str]) -> Result<cmd::Audio, &'static str> {
@@ -209,6 +235,52 @@ mod tests {
         assert!(matches!(request("ui hide"), Ok(Action::Panel(None))));
         assert!(request("ui unregistered").is_err());
         assert!(request("ui assets more").is_err());
+    }
+
+    #[test]
+    fn animation_inspection_keeps_entity_generations_and_rejects_partial_handles() {
+        use cmd::InspectAnimation::*;
+        for (line, expected) in [
+            ("anim.inspect", Player),
+            ("anim.inspect player", Player),
+            ("Anim.Inspect Selected", Selected),
+            (
+                "anim.inspect #12:g3",
+                Entity {
+                    index: 12,
+                    generation: 3,
+                },
+            ),
+            (
+                "anim.inspect 0:17",
+                Entity {
+                    index: 0,
+                    generation: 17,
+                },
+            ),
+        ] {
+            let Action::Send(command) = parse(line, std::iter::empty()).unwrap() else {
+                panic!("expected inspection request")
+            };
+            assert_eq!(
+                command.downcast::<cmd::InspectAnimation>().unwrap(),
+                expected
+            );
+        }
+        for bad in [
+            "12",
+            "12:",
+            "12:-1",
+            "+12:0",
+            "2:3:4",
+            "1:4294967296",
+            "player extra",
+        ] {
+            assert!(
+                parse(&format!("anim.inspect {bad}"), std::iter::empty()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -159,6 +159,11 @@ impl UiCommandRegistry {
             rt.studio.selected_entity = c.0;
         });
 
+        self.register::<ui_cmd::InspectAnimation>(|rt, request| {
+            let message = rt.inspect_animation(request);
+            rt.studio.reply(message);
+        });
+
         self.register::<ui_cmd::InspectChunk>(|rt, c| {
             rt.studio.inspected_chunk_target = c.0.map(|[x, z]| Some([x, 0, z]));
         });

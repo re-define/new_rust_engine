@@ -1,5 +1,7 @@
 //! Inspector commands and the read-only telemetry published to the UI.
 //! No chunk collection or formatting is needed in a headless frame.
+mod animation;
+
 use super::{EngineRuntime, FrameOutcome};
 use crate::render_thread::RenderThreadMetrics;
 use crate::telemetry::{

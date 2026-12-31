@@ -56,6 +56,10 @@ Studio 从当帧流送统计发布动态休眠与重建计数，入口为 `ecs.s
 - **热重载与热切换**　渲染线程在录制前应用着色器热重载与窗口缩放。常规加载和热切换均经 `build_scene` 构建并校验系统图。运行时已建立后，构建、校验或首帧视图预热失败时可调用 `EngineRuntime::recover_scene_switch` 回收交换链。回收失败会同时保留原始错误和回收原因。运行时创建本身失败时，`SceneSwitchError.surface` 为空。
 - **按需遥测订阅与命令路由**　`StudioState.panel` 默认为 `None`，经 `SetPanel` 切换订阅，离开 `chunks` 时清空目标、选中项与摘要缓存。区块摘要仅在订阅期间按首次读取、每 4 帧或加载/卸载时刷新并经 `Arc` 共享；实体详情与 `SelectedEntityAssets` 共用单次网格/材质查询，单区块最多列 160 个实体。`timeline` 订阅将当帧 `RenderConfig.capture_timeline` 置 `true`（仅订阅或图捕获时组装甘特遥测）；`Arc<SceneProjectSnapshot>` 始终发布以供独立预览检测过期会话。[原生输入](engine-input.md) 由宿主接入，`drain_ui_commands_with` 将未消费命令转交宿主处理。
 
+#### 查看角色动画
+
+[控制台](engine-ui.md)运行 `anim.inspect`。[查询](../../crates/engine-runtime/src/runtime/inspection/animation.rs)从蒙皮子件解析当前姿态实体，校验代次。查看图与片段时钟、最近一次动作选择、更新和求值版本、骨骼求解量、模块发布及本帧通知。列表只显示前四项。图重载后等待重新绑定，休眠角色的旧事件不当作本帧通知。命令不推进时钟或触发求值。
+
 #### 诊断 HUD 与平滑帧间隔
 
 - 场景或插件通过 `SceneBuilder::add_extractor` / `PluginApp::add_extractor` 发布 `HudFrame`。`EngineRuntime::step_frame` 在提取完成后、派发前按 `StudioState.hud.visible` 追加诊断；`SetHud` 仅更新指定项，关闭诊断仍保留自定义图元。

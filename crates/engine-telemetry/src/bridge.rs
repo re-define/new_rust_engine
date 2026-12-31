@@ -189,6 +189,14 @@ pub mod commands {
 
     #[derive(Clone, Copy, Debug)]
     pub struct SelectEntity(pub Option<EntityId>);
+    /// Resolve player and inspector selection in the current live world.
+    /// An explicit request always includes the ECS generation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum InspectAnimation {
+        Player,
+        Selected,
+        Entity { index: u32, generation: u32 },
+    }
     #[derive(Clone, Copy, Debug)]
     pub struct InspectChunk(pub Option<[i32; 2]>);
     #[derive(Clone, Copy, Debug)]

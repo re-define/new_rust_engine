@@ -16,6 +16,7 @@
 | 命令 | 作用 |
 | :--- | :--- |
 | `help`、`clear` | 显示常用指令或清除输出 |
+| `anim.inspect`、`anim.inspect selected`、`anim.inspect 12:3` | [只读查看](engine-runtime.md)玩家、选中对象或指定实体及代次的动画。也接受 `#12:g3` |
 | `ui list`、`ui` | 列出内置与已注册插件面板 |
 | `ui assets` | 场景工程、资产目录、引用管理与独立预览 |
 | `ui chunks` | 世界区块、实体组件与关联资产检视 |
