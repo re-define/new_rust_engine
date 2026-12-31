@@ -328,13 +328,18 @@ impl GeometryStreamingSystem {
 
         let mut stream_pending_io = vec![false; ns];
         let mut stream_priority = vec![0u16; ns];
-        if reuse.is_none() {
-            for ready in preloaded_ray_pages {
-                let s_idx = (ready.resource_page_idx - meta.num_root_pages) as usize;
-                stream_pending_io[s_idx] = true;
-                stream_priority[s_idx] = u16::MAX;
-                self.ready_stream_pages.push(ready);
+        let mut deferred_ray_pages = Vec::new();
+        // These bytes were validated for this generation, even when its numeric
+        // asset id was recycled. Admit the parent-first prefix that fits now.
+        for ready in preloaded_ray_pages {
+            if self.pending_stream_count() >= Self::MAX_PENDING_PAGES as usize {
+                deferred_ray_pages.push(ready.resource_page_idx);
+                continue;
             }
+            let s_idx = (ready.resource_page_idx - meta.num_root_pages) as usize;
+            stream_pending_io[s_idx] = true;
+            stream_priority[s_idx] = u16::MAX;
+            self.ready_stream_pages.push(ready);
         }
         let root_clusters: u32 = meta.page_states[..nr].iter().map(|s| s.cluster_count).sum();
         let bounds_radius = meta
@@ -423,6 +428,7 @@ impl GeometryStreamingSystem {
             page_tier_clusters,
             resident_tier_clusters,
             pinned_ray_pages,
+            deferred_ray_pages,
             khr_root_triangles,
             file_path: meta.file_path,
             in_memory_streaming_blobs: meta.in_memory_streaming_blobs,

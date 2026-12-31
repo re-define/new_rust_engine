@@ -190,6 +190,7 @@ impl GeometryStreamingSystem {
         let shadow_only = !pinned_ray && !speculative && priority < Self::MAIN_PRIORITY;
         let cost = upload_cost(&ready.payload, &ready.fixup);
         if !self.pending_root_uploads.is_empty()
+            || (pinned_ray && self.frame_counter < asset.accept_requests_at)
             || (!pinned_ray && state.installed >= state.budgets.geometry_installs)
             || (pinned_ray && state.pinned_installed >= state.max_pinned_per_frame)
             || (shadow_only

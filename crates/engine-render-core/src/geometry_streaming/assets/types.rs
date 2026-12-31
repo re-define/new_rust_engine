@@ -73,6 +73,9 @@ pub(in crate::geometry_streaming) struct RegisteredDagAsset {
     /// Streaming page indices (`0..num_streaming_pages`) pinned in VRAM to guarantee a 100%
     /// watertight triangle cut beneath every voxel branch for 360-degree MegaGeometry ray tracing.
     pub(in crate::geometry_streaming) pinned_ray_pages: Vec<bool>,
+    /// Logical fallback pages that exceeded the ready queue budget at registration.
+    /// Keep only their indices until installation so failed reads can retry.
+    pub(in crate::geometry_streaming) deferred_ray_pages: Vec<u32>,
     /// Unpacked triangle fallback from `RootPage`s retained ONLY on non-CLAS (KHR) GPUs
     /// so static meshes can release cold CPU geometry on all GPU vendors.
     pub(in crate::geometry_streaming) khr_root_triangles:

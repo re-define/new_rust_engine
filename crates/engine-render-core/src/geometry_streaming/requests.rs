@@ -151,27 +151,31 @@ impl GeometryStreamingSystem {
         let before = self.pending_stream_count() as u32;
         let limit =
             (Self::MAX_PENDING_PAGES / 2).min(before.saturating_add(installs.min(32) as u32));
-        if before >= limit {
-            for asset in self.assets.iter_mut().flatten() {
-                asset.hints.pause();
-            }
-            return Ok(());
-        }
         let mut requested = Vec::new();
-        // Ensure any pinned voxel-to-triangle fallback pages that were not yet resident
-        // (e.g. if staging ring wrapped on startup) are unconditionally requested at high priority.
+        // A full pool pauses speculation. Required pages may still replace
+        // completed, unprotected leaves through the normal install path.
+        let room = Self::MAX_PENDING_PAGES.saturating_sub(before) as usize;
         let mut pinned_missing: Vec<(u32, u32)> = Vec::new();
         for (aid, slot) in self.assets.iter_mut().enumerate() {
             if let Some(a) = slot {
-                if a.has_voxel_bricks && self.frame_counter >= a.accept_requests_at {
-                    for (s_idx, &pinned) in a.pinned_ray_pages.iter().enumerate() {
-                        if pinned
-                            && a.stream_to_phys[s_idx].is_none()
-                            && !a.stream_pending_io[s_idx]
-                        {
-                            pinned_missing.push((aid as u32, a.num_root_pages + s_idx as u32));
+                if pinned_missing.len() < room
+                    && !a.deferred_ray_pages.is_empty()
+                    && self.frame_counter >= a.accept_requests_at
+                {
+                    a.deferred_ray_pages.retain(|&page| {
+                        let index = (page - a.num_root_pages) as usize;
+                        if a.stream_to_phys[index].is_some() {
+                            return false;
                         }
-                    }
+                        if pinned_missing.len() < room && !a.stream_pending_io[index] {
+                            pinned_missing.push((aid as u32, page));
+                        }
+                        true
+                    });
+                }
+                if before >= limit {
+                    a.hints.pause();
+                    continue;
                 }
                 a.hints.collect(
                     aid as u32,
@@ -182,6 +186,9 @@ impl GeometryStreamingSystem {
             }
         }
         for (aid, page) in pinned_missing {
+            if self.pending_stream_count() >= Self::MAX_PENDING_PAGES as usize {
+                break;
+            }
             self.request_streaming_page_with_parents(
                 aid,
                 page,

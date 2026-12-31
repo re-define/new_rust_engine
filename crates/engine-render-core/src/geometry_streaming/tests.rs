@@ -449,7 +449,7 @@ fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
     system.tick_streaming_and_uploads(&requests, &[], &mut staging, frame, frame - 1, budgets)?;
     assert_eq!(system.stats.stream_pages_resident, 1);
     system.unregister_asset(again, frame, &deletion);
-    verify_voxel_fallback_retry(&mut system, again, frame, &deletion)
+    verify_voxel_fallback_retry(&mut system, again, frame, &deletion, &mut staging)
 }
 
 fn verify_voxel_fallback_retry(
@@ -457,6 +457,7 @@ fn verify_voxel_fallback_retry(
     free_id: u32,
     timeline: u64,
     deletion: &DeferredDeletionQueue,
+    staging: &mut StagingRingBuffer,
 ) -> Result<()> {
     use engine_assets::{GpuGeomPageHeader, GpuMeshlet, MESHLET_FLAG_VOXEL_BRICKS};
     let dir = tempfile::tempdir()?;
@@ -464,6 +465,7 @@ fn verify_voxel_fallback_retry(
     let mesh = primitives::uv_sphere(64, 48);
     let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
     let mut packed = pack_dag_into_pages(&mesh, &dag);
+    let ordinary = packed.clone().into_in_memory_metadata();
     // Force one voxel-to-triangle edge independently of the current LOD heuristic.
     // No synthetic geometry reaches a GPU submission.
     let child = packed.num_root_pages;
@@ -501,7 +503,7 @@ fn verify_voxel_fallback_retry(
     assert!(system.pending_root_uploads.is_empty());
     assert_eq!(system.pending_stream_count(), 0);
     std::fs::write(&path, archive)?;
-    let (id, _) = system.queue_asset("voxel", meta)?.unwrap();
+    let (id, _) = system.queue_asset("voxel", meta.clone())?.unwrap();
     assert_eq!(id, free_id);
     assert!(system.has_voxel_bricks());
     assert!(
@@ -510,7 +512,82 @@ fn verify_voxel_fallback_retry(
             .unwrap()
             .is_pinned_ray_page(child)
     );
+    let (victim, _) = system.queue_asset("ordinary", ordinary)?.unwrap();
     system.unregister_asset(id, timeline, deletion);
+    assert!(!system.has_voxel_bricks());
+    // Keep production I/O and install budgets. Only the physical pool is
+    // constrained, to one real slot whose last use is renewed by GPU feedback.
+    system.limit_stream_slots_for_test(vec![0])?;
+    let budgets = PageBudgets::default();
+    let demand = [(
+        feedback_key(victim, child),
+        u32::from(GeometryStreamingSystem::MAIN_PRIORITY),
+    )];
+    let mut now = timeline + 1;
+    system.tick_streaming_and_uploads(&demand, &[], staging, now, now - 1, budgets)?;
+    assert!(system.free_stream_slots.is_empty());
+    assert_eq!(
+        system.resident_stream[0].as_ref().unwrap().runtime_asset_id,
+        victim
+    );
+    let (reused, _) = system.queue_asset("voxel-revisit", meta.clone())?.unwrap();
+    assert_eq!(reused, id);
+    for _ in 0..=MAX_FRAMES_IN_FLIGHT {
+        now += 1;
+        system.tick_streaming_and_uploads(&[], &[1], staging, now, now - 1, budgets)?;
+        assert_eq!(system.stats.pages_evicted_this_frame, 0);
+        assert_eq!(
+            system.resident_stream[0].as_ref().unwrap().runtime_asset_id,
+            victim
+        );
+    }
+    // Ordinary speculation has no room. The required triangle cut can now
+    // evict the completed leaf without another GPU page request.
+    now += 1;
+    let copies = system.tick_streaming_and_uploads(&[], &[], staging, now, now - 1, budgets)?;
+    assert_eq!(
+        system.resident_stream[0].as_ref().unwrap().runtime_asset_id,
+        reused,
+        "a full pool must not suppress the required voxel fallback"
+    );
+    assert_eq!(system.stats.pages_evicted_this_frame, 1);
+    assert_eq!(system.stats.io_pending, 0);
+    assert_disjoint(&copies);
+    system.unregister_asset(reused, now, deletion);
+
+    // Fill the real admission budget using the same baked archive. Cancelling
+    // those registrations frees the queue but leaves the physical pool full.
+    now += 1;
+    system.tick_streaming_and_uploads(&demand, &[], staging, now, now - 1, budgets)?;
+    assert_eq!(
+        system.resident_stream[0].as_ref().unwrap().runtime_asset_id,
+        victim
+    );
+    let mut blockers = Vec::new();
+    let limit = GeometryStreamingSystem::MAX_PENDING_PAGES;
+    for _ in 0..limit {
+        blockers.push(system.queue_asset("pressure", meta.clone())?.unwrap().0);
+    }
+    assert_eq!(system.pending_stream_count(), limit as usize);
+    let (overflow, _) = system
+        .queue_asset("overflow", packed.into_in_memory_metadata())?
+        .unwrap();
+    assert_eq!(system.pending_stream_count(), limit as usize);
+    for blocker in blockers {
+        system.unregister_asset(blocker, now, deletion);
+    }
+    assert_eq!(system.pending_stream_count(), 0);
+    now += 1;
+    system.tick_streaming_and_uploads(&[], &[], staging, now, now - 1, budgets)?;
+    assert_eq!(
+        system.resident_stream[0].as_ref().unwrap().runtime_asset_id,
+        overflow
+    );
+    assert_eq!(system.stats.pages_evicted_this_frame, 1);
+    assert_eq!(system.stats.io_pending, 0);
+    system.unregister_asset(overflow, now, deletion);
+    system.unregister_asset(victim, now, deletion);
+    assert_eq!(system.free_stream_slots, [0]);
     assert!(!system.has_voxel_bricks());
     Ok(())
 }
