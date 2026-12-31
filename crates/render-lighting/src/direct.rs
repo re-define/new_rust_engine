@@ -8,9 +8,10 @@ use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
-    ComputeBuffer, DiffuseExitance, DispatchSize, FilteredShadow, GpuSystemGraph, PixelHistory,
-    RdgBufferId, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard,
-    RenderContext, RenderRequests, RenderSystem, SkySpecular, pack_u16_pair as slots,
+    ComputeBuffer, DiffuseExitance, DispatchSize, FilteredShadow, GpuSystemGraph, IndirectMode,
+    PixelHistory, RdgBufferId, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    RenderBlackboard, RenderContext, RenderRequests, RenderSystem, SkySpecular,
+    pack_u16_pair as slots,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -346,7 +347,13 @@ impl StagePass<'_> {
             self.pipes.lighting_global
         } else if sampled {
             debug_assert!(self.pc.packets != 0 && self.pc.tlas == 0);
-            self.pipes.lighting_mega
+            // On the screen-only GI path the shared kernel overlaps probe
+            // projection better. Both kernels consume the same light packets.
+            if opts.indirect == IndirectMode::Gi12 && scene.world.rays.surface() == 0 {
+                self.pipes.lighting_direct
+            } else {
+                self.pipes.lighting_mega
+            }
         } else if self.pc.tlas != 0 {
             self.pipes.lighting_rt
         } else {

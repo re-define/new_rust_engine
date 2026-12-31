@@ -348,8 +348,15 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
     uint n=min(grid[s.offset],LG_MAX_LIGHTS);
     LocalLighting sum=(LocalLighting)0;
     sum.supported=true;
-#ifdef MEGA_SAMPLED_SHADE
-    if(n>0) {
+#if defined(MEGA_SAMPLED_SHADE)
+    const bool sampled=true;
+#elif defined(USE_RAY_QUERY)
+    const bool sampled=false;
+#else
+    // The shared non-ray kernel accepts either input, uniform across the dispatch.
+    bool sampled=pc.packets!=0;
+#endif
+    if(sampled && n>0) {
         LightPacket packet;
         uint2 packetCell;
         sum.sampled=true;
@@ -357,10 +364,9 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
         if(sum.supported)resolveSelected(cam,s,packet,packetCell,sum);
         accumulateCounter(viewFeedback(cam),FB_MEGA_UNSUPPORTED,uint(!sum.supported));
         accumulateCounter(viewFeedback(cam),FB_MEGA_SUPPORTED,uint(sum.supported));
+    } else if(!sampled) {
+        shadeClustered(cam,vis,s,px,grid,n,sum);
     }
-#else
-    shadeClustered(cam,vis,s,px,grid,n,sum);
-#endif
     if(all(px==min((px/8)*8+4,size-1))) {
         uint* fb=(uint*)viewFeedback(cam);
         InterlockedAdd(fb[FB_LIGHT_TILES],1u);
