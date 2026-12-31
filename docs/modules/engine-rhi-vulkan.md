@@ -88,6 +88,8 @@
 
 ## 修改与扩展
 
+[同步阶段转换](../../crates/engine-rhi-vulkan/src/convert.rs)将光栅化前着色阶段集合映射到 `VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT`。它按设备支持的阶段展开，覆盖网格着色器并避免给缺少 Mesh 扩展的设备指定该扩展位。见 [Vulkan 同步阶段定义](https://docs.vulkan.org/refpages/latest/refpages/source/VkPipelineStageFlagBits2.html)。
+
 新增设备特性先列出协商条件和不支持时的路径，再补齐创建、命令转换、错误上报与销毁。交换链尺寸变化或最小化时要保留旧提交的依赖，避免覆盖仍在使用的内存。
 
 ### 子系统布局

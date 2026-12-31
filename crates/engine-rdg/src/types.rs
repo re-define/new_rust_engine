@@ -84,7 +84,7 @@ impl RdgUsage {
                 if is_async {
                     StageFlags::COMPUTE_SHADER
                 } else {
-                    StageFlags::VERTEX_SHADER
+                    StageFlags::PRE_RASTERIZATION_SHADERS
                         | StageFlags::FRAGMENT_SHADER
                         | StageFlags::COMPUTE_SHADER
                 },
@@ -177,8 +177,7 @@ impl RdgBufferUsage {
     pub(crate) fn rhi_state_for_queue(self, queue: RhiQueueKind) -> (StageFlags, AccessFlags) {
         let is_async = queue == RhiQueueKind::AsyncCompute;
         let is_transfer = queue == RhiQueueKind::Transfer;
-        let gfx_stages =
-            StageFlags::VERTEX_SHADER | StageFlags::MESH_SHADER | StageFlags::FRAGMENT_SHADER;
+        let gfx_stages = StageFlags::PRE_RASTERIZATION_SHADERS | StageFlags::FRAGMENT_SHADER;
         match self {
             Self::AccelerationInput => (
                 StageFlags::ACCELERATION_STRUCTURE_BUILD,

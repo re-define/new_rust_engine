@@ -184,6 +184,7 @@ define_flags!(
         ACCELERATION_STRUCTURE_BUILD = 1 << 12;
         MESH_SHADER = 1 << 13;
         TASK_SHADER = 1 << 14;
+        PRE_RASTERIZATION_SHADERS = 1 << 15;
     }
 );
 

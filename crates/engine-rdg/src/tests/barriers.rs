@@ -107,6 +107,48 @@ fn indirect_build_preserves_command_scope_scratch_and_result_dependencies() {
 }
 
 #[test]
+fn atlas_and_table_barriers_cover_supported_pre_rasterization_stages() {
+    let mut graph = GpuSystemGraph::new();
+    let atlas = graph.register_image(dummy_img(41, 1), ImageLayout::Undefined);
+    let table = graph.track_buffer(BufferHandle::from_raw(42));
+    graph.add_system(
+        "FinalizeTiles",
+        RdgQueue::Graphics,
+        vec![(atlas, RdgUsage::ComputeStorageWrite).into()],
+        vec![(table, RdgBufferUsage::TransferDst)],
+        dispatch(),
+        false,
+    );
+    graph.add_system(
+        "SampleAtlas",
+        RdgQueue::Graphics,
+        vec![(atlas, RdgUsage::ShaderSampledRead).into()],
+        vec![(table, RdgBufferUsage::GraphicsStorageRead)],
+        dispatch(),
+        true,
+    );
+    let (packet, _) = graph.compile_in_place(1, vec![]).unwrap();
+    let CompiledPassSubmit::ComputeDispatch { barriers, .. } = &packet.batches[0].passes[1] else {
+        panic!("missing atlas consumer");
+    };
+    let required = StageFlags::PRE_RASTERIZATION_SHADERS | StageFlags::FRAGMENT_SHADER;
+    assert!(
+        barriers
+            .image_barriers
+            .iter()
+            .any(|b| b.dst_stage.contains(required)
+                && b.dst_access.contains(AccessFlags::SHADER_SAMPLED_READ))
+    );
+    assert!(
+        barriers
+            .buffer_barriers
+            .iter()
+            .any(|b| b.dst_stage.contains(required)
+                && b.dst_access.contains(AccessFlags::SHADER_STORAGE_READ))
+    );
+}
+
+#[test]
 fn rdg_headless_mock_rhi_multi_queue_audit() {
     use engine_rhi::mock::MockResourceAudit;
 

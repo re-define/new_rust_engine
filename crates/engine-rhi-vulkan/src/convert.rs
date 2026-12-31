@@ -247,6 +247,9 @@ pub(crate) fn vk_stage_flags(s: StageFlags) -> vk::PipelineStageFlags2 {
     if s.contains(StageFlags::DRAW_INDIRECT) {
         out |= vk::PipelineStageFlags2::DRAW_INDIRECT;
     }
+    if s.contains(StageFlags::PRE_RASTERIZATION_SHADERS) {
+        out |= vk::PipelineStageFlags2::PRE_RASTERIZATION_SHADERS;
+    }
     if s.contains(StageFlags::VERTEX_SHADER) {
         out |= vk::PipelineStageFlags2::VERTEX_SHADER;
     }

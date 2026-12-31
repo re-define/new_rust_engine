@@ -148,7 +148,7 @@ mod tests {
                         ImageLayout::ColorAttachmentOptimal,
                     ),
                     (
-                        StageFlags::FRAGMENT_SHADER,
+                        StageFlags::PRE_RASTERIZATION_SHADERS | StageFlags::FRAGMENT_SHADER,
                         AccessFlags::SHADER_SAMPLED_READ,
                         ImageLayout::ShaderReadOnlyOptimal,
                     ),
@@ -162,6 +162,10 @@ mod tests {
         assert_eq!(stats.output_barriers, 2);
         let mem = mem.expect("folded global memory barrier");
         assert_eq!(img.len(), 1);
+        assert!(img[0].dst_stage_mask.contains(
+            vk::PipelineStageFlags2::PRE_RASTERIZATION_SHADERS
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER
+        ));
         assert_eq!(img[0].old_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
         assert_eq!(img[0].new_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         assert!(
