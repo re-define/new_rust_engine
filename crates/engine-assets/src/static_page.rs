@@ -217,6 +217,8 @@ pub struct StaticFrame {
     /// pass can resolve an aggregate to its original placements without a
     /// second per-frame copy of the instance stream.
     pub directory: Arc<[Arc<StaticPage>]>,
+    /// Pins decoded archive geometry through submission, including outgoing fades.
+    pub archive_meshes: std::collections::HashMap<AssetId, Arc<crate::StreamedMeshLease>>,
     /// Distant HLOD / representation static pages (indexed by `Handoffs` and `RepresentationIndex`).
     pub pages: Vec<Arc<StaticPage>>,
     /// Zero-entity `FastGeoStaticCluster` pages sharing the persistent GPU `Blocks` slot allocator

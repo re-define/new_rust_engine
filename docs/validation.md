@@ -21,6 +21,12 @@
 
 `cargo test -p engine-physics --lib` 中 `streaming_reuses_tree_storage_without_losing_the_resident_floor` 交替以单体和跨叶批次进出 1 万轮，验证节点收敛、常驻地面扫掠和卸载后的射线。`platform_steps_match_the_solver_path_and_ignore_owned_bones` 同时验证大批退役触发重建时平台的子步包围盒。
 
+### 远景归档的 CPU 缓存
+
+以 64 个间隔 4,096 m 的区域、每区 24 个间距不同的立方体生成 128 页静态目录，每个区域都加载完成再移动。每轮退出视野 256 帧，共 3 轮。同步和异步路径在 `bbd18afd` 每轮末仍有 64 个代理、1,400,832 B 几何。启用默认预算后每轮末都为 0，重访时原始页先覆盖，代理就绪后切回单行。该计数只含注册表内代理几何数组。重读次数增加，短间隔重访会复用缓存。
+
+`cargo test -p engine-world --lib static_scene::archive` 验证零预算、跨帧交接、共享代理计费、淘汰顺序、重新解码、损坏拒绝及取消。`cargo test -p engine-assets --lib streamed_mesh_retirement` 验证多世界、冲突发布和热替换后的所有权。
+
 ## 动态实体休眠与回收
 
 2026-12-31 在上述机器以 `7c0efbd7` 与动态休眠改动交替运行 Release。对照保留各自的 EXE，预热一轮后按 AB / BA 顺序跑 16 对。每次 `migration_bench 240` 内部再预热 4 轮。区块使用 `partition_bench 100000 4 wcell mesh` 和 `linked`，本机文件缓存已预热。下表是各次报告值的中位数，P95 为各次运行内 P95 的中位数。每项只反映相应 CPU 子任务。

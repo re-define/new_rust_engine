@@ -106,7 +106,7 @@ pub struct RepresentationIndex {
     /// Pages whose CPU static archive mesh is still cold on disk (orthogonal to GPU `resident_pages`
     /// so archive streaming never overwrites incremental GPU HLOD residency deltas!).
     cold_archive_pages: Vec<bool>,
-    has_cold_archive_pages: bool,
+    cold_archive_count: usize,
     residency_gate_enabled: bool,
     residency_version: u64,
     has_active_retention: bool,
@@ -116,6 +116,10 @@ pub struct RepresentationIndex {
 impl RepresentationIndex {
     pub fn nodes(&self) -> &[RepresentationNode] {
         &self.nodes
+    }
+
+    pub(crate) fn selection_version(&self) -> u64 {
+        self.frame
     }
 
     pub fn config(&self) -> RepresentationConfig {
@@ -154,20 +158,22 @@ impl RepresentationIndex {
         }
     }
 
-    /// Report pages whose CPU static archive geometry is still cold on disk without touching
-    /// GPU `resident_pages`. Cold archive pages hold the previous cut up to `warmup_frames`.
-    pub fn report_cold_archive_pages(&mut self, cold_page_ids: &[u32]) {
-        let mut next = vec![false; self.cold_archive_pages.len()];
-        let mut any_cold = false;
-        for &id in cold_page_ids {
-            if let Some(slot) = next.get_mut(id as usize) {
-                *slot = true;
-                any_cold = true;
+    /// Apply verified local page deltas independently of GPU residency.
+    pub(crate) fn apply_archive_deltas(&mut self, changes: impl IntoIterator<Item = (u32, bool)>) {
+        let mut changed = false;
+        for (id, cold) in changes {
+            let slot = &mut self.cold_archive_pages[id as usize];
+            if *slot != cold {
+                *slot = cold;
+                if cold {
+                    self.cold_archive_count += 1;
+                } else {
+                    self.cold_archive_count -= 1;
+                }
+                changed = true;
             }
         }
-        if next != self.cold_archive_pages || any_cold != self.has_cold_archive_pages {
-            self.cold_archive_pages = next;
-            self.has_cold_archive_pages = any_cold;
+        if changed {
             self.residency_version = self.residency_version.wrapping_add(1);
         }
     }
@@ -267,7 +273,7 @@ impl RepresentationIndex {
             history,
             resident_pages: vec![false; pages as usize],
             cold_archive_pages: vec![false; pages as usize],
-            has_cold_archive_pages: false,
+            cold_archive_count: 0,
             residency_gate_enabled: false,
             residency_version: 0,
             has_active_retention: false,
@@ -303,7 +309,7 @@ impl RepresentationIndex {
             history: &mut self.history,
             resident_pages: &self.resident_pages,
             cold_archive_pages: &self.cold_archive_pages,
-            has_cold_archive_pages: self.has_cold_archive_pages,
+            has_cold_archive_pages: self.cold_archive_count != 0,
             residency_gate_enabled: self.residency_gate_enabled,
             output: &mut self.selection,
             frame: self.frame,

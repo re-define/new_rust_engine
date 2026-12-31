@@ -25,19 +25,30 @@ fn registry() -> Arc<AssetRegistry> {
     assets
 }
 fn fixture(path: &Path) -> Result<()> {
+    write_regions(path, &[2.])
+}
+fn write_regions(path: &Path, spacing: &[f64]) -> Result<()> {
     let assets = registry();
     let mut w = world()?;
-    let bp = ChunkBlueprint {
-        shared_entities: (0..6)
-            .map(|i| EntitySpawnDesc {
-                mesh: AssetId::from_path("cube"),
-                world_position: DVec3::new(1. + f64::from(i) * 2., 0., 0.),
-                ..Default::default()
-            })
-            .collect(),
-        ..Default::default()
-    };
-    install_cells(&mut w, &assets, [bp])?;
+    let cells = spacing
+        .iter()
+        .enumerate()
+        .map(|(region, &pitch)| ChunkBlueprint {
+            coord: glam::IVec3::X * (region as i32 * 32),
+            shared_entities: (0..6)
+                .map(|i| EntitySpawnDesc {
+                    mesh: AssetId::from_path("cube"),
+                    world_position: DVec3::new(
+                        4096. * region as f64 + 1. + f64::from(i) * pitch,
+                        0.,
+                        0.,
+                    ),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+    install_cells(&mut w, &assets, cells)?;
     assert!(cook(&w, &assets, path)?);
     Ok(())
 }
@@ -65,7 +76,8 @@ fn cold_aggregate_falls_back_without_a_gap_and_cancels_on_retreat() -> Result<()
     let scene = w.resource::<StaticScene>().unwrap();
     let archive = scene.archive.as_ref().unwrap();
     assert!(archive.pending.is_empty());
-    assert_eq!(archive.cold.len(), 1);
+    assert_eq!(archive.chunks.len(), 1);
+    assert!(archive.resident.is_empty());
     let copy = dir.path().join("copy");
     assert!(cook(&w, &assets, &copy)?);
     assert_eq!(std::fs::read(&path)?, std::fs::read(&copy)?);
@@ -103,6 +115,155 @@ fn cold_aggregate_falls_back_without_a_gap_and_cancels_on_retreat() -> Result<()
     assert_eq!(mesh.indices.len(), 6 * 36);
     assert!(p.is_aggregate());
     assert!(Arc::ptr_eq(&cold.pages[0], &original.pages[0]));
+    Ok(())
+}
+
+#[test]
+fn lru_accounts_for_shared_meshes_and_updates_only_their_page_ids() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("regions");
+    write_regions(&path, &[1., 2., 3., 1.])?;
+    let io = IoPool::new(1, Default::default())?;
+    let assets = registry();
+    let mut w = world()?;
+    install(&mut w, &assets, &io, path)?;
+    let stats = |w: &World| {
+        w.resource::<StaticScene>()
+            .unwrap()
+            .archive_stats()
+            .unwrap()
+    };
+    let visit = |w: &mut World, region, frame| -> Result<AssetId> {
+        view(w, 4096. * f64::from(region) - 90.)?;
+        prepare(w, &assets, frame, true)?;
+        let loaded = StaticScene::snapshot(w, None, None);
+        assert_eq!((loaded.row_count, loaded.fallback_pages), (1, 0));
+        Ok(loaded.pages[0].mesh)
+    };
+
+    let first = visit(&mut w, 0, 1)?;
+    assert_eq!(stats(&w).page_changes, 2);
+    w.insert_resource(StreamingConfig {
+        hlod_cache_bytes: 2 * stats(&w).decoded_bytes,
+        hlod_cache_idle_frames: 10,
+        ..w.config()
+    });
+    let second = visit(&mut w, 1, 2)?;
+    assert_eq!(visit(&mut w, 3, 3)?, first);
+    let third = visit(&mut w, 2, 4)?;
+    let has = |id| assets.get(AssetHandle::<MeshAsset>::new(id)).is_some();
+    assert!(has(first) && !has(second) && has(third));
+    assert_eq!(
+        (stats(&w).loads, stats(&w).evictions, stats(&w).page_changes),
+        (3, 1, 5)
+    );
+    let version = w.representation_index().unwrap().residency_version();
+    for frame in 5..14 {
+        prepare(&mut w, &assets, frame, false)?;
+    }
+    assert_eq!(
+        w.representation_index().unwrap().residency_version(),
+        version
+    );
+    prepare(&mut w, &assets, 14, false)?;
+    assert!(!has(first) && has(third));
+    assert_eq!(stats(&w).page_changes, 7);
+    assert_eq!(visit(&mut w, 0, 15)?, first);
+    assert_eq!(stats(&w).loads, 4);
+    drop(w);
+    assert!(!has(first) && !has(third));
+    Ok(())
+}
+
+#[test]
+fn pressure_pins_crossfades_and_published_frames_then_reloads_the_cold_cut() -> Result<()> {
+    use crate::static_scene::handoff::Handoffs;
+    use engine_core::time::{EngineClock, FrameInput};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pinned");
+    fixture(&path)?;
+    let io = IoPool::new(1, Default::default())?;
+    let assets = registry();
+    let mut w = world()?;
+    w.insert_resource(StreamingConfig {
+        hlod_cache_bytes: 0,
+        ..w.config()
+    });
+    install(&mut w, &assets, &io, path)?;
+    let stats = |w: &World| {
+        w.resource::<StaticScene>()
+            .unwrap()
+            .archive_stats()
+            .unwrap()
+    };
+    let mut history = Handoffs::default();
+    let mut clock = EngineClock::default();
+    let mut draw = |w: &World, visible| {
+        let mut frame = StaticScene::snapshot(w, None, None);
+        let scene = w.resource::<StaticScene>().unwrap();
+        history.advance(
+            scene.pages(),
+            &mut frame,
+            clock.advance(FrameInput::WARMUP),
+            |_| visible,
+        );
+        frame
+    };
+    assert_eq!(view(&mut w, -90.)?.fallback_pages, 1);
+    prepare(&mut w, &assets, 1, true)?;
+    let loaded = draw(&w, true);
+    let handle = AssetHandle::<MeshAsset>::new(loaded.pages[0].mesh);
+    let old = Arc::downgrade(&assets.get(handle).unwrap());
+    assert!(stats(&w).decoded_bytes > 0);
+    assert_eq!(stats(&w).over_budget_bytes, stats(&w).decoded_bytes);
+    let warm_version = w.representation_index().unwrap().residency_version();
+    drop(loaded);
+
+    // The parent departs, is hidden for a frame and comes back mid-transition.
+    view(&mut w, 0.)?;
+    prepare(&mut w, &assets, 2, true)?;
+    assert!(draw(&w, false).overlap.is_none());
+    prepare(&mut w, &assets, 3, true)?;
+    let in_flight = draw(&w, true);
+    assert!(
+        in_flight
+            .overlap
+            .as_ref()
+            .is_some_and(|fade| fade.outgoing[0].0.mesh == handle.id)
+    );
+    for tick in 4..40 {
+        prepare(&mut w, &assets, tick, true)?;
+        draw(&w, true);
+    }
+    assert!(old.upgrade().is_some());
+    assert_eq!(
+        w.representation_index().unwrap().residency_version(),
+        warm_version
+    );
+    drop(in_flight);
+    prepare(&mut w, &assets, 40, true)?;
+    assert_eq!((stats(&w).decoded_bytes, stats(&w).evictions), (0, 1));
+    assert!(old.upgrade().is_none());
+    assert!(assets.get(handle).is_none());
+    assert_ne!(
+        w.representation_index().unwrap().residency_version(),
+        warm_version
+    );
+
+    let fallback = view(&mut w, -90.)?;
+    assert_eq!((fallback.row_count, fallback.fallback_pages), (6, 1));
+    prepare(&mut w, &assets, 41, true)?;
+    let revisited = StaticScene::snapshot(&w, None, None);
+    assert_eq!(revisited.pages[0].mesh, handle.id);
+    assert_eq!((stats(&w).loads, stats(&w).page_changes), (2, 3));
+    drop(w);
+    assert!(
+        assets.get(handle).is_some(),
+        "the submitted frame still needs its mesh"
+    );
+    drop(revisited);
+    assert!(assets.get(handle).is_none());
     Ok(())
 }
 

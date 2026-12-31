@@ -104,6 +104,12 @@ impl EngineRuntime {
         phase_buf.clear();
         phase_buf.push_str(celestial_phase);
         let frame_ms = self.studio.smoothed_wall_ms.max(0.1);
+        let hlod = self
+            .sim
+            .world
+            .resource::<engine_world::static_scene::StaticScene>()
+            .and_then(|scene| scene.archive_stats())
+            .unwrap_or_default();
         *slot = TelemetrySnapshot {
             time: outcome.time,
             fps: 1000.0 / frame_ms,
@@ -126,6 +132,11 @@ impl EngineRuntime {
             active_agents: self.sim.agent_counts().active as u32,
             console_reply: self.studio.console_reply.clone(),
             hlod_horizon_m: stream_stats.hlod_horizon_m,
+            hlod_resident_meshes: hlod.resident_meshes,
+            hlod_pending_meshes: hlod.pending_meshes,
+            hlod_decoded_bytes: hlod.decoded_bytes,
+            hlod_over_budget_bytes: hlod.over_budget_bytes,
+            hlod_evictions: hlod.evictions,
             fast_geo_pages: stream_stats.fast_geo_pages,
             fast_geo_clusters: stream_stats.fast_geo_clusters,
             fast_geo_instances: stream_stats.fast_geo_instances,

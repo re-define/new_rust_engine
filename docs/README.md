@@ -42,7 +42,7 @@
 | :--- | :--- |
 | [`modules/engine-assets.md`](modules/engine-assets.md) | 类型隔离双层游标 `AssetRegistry`、16 寄存器 SSA 材质字节码、5D QEM + 16 射线 SGGX 体素 `.ndag` v13 与覆盖率校准 `.vtex` v5 |
 | [`modules/engine-procgen.md`](modules/engine-procgen.md) | 纯数据 Poisson 生态散布（无边缘死区）、`TerrainSurface` 契约与多尺度分块 `HiGenScheduler` |
-| [`modules/engine-world.md`](modules/engine-world.md) | 64 KiB `SpatialBlock` SoA + 32 KiB 分页/稀疏并行 ECS、三态 World Partition、`.wcell` v4、`StaticScene` + `FastGeo`、5 帧预热 HLOD 与 250 桶仿真 LOD |
+| [`modules/engine-world.md`](modules/engine-world.md) | 64 KiB `SpatialBlock` SoA + 32 KiB 分页/稀疏并行 ECS、三态 World Partition、`.wcell` v4、`StaticScene` + `FastGeo`、HLOD 预热与解码预算、 250 桶仿真 LOD |
 | [`modules/engine-physics.md`](modules/engine-physics.md) | 静/动分离双 `Qbvh` 无锁同步 `QueryWorld`（含多子步平台包络）、128 m LWC 异步 `RapierBackend`、按需 CCD 与球铰角电机投影 |
 | [`modules/engine-mover.md`](modules/engine-mover.md) | Mover 2.0 权威 `MoverSyncState`、可插拔模式转换与步内 `RemainingMs` 退还、`MovementModifier`/`SimBlackboard`、动量继承、反作用冲量与 2.0 s 轨迹预测 |
 | [`modules/engine-uaf.md`](modules/engine-uaf.md) | UE6 UAF 模块波次、抽象骨架、Welford 姿态搜索、多列 `ChooserTable`、栈式 `EvaluationVm`、有界 `BlendStack(N=4)`、命名 `InjectionSite` 与 8 迭代全身接触 IK |

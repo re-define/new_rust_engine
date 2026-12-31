@@ -40,7 +40,7 @@ cargo run --release --locked -p citadel-studio -- --scene afterlight
 | 查看帮助、查询面板、关闭侧栏 | `help`、`ui list`、`ui hide` |
 | 打开资产、分区、控制、环境、GPU 或时间线面板 | `ui assets`、`ui chunks`、`ui controls`、`ui environment`、`ui gpu`、`ui timeline` |
 | 控制内置叠加与分项开关 | `hud on`、`hud off`、`hud stats on`、`hud ecs on`、`hud stream on`、`hud crosshair off` |
-| 单次查询帧、实体和流送统计 | `stats`、`ecs.stats`、`stream.stats` |
+| 单次查询帧、实体、流送及 HLOD 解码缓存统计 | `stats`、`ecs.stats`、`stream.stats` |
 | 切换巡游、暂停、单步、视图与手柄试振 | `tour`、`pause`、`step`、`view lit`、`rumble` |
 | 查看音频片段、状态和定时播放 | `audio list`、`audio status`、`audio at 2.5 bell` |
 

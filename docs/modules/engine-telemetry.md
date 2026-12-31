@@ -14,6 +14,8 @@
 
 `commands::Audio` 描述操作意图，不携带文件名或设备句柄。`console_reply` 为手柄和音频共用的最近回复，同一份遥测只保留最新回复，UI 按序号去重。 详见[音频手册](engine-audio.md)。
 
+`TelemetrySnapshot` 将已解码远景代理的数量、几何容量、待取请求、累计逐出数和超预算字节独立发布给 `stream.stats`。未安装烘焙目录时这组计数为零。区块队列、显存与 CPU 几何分别计量。
+
 ### 内存布局与所有权
 
 - **`DebugViewId`（`#[repr(transparent)] pub struct DebugViewId(pub u32)`）与 `DebugViewRegistry`**　内置常量 `LIT=0`、`CLUSTERS=1`、`CLOD=2`、`VOXELS=3`、`VIS_BUFFER=4`、`NORMALS=5`、`ROUGHNESS=6`、`MOTION_VECTORS=7` 与着色器 `DebugViewPush.mode` 一一对应。特性包或插件通过 `debug_view_registry().register(...)` 动态分配 `>= 8` 的 ID。Studio 面板与 `--debug-view` CLI 共用注册表中的名称、别名、标签与图例。名称与别名忽略 ASCII 大小写并优先保留首次注册，重复别名返回原 ID 且不遮蔽已有视图。

@@ -54,6 +54,7 @@
 - `ChunkBlueprint::write_binary` 返回 `CellFileInfo`（布局与预算计费见[数据结构与 ABI](data-structures-and-abi.md)），随场景清单传入 `World::register_chunk_file`。`IoTicket::wait` 允许同步刷新接管已提交异步请求，解码错误沿调用栈传播。
 - `IoTicket<(CellRows, u64)>` 携带已解码区块的实际逻辑载荷字节，已就绪项在提交或撤销前持续占用队列预算。空间计数涵盖动态独占区块，未加载蓝图数取自 `StreamIndex`；滞留期未结束时静止视角仍推进滞留计时。
 - `AgentRoster::ids` 按稳定注册顺序只读共享，仅在结构调整时替换。`ScenePackage::link_asset` 只建立引用，`unlink_asset` 保护已被场景实例使用的资产。
+- `static.rpack` 的聚合网格由 [归档缓存](modules/engine-world.md)按不同网格 ID 计费。场景、预热、可逆交接、在途帧分别持有 [网格租约](modules/engine-assets.md)。释放一个场景不能删掉另一个场景仍持有的网格或后来的热替换。CPU 代理的安装和逐出只改冷热位，GPU 页驻留与时间线退役分别处理。
 - `AssetRegistry::mesh_snapshot` 在同锁下读取版本与网格，`release_mesh_cpu_geometry` 校验预期实例，仅允许回收可从匹配磁盘归档重建的静态几何。
 - 离线贴图经 `TextureBake` 传递 `Arc<TextureAsset>`、编码布局与归档键；场景内按句柄与用途去重，跨场景按 128 位归档内容键去重。
 

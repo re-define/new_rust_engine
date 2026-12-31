@@ -51,6 +51,9 @@ impl StaticScene {
     pub fn is_ready(&self, page: &StaticPage) -> bool {
         !self.archive.as_ref().is_some_and(|a| a.cold(page))
     }
+    pub fn archive_stats(&self) -> Option<archive::ArchiveStats> {
+        self.archive.as_ref().map(|archive| archive.stats())
+    }
     pub fn original_rows(&self) -> usize {
         self.pages
             .iter()
@@ -94,7 +97,16 @@ impl StaticScene {
                 prewarm_sizing.push(sizing);
             }
         }
+        let mut archive_meshes = std::collections::HashMap::new();
+        if let Some(archive) = &scene.archive {
+            for p in pages.iter().chain(&prewarm).filter(|p| p.is_aggregate()) {
+                archive_meshes
+                    .entry(p.mesh)
+                    .or_insert_with(|| archive.lease(p.mesh));
+            }
+        }
         StaticFrame {
+            archive_meshes,
             directory: Arc::clone(&scene.pages),
             row_count: pages.iter().map(|p| p.rows.len()).sum(),
             pages,

@@ -86,6 +86,8 @@ v4 的 `FastGeoCollider` 只保存世界位置、旋转、缩放、形状、碰�
 
 运行时按 `max(file_bytes, decoded_bytes)` 预留异步队列预算，I/O 线程解码后回传实际逻辑载荷字节 `(CellRows, u64)`（内存蓝图仅计复制的行与名称，共享 `Arc<FastGeoPage>` 不重复计费）。`StreamingStats.pending_read_bytes` 与 `ready_bytes` 分别记录在途预留和解码后的逻辑载荷。后者包括分帧构建正在持有的原始载荷，直到取消或发布。32 项限制针对异步待取队列，512 MiB 是计入构建载荷的准入预算，目标列、临时缓冲及分配器余量需要另计。
 
+`static.rpack` 仍为 v5。CPU 缓存按 `AssetId` 保存可重读的 `Chunk { offset, len, crc }`，反向页号表、网格租约、闲置队列和预算统计只存在于运行时。`StreamingConfig` 新增可选的 JSON 字段 `hlod_cache_bytes` 与 `hlod_cache_idle_frames`，默认值见[世界分区](modules/engine-world.md)。
+
 ### 2.2 `.ndag` v13 虚拟几何与稀疏体素归档（`engine-assets/src/dag_paging/`）
 
 - **物理段结构**：`[NdagHeader (80 B, magic = "NDAG", version = 13)]` $\to$ `[Metadata + Root Pages 连续启动段（64 B BvhNodes | 32 B PagedGroups | PageStreamingStates | u32 Dependencies | 64 KiB RootPage_0..R-1，整体受 header_crc32 保护）]` $\to$ `[128 KiB StreamingPage_0..S-1（各自带独立 page_crc32）]`。

@@ -39,6 +39,8 @@ pub struct MeshSnapshot {
 struct Entries<T> {
     items: HashMap<AssetId, Arc<T>>,
     records: HashMap<AssetId, AssetRecord>,
+    // Only anonymous streamed publications participate in automatic retirement.
+    leases: HashMap<AssetId, usize>,
 }
 
 struct TypedStorage<T: Asset> {
@@ -54,6 +56,7 @@ impl<T: Asset> TypedStorage<T> {
             entries: RwLock::new(Entries {
                 items: HashMap::new(),
                 records: HashMap::new(),
+                leases: HashMap::new(),
             }),
             revision: AtomicU64::new(0),
             journal: RwLock::new(VecDeque::new()),
@@ -123,7 +126,7 @@ impl AssetCursor {
 pub enum TypedAssetDelta {
     /// No assets of type `T` changed since `cursor`.
     Unchanged,
-    /// Exact ordered `AssetId`s of type `T` inserted or replaced since `cursor`.
+    /// Exact ordered `AssetId`s of type `T` published, replaced or retired since `cursor`.
     Changed(Vec<AssetId>),
     /// Per-type journal overflowed before `cursor` caught up; consumer must conservatively rebuild.
     Overflowed,
@@ -155,11 +158,48 @@ impl TypedAssetDelta {
     }
 }
 
+/// A published CPU mesh pinned by its owning scene and by submitted frames.
+/// A regular hot replacement always wins over late retirement of the old mesh.
+#[must_use]
+pub struct StreamedMeshLease {
+    id: AssetId,
+    mesh: Arc<crate::MeshAsset>,
+    storage: std::sync::Weak<TypedStorage<crate::MeshAsset>>,
+    revision: Arc<AtomicU64>,
+}
+
+impl Drop for StreamedMeshLease {
+    fn drop(&mut self) {
+        let Some(storage) = self.storage.upgrade() else {
+            return;
+        };
+        let mut entries = storage.entries.write();
+        if !entries
+            .items
+            .get(&self.id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.mesh))
+        {
+            return;
+        }
+        let Some(owners) = entries.leases.get_mut(&self.id) else {
+            // A matching, permanently registered mesh was borrowed.
+            return;
+        };
+        *owners -= 1;
+        if *owners == 0 {
+            entries.leases.remove(&self.id);
+            entries.items.remove(&self.id);
+            storage.record_change(self.id);
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// Open, thread-safe, type-erased Asset Registry backed by `parking_lot::RwLock` and
 /// isolated per-type change journals.
 /// Entities store only `AssetHandle<T>` / `AssetId`; payloads live here behind `Arc<T>`.
 pub struct AssetRegistry {
-    revision: AtomicU64,
+    revision: Arc<AtomicU64>,
     journal_capacity: usize,
     storages: RwLock<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
 }
@@ -173,7 +213,7 @@ impl Default for AssetRegistry {
 impl AssetRegistry {
     fn create_inner(journal_capacity: usize) -> Self {
         Self {
-            revision: AtomicU64::new(0),
+            revision: Arc::default(),
             journal_capacity: journal_capacity.max(1),
             storages: RwLock::new(HashMap::new()),
         }
@@ -187,11 +227,23 @@ impl AssetRegistry {
         Arc::new(Self::create_inner(journal_capacity))
     }
 
-    fn storage<T: Asset>(&self) -> Option<MappedRwLockReadGuard<'_, TypedStorage<T>>> {
+    fn storage<T: Asset>(&self) -> Option<MappedRwLockReadGuard<'_, Arc<TypedStorage<T>>>> {
         RwLockReadGuard::try_map(self.storages.read(), |map| {
             map.get(&TypeId::of::<T>())?.downcast_ref()
         })
         .ok()
+    }
+
+    fn ensure_storage<T: Asset>(&self) -> MappedRwLockReadGuard<'_, Arc<TypedStorage<T>>> {
+        self.storage::<T>().unwrap_or_else(|| {
+            self.storages
+                .write()
+                .entry(TypeId::of::<T>())
+                .or_insert_with(|| {
+                    Box::new(Arc::new(TypedStorage::<T>::new(self.journal_capacity)))
+                });
+            self.storage::<T>().expect("registered asset type")
+        })
     }
 
     pub fn revision(&self) -> u64 {
@@ -210,7 +262,7 @@ impl AssetRegistry {
         AssetCursor::at(self.type_revision::<T>())
     }
 
-    /// Poll incremental insertions/replacements strictly for asset type `T`.
+    /// Poll incremental insertions, replacements and retirements strictly for asset type `T`.
     /// Isolated from high-volume bursts of unrelated asset types.
     pub fn poll_changes_of<T: Asset>(&self, cursor: &mut AssetCursor) -> TypedAssetDelta {
         self.storage::<T>()
@@ -276,13 +328,7 @@ impl AssetRegistry {
     ) -> AssetHandle<T> {
         let asset = Arc::new(asset);
         let previous = {
-            let storage = self.storage::<T>().unwrap_or_else(|| {
-                self.storages
-                    .write()
-                    .entry(TypeId::of::<T>())
-                    .or_insert_with(|| Box::new(TypedStorage::<T>::new(self.journal_capacity)));
-                self.storage::<T>().expect("registered asset type")
-            });
+            let storage = self.ensure_storage::<T>();
             let mut entries = storage.entries.write();
             if let Some(record) = record {
                 entries.records.insert(id, record);
@@ -292,6 +338,7 @@ impl AssetRegistry {
                 record.cached_vertices = 0;
                 record.cached_triangles = 0;
             }
+            entries.leases.remove(&id);
             let old = entries.items.insert(id, asset);
             storage.record_change(id);
             self.revision.fetch_add(1, Ordering::Release);
@@ -309,6 +356,50 @@ impl AssetRegistry {
             .items
             .get(&handle.id)
             .cloned()
+    }
+
+    /// Lease a cooked aggregate without overwriting another scene or named asset.
+    /// Cloning this lease for a snapshot does not acquire the registry lock.
+    pub fn lease_streamed_mesh(
+        &self,
+        id: AssetId,
+        mesh: crate::MeshAsset,
+    ) -> anyhow::Result<Arc<StreamedMeshLease>> {
+        anyhow::ensure!(
+            id.is_valid() && mesh.flags.contains(crate::MeshFlags::PROXY_HLOD),
+            "invalid streamed HLOD mesh {id:?}"
+        );
+        let storage = self.ensure_storage::<crate::MeshAsset>();
+        let mut entries = storage.entries.write();
+        let mesh = if let Some(current) = entries.items.get(&id).cloned() {
+            // Simultaneous worlds can share a registry. Never replace live geometry
+            // just because two independently cooked catalogs generated the same key.
+            anyhow::ensure!(
+                current.flags == mesh.flags
+                    && current.positions == mesh.positions
+                    && current.indices == mesh.indices
+                    && current.uvs == mesh.uvs
+                    && current.normals == mesh.normals,
+                "conflicting streamed mesh {id:?}"
+            );
+            if let Some(owners) = entries.leases.get_mut(&id) {
+                *owners += 1;
+            }
+            current
+        } else {
+            let mesh = Arc::new(mesh);
+            entries.items.insert(id, Arc::clone(&mesh));
+            entries.leases.insert(id, 1);
+            storage.record_change(id);
+            self.revision.fetch_add(1, Ordering::Release);
+            mesh
+        };
+        Ok(Arc::new(StreamedMeshLease {
+            id,
+            mesh,
+            storage: Arc::downgrade(&storage),
+            revision: Arc::clone(&self.revision),
+        }))
     }
 
     /// Read the archive key with its mesh so a concurrent replacement cannot mix generations.
@@ -341,7 +432,7 @@ impl AssetRegistry {
             return 0;
         };
         let mut entries = storage.entries.write();
-        let Entries { items, records } = &mut *entries;
+        let Entries { items, records, .. } = &mut *entries;
         let (Some(current), Some(record)) = (items.get_mut(&id), records.get_mut(&id)) else {
             return 0;
         };
@@ -402,6 +493,43 @@ mod tests {
             TypedAssetDelta::Changed(vec![b1.id, b2.id])
         );
         assert!(r.poll_changes_of::<B>(&mut c_b).is_unchanged());
+    }
+
+    #[test]
+    fn streamed_mesh_retirement_preserves_other_worlds_and_replacements() -> anyhow::Result<()> {
+        let registry = AssetRegistry::new();
+        let mut mesh = crate::primitives::unit_cube();
+        mesh.flags |= crate::MeshFlags::PROXY_HLOD;
+        let id = AssetId::from_path("catalog/shared");
+        let handle = AssetHandle::<crate::MeshAsset>::new(id);
+        let mut cursor = AssetCursor::new();
+        let first = registry.lease_streamed_mesh(id, mesh.clone())?;
+        let second = registry.lease_streamed_mesh(id, mesh.clone())?;
+        let original = registry.get(handle).unwrap();
+        let mut conflicting = mesh.clone();
+        conflicting.positions[0][0] += 1.;
+        assert!(
+            registry
+                .lease_streamed_mesh(id, conflicting.clone())
+                .is_err()
+        );
+        drop(first);
+        assert!(Arc::ptr_eq(&registry.get(handle).unwrap(), &original));
+        drop(second);
+        assert!(registry.get(handle).is_none());
+        assert_eq!(
+            registry.poll_changes_of::<crate::MeshAsset>(&mut cursor),
+            TypedAssetDelta::Changed(vec![id, id])
+        );
+        let old = registry.lease_streamed_mesh(id, mesh)?;
+        registry.insert_with_id(id, conflicting);
+        let replacement = registry.get(handle).unwrap();
+        drop(old);
+        assert!(Arc::ptr_eq(&registry.get(handle).unwrap(), &replacement));
+        let borrowed = registry.lease_streamed_mesh(id, (*replacement).clone())?;
+        drop(borrowed);
+        assert!(Arc::ptr_eq(&registry.get(handle).unwrap(), &replacement));
+        Ok(())
     }
 
     #[test]

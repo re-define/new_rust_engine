@@ -7,7 +7,7 @@ use engine_assets::crc32;
 use engine_jobs::io::{IoLane, IoPool, IoRequest, IoTicket};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::File,
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -106,11 +106,35 @@ impl Chunk {
     }
 }
 
+/// Logical CPU residency of the currently installed cooked HLOD catalog.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ArchiveStats {
+    pub decoded_bytes: u64,
+    pub resident_meshes: usize,
+    pub pending_meshes: usize,
+    pub over_budget_bytes: u64,
+    pub loads: u64,
+    pub evictions: u64,
+    pub page_changes: u64,
+}
+
+struct Resident {
+    lease: Arc<engine_assets::StreamedMeshLease>,
+    bytes: u64,
+    idle_since: Option<u64>,
+}
+
 pub(super) struct Archive {
     path: Arc<PathBuf>,
     generation: u64,
     lane: IoLane,
-    cold: HashMap<AssetId, Chunk>,
+    chunks: HashMap<AssetId, Chunk>,
+    by_mesh: HashMap<AssetId, Vec<u32>>,
+    resident: HashMap<AssetId, Resident>,
+    demand: BTreeMap<AssetId, bool>,
+    idle: BTreeSet<(u64, AssetId)>,
+    stats: ArchiveStats,
+    settled_cut: Option<u64>,
     pending: HashMap<AssetId, IoTicket<MeshAsset>>,
 }
 
@@ -162,7 +186,12 @@ pub fn cook(world: &World, assets: &AssetRegistry, path: &Path) -> Result<bool> 
         if chunks.contains_key(&id) {
             continue;
         }
-        let bytes = if let Some(chunk) = scene.archive.as_ref().and_then(|a| a.cold.get(&id)) {
+        let bytes = if let Some(chunk) = scene
+            .archive
+            .as_ref()
+            .filter(|a| a.cold(page))
+            .and_then(|a| a.chunks.get(&id))
+        {
             chunk.read(source.as_mut().unwrap())?
         } else {
             let m = assets
@@ -253,7 +282,7 @@ pub fn install(
         dir.leaf_m == cfg.leaf_m,
         "render grid changed, re-cook the package"
     );
-    let index = RepresentationIndex::new(cfg, dir.nodes, dir.pages.len().try_into()?)?;
+    let mut index = RepresentationIndex::new(cfg, dir.nodes, dir.pages.len().try_into()?)?;
     validate(index.nodes(), &dir.pages, &dir.chunks, offset)?;
     let dependencies = dir
         .pages
@@ -264,6 +293,15 @@ pub fn install(
     let stale = dependencies
         .iter()
         .any(|&id| dir.signatures.get(&id).copied() != Some(signature(assets, id)));
+    let mut by_mesh = HashMap::<AssetId, Vec<u32>>::with_capacity(dir.chunks.len());
+    for page in dir.pages.iter().filter(|page| page.is_aggregate()) {
+        by_mesh.entry(page.mesh).or_default().push(page.id);
+    }
+    ensure!(
+        by_mesh.len() == dir.chunks.len(),
+        "unreferenced HLOD payload"
+    );
+    index.apply_archive_deltas(by_mesh.values().flatten().map(|&i| (i, true)));
     let scene = StaticScene {
         leaf_m: dir.leaf_m,
         dependencies,
@@ -275,7 +313,13 @@ pub fn install(
             path: Arc::new(path),
             generation: u64::from(crc),
             lane: io.lane("RenderHlod", 32, 32 * 1024 * 1024),
-            cold: dir.chunks.into_iter().collect(),
+            chunks: dir.chunks.into_iter().collect(),
+            by_mesh,
+            resident: HashMap::new(),
+            demand: BTreeMap::new(),
+            idle: BTreeSet::new(),
+            stats: ArchiveStats::default(),
+            settled_cut: None,
             pending: HashMap::new(),
         }),
     };

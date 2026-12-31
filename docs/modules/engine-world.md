@@ -111,6 +111,10 @@ ECS 存储策略、关系、钩子与多消费者消息的跨模块协议总览�
   $$D_{\text{cutoff}} = \max\!\left(D_{\text{aggregate}}\cdot 2^L,\ e_m \cdot \frac{f_{\text{px}}}{E_{\max\_\text{px}}}\right)$$
 - **双重防破洞门控**　① 细化目标覆盖的任一 128 m 世界区块尚未 `Activated` 时锁定父级 HLOD。② 目标切口对应的 GPU 网格/贴图页尚未全部驻留时，维持旧切口倒计时最多 `warmup_frames = 5` 帧，同时向 `.ndag` 与 SVT 注入预热屏幕像素需求 $\text{ScreenSize} = \operatorname{clamp}(\frac{2r}{d}f_{\text{px}}, 1, 2048)$。
 
+**烘焙远景代理的 CPU 预算**　`StreamingConfig.hlod_cache_bytes` 默认为 128 MiB，`hlod_cache_idle_frames` 默认为 120，两个值均可为 0。缓存只计 `static.rpack` 已解码网格的几何数组容量，同一网格供多页使用只计一次。先按最后离开需求集的顺序淘汰，低于预算时仍会回收达到闲置窗口的项。正在显示、预热、淡出或随快照提交的网格保持可用，超额会在后续帧重试。可从 `StaticScene::archive_stats` 和控制台 `stream.stats` 查看驻留与超额。仅在离线校验和烘焙时用 `prepare_for_bake` 要求全量驻留。
+
+目录安装时构建网格到页号的反向索引，冷标记与 GPU 驻留分开。安装或逐出代理仅修改对应页，稳定视角直接复用已完成的需求集，未完成请求、闲置计时仍推进。冷页先显示原始覆盖，重访按保留的归档偏移重新校验并解码。元数据、原始行、异步通道和显存单独管理。未烘焙的内存场景没有重读来源，不用这个预算逐出原始几何。
+
 #### O(N) 250 桶硬配额仿真 LOD 与错峰变步长调度（`lod_buckets.rs`）
 - Pass 1 按距离将实体统计进可见直方图 `visible_buckets[3][250]` 与视锥外直方图 `off_frustum_buckets[3][250]`；在每档 `lod_max_count[tier]` 配额下优先满足视锥内由近及远的实体，超额时收缩该层截止半径并将视锥外配额压零。
 - Pass 2 施加向内晋升滞回因子 $1 - \frac{\text{hysteresis\_pct}}{100}$；新入场实体按 `splitmix64(entity_id)` 打散初始相位，每次 Tick 后下一周期取 $T_{\text{tier}}(1 + \text{jitter})$（$\text{jitter} \in [-10\%, +10\%]$），避免整块激活时同帧算力共振。

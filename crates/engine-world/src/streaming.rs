@@ -88,6 +88,11 @@ pub struct StreamingConfig {
     pub preload_margin_m: f32,
     /// Distant HLOD visibility horizon in metres (default `1024.0`; managed by HLOD representation).
     pub hlod_horizon_m: f32,
+    /// Soft budget for decoded aggregate geometry, excluding in-flight IO.
+    /// Visible, prewarmed and frame-pinned data remain valid even under pressure.
+    pub hlod_cache_bytes: u64,
+    /// Retire idle cooked geometry after this many presentation frames.
+    pub hlod_cache_idle_frames: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elevated_horizon: Option<ElevatedHorizon>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +124,8 @@ impl Default for StreamingConfig {
             loading_range_m: 256.0,
             preload_margin_m: 128.0,
             hlod_horizon_m: 1024.0,
+            hlod_cache_bytes: 128 * 1024 * 1024,
+            hlod_cache_idle_frames: 120,
             elevated_horizon: None,
             view_coverage: None,
             representation: None,

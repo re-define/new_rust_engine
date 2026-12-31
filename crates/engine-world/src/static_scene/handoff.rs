@@ -77,6 +77,8 @@ struct Change {
 #[derive(Default)]
 pub struct Handoffs {
     directory: Weak<StaticPage>,
+    archive_meshes:
+        std::collections::HashMap<engine_core::AssetId, Arc<engine_assets::StreamedMeshLease>>,
     previous: Cut,
     next: Cut,
     active: BTreeMap<u32, Change>,
@@ -121,7 +123,34 @@ impl Handoffs {
                 frame.clipped_transitions |= self.trim_boundary(edge, budget);
             }
         }
+        self.pin_transitions(pages, frame);
         std::mem::swap(&mut self.previous, &mut self.next);
+    }
+
+    fn pin_transitions(&mut self, pages: &[Arc<StaticPage>], frame: &mut StaticFrame) {
+        // A transition can be invisible for one frame and return during a pan.
+        // Carry its source lease even if no outgoing rows were emitted this time.
+        if !self.archive_meshes.is_empty() {
+            let mut pin = |id: u32| {
+                let key = pages[id as usize].mesh;
+                if let Some(lease) = self.archive_meshes.get(&key) {
+                    frame
+                        .archive_meshes
+                        .entry(key)
+                        .or_insert_with(|| Arc::clone(lease));
+                }
+            };
+            for (&id, change) in &self.active {
+                pin(id);
+                for &child in &change.children {
+                    pin(child);
+                }
+            }
+            for &id in self.boundary.keys() {
+                pin(id);
+            }
+        }
+        self.archive_meshes.clone_from(&frame.archive_meshes);
     }
 
     fn discover(&mut self, pages: &[Arc<StaticPage>]) {

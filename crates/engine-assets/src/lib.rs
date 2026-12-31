@@ -57,7 +57,10 @@ pub use foliage::{
     skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
 pub use gltf_loader::{GltfSceneData, gltf_dependencies, load_gltf_scene};
-pub use registry::{Asset, AssetCursor, AssetRecord, AssetRegistry, MeshSnapshot, TypedAssetDelta};
+pub use registry::{
+    Asset, AssetCursor, AssetRecord, AssetRegistry, MeshSnapshot, StreamedMeshLease,
+    TypedAssetDelta,
+};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use static_page::{
     ClusterGeometryComponent, FAST_GEO_PAGE_BIT, GeometryMode, RepresentationStats, StaticFrame,
