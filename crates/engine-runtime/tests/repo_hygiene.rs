@@ -320,7 +320,7 @@ fn check_gates(groups: &[Gate], sources: &[Source]) -> Result<()> {
         ("native-input", "crates/engine-input/src/", 1),
         ("native-audio", "crates/engine-audio/src/", 2),
         ("optics", "crates/engine-render-core/src/optics_tests.rs", 1),
-        ("gpu", "crates/engine-gpu-tests/tests/", 4),
+        ("gpu", "crates/engine-gpu-tests/tests/", 5),
         ("dlss", "crates/engine-gpu-tests/tests/", 2),
     ];
     let mut names = BTreeSet::new();

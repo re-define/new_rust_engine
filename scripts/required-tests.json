@@ -63,6 +63,7 @@
       "afterlight_daylight_vsm_shades_the_market_and_recovers",
       "meadow_ground_follows_seasons_and_returns_to_summer",
       "parent_culling_preserves_ordered_froxel_lists",
+      "clustered_and_mega_froxel_preserve_the_last_light_at_capacity",
       "startup_and_evaluation_failure_leave_a_complete_native_frame"
     ]
   },

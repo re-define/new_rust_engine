@@ -51,7 +51,7 @@
 
 | 测试模块 | 核对不变量 |
 | :--- | :--- |
-| [Froxel 光源网格](../../crates/engine-gpu-tests/tests/light_grid.rs) | 单级与分层 Froxel 光源列表逐格、逐序对照。 |
+| [Froxel 光源网格](../../crates/engine-gpu-tests/tests/light_grid.rs) | 单级与分层列表逐格、逐序对照。[末位光源](../../crates/engine-gpu-tests/tests/gpu_suite/blocks.rs)在满载时验证 MegaLights 与 Clustered，后者再跨越 1,024 及打包边界，逐帧与单灯像素比较。 |
 | [显存、阴影与表面热切](../../crates/engine-gpu-tests/tests/gpu_suite/memory_and_shadows.rs)（[`shadows.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/memory_and_shadows/shadows.rs)、[`surfaces.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/memory_and_shadows/surfaces.rs)） | 页池按需增长（`MemoryClass::GeometryPool` 与 `geom_pool_bytes()` 一致）；1 B 诊断阈值下流送仍推进；641×359 可见性回读增删分配恢复原账本；VSM 重试/静态缓存、无 TAA GI 历史、热切表面、N−2 帧反馈、30 帧堆采样、检查器订阅、排空后零残留与两帧时间线甘特图回收。 |
 | [大世界与静态块](../../crates/engine-gpu-tests/tests/gpu_suite/afterlight_world.rs)、[`blocks.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/blocks.rs)、[`continuity.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/continuity.rs) | 374 源区块烘焙回读、街灯卸载回访、高空爬升树块流送、9,216 传统可见实例编号与 6 机位 HLOD 切换连续性。 |
 | [NDAG 流送与合成几何](../../crates/engine-gpu-tests/tests/gpu_suite/ndag.rs)（[`synthetic.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/ndag/synthetic.rs)） | `.ndag` v13 都市遍历审计、按需页流送、样本拒收、宽索引分段、透明裁剪、Morton 遮挡恢复与混合权重蒙皮包围盒。 |

@@ -331,10 +331,10 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
 }
 
 /// Exercise both stochastic MegaLights (full MAX_LIGHTS froxel, last vs first slot)
-/// and Clustered direct lighting (sweeping 1024 down to 1 across packed lane boundaries).
+/// and Clustered direct lighting (sweeping from MAX_LIGHTS to 1 across packed lane boundaries).
 #[test]
 #[ignore = "requires a Vulkan device"]
-fn clustered_and_mega_froxel_preserve_all_1024_lights() -> Result<()> {
+fn clustered_and_mega_froxel_preserve_the_last_light_at_capacity() -> Result<()> {
     let (mut engine, cam, validation) = fixture([320, 180])?;
     check_mega_froxel_max_lights(&mut engine, &cam)?;
     check_clustered_froxel_sweep(&mut engine, &cam)?;
@@ -399,7 +399,7 @@ fn check_mega_froxel_max_lights(engine: &mut EngineRuntime, cam: &CameraSnapshot
 }
 
 fn check_clustered_froxel_sweep(engine: &mut EngineRuntime, cam: &CameraSnapshot) -> Result<()> {
-    // Phase 2: Clustered direct sweep across packed index lanes and group boundaries (1024..=1).
+    // Phase 2: Clustered direct sweep across packed index lanes and group boundaries.
     engine.render_config.options.direct = DirectMode::Clustered;
     engine.render_config.options.reflections = engine_render_core::SurfaceMode::Off;
     engine.render_config.options.transmission = engine_render_core::SurfaceMode::Off;
@@ -442,8 +442,30 @@ fn check_clustered_froxel_sweep(engine: &mut EngineRuntime, cam: &CameraSnapshot
     };
     let off = sample(engine, MAX_LIGHTS)?[4];
     let mut sweep = Vec::new();
+    let capacity = MAX_LIGHTS as usize;
     for limit in [
-        1024usize, 1023, 999, 792, 672, 552, 513, 512, 500, 260, 256, 128, 64, 33, 32, 20, 3, 2, 1,
+        capacity,
+        capacity - 1,
+        1025,
+        1024,
+        1023,
+        999,
+        792,
+        672,
+        552,
+        513,
+        512,
+        500,
+        260,
+        256,
+        128,
+        64,
+        33,
+        32,
+        20,
+        3,
+        2,
+        1,
     ] {
         while ids.len() > limit {
             engine.world.despawn(ids.pop().unwrap());
