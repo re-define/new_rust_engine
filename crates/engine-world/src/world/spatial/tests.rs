@@ -103,6 +103,48 @@ fn blocked_destination_retries_without_losing_the_source() -> Result<()> {
 }
 
 #[test]
+fn partial_migration_invalidates_stationary_streaming_even_after_a_failed_retry() -> Result<()> {
+    let mut w = World::new(Default::default(), 1)?;
+    let first = mobile(&mut w, DVec3::ONE)?;
+    let second = mobile(&mut w, DVec3::ONE)?;
+    let here = StreamSources::camera(DVec3::ONE);
+    let tick = |w: &mut World, frame| {
+        w.stream_frame_view(here, crate::StreamView::default(), frame, Some(0.016))
+    };
+    tick(&mut w, 1)?;
+    assert_eq!(tick(&mut w, 2)?.skipped_updates, 1);
+
+    let away = DVec3::Z * 5000.;
+    let outside = w.chunk_origin(IVec3::X * (i16::MAX as i32 + 1));
+    w.set_world_transform(first, away, Quat::IDENTITY, None);
+    w.set_world_transform(second, outside, Quat::IDENTITY, None);
+    assert!(w.migrate_dirty().is_err());
+    assert_eq!(w.last_streaming_stats.migrations_this_frame, 1);
+    assert_eq!(
+        w.location(first).unwrap().chunk_coord(),
+        w.chunk_coord_for_pos(away)
+    );
+    assert_eq!(w.location(second).unwrap().chunk_coord(), IVec3::ZERO);
+    assert!(w.migrate_dirty().is_err());
+    assert_eq!(w.last_streaming_stats.migrations_this_frame, 0);
+
+    // No new crossing will invalidate the cached view after this correction.
+    w.set_world_transform(second, DVec3::ONE, Quat::IDENTITY, None);
+    let next = tick(&mut w, 3)?;
+    assert_eq!(
+        (next.migrations_this_frame, next.archived_this_frame),
+        (0, 1)
+    );
+    assert!(!w.is_alive(first) && w.is_alive(second));
+    assert_eq!(w.arena().used_blocks_count(), 1);
+    assert_eq!(w.update_streaming(away)?.restored_this_frame, 1);
+    assert!(!w.is_alive(first));
+    let (restored, _) = w.query::<crate::MeshComponent>().next().unwrap();
+    assert_eq!(w.world_position(restored), Some(away));
+    Ok(())
+}
+
+#[test]
 fn full_arena_can_rehome_an_isolated_actor_and_hysteresis_avoids_ping_pong() -> Result<()> {
     let mut w = World::new(Default::default(), 1)?;
     let id = mobile(&mut w, DVec3::ONE)?;

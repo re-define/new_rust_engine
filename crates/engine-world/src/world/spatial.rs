@@ -390,6 +390,21 @@ impl World {
         on_full: &mut dyn FnMut(&mut World, &MigrationRequest) -> Result<Recovery>,
     ) -> Result<u32> {
         self.last_streaming_stats.migrations_this_frame = 0;
+        let result = self.commit_crossings::<REVALIDATE>(requests, on_full);
+        // Earlier moves remain committed even if a later request failed.
+        // A retry may have no crossings left to invalidate a stationary view.
+        let moved = self.last_streaming_stats.migrations_this_frame;
+        if moved != 0 {
+            self.partition.bump_structural_epoch();
+        }
+        result.map(|()| moved)
+    }
+
+    fn commit_crossings<const REVALIDATE: bool>(
+        &mut self,
+        requests: &[MigrationRequest],
+        on_full: &mut dyn FnMut(&mut World, &MigrationRequest) -> Result<Recovery>,
+    ) -> Result<()> {
         let mut routes = None;
         for req in requests {
             let Some(&src_loc) = self.registry.location(req.entity) else {
@@ -434,10 +449,7 @@ impl World {
             }
             self.last_streaming_stats.migrations_this_frame += 1;
         }
-        if self.last_streaming_stats.migrations_this_frame != 0 {
-            self.partition.bump_structural_epoch();
-        }
-        Ok(self.last_streaming_stats.migrations_this_frame)
+        Ok(())
     }
 }
 
