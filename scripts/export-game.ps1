@@ -35,6 +35,7 @@ function Invoke-BuiltGame([string]$File, [string[]]$Options) {
     if ($LASTEXITCODE -ne 0) { throw "Player returned $LASTEXITCODE" }
 }
 
+. (Join-Path $PSScriptRoot 'release-binary.ps1')
 $triple = 'x86_64-pc-windows-msvc'
 Push-Location -LiteralPath (Split-Path -LiteralPath $CargoManifest)
 try {
@@ -43,18 +44,12 @@ try {
         $flags += "--remap-path-prefix=$projectDir=project"
     }
     $config = "target.$triple.rustflags=" + (ConvertTo-Json $flags -Compress)
-    $build = @('build','--release','--locked','--manifest-path',$CargoManifest,'--target',$triple,'--config',$config,'--package',$player,'--bin',$player,'--message-format=json-render-diagnostics')
+    $build = @('--manifest-path',$CargoManifest,'--target',$triple,'--config',$config)
     if ($Offline) { $build += '--offline' }
-    $artifacts = @(cargo @build | ForEach-Object {
-        $record = ConvertFrom-Json -InputObject $_ -AsHashtable
-        if ($record.reason -eq 'compiler-artifact' -and $record.target.name -eq $player -and $record.executable) {
-            $record.executable
-        }
-    })
-    if ($LASTEXITCODE -ne 0 -or $artifacts.Count -ne 1) { throw "Failed to build $player" }
+    $binary = Build-ReleaseBinary -Name $player -Options $build
     $options = @('--project',$Project,'--export',$Destination)
     if ($Assets) { $options += @('--assets',$Assets) }
-    Invoke-BuiltGame $artifacts[0] $options
+    Invoke-BuiltGame $binary $options
     $installed = Join-Path $Destination $manifest.export.executable
     Invoke-BuiltGame $installed @('--verify')
     Write-Host "Ready $installed"

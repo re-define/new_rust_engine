@@ -1,4 +1,19 @@
 #requires -Version 7.0
+function Get-InstalledPlayer([string]$Directory) {
+    $project = Get-Content -LiteralPath (Join-Path $Directory 'data/game.json') -Raw | ConvertFrom-Json
+    $package = Get-Content -LiteralPath (Join-Path $Directory 'package.json') -Raw | ConvertFrom-Json
+    $file = $project.export.executable
+    if ($file -isnot [string] -or $file -cne $package.executable -or
+        $file.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or [IO.Path]::GetExtension($file) -ine '.exe') {
+        throw "Invalid player name or package index mismatch in $Directory"
+    }
+    $item = Get-Item -LiteralPath (Join-Path $Directory $file)
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular player executable: $file"
+    }
+    return $item.FullName
+}
+
 # Run from the exported directory with no Cargo, source tree or SDK search paths.
 function Invoke-Player {
     param([string]$Name, [string[]]$Options, [string]$ExpectedFailure, [switch]$CloseStdout)

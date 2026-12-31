@@ -59,28 +59,7 @@ function Assert-QualityReport {
     }
 }
 
-# Cargo can select a target triple or a non-default directory.
-# Only launch the binary from this successful invocation.
-function Build-Studio {
-    $log = Join-Path $reports 'release.log'
-    Write-Host '==> cargo build --release --locked -p citadel-studio'
-    $messages = & cargo build --release --locked -p citadel-studio --message-format=json-render-diagnostics 2> $log
-    $code = $LASTEXITCODE
-    Get-Content -LiteralPath $log | Write-Host
-    if ($code -ne 0) { throw "Studio build failed (cargo exit $code)" }
-    $binaries = @(
-        foreach ($line in $messages) {
-            $item = $line | ConvertFrom-Json
-            if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'citadel-studio' -and $item.target.kind -contains 'bin') {
-                $item.executable
-            }
-        }
-    )
-    if ($binaries.Count -ne 1 -or -not (Test-Path -LiteralPath $binaries[0] -PathType Leaf)) {
-        throw 'Expected one citadel-studio executable from Cargo'
-    }
-    return $binaries[0]
-}
+. (Join-Path $PSScriptRoot 'release-binary.ps1')
 
 function Invoke-GpuChecks {
     $tests = @('test', '--release', '--locked', '-p')
@@ -91,7 +70,7 @@ function Invoke-GpuChecks {
         Invoke-CargoCheck 'dlss-clippy' @('clippy', '--locked', '-p', 'engine-gpu-tests', '--features', 'dlss', '--all-targets', '--', '-D', 'warnings')
         Invoke-CargoCheck 'dlss' ($tests + @('engine-gpu-tests', '--features', 'dlss') + $serial)
     }
-    $studio = Build-Studio
+    $studio = Build-ReleaseBinary -Name 'citadel-studio' -Log (Join-Path $reports 'release.log')
 
     foreach ($scene in 'afterlight', 'meadow') {
         $frames = if ($scene -eq 'afterlight') { 40 } else { 60 }

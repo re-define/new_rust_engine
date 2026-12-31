@@ -112,7 +112,7 @@ function Get-Installation {
 
 Assert-Condition ($IsWindows -and [Environment]::Is64BitOperatingSystem) 'Requires Windows x64'
 $Game = (Get-Item -LiteralPath $Game).FullName
-$exe = (Get-Item -LiteralPath (Join-Path $Game 'SkywayRelay.exe')).FullName
+$exe = Get-InstalledPlayer $Game
 $Report = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Report)
 Assert-Condition (-not (Test-Path -LiteralPath $Report)) "Choose a new report directory $Report"
 Assert-Condition (-not $Report.StartsWith("$Game\", [StringComparison]::OrdinalIgnoreCase)) 'Keep reports outside the installation'

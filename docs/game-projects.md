@@ -52,7 +52,7 @@ $game = Join-Path $env:LOCALAPPDATA "Programs/NewRustEngine-Games/Skyway-$(Get-D
 pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -Assets assets -Destination $game
 ```
 
-[发布脚本](../scripts/export-game.ps1)从清单读取 Cargo 包名，只构建对应二进制。构建指定 MSVC x64、静态 C 运行库、Release 和已锁定依赖。已备齐依赖可加 `-Offline`。发布目标须使用新目录，脚本不会覆盖已有安装。成功时输出 `Ready` 和程序位置。脚本默认用项目旁的 `player/Cargo.toml`，可用 `-CargoManifest` 指向其他入口。实际程序路径由 Cargo 返回，支持自定义构建目录。
+[发布脚本](../scripts/export-game.ps1)从清单读取 Cargo 包名，只构建对应二进制。构建指定 MSVC x64、静态 C 运行库、Release 和已锁定依赖。已备齐依赖可加 `-Offline`。发布目标须使用新目录，脚本不会覆盖已有安装。成功时输出 `Ready` 和程序位置。脚本默认用项目旁的 `player/Cargo.toml`，可用 `-CargoManifest` 指向其他入口。[发布构建](../scripts/release-binary.ps1)只采用本次 Cargo 返回的唯一同名二进制，支持自定义构建目录。[窗口验收](../games/skyway/player-process.ps1)在安装目录核对 `data/game.json` 的 `export.executable` 与 `package.json` 的 `executable`，拒绝跨目录路径和链接。
 
 | 位置 | 内容 | 谁写入 |
 | --- | --- | --- |

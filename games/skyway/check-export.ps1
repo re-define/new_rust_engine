@@ -70,7 +70,7 @@ try {
         ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Report 'export.log')
     if ($LASTEXITCODE -ne 0) { throw "Skyway export failed (exit $LASTEXITCODE)" }
     Assert-ScratchDirectory
-    $exe = (Get-Item -LiteralPath (Join-Path $Game 'SkywayRelay.exe')).FullName
+    $exe = Get-InstalledPlayer $Game
     $playerHash = (Get-FileHash -LiteralPath $exe).Hash
     $packageHash = (Get-FileHash -LiteralPath "$Game/package.json").Hash
     Test-PackageRejection

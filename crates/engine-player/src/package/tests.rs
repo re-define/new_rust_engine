@@ -66,27 +66,35 @@ fn player_rejects_shadowed_file_records_in_an_otherwise_valid_index() -> Result<
     Ok(())
 }
 
+const MODEL_WITH_BUFFER: &str =
+    r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"part.bin","byteLength":4}]}"#;
+
+fn model_scene(zone: &Path, models: serde_json::Value) -> Result<PathBuf> {
+    let file = create_new_project(zone, "Room")?;
+    let mut scene: serde_json::Value = read_json(&file)?;
+    scene["assets"] = models;
+    fs::write(&file, serde_json::to_vec(&scene)?)?;
+    Ok(file)
+}
+
 #[test]
 fn player_collects_model_dependencies_even_when_also_listed_as_raw_assets() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let file = create_new_project(&root.join("zone"), "Room")?;
-    let mut scene: serde_json::Value = read_json(&file)?;
     let name = if cfg!(windows) {
         "MODEL.asset"
     } else {
         "model.asset"
     };
-    scene["assets"] = json!([{"id":"model", "kind":"model", "path":name}]);
-    fs::write(&file, serde_json::to_vec(&scene)?)?;
+    let file = model_scene(
+        &root.join("zone"),
+        json!([{"id":"model","kind":"model","path":name}]),
+    )?;
     let mut doc = manifest();
     doc["assets"] = json!(["model.asset"]);
     let assets = root.join("assets");
     fs::create_dir(&assets)?;
-    fs::write(
-        assets.join("model.asset"),
-        r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"part.bin","byteLength":4}]}"#,
-    )?;
+    fs::write(assets.join("model.asset"), MODEL_WITH_BUFFER)?;
     let project = write_project(root, doc.clone())?;
     let staging = root.join("stage/data");
     assert!(Copies::collect(&project, &staging).is_err());
@@ -106,21 +114,20 @@ fn nested_asset_root_keeps_scene_precedence_and_relocates_fallback_models() -> R
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let zone = root.join("zone");
-    let file = create_new_project(&zone, "Room")?;
-    let mut scene: serde_json::Value = read_json(&file)?;
-    scene["assets"] = json!([
-        {"id":"local", "kind":"model", "path":"local.asset"},
-        {"id":"fallback", "kind":"model", "path":"other.asset"},
-    ]);
-    fs::write(&file, serde_json::to_vec(&scene)?)?;
-    let model = r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"part.bin","byteLength":4}]}"#;
+    let file = model_scene(
+        &zone,
+        json!([
+            {"id":"local", "kind":"model", "path":"local.asset"},
+            {"id":"fallback", "kind":"model", "path":"other.asset"},
+        ]),
+    )?;
     let local = zone.join("assets");
-    fs::write(local.join("local.asset"), model)?;
+    fs::write(local.join("local.asset"), MODEL_WITH_BUFFER)?;
     fs::write(local.join("part.bin"), b"near")?;
     let library = zone.join("development");
     fs::create_dir(&library)?;
     fs::write(library.join("local.asset"), b"shadowed")?;
-    fs::write(library.join("other.asset"), model)?;
+    fs::write(library.join("other.asset"), MODEL_WITH_BUFFER)?;
     fs::write(library.join("part.bin"), b"far!")?;
     let game = root.join("game.json");
     fs::write(&game, serde_json::to_vec(&manifest())?)?;
