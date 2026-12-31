@@ -12,7 +12,8 @@ use crate::asset::{
     VfxRenderer, VfxSystemAsset, VfxSystemId,
 };
 use crate::gpu_types::{
-    GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_SPAWN_BATCHES, GPU_VFX_PERSISTENT_EMITTERS, VfxFramePacket,
+    GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_PARTICLES, GPU_VFX_MAX_SPAWN_BATCHES,
+    GPU_VFX_PERSISTENT_EMITTERS, VfxFramePacket,
 };
 use compile::{encode_dynamic_light, encode_emitter, encode_spawn_batch, world_offset};
 use engine_core::EntityId;
@@ -413,7 +414,12 @@ impl VfxWorld {
             world_origin,
             ctx,
         ));
-        let spawn_count = es.spawn_count(&em.spawn, ctx.age_s, ctx.alive, world_origin, packet.dt);
+        // cs_spawn writes the shared particle ring in parallel. Advance every emitter
+        // even after exhaustion, but never visit a slot twice in one dispatch.
+        let requested = es.spawn_count(&em.spawn, ctx.age_s, ctx.alive, world_origin, packet.dt);
+        let remaining = u64::from(GPU_VFX_MAX_PARTICLES).saturating_sub(packet.requested_particles);
+        packet.requested_particles += u64::from(requested);
+        let spawn_count = requested.min(remaining as u32);
         if spawn_count > 0 && packet.spawns.len() < GPU_VFX_MAX_SPAWN_BATCHES as usize {
             let seed = self.next_seed();
             let max_life = em.max_lifetime_s();

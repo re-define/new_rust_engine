@@ -139,10 +139,16 @@ impl SpriteEmitterState {
 }
 
 fn accumulate(remainder: &mut f32, amount: f32) -> u32 {
-    *remainder += amount;
-    let whole = remainder.floor() as u32;
-    *remainder -= whole as f32;
-    whole
+    let total = *remainder + amount;
+    let whole = total.floor();
+    // A saturating float-to-u32 cast must not turn an oversized integral part into
+    // future emissions. This also keeps an overflowing distance product out of history.
+    *remainder = if total.is_finite() {
+        total - whole
+    } else {
+        0.0
+    };
+    whole as u32
 }
 
 /// Active spawned Niagara system instance in the world.

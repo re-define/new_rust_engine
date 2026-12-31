@@ -320,3 +320,62 @@ fn descriptor_budget_culling_does_not_replay_bursts_or_motion() {
     assert_eq!(resumed.emitters.len(), 1);
     assert!(resumed.spawns.is_empty());
 }
+
+#[test]
+fn sprite_batches_share_one_ring_without_replaying_excess_on_the_next_frame() {
+    let mut world = VfxWorld::new();
+    let mut system = VfxSystemAsset::new("spill", 1.0);
+    for count in [GPU_VFX_MAX_PARTICLES - 7, u32::MAX, 11] {
+        system = system.with_emitter(VfxEmitterAsset {
+            spawn: EmitterSpawn {
+                bursts: vec![(0., count), (0.05, 5)],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    let id = world.register_system(system);
+    spawn_at_origin(&mut world, id).unwrap();
+    let first = world.tick_and_compile(0.03125, DVec3::ZERO);
+    let batches = |packet: &VfxFramePacket| {
+        packet
+            .spawns
+            .iter()
+            .map(|batch| (batch.header[0], batch.header[1]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(first.emitters.len(), 3);
+    assert_eq!(
+        first.requested_particles,
+        u64::from(GPU_VFX_MAX_PARTICLES) + u64::from(u32::MAX) + 4
+    );
+    assert_eq!(batches(&first), [(0, GPU_VFX_MAX_PARTICLES - 7), (1, 7)]);
+    let next = world.tick_and_compile(0.03125, DVec3::ZERO);
+    assert_eq!(next.requested_particles, 15);
+    assert_eq!(batches(&next), [(0, 5), (1, 5), (2, 5)]);
+}
+
+#[test]
+fn large_distance_spike_cannot_leak_into_stationary_frames() {
+    let mut world = VfxWorld::new();
+    let system = VfxSystemAsset::new("stride", 1.0).with_emitter(VfxEmitterAsset {
+        spawn: EmitterSpawn {
+            per_meter: 1.0e10,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let id = world.register_system(system);
+    let handle = spawn_at_origin(&mut world, id).unwrap();
+    world.set_instance_transform(handle, DVec3::X, Quat::IDENTITY);
+    assert_eq!(
+        world.tick_and_compile(0.03125, DVec3::ZERO).spawns[0].header[1],
+        64
+    );
+    assert!(
+        world
+            .tick_and_compile(0.03125, DVec3::ZERO)
+            .spawns
+            .is_empty()
+    );
+}

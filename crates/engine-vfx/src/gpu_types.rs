@@ -151,6 +151,9 @@ pub struct VfxFramePacket {
     /// True on the first GPU work packet after startup or idle. The render pass also handles scene cuts.
     pub reset_pool: bool,
     pub emitters: Vec<GpuVfxEmitterDesc>,
+    /// Sprite demand after distance and descriptor culling, before the per-frame ring limit.
+    /// One saturated u32 request per uploaded emitter. CPU telemetry only, never a dispatch size.
+    pub requested_particles: u64,
     pub spawns: Vec<GpuVfxSpawnBatch>,
     pub ribbon_quads: Vec<GpuVfxRibbonQuad>,
     pub dynamic_lights: Vec<VfxDynamicLight>,
