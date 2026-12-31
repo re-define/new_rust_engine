@@ -200,6 +200,8 @@ pub(in crate::geometry_streaming) struct ResidentStreamingPage {
     pub(in crate::geometry_streaming) resource_page_idx: u32,
     pub(in crate::geometry_streaming) lod_level: u8,
     pub(in crate::geometry_streaming) last_used_timeline: u64,
+    /// Timeline in the ordered index, even when feedback has renewed this page.
+    pub(in crate::geometry_streaming) lru_timeline: u64,
     /// A page cannot be evicted while any of its children are resident.
     pub(in crate::geometry_streaming) child_resident_count: u32,
     pub(in crate::geometry_streaming) fixup: FixupChunk,

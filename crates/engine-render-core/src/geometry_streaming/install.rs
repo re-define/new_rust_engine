@@ -54,6 +54,27 @@ impl GeometryStreamingSystem {
         }
     }
 
+    /// Keep repeated feedback O(1) per visit while free or growable slots remain.
+    /// Only eviction needs an ordered index. Fold all renewals for a slot into
+    /// one move before consulting it, including touches of dependent parents.
+    fn refresh_lru(&mut self) {
+        if !std::mem::take(&mut self.lru_dirty) {
+            return;
+        }
+        for (slot, page) in self.resident_stream.iter_mut().enumerate() {
+            let Some(page) = page else { continue };
+            if page.last_used_timeline != page.lru_timeline {
+                self.lru.touch(
+                    slot as u32,
+                    page.lod_level.into(),
+                    Some(page.lru_timeline),
+                    page.last_used_timeline,
+                );
+                page.lru_timeline = page.last_used_timeline;
+            }
+        }
+    }
+
     /// Filter by staging space while selecting a victim. Insufficient budget
     /// leaves the LRU, dependency counts and both page tables unchanged.
     fn acquire_slot(
@@ -68,6 +89,7 @@ impl GeometryStreamingSystem {
         if let Some(slot) = self.free_stream_slots.pop() {
             return Ok(Some((slot, 0)));
         }
+        self.refresh_lru();
         let Some(slot) = self.lru.take_oldest(completed, |slot| {
             self.resident_stream[slot as usize]
                 .as_ref()
@@ -252,6 +274,7 @@ impl GeometryStreamingSystem {
             resource_page_idx: page,
             lod_level,
             last_used_timeline: state.timeline,
+            lru_timeline: state.timeline,
             child_resident_count: 0,
             fixup,
             flags,

@@ -17,13 +17,8 @@ impl GeometryStreamingSystem {
             if page.last_used_timeline >= timeline {
                 continue;
             }
-            self.lru.touch(
-                slot,
-                page.lod_level.into(),
-                Some(page.last_used_timeline),
-                timeline,
-            );
             page.last_used_timeline = timeline;
+            self.lru_dirty = true;
             if let Some(asset) = self.assets[page.runtime_asset_id as usize].as_ref() {
                 self.ancestors
                     .extend(asset.parent_slots(page.resource_page_idx).flatten());

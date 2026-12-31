@@ -448,8 +448,15 @@ fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
     let frame = MAX_FRAMES_IN_FLIGHT as u64 + 2;
     system.tick_streaming_and_uploads(&requests, &[], &mut staging, frame, frame - 1, budgets)?;
     assert_eq!(system.stats.stream_pages_resident, 1);
-    system.unregister_asset(again, frame, &deletion);
-    verify_voxel_fallback_retry(&mut system, again, frame, &deletion, &mut staging)
+    // Renew without eviction pressure, then retire the asset before the index
+    // catches up. Reusing the slot must not leave a stale eviction candidate.
+    let next = frame + 1;
+    system.tick_streaming_and_uploads(&requests, &[], &mut staging, next, frame, budgets)?;
+    let page = system.resident_stream.iter().flatten().next().unwrap();
+    assert_eq!(page.last_used_timeline, next);
+    system.unregister_asset(again, next, &deletion);
+    assert!(system.lru.is_empty());
+    verify_voxel_fallback_retry(&mut system, again, next, &deletion, &mut staging)
 }
 
 fn verify_voxel_fallback_retry(

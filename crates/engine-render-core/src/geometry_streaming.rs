@@ -76,8 +76,9 @@ pub struct GeometryStreamingSystem {
     shared_roots: shared_root::SharedRootPool,
     free_stream_slots: Vec<u32>,
     resident_stream: Vec<Option<ResidentStreamingPage>>,
-    /// Stable order by last-use timeline, LOD and physical slot.
+    /// Exactly one entry per resident slot. The age is refreshed before eviction.
     lru: PageLru,
+    lru_dirty: bool,
     assets: Vec<Option<RegisteredDagAsset>>,
     free_asset_ids: Vec<u32>,
     generation: u64,
@@ -181,6 +182,7 @@ impl GeometryStreamingSystem {
             free_stream_slots: Vec::new(),
             resident_stream,
             lru: PageLru::default(),
+            lru_dirty: false,
             assets: Vec::with_capacity(128),
             free_asset_ids: Vec::new(),
             generation: 0,

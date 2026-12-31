@@ -492,7 +492,7 @@ impl GeometryStreamingSystem {
             let page = self.resident_stream[slot as usize].take().unwrap();
             debug_assert_eq!(page.runtime_asset_id, id);
             self.lru
-                .remove(slot, page.lod_level.into(), page.last_used_timeline);
+                .remove(slot, page.lod_level.into(), page.lru_timeline);
             self.pending_parents.remove(&slot);
             self.free_stream_slots.push(slot);
             self.push_clas_event(PageClasEvent::Evicted {
