@@ -18,6 +18,7 @@ engine-rhi-vulkan.workspace = true
 glam.workspace = true
 
 [dev-dependencies]
+engine-shader-build.workspace = true
 tempfile.workspace = true
 
 [build-dependencies]

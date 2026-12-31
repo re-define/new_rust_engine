@@ -105,6 +105,8 @@
 
 ## 验证与排障
 
+PTLAS 与三角簇求交测试使用 [engine-shader-build](engine-shader-build.md) 的生产编译选项，追加 `spvRayQueryKHR`，入管线前核对 TLAS 与输出地址共 16 B。
+
 在仓库根目录运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。
 
 运行 `cargo test --locked -p engine-rhi-vulkan` 后核对真机日志的 `live=0`、`faults=0` 和有效提交数。队列停滞时沿信号值回溯等待链，区分 CPU 帧槽等待与 GPU 时间。

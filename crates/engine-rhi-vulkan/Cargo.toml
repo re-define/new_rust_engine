@@ -15,3 +15,6 @@ engine-rhi.workspace = true
 engine-telemetry.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+engine-shader-build.workspace = true

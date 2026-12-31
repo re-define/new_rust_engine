@@ -1474,6 +1474,7 @@ dependencies = [
  "crossbeam-channel",
  "engine-core",
  "engine-rhi",
+ "engine-shader-build",
  "engine-telemetry",
  "gpu-allocator 0.28.0 (git+https://github.com/Traverse-Research/gpu-allocator?branch=ash-next)",
  "raw-window-handle",

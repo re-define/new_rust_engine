@@ -273,10 +273,12 @@ pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
     fs::write(out_dir.join("compiled_shaders.rs"), code).unwrap();
 }
 
-fn compile_target(t: &ShaderTarget, compiler: &OsStr, shader_dir: &Path, out_dir: &Path) -> usize {
-    let file = format!("{}.slang", t.source);
-    let src = shader_dir.join(&file);
-    let dst = out_dir.join(&t.output);
+fn compiler_command(
+    compiler: &OsStr,
+    t: &ShaderTarget,
+    shader_dir: &Path,
+    generated: Option<&Path>,
+) -> Command {
     let mut command = Command::new(compiler);
     if t.precise {
         command.args(["-fp-mode", "precise"]);
@@ -284,25 +286,69 @@ fn compile_target(t: &ShaderTarget, compiler: &OsStr, shader_dir: &Path, out_dir
     for &(k, v) in &t.defines {
         command.arg(format!("-D{k}={v}"));
     }
-    let status = command
-        .arg(&src)
+    command
+        .arg(shader_dir.join(format!("{}.slang", t.source)))
         .arg("-I")
-        .arg(shader_dir)
-        .arg("-I")
-        .arg(out_dir)
-        .args([
-            "-O2",
-            "-target",
-            "spirv",
-            "-profile",
-            "spirv_1_6",
-            "-matrix-layout-column-major",
-            "-fvk-use-scalar-layout",
-            "-entry",
-            t.entry,
-            "-stage",
-            t.stage,
-        ])
+        .arg(shader_dir);
+    if let Some(dir) = generated {
+        command.arg("-I").arg(dir);
+    }
+    command.args([
+        "-O2",
+        "-target",
+        "spirv",
+        "-profile",
+        "spirv_1_6",
+        "-matrix-layout-column-major",
+        "-fvk-use-scalar-layout",
+        "-entry",
+        t.entry,
+        "-stage",
+        t.stage,
+    ]);
+    command
+}
+
+/// Device tests compile only on demand. Use the production SPIR-V options,
+/// reflect the host push layout and keep diagnostics separate from the module.
+pub fn compile_test_compute(
+    source: &'static str,
+    generated: Option<&Path>,
+    capabilities: &[&str],
+    push_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Error;
+    let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+    let t = ShaderTarget::cs_entry("test", source, "main");
+    let compiler = env::var_os("SLANGC").unwrap_or_else(|| "slangc".into());
+    let mut command = compiler_command(&compiler, &t, &shaders, generated);
+    for capability in capabilities {
+        command.args(["-capability", capability]);
+    }
+    let output = command
+        .output()
+        .map_err(|e| Error::other(format!("invoke {compiler:?} for {source}: {e}")))?;
+    if !output.status.success() {
+        return Err(Error::other(format!(
+            "compile {source} ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let actual = spirv::reflect_push_constant_bytes(&output.stdout)
+        .map_err(|e| Error::other(format!("reflect {source}: {e}")))?;
+    if actual != push_bytes {
+        return Err(Error::other(format!(
+            "{source} requires {actual} push bytes, host supplied {push_bytes}"
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn compile_target(t: &ShaderTarget, compiler: &OsStr, shader_dir: &Path, out_dir: &Path) -> usize {
+    let file = format!("{}.slang", t.source);
+    let dst = out_dir.join(&t.output);
+    let status = compiler_command(compiler, t, shader_dir, Some(out_dir))
         .arg("-o")
         .arg(&dst)
         .status()

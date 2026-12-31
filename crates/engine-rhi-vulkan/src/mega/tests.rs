@@ -184,28 +184,13 @@ struct TestRayPipeline {
 
 impl TestRayPipeline {
     fn new(device: &Arc<VulkanDevice>) -> Result<Self> {
-        let spv = std::env::temp_dir().join(format!("test-ray-{}.spv", std::process::id()));
-        let shader_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../shaders/tests/test_ray.slang");
-        let status =
-            std::process::Command::new(std::env::var_os("SLANGC").unwrap_or("slangc".into()))
-                .arg(&shader_path)
-                .args([
-                    "-profile",
-                    "spirv_1_6",
-                    "-capability",
-                    "spvRayQueryKHR",
-                    "-target",
-                    "spirv",
-                    "-entry",
-                    "main",
-                    "-o",
-                ])
-                .arg(&spv)
-                .status()?;
-        ensure!(status.success(), "test ray shader compilation failed");
-        let bytes = std::fs::read(&spv)?;
-        let _ = std::fs::remove_file(&spv);
+        const PUSH_BYTES: usize = size_of::<[u64; 2]>();
+        let bytes = engine_shader_build::compile_test_compute(
+            "tests/test_ray",
+            None,
+            &["spvRayQueryKHR"],
+            PUSH_BYTES,
+        )?;
         let module = device.create_shader_module(&bytes)?;
         let output = GpuBuffer::new(
             device.clone(),
@@ -216,7 +201,9 @@ impl TestRayPipeline {
             MemoryLocation::GpuToCpu,
         )?;
         let cs = vk::ShaderStageFlags::COMPUTE;
-        let ranges = [vk::PushConstantRange::default().stage_flags(cs).size(16)];
+        let ranges = [vk::PushConstantRange::default()
+            .stage_flags(cs)
+            .size(PUSH_BYTES as u32)];
         let vk = &device.device;
         let (layout, pipeline) = unsafe {
             let layout = vk.create_pipeline_layout(

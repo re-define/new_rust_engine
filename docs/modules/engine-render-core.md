@@ -120,6 +120,8 @@
 
 ## 验证与排障
 
+独立光学测试通过 [engine-shader-build](engine-shader-build.md) 加载生产生成头和编译选项，验证 8 B 输出地址的推送布局，再从设备读回光学与反馈结果。
+
 在仓库根目录运行 `cargo test --locked -p engine-render-core`。
 
 `geometry_streaming::tests::retired_dag_rejects_old_io_and_feedback_after_slot_reuse` 在同一设备上复用资产编号，篡改仍能解码的保底页修补记录，检查拒绝注册与恢复归档后重试。随后用默认预算和单个可用物理槽验证在用保护、时间线完成后回收、待处理队列填满再取消和超额保底页恢复。夹具只检查设备资源与上传计划，未提交合成几何绘制。

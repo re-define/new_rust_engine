@@ -190,7 +190,7 @@ pub trait RenderSystem: Send + Sync {
 | 基础包与工作台 | `engine-gpu-abi` 无生产依赖；`engine-input` 和 `engine-audio` 无工作区依赖；`engine-hud` 仅可直接引用 `engine-gpu-abi`；`engine-ui` 仅经 `engine-telemetry` 接入工作区，遥测仅可直接依赖 `engine-core`、`engine-jobs`。GPUI 系列包（含 `gpui_platform`）仅允许工作台与 Studio 直接引入。 |
 | 工具 | `engine-baker` 依赖路径排除 GPU 执行器、UI、MP4 和 OpenH264；`engine-harness` 经运行时与渲染接口采集，排除 UI 并禁止直连 UAF、资产、渲染内核、渲染特性与 Vulkan 后端；`engine-shader-build` 用作构建依赖。 |
 
-构建依赖与开发依赖不参与上述生产路径遍历。`engine-gpu-tests` 仅允许开发依赖并沿后续生产路径排除 UI，其他包在任何依赖类型中均不得引用测试包。
+构建依赖与开发依赖不参与上述生产路径遍历。`engine-render-core` 和 `engine-rhi-vulkan` 的设备测试用开发依赖复用 `engine-shader-build`。生产渲染器只加载嵌入的字节码。`engine-gpu-tests` 仅允许开发依赖并沿后续生产路径排除 UI，其他包在任何依赖类型中均不得引用测试包。
 
 ### 5.2 特性与源码检查
 
