@@ -235,6 +235,39 @@ pub struct PoseConstraints<'a> {
 }
 
 impl PhysicalPose {
+    /// No pose job runs for a warm, frozen actor. Move the last solved bodies
+    /// with its feet, preserving their offsets and rotations, including ragdolls.
+    pub(crate) fn teleport_frozen(
+        &mut self,
+        world: &mut World,
+        target: DVec3,
+        input: &mut PhysicsInputBuffer,
+        mut invalidate: impl FnMut(EntityId),
+    ) {
+        let Some(owner) = self.bindings.first().map(|(_, b)| b.owner) else {
+            return;
+        };
+        let Some(origin) = world.world_position(owner) else {
+            return;
+        };
+        let delta = target - origin;
+        if let Some((position, _, _)) = &mut self.submitted_root {
+            *position = target;
+        }
+        self.prev_submitted_root = self.submitted_root;
+        for &(id, _) in &self.bindings {
+            let Some(body) = world.spatial_sample(id) else {
+                continue;
+            };
+            let pos = body.position + delta;
+            invalidate(id);
+            world.set_world_transform(id, pos, body.rotation, None);
+            if body.activity.physics {
+                input.teleports.push((id, pos));
+            }
+        }
+    }
+
     fn fill_source_poses(&mut self, palette: &[Mat4], bind_model: &[Mat4]) {
         self.source.clear();
         self.source

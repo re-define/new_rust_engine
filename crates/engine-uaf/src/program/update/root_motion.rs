@@ -196,8 +196,7 @@ impl EvaluationGraph {
         {
             FootIkTrait::update_locks(ctx, inst, planted);
         } else {
-            inst.foot_lock_world = [None; 2];
-            inst.foot_lock_blend = [0.; 2];
+            inst.release_foot_locks();
         }
     }
 }

@@ -30,7 +30,8 @@
 
 - **`AgentRoster`**　`ids()` 提供按注册顺序排列的共享 `Arc<Vec<EntityId>>` 快照。登记时写时复制，重建时按代次与旧槽位保留幸存者并追加稳定排序的新实体，成员未变时维持原资源变更时间戳。
 - **[四域激活](../../crates/engine-sim/src/simulation/agents.rs)**　`AgentSets` 为 Physics、Animation、Mover、AI 分别维护进入与退出距离。活动队列、事件游标与休眠空间索引共同决定候选。存在休眠角色时再检查 `MoverComponent` 的变更行，只将位置改变的休眠角色补入候选，静止视点也能响应外部传送和检查点恢复。
-- **跨区传送**　[稀疏激活](../../crates/engine-sim/src/simulation/agents.rs)从增量中筛出有传送请求的休眠和禁用角色。与冷姿态队列去重后只同步位姿，不增加活跃或后台模拟数。[移动提交](../../crates/engine-sim/src/sim_runtime/movement.rs)在零步、暂停或目的地尚未就绪时也能同步角色和子部件，清除旧插值、运动和 UAF 历史。启用物理时，查询和解算使用同一胶囊中心及形状，禁用时不复活碰撞体。传送当帧跳过移动积分，后续仍按目标区域碰撞驻留判定是否恢复。
+- **传送时序**　[稀疏激活](../../crates/engine-sim/src/simulation/agents.rs)从增量中筛出有传送请求的休眠和禁用角色。项目也可在激活后的 `PreSimulation` 至 `PreMovement` 调用 `MoverComponent::teleport`。移动分派前再查这段时间的变更行，按名册槽位去重，排除已选中的活跃和冷姿态角色。补入的角色只同步最终位姿，下一帧激活仍能读到位置变更。传送当帧跳过移动积分，后续按目标区域碰撞驻留判定是否恢复。
+- **跨区传送**　[移动提交](../../crates/engine-sim/src/sim_runtime/movement.rs)在零步、暂停或目的地尚未就绪时也同步角色和子部件，清除旧插值与运动历史。物理启用时查询和解算使用同一胶囊中心及形状，禁用时不复活碰撞体。已有姿态冻结时保留调色板，清除 UAF 历史、脚部世界锁点和接触权重。[骨骼碰撞体](../../crates/engine-sim/src/physical.rs)随脚底位移平移，保留各自朝向。恢复动画时，上一帧异步解算的动力学反馈按传送后的角色原点转回局部空间。
 - **后台调度**　LOD 输入按槽序合并全速与后台队列，休眠角色跳过采样。暂停保留错峰标志。唯一后台角色每累计 `0.25 s` 更新一次，计时随世界、实体代次和后台成员变化而重置。多人按 250 桶错峰调度。`AgentCounts.active` 从唤醒队列扣除降频姿态，`reduced`、`background` 与 `dormant` 分列统计。
 - **FastGeo 物理绑定**　`FastGeoBindings` 按最终挂载状态生成查询和解算共用的更新包。每次绑定使用单调递增的句柄段，替换时整体退役。碰撞代理未到齐的区块会阻止移动查询，相关资产到达或热更后重建，卸载立即取消等待。只在消息断档和切换世界时全量核对。
 - **[物理激活](../../crates/engine-sim/src/simulation/bodies/activity.rs)**　`BodyBindings::refresh_activity` 消费驻留事件与代理增量，在预加载时撤销跟踪，重入时按实体代次去重。漏读事件后从激活页重建候选。激活距离由 `SpatialSample`、碰撞半径和大型静态地面的 `PhysicsShape::xz_bounding_radius` 确定。直接生成的实体可能已启用物理域但仅带 `PHYSICS_CAPABLE`，批末同时核对域位与 `PHYSICS_ACTIVE`，保留 Mover 所需的静态支撑。
@@ -104,7 +105,8 @@ $$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}
 核对暂停、单步、掉帧补步和镜头切换时的步号、消息与提取顺序。资源缺失先区分尚未发布、已降为 Loaded 和已卸载，再查仿真域是否激活。
 
 - [物理回归](../../crates/engine-sim/src/simulation/tests/bodies.rs)用射线核对事件断档后的平台位置，并通过 `PhysicsInputBuffer`、`QueryWorld` 和 Mover 核对弹跳、支撑保持与重新绑定。测试直接在物理输入包中指定表面冲量。
-- [休眠回归](../../crates/engine-sim/src/simulation/tests/agents.rs)在 2,048 个角色中只传送一个休眠角色，核对检查数与工作队列，并验证槽位复用后的后台计时。[散布回归](../../crates/engine-sim/src/higen.rs)核对更换生成器后查询碰撞体的数量、旧页释放及同键新页是否保留。
+- [休眠回归](../../crates/engine-sim/src/simulation/tests/agents.rs)在 2,048 个角色中核对激活后传送的去重、检查数和次帧唤醒，并验证槽位复用后的后台计时。[散布回归](../../crates/engine-sim/src/higen.rs)核对更换生成器后查询碰撞体的数量、旧页释放及同键新页是否保留。
+- [跨区回归](../../crates/engine-sim/src/sim_runtime/tests.rs)从 `PreMovement` 连续传送禁用角色，核对根与子部件的区块、提取位置及运动历史。[暂停回归](../../crates/engine-sim/src/sim_runtime/tests/teleports.rs)分别检查普通与固定步动画的脚部锁定，以及运动学和动力学骨骼在跨区当帧、次帧和恢复动画时的查询与局部姿态。
 - [姿态回归](../../crates/engine-sim/src/sim_runtime/animation/publication/tests.rs)交替归还两块缓冲，检查休眠角色的矩阵和恢复次数。[调度回归](../../crates/engine-sim/src/graph/tests.rs)核对注册失败后的同名重试及不连续节点的内联、并行提交顺序。
 
 ### 关联文档

@@ -1,6 +1,8 @@
 use super::*;
 use std::thread;
 
+mod teleports;
+
 struct MoveOnce {
     parallel: bool,
     caller: thread::ThreadId,
@@ -169,7 +171,10 @@ fn sim_runtime_steps_physics_mover_and_extracts_snapshot_pure_cpu() -> Result<()
     let actor = sim.world.spawn(engine_world::EntitySpawnDesc {
         mesh: floor_mesh.id,
         world_position: DVec3::new(0.0, 0.05, 0.0),
-        tags: EntityTags::VISIBLE | EntityTags::MOVABLE | EntityTags::PHYSICS_CAPABLE,
+        tags: EntityTags::SPATIALLY_LOADED
+            | EntityTags::VISIBLE
+            | EntityTags::MOVABLE
+            | EntityTags::PHYSICS_CAPABLE,
         ..Default::default()
     })?;
     assert!(sim.add_agent(NpcAgent {
@@ -252,12 +257,67 @@ fn sim_runtime_steps_physics_mover_and_extracts_snapshot_pure_cpu() -> Result<()
             sim.recycle_snapshot_buffers(out.snapshot.into_buffers());
         }
     }
-    let out = sim.step_cpu(cam, FrameInput::BENCHMARK)?;
+    let out = sim.step_cpu(cam.clone(), FrameInput::BENCHMARK)?;
     assert!(out.time.steps.count > 0);
     assert!(
         sim.world.world_position(actor).unwrap().z > 0.,
         "the teleport must only be consumed once"
     );
+    sim.recycle_snapshot_buffers(out.snapshot.into_buffers());
+
+    // A warm, disabled actor is absent from the activation and cold-pose queues.
+    // A project can still teleport it after activation, on a paused frame.
+    let part = sim.world.spawn(engine_world::EntitySpawnDesc {
+        mesh: floor_mesh.id,
+        world_position: sim.world.world_position(actor).unwrap(),
+        tags: EntityTags::SPATIALLY_LOADED | EntityTags::VISIBLE | EntityTags::MOVABLE,
+        ..Default::default()
+    })?;
+    sim.world.insert_component(part, crate::AgentPart(actor));
+    sim.world
+        .component_mut::<UafInstance>(actor)
+        .unwrap()
+        .palette = vec![Mat4::IDENTITY];
+    sim.world
+        .component_mut::<crate::AgentPolicy>(actor)
+        .unwrap()
+        .enabled = false;
+    let out = sim.step_cpu(cam.clone(), paused)?;
+    assert!(sim.agents.work.is_empty() && sim.agents.sync_only.is_empty());
+    sim.recycle_snapshot_buffers(out.snapshot.into_buffers());
+    let target = DVec3::X * (f64::from(sim.world.config().chunk_size_m) + 6.);
+    let mut request = Some(target);
+    let edit = sim.systems.add(move |world, _, _| {
+        if let Some(feet) = request.take() {
+            let mover = world.component_mut::<MoverComponent>(actor).unwrap();
+            mover.teleport(DVec3::Y);
+            mover.teleport(feet);
+        }
+    });
+    sim.systems
+        .set_phase(edit, engine_world::Phase::PreMovement);
+    for first in [true, false] {
+        let out = sim.step_cpu(cam.clone(), paused)?;
+        assert_eq!(out.active_npcs, 0);
+        assert_eq!(sim.world.world_position(actor), Some(target));
+        assert!(!sim.agent(actor).unwrap().mover.has_pending_teleport());
+        assert_eq!(out.stream.migrations_this_frame, if first { 2 } else { 0 });
+        for id in [actor, part] {
+            assert_eq!(
+                sim.world.location(id).unwrap().chunk_coord(),
+                sim.world.chunk_coord_for_pos(target)
+            );
+            let item = out
+                .snapshot
+                .scene
+                .instances()
+                .find(|i| i.entity() == id)
+                .unwrap();
+            assert_eq!(item.transform().position, target);
+            assert_eq!(item.motion_valid(), !first);
+        }
+        sim.recycle_snapshot_buffers(out.snapshot.into_buffers());
+    }
     Ok(())
 }
 
@@ -410,12 +470,7 @@ fn shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
     Ok(())
 }
 
-/// Exercise both ECS selection paths (fixed-step and ordinary presentation) alongside
-/// sleeping distant actors in the same live simulation roster.
-#[test]
-fn mixed_graph_clocks_count_actual_work() -> Result<()> {
-    use engine_uaf::GraphDrive;
-
+fn mixed_actor_scene() -> Result<(SimRuntime, CameraSnapshot)> {
     struct Patrol;
     impl AgentBehavior for Patrol {
         fn update(&mut self, _: AgentUpdate<'_>) -> AgentMotion {
@@ -499,7 +554,6 @@ fn mixed_graph_clocks_count_actual_work() -> Result<()> {
             warp_targets: Vec::new(),
         }));
     }
-    let lead = sim.agent_ids()[0];
     let cam = CameraSnapshot {
         world_pos: DVec3::new(0.45, 1.43, 5.),
         target: DVec3::Y * 0.74,
@@ -515,6 +569,17 @@ fn mixed_graph_clocks_count_actual_work() -> Result<()> {
         exposure_ev: 0.,
         jitter_ndc: [0.; 2],
     };
+    Ok((sim, cam))
+}
+
+/// Exercise both ECS selection paths (fixed-step and ordinary presentation) alongside
+/// sleeping distant actors in the same live simulation roster.
+#[test]
+fn mixed_graph_clocks_count_actual_work() -> Result<()> {
+    use engine_uaf::GraphDrive;
+
+    let (mut sim, cam) = mixed_actor_scene()?;
+    let lead = sim.agent_ids()[0];
     let advance = |sim: &mut SimRuntime, input: FrameInput| -> Result<_> {
         let before: u64 = sim.npcs().map(|a| a.uaf.last_evaluation.revision).sum();
         let out = sim.step_cpu(cam.clone(), input)?;

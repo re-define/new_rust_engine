@@ -138,6 +138,32 @@ impl AgentSets {
         self.tick = w.change_tick();
     }
 
+    /// A project may teleport a sleeper in PreSimulation through PreMovement,
+    /// after activation selected this frame's workers. Do not advance the
+    /// activation cursor: it must still notice a moved sleeper next frame.
+    pub(crate) fn collect_late_teleports(&mut self, w: &World, roster: &[EntityId]) {
+        let selected = self.sync_only.len();
+        if self.work.len() + selected == self.size || self.tick == w.change_tick() {
+            return;
+        }
+        let mut activity = w.column_reader::<AgentActivity>();
+        for (id, mover) in w.delta::<MoverComponent>(self.tick).changed() {
+            if mover.has_pending_teleport()
+                && let Some(a) = activity(id)
+                && a.slot < self.size
+                && roster.get(a.slot) == Some(&id)
+                && self.work.binary_search(&a.slot).is_err()
+                && w.has_component::<AgentController>(id)
+            {
+                self.sync_only.push(a.slot);
+            }
+        }
+        if self.sync_only.len() != selected {
+            self.sync_only.sort_unstable();
+            self.sync_only.dedup();
+        }
+    }
+
     fn collect_candidates(&mut self, w: &mut World) -> (AgentRoster, bool) {
         let mut roster = AgentRoster::snapshot(w);
         let missed_messages = w.messages_missed(&self.residency_cursor)

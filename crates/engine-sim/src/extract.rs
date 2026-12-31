@@ -113,8 +113,10 @@ impl ViewFrustum {
 }
 
 impl ExtractionCache {
+    /// Forget both the projection history and interpolated transform on a discontinuity.
     pub fn invalidate_motion(&mut self, id: EntityId) {
         self.previous_models.remove(&id);
+        self.display.remove(&id);
     }
     /// Only retired snapshots can return populated storage. The producer must
     /// validate the source frame and its own layout before retaining any rows.

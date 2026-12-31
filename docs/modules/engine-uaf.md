@@ -199,6 +199,7 @@
 - **Stage A（躯干协同延展）**　全身 IK 分支按骨架原始索引顺序收集子孙节点（跳过当前关节及其之前节点）。对超伸四肢目标累加带 `0.04` 正则化分母的脊柱力矩 $\boldsymbol{\tau} = \sum \frac{\mathbf{r}_i \times \mathbf{e}_i}{\|\mathbf{r}_i\|^2 + 0.04}$ 与骨盆平移误差，迭代 8 次在球半径 $0.44 w_{\max}\text{ m}$ 与扭角 $0.50 w_{\max}\text{ rad}$ 限幅内前倾躯干。
 - **Stage B（解析余弦定理双骨 IK）**　肢体近伸直（$\|\mathbf{b}_0\| < 0.04\text{ m}$）时混入解剖极向量防奇异翻转，一步求肘/膝关节位置：
   $$x_{\text{along}} = \frac{L_1^2 - L_2^2 + D^2}{2D}, \qquad \mathbf{p}_{\text{mid}} = \mathbf{p}_{\text{base}} + x_{\text{along}}\hat{\mathbf{a}} + \sqrt{\max(L_1^2 - x_{\text{along}}^2,\ 0)}\,\hat{\mathbf{b}}$$
+- **暂停中的位姿跳变**　[`UafInstance::reset_frozen_history`](../../crates/engine-uaf/src/traits/presentation.rs)供未执行姿态作业的角色使用。传送后立即解除两脚世界锚、清空接触、姿态历史和降频插值，保留局部姿态和播放状态。角色与附属骨骼的位移由 [engine-sim](engine-sim.md) 提交。
 - **Stage C（LWC `DVec3` 脚部锁定）**　落脚瞬间在 `f64` 世界空间锚定脚踝坐标消除水平滑步，当漂移比 $r = \|\Delta_{xz}\|/(L_1 + L_2) \in [0.125, 0.25]$ 时按 $\operatorname{clamp}(2 - 8r, 0, 1)$ 平滑释放重定基。
 
 ## 修改与扩展

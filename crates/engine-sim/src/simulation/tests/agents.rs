@@ -116,6 +116,25 @@ fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Resul
             if pos == far { &[2047][..] } else { &[] }
         );
     }
+    // The awake actor and an already queued sleeper also receive late edits.
+    // Overlapping requests must not produce duplicate mutable selections.
+    let roster = AgentRoster::snapshot(&w);
+    for slot in [800, 7, 2047, 0] {
+        let mover = w
+            .component_mut::<MoverComponent>(roster.ids()[slot])
+            .unwrap();
+        mover.teleport(mover.state.position);
+    }
+    sets.collect_late_teleports(&w, roster.ids());
+    assert_eq!(sets.work, [0]);
+    assert_eq!(sets.sync_only, [7, 800, 2047]);
+    assert_eq!(sets.counts.checked, 2);
+    for slot in [0, 7, 800, 2047] {
+        let mover = w
+            .component_mut::<MoverComponent>(roster.ids()[slot])
+            .unwrap();
+        assert_eq!(mover.take_teleport(), Some(mover.state.position));
+    }
     w.set_simulation_origins(&[w.component::<MoverComponent>(other).unwrap().state.position])?;
     sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
     assert_eq!(sets.work, [0, 2047]);
@@ -148,6 +167,26 @@ fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Resul
     assert_eq!(sets.work, [2046]);
     assert!(sets.lod_buckets.state(id).is_none());
     assert_eq!(w.component::<AgentActivity>(other).unwrap().slot, 2046);
+
+    // The activation cursor must still see the new feet after the movement
+    // phase consumes the request. No viewer or policy changes can wake it.
+    let roster = AgentRoster::snapshot(&w);
+    let sleeper = roster.ids()[123];
+    w.component_mut::<MoverComponent>(sleeper)
+        .unwrap()
+        .teleport(DVec3::ZERO);
+    sets.collect_late_teleports(&w, roster.ids());
+    assert_eq!(sets.sync_only, [123]);
+    assert_eq!(
+        w.component_mut::<MoverComponent>(sleeper)
+            .unwrap()
+            .take_teleport(),
+        Some(DVec3::ZERO)
+    );
+    sets.refresh(&mut w, DVec3::ZERO, &sim_cfg);
+    assert_eq!(sets.work, [123, 2046]);
+    assert_eq!(sets.counts.checked, 2);
+    assert!(sets.sync_only.is_empty());
     Ok(())
 }
 

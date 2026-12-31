@@ -243,6 +243,21 @@ impl UafInstance {
         }
     }
 
+    pub(crate) fn release_foot_locks(&mut self) {
+        self.foot_lock_world = [None; 2];
+        self.foot_lock_blend = [0.; 2];
+    }
+
+    /// A teleport can arrive while the pose worker is suspended. Keep the
+    /// displayed local pose, but never reuse the old world's contact anchors
+    /// or interpolate across the discontinuity when evaluation resumes.
+    pub fn reset_frozen_history(&mut self) {
+        self.history.clear();
+        self.invalidate_cadence();
+        self.release_foot_locks();
+        self.contacts = Default::default();
+    }
+
     /// Reset cadence interpolation state (used when an actor aliases a crowd leader's
     /// palette so leaving aliasing never interpolates against a stale `prev_pose`).
     #[inline]
@@ -314,8 +329,7 @@ impl PoseWorker {
             inst.history.clear();
         }
         if resized || task.reset {
-            inst.foot_lock_world = [None; 2];
-            inst.foot_lock_blend = [0.; 2];
+            inst.release_foot_locks();
         }
         let graph = task.ctx.bank.graph.evaluation();
         let stage = graph.history;

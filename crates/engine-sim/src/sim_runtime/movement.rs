@@ -185,6 +185,7 @@ impl SimRuntime {
             .world
             .resource::<simulation::AgentRoster>()
             .map_or(&[][..], |r| r.ids());
+        self.agents.collect_late_teleports(&self.world, roster);
         let mut activity = self.world.column_reader::<AgentActivity>();
         let mut movers = self.world.column_reader::<MoverComponent>();
         let mut skeletons = self
@@ -365,7 +366,6 @@ impl SimRuntime {
                     // Invalidate reprojection of the whole character before extraction.
                     for entity in std::iter::once(id).chain(anim.children.iter().copied()) {
                         self.extraction_cache.invalidate_motion(entity);
-                        self.extraction_cache.display.remove(&entity);
                     }
                 } else if let Some((p, q)) = mover.display_pose(view.alpha) {
                     // Rebuild the transient display overrides even when paused.
@@ -429,16 +429,22 @@ impl SimRuntime {
             }
             if res.active || teleported {
                 res.publish_body(phys_in, id, mover);
+                // A frozen actor has no worker to consume this frame's reset flag.
+                if teleported && (skip_simulation || !res.systems.animation) {
+                    if let Some(uaf) = self.world.component_mut::<UafInstance>(id) {
+                        uaf.reset_frozen_history();
+                    }
+                    // Cold actors still publish their first bone targets in PrePhysics.
+                    if !cold && let Some(state) = anim.physical.get_mut(&id) {
+                        state.teleport_frozen(&mut self.world, pos, phys_in, |bone| {
+                            self.extraction_cache.invalidate_motion(bone);
+                        });
+                    }
+                }
                 self.world.set_world_transform(id, pos, visual_rot, None);
                 for &child in &anim.children {
                     self.world.set_world_transform(child, pos, visual_rot, None);
                 }
-            }
-            if teleported
-                && (skip_simulation || !res.systems.animation)
-                && let Some(uaf) = self.world.component_mut::<UafInstance>(id)
-            {
-                uaf.history.clear();
             }
         }
 

@@ -124,8 +124,7 @@ impl UafInstance {
             s.impact = Default::default();
             s.pending = None;
             s.pair = false;
-            self.foot_lock_world = [None; 2];
-            self.foot_lock_blend = [0.; 2];
+            self.release_foot_locks();
             self.history.clear();
         }
     }
@@ -152,8 +151,7 @@ impl TraitStack {
                 .is_some_and(|s| s.step_id.checked_add(1) == Some(id));
         if !state.pair {
             inst.history.clear();
-            inst.foot_lock_world = [None; 2];
-            inst.foot_lock_blend = [0.; 2];
+            inst.release_foot_locks();
         }
         if let Some(rig) = rig {
             let scope = graph.instance_history_scope(inst, ctx.bank.matching_needs_feet());
