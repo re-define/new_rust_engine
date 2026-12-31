@@ -18,7 +18,7 @@
 | 新增场景行为、定时音效和叠加 | [场景作者入口](modules/engine-sim.md) · [音频](modules/engine-audio.md) | [输入](modules/engine-input.md) · [HUD](modules/engine-hud.md) |
 | 修改运动或动画 | [角色移动](modules/engine-mover.md) · [骨架求值](modules/engine-uaf.md) | [物理查询](modules/engine-physics.md) · [共享时钟](modules/engine-core.md) |
 | 改材质、着色器或渲染阶段 | [渲染接口](modules/engine-render-api.md) · [渲染内核](modules/engine-render-core.md) | [布局与 ABI](data-structures-and-abi.md) · [构建器](modules/engine-shader-build.md) · [渲染图](modules/engine-rdg.md) |
-| 排查画质或性能回归 | [评测工具](modules/engine-harness.md) · [验收数据](validation.md) | [真机夹具](modules/engine-gpu-tests.md) · [自动化](automation.md) |
+| 排查画质或性能回归 | [评测工具](modules/engine-harness.md) · [渲染回归对照](validation.md#渲染与着色器复验2026-12-31) | [真机夹具](modules/engine-gpu-tests.md) · [自动化](automation.md) |
 | 拆包、重构或交接维护 | [架构与线程](architecture.md) · [跨包契约](contracts-and-interfaces.md) | [逐包审查](module-review.md) · [架构审计](architecture-audit.md) |
 
 [工程约定](../AGENTS.md)说明基线、测试、提交与交付要求。在仓库根目录执行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts` 可复查索引、分层、源码引用、手册及可执行示例。流送、独立导出与整机检查见[验证套件](automation.md)。
