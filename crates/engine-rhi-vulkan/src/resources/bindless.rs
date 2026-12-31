@@ -2,7 +2,7 @@ use crate::convert::{
     from_vk_descriptor_set, from_vk_pipeline_layout, vk_image_layout, vk_image_view,
 };
 use crate::device::VulkanDevice;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ash::vk::{self, TaggedStructure as _};
 use engine_rhi::{DescriptorSetHandle, ImageLayout, ImageViewHandle, PipelineLayoutHandle};
 use std::sync::{Arc, Mutex};
@@ -123,45 +123,44 @@ fn create_sampler(
     Ok(unsafe { device.create_sampler(&info, None) }?)
 }
 
-fn create_builtin_samplers(device: &ash::Device) -> Result<[vk::Sampler; 4]> {
-    Ok([
-        // Slot 0: Linear + Repeat + 8x Anisotropy
-        create_sampler(
-            device,
-            vk::Filter::LINEAR,
-            vk::SamplerMipmapMode::LINEAR,
-            vk::SamplerAddressMode::REPEAT,
+fn create_builtin_samplers(device: &ash::Device, samplers: &mut [vk::Sampler; 4]) -> Result<()> {
+    use vk::{Filter, SamplerAddressMode as Address, SamplerMipmapMode as Mipmap};
+    // Order is the shader ABI. Slot 2 samples the bordered SVT tile atlas.
+    let settings = [
+        (
+            Filter::LINEAR,
+            Mipmap::LINEAR,
+            Address::REPEAT,
             Some(8.0),
             vk::LOD_CLAMP_NONE,
-        )?,
-        // Slot 1: Nearest + ClampToEdge
-        create_sampler(
-            device,
-            vk::Filter::NEAREST,
-            vk::SamplerMipmapMode::NEAREST,
-            vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        ),
+        (
+            Filter::NEAREST,
+            Mipmap::NEAREST,
+            Address::CLAMP_TO_EDGE,
             None,
             0.0,
-        )?,
-        // Slot 2: Linear + ClampToEdge + 8x Anisotropy for bordered SVT Physical Tile Atlases
-        create_sampler(
-            device,
-            vk::Filter::LINEAR,
-            vk::SamplerMipmapMode::LINEAR,
-            vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        ),
+        (
+            Filter::LINEAR,
+            Mipmap::LINEAR,
+            Address::CLAMP_TO_EDGE,
             Some(8.0),
             vk::LOD_CLAMP_NONE,
-        )?,
-        // Slot 3: Linear + ClampToEdge
-        create_sampler(
-            device,
-            vk::Filter::LINEAR,
-            vk::SamplerMipmapMode::LINEAR,
-            vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        ),
+        (
+            Filter::LINEAR,
+            Mipmap::LINEAR,
+            Address::CLAMP_TO_EDGE,
             None,
             vk::LOD_CLAMP_NONE,
-        )?,
-    ])
+        ),
+    ];
+    for (slot, (filter, mipmap, address, aniso, lod)) in settings.into_iter().enumerate() {
+        samplers[slot] = create_sampler(device, filter, mipmap, address, aniso, lod)
+            .with_context(|| format!("create bindless sampler {slot}"))?;
+    }
+    Ok(())
 }
 
 /// Global Bindless Descriptor Heap (single long-lived DescriptorSet bound once per pass).
@@ -222,8 +221,23 @@ impl BindlessHeap {
             device
                 .device
                 .create_descriptor_set_layout(&layout_info, None)
-        }?;
-
+        }
+        .context("create bindless descriptor set layout")?;
+        // Each native handle goes straight into the final owner. Its destructor
+        // also covers a partially populated heap on any later Vulkan failure.
+        let mut heap = Self {
+            device,
+            pool: vk::DescriptorPool::null(),
+            set_layout,
+            vk_set: vk::DescriptorSet::null(),
+            vk_pipeline_layout: vk::PipelineLayout::null(),
+            set: DescriptorSetHandle::null(),
+            pipeline_layout: PipelineLayoutHandle::null(),
+            samplers: [vk::Sampler::null(); 4],
+            sampled: DescriptorSlots::new(0, Self::MAX_SAMPLED_IMAGES),
+            storage: DescriptorSlots::new(1, Self::MAX_STORAGE_IMAGES),
+        };
+        let vk_device = &heap.device.device;
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -242,13 +256,16 @@ impl BindlessHeap {
             .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
             .max_sets(1)
             .pool_sizes(&pool_sizes);
-        let pool = unsafe { device.device.create_descriptor_pool(&pool_info, None) }?;
+        heap.pool = unsafe { vk_device.create_descriptor_pool(&pool_info, None) }
+            .context("create bindless descriptor pool")?;
 
         let layouts = [set_layout];
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(pool)
+            .descriptor_pool(heap.pool)
             .set_layouts(&layouts);
-        let vk_set = unsafe { device.device.allocate_descriptor_sets(&alloc_info) }?[0];
+        heap.vk_set = unsafe { vk_device.allocate_descriptor_sets(&alloc_info) }
+            .context("allocate bindless descriptor set")?[0];
+        heap.set = from_vk_descriptor_set(heap.vk_set);
 
         let pc_range = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::ALL,
@@ -258,31 +275,23 @@ impl BindlessHeap {
         let pl_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&layouts)
             .push_constant_ranges(&pc_range);
-        let vk_pipeline_layout = unsafe { device.device.create_pipeline_layout(&pl_info, None) }?;
+        heap.vk_pipeline_layout = unsafe { vk_device.create_pipeline_layout(&pl_info, None) }
+            .context("create bindless pipeline layout")?;
+        heap.pipeline_layout = from_vk_pipeline_layout(heap.vk_pipeline_layout);
 
-        let samplers = create_builtin_samplers(&device.device)?;
-        let sampler_infos =
-            samplers.map(|sampler| vk::DescriptorImageInfo::default().sampler(sampler));
+        create_builtin_samplers(vk_device, &mut heap.samplers)?;
+        let sampler_infos = heap
+            .samplers
+            .map(|sampler| vk::DescriptorImageInfo::default().sampler(sampler));
         let sampler_write = [vk::WriteDescriptorSet::default()
-            .dst_set(vk_set)
+            .dst_set(heap.vk_set)
             .dst_binding(2)
             .dst_array_element(0)
             .descriptor_type(vk::DescriptorType::SAMPLER)
             .image_info(&sampler_infos)];
-        unsafe { device.device.update_descriptor_sets(&sampler_write, &[]) };
+        unsafe { vk_device.update_descriptor_sets(&sampler_write, &[]) };
 
-        Ok(Arc::new(Self {
-            device,
-            pool,
-            set_layout,
-            vk_set,
-            vk_pipeline_layout,
-            set: from_vk_descriptor_set(vk_set),
-            pipeline_layout: from_vk_pipeline_layout(vk_pipeline_layout),
-            samplers,
-            sampled: DescriptorSlots::new(0, Self::MAX_SAMPLED_IMAGES),
-            storage: DescriptorSlots::new(1, Self::MAX_STORAGE_IMAGES),
-        }))
+        Ok(Arc::new(heap))
     }
 
     pub fn register_sampled_image(&self, view: ImageViewHandle, layout: ImageLayout) -> u32 {
@@ -355,7 +364,9 @@ impl BindlessHeap {
 
 impl Drop for BindlessHeap {
     fn drop(&mut self) {
-        self.device.release_heap(self.set);
+        if !self.set.is_null() {
+            self.device.release_heap(self.set);
+        }
         unsafe {
             for sampler in self.samplers {
                 self.device.device.destroy_sampler(sampler, None);

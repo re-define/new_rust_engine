@@ -1,125 +1,126 @@
-//! Lock-free per-worker, per-frame-in-flight Vulkan secondary command buffer pools.
+//! Per-worker, per-frame-in-flight Vulkan secondary command buffer pools.
 
 use crate::convert::from_vk_cmd;
 use crate::device::{MAX_FRAMES_IN_FLIGHT, VulkanDevice};
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use ash::vk;
 use engine_rhi::CommandBufferHandle;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
-/// Per-Worker × Per-Frame-in-Flight lock-free Vulkan CommandPool matrix.
-/// Worker `w` exclusively owns `pools[w][frame_slot]` during frame recording,
-/// allowing parallel Secondary Command Buffer recording with zero contention.
+#[derive(Default)]
+struct WorkerFramePool {
+    pool: vk::CommandPool,
+    preallocated: Vec<vk::CommandBuffer>,
+    overflow: Mutex<Vec<vk::CommandBuffer>>,
+    cursor: AtomicUsize,
+}
+
+/// Worker `w` exclusively records into `pools[w][frame_slot]`.
+/// The preallocated path needs no locks, overflow storage is cached across frames.
 pub struct WorkerCommandPools {
     device: Arc<VulkanDevice>,
-    pools: Vec<[vk::CommandPool; MAX_FRAMES_IN_FLIGHT]>,
-    secondary_buffers: Vec<[Vec<vk::CommandBuffer>; MAX_FRAMES_IN_FLIGHT]>,
-    overflow_buffers: Vec<[Mutex<Vec<vk::CommandBuffer>>; MAX_FRAMES_IN_FLIGHT]>,
-    cursors: Vec<[std::sync::atomic::AtomicUsize; MAX_FRAMES_IN_FLIGHT]>,
+    pools: Vec<[WorkerFramePool; MAX_FRAMES_IN_FLIGHT]>,
 }
 
 impl WorkerCommandPools {
     pub fn new(device: Arc<VulkanDevice>, worker_slots: usize, queue_family: u32) -> Result<Self> {
-        anyhow::ensure!(
+        ensure!(
             worker_slots > 0,
             "command pools require at least one worker"
         );
-        let mut pools = Vec::with_capacity(worker_slots);
-        let mut secondary_buffers = Vec::with_capacity(worker_slots);
-        let mut overflow_buffers = Vec::with_capacity(worker_slots);
-        let mut cursors = Vec::with_capacity(worker_slots);
-
-        for _ in 0..worker_slots {
-            let mut per_frame_pools = [vk::CommandPool::null(); MAX_FRAMES_IN_FLIGHT];
-            let mut per_frame_bufs: [Vec<vk::CommandBuffer>; MAX_FRAMES_IN_FLIGHT] =
-                std::array::from_fn(|_| Vec::new());
-            for slot in 0..MAX_FRAMES_IN_FLIGHT {
-                let info = vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(queue_family)
-                    .flags(vk::CommandPoolCreateFlags::TRANSIENT);
-                let pool = unsafe { device.device.create_command_pool(&info, None) }?;
-                per_frame_pools[slot] = pool;
-                // Pre-allocate 8 secondary command buffers per worker per frame slot
-                let alloc_info = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
+        let mut owner = Self {
+            device,
+            pools: Vec::new(),
+        };
+        owner
+            .pools
+            .try_reserve_exact(worker_slots)
+            .with_context(|| format!("reserve command pools for {worker_slots} workers"))?;
+        let info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(queue_family)
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+        for worker in 0..worker_slots {
+            // Drop owns every successful pool before the next fallible operation.
+            owner.pools.push(Default::default());
+            for (slot, frame) in owner.pools[worker].iter_mut().enumerate() {
+                frame.pool = unsafe { owner.device.device.create_command_pool(&info, None) }
+                    .with_context(|| {
+                        format!("create command pool for worker {worker}, slot {slot}")
+                    })?;
+                let allocation = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(frame.pool)
                     .level(vk::CommandBufferLevel::SECONDARY)
                     .command_buffer_count(8);
-                per_frame_bufs[slot] =
-                    unsafe { device.device.allocate_command_buffers(&alloc_info) }?;
+                frame.preallocated =
+                    unsafe { owner.device.device.allocate_command_buffers(&allocation) }
+                        .with_context(|| {
+                            format!(
+                                "preallocate secondary buffers for worker {worker}, slot {slot}"
+                            )
+                        })?;
             }
-            pools.push(per_frame_pools);
-            secondary_buffers.push(per_frame_bufs);
-            overflow_buffers.push(std::array::from_fn(|_| Mutex::new(Vec::new())));
-            cursors.push(std::array::from_fn(|_| {
-                std::sync::atomic::AtomicUsize::new(0)
-            }));
         }
-
-        Ok(Self {
-            device,
-            pools,
-            secondary_buffers,
-            overflow_buffers,
-            cursors,
-        })
+        Ok(owner)
     }
 
-    /// Reset only worker pools that actually recorded commands during `frame_slot`.
+    /// Reset a retired slot before its workers start recording. Keep the cursor
+    /// dirty on a failed reset so retrying cannot silently reuse those commands.
     pub fn reset_frame_slot(&self, frame_slot: usize) -> Result<()> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
-        for w in 0..self.pools.len() {
-            if self.cursors[w][slot].swap(0, std::sync::atomic::Ordering::Relaxed) > 0 {
+        for worker in &self.pools {
+            let frame = &worker[slot];
+            if frame.cursor.load(Ordering::Relaxed) > 0 {
                 unsafe {
-                    self.device.device.reset_command_pool(
-                        self.pools[w][slot],
-                        vk::CommandPoolResetFlags::empty(),
-                    )?;
+                    self.device
+                        .device
+                        .reset_command_pool(frame.pool, vk::CommandPoolResetFlags::empty())?;
                 }
+                frame.cursor.store(0, Ordering::Relaxed);
             }
         }
         Ok(())
     }
 
-    /// Checkout a Secondary Command Buffer belonging exclusively to `worker_index`,
-    /// caching any dynamically allocated overflow buffers for reuse on subsequent frames.
+    /// Checkout a secondary command buffer belonging exclusively to `worker_index`.
     pub fn acquire_secondary(
         &self,
         worker_index: usize,
         frame_slot: usize,
     ) -> Result<CommandBufferHandle> {
-        let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
-        anyhow::ensure!(
-            worker_index < self.pools.len(),
-            "invalid command pool worker {worker_index}"
-        );
-        let w = worker_index;
-        let idx = self.cursors[w][slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let prealloc_len = self.secondary_buffers[w][slot].len();
-        if idx < prealloc_len {
-            Ok(from_vk_cmd(self.secondary_buffers[w][slot][idx]))
-        } else {
-            let ov_idx = idx - prealloc_len;
-            let mut ov = self.overflow_buffers[w][slot].lock().unwrap();
-            while ov.len() <= ov_idx {
-                let alloc_info = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.pools[w][slot])
-                    .level(vk::CommandBufferLevel::SECONDARY)
-                    .command_buffer_count(4);
-                let batch = unsafe { self.device.device.allocate_command_buffers(&alloc_info) }?;
-                ov.extend(batch);
-            }
-            Ok(from_vk_cmd(ov[ov_idx]))
+        let worker = self
+            .pools
+            .get(worker_index)
+            .with_context(|| format!("invalid command pool worker {worker_index}"))?;
+        let frame = &worker[frame_slot % MAX_FRAMES_IN_FLIGHT];
+        let idx = frame.cursor.fetch_add(1, Ordering::Relaxed);
+        if let Some(&cmd) = frame.preallocated.get(idx) {
+            return Ok(from_vk_cmd(cmd));
         }
+        let overflow_index = idx - frame.preallocated.len();
+        let mut overflow = frame.overflow.lock().unwrap();
+        while overflow.len() <= overflow_index {
+            let allocation = vk::CommandBufferAllocateInfo::default()
+                .command_pool(frame.pool)
+                .level(vk::CommandBufferLevel::SECONDARY)
+                .command_buffer_count(4);
+            let batch = unsafe { self.device.device.allocate_command_buffers(&allocation) }
+                .with_context(|| {
+                    format!("grow secondary buffers for worker {worker_index}, slot {frame_slot}")
+                })?;
+            overflow.extend(batch);
+        }
+        Ok(from_vk_cmd(overflow[overflow_index]))
     }
 }
 
 impl Drop for WorkerCommandPools {
     fn drop(&mut self) {
-        for per_frame in &self.pools {
-            for &pool in per_frame {
-                if pool != vk::CommandPool::null() {
-                    unsafe { self.device.device.destroy_command_pool(pool, None) };
-                }
+        for frame in self.pools.iter().flatten() {
+            if frame.pool != vk::CommandPool::null() {
+                unsafe { self.device.device.destroy_command_pool(frame.pool, None) };
             }
         }
     }

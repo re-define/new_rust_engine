@@ -111,11 +111,7 @@ impl RhiExecutor {
         plan: &BatchExecPlan<'_>,
     ) -> Result<(BatchMetrics, Option<[u32; 2]>, FrameTimelines)> {
         let slot = &mut self.slots[plan.slot_idx];
-        let first_gfx_idx = plan
-            .batches
-            .iter()
-            .position(|b| b.queue == RhiQueueKind::Graphics)
-            .unwrap();
+        let first_gfx_idx = BatchQueue::first_graphics_batch(plan.batches, &self.device.queues);
         let last_gfx_idx = plan
             .batches
             .iter()

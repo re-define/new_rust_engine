@@ -8,6 +8,32 @@ use crate::{
     RhiSubmitBatch, StageFlags, StoreOp,
 };
 
+#[test]
+fn uploads_and_frame_waits_follow_the_first_physical_graphics_batch() {
+    use RhiQueueKind::{AsyncCompute, Graphics, Transfer};
+    let batches = [Transfer, AsyncCompute, Graphics].map(|queue| RhiSubmitBatch {
+        queue,
+        passes: vec![],
+        wait_batches: vec![],
+        needs_signal: false,
+        used_split_events: 0,
+    });
+    for (compute, transfer, expected) in [(1, 2, 2), (0, 2, 1), (1, 0, 0), (0, 0, 0)] {
+        let queues = crate::QueueFamilyIndices {
+            graphics: 0,
+            compute,
+            transfer,
+            has_dedicated_compute: compute != 0,
+            has_dedicated_transfer: transfer != 0,
+        };
+        assert_eq!(
+            batch::BatchQueue::first_graphics_batch(&batches, &queues),
+            expected,
+            "{queues:?}"
+        );
+    }
+}
+
 // Keep the backstop outside the real reply wait. A regression must fail this
 // test without leaving the suite blocked on a sender held by an unread message.
 fn checked_reply<T: Send + 'static>(
@@ -124,7 +150,25 @@ fn vulkan_staging_secondary_transfer_and_pipelined_rhi_thread() -> Result<()> {
     // Phase 2: Dedicated Transfer queue + spill staging + worker secondary CB + readback.
     {
         let deletions = Arc::new(DeferredDeletionQueue::default());
+        let oversized = WorkerCommandPools::new(device.clone(), usize::MAX, device.queues.graphics);
+        assert!(oversized.is_err());
         let pools = WorkerCommandPools::new(Arc::clone(&device), 4, device.queues.graphics)?;
+        assert!(pools.acquire_secondary(4, 0).is_err());
+        // Cross two overflow allocations. Resetting slot zero cannot rewind slot one.
+        let acquire = |slot| {
+            (0..13)
+                .map(|_| pools.acquire_secondary(1, slot))
+                .collect::<Result<Vec<_>>>()
+        };
+        let first = acquire(0)?;
+        let second = acquire(1)?;
+        let live: std::collections::HashSet<_> = first.iter().chain(&second).copied().collect();
+        assert_eq!(live.len(), first.len() + second.len());
+        pools.reset_frame_slot(0)?;
+        assert_eq!(acquire(0)?, first);
+        assert!(!live.contains(&pools.acquire_secondary(1, 1)?));
+        pools.reset_frame_slot(1)?;
+        assert_eq!(acquire(1)?, second);
         let rhi = RhiThread::spawn(
             Arc::clone(&device),
             Arc::clone(&bindless),

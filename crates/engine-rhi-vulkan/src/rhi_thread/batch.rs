@@ -24,6 +24,18 @@ pub(super) enum BatchQueue {
 }
 
 impl BatchQueue {
+    /// A fallback compute or transfer batch may need the graphics upload
+    /// prologue and frame waits before the first logical graphics batch.
+    pub(super) fn first_graphics_batch(
+        batches: &[RhiSubmitBatch],
+        queues: &QueueFamilyIndices,
+    ) -> usize {
+        batches
+            .iter()
+            .position(|batch| Self::resolve(batch.queue, queues) == Self::Graphics)
+            .expect("prepared frame ends with a graphics batch")
+    }
+
     pub(super) fn resolve(kind: RhiQueueKind, queues: &QueueFamilyIndices) -> Self {
         if kind == RhiQueueKind::AsyncCompute && queues.has_dedicated_compute {
             Self::AsyncCompute

@@ -21,11 +21,17 @@
 1. **Vulkan 1.4/1.3 能力协商与无 RenderPass 管线**　双端支持 1.4 时协商 `VK_API_VERSION_1_4`（否则回退 `VK_API_VERSION_1_3`），以 RAII 守卫防止部分初始化泄漏；基于 `Dynamic Rendering`、`Synchronization2`、`Timeline Semaphore`、`Buffer Device Address (BDA)` 与 `Descriptor Indexing` 运行，并利用 `maintenance5`（1.4 核心或 `VK_KHR_maintenance5`）实现 `PipelinePool` 内联 `VkShaderModuleCreateInfo`。
 2. **3 队列 + 4 Timeline Semaphores 异步提交线程（`RhiThread`）**　后台线程独占 `vkQueueSubmit2`、`vkQueuePresentKHR` 与时间线延迟销毁队列，以单调提交序号 `total_submitted % MAX_FRAMES_IN_FLIGHT` 索引帧槽，支持 `VK_KHR_swapchain_maintenance1` 无停顿重建、`VK_KHR_present_wait2` + `VK_KHR_present_id2` 帧步调与 `VK_KHR_present_mode_fifo_latest_ready`。
 3. **全局唯一 `PipelineLayout`**　全管线共享单一 Bindless Set 0、128 B Push Constants 与 64-bit BDA，无需逐材质或逐 Pass 绑定描述符集。
-4. **并发命令池与瞬态别名堆**　二维无锁 `WorkerCommandPools` 供工作线程并行录制次级命令（空闲槽跳过 `vkResetCommandPool`）；`TransientMemoryHeap` 遵循 `bufferImageGranularity` 分离绑定瞬态 Buffer 与 `OPTIMAL` Image 别名堆。
+4. **并发命令池与瞬态别名堆**　`WorkerCommandPools` 按工作线程和帧槽隔离次级命令缓冲，预分配部分无锁获取。`TransientMemoryHeap` 遵循 `bufferImageGranularity`，分别管理线性缓冲和最优平铺图像。
 5. **Sync2 全局内存屏障折叠与硬件校准剖析（`GpuProfiler`）**　复写式将内存屏障、Buffer 屏障与同布局图像屏障按位或折叠为栈内联 `Option<VkMemoryBarrier2>`；支持 `Isolated` / `Overlap` 双模式、`will_sample(frame_index)` 周期采样及 `VK_KHR_calibrated_timestamps`（EXT 回退 → 队列相对原点）CPU↔GPU 时钟锚定。
 6. **双阶硬件光追（`ray_tracing` + `mega`）**　支持标准 `VK_KHR_acceleration_structure` 与原生 `ash::nv` CLAS / PTLAS 增量构建。
 
 ### 同步与资源契约
+
+#### 创建失败与命令池复用
+
+[渲染线程初始化](../../crates/engine-runtime/src/render_thread/worker.rs)先创建 `BindlessHeap`，再按工作线程数创建[次级命令池](../../crates/engine-rhi-vulkan/src/commands/pools.rs)。每个原生池、布局和采样器一旦创建就交给所属对象管理。后续分配失败时，已创建的句柄走正常析构路径。工作线程数为零或主机表预留失败时，在创建命令池前返回错误。
+
+每个工作线程的每个帧槽预分配 8 个次级命令缓冲。耗尽后按 4 个一组扩容，复用时保留。渲染线程等到前次使用该槽的图形时间线完成，才在派发录制任务前重置该槽。空闲槽跳过 `vkResetCommandPool`，失败时保留游标供重试，其他槽不受影响。
 
 #### 3 队列与 4 Timeline Semaphores 生命周期不变量
 
@@ -60,7 +66,7 @@
 
 - **`StagingRingBuffer`**　维护单调 `u64` 的 `head` 和 `tail` 游标；按 `head % capacity` 对齐物理偏移，连续尾空间不足时回绕，空环可立即回收对齐/跨界空隙以接受整环大小的单个请求；同图形时间线目标的多次提交合并至末游标，回收时二分查找。
 - **`stage_required`**　用于已发布地址的网格与 DAG 元数据。环空间不足时分配独立上传缓冲并交 `DeferredDeletionQueue` 在同一时间线值后回收，可延期页/纹理请求仍受预算限制。
-- **双路径纹理上传**　全新图像（`old_layout == Undefined`）经 `transfer_queue` 异步 DMA 并在首个 Graphics 批次序言转入 `SHADER_READ_ONLY_OPTIMAL`。常驻图集原地瓦片更新（如 SVT 物理页）在首个 Graphics 批次序言等待上帧时间线后原地拷贝，避免与上帧采样并发写冲突。
+- **双路径纹理上传**　全新图像（`old_layout == Undefined`）经 `transfer_queue` 异步 DMA，再转入 `SHADER_READ_ONLY_OPTIMAL`。常驻图集瓦片（如 SVT 物理页）等上帧采样结束后原地拷贝。两者的图形序言和帧首等待都放在[首个实际提交到图形队列的批次](../../crates/engine-rhi-vulkan/src/rhi_thread/batch.rs)。缺少专用队列时，这可能是逻辑上的计算或传输批次。整帧完成值始终由末尾的图形批次发出。
 
 #### Sync2 全局内存屏障折叠（`src/convert/barriers.rs`）
 
