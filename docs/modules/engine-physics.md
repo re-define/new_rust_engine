@@ -29,6 +29,7 @@
   - `statics: ProxyPartition`（`BodyKind::Static`，独立 `static_origin: DVec3`，偏移 $> 4096\text{ m}$ 时重定基）与 `dynamics: ProxyPartition`（`Kinematic | Dynamic`，三维 `128 m` 量化 `origin: DVec3`）各自维护 `proxies: Vec<Proxy>`、`tree: Qbvh<u32>`、`workspace: QbvhUpdateWorkspace` 与 `edits_since_rebalance`（增删代理后在本轮 `refit` 时重平衡，普通更新累积 `64` 次触发重平衡，整体重定基只刷新边界）；`QueryView` 查询前按分区原点平移射线/胶囊体，命中后将接触点转换回世界坐标。
   - `samples: Vec<Isometry<f32>>`：单帧跨多个固定步（`steps > 1`）时，平铺保存运动学平台插值姿态以及高速 `Dynamic` 刚体（单固定步位移 $> 0.02\text{ m}$ 或角速度 $> 0.01\text{ rad}$）的速度外推子步姿态（`apply_dynamic_extrapolation_for`）；`Proxy::aabb` 对所有子步包络求并集，每帧仅 `refit` 一次即可支持任意子步的 `SubstepQuery` 与 `support_delta_at(entity, point, substep)` 查询。
 - **`QueryFilter` 与对称同宿主过滤（`ResolvedFilter` / `OwnerFilterHooks`）**
+  - 分区清空时释放 QBVH 和更新工作区。非空分区刷新前检查节点与叶代理数组长度，任一超过 `max(64, 2 × 活代理数)` 时按稠密槽重建，包围盒仍覆盖全部子步。日常更新沿用增量路径，独立代理数组与实体索引保留容量供重访复用。
   - `QueryWorld` 与 `RapierBackend` 执行对称的碰撞过滤规则：① 排除自身及同一宿主（`owner`）下挂的物理骨骼碰撞体，保留跨角色骨骼与胶囊体交互；② 双向位掩码 `(a.memberships & b.filter) != 0 && (b.memberships & a.filter) != 0`；③ `PhysicsInputBuffer::non_walkable` 标记角色胶囊体与物理骨骼为不可踏面，供 `QueryFilter::walkable_only()` 在地面/跨阶探测中排除邻居角色。
 - **`StepImpulses` 多子步接触冲量聚合器（`src/backend.rs`）**
   - 同一子步内对同一归属体的多个接触流形法向冲量求和，跨子步取峰值 `peak()`（避免 30 Hz 单帧双步将持续接触强度翻倍），并通过 `last(steps)` 区分 0 步高刷渲染帧（`None`）与有步进但末步脱离接触（`Some(0.0)`）。

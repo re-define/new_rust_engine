@@ -15,6 +15,12 @@
 
 在仓库根执行 `cargo test -p engine-sim --lib fast_geo_`，覆盖相邻坐标、覆盖层、同一轮撤销、漏消息、切换世界、代理缺失与热更。查询后端检查位置与句柄，Rapier 交叉检查存活数量。`cargo test -p engine-world --lib layers_are_independent_versioned_and_checked` 验证 v1 到 v4、旧编号冲突与坏数据拒绝。
 
+### 查询树在反复挂卸后的保留量
+
+同一对输入包循环添加和移除 128 个静态球，Windows x64 调试构建。以 `System` 全局分配器统计相对初始化后的 Rust 活分配请求字节，结果不代表进程工作集或驱动内存。修复前第 16、64、256 轮为 173,072、578,576、2,200,592 B。修复后这三次均为 30,992 B，另保留一个常驻体时均为 56,432 B。单球空分区 8,192 轮由 2,131,100 B 降至 916 B。
+
+`cargo test -p engine-physics --lib` 中 `streaming_reuses_tree_storage_without_losing_the_resident_floor` 交替以单体和跨叶批次进出 1 万轮，验证节点收敛、常驻地面扫掠和卸载后的射线。`platform_steps_match_the_solver_path_and_ignore_owned_bones` 同时验证大批退役触发重建时平台的子步包围盒。
+
 ## 动态实体休眠与回收
 
 2026-12-31 在上述机器以 `7c0efbd7` 与动态休眠改动交替运行 Release。对照保留各自的 EXE，预热一轮后按 AB / BA 顺序跑 16 对。每次 `migration_bench 240` 内部再预热 4 轮。区块使用 `partition_bench 100000 4 wcell mesh` 和 `linked`，本机文件缓存已预热。下表是各次报告值的中位数，P95 为各次运行内 P95 的中位数。每项只反映相应 CPU 子任务。

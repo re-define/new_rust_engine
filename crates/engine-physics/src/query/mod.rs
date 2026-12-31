@@ -152,11 +152,37 @@ impl ProxyPartition {
         if !self.dirty {
             return;
         }
-        self.tree.refit(0.01, &mut self.workspace, |&i| {
-            self.proxies[i as usize].aabb(samples, intermediate_steps)
-        });
-        if self.rebalance_needed || self.edits_since_rebalance >= Self::REBALANCE_EDIT_THRESHOLD {
-            self.tree.rebalance(0.01, &mut self.workspace);
+        const MARGIN: f32 = 0.01;
+        // Parry 0.17 appends nodes during insertion even when rebalance has
+        // accumulated a free list. Bound both backing arrays relative to the
+        // live dense partition, leaving slack for ordinary boundary crossings.
+        let budget = self.proxies.len().saturating_mul(2).max(64);
+        let compact = self.proxies.is_empty()
+            || self.tree.raw_nodes().len() > budget
+            || self.tree.raw_proxies().len() > budget;
+        let rebalance =
+            self.rebalance_needed || self.edits_since_rebalance >= Self::REBALANCE_EDIT_THRESHOLD;
+        if compact {
+            // A fresh tree also discards pending dirty node indices and old capacities.
+            self.tree = Qbvh::default();
+            self.workspace = QbvhUpdateWorkspace::default();
+            if !self.proxies.is_empty() {
+                self.tree.clear_and_rebuild(
+                    self.proxies.iter().enumerate().map(|(slot, proxy)| {
+                        (slot as u32, proxy.aabb(samples, intermediate_steps))
+                    }),
+                    MARGIN,
+                );
+            }
+        } else {
+            self.tree.refit(MARGIN, &mut self.workspace, |&i| {
+                self.proxies[i as usize].aabb(samples, intermediate_steps)
+            });
+            if rebalance {
+                self.tree.rebalance(MARGIN, &mut self.workspace);
+            }
+        }
+        if compact || rebalance {
             self.rebalance_needed = false;
             self.edits_since_rebalance = 0;
             #[cfg(test)]

@@ -45,6 +45,56 @@ fn dynamic_sample(
 }
 
 #[test]
+fn streaming_reuses_tree_storage_without_losing_the_resident_floor() {
+    let mut w = QueryWorld::default();
+    let anchor = EntityId::new(17, 1);
+    let mut input = PhysicsInputBuffer::default();
+    input
+        .spawn_bodies
+        .push(body(anchor, BodyKind::Static, DVec3::ZERO));
+    w.sync_inputs(&input, 1);
+    for generation in 1..=10_000 {
+        let id = EntityId::new(42, generation);
+        let position = DVec3::X * f64::from(4 + generation % 16);
+        input.clear();
+        // Alternate small deltas with batches spanning several leaves.
+        let count = if generation % 5 == 0 { 8 } else { 1 };
+        for offset in 0..count {
+            input.spawn_bodies.push(body(
+                EntityId::new(id.index + offset, generation),
+                BodyKind::Static,
+                position + DVec3::Z * (f64::from(offset) * 2.),
+            ));
+        }
+        w.sync_inputs(&input, 1);
+        assert_eq!(down(w.view(), position), Some(id));
+        input.clear();
+        input
+            .remove_bodies
+            .extend((0..count).map(|offset| EntityId::new(id.index + offset, generation)));
+        w.sync_inputs(&input, 1);
+        assert_eq!(down(w.view(), position), None);
+        if generation % 97 == 0 {
+            let floor = w
+                .view()
+                .sweep_sphere(DVec3::Y * 3., 0.25, -Vec3::Y * 5., None)
+                .unwrap();
+            assert_eq!(floor.hit_entity, Some(anchor));
+            assert!(
+                w.statics.tree.raw_nodes().len() <= 64,
+                "unreachable QBVH nodes grew across {generation} visits"
+            );
+        }
+    }
+    input.clear();
+    input.remove_bodies.push(anchor);
+    w.sync_inputs(&input, 1);
+    assert!(w.statics.tree.raw_nodes().is_empty());
+    assert!(w.statics.tree.raw_proxies().is_empty());
+    assert_eq!(down(w.view(), DVec3::ZERO), None);
+}
+
+#[test]
 fn zero_step_spawn_move_resize_rebase_remove_and_reuse_slot() {
     let mut w = QueryWorld::default();
     let far = DVec3::new(8_000_000., 0., -4_000_000.);
@@ -162,6 +212,32 @@ fn platform_steps_match_the_solver_path_and_ignore_owned_bones() {
         .support_delta(id, DVec3::new(9.0, 0.5, 0.0))
         .expect("idle support delta");
     assert!(d_idle.length() < 1e-6 && y_idle.abs() < 1e-6);
+
+    // Churn enough remote bodies to compact this partition while the platform moves.
+    input.clear();
+    for i in 100..228 {
+        input.spawn_bodies.push(body(
+            EntityId::new(i, 1),
+            BodyKind::Kinematic,
+            DVec3::Z * f64::from(i),
+        ));
+    }
+    w.sync_inputs(&input, 0);
+    input.clear();
+    input
+        .remove_bodies
+        .extend((100..228).map(|i| EntityId::new(i, 1)));
+    input
+        .pose_targets
+        .push((id, DVec3::X * 21., Quat::IDENTITY));
+    w.sync_inputs(&input, 3);
+    assert_eq!(w.dynamics.tree.raw_proxies().len(), 3);
+    for step in 0..3 {
+        let query = w.view().at_substep(step);
+        let p = DVec3::X * (13. + f64::from(step) * 4.);
+        assert_eq!(down(query, p), Some(id));
+        assert_eq!(down(query, DVec3::Z * 120.), None);
+    }
 }
 
 #[test]
