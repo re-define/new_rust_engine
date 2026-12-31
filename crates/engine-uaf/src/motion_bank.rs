@@ -146,6 +146,7 @@ impl MotionBank {
             attribute_schema: Some(&self.attribute_schema),
         };
         self.graph.evaluation = crate::EvaluationGraph::compile_with_env(json, env)?;
+        self.graph.builtin_locomotion = false;
         Ok(())
     }
 

@@ -36,16 +36,22 @@ pub(super) struct AnimationScratch {
     pub(super) warps: Vec<WarpTarget>,
     pub(super) children: Vec<EntityId>,
     pub(super) socket_updates: Vec<(EntityId, DVec3, Quat, Vec3)>,
-    pub(super) crowd_leaders: HashMap<animation::CrowdBucketKey, (usize, EntityId)>,
+    pub(super) crowd_candidates: Vec<(usize, EntityId)>,
     pub(super) crowd_aliases: Vec<(usize, EntityId, usize)>,
     pub(super) publication: animation::PosePublication,
     pub(super) rigs: animation::RigCache,
 }
 
-/// Screen-height hysteresis for distant pose cadence tiers (`Full / 30 Hz / 15 Hz`)
-/// preventing single-pixel boundary oscillation while preserving immediate wake on critical moves.
-pub(super) fn pose_interval(projected_height: f32, critical: bool, prev_interval: f32) -> f32 {
-    if critical {
+/// The scene radius gates automatic throttling even at low render resolutions.
+/// Beyond it, retain screen-height hysteresis and immediate wake on critical moves.
+pub(super) fn pose_interval(
+    projected_height: f32,
+    distance_m: f32,
+    reduced_rate_m: f32,
+    critical: bool,
+    prev_interval: f32,
+) -> f32 {
+    if critical || distance_m <= reduced_rate_m {
         return 0.0;
     }
     let full_threshold = if prev_interval == 0.0 { 42.0 } else { 48.0 };

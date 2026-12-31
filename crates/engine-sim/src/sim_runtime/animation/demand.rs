@@ -15,7 +15,7 @@ pub(super) struct RigConsumers {
     source: u64,
     tick: u64,
     meshes: HashMap<AssetId, Option<Box<[usize]>>>,
-    /// Specific actors requiring full-skeleton FK (`BoneCollider` or `AssemblyComponent`),
+    /// Specific actors requiring full-skeleton FK (sockets, colliders or assemblies),
     /// allowing sibling actors sharing the same skeleton to retain reduced skeletal LOD.
     full_skeleton_actors: HashSet<EntityId>,
     pub(super) dirty: bool,
@@ -26,7 +26,6 @@ struct Demand {
     actors: HashSet<EntityId>,
     full_actors: HashSet<EntityId>,
     meshes: HashSet<AssetId>,
-    sockets: Vec<usize>,
 }
 
 // Collect each mesh once, independent of the actor count and bone numbering.
@@ -107,6 +106,8 @@ impl RigConsumers {
     ) -> Result<()> {
         if rigs.is_empty() {
             self.meshes.clear();
+            self.full_skeleton_actors.clear();
+            self.dirty = true;
             return Ok(());
         }
         let rebuild = self.needs_refresh(world);
@@ -165,7 +166,7 @@ impl RigConsumers {
         if all_full || set.meshes.is_empty() {
             return None;
         }
-        let mut required = set.sockets.clone();
+        let mut required = Vec::new();
         for &id in &set.meshes {
             let indices = self.meshes.entry(id).or_insert_with(|| {
                 let mesh = assets.get(AssetHandle::<MeshAsset>::new(id))?;
@@ -220,11 +221,9 @@ fn collect(
             .component::<SkinComponent>(parent)
             .map_or(parent, |s| s.pose_source);
         if let Some(key) = rig_of(source) {
-            demand
-                .entry(key)
-                .or_default()
-                .sockets
-                .push(usize::from(attachment.bone_index));
+            // A mesh demand is still pruned at the distant tier. A socket, however,
+            // consumes an exact joint and its complete parent chain on this actor only.
+            demand.entry(key).or_default().full_actors.insert(source);
         }
     }
     for (_, body) in world.query::<crate::BoneCollider>() {

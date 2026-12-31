@@ -33,6 +33,8 @@ struct Rules {
 
 pub struct AnimationGraph {
     pub(crate) evaluation: crate::EvaluationGraph,
+    /// Only the built-in graph has a known phase-only steady locomotion path.
+    pub(crate) builtin_locomotion: bool,
     rules: Rules,
     jump: Option<Clip>,
     pub(crate) variants: Vec<Variant>,
@@ -120,7 +122,9 @@ impl AnimationGraph {
             "invalid locomotion graph"
         );
         let program_path = Path::new("pose-graphs/evaluation.json");
-        let json = match files.optional(program_path)? {
+        let authored = files.optional(program_path)?;
+        let builtin_locomotion = authored.is_none();
+        let json = match authored {
             Some(bytes) => bytes,
             None => {
                 // The default program is a property of the evaluator. A standalone
@@ -171,6 +175,7 @@ impl AnimationGraph {
         }
         Ok(Self {
             evaluation,
+            builtin_locomotion,
             rules,
             jump: Clip::load(files, "jump", bones.len(), profile)?,
             variants,

@@ -1,6 +1,7 @@
 use super::*;
 use std::thread;
 
+mod crowd;
 mod teleports;
 
 struct MoveOnce {

@@ -216,31 +216,120 @@ pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize 
     })
 }
 
+impl PoseJob<'_> {
+    /// Evaluate every actor's graph, then group steady locomotion by the
+    /// displayed half-frame. A follower skips only FK and palette baking.
+    /// `publish` runs in input order before palettes change and receives the
+    /// earlier leader index for each follower, or `None` for private solves.
+    pub fn evaluate_crowd(
+        pool: &WorkerPool,
+        jobs: &mut [Self],
+        mut publish: impl FnMut(usize, &Self, Option<usize>),
+    ) -> usize {
+        if jobs.len() < 2 {
+            if let Some(job) = jobs.first() {
+                publish(0, job, None);
+            }
+            return evaluate_pose_jobs(pool, jobs);
+        }
+        let grain = jobs.len().div_ceil(pool.total_slots() * 2).max(4);
+        let priority = engine_jobs::JobPriority::Normal;
+        let evaluations = pool.count_chunks_mut_with_priority(priority, jobs, grain, |batch| {
+            WORKER.with_borrow_mut(|worker| batch.iter_mut().map(|job| worker.advance(job)).sum())
+        });
+        let mut leaders = std::collections::HashMap::new();
+        let mut solves = Vec::with_capacity(jobs.len());
+        let mut aliases = Vec::new();
+        for (index, job) in jobs.iter_mut().enumerate() {
+            let leader = job.shared_phase().and_then(|phase| {
+                // Binding identity is local to this batch. Hash order never
+                // determines a winner or escapes into the snapshot.
+                let key = (
+                    std::ptr::from_ref(job.binding),
+                    std::ptr::from_ref(job.ctx.bank),
+                    job.bone_lod,
+                    phase,
+                    job.instance.mirrored,
+                );
+                let first = *leaders.entry(key).or_insert(index);
+                (first != index).then_some(first)
+            });
+            publish(index, job, leader);
+            if let Some(first) = leader {
+                aliases.push((index, first));
+            } else {
+                solves.push(job);
+            }
+        }
+        pool.count_chunks_mut_with_priority(priority, &mut solves, grain, |batch| {
+            WORKER.with_borrow_mut(|worker| {
+                for job in batch {
+                    worker.solve(job);
+                }
+            });
+            0
+        });
+        for (index, first) in aliases {
+            let (prior, tail) = jobs.split_at_mut(index);
+            let source = &*prior[first].instance;
+            let dst = &mut *tail[0].instance;
+            // A pause, a new socket or a leader despawn can happen before
+            // another solve. Preserve the displayed pose and its exact LOD
+            // without replacing the follower's own interpolation endpoints.
+            dst.palette.clone_from(&source.palette);
+            dst.cadence.plan.clone_from(&source.cadence.plan);
+            dst.solved_joints = 0;
+            dst.contacts = Default::default();
+        }
+        evaluations
+    }
+
+    fn shared_phase(&self) -> Option<(usize, usize)> {
+        let actor = &*self.instance;
+        let bank = self.ctx.bank;
+        let sample = actor.current_sample;
+        if self.reset
+            || self.force_full_skeleton
+            || self.bone_lod == 0
+            || actor.simulation.is_some()
+            || actor.upper_body_overlay
+            || !self.ctx.warp_targets.is_empty()
+            || actor.history.scope() != crate::HistoryScope::Disabled
+            || actor.interaction_align.is_some_and(|t| t.active)
+            || actor.pending_event_tag.is_some()
+            || actor.graph.hit_weight > 0.
+            || actor.graph.transition_weight(bank) < 1.
+            || actor.hermite_elapsed_s < actor.hermite_duration_s
+            || !matches!(
+                actor.graph.state,
+                AnimState::IDLE | AnimState::WALK | AnimState::RUN
+            )
+            || !self.ctx.physics.grounded
+            || self.ctx.physics.ground_height_offset.abs() > 1e-4
+            || self.ctx.physics.motion.is_some()
+            || self.ctx.physics.traversal.is_some()
+            || !bank.graph.builtin_locomotion
+            || !bank.is_looped(sample)
+        {
+            return None;
+        }
+        let clip = bank.clip_range_of(sample);
+        if !actor.desired_clip_range.as_ref()?.contains(&sample) {
+            return None;
+        }
+        let offset = actor.display_age_s() * bank.fps * actor.playback_speed.clamp(0.45, 1.85);
+        let phase = (sample - clip.start) as f32 + actor.sample_fraction - offset;
+        let half = (phase.rem_euclid(clip.len() as f32) * 2.).round() as usize;
+        Some((clip.start, half % (clip.len() * 2)))
+    }
+}
+
 impl UafInstance {
     /// Age of the pose interpolated for display relative to the actor clock.
     /// This excludes time spent asleep, simulation interpolation and GPU delay.
     pub fn display_age_s(&self) -> f32 {
         let rate = &self.cadence;
         rate.elapsed + rate.sample_span * (1. - rate.alpha)
-    }
-
-    /// Predicted signed time offset (seconds) from `current_pose` (`current_sample +
-    /// sample_fraction`) to the pose that will be displayed at the end of a `dt` step
-    /// under cadence `interval`. Used by `CrowdAliaser` to match leaders and followers
-    /// to their true displayed phase.
-    #[inline]
-    pub fn projected_display_offset_s(&self, dt: f32, interval: f32) -> f32 {
-        let rate = &self.cadence;
-        if rate.warm {
-            dt - rate.sample_span * (1.0 - rate.alpha).clamp(0.0, 1.0)
-        } else if rate.until_next <= dt
-            || (interval - rate.interval).abs() > 1e-6
-            || interval <= 0.0
-        {
-            rate.elapsed + dt
-        } else {
-            0.0
-        }
     }
 
     pub(crate) fn release_foot_locks(&mut self) {
@@ -380,12 +469,22 @@ impl PoseWorker {
         (usize::from(step.is_some()), alpha)
     }
     fn run(&mut self, task: &mut PoseJob<'_>) -> usize {
+        let evaluations = self.advance(task);
+        self.solve(task);
+        evaluations
+    }
+    fn advance(&mut self, task: &mut PoseJob<'_>) -> usize {
         let simulated_active = task.instance.simulation().is_some() && task.mover_active;
         let (evaluations, alpha) = if simulated_active {
             (0, task.instance.simulation().unwrap().display_alpha())
         } else {
             self.advance_display(task)
         };
+        task.instance.cadence.alpha = alpha;
+        evaluations
+    }
+    fn solve(&mut self, task: &mut PoseJob<'_>) {
+        let simulated_active = task.instance.simulation().is_some() && task.mover_active;
         let inst = &mut *task.instance;
         let count = task.skeleton.joint_names.len();
         let plan = (!task.force_full_skeleton && inst.history.scope() != crate::HistoryScope::Full)
@@ -399,7 +498,6 @@ impl PoseWorker {
             .flatten();
         let lod = plan.map(AsRef::as_ref);
         inst.solved_joints = lod.map_or(count, |plan| plan.joints.len());
-        inst.cadence.alpha = alpha;
         match (&inst.cadence.plan, plan) {
             (None, None) => {}
             (Some(old), Some(next)) if Arc::ptr_eq(old, next) => {}
@@ -409,7 +507,7 @@ impl PoseWorker {
             &mut self.blended,
             &inst.prev_pose,
             &inst.current_pose,
-            alpha,
+            inst.cadence.alpha,
             lod,
         );
         // Only simulated actors need a disposable copy at presentation.
@@ -439,7 +537,6 @@ impl PoseWorker {
         .solve(model);
         inst.palette.resize(count, Mat4::IDENTITY);
         skin_palette(task.skeleton, model, &mut inst.palette, lod);
-        evaluations
     }
 }
 

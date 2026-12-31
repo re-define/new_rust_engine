@@ -24,6 +24,11 @@ fn multi_part_weights_sockets_and_physical_consumers_use_the_pose_source() -> Re
         mesh: coat.id,
         ..Default::default()
     })?;
+    let sibling = world.spawn(EntitySpawnDesc {
+        mesh: body.id,
+        skeleton: rig,
+        ..Default::default()
+    })?;
     world.insert_component(part, SkinComponent { pose_source: owner });
     let socket = world.spawn(EntitySpawnDesc::default())?;
     let mut cache = RigConsumers {
@@ -32,7 +37,7 @@ fn multi_part_weights_sockets_and_physical_consumers_use_the_pose_source() -> Re
         ..Default::default()
     };
     let required = |cache: &mut RigConsumers, world: &World| {
-        let map = collect(world, &[owner], |s| s == rig);
+        let map = collect(world, &[owner, sibling], |s| s == rig);
         cache.required(&map[&rig], &assets, 12).map(|mut indices| {
             indices.sort_unstable();
             indices
@@ -49,17 +54,20 @@ fn multi_part_weights_sockets_and_physical_consumers_use_the_pose_source() -> Re
         },
     );
     assert!(cache.needs_refresh(&world));
-    assert_eq!(required(&mut cache, &world), Some(vec![5, 7, 10]));
+    let demands = collect(&world, &[owner, sibling], |s| s == rig);
+    assert_eq!(demands[&rig].full_actors, HashSet::from([owner]));
+    assert_eq!(required(&mut cache, &world), Some(vec![5, 7]));
     cache.tick = world.change_tick();
     assets.insert_with_id(coat.id, mesh(8));
     cache.invalidate_mesh(coat.id);
     assert!(cache.needs_refresh(&world));
-    assert_eq!(required(&mut cache, &world), Some(vec![5, 8, 10]));
+    assert_eq!(required(&mut cache, &world), Some(vec![5, 8]));
     cache.dirty = false;
+    cache.tick = world.change_tick();
     world.insert_component(
         socket,
         crate::BoneCollider {
-            owner,
+            owner: sibling,
             joint: 8,
             weight: 1.,
             stiffness: 1.,
@@ -68,10 +76,13 @@ fn multi_part_weights_sockets_and_physical_consumers_use_the_pose_source() -> Re
     );
     assert!(cache.needs_refresh(&world));
     assert_eq!(required(&mut cache, &world), None);
+    cache.tick = world.change_tick();
     world.remove_component::<crate::BoneCollider>(socket);
     world.remove_component::<BoneSocketAttachment>(socket);
     world.despawn(part);
     assert!(cache.needs_refresh(&world));
+    let demands = collect(&world, &[owner, sibling], |s| s == rig);
+    assert!(demands[&rig].full_actors.is_empty());
     assert_eq!(required(&mut cache, &world), Some(vec![5]));
     world.insert_component(owner, MeshComponent(AssetId(987654)));
     assert_eq!(required(&mut cache, &world), None);

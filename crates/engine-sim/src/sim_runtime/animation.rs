@@ -4,8 +4,6 @@ mod demand;
 mod post;
 mod publication;
 
-use crowd::CrowdAliaser;
-pub(super) use crowd::CrowdBucketKey;
 use demand::RigConsumers;
 pub(super) use publication::PosePublication;
 pub use publication::PosePublicationStats;
@@ -247,15 +245,9 @@ impl SimRuntime {
         // Copy the last displayed palettes directly into the immutable frame before
         // workers overwrite the actors' persistent palettes. Sleepers alias the resident slice.
         let anim = &mut self.animation;
-        anim.crowd_leaders.clear();
+        anim.crowd_candidates.clear();
         anim.crowd_aliases.clear();
-        let mut crowd = CrowdAliaser {
-            camera_pos: camera.world_pos,
-            dt,
-            leaders: &mut anim.crowd_leaders,
-            aliases: &mut anim.crowd_aliases,
-            publication: &mut anim.publication,
-        };
+        let mut distant = Vec::new();
         let mut jobs = Vec::with_capacity(anim.inputs.len());
         let mut selected = self
             .world
@@ -272,8 +264,8 @@ impl SimRuntime {
                 let Some(uaf) = instance else { continue };
                 let entity = roster.ids()[input.index];
                 let Some(rig) = binding else {
-                    if let Some(&slice) = crowd.publication.current.get(&entity) {
-                        crowd.publication.previous.insert(entity, slice);
+                    if let Some(&slice) = anim.publication.current.get(&entity) {
+                        anim.publication.previous.insert(entity, slice);
                     }
                     continue;
                 };
@@ -291,33 +283,10 @@ impl SimRuntime {
                     }
                 }
                 let force_full = anim.rigs.consumers.needs_full_skeleton(entity);
-                if !reset
-                    && !resets_history
-                    && !force_full
-                    && !anim.physical.contains_key(&entity)
-                    && crowd.try_alias(input, entity, rig, uaf)
-                {
-                    continue;
-                }
-
-                let previous = (!resets_history
+                let has_previous = !resets_history
                     && !uaf.palette.is_empty()
-                    && uaf.palette.len() == rig.skeleton.joint_names.len())
-                .then(|| {
-                    anim.physical
-                        .get(&entity)
-                        .map(|p| p.previous.as_slice())
-                        .filter(|p| p.len() == uaf.palette.len())
-                        .unwrap_or(&uaf.palette)
-                });
-                record_previous_palette(
-                    crowd.publication,
-                    entity,
-                    previous,
-                    resets_history,
-                    &mut skin_matrices,
-                );
-                jobs.push(PoseJob {
+                    && uaf.palette.len() == rig.skeleton.joint_names.len();
+                let job = PoseJob {
                     instance: uaf,
                     skeleton: &rig.skeleton,
                     binding: &rig.binding,
@@ -338,17 +307,48 @@ impl SimRuntime {
                         bank: &rig.bank,
                         leg_bone_lengths: rig.binding.leg_bone_lengths,
                     },
+                };
+                if has_previous
+                    && !anim.physical.contains_key(&entity)
+                    && crowd::candidate(&job, camera.world_pos)
+                {
+                    anim.crowd_candidates.push((input.index, entity));
+                    distant.push(job);
+                    continue;
+                }
+                let previous = has_previous.then(|| {
+                    anim.physical
+                        .get(&entity)
+                        .map(|p| p.previous.as_slice())
+                        .filter(|p| p.len() == job.instance.palette.len())
+                        .unwrap_or(&job.instance.palette)
                 });
+                record_previous_palette(
+                    &mut anim.publication,
+                    entity,
+                    previous,
+                    resets_history,
+                    &mut skin_matrices,
+                );
+                jobs.push(job);
             }
         }
         if anim.rigs.entries.len() > 1 {
             jobs.sort_unstable_by_key(|job| job.skeleton as *const SkeletonAsset);
         }
-        self.evaluated_poses =
-            anim.fixed_evaluations + evaluate_pose_jobs(&self.workers, &mut jobs);
+        self.evaluated_poses = anim.fixed_evaluations
+            + evaluate_pose_jobs(&self.workers, &mut jobs)
+            + crowd::evaluate(
+                &self.workers,
+                &mut distant,
+                &anim.crowd_candidates,
+                &mut anim.crowd_aliases,
+                &mut anim.publication,
+                &mut skin_matrices,
+            );
         // Worker order is by rig for locality. Make the public event order independent
         // of allocation addresses, worker count, and ECS row migration.
-        for job in jobs {
+        for job in jobs.into_iter().chain(distant) {
             let actor = job.instance;
             anim.publication.stats.solved_joints += actor.solved_joints;
             anim.publication.stats.total_joints += actor.palette.len();

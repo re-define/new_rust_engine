@@ -21,6 +21,7 @@ struct DisplayPose {
 struct CommitView {
     camera_pos: DVec3,
     projected_scale: f32,
+    reduced_rate_m: f32,
     alpha: f32,
     selected_entity: Option<EntityId>,
 }
@@ -89,10 +90,16 @@ fn build_active_actor_input(
         || physics.motion.is_some()
         || mover.state.dashing
         || res.impact_now > 2.0;
-    let projected =
-        view.projected_scale / mover.state.position.distance(view.camera_pos).max(0.1) as f32;
+    let distance = mover.state.position.distance(view.camera_pos) as f32;
+    let projected = view.projected_scale / distance.max(0.1);
     let interval = actor.policy.interval(
-        pose_interval(projected, critical, actor.prev_interval),
+        pose_interval(
+            projected,
+            distance,
+            view.reduced_rate_m,
+            critical,
+            actor.prev_interval,
+        ),
         critical,
     );
     ActorInput {
@@ -334,6 +341,7 @@ impl SimRuntime {
         let view = CommitView {
             camera_pos: camera.world_pos,
             projected_scale: camera.height as f32 / (0.5 * camera.fov_y_rad).tan(),
+            reduced_rate_m: self.simulation().animation.reduced_rate_m,
             alpha: frame.ctx.time.steps.alpha,
             selected_entity: frame.selected_entity,
         };
