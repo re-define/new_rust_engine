@@ -13,7 +13,7 @@
 
 2026-12-31 在 Windows x64 对照 `bbd18afd`，用相邻区块各放两颗静态球，向 x 为 0、2、128、130 的位置向下发射射线。修复前世界报告 4 个碰撞体，查询树只有 2 个，卸掉第一区块后 4 处均未命中。修复后首次 4 处均命中，卸载后只命中 128、130。另在 256 处同轮挂卸并空跑 12 帧，残余命中由 256 降至 0。首次同步前替换同一页后只有新位置命中。
 
-在仓库根执行 `cargo test -p engine-sim --lib fast_geo_`，覆盖相邻坐标、覆盖层、同一轮撤销、漏消息、切换世界、代理缺失与热更。查询后端检查位置与句柄，Rapier 交叉检查存活数量。`cargo test -p engine-world --lib layers_are_independent_versioned_and_checked` 验证 v1 到 v4、旧编号冲突与坏数据拒绝。
+在仓库根执行 `cargo test -p engine-sim --lib fast_geo_`，覆盖相邻坐标、覆盖层、同一轮撤销、漏消息、切换世界、代理缺失与热更。查询后端检查位置与句柄，Rapier 交叉检查存活数量。`cargo test -p engine-world --lib layers_are_independent_versioned_and_checked` 验证 v1 到 v4、旧编号冲突与坏数据拒绝。另用修复前写出的 v3 文件挂载、查询并卸载 128 个碰撞体。原 Skyway 导出的九个区块没有 FastGeo 碰撞页，不能用游戏路线替代这项测试。
 
 ### 查询树在反复挂卸后的保留量
 
@@ -25,7 +25,7 @@
 
 以 64 个间隔 4,096 m 的区域、每区 24 个间距不同的立方体生成 128 页静态目录，每个区域都加载完成再移动。每轮退出视野 256 帧，共 3 轮。同步和异步路径在 `bbd18afd` 每轮末仍有 64 个代理、1,400,832 B 几何。启用默认预算后每轮末都为 0，重访时原始页先覆盖，代理就绪后切回单行。该计数只含注册表内代理几何数组。重读次数增加，短间隔重访会复用缓存。
 
-`cargo test -p engine-world --lib static_scene::archive` 验证零预算、跨帧交接、共享代理计费、淘汰顺序、重新解码、损坏拒绝及取消。`cargo test -p engine-assets --lib streamed_mesh_retirement` 验证多世界、冲突发布和热替换后的所有权。
+`cargo test -p engine-world --lib static_scene::archive` 验证零预算、跨帧交接、共享代理计费、同序号切换索引、GPU 增量回执继承与换目录失效、淘汰顺序、重新解码、损坏拒绝及取消。`cargo test -p engine-assets --lib streamed_mesh_retirement` 验证多世界、冲突发布和热替换后的所有权。
 
 ### FastGeo 列与 HLOD 对照
 

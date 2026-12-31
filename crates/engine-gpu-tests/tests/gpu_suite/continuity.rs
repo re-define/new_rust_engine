@@ -9,8 +9,7 @@ use engine_world::{RepresentationConfig, RepresentationIndex, World, static_scen
 fn install_cut(world: &mut World, config: RepresentationConfig) -> Result<()> {
     let nodes = world.representation_index().unwrap().nodes().to_vec();
     let pages = world.resource::<StaticScene>().unwrap().pages().len();
-    world.install_representations(RepresentationIndex::new(config, nodes, pages.try_into()?)?);
-    Ok(())
+    world.install_representations(RepresentationIndex::new(config, nodes, pages.try_into()?)?)
 }
 
 fn changes(a: &[u8], b: &[u8]) -> [usize; 2] {

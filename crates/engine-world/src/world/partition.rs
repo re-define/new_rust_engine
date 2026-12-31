@@ -123,9 +123,31 @@ impl World {
         }
     }
 
-    pub fn install_representations(&mut self, index: crate::RepresentationIndex) {
+    /// Replacing the directory invalidates the meaning of every page ID.
+    pub(crate) fn install_static_scene(
+        &mut self,
+        mut scene: crate::static_scene::StaticScene,
+        mut index: crate::RepresentationIndex,
+    ) -> Result<()> {
+        scene.bind_index(&mut index)?;
+        self.insert_resource(scene);
         self.partition.representations = Some(index);
         self.partition.bump_structural_epoch();
+        Ok(())
+    }
+
+    /// Install or retune an index against the current immutable directory.
+    /// Preserve CPU residency and force demand resolution even if frame counters repeat.
+    pub fn install_representations(&mut self, mut index: crate::RepresentationIndex) -> Result<()> {
+        if let Some(scene) = self.resource_mut::<crate::static_scene::StaticScene>() {
+            scene.bind_index(&mut index)?;
+            if let Some(previous) = self.partition.representations.as_mut() {
+                index.adopt_gpu_feedback(previous);
+            }
+        }
+        self.partition.representations = Some(index);
+        self.partition.bump_structural_epoch();
+        Ok(())
     }
     pub fn representation_index(&self) -> Option<&crate::RepresentationIndex> {
         self.partition.representations.as_ref()

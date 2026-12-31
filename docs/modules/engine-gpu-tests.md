@@ -28,7 +28,7 @@
 
 - **大世界烘焙与回读**　`afterlight_world.rs` 使用 128 m 分区的 374 个源区块核对烘焙前后已登记区块的坐标、文件长度与世界边界，验证街灯卸载与回访（出生点管灯含投影与补光灯，回访逐灯核对位置与投影标志）。临时包写入 `target/tmp/gpu-cells-*`，GPU 排空与引擎释放后显式清理。
 - **宽实例与宽索引打包**　`blocks.rs` 独立构造 $128 \times 72$ 个传统可见网格核对 `VisBuffer64` 9,216 个不重叠实例编号（跨过 8,192 边界），Afterlight 天际线另覆盖混合簇负载。`ndag/synthetic.rs` 对 `TRADITIONAL_MESH` 插入含 `1 << VIS_INDEXED_PRIM_BITS` 退化三角形的前缀段，回读核对实例分段槽、段内图元编号与材质颜色。
-- **满载光源与 HLOD 连续性**　`optics/lights/dense.rs` 使用 `DirectMode::Mega` 验证 `MAX_LIGHTS` 个重叠点光源零丢弃且首尾单灯亮度一致，`Clustered` 独立核对单灯能量。`continuity.rs` 在 6 个固定机位往返切换 HLOD（分别开关局部阴影），要求切换前两帧 RGB 最大通道差 $> 8$ 与 $> 22$ 级的像素数分别 $< 64$ 与 $< 16$，并验证首帧 `flush_gpu` 仅推进一次 HLOD 驻留版本且空队列再排空不变。
+- **满载光源与 HLOD 连续性**　`optics/lights/dense.rs` 使用 `DirectMode::Mega` 验证 `MAX_LIGHTS` 个重叠点光源零丢弃且首尾单灯亮度一致，`Clustered` 独立核对单灯能量。`continuity.rs` 在 6 个固定机位用同目录重装选择索引往返切换 HLOD（分别开关局部阴影，安装出错直接中断），要求切换前两帧 RGB 最大通道差 $> 8$ 与 $> 22$ 级的像素数分别 $< 64$ 与 $< 16$，并验证首帧 `flush_gpu` 仅推进一次 HLOD 驻留版本且空队列再排空不变。
 
 ## 修改与扩展
 

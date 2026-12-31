@@ -148,6 +148,35 @@ fn lru_accounts_for_shared_meshes_and_updates_only_their_page_ids() -> Result<()
         hlod_cache_idle_frames: 10,
         ..w.config()
     });
+    // New indices start their traversal at the same epoch even if the viewer moved.
+    // Rebuild the CPU gate from the catalog and discard the old settled-cut stamp.
+    // The renderer only sends deltas. An unchanged page will not be re-announced.
+    w.representation_index_mut()
+        .unwrap()
+        .apply_resident_page_deltas(&[0], &[]);
+    let previous = w.representation_index().unwrap();
+    let mut config = previous.config();
+    config.max_error_px *= 0.9;
+    let replacement = RepresentationIndex::new(
+        config,
+        previous.nodes().to_vec(),
+        w.resource::<StaticScene>()
+            .unwrap()
+            .pages()
+            .len()
+            .try_into()?,
+    )?;
+    w.install_representations(replacement)?;
+    let current = w.representation_index_mut().unwrap();
+    let version = current.residency_version();
+    current.apply_resident_page_deltas(&[0], &[]);
+    assert_eq!(
+        version,
+        current.residency_version(),
+        "lost GPU feedback on retune"
+    );
+    let bad = RepresentationIndex::new(config, Vec::new(), 0)?;
+    assert!(w.install_representations(bad).is_err());
     let second = visit(&mut w, 1, 2)?;
     assert_eq!(visit(&mut w, 3, 3)?, first);
     let third = visit(&mut w, 2, 4)?;
@@ -170,6 +199,12 @@ fn lru_accounts_for_shared_meshes_and_updates_only_their_page_ids() -> Result<()
     assert_eq!(stats(&w).page_changes, 7);
     assert_eq!(visit(&mut w, 0, 15)?, first);
     assert_eq!(stats(&w).loads, 4);
+    // A full replacement must invalidate feedback even with matching page counts.
+    install(&mut w, &assets, &io, dir.path().join("regions"))?;
+    let current = w.representation_index_mut().unwrap();
+    let version = current.residency_version();
+    current.apply_resident_page_deltas(&[0], &[]);
+    assert_ne!(version, current.residency_version());
     drop(w);
     assert!(!has(first) && !has(third));
     Ok(())

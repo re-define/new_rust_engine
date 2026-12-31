@@ -223,8 +223,7 @@ impl Sources {
             }
         }
         let index = RepresentationIndex::new(cfg, out.nodes, out.pages.len().try_into()?)?;
-        world.install_representations(index);
-        world.insert_resource(StaticScene {
+        let scene = StaticScene {
             has_wind: out.pages.iter().any(|p| p.wind),
             pages: out.pages.into(),
             dependencies,
@@ -232,8 +231,8 @@ impl Sources {
             material_cursor: assets.cursor_now_of::<MaterialAsset>(),
             leaf_m: cfg.leaf_m,
             archive: None,
-        });
-        Ok(())
+        };
+        world.install_static_scene(scene, index)
     }
 }
 struct Branch {

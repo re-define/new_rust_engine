@@ -118,6 +118,19 @@ impl RepresentationIndex {
         &self.nodes
     }
 
+    /// A retune keeps the page directory. The render thread only sends deltas.
+    pub(crate) fn adopt_gpu_feedback(&mut self, previous: &mut Self) {
+        if previous.residency_gate_enabled && self.page_count() == previous.page_count() {
+            self.resident_pages = std::mem::take(&mut previous.resident_pages);
+            self.residency_gate_enabled = true;
+            self.residency_version = previous.residency_version.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn page_count(&self) -> usize {
+        self.cold_archive_pages.len()
+    }
+
     pub(crate) fn selection_version(&self) -> u64 {
         self.frame
     }

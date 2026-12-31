@@ -138,6 +138,23 @@ pub(super) struct Archive {
     pending: HashMap<AssetId, IoTicket<MeshAsset>>,
 }
 
+impl StaticScene {
+    pub(crate) fn bind_index(&mut self, index: &mut RepresentationIndex) -> Result<()> {
+        ensure!(
+            self.pages.len() == index.page_count(),
+            "representation directory length mismatch"
+        );
+        if let Some(archive) = &mut self.archive {
+            archive.settled_cut = None;
+            index.apply_archive_deltas(archive.by_mesh.iter().flat_map(|(mesh, ids)| {
+                let cold = !archive.resident.contains_key(mesh);
+                ids.iter().map(move |&id| (id, cold))
+            }));
+        }
+        Ok(())
+    }
+}
+
 fn signature(assets: &AssetRegistry, id: AssetId) -> u32 {
     let mut hashes = Vec::new();
     if let Some(m) = assets.get(AssetHandle::<MeshAsset>::new(id)) {
@@ -282,7 +299,7 @@ pub fn install(
         dir.leaf_m == cfg.leaf_m,
         "render grid changed, re-cook the package"
     );
-    let mut index = RepresentationIndex::new(cfg, dir.nodes, dir.pages.len().try_into()?)?;
+    let index = RepresentationIndex::new(cfg, dir.nodes, dir.pages.len().try_into()?)?;
     validate(index.nodes(), &dir.pages, &dir.chunks, offset)?;
     let dependencies = dir
         .pages
@@ -301,7 +318,6 @@ pub fn install(
         by_mesh.len() == dir.chunks.len(),
         "unreferenced HLOD payload"
     );
-    index.apply_archive_deltas(by_mesh.values().flatten().map(|&i| (i, true)));
     let scene = StaticScene {
         leaf_m: dir.leaf_m,
         dependencies,
@@ -328,9 +344,7 @@ pub fn install(
         sources.retain_pages(&scene, assets)?;
         return sources.publish(world, cfg, assets);
     }
-    world.install_representations(index);
-    world.insert_resource(scene);
-    Ok(())
+    world.install_static_scene(scene, index)
 }
 
 fn validate(

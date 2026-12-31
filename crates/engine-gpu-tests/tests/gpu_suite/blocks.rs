@@ -279,7 +279,7 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
                     grid,
                     nodes.clone(),
                     pages as u32,
-                )?);
+                )?)?;
             let total = expected_indexed + expected_dag;
             for _ in 0..8 {
                 let step =
