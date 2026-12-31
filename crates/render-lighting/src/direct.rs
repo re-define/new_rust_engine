@@ -45,6 +45,7 @@ engine_render_core::assert_push_abi!(LightingPush =>
     crate::pipelines::shaders::MEGA_VISIBILITY_NO_VM_RT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::MEGA_VISIBILITY_SCREEN_RT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::LIGHTING_GLOBAL_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::LIGHTING_MEGA_COMP_PUSH_BYTES,
     crate::pipelines::shaders::LIGHTING_DIRECT_COMP_PUSH_BYTES,
     crate::pipelines::shaders::LIGHTING_RT_COMP_PUSH_BYTES,
 );
@@ -343,6 +344,9 @@ impl StagePass<'_> {
         );
         let pipeline = if !self.has_local {
             self.pipes.lighting_global
+        } else if sampled {
+            debug_assert!(self.pc.packets != 0 && self.pc.tlas == 0);
+            self.pipes.lighting_mega
         } else if self.pc.tlas != 0 {
             self.pipes.lighting_rt
         } else {

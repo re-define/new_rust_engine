@@ -50,11 +50,13 @@ void cs_visibility(uint3 tid:SV_DispatchThreadID) {
     uint2 px=samplePixel(cell,size,cam.screen_and_counts.w);
     GpuVisFrameDesc vf=*(GpuVisFrameDesc*)cam.vis_frame_bda;
     LightPacket* packets=(LightPacket*)pc.packets;
-    LightPacket p=packets[index];
-    SelectedLights selected=decodePacket(p);
-    uint id=selected.sample[j]&LIGHT_INDEX_MASK;
+    // Other entries may update adjacent weights of this packet in parallel.
+    // Only its header is shared. Each (index,j) owns a single scalar weight.
+    float3 position=packets[index].p;
+    uint2 ids=packets[index].ids;
+    uint id=packetLanes(ids)[j]&LIGHT_INDEX_MASK;
     GpuLight light=((GpuLight*)cam.primaryLights)[id];
-    float3 normal=unpackDirection16(p.normal);
+    float3 normal=unpackDirection16(packets[index].normal);
     float2 uv=emitterUV(cell,j,cam.screen_and_counts.w);
 
     bool visible=true;
@@ -62,23 +64,22 @@ void cs_visibility(uint3 tid:SV_DispatchThreadID) {
     if(isTubeLight(light)) {
         float packetRough;
         bool packetClip;
-        decodePacketMeta(p,packetRough,packetClip);
-        TubeDistribution dist=makeTubeDistribution(light,p.p,normal,packetRough,packetClip);
+        decodePacketMeta(ids,packetRough,packetClip);
+        TubeDistribution dist=makeTubeDistribution(light,position,normal,packetRough,packetClip);
         if(!dist.valid) {
             visible=false;
         } else {
             TubeSample ts=sampleTube(dist,uv);
-            VisibilityQuery q=tubeVisibilityQuery(ts,dist.radius,p.p,normal);
-            visible=sampleVisibleQuery(cam,vf,p.p,q);
+            VisibilityQuery q=tubeVisibilityQuery(ts,dist.radius,position,normal);
+            visible=sampleVisibleQuery(cam,vf,position,q);
             queries=1u;
         }
     } else {
-        visible=sampleVisibleQuery(cam,vf,p.p,lightQueryNonTube(light,p.p,normal,uv));
+        visible=sampleVisibleQuery(cam,vf,position,lightQueryNonTube(light,position,normal,uv));
         queries=1u;
     }
     if(!visible) {
-        // Distinct threads own distinct `(index, j)` lanes; 4-byte scalar write is race-free.
-        packets[index].weight[j]=-selected.weight[j];
+        packets[index].weight[j]=-packets[index].weight[j];
     }
     VisibilityGuide votes=(VisibilityGuide)0;
     observeLight(votes,id,visible);

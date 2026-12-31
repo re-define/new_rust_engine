@@ -213,7 +213,7 @@ void resolveSelected(GpuCamera cam,DirectReceiver s,LightPacket packet,uint2 pac
     float3 packetNormal=unpackDirection16(packet.normal);
     float packetRough;
     bool packetClip;
-    decodePacketMeta(packet,packetRough,packetClip);
+    decodePacketMeta(packet.ids,packetRough,packetClip);
     uint pending=(1u<<budget)-1u;
     [loop]while(pending!=0) {
         uint lead=uint(firstbitlow(pending));
@@ -283,13 +283,73 @@ void resolveSelected(GpuCamera cam,DirectReceiver s,LightPacket packet,uint2 pac
     sum.confidence/=float(budget);
 }
 
+void shadeClustered(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px,
+                    uint* grid,uint n,inout LocalLighting sum) {
+    // Exhaustive reference, independent of the proposal PDF.
+    [loop]for(uint i=0;i<n;i++) {
+        uint id=localLightIndex(grid,s.offset,i);
+        GpuLight l=((GpuLight*)cam.primaryLights)[id];
+        if(!reaches(l,s))continue;
+        bool shadow=castsLocalShadow(l);
+        bool filtered=pc.directSamples!=0;
+        if(isTubeLight(l)) {
+            if(!shadow) {
+                addResponse(sum.exact,evalTubeQuad(l,s,8u),1.0);
+                continue;
+            }
+            float weightScale=tubeWeightScale(l,s.p);
+            TubeDistribution dist=makeTubeDistribution(l,s.p,s.n,s.rough,tubeClipsHorizon(s));
+            if(weightScale<=0.0 || !dist.valid)continue;
+            // Beyond eight diameters, integrate a tube deterministically with
+            // 4 diffuse + 4 specular stratified samples so it stays out of the
+            // noisy direct history. Raw captures still take one stochastic sample.
+            bool longTube=filtered && l.shape_params.y>16.0*l.shape_params.x;
+            bool noisy=!longTube;
+            uint count=longTube?8u:(filtered?4u:1u);
+            sum.sampled=sum.sampled || noisy;
+            float invCount=rcp(float(count));
+            [loop]for(uint j=0;j<count;j++) {
+                float t=(float(j)+0.5)/8.0;
+                float2 uv=longTube?float2(frac(3.0*t),t)
+                    :emitterUV(px,(lightKey(l)+j)&3u,cam.screen_and_counts.w);
+                TubeSample ts=sampleTube(dist,uv);
+                VisibilityQuery q=tubeVisibilityQuery(ts,dist.radius,s.p,s.n);
+                float visSample=queryVisibility(cam,pc.tlas,pc.cutouts,vis,q);
+                if(visSample<=0.0)continue;
+                LightResponse v=evalTubePointBrdf(l,s,dist.axis,dist.radius,weightScale,ts.s,ts.pdfS);
+                if(noisy)addResponse(sum.noisy,v,visSample*invCount);
+                else addResponse(sum.exact,v,visSample*invCount);
+            }
+            continue;
+        }
+        bool noisy=shadow && anyArea(l);
+        float w=1;
+        if(shadow) {
+            uint count=filtered && noisy?4u:1u;
+            w=0;
+            [loop]for(uint j=0;j<count;j++) {
+                float2 uv=emitterUV(px,(lightKey(l)+j)&3u,cam.screen_and_counts.w);
+                VisibilityQuery q=lightQueryNonTube(l,s.p,s.n,uv);
+                w+=queryVisibility(cam,pc.tlas,pc.cutouts,vis,q);
+            }
+            w/=count;
+        }
+        sum.sampled=sum.sampled || noisy;
+        if(w<=0)continue;
+        LightResponse v=localResponse(l,s);
+        if(noisy)addResponse(sum.noisy,v,w);
+        else addResponse(sum.exact,v,w);
+    }
+}
+
 LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
     uint2 size=cam.screen_and_counts.xy;
     uint* grid=(uint*)pc.light_grid_bda;
     uint n=min(grid[s.offset],LG_MAX_LIGHTS);
     LocalLighting sum=(LocalLighting)0;
     sum.supported=true;
-    if(pc.packets!=0 && n>0) {
+#ifdef MEGA_SAMPLED_SHADE
+    if(n>0) {
         LightPacket packet;
         uint2 packetCell;
         sum.sampled=true;
@@ -297,59 +357,10 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
         if(sum.supported)resolveSelected(cam,s,packet,packetCell,sum);
         accumulateCounter(viewFeedback(cam),FB_MEGA_UNSUPPORTED,uint(!sum.supported));
         accumulateCounter(viewFeedback(cam),FB_MEGA_SUPPORTED,uint(sum.supported));
-    } else if(pc.packets==0) {
-        // Exhaustive reference, independent of the proposal PDF.
-        [loop]for(uint i=0;i<n;i++) {
-            uint id=localLightIndex(grid,s.offset,i);
-            GpuLight l=((GpuLight*)cam.primaryLights)[id];
-            if(!reaches(l,s))continue;
-            bool shadow=castsLocalShadow(l);
-            bool filtered=pc.directSamples!=0;
-            if(isTubeLight(l)) {
-                if(!shadow) {
-                    addResponse(sum.exact,evalTubeQuad(l,s,8u),1.0);
-                    continue;
-                }
-                float weightScale=tubeWeightScale(l,s.p);
-                TubeDistribution dist=makeTubeDistribution(l,s.p,s.n,s.rough,tubeClipsHorizon(s));
-                if(weightScale<=0.0 || !dist.valid)continue;
-                // Beyond eight diameters, integrate a tube deterministically with
-                // 4 diffuse + 4 specular stratified samples so it stays out of the
-                // noisy direct history. Raw captures still take one stochastic sample.
-                bool longTube=filtered && l.shape_params.y>16.0*l.shape_params.x;
-                bool noisy=!longTube;
-                uint count=longTube?8u:(filtered?4u:1u);
-                sum.sampled=sum.sampled || noisy;
-                float invCount=rcp(float(count));
-                [loop]for(uint j=0;j<count;j++) {
-                    float t=(float(j)+0.5)/8.0;
-                    float2 uv=longTube?float2(frac(3.0*t),t)
-                        :emitterUV(px,(lightKey(l)+j)&3u,cam.screen_and_counts.w);
-                    TubeSample ts=sampleTube(dist,uv);
-                    VisibilityQuery q=tubeVisibilityQuery(ts,dist.radius,s.p,s.n);
-                    float visSample=queryVisibility(cam,pc.tlas,pc.cutouts,vis,q);
-                    if(visSample<=0.0)continue;
-                    LightResponse v=evalTubePointBrdf(l,s,dist.axis,dist.radius,weightScale,ts.s,ts.pdfS);
-                    if(noisy)addResponse(sum.noisy,v,visSample*invCount);
-                    else addResponse(sum.exact,v,visSample*invCount);
-                }
-                continue;
-            }
-            bool noisy=shadow && anyArea(l);
-            uint count=filtered && noisy?4u:1u;
-            float w=0;
-            [loop]for(uint j=0;j<count;j++) {
-                float2 uv=emitterUV(px,(lightKey(l)+j)&3u,cam.screen_and_counts.w);
-                w+=localVisibility(cam,pc.tlas,pc.cutouts,vis,shadow,l,s.p,s.n,uv);
-            }
-            w/=count;
-            sum.sampled=sum.sampled || noisy;
-            if(w<=0)continue;
-            LightResponse v=localResponse(l,s);
-            if(noisy)addResponse(sum.noisy,v,w);
-            else addResponse(sum.exact,v,w);
-        }
     }
+#else
+    shadeClustered(cam,vis,s,px,grid,n,sum);
+#endif
     if(all(px==min((px/8)*8+4,size-1))) {
         uint* fb=(uint*)viewFeedback(cam);
         InterlockedAdd(fb[FB_LIGHT_TILES],1u);

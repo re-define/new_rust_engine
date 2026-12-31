@@ -702,10 +702,10 @@ void main(uint3 thread:SV_DispatchThreadID) {
         LightPacket metaPkt = encodePacket(p, up, sourcePacket, encodePacketMeta(0.25, true));
         SelectedLights metaDec = decodePacket(metaPkt);
         float mr0; bool mc0;
-        decodePacketMeta(metaPkt, mr0, mc0);
+        decodePacketMeta(metaPkt.ids, mr0, mc0);
         LightPacket metaPkt1 = encodePacket(p, up, sourcePacket, encodePacketMeta(0.85, false));
         float mr1; bool mc1;
-        decodePacketMeta(metaPkt1, mr1, mc1);
+        decodePacketMeta(metaPkt1.ids, mr1, mc1);
         r[283] = sizeof(LightPacket) == 40 && all(metaDec.sample == sourcePacket.sample)
             && abs(mr0 - 0.25) < 0.01 && mc0 && abs(mr1 - 0.85) < 0.01 && !mc1;
 

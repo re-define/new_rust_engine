@@ -22,8 +22,11 @@ struct LightPacket {
 uint encodePacketMeta(float rough,bool clipHorizon) {
     return (uint(round(saturate(rough)*127.0))&127u)|(clipHorizon?128u:0u);
 }
-void decodePacketMeta(LightPacket packet,out float rough,out bool clipHorizon) {
-    uint4 hi=uint4(packet.ids.x,packet.ids.x>>16,packet.ids.y,packet.ids.y>>16)>>14;
+uint4 packetLanes(uint2 ids) {
+    return uint4(ids.x,ids.x>>16,ids.y,ids.y>>16);
+}
+void decodePacketMeta(uint2 ids,out float rough,out bool clipHorizon) {
+    uint4 hi=packetLanes(ids)>>14;
     uint meta=(hi.x&3u)|((hi.y&3u)<<2)|((hi.z&3u)<<4)|((hi.w&3u)<<6);
     rough=float(meta&127u)*(1.0/127.0);
     clipHorizon=(meta&128u)!=0u;
@@ -44,7 +47,7 @@ LightPacket encodePacket(float3 p,float3 normal,SelectedLights selected,uint met
 }
 SelectedLights decodePacket(LightPacket packet) {
     SelectedLights result;
-    result.sample=uint4(packet.ids.x,packet.ids.x>>16,packet.ids.y,packet.ids.y>>16)&0x3fffu;
+    result.sample=packetLanes(packet.ids)&0x3fffu;
     result.weight=packet.weight;
     return result;
 }

@@ -194,6 +194,12 @@ fn main() {
             "cs_main",
         )
         .define("NO_LOCAL_LIGHTS", "1"),
+        ShaderTarget::cs_entry(
+            "lighting_mega",
+            "lighting/direct/lighting_direct",
+            "cs_main",
+        )
+        .define("MEGA_SAMPLED_SHADE", "1"),
         ShaderTarget::cs("lighting/direct/lighting_direct"),
         // Ray-query shaders (instantiated only when ray queries are supported).
         ShaderTarget::cs_entry(

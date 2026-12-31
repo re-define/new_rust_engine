@@ -44,9 +44,4 @@ float queryVisibility(GpuCamera cam,uint64_t tlas,uint64_t table,uint64_t vis,Vi
     return traceDepth(cam,vis,q.origin,q.direction,reach,steps,hit)?0:1;
 #endif
 }
-float localVisibility(GpuCamera cam,uint64_t tlas,uint64_t table,uint64_t vis,
-                      bool enabled,GpuLight light,float3 p,float3 n,float2 sampleUV) {
-    if(!requiresVisibility(light,enabled))return 1;
-    return queryVisibility(cam,tlas,table,vis,lightQuery(light,p,n,sampleUV));
-}
 #endif
