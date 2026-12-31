@@ -86,6 +86,7 @@ pub struct GraphInputs {
     pub(super) slots: Vec<super::slot::Request>,
     pub(super) finished: Vec<bool>,
     pub(super) proxy_table: Option<std::sync::Arc<super::slot::ProxyTable>>,
+    pub(super) parameters_changed: bool,
 }
 impl GraphInputs {
     pub fn get(&self, id: ParameterId) -> Option<Parameter> {
@@ -102,6 +103,7 @@ impl GraphInputs {
             self.events.clear();
             self.events.resize(graph.layout.events.len(), false);
             self.proxy_table = None;
+            self.parameters_changed = false;
         }
     }
 }
@@ -131,6 +133,7 @@ impl EvaluationGraph {
         );
         let inputs = &mut actor.program.inputs;
         inputs.bind(self);
+        inputs.parameters_changed |= inputs.values[id.index] != value;
         inputs.values[id.index] = value;
         Ok(())
     }

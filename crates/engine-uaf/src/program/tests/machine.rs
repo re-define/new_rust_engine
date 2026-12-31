@@ -36,6 +36,72 @@ fn changes(a: &UafInstance) -> Vec<(&str, StateChangeKind)> {
 }
 
 #[test]
+fn warm_locomotion_consumes_one_frame_parameters_and_event_pulses_on_arrival() {
+    let mut bank = bank();
+    let mut graph = machine();
+    graph["nodes"][1]["op"] = "motion_match".into();
+    bank.set_evaluation_graph(graph.to_string().as_bytes())
+        .unwrap();
+    let g = bank.graph.evaluation();
+    let armed = g.parameter("armed").unwrap();
+    for interrupt in [false, true] {
+        with_warm_pose(&bank, |pool, job| {
+            if interrupt {
+                g.trigger(job.instance, g.event("interrupt").unwrap())
+                    .unwrap();
+            } else {
+                g.set_parameter(job.instance, armed, Parameter::Bool(true))
+                    .unwrap();
+            }
+            evaluate_pose_jobs(pool, std::slice::from_mut(job));
+            let state = if interrupt { "stagger" } else { "run" };
+            assert!(
+                changes(job.instance).contains(&(state, Enter)),
+                "missed {state}"
+            );
+            g.set_parameter(job.instance, armed, Parameter::Bool(false))
+                .unwrap();
+            evaluate_pose_jobs(pool, std::slice::from_mut(job));
+            assert!(changes(job.instance).is_empty());
+        });
+    }
+}
+
+#[test]
+fn changing_an_active_blend_weight_wakes_the_pose_once() {
+    let mut bank = bank();
+    bank.set_evaluation_graph(
+        br#"{
+        "root":"out","parameters":{"mix":0.25},"nodes":[
+            {"id":"base","op":"motion_match"},
+            {"id":"rest","op":"reference"},
+            {"id":"out","op":"blend","a":"base","b":"rest","weight":{"parameter":"mix"}}
+        ]}"#,
+    )
+    .unwrap();
+    let graph = bank.graph.evaluation();
+    let mix = graph.parameter("mix").unwrap();
+    with_warm_pose(&bank, |pool, job| {
+        graph
+            .set_parameter(job.instance, mix, Parameter::Float(0.25))
+            .unwrap();
+        assert_eq!(evaluate_pose_jobs(pool, std::slice::from_mut(job)), 0);
+        for value in [0.75, 0.25] {
+            graph
+                .set_parameter(job.instance, mix, Parameter::Float(value))
+                .unwrap();
+            assert_eq!(evaluate_pose_jobs(pool, std::slice::from_mut(job)), 1);
+            assert!(
+                graph
+                    .contributions(job.instance)
+                    .any(|(n, w)| n == "rest" && w == value)
+            );
+            assert!(job.instance.last_update.newly_relevant.is_empty());
+        }
+    });
+}
+
+#[test]
 fn hierarchy_interrupts_a_live_crossfade_and_prunes_outgoing_children() {
     let mut bank = bank();
     bank.set_evaluation_graph(machine().to_string().as_bytes())

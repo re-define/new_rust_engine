@@ -89,6 +89,34 @@ fn context(bank: &MotionBank) -> UafEvalContext<'_> {
     }
 }
 
+/// Actor zero has the earliest initial deadline. The first two displays
+/// establish a warm 15 Hz interval, leaving the third between deadlines.
+fn with_warm_pose(bank: &MotionBank, check: impl FnOnce(&WorkerPool, &mut PoseJob<'_>)) {
+    let stack = TraitStack::default();
+    let pool = WorkerPool::new("throttled-input", 1);
+    let skeleton = lod::hierarchy(bank);
+    let binding = SkeletonBankBinding::build(&skeleton, bank);
+    let mut instance = actor(bank, 0);
+    let mut ctx = context(bank);
+    ctx.physics.velocity.x = 1.;
+    let mut jobs = [PoseJob {
+        ctx,
+        instance: &mut instance,
+        skeleton: &skeleton,
+        binding: &binding,
+        stack: &stack,
+        interval: 1. / 15.,
+        reset: false,
+        force_full_skeleton: false,
+        bone_lod: 1,
+        mover_active: true,
+    }];
+    for _ in 0..2 {
+        assert_eq!(evaluate_pose_jobs(&pool, &mut jobs), 1);
+    }
+    check(&pool, &mut jobs[0]);
+}
+
 fn prediction(v: glam::Vec3) -> engine_core::motion::TrajectoryPrediction {
     let mut p = engine_core::motion::TrajectoryPrediction {
         desired_speed: v.length(),

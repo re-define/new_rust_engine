@@ -3,6 +3,44 @@
 use super::*;
 
 #[test]
+fn one_shot_endpoint_refresh_and_default_footsteps_survive_a_throttled_display() {
+    let mut bank = bank();
+    let (range, name) = bank.clips()[0].clone();
+    bank.poses[range.start + 8].planted = [false; 2];
+    bank.poses[range.start + 9].planted = [true, false];
+    with_warm_pose(&bank, |pool, job| {
+        job.instance.desired_clip_range = Some(range.clone());
+        job.instance.current_sample = range.start + 8;
+        job.instance.sample_fraction = 0.75;
+        assert_eq!(evaluate_pose_jobs(pool, std::slice::from_mut(job)), 0);
+        let events = job.instance.notifies();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name.as_ref(), "foot_r");
+        assert!((events[0].fraction - 0.5).abs() < 1e-5);
+    });
+
+    // A sequence advances 60% per frame after becoming relevant, reaching
+    // its endpoint during the first normally skipped pose.
+    let description = serde_json::json!({"root":"out","nodes":[
+        {"id":"walk","op":"motion_match"},
+        {"id":"once","op":"sequence","clip":name,"loop_mode":"force_non_loop",
+         "rate":1.2*(range.len()-1) as f32,"timeline":{"notifies":[{"name":"end","phase":1.0}]}},
+        {"id":"out","op":"blend","a":"walk","b":"once","weight":0.5}
+    ]});
+    bank.set_evaluation_graph(description.to_string().as_bytes())
+        .unwrap();
+    with_warm_pose(&bank, |pool, job| {
+        assert_eq!(evaluate_pose_jobs(pool, std::slice::from_mut(job)), 1);
+        assert!(job.instance.sequence_state(0).unwrap().just_finished);
+        assert!(job.instance.program.inputs.finished[0]);
+        assert_eq!(job.instance.last_update.notifies, 1);
+        assert_eq!(job.instance.notifies()[0].name.as_ref(), "end");
+        evaluate_pose_jobs(pool, std::slice::from_mut(job));
+        assert!(job.instance.notifies().is_empty());
+    });
+}
+
+#[test]
 fn documented_stride_graph_follows_the_same_fraction_of_the_marker_interval() {
     let mut bank = bank();
     bank.set_evaluation_graph(graph_example(

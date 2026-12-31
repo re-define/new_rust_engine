@@ -207,9 +207,8 @@ impl EvaluationGraph {
         }
     }
 
-    /// Lightweight clock-only advancement for steady-state throttled distant actors.
-    /// Preserves exact playback time and sequence clocks while skipping full graph traversal,
-    /// StateTree/Chooser evaluation, and Pose Search KD-tree queries when no inputs changed.
+    /// Clock-only advancement is valid only when no graph-level deadlines
+    /// or pending inputs can change relevance between two display solves.
     pub(crate) fn try_advance_throttled_steady_state(
         &self,
         ctx: &UafEvalContext,
@@ -219,6 +218,12 @@ impl EvaluationGraph {
             || !inst.initialized
             || !self.bindings.is_empty()
             || !self.operations.is_empty()
+            // Branches may react to time, tags or pulses while the actor is
+            // standing still. Timelines own endpoint refreshes and notifies.
+            || !self.branches.is_empty()
+            || !self.sequences.is_empty()
+            || inst.program.inputs.parameters_changed
+            || inst.upper_body_overlay != inst.program.signals.overlay
             || self.footsteps.is_some()
             || (self.has_inertialization && inst.hermite_elapsed_s < inst.hermite_duration_s)
             || inst.databases_changed
@@ -265,11 +270,7 @@ impl EvaluationGraph {
             }
         }
         inst.program.clocks.events.clear();
-        inst.program.clocks.update(
-            self,
-            &inst.program.walk.weights,
-            dt as f64 * ctx.bank.fps as f64,
-        );
+        inst.last_update.notifies = 0;
         true
     }
 
@@ -282,6 +283,7 @@ impl EvaluationGraph {
         let rebind = inst.program.graph_id != self.id;
         inst.program.clocks.events.clear();
         inst.program.inputs.bind(self);
+        let parameters_changed = std::mem::take(&mut inst.program.inputs.parameters_changed);
         inst.program.changes.clear();
         if rebind {
             self.rebind_instance(ctx, inst);
@@ -320,7 +322,11 @@ impl EvaluationGraph {
         stats.revision = stats.revision.wrapping_add(1);
         let playing = self.matching.iter().any(|&id| stats.active.contains(id));
         stats.locomotion_background = !self.matching.is_empty() && !playing;
-        let changed = signals.playback != inst.program.signals.playback
+        // A weight can change while both children remain relevant. Refresh
+        // the pose even when the active-node set is identical.
+        let changed = parameters_changed
+            || signals.overlay != inst.program.signals.overlay
+            || signals.playback != inst.program.signals.playback
             || !stats.newly_relevant.is_empty()
             || !stats.deactivated.is_empty();
         let (from, fraction) = (inst.current_sample, inst.sample_fraction);
@@ -391,6 +397,7 @@ impl EvaluationGraph {
     fn apply_branch_effects(&self, inst: &mut UafInstance, effects: &mut machine::GraphEffects) {
         for (param, val) in effects.param_writes.drain(..) {
             if let Some(slot_val) = inst.program.inputs.values.get_mut(param) {
+                inst.program.inputs.parameters_changed |= *slot_val != val;
                 *slot_val = val;
             }
         }
