@@ -385,6 +385,80 @@ fn wave_a_graphics_atomic_overlap_preserves_producer_and_overlap_images_skip_waw
 }
 
 #[test]
+fn replacing_a_buffer_range_keeps_all_unsynchronized_source_stages() {
+    use RdgBufferUsage::{
+        ComputeAtomicOverlap, ComputeStorageRead, ComputeStorageWrite, GraphicsAtomicOverlap,
+        GraphicsStorageRead,
+    };
+    for widen in [false, true] {
+        let mut graph = GpuSystemGraph::new();
+        let [read, atomic] = [211, 212].map(|id| graph.track_buffer(BufferHandle::from_raw(id)));
+        let partial = |id, usage| RdgBufferRange::range(id, usage, 16, 32);
+        let later = |id, usage| {
+            if widen {
+                RdgBufferRange::whole(id, usage)
+            } else {
+                partial(id, usage)
+            }
+        };
+        graph.add_system_ranged(
+            "Raster",
+            RdgQueue::Graphics,
+            vec![],
+            vec![
+                partial(read, GraphicsStorageRead),
+                partial(atomic, GraphicsAtomicOverlap),
+            ],
+            GpuCommand::GraphicsSecondary {
+                rendering: DynamicRenderingPassDesc {
+                    render_area: Rect2D::default(),
+                    color_attachments: Vec::new(),
+                    depth_attachment: None,
+                },
+                secondary_cmds: Vec::new(),
+            },
+            true,
+        );
+        for (name, a, b) in [
+            ("Parallel", ComputeStorageRead, ComputeAtomicOverlap),
+            ("Consume", ComputeStorageWrite, ComputeStorageRead),
+        ] {
+            graph.add_system_ranged(
+                name,
+                RdgQueue::Graphics,
+                vec![],
+                vec![later(read, a), later(atomic, b)],
+                dispatch(),
+                true,
+            );
+        }
+
+        let (packet, _) = graph.compile(1, vec![]).unwrap();
+        let [
+            CompiledPassSubmit::GraphicsSecondary { .. },
+            CompiledPassSubmit::ComputeDispatch {
+                barriers: parallel, ..
+            },
+            CompiledPassSubmit::ComputeDispatch {
+                barriers: consume, ..
+            },
+        ] = &packet.batches[0].passes[..]
+        else {
+            panic!("expected a raster pass and two dispatches");
+        };
+        assert!(parallel.buffer_barriers.is_empty());
+        assert_eq!(consume.buffer_barriers.len(), 2);
+        for barrier in &consume.buffer_barriers {
+            let both = StageFlags::FRAGMENT_SHADER | StageFlags::COMPUTE_SHADER;
+            assert!(
+                barrier.src_stage.contains(both),
+                "widen={widen}, {barrier:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn wave_a_cross_queue_epilogue_flushes_dirty_buffer_subranges() {
     let mut g = GpuSystemGraph::new();
     g.set_debug_config(RdgDebugConfig {

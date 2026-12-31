@@ -125,8 +125,15 @@ fn lower_subrange_buffer_access(
     let mut need_access = AccessFlags::NONE;
     let mut needs_bar = false;
     let mut any_overlap = false;
+    let mut exact = None;
+    let mut stage = state.dst_stage;
+    let mut access = state.dst_access;
 
-    for sub in &btrack.subranges {
+    for (index, sub) in btrack.subranges.iter().enumerate() {
+        let replaces_range = sub.offset == br.offset && sub.size == br.size;
+        if replaces_range {
+            exact = Some(index);
+        }
         if !sub.overlaps(br) {
             continue;
         }
@@ -137,10 +144,15 @@ fn lower_subrange_buffer_access(
         let already_visible = !sub.ever_written
             || (sub.visible_stages.contains(state.dst_stage)
                 && sub.visible_accesses.contains(state.dst_access));
-        if !sub.last_was_write && !is_write && already_visible {
-            continue;
-        }
-        if sub.last_was_atomic_overlap && is_atomic_overlap {
+        if (!sub.last_was_write && !is_write && already_visible)
+            || (sub.last_was_atomic_overlap && is_atomic_overlap)
+        {
+            // No barrier orders these accesses. If replacing this track or
+            // collapsing the entire list, the next hazard must wait on both.
+            if replaces_range || br.is_whole() {
+                stage |= sub.stage;
+                access |= sub.access;
+            }
             continue;
         }
         if sub.accessed || sub.ever_written {
@@ -176,8 +188,8 @@ fn lower_subrange_buffer_access(
     let updated = BufferSubrangeTrack {
         offset: br.offset,
         size: br.size,
-        stage: state.dst_stage,
-        access: state.dst_access,
+        stage,
+        access,
         visible_stages: if is_write {
             StageFlags::NONE
         } else {
@@ -198,12 +210,8 @@ fn lower_subrange_buffer_access(
         btrack.subranges.clear();
         btrack.whole = updated;
     } else {
-        if let Some(existing) = btrack
-            .subranges
-            .iter_mut()
-            .find(|s| s.offset == br.offset && s.size == br.size)
-        {
-            *existing = updated;
+        if let Some(index) = exact {
+            btrack.subranges[index] = updated;
         } else {
             btrack.subranges.push(updated);
         }
