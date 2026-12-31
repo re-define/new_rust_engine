@@ -1,36 +1,20 @@
 //! IDM car-following simulation tick, intersection right-of-way conflict resolution, and integration.
 
 use super::{
-    INTERSECTION_HALF_M, ParkedObstacle, STRAIGHT_LEN_M, Segment, VehicleAgent,
-    intersection_arc_len, intersection_pose, parked_overtake_shift, straight_pose,
+    INTERSECTION_HALF_M, ParkedLanes, STRAIGHT_LEN_M, Segment, VehicleAgent, intersection_arc_len,
+    intersection_pose, straight_pose,
 };
 use crate::traffic::{
-    Dir, GRID_DIM, GRID_HALF, STOP_LINE_DIST_M, SignalPhase, TrafficBoard, paths_conflict,
-    vehicle_signal,
+    Dir, JUNCTION_COUNT, LANE_COUNT, STOP_LINE_DIST_M, SignalPhase, TrafficBoard, junction_slot,
+    lane_slot, paths_conflict, vehicle_signal,
 };
 use glam::DVec3;
-
-const JUNCTION_COUNT: usize = GRID_DIM * GRID_DIM;
-const LANE_COUNT: usize = JUNCTION_COUNT * 4;
 
 const MAX_ACCEL: f64 = 3.4;
 const COMFORT_DECEL: f64 = 4.2;
 const MIN_GAP_M: f64 = 2.8;
 const VEH_LEN_M: f64 = 5.0;
 const TIME_HEADWAY_S: f64 = 1.05;
-
-#[inline]
-fn junction_slot((ix, iz): (i32, i32)) -> Option<usize> {
-    if !(-GRID_HALF..=GRID_HALF).contains(&ix) || !(-GRID_HALF..=GRID_HALF).contains(&iz) {
-        return None;
-    }
-    Some(((iz + GRID_HALF) as usize) * GRID_DIM + (ix + GRID_HALF) as usize)
-}
-
-#[inline]
-fn lane_slot(from: (i32, i32), dir: Dir) -> Option<usize> {
-    junction_slot(from).map(|j| j * 4 + dir as usize)
-}
 
 pub(in crate::traffic) struct TrafficSimScratch {
     lane_index: Vec<Vec<(usize, f64)>>,
@@ -360,7 +344,7 @@ fn compute_fleet_accels(
 
 fn integrate_fleet(
     fleet: &mut [VehicleAgent],
-    parked: &[ParkedObstacle],
+    parked: &ParkedLanes,
     dt: f64,
     scratch: &TrafficSimScratch,
 ) {
@@ -406,7 +390,7 @@ fn integrate_fleet(
                         next_out,
                         s,
                     };
-                    let target_shift = parked_overtake_shift(from, dir, s, parked);
+                    let target_shift = parked.overtake_shift(from, dir, s);
                     let blend = (dt * 4.5).min(1.0);
                     v.lateral_shift += (target_shift - v.lateral_shift) * blend;
                     straight_pose(from, dir, s, v.lateral_shift)
@@ -433,7 +417,7 @@ fn integrate_fleet(
                         next_out,
                         s,
                     };
-                    v.lateral_shift = parked_overtake_shift(at, out_dir, s, parked);
+                    v.lateral_shift = parked.overtake_shift(at, out_dir, s);
                     straight_pose(at, out_dir, s, v.lateral_shift)
                 } else {
                     v.segment = Segment::Intersection {
@@ -467,7 +451,7 @@ fn integrate_fleet(
 /// anti-spillback protection, and anti-stall clearance.
 pub(in crate::traffic) fn step_fleet(
     fleet: &mut [VehicleAgent],
-    parked: &[ParkedObstacle],
+    parked: &ParkedLanes,
     board: &TrafficBoard,
     frame_id: u64,
     now: f64,

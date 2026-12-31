@@ -31,6 +31,8 @@ pub(super) const Z_ORIGIN_M: f64 = -36.0;
 /// Active road grid half-extent in junctions (`ix, iz in -GRID_HALF..=GRID_HALF`).
 pub(super) const GRID_HALF: i32 = 4;
 pub(super) const GRID_DIM: usize = (GRID_HALF * 2 + 1) as usize;
+const JUNCTION_COUNT: usize = GRID_DIM * GRID_DIM;
+const LANE_COUNT: usize = JUNCTION_COUNT * 4;
 
 /// Right-hand lane centerline offset from road center (matches `streets.py` painted arrows).
 const LANE_OFFSET_M: f64 = 2.16;
@@ -162,6 +164,19 @@ pub(super) fn junction_xz(ix: i32, iz: i32) -> (f64, f64) {
     )
 }
 
+#[inline]
+fn junction_slot((ix, iz): (i32, i32)) -> Option<usize> {
+    if !(-GRID_HALF..=GRID_HALF).contains(&ix) || !(-GRID_HALF..=GRID_HALF).contains(&iz) {
+        return None;
+    }
+    Some((iz + GRID_HALF) as usize * GRID_DIM + (ix + GRID_HALF) as usize)
+}
+
+#[inline]
+fn lane_slot(from: (i32, i32), dir: Dir) -> Option<usize> {
+    junction_slot(from).map(|j| j * 4 + dir as usize)
+}
+
 /// Evaluate local cycle offset `[0, SIGNAL_CYCLE_S)` for vehicles travelling in `dir` at `(ix, iz)`.
 #[inline]
 fn signal_local_time(ix: i32, iz: i32, dir: Dir, time_s: f64) -> f64 {
@@ -255,8 +270,8 @@ mod tests;
 pub(super) use board::{PedProbe, TrafficBoard};
 pub(super) use sim::ParkedObstacle;
 use sim::{
-    TrafficSimScratch, VehicleAgent, build_initial_segments, register_vehicle_assemblies,
-    step_fleet, vehicle_quat,
+    ParkedLanes, TrafficSimScratch, VehicleAgent, build_initial_segments,
+    register_vehicle_assemblies, step_fleet, vehicle_quat,
 };
 
 fn spawn_vehicle_headlights(
@@ -302,7 +317,7 @@ fn spawn_vehicle_headlights(
 fn spawn_vehicle_fleet(
     builder: &mut SceneBuilder,
     model: &library::Model,
-    parked: &[ParkedObstacle],
+    parked: &ParkedLanes,
     vehicle_count: usize,
     info: &mut Inventory,
 ) -> Result<Vec<VehicleAgent>> {
@@ -384,6 +399,7 @@ pub(super) fn install(
     let model = library
         .get("FireflyEV")
         .context("missing FireflyEV traffic model")?;
+    let parked = ParkedLanes::new(&parked);
     let mut fleet = spawn_vehicle_fleet(builder, model, &parked, vehicle_count, info)?;
 
     // Publish initial vehicle positions so frame 0 pedestrian awareness has live data.
@@ -411,7 +427,6 @@ pub(super) fn install(
 
             let sim_origin = ctx.simulation_origin;
             for v in &mut fleet {
-                let rot = vehicle_quat(v.heading, v.pitch_rad, v.roll_rad);
                 let cur_chunk = (
                     (v.pos.x / chunk_size).floor() as i32,
                     (v.pos.z / chunk_size).floor() as i32,
@@ -422,6 +437,7 @@ pub(super) fn install(
                 let sync_entity =
                     chunk_changed || dist_sq <= 340.0 * 340.0 || world.is_entity_activated(v.root);
                 if sync_entity {
+                    let rot = vehicle_quat(v.heading, v.pitch_rad, v.roll_rad);
                     cmd.transform(v.root, v.pos, rot, None);
                     for &(lid, local_pos, local_rot) in &v.lights {
                         cmd.transform(

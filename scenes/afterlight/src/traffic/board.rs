@@ -1,6 +1,6 @@
 //! Spatial snapshots for parallel readers and double-buffered crosswalk occupancy.
 
-use super::{Dir, GRID_DIM, GRID_HALF, sim::VehicleAgent};
+use super::{Dir, LANE_COUNT, lane_slot, sim::VehicleAgent};
 use engine_sim::authoring::EntityId;
 use glam::{DVec3, Vec2};
 use std::collections::HashMap;
@@ -73,7 +73,7 @@ struct SpatialSnapshot {
     vehicles: ProbeGrid<VehicleProbe>,
 }
 
-const CROSSWALK_WORDS: usize = (GRID_DIM * GRID_DIM * 4).div_ceil(64);
+const CROSSWALK_WORDS: usize = LANE_COUNT.div_ceil(64);
 const CROWD_CELL_M: f32 = 4.0;
 const VEHICLE_CELL_M: f32 = 12.0;
 
@@ -104,11 +104,7 @@ impl Default for TrafficBoard {
 impl TrafficBoard {
     #[inline]
     fn crosswalk_slot(ix: i32, iz: i32, side: Dir) -> Option<(usize, u64)> {
-        if !(-GRID_HALF..=GRID_HALF).contains(&ix) || !(-GRID_HALF..=GRID_HALF).contains(&iz) {
-            return None;
-        }
-        let j = ((iz + GRID_HALF) as usize) * GRID_DIM + (ix + GRID_HALF) as usize;
-        let bit_idx = j * 4 + (side as usize);
+        let bit_idx = lane_slot((ix, iz), side)?;
         let word = bit_idx / 64;
         Some((word, 1u64 << (bit_idx % 64)))
     }

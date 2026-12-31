@@ -80,9 +80,60 @@ fn crosswalk_occupancy_is_double_buffered_without_race() {
 }
 
 #[test]
+fn parked_lane_index_matches_full_scan_at_both_ends_and_across_turns() {
+    let directions = [Dir::North, Dir::East, Dir::South, Dir::West];
+    let mut parked = Vec::new();
+    for from in [(-GRID_HALF, -GRID_HALF), (0, 0), (GRID_HALF, GRID_HALF)] {
+        for dir in directions {
+            for (s, lateral) in [
+                (-14.9, 0.2),
+                (12.0, -0.61),
+                (29.0, 2.19),
+                (31.0, -0.59),
+                (52.0, 2.21),
+                (STRAIGHT_LEN_M + 14.9, 0.0),
+            ] {
+                let (x, z, _) = straight_pose(from, dir, s, lateral);
+                parked.push(ParkedObstacle { x, z });
+            }
+        }
+    }
+    let lanes = ParkedLanes::new(&parked);
+    let mut observed = (false, false);
+    for iz in -GRID_HALF..=GRID_HALF {
+        for ix in -GRID_HALF..=GRID_HALF {
+            for dir in directions {
+                for s in [
+                    0.0,
+                    0.1,
+                    12.0,
+                    27.0,
+                    43.5,
+                    52.0,
+                    STRAIGHT_LEN_M - 0.1,
+                    STRAIGHT_LEN_M,
+                ] {
+                    let expected = parked_overtake_shift((ix, iz), dir, s, &parked);
+                    let actual = lanes.overtake_shift((ix, iz), dir, s);
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "{ix},{iz} {dir:?} {s}"
+                    );
+                    observed.0 |= actual < 0.0;
+                    observed.1 |= actual == 0.0;
+                }
+            }
+        }
+    }
+    assert!(observed.0 && observed.1);
+}
+
+#[test]
 fn fleet_of_320_vehicles_runs_600_ticks_without_deadlock_or_overlap() {
     let board = TrafficBoard::default();
-    let initial = build_initial_segments(DEFAULT_VEHICLE_COUNT, &[]);
+    let parked = ParkedLanes::new(&[]);
+    let initial = build_initial_segments(DEFAULT_VEHICLE_COUNT, &parked);
     let mut fleet: Vec<VehicleAgent> = initial
         .into_iter()
         .map(
@@ -113,7 +164,7 @@ fn fleet_of_320_vehicles_runs_600_ticks_without_deadlock_or_overlap() {
     for step in 0..600u64 {
         let now = (step + 1) as f64 * dt;
         board.begin_crosswalk_frame(step + 1);
-        step_fleet(&mut fleet, &[], &board, step + 1, now, dt, &mut scratch);
+        step_fleet(&mut fleet, &parked, &board, step + 1, now, dt, &mut scratch);
         for (i, v) in fleet.iter().enumerate() {
             assert!(v.pos.is_finite() && v.speed.is_finite(), "NaN on car {i}");
             max_stall_s = max_stall_s.max(v.stall_s);

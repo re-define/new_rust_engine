@@ -1,8 +1,6 @@
 //! Zero-flatten `NaniteAssembly` vehicle fleet registration and initial road-grid placement.
 
-use super::{
-    ParkedObstacle, STRAIGHT_LEN_M, Segment, choose_next_dir, parked_overtake_shift, straight_pose,
-};
+use super::{ParkedLanes, STRAIGHT_LEN_M, Segment, choose_next_dir, straight_pose};
 use crate::library;
 use crate::traffic::{Dir, GRID_HALF};
 use anyhow::{Context, Result};
@@ -111,7 +109,7 @@ pub(in crate::traffic) fn register_vehicle_assemblies(
 /// Build the initial citywide road fleet layout (shared by live scene install & unit tests).
 pub(in crate::traffic) fn build_initial_segments(
     vehicle_count: usize,
-    parked: &[ParkedObstacle],
+    parked: &ParkedLanes,
 ) -> Vec<(Segment, DVec3, Vec2, f64, f64, u64, bool)> {
     let mut hero_segments: Vec<((i32, i32), Dir)> = Vec::new();
     let mut city_segments: Vec<((i32, i32), Dir)> = Vec::new();
@@ -179,11 +177,11 @@ pub(in crate::traffic) fn build_initial_segments(
             s = (s - 4.0).rem_euclid(STRAIGHT_LEN_M - 10.0) + 5.0;
         }
 
-        let mut shift = parked_overtake_shift(from, dir, s, parked);
+        let mut shift = parked.overtake_shift(from, dir, s);
         let (mut wx, mut wz, mut heading) = straight_pose(from, dir, s, shift);
         if (wx - 0.28).hypot(wz - 22.46) < 10.0 {
             s = (s + 22.0).rem_euclid(STRAIGHT_LEN_M - 10.0) + 5.0;
-            shift = parked_overtake_shift(from, dir, s, parked);
+            shift = parked.overtake_shift(from, dir, s);
             (wx, wz, heading) = straight_pose(from, dir, s, shift);
         }
 

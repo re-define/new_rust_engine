@@ -28,13 +28,14 @@
 对任意单调或跳变仿真时刻 $t$，无状态闭式计算往返列车位移增量，保持多节车厢固定间距且不越界：
 $$\Delta x(t) = L - \Big|\big((x_0 + L + v t) \bmod 4L\big) - 2L\Big| - x_0$$
 
-#### Zero-Flatten 车流、Treiber IDM 跟驰与无死锁路口协议（`src/traffic/mod.rs`）
+#### 车辆装配、Treiber IDM 跟驰与路口调度（`src/traffic/mod.rs`）
 
-- **20× ECS 压缩**　每辆 `FireflyEV` 含 20 个子网格，封装为 `NaniteAssemblyAsset` 后 320 辆移动汽车仅占用 320 个 ECS 实体，由 GPU 直接从 `AssemblyTransforms` BDA 缓冲展开微实例。
+- **车身与灯光**　每辆 `FireflyEV` 的 20 个子网格共用一个车身实体，GPU 从 `AssemblyTransforms` 展开部件。车灯另有独立实体。跨区、距仿真原点不超过 340 m 或车身已激活时，系统统一计算车身旋转并发布车身与灯光变换。其余车辆仍推进轨迹并更新行人感知网格。
+- **绕行停放车辆**　[ParkedLanes](../../scenes/afterlight/src/traffic/sim/mod.rs) 在装配时按路口和方向预筛静态车。各直路段的包围盒向四周扩展 15 m，保留清单顺序。初始布置、直行和出路口均按当前车道查询，再以实际纵向距离和侧偏计算避让。索引随场景退役，若以后允许停放车辆移动，需要同步重建受影响的车道。
 - **Treiber IDM 跟驰模型**
   $$s^* = s_0 + \max\!\left(0,\ v T + \frac{v\,\Delta v}{2\sqrt{a b}}\right), \qquad \dot{v} = a\!\left[1 - \left(\frac{v}{v_0}\right)^4 - \left(\frac{s^*}{s}\right)^2\right]$$
   参数为 $a = 3.4\text{ m/s}^2,\ b = 4.2\text{ m/s}^2,\ s_0 = 2.8\text{ m},\ T = 1.05\text{ s}$，并由纵向加速度与转向曲率合成车身俯仰/侧倾悬挂四元数。
-- **绿波带与无死锁交叉口**　周期 $24\text{ s}$，路口相位偏移 $\Delta\phi = 3.5(i_x + i_z)\text{ s}$。右行二次 Bézier 转向冲突矩阵 `paths_conflict` 允许对向直行、对角右转与对向左转并发通行，交叉流线按严格全序键 `(progress_u, Reverse(vehicle_idx))` 裁决路权，配合出口防溢流（Clear-the-Box）与 `1.2 s` 清场看门狗避免路口互锁。
+- **绿波带与交叉口**　周期 $24\text{ s}$，路口相位偏移 $\Delta\phi = 3.5(i_x + i_z)\text{ s}$。`paths_conflict` 允许对向直行、对角右转与对向左转并发通行。[路口跟驰](../../scenes/afterlight/src/traffic/sim/step.rs)优先考虑行程进度领先超过 0.03 的车，差值在 0.03 内时优先考虑序号较小的车。出口防溢流与停滞超过 1.2 s 时的清场策略用于减少互锁。
 
 #### 双层人行道基座、Helbing 社会力与空间网格（`src/dispatch/mod.rs` & `src/traffic/mod.rs`）
 
@@ -74,6 +75,8 @@ scenes/afterlight/
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p scene-afterlight`。
+
+[车流单测](../../scenes/afterlight/src/traffic/tests.rs)在全部路口和四个方向上将索引绕行量与全表扫描逐位比较，覆盖直路起终点及侧偏边界。另用 320 辆车推进 600 步，检查有限姿态、平均行程、滞留车辆与非红灯停滞时间。该测试不测 GPU 帧时间，也不验证整条路线无碰撞。
 
 重复经过区块边界并折返，观察人群、车流、建筑切换与灯光一致性。用 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu` 复核夜间和白天路线，检验远景空洞、实例丢弃与资源退役。
 

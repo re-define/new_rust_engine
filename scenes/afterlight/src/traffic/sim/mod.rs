@@ -7,7 +7,7 @@ mod step;
 pub(super) use spawn::{build_initial_segments, register_vehicle_assemblies};
 pub(super) use step::{TrafficSimScratch, step_fleet};
 
-use super::{BLOCK_PITCH_M, Dir, GRID_HALF, LANE_OFFSET_M, junction_xz};
+use super::{BLOCK_PITCH_M, Dir, GRID_HALF, LANE_COUNT, LANE_OFFSET_M, junction_xz, lane_slot};
 use engine_sim::authoring::EntityId;
 use glam::{DVec3, Quat, Vec2, Vec3};
 
@@ -188,6 +188,46 @@ pub(crate) struct ParkedObstacle {
     pub z: f64,
 }
 
+const OVERTAKE_RANGE_M: f64 = 15.0;
+
+/// Parked cabs never move. Index the swept lane once and leave the exact
+/// longitudinal and lateral tests to the current vehicle pose.
+pub(super) struct ParkedLanes {
+    lanes: Vec<Vec<ParkedObstacle>>,
+}
+
+impl ParkedLanes {
+    pub(super) fn new(parked: &[ParkedObstacle]) -> Self {
+        let mut lanes = vec![Vec::new(); LANE_COUNT];
+        let half = STRAIGHT_LEN_M * 0.5;
+        for iz in -GRID_HALF..=GRID_HALF {
+            for ix in -GRID_HALF..=GRID_HALF {
+                let from = (ix, iz);
+                for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
+                    let slot = lane_slot(from, dir).expect("junction on the road grid");
+                    let (x, z, _) = straight_pose(from, dir, half, 0.0);
+                    let (fx, fz) = dir.vec_xz();
+                    let reach_x = half * fx.abs() + OVERTAKE_RANGE_M;
+                    let reach_z = half * fz.abs() + OVERTAKE_RANGE_M;
+                    lanes[slot].extend(parked.iter().copied().filter(|cab| {
+                        (cab.x - x).abs() <= reach_x && (cab.z - z).abs() <= reach_z
+                    }));
+                }
+            }
+        }
+        Self { lanes }
+    }
+
+    pub(super) fn overtake_shift(&self, from: (i32, i32), dir: Dir, s: f64) -> f64 {
+        let slot = lane_slot(from, dir).expect("vehicle on the road grid");
+        let parked = &self.lanes[slot];
+        if parked.is_empty() {
+            return 0.0;
+        }
+        parked_overtake_shift(from, dir, s, parked)
+    }
+}
+
 /// Compute smooth lateral overtake shift (in meters toward street centerline, negative = left)
 /// when a moving vehicle approaches any static parked cab on its side of the road.
 pub(super) fn parked_overtake_shift(
@@ -205,7 +245,7 @@ pub(super) fn parked_overtake_shift(
         let dz = obs.z - base_z;
         let along = dx * fx + dz * fz;
         let lat = dx * rx + dz * rz;
-        if along.abs() < 15.0 && lat > -0.6 && lat < 2.2 {
+        if along.abs() < OVERTAKE_RANGE_M && lat > -0.6 && lat < 2.2 {
             let u = (1.0 - (along.abs() - 4.0).clamp(0.0, 11.0) / 11.0).clamp(0.0, 1.0);
             let smooth = u * u * (3.0 - 2.0 * u);
             shift = shift.min(-0.96 * smooth);
