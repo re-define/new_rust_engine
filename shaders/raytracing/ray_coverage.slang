@@ -36,7 +36,9 @@ struct DeformedVertex {
     uint _pad0;
 };
 
-bool fetchRayTriangle(
+// The ray-query candidate path only needs position + UV. Specialize at compile
+// time, keeping geometry validation, page residency marking and indexing shared.
+bool fetchRayTriangle<let full : bool = true>(
     GpuCamera cam,
     uint64_t table,
     uint instance,
@@ -78,10 +80,16 @@ bool fetchRayTriangle(
         [unroll] for (uint i = 0u; i < 3u; ++i) {
             uint li = (packed_tri >> (i * 8u)) & 0xFFu;
             if (li >= vc) return false;
-            VertexData gv = verts[vbase + li];
-            pos[i] = gv.pos;
-            normalOct[i] = gv.oct_normal;
-            uv[i] = gv.uv;
+            if (full) {
+                VertexData gv = verts[vbase + li];
+                pos[i] = gv.pos;
+                normalOct[i] = gv.oct_normal;
+                uv[i] = gv.uv;
+            } else {
+                VertexData* gv = &verts[vbase + li];
+                pos[i] = gv->pos;
+                uv[i] = gv->uv;
+            }
         }
         return true;
     }
@@ -107,16 +115,32 @@ bool fetchRayTriangle(
         [unroll] for (uint i = 0u; i < 3u; ++i) {
             uint li = (packed_tri >> (i * 8u)) & 0xFFu;
             if (li >= vc || cm.vert_base + li >= g.vertices) return false;
-            DeformedVertex dv = def_verts[cm.vert_base + li];
-            pos[i] = dv.pos;
-            normalOct[i] = dv.oct_normal;
-            uv[i] = bind_verts[vbase + li].uv;
-            deformation[i] = dv.prev_delta;
+            if (full) {
+                DeformedVertex dv = def_verts[cm.vert_base + li];
+                pos[i] = dv.pos;
+                normalOct[i] = dv.oct_normal;
+                uv[i] = bind_verts[vbase + li].uv;
+                deformation[i] = dv.prev_delta;
+            } else {
+                pos[i] = def_verts[cm.vert_base + li].pos;
+                uv[i] = bind_verts[vbase + li].uv;
+            }
         }
         return true;
     }
 
     // Mode 2: Standard KHR triangle BLAS (`uint32` indices, `RayAttribute*` at `g.topology`).
+    if (!full) {
+        uint* idx32 = (uint*)g.indices;
+        RayAttribute* attr = (RayAttribute*)g.topology;
+        [unroll] for (uint i = 0; i < 3; ++i) {
+            uint v = idx32[primitive * 3u + i];
+            if (v >= g.vertices) return false;
+            pos[i] = ((float3*)g.positions)[v];
+            uv[i] = attr[v].uv;
+        }
+        return true;
+    }
     uint3 vertices = 0;
     uint* idx32 = (uint*)g.indices;
     [unroll] for (uint i = 0; i < 3; ++i) {
@@ -151,92 +175,16 @@ void rayFootprint(float3 e1,float3 e2,float2 du,float2 dv,float3 dir,float diame
     ty=(dv-du*(dot(u,e2)/len1))*(width*len1*inv);
 }
 
-// Lightweight position + UV only fetch for `coveredHit()` inside `while (q.Proceed())`:
-// skips unused `oct_normal` and `prev_delta` loads across all 3 geometry modes.
-bool fetchRayTrianglePosUv(
-    GpuCamera cam,
-    uint64_t table,
-    uint instance,
-    uint cluster,
-    uint primitive,
-    out RayBinding row,
-    out float3 pos[3],
-    out float2 uv[3]
-) {
-    row = (RayBinding)0;
-    [unroll] for (uint k = 0; k < 3; ++k) {
-        pos[k] = 0;
-        uv[k] = 0;
-    }
-    if (table == 0 || instance >= *(uint*)table) return false;
-    row = ((RayBinding*)table)[instance + 1];
-
-    if (row.batch == 0ull) {
-        if (cluster == PHYS_PAGE_INVALID) return false;
-        uint64_t page_bda = geomPageBda(cam, cluster);
-        if (page_bda == 0ull) return false;
-        GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)page_bda;
-        uint local_c = geomPageLocalCluster(cluster);
-        if (local_c >= hdr.cluster_count) return false;
-        GpuMeshlet m = ((GpuMeshlet*)(page_bda + uint64_t(hdr.meshlets_off)))[local_c];
-        if (primitive >= meshletTriangleCount(m)) return false;
-        markGeomPageUsed(cam, cluster);
-        uint packed_tri = ((uint*)(page_bda + uint64_t(hdr.triangles_off)))[meshletTriangleOffset(m) + primitive];
-        uint vc = meshletVertexCount(m);
-        uint vbase = meshletVertexOffset(m);
-        VertexData* verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
-        [unroll] for (uint i = 0; i < 3; ++i) {
-            uint li = (packed_tri >> (i * 8u)) & 0xFFu;
-            if (li >= vc) return false;
-            VertexData* gv = &verts[vbase + li];
-            pos[i] = gv->pos;
-            uv[i] = gv->uv;
-        }
-        return true;
-    }
-
-    RayGeometry g = *(RayGeometry*)row.batch;
-    if (g.clusters > 0u) {
-        if (cluster >= g.clusters) return false;
-        DeformedClusterMeta cm = ((DeformedClusterMeta*)g.indices)[cluster];
-        if (cm.page_bda == 0ull) return false;
-        GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)cm.page_bda;
-        uint local_c = geomPageLocalCluster(cm.packed_cluster);
-        if (local_c >= hdr.cluster_count) return false;
-        GpuMeshlet m = ((GpuMeshlet*)(cm.page_bda + uint64_t(hdr.meshlets_off)))[local_c];
-        if (primitive >= meshletTriangleCount(m)) return false;
-        markGeomPageUsed(cam, cm.packed_cluster);
-        uint packed_tri = ((uint*)(cm.page_bda + uint64_t(hdr.triangles_off)))[meshletTriangleOffset(m) + primitive];
-        uint vc = meshletVertexCount(m);
-        uint vbase = meshletVertexOffset(m);
-        VertexData* bind_verts = (VertexData*)(cm.page_bda + uint64_t(hdr.vertices_off));
-        DeformedVertex* def_verts = (DeformedVertex*)g.positions;
-        [unroll] for (uint i = 0u; i < 3u; ++i) {
-            uint li = (packed_tri >> (i * 8u)) & 0xFFu;
-            if (li >= vc || cm.vert_base + li >= g.vertices) return false;
-            pos[i] = def_verts[cm.vert_base + li].pos;
-            uv[i] = bind_verts[vbase + li].uv;
-        }
-        return true;
-    }
-
-    uint* idx32 = (uint*)g.indices;
-    RayAttribute* attr = (RayAttribute*)g.topology;
-    [unroll] for (uint i = 0; i < 3; ++i) {
-        uint v = idx32[primitive * 3u + i];
-        if (v >= g.vertices) return false;
-        pos[i] = ((float3*)g.positions)[v];
-        uv[i] = attr[v].uv;
-    }
-    return true;
-}
-
 bool coveredHit(GpuCamera cam,uint64_t table,uint instance,uint cluster,uint primitive,
                 float2 bary,float3x4 model,float3 dir,float diameter) {
     RayBinding row;
     float3 pos[3];
     float2 vuv[3];
-    if(!fetchRayTrianglePosUv(cam,table,instance,cluster,primitive,row,pos,vuv)) return false;
+    uint unusedNormals[3];
+    bool unusedHasDef;
+    float3 unusedDelta[3];
+    if(!fetchRayTriangle<false>(cam,table,instance,cluster,primitive,row,pos,vuv,
+                                unusedNormals,unusedHasDef,unusedDelta)) return false;
     GpuMaterial mat=((GpuMaterial*)cam.cull_materials_bda)[row.material];
     float2 a=vuv[0],du=vuv[1]-a,dv=vuv[2]-a;
     float2 uv=a+du*bary.x+dv*bary.y;
