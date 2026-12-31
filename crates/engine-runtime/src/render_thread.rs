@@ -1,7 +1,8 @@
+mod connection;
 mod worker;
 
-use anyhow::Result;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use anyhow::{Context, Result};
+use connection::Connection;
 use engine_assets::AssetRegistry;
 use engine_jobs::WorkerPool;
 use engine_render_core::snapshot::SnapshotBuffers;
@@ -11,7 +12,6 @@ use engine_render_core::{
 use engine_rhi_vulkan::{GpuProfiler, RhiStats, VulkanDevice, VulkanSwapchain};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::{self, JoinHandle};
 
 #[derive(Clone, Debug, Default)]
 pub struct RenderThreadMetrics {
@@ -38,6 +38,7 @@ pub struct RenderThreadMetrics {
 
 type FrameOutput = (RenderThreadMetrics, Option<Vec<u8>>);
 type FrameReply = Result<(FrameOutput, SnapshotBuffers)>;
+type WorkerExit = Result<Option<VulkanSwapchain>>;
 
 struct RenderFrameMsg {
     snapshot: RenderSnapshot,
@@ -47,13 +48,8 @@ struct RenderFrameMsg {
 
 enum RtMsg {
     RenderFrame(Box<RenderFrameMsg>),
-    Flush {
-        done: Sender<Result<()>>,
-    },
-    ShutdownTakeSwapchain {
-        done: Sender<Result<Option<VulkanSwapchain>>>,
-    },
-    Shutdown,
+    Flush,
+    ShutdownTakeSwapchain,
 }
 
 pub(crate) struct RenderThreadInit<'a> {
@@ -80,9 +76,7 @@ fn unpack_extent(packed: u64) -> [u32; 2] {
 /// so CPU (Game Thread + Render Thread) prepares Frame N+1 / N while the GPU executes Frame N-1!
 pub struct RenderThread {
     pub gpu_profiler: GpuProfiler,
-    tx: Sender<RtMsg>,
-    /// 1-frame overlapped GT -> RT pipeline reply channel (bounded backpressure without GPU stall).
-    replies: Receiver<FrameReply>,
+    connection: Connection,
     retired: SnapshotBuffers,
     in_flight: Option<u64>,
     last_metrics: RenderThreadMetrics,
@@ -92,7 +86,6 @@ pub struct RenderThread {
     reload_epoch: Arc<AtomicU64>,
     pub device_name: String,
     device: Arc<VulkanDevice>,
-    join: Option<JoinHandle<()>>,
 }
 
 impl RenderThread {
@@ -112,9 +105,6 @@ impl RenderThread {
         let render_device = Arc::clone(&device);
         let desired_extent = Arc::new(AtomicU64::new(pack_extent(initial_extent)));
         let reload_epoch = Arc::new(AtomicU64::new(0));
-        let (tx, rx) = bounded::<RtMsg>(1);
-        let (reply, replies) = bounded::<FrameReply>(1);
-        let (init_tx, init_rx) = bounded::<Result<GpuProfiler>>(1);
 
         let worker_init = worker::WorkerInit {
             device,
@@ -131,15 +121,11 @@ impl RenderThread {
             reload_epoch: Arc::clone(&reload_epoch),
         };
 
-        let join = thread::Builder::new()
-            .name("engine-render-thread".into())
-            .spawn(move || worker::run(worker_init, init_tx, rx, reply))?;
-
-        let gpu_profiler = init_rx.recv()??;
+        let (connection, gpu_profiler) =
+            Connection::spawn(move |channels| worker::run(worker_init, channels))?;
         Ok(Self {
             gpu_profiler,
-            tx,
-            replies,
+            connection,
             in_flight: None,
             last_metrics: RenderThreadMetrics::default(),
             retired: SnapshotBuffers::default(),
@@ -147,7 +133,6 @@ impl RenderThread {
             reload_epoch,
             device_name,
             device: render_device,
-            join: Some(join),
         })
     }
 
@@ -179,11 +164,13 @@ impl RenderThread {
             .trace
             .frame(frame)
             .mark("Frame", "DispatchRT", &[]);
-        self.tx.send(RtMsg::RenderFrame(Box::new(RenderFrameMsg {
-            snapshot,
-            config,
-            readback_rgba,
-        })))?;
+        self.connection
+            .send(RtMsg::RenderFrame(Box::new(RenderFrameMsg {
+                snapshot,
+                config,
+                readback_rgba,
+            })))
+            .with_context(|| format!("dispatching render frame {frame}"))?;
         self.in_flight = Some(frame);
         // A graph capture needs the matching CPU plan. Keep RHI execution
         // asynchronous and avoid inserting an artificial colour readback.
@@ -222,7 +209,16 @@ impl RenderThread {
             return Ok(None);
         };
         let _reply = self.device.trace.frame(frame).span("Frame", "WaitRTReply");
-        let ((mut metrics, pixels), retired) = self.replies.recv()??;
+        let ((mut metrics, pixels), retired) = self
+            .connection
+            .frame_reply()
+            .with_context(|| format!("collecting render frame {frame}"))?;
+        anyhow::ensure!(
+            metrics.frame_id == frame && retired.skin_frame == Some(frame),
+            "render reply mismatch for frame {frame}: metrics {}, retired skin {:?}",
+            metrics.frame_id,
+            retired.skin_frame
+        );
         metrics.fresh_delivery = true;
         self.retired = retired;
         self.last_metrics = metrics;
@@ -243,9 +239,7 @@ impl RenderThread {
 
     pub fn flush(&mut self) -> Result<()> {
         self.collect_pending()?;
-        let (done_tx, done_rx) = bounded(1);
-        self.tx.send(RtMsg::Flush { done: done_tx })?;
-        done_rx.recv()?
+        self.connection.flush()
     }
 
     /// Underlying Vulkan device handle (used to recycle a live surface across scene switches).
@@ -256,26 +250,16 @@ impl RenderThread {
     /// Flush, tear down the old scene's GPU resources cleanly, and return the live swapchain.
     pub fn into_swapchain(mut self) -> Result<Option<VulkanSwapchain>> {
         self.collect_pending()?;
-        let (done_tx, done_rx) = bounded(1);
-        self.tx
-            .send(RtMsg::ShutdownTakeSwapchain { done: done_tx })?;
-        let sc = done_rx.recv()??;
-        if let Some(j) = self.join.take() {
-            j.join()
-                .map_err(|_| anyhow::anyhow!("render thread panicked during swapchain handoff"))?;
-        }
-        Ok(sc)
+        self.connection.take_swapchain()
     }
 }
 
 impl Drop for RenderThread {
     fn drop(&mut self) {
-        if self.join.is_some() {
-            let _ = self.flush();
-            let _ = self.tx.send(RtMsg::Shutdown);
-            if let Some(j) = self.join.take() {
-                let _ = j.join();
-            }
+        if self.connection.is_open()
+            && let Err(error) = self.flush()
+        {
+            eprintln!("[RenderThread] shutdown drain failed: {error:#}");
         }
     }
 }

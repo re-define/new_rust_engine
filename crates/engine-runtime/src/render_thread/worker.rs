@@ -1,4 +1,7 @@
-use super::{FrameOutput, FrameReply, RenderFrameMsg, RenderThreadMetrics, RtMsg, unpack_extent};
+use super::connection::WorkerChannels;
+use super::{
+    FrameOutput, FrameReply, RenderFrameMsg, RenderThreadMetrics, RtMsg, WorkerExit, unpack_extent,
+};
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender};
 use engine_assets::AssetRegistry;
@@ -11,8 +14,8 @@ use engine_render_core::{
     RenderSystemGraph,
 };
 use engine_rhi_vulkan::{
-    BindlessHeap, DeferredDeletionQueue, GpuProfiler, MAX_FRAMES_IN_FLIGHT, RhiStats, RhiThread,
-    VulkanDevice, VulkanSwapchain, WorkerCommandPools,
+    BindlessHeap, DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT, RhiStats, RhiThread, VulkanDevice,
+    VulkanSwapchain, WorkerCommandPools,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,45 +36,55 @@ pub(super) struct WorkerInit {
     pub reload_epoch: Arc<AtomicU64>,
 }
 
-pub(super) fn run(
-    init: WorkerInit,
-    init_tx: Sender<Result<GpuProfiler>>,
-    rx: Receiver<RtMsg>,
-    reply: Sender<FrameReply>,
-) {
-    let worker = match RenderWorker::init(init) {
-        Ok(worker) => {
-            init_tx
-                .send(Ok(worker.rhi.gpu_profiler.clone()))
-                .expect("render thread startup waits for the profiler");
-            worker
-        }
-        Err(e) => {
-            init_tx
-                .send(Err(e))
-                .expect("render thread startup waits for the failure");
-            return;
-        }
-    };
-    worker.run_loop(rx, reply);
+pub(super) fn run(init: WorkerInit, channels: WorkerChannels) -> WorkerExit {
+    let worker = RenderWorker::init(init)?;
+    channels
+        .ready
+        .send(worker.rhi.gpu_profiler.clone())
+        .map_err(|_| anyhow::anyhow!("render thread startup cancelled"))?;
+    worker.run_loop(channels.commands, channels.frames, channels.flushed)
+}
+
+/// Only RHI submissions advance the cursor. Several views may share one
+/// simulation frame ID and a failed recording may be retried.
+#[derive(Default)]
+struct SubmissionSlots {
+    sequence: u64,
+    in_flight: [u64; MAX_FRAMES_IN_FLIGHT],
+}
+
+impl SubmissionSlots {
+    fn current(&self) -> (usize, u64) {
+        let slot = (self.sequence as usize) % MAX_FRAMES_IN_FLIGHT;
+        (slot, self.in_flight[slot])
+    }
+
+    fn submitted(&mut self, slot: usize, target: u64) {
+        self.in_flight[slot] = target;
+        self.sequence = self.sequence.wrapping_add(1);
+    }
+
+    fn finish_flush(&mut self, result: Result<()>) -> Result<()> {
+        result?;
+        self.in_flight.fill(0);
+        Ok(())
+    }
 }
 
 struct RenderWorker {
+    // Field order also protects the unwind path: join RHI before dropping any
+    // pools, staging buffers or scene resources referenced by queued packets.
+    rhi: RhiThread,
     device: Arc<VulkanDevice>,
     assets: Arc<AssetRegistry>,
     workers: Arc<WorkerPool>,
     cmd_pools: WorkerCommandPools,
     gpu_scene: GpuSceneCache,
     transfer: GpuTransferStaging,
-    rhi: RhiThread,
     pipeline: RenderSystemGraph,
     bindless: Arc<BindlessHeap>,
     deletions: Arc<DeferredDeletionQueue>,
-    slot_in_flight_tl: [u64; MAX_FRAMES_IN_FLIGHT],
-    /// Monotonic RHI submission counter driving `frame_slot = submission_seq % MAX_FRAMES_IN_FLIGHT`.
-    /// Decoupled from `snapshot.time.frame_id` so multi-viewport recording on the same frame never
-    /// clashes on `WorkerCommandPools` or host-mapped `frame_bufs`.
-    submission_seq: u64,
+    slots: SubmissionSlots,
     has_swapchain: bool,
     applied_extent: [u32; 2],
     applied_reload_epoch: u64,
@@ -121,8 +134,7 @@ impl RenderWorker {
             pipeline: init.pipeline,
             bindless,
             deletions,
-            slot_in_flight_tl: [0u64; MAX_FRAMES_IN_FLIGHT],
-            submission_seq: 0,
+            slots: SubmissionSlots::default(),
             has_swapchain,
             applied_extent: init.initial_extent,
             applied_reload_epoch: 0,
@@ -131,21 +143,22 @@ impl RenderWorker {
         })
     }
 
-    fn run_loop(mut self, rx: Receiver<RtMsg>, reply: Sender<FrameReply>) {
-        let mut take_swapchain_reply = None;
+    fn run_loop(
+        mut self,
+        rx: Receiver<RtMsg>,
+        reply: Sender<FrameReply>,
+        flushed: Sender<Result<()>>,
+    ) -> WorkerExit {
+        let mut take_swapchain = false;
         while let Ok(msg) = rx.recv() {
             match msg {
-                RtMsg::Shutdown => break,
-                RtMsg::ShutdownTakeSwapchain { done } => {
-                    take_swapchain_reply = Some(done);
+                RtMsg::ShutdownTakeSwapchain => {
+                    take_swapchain = true;
                     break;
                 }
-                RtMsg::Flush { done } => {
-                    let res = self.rhi.flush();
-                    if res.is_ok() {
-                        self.slot_in_flight_tl.fill(0);
-                    }
-                    if done.send(res).is_err() {
+                RtMsg::Flush => {
+                    let res = self.slots.finish_flush(self.rhi.flush());
+                    if flushed.send(res).is_err() {
                         break;
                     }
                 }
@@ -168,10 +181,10 @@ impl RenderWorker {
                 }
             }
         }
-        self.shutdown(take_swapchain_reply);
+        self.shutdown(take_swapchain)
     }
 
-    fn shutdown(self, take_swapchain_reply: Option<Sender<Result<Option<VulkanSwapchain>>>>) {
+    fn shutdown(self, take_swapchain: bool) -> WorkerExit {
         let Self {
             rhi,
             gpu_scene,
@@ -182,7 +195,7 @@ impl RenderWorker {
             deletions,
             ..
         } = self;
-        let sc_res = if take_swapchain_reply.is_some() {
+        let sc_res = if take_swapchain {
             rhi.into_swapchain()
         } else {
             drop(rhi);
@@ -195,9 +208,7 @@ impl RenderWorker {
         drop(pipeline);
         deletions.collect(u64::MAX);
         bindless.reclaim_completed(u64::MAX);
-        if let Some(done) = take_swapchain_reply {
-            let _ = done.send(sc_res);
-        }
+        sc_res
     }
 
     fn apply_pending_changes(&mut self, config: &RenderConfig) -> Result<()> {
@@ -233,14 +244,13 @@ impl RenderWorker {
         let _frame = tr.span("Frame", "Render");
         self.workers.set_frame_index(snapshot.time.frame_id);
 
-        // 0. Acquire the next monotonic submission slot and wait ONLY for its previous GPU timeline
-        //    (never waiting on the other in-flight slot and never clashing across same-frame viewports).
-        let frame_slot = (self.submission_seq as usize) % MAX_FRAMES_IN_FLIGHT;
-        self.submission_seq = self.submission_seq.wrapping_add(1);
+        // Wait on this slot only. A failure before submission must leave the
+        // cursor aligned with the RHI executor's count of submitted packets.
+        let (frame_slot, previous) = self.slots.current();
         let t_wait = Instant::now();
-        if self.slot_in_flight_tl[frame_slot] > 0 {
+        if previous > 0 {
             let _wait = tr.span("Render", "WaitGPUSlot");
-            self.rhi.wait_frame(self.slot_in_flight_tl[frame_slot])?;
+            self.rhi.wait_frame(previous)?;
         }
         let gpu_wait_ms = t_wait.elapsed().as_secs_f32() * 1000.0;
 
@@ -261,12 +271,11 @@ impl RenderWorker {
         })?;
         let rt_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
-        // Dispatch compiled RhiFramePacket to dedicated RHI Thread:
-        //    - Pipelined interactive/benchmark mode (`!readback_rgba`): async submit (zero GPU stall!)
-        //    - Deterministic readback mode (`readback_rgba`): synchronous GPU completion for exact RGBA8
+        // Commit immediately after enqueue or synchronous completion. Neither
+        // a later readback failure nor delayed RHI errors undo a submission.
         let (rhi_stats, rgba) = if readback_rgba {
             let stats = self.rhi.submit_and_wait(packet)?;
-            self.slot_in_flight_tl[frame_slot] = 0;
+            self.slots.submitted(frame_slot, 0);
             let bytes = self
                 .gpu_scene
                 .viewport
@@ -277,7 +286,7 @@ impl RenderWorker {
             (stats, Some(bytes))
         } else {
             let target_tl = self.rhi.submit_async(packet)?;
-            self.slot_in_flight_tl[frame_slot] = target_tl;
+            self.slots.submitted(frame_slot, target_tl);
             (self.rhi.latest_stats(), None)
         };
 
@@ -357,5 +366,35 @@ impl RenderWorker {
                 .map(u64::from_ne_bytes)
                 .collect(),
         ))
+    }
+}
+
+#[test]
+fn submission_slots_retry_the_same_slot_and_preserve_waits_on_failed_flush() {
+    let mut slots = SubmissionSlots::default();
+    for i in 0..MAX_FRAMES_IN_FLIGHT {
+        let (slot, prior) = slots.current();
+        assert_eq!((slot, prior), (i, 0));
+        slots.submitted(slot, 100 + i as u64);
+    }
+    let attempted = slots.current();
+    assert_eq!(attempted, (0, 100));
+    // A wait or recording failed before enqueue, then an attempted flush failed.
+    assert!(
+        slots
+            .finish_flush(Err(anyhow::anyhow!("device busy")))
+            .is_err()
+    );
+    let retry = slots.current();
+    assert_eq!(retry, attempted);
+    slots.submitted(retry.0, 0); // Synchronous readback already finished.
+    let next = slots.current();
+    assert_eq!(next, (1, 101));
+    slots.finish_flush(Ok(())).unwrap();
+    // A drain clears all waits while preserving the RHI submission cursor.
+    for i in 1..=MAX_FRAMES_IN_FLIGHT {
+        let (slot, prior) = slots.current();
+        assert_eq!((slot, prior), (i % MAX_FRAMES_IN_FLIGHT, 0));
+        slots.submitted(slot, 200 + i as u64);
     }
 }

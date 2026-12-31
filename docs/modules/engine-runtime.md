@@ -18,7 +18,7 @@
 
 [表面创建](../../crates/engine-runtime/src/runtime.rs)分两步。窗口所有者线程调用 `EngineRuntime::prepare_surface`，只把可转移的 `PreparedSurface` 交给游戏线程。加载器调用 `new_with_prepared_surface` 创建运行时。不要跨线程传递数字化的 HWND，也不要在图形队列排空前销毁窗口。
 
-每帧先消费可用回执，再推进仿真并提交快照。Studio 从当帧流送统计发布动态休眠与重建计数，入口为 `ecs.stats`。渲染线程发布 GPU 工作和带帧身份的结果。视口重建或场景切换时要分清可移交的表面与应销毁的场景资源，失败时使用已回收表面重建。
+Studio 从当帧流送统计发布动态休眠与重建计数，入口为 `ecs.stats`。渲染线程发布 GPU 工作和带帧身份的结果。视口重建或场景切换时要分清可移交的表面与应销毁的场景资源。
 
 `StudioState::reply` 将音频或手柄的控制台回复写入带序号的遥测快照。运行时保持音频设备无关，原生播放交给交互宿主。 详见[音频手册](engine-audio.md)。
 
@@ -41,23 +41,18 @@
 
 #### `WorldSystemGraph` 端到端单帧数据流
 
-默认拓扑由 [`WorldSystemGraph::default`](../../crates/engine-sim/src/graph/builtin.rs) 注册，插件与场景可追加自定义节点并复用内置步骤：
+[仿真图](../../crates/engine-sim/src/graph/builtin.rs)负责物理回收、分区流送、激活与固定步系统，再推进角色、动画和异步物理，最后处理晚期变换、迁移与提取。具体系统与并行门控见[仿真手册](engine-sim.md)和[架构](../architecture.md)。玩法放在项目注册的系统中。
 
-1. **上帧物理回收**　`PhysicsReceive` $\to$ (`PhysicsFeedback`, `PhysicsWriteback`) $\to$ `Phase::PostPhysics`。
-2. **世界分区与生态流送**　`Phase::PreStreaming` $\to$ `WorldStreaming`（推进三态区块加载、按最终切口更新 HLOD 解码缓存、在遥测中区分解码字节与 FastGeo 逻辑槽，并调用 `HiGenRuntime::tick` 挂载零实体 `FastGeoPage`）$\to$ `Phase::StreamingCommit`。
-3. **4 域独立激活与 250 桶背景 LOD**　`AgentActivity`（Physics / Animation / Mover / AI 四域迟滞圈、`BodyBindings` 大地基静态刚体保护与 250 桶错峰背景 AI）$\to$ `Phase::PreSimulation`。
-4. **固定步空间查询与并行运动学**　`Phase::FixedSimulation` $\to$ `PhysicsBindings` $\to$ `SceneQuery` $\to$ `Phase::PreMovement` $\to$ `NpcMover`（`WorkerPool` 并行扫掠、`StepGraph` 全 3D `mesh_root_rot` 共轭根运动握手、`GroundReactionConfig` 动态冲量汇聚、跨阶悬挑指数平滑 `ground_offset` 与原子回滚快照 `MoverUafCheckpoint`）$\to$ `CharacterQueries`。
-5. **自适应动画求值与人群相位别名**　`Phase::Animation` $\to$ `EvaluateAnimation`（按屏幕高度迟滞切分：`Full > 42/48 px`、`30 Hz > 16/20 px`、`15 Hz` 远景 16 骨轮廓，`PoseCadence` 连续相位插值与降频唤醒平滑追赶；无插槽/物理骨骼消费者自动裁剪末端 FK；`> 56 m` 且无插槽/物理骨骼/`WarpTarget`/`StepGraph` 的 `<= 30 Hz` 人群按 `(skeleton, clip_range, 半帧投影显示相位, mirrored)` 共享单次 FK 与 `SkinMatrices` 切片并在别名时复位节流历史，由 `PosePublicationStats::crowd_aliased` 统计）$\to$ `PhysicalPose` $\to$ `BoneQueries`（与 `CharacterQueries` 复用同一内置步骤，在物理提交前同步骨骼碰撞体）。
-6. **异步物理分叉 || 后半帧渲染提取并发**
-   - 分支 A：`PhysicsSimulation` 封存 `PhysicsInputBuffer` 送入后台 `PhysicsThread`（单步模式等待本步结果并立即发布）；
-   - 分支 B（主线程并发）：`AnimationPostPhysics`（融合 N-1 物理骨骼姿态 + UAF `PostPhysics`）$\to$ `BoneSockets` $\to$ `Phase::LateTransform` $\to$ `Migration` $\to$ `Phase::RenderExtraction` $\to$ `ExtractSnapshot`（按序执行 `WorldExtractor` 写入 `SnapshotExtensions`，派发不可变 `RenderSnapshot` 并回填 GPU 静态页驻留差集以闭合 5 帧 HLOD 预热门控）$\to$ `Phase::EndFrame`。
+游戏线程在 [`EngineRuntime::step_frame`](../../crates/engine-runtime/src/runtime.rs) 取回已退役的 CPU 缓冲，不等待上一帧。仿真生成快照后追加诊断 HUD，按视图和面板状态生成本帧配置。派发新快照前，游戏线程取回任何在途的渲染结果。渲染线程结束对快照的读取后，`RenderSnapshot::into_buffers` 释放共享页引用并归还瞬态列。游戏线程核对指标帧号与 `SnapshotBuffers.skin_frame` 后才接纳回执。普通流水线通常在第 N 帧复用第 N−2 帧的 CPU 缓冲。
 
-任务批次派发与 `WaveCost` 自适应并行门控公式见 [engine-sim](engine-sim.md)。
+[提交槽](../../crates/engine-runtime/src/render_thread/worker.rs)按 RHI 的提交次序轮转，同一游戏帧的多个视口可以占用不同槽。先等待选中槽的旧时间线，再录制。等待、录制或入队失败时保留原槽和等待值。异步入队成功立即登记新时间线，同步提交完成后登记零。两者都在读回像素前推进序号，后续回读或异步执行出错不会撤销提交。排空成功只清空等待值，保留轮转位置。
 
 #### 渲染回执、热切换回滚与工作台按需订阅
 
 - **回执顺序与可见性回读**　普通异步帧消费上一帧指标并派发当前帧。切至 RGBA 回读或图捕获时，`finish_async_feedback` 先处理在途旧帧再按提交顺序应用当前帧 HLOD 驻留差集，`flush_gpu` 同样消费尾帧且重复排空不重放缓存指标。渲染线程回读 `VisBuffer64` 时按完整 8 字节原生端序还原 `u64`（高 32 位反向深度、低 32 位可见性标识），供画质检查区分投影变化与临时绘制编号变化。
-- **热重载与事务化热切换**　渲染线程在录制前统一应用着色器热重载与窗口缩放，仅在 RHI 排空成功后清零各帧槽等待值。热切换与常规加载均经 `build_scene` 构建并校验系统图。构造、校验或首帧视图预热失败时调用 `EngineRuntime::recover_scene_switch` 回收可复用交换链（`SceneSwitchError`），回收失败则一并上报原始错误与回收原因。
+- **指标归属**　`latest_metrics()` 保存最近一次 RT 回执。`flush_gpu` 等待设备排空，不会把历史 RHI 统计和 GPU 页反馈改写为尾帧数据。检查 `frame_id`、`rhi.frame_index` 与 `gpu_stream.feedback_frame_id` 各自的来源。队列检查的尾帧处理见[评测工具](engine-harness.md)。
+- **退出和移交**　[线程连接](../../crates/engine-runtime/src/render_thread/connection.rs)为帧回执与排空回执各复用一条容量为 1 的通道。发送端仅由渲染线程持有，待执行命令不持有发送端。调用方在启动失败或断开时先关闭连接再等待线程结束，保留错误原因。正常关停先排空，移交时通过线程退出结果取回交换链。异常展开时也先等待 RHI 退出，再释放命令池、场景和上传缓冲。
+- **热重载与热切换**　渲染线程在录制前应用着色器热重载与窗口缩放。常规加载和热切换均经 `build_scene` 构建并校验系统图。运行时已建立后，构建、校验或首帧视图预热失败时可调用 `EngineRuntime::recover_scene_switch` 回收交换链。回收失败会同时保留原始错误和回收原因。运行时创建本身失败时，`SceneSwitchError.surface` 为空。
 - **按需遥测订阅与命令路由**　`StudioState.panel` 默认为 `None`，经 `SetPanel` 切换订阅，离开 `chunks` 时清空目标、选中项与摘要缓存。区块摘要仅在订阅期间按首次读取、每 4 帧或加载/卸载时刷新并经 `Arc` 共享；实体详情与 `SelectedEntityAssets` 共用单次网格/材质查询，单区块最多列 160 个实体。`timeline` 订阅将当帧 `RenderConfig.capture_timeline` 置 `true`（仅订阅或图捕获时组装甘特遥测）；`Arc<SceneProjectSnapshot>` 始终发布以供独立预览检测过期会话。[原生输入](engine-input.md) 由宿主接入，`drain_ui_commands_with` 将未消费命令转交宿主处理。
 
 #### 诊断 HUD 与平滑帧间隔
@@ -79,8 +74,9 @@ crates/engine-runtime/
 │   ├── plugin.rs                   # EnginePlugin (build_render + build)、PluginApp 与 UiCommandRegistry
 │   ├── studio.rs                   # StudioState（选中、区块检视、scene_project 清单、环境与帧时间线）
 │   ├── render_systems.rs           # default_render_systems() 组装 7 个核心 render-* 特性包
-│   ├── render_thread.rs            # bounded(1) 异步渲染循环、热重载、frame_slot 轮转与 into_swapchain
-│   │   └── worker.rs               # RenderWorker 初始化、帧录制提交与显存回收
+│   ├── render_thread.rs            # 异步快照派发、回执核对与 CPU 缓冲复用
+│   │   ├── connection.rs           # 线程启动、回执通道、异常退出和交换链移交
+│   │   └── worker.rs               # 热重载、帧槽轮转、录制提交与显存回收
 │   └── runtime.rs                  # EngineRuntime (sim + render_thread + reconstruction + studio) 与单帧推进
 │       ├── types.rs                # EngineConfig、FrameOutcome、PreparedSurface
 │       ├── scene_loader.rs         # SceneHost 转发、场景热切换与 recover_scene_switch 事务回滚
@@ -95,7 +91,7 @@ crates/engine-runtime/
 
 在仓库根目录运行 `cargo test --locked -p engine-runtime`。
 
-插件行为用运行时单测确认。边界与文档执行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts`。线程或设备改动需另测真实窗口、GPU 回执和关停，检查是否有迟到回调访问旧场景。
+`cargo test --locked -p engine-runtime --lib render_thread` 用 CPU 夹具覆盖提交失败重试、排空后轮转、反复排空、未消费回执、异常退出与交换链移交失败。边界与文档执行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts`。线程或设备改动需另测真实窗口、GPU 回执和关停，检查是否有迟到回调访问旧场景。
 
 ### 仓库契约测试套件
 
