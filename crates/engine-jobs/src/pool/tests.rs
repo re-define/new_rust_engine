@@ -78,6 +78,38 @@ fn panic_is_propagated_and_pool_is_reusable() {
 }
 
 #[test]
+fn panicking_factory_drains_the_published_prefix_and_propagates() {
+    // Bound the wait even if an unsubmitted job is left on the scope latch.
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let producer = thread::spawn(move || {
+        let mut config = PoolConfig::new("factory", 1);
+        config.spin_iters = 0;
+        let pool = WorkerPool::from_config(config);
+        for stop in [0, 2] {
+            let completed = AtomicUsize::new(0);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                pool.scope(|s| {
+                    s.spawn_n_with_priority(JobPriority::Normal, 4, |i| {
+                        if i == stop {
+                            panic!("factory failed");
+                        }
+                        |_| {
+                            completed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                });
+            }));
+            let panic = result.unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"factory failed"));
+            assert_eq!(completed.into_inner(), stop);
+        }
+        tx.send(pool.launch(|ctx| ctx.worker_index).wait()).unwrap();
+    });
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(0));
+    producer.join().unwrap();
+}
+
+#[test]
 fn high_priority_preempts_queued_background_jobs_and_core_affinity_works() {
     let pool = WorkerPool::from_config(
         PoolConfig::new("prio", 1).with_affinity(CoreAffinityPolicy::PinAll),

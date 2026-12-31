@@ -178,7 +178,7 @@ impl PoolShared {
     }
 
     #[inline]
-    fn wake_all(&self) {
+    pub(super) fn wake_all(&self) {
         fence(Ordering::SeqCst);
         if self.sleeping.load(Ordering::Relaxed) > 0 {
             let _guard = self.park_lock.lock();

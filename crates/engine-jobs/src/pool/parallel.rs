@@ -229,12 +229,20 @@ impl ScopeLatch {
 
     #[inline]
     pub(crate) fn add(&self, n: usize) {
-        self.remaining.fetch_add(n, Ordering::Relaxed);
+        self.remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                old.checked_add(n)
+            })
+            .expect("scoped job count overflow");
     }
 
     #[inline]
     pub(crate) fn complete_one(&self) {
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        self.complete(1);
+    }
+
+    fn complete(&self, n: usize) {
+        if self.remaining.fetch_sub(n, Ordering::AcqRel) == n {
             let _guard = self.done_lock.lock();
             self.done_cv.notify_all();
         }
@@ -347,8 +355,25 @@ impl<'scope, 'env> JobScope<'scope, 'env> {
             return;
         }
         self.latch.add(count);
-        self.shared
-            .enqueue_batch_local_or_global(jobs.map(|f| self.wrap_job(priority, f)));
+        let mut unsubmitted = count;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.shared.enqueue_batch_local_or_global(jobs.map(|f| {
+                let job = self.wrap_job(priority, f);
+                unsubmitted -= 1;
+                job
+            }));
+        }));
+        if let Err(payload) = result {
+            // A panicking factory skips the coalesced wake at the end of enqueue.
+            // Only the published prefix owns borrowed jobs that must still run.
+            if unsubmitted != 0 {
+                self.latch.complete(unsubmitted);
+            }
+            if unsubmitted != count {
+                self.shared.wake_all();
+            }
+            resume_unwind(payload);
+        }
     }
 
     fn wrap_job(

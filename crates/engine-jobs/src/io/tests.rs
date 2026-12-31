@@ -76,6 +76,33 @@ fn failure_and_worker_panic_are_delivered_without_losing_the_worker() -> Result<
 }
 
 #[test]
+fn range_checks_precede_allocation_and_byte_telemetry_cannot_kill_the_worker() -> Result<()> {
+    let lane = IoPool::new(1, Trace::default())?.lane("ranges", 1, u64::MAX);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let req = IoRequest {
+        estimated_bytes: u64::MAX,
+        ..request(1)
+    };
+    lane.quota.stats.lock().bytes_read = u64::MAX - 2;
+    let ticket = lane
+        .try_submit(req, move |ctx| {
+            let overflow = ctx.read_range(&path, 1, u64::MAX, 2).unwrap_err();
+            assert!(overflow.to_string().contains("range overflow"));
+            let past_eof = ctx.read_range(&path, 1, 0, usize::MAX).unwrap_err();
+            assert!(past_eof.to_string().contains("exceeds"));
+            ctx.read_range(&path, 1, 0, 4)
+        })?
+        .unwrap();
+    assert_eq!(ticket.wait()?, b"[pac");
+    wait_for(|| lane.stats().outstanding == 0);
+    assert_eq!(lane.stats().reserved_bytes, 0);
+    assert_eq!(lane.stats().bytes_read, u64::MAX);
+    assert_eq!(lane.try_submit(request(1), |_| Ok(7))?.unwrap().wait()?, 7);
+    assert_eq!(lane.stats().completed, 2);
+    Ok(())
+}
+
+#[test]
 fn age_eventually_beats_a_continuous_urgent_stream() -> Result<()> {
     let mut q = Queue::default();
     let quota = Arc::new(Quota {

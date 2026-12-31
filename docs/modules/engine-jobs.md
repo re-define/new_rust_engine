@@ -27,11 +27,13 @@
    - 池内任何任务拿到的 `ctx.worker_index` 恒满足 $0 \le \text{idx} < W$，任意时刻无两线程共享同一 `worker_index`。
    - **外部主调线程不窃取契约**　当 GT 或 RT 主线程调用 `pool.scope(...)` 或 `handle.wait()` 时，外部线程仅自旋/条件变量等待，不进池窃取任务（保证渲染二级 `VkCommandBuffer` 录制只发生在拥有独立 `0..W` `VkCommandPool` 的渲染 Worker 上）；池内 Worker 嵌套 `scope` 等待时调用 `pop_for_nested(worker_index)` 以自身槽位继续泵送任务，单线程池嵌套亦不死锁。
 2. **Panic 异常安全契约**
-   - 所有任务闭包均包裹在 `std::panic::catch_unwind` 内。若某子任务 Panic，`ScopeBarrierGuard::drop`（`scope` 与 `ScopedJobGraph` 共用）先阻塞排空全部在途兄弟任务（确保 `'scope` 借用的栈内存不被提前释放），再在主调线程通过 `resume_unwind` 重抛首个捕获的 Panic，Worker 线程本身不退出。
+   - 子任务发生 panic 时，`scope` 与 `ScopedJobGraph` 共用的 `ScopeBarrierGuard` 先等在途任务全部完成，再由调用线程重抛首个捕获的异常。任务完成前，借用的栈内存一直有效。
+   - [批量派发](../../crates/engine-jobs/src/pool/parallel.rs)在入队前检查等待计数能否容纳整批。`spawn_n_with_priority` 的生成函数若在中途发生 panic，只撤销尚未生成的任务计数，唤醒工作线程处理已入队的部分，再继续传播原异常。即使首项就失败，作用域退出也不会等一个从未入队的任务。
 3. **`IoLane::try_submit` 三态背压与配额契约**
    - `Err(_)`：单请求超出该车道永久配额上限（不可重试）；
    - `Ok(None)`：全局队列满（256）或当前车道 `outstanding` / `reserved_bytes` 触顶（临时背压，计入 `stats.rejected`，调用方留待下帧重试）；
-   - `Ok(Some(IoTicket<T>))`：已预约并入队。丢弃尚未结算的票据触发取消，丢弃已完成结果不重复记为取消。工作线程内 `IoContext::read_range` 累计校验已读字节（`self.bytes.checked_add(len) <= self.permit.bytes`），防止多次分段读取绕过配额。
+   - 返回 `Ok(Some(IoTicket<T>))` 表示已预约并入队。丢弃尚未结算的票据触发取消，丢弃已完成结果不重复记为取消。
+   - [分段读取](../../crates/engine-jobs/src/io/worker.rs)供几何页、虚拟纹理和 HLOD 归档共用。工作线程按路径和注册代次缓存句柄及文件长度，同路径替换文件必须换代。`read_range` 在分配前校验累计读取额度、区间加法与文件末尾，越界错误保留路径和范围。跨请求遥测 `bytes_read` 到达 `u64::MAX` 后饱和，每个请求的预约与归还仍按实际额度计算。
 4. **票据一次性消费**　普通帧用 `poll(&mut self)`，显式同步屏障用 `wait(self) -> Result<T>` 复用同一读取请求；读失败与池关闭均返回错误。已消费票据仍可读 `receipt()`，再次 `poll` 返回 `None`，重复 `wait` 返回错误。I/O 工作线程调用 `wait` 立即返回错误以防耗尽线程池。解码结果移交后由消费方对等待发布的内存单独计费（如[世界区块队列](engine-world.md)回传 `(CellRows, u64)` 逻辑载荷字节）。
 5. **页安装时序**　`PageStreamer` 轮询时原地移除已完成项；`bump_generation` 独占清空在途与就绪项；同步 `insert_resident` 会先取消同键请求并清除未发布旧页，防止后续按帧安装覆盖新内容。
 
@@ -94,5 +96,7 @@ $$
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-jobs`。
+
+单线程回归 `panicking_factory_drains_the_published_prefix_and_propagates` 检查首项及中途失败、已入队任务完成、原异常传递与线程复用。`range_checks_precede_allocation_and_byte_telemetry_cannot_kill_the_worker` 检查越界拒绝后仍能读取有效区间，预约归零且下一请求能完成。
 
 队列长期不动时按请求 ID 核对预留、提升、执行、领取与取消。用单工作线程重跑依赖链，验证空图、失败路径及关停都能结束。

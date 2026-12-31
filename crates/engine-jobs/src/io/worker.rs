@@ -8,7 +8,12 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-type FileCache = Vec<(PathBuf, u64, File)>;
+struct CachedFile {
+    path: PathBuf,
+    generation: u64,
+    file: File,
+    len: u64,
+}
 
 thread_local! {
     // A worker cannot service new reads while blocked on another ticket.
@@ -43,7 +48,7 @@ pub(super) fn run(shared: Arc<Dispatcher>) {
 }
 
 pub struct IoContext<'a> {
-    files: &'a mut FileCache,
+    files: &'a mut Vec<CachedFile>,
     receipt: &'a IoReceipt,
     permit: &'a Permit,
     bytes: u64,
@@ -79,25 +84,54 @@ impl<'a> IoContext<'a> {
             "cumulative read ({next_bytes} B) exceeds reserved bytes ({} B)",
             self.permit.bytes
         );
+        let end = offset.checked_add(len as u64).with_context(|| {
+            format!(
+                "read range overflow in {} at {offset} ({len} bytes)",
+                path.display()
+            )
+        })?;
         let _read = self.trace().span("IO", "ReadRange");
         let cache = &mut self.files;
         let hit = cache
             .iter()
-            .position(|(p, g, _)| p == path && *g == generation);
-        let item = if let Some(index) = hit {
-            cache.remove(index)
+            .rposition(|entry| entry.generation == generation && entry.path == path);
+        if let Some(index) = hit {
+            cache[index..].rotate_left(1);
         } else {
             let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            // Archives are immutable within one registration generation.
+            let len = file
+                .metadata()
+                .with_context(|| format!("stat {}", path.display()))?
+                .len();
             if cache.len() >= 16 {
                 cache.remove(0);
             }
-            (path.to_owned(), generation, file)
-        };
-        cache.push(item);
-        let file = &mut cache.last_mut().unwrap().2;
-        file.seek(SeekFrom::Start(offset))?;
-        let mut data = vec![0; len];
-        file.read_exact(&mut data)
+            cache.push(CachedFile {
+                path: path.to_owned(),
+                generation,
+                file,
+                len,
+            });
+        }
+        let entry = cache.last_mut().unwrap();
+        ensure!(
+            end <= entry.len,
+            "read range {offset}..{end} exceeds {} ({} bytes)",
+            path.display(),
+            entry.len
+        );
+        entry
+            .file
+            .seek(SeekFrom::Start(offset))
+            .with_context(|| format!("seek {} to {offset}", path.display()))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .with_context(|| format!("reserve {len} bytes for {}", path.display()))?;
+        data.resize(len, 0);
+        entry
+            .file
+            .read_exact(&mut data)
             .with_context(|| format!("read {} at {offset} ({len} bytes)", path.display()))?;
         self.account_read(len as u64);
         Ok(data)
@@ -107,7 +141,7 @@ impl<'a> IoContext<'a> {
         let cancelled = !self.permit.settle();
         let trace = self.trace();
         let mut stats = self.permit.quota.stats.lock();
-        stats.bytes_read += self.bytes;
+        stats.bytes_read = stats.bytes_read.saturating_add(self.bytes);
         let name = if cancelled {
             "Discard"
         } else if value.is_ok() {
