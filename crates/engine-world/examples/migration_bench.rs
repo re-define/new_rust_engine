@@ -14,24 +14,37 @@ fn main() -> Result<()> {
         .map(|s| s.parse::<usize>())
         .transpose()?
         .unwrap_or(40);
+    let pattern = args.next().unwrap_or_else(|| "grouped".into());
     ensure!(
-        (1..=100_000).contains(&samples) && args.next().is_none(),
-        "usage: migration_bench [samples: 1..=100000]"
+        (1..=100_000).contains(&samples)
+            && matches!(pattern.as_str(), "grouped" | "interleaved" | "disjoint")
+            && args.next().is_none(),
+        "usage: migration_bench [samples: 1..=100000] [grouped|interleaved|disjoint]"
     );
     let mut w = World::new(Default::default(), 4)?;
     let tags = EntityTags::MOVABLE | EntityTags::SPATIALLY_LOADED;
-    let mut handles = Vec::new();
+    // Round-robin actors across twelve independent pairs in the no-locality case.
+    let lanes = if pattern == "disjoint" { 12 } else { 1 };
+    let mut handles = Vec::with_capacity(BLOCKS * BLOCK_ENTITY_CAPACITY);
     for i in 0..BLOCKS * BLOCK_ENTITY_CAPACITY {
+        let home = DVec3::ONE + DVec3::Z * (256 * (i % lanes)) as f64;
+        let axis = if pattern == "interleaved" && i % 2 != 0 {
+            DVec3::Z
+        } else {
+            DVec3::X
+        };
+        let mobile = !(i / lanes).is_multiple_of(BLOCK_ENTITY_CAPACITY);
         let id = w.spawn(EntitySpawnDesc {
             tags,
             mesh: AssetId(11),
-            world_position: DVec3::ONE,
+            world_position: home,
             ..Default::default()
         })?;
         handles.push((
             id,
             w.location(id).unwrap().archetype_row(),
-            i % BLOCK_ENTITY_CAPACITY != 0,
+            home,
+            mobile.then_some(home + axis * 136.0),
         ));
     }
     let mut times = Vec::with_capacity(samples);
@@ -39,12 +52,11 @@ fn main() -> Result<()> {
     let mut peak = 0;
     for step in 0..(4 + samples) {
         let far = step % 2 == 0;
-        let pos = DVec3::ONE + DVec3::X * if far { 128.0 + 8.0 } else { 0.0 };
         let frame = Instant::now();
         // Reverse write order to exercise deterministic migration ordering.
-        for &(id, _, mobile) in handles.iter().rev() {
-            if mobile {
-                w.set_world_transform(id, pos, Quat::IDENTITY, None);
+        for &(id, _, home, away) in handles.iter().rev() {
+            if let Some(target) = away {
+                w.set_world_transform(id, if far { target } else { home }, Quat::IDENTITY, None);
             }
         }
         let start = Instant::now();
@@ -57,8 +69,9 @@ fn main() -> Result<()> {
             whole.push(total);
         }
         peak = peak.max(w.arena().used_blocks_count());
-        for &(id, addr, mobile) in &handles {
-            ensure!(w.world_position(id) == Some(if mobile { pos } else { DVec3::ONE }));
+        for &(id, addr, home, away) in &handles {
+            let expected = if far { away.unwrap_or(home) } else { home };
+            ensure!(w.world_position(id) == Some(expected));
             ensure!(w.location(id).unwrap().archetype_row() == addr);
             ensure!(w.component::<MeshComponent>(id) == Some(&MeshComponent(AssetId(11))));
         }
@@ -68,7 +81,7 @@ fn main() -> Result<()> {
     whole.sort_by(f64::total_cmp);
     let median = |v: &[f64]| (v[(samples - 1) / 2] + v[samples / 2]) * 0.5;
     println!(
-        "actors={} moved={} peak_blocks={peak} barrier_us={:.2} p95_us={:.2} with_writes_us={:.2}",
+        "pattern={pattern} actors={} moved={} peak_blocks={peak} barrier_us={:.2} p95_us={:.2} with_writes_us={:.2}",
         handles.len(),
         handles.len() - BLOCKS,
         median(&times),

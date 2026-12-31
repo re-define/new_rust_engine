@@ -59,6 +59,123 @@ fn repeated_crossings_pack_runtime_rows_without_changing_component_pages() -> Re
 }
 
 #[test]
+fn mixed_runtime_routes_preserve_authored_neighbors_and_recycled_blocks() -> Result<()> {
+    let mut w = World::new(Default::default(), 1)?;
+    let home = DVec3::ONE;
+    let north = w.chunk_origin(IVec3::Z) + home;
+    let a = mobile(&mut w, home)?;
+    let b = mobile(&mut w, home)?;
+    let recycled = w.location(a).unwrap().block_id;
+    w.register_chunk_blueprint(ChunkBlueprint {
+        detail_entities: ["promote", "stay"]
+            .map(|name| EntitySpawnDesc {
+                name: name.into(),
+                world_position: home,
+                tags: EntityTags::MOVABLE,
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    });
+    w.update_streaming(home)?;
+    let named = |name: &str| {
+        w.query::<crate::NameComponent>()
+            .find(|(_, n)| n.0 == name)
+            .unwrap()
+            .0
+    };
+    let promoted = named("promote");
+    let neighbor = named("stay");
+
+    // Switch ownership on the same route, then change just the source,
+    // then just the target. The final pair can reuse the emptied home block.
+    let moves = [
+        (a, IVec3::X),
+        (b, IVec3::X),
+        (promoted, IVec3::X),
+        (mobile(&mut w, home)?, IVec3::X),
+        (mobile(&mut w, north)?, IVec3::X),
+        (mobile(&mut w, north)?, IVec3::X),
+        (mobile(&mut w, home)?, IVec3::X),
+        (mobile(&mut w, home)?, IVec3::Z),
+        (mobile(&mut w, home)?, IVec3::Z),
+        (mobile(&mut w, north)?, -IVec3::X),
+        (mobile(&mut w, north)?, -IVec3::X),
+    ];
+    for (i, (id, target)) in moves.iter().copied().enumerate() {
+        let pos = w.chunk_origin(target) + home + DVec3::Y * i as f64;
+        w.set_world_transform(id, pos, Quat::IDENTITY, None);
+    }
+    assert_eq!(w.migrate_dirty()? as usize, moves.len());
+    assert_eq!(w.chunk(-IVec3::X).unwrap().blocks, [recycled]);
+    assert_eq!(w.authored_cell(neighbor), Some(IVec3::ZERO));
+    assert_eq!(w.name(neighbor), Some("stay"));
+    assert_eq!(w.authored_slot_key(promoted).unwrap().1.index, 0);
+    w.unload_chunk(IVec3::ZERO);
+    assert!(!w.is_alive(neighbor));
+    for (i, (id, target)) in moves.into_iter().enumerate() {
+        let loc = w.location(id).unwrap();
+        assert_eq!(loc.chunk_coord(), target);
+        assert_eq!(w.get_row(id).unwrap().id, id);
+        assert_eq!(
+            w.arena().header(loc.block_id).chunk_slot,
+            w.chunk(target).unwrap().slot_id
+        );
+        let pos = w.chunk_origin(target) + home + DVec3::Y * i as f64;
+        assert_eq!(w.world_position(id), Some(pos));
+    }
+    Ok(())
+}
+
+#[test]
+fn colliding_cells_reverse_runtime_roles_without_aliasing_their_tail_blocks() -> Result<()> {
+    let mut world = World::new(Default::default(), 4)?;
+    let step = TAIL_SLOTS as i32;
+    // Each X+step maps to the same slot, including across negative coordinates.
+    // Alternate A→B, B→A, C→D and D→C, then reverse the same handles.
+    let cells = [0, 1, -step, step + 1];
+    let mut actors = Vec::new();
+    for i in 0..(BLOCK_ENTITY_CAPACITY + 3) * cells.len() {
+        let lane = i % cells.len();
+        let start = IVec3::X * cells[lane];
+        let goal = IVec3::X * cells[lane ^ 1];
+        let local = DVec3::ONE + DVec3::Y * (i % 10) as f64;
+        let pos = world.chunk_origin(start) + local;
+        let id = mobile(&mut world, pos)?;
+        actors.push((
+            id,
+            start,
+            goal,
+            local,
+            world.location(id).unwrap().archetype_row(),
+        ));
+    }
+    for forward in [true, false, true] {
+        for &(id, from, to, local, _) in actors.iter().rev() {
+            let target = if forward { to } else { from };
+            world.set_world_transform(id, world.chunk_origin(target) + local, Quat::IDENTITY, None);
+        }
+        assert_eq!(world.migrate_dirty()? as usize, actors.len());
+        for &(id, from, to, local, page) in &actors {
+            let target = if forward { to } else { from };
+            let loc = world.location(id).unwrap();
+            assert_eq!(loc.archetype_row(), page);
+            assert_eq!(loc.chunk_coord(), target);
+            assert_eq!(world.get_row(id).unwrap().id, id);
+            assert_eq!(
+                world.world_position(id),
+                Some(world.chunk_origin(target) + local)
+            );
+            assert_eq!(
+                world.arena().header(loc.block_id).chunk_slot,
+                world.chunk(target).unwrap().slot_id
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_stale_crossing_cannot_rewind_a_transform_or_move_a_reused_slot() -> Result<()> {
     let mut w = World::new(Default::default(), 1)?;
     let id = mobile(&mut w, DVec3::ONE)?;

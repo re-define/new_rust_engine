@@ -197,8 +197,7 @@ impl World {
         // A changed source row with non-serializable ownership must leave
         // its authored page before page retirement, even without a crossing.
         for id in keep {
-            let loc = *self.location(id).expect("live source");
-            self.move_to_runtime(id, loc, coord, self.get_row(id).expect("source row"))?;
+            self.promote_in_place(id)?;
         }
         if !rows.is_empty() {
             self.begin_structural_scope();

@@ -13,6 +13,36 @@ pub(super) enum Recovery {
     Defer,
 }
 
+#[derive(Default)]
+struct RuntimeTails {
+    source: Option<BlockId>,
+    destination: Option<BlockId>,
+}
+
+// Open runtime tails only. The exact coordinate check makes collisions
+// misses. No slot survives a migration batch or a multi-cell exchange.
+const TAIL_SLOTS: usize = 32;
+
+#[derive(Default)]
+struct BatchTails([Option<(IVec3, BlockId)>; TAIL_SLOTS]);
+
+impl BatchTails {
+    fn slot(coord: IVec3) -> usize {
+        let key = coord.x ^ coord.y.wrapping_mul(7) ^ coord.z.wrapping_mul(13);
+        key as usize % TAIL_SLOTS
+    }
+
+    fn get(&self, coord: IVec3) -> Option<BlockId> {
+        self.0[Self::slot(coord)]
+            .filter(|(c, _)| *c == coord)
+            .map(|(_, id)| id)
+    }
+
+    fn put(&mut self, coord: IVec3, block: Option<BlockId>) {
+        self.0[Self::slot(coord)] = block.map(|id| (coord, id));
+    }
+}
+
 // Include runtime-only chunks. The streaming index covers authored cells only.
 #[derive(Default)]
 pub(super) struct ResidentCounts {
@@ -183,11 +213,12 @@ impl World {
     /// Fill from the last runtime block of the same chunk. Authored layers
     /// keep their independent block order, source slots and streaming lifetime.
     pub(super) fn remove_spatial_row(&mut self, loc: EntityLocation) {
-        let src = loc.block_id;
-        let row = loc.row_index as usize;
-        let arena = &mut self.spatial.arena;
-        let tail = if loc.is_authored() {
-            src
+        self.remove_from_tail(loc, self.removal_tail(&loc));
+    }
+
+    fn removal_tail(&self, loc: &EntityLocation) -> BlockId {
+        if loc.is_authored() {
+            loc.block_id
         } else if loc.is_persistent() {
             *self
                 .spatial
@@ -197,9 +228,16 @@ impl World {
                 .expect("persistent block")
         } else {
             self.spatial.chunks[&loc.chunk_coord()]
-                .runtime_tail(arena)
+                .runtime_tail(&self.spatial.arena)
                 .expect("runtime block")
-        };
+        }
+    }
+
+    // Returns whether this exact tail block still belongs to the source.
+    fn remove_from_tail(&mut self, loc: EntityLocation, tail: BlockId) -> bool {
+        let src = loc.block_id;
+        let row = loc.row_index as usize;
+        let arena = &mut self.spatial.arena;
         if src == tail {
             if let Some(moved) = block_soa::swap_remove_row(arena.block_bytes_mut(src), row) {
                 self.registry.locations[moved.index as usize].row_index = loc.row_index;
@@ -215,7 +253,7 @@ impl World {
             swapped.row_index = loc.row_index;
         }
         if arena.header(tail).count != 0 {
-            return;
+            return true;
         }
         if loc.is_persistent() {
             self.spatial.persistent.blocks.pop();
@@ -232,6 +270,7 @@ impl World {
             }
         }
         self.spatial.arena.free_block(tail);
+        false
     }
 
     pub(super) fn crossing(
@@ -351,14 +390,39 @@ impl World {
         })
     }
 
-    pub(super) fn move_to_runtime(
+    pub(super) fn promote_in_place(&mut self, id: EntityId) -> Result<()> {
+        let loc = *self.location(id).expect("live source");
+        debug_assert!(loc.is_authored());
+        let row = block_soa::read_row(
+            self.spatial.arena.block_bytes(loc.block_id),
+            loc.row_index as usize,
+        );
+        self.move_to_runtime(loc, loc.chunk_coord(), row, RuntimeTails::default())
+            .map(|_| ())
+    }
+
+    fn move_to_runtime(
         &mut self,
-        entity: EntityId,
         src_loc: EntityLocation,
         destination: IVec3,
         row: EntityRowData,
-    ) -> Result<()> {
-        let (dst_bid, dst_row) = self.insert_spatial_row(destination, row, 0)?;
+        tails: RuntimeTails,
+    ) -> Result<RuntimeTails> {
+        let entity = row.id;
+        let (dst_bid, dst_row) = if let Some(dst) = tails.destination {
+            debug_assert_eq!(
+                self.spatial.chunks[&destination].runtime_tail(&self.spatial.arena),
+                Some(dst)
+            );
+            let bytes = self.spatial.arena.block_bytes_mut(dst);
+            (
+                dst,
+                block_soa::push_row(bytes, row).expect("open runtime tail"),
+            )
+        } else {
+            self.insert_spatial_row(destination, row, 0)?
+        };
+        let source = tails.source.unwrap_or_else(|| self.removal_tail(&src_loc));
 
         if src_loc.is_authored() {
             // Clear `authored` BEFORE `insert_component` so the one promotion transition
@@ -375,13 +439,17 @@ impl World {
                 },
             );
         }
-        self.remove_spatial_row(src_loc);
+        debug_assert_eq!(source, self.removal_tail(&src_loc));
+        let retained = self.remove_from_tail(src_loc, source);
         // Update migrated entity's indirection entry
         let loc = &mut self.registry.locations[entity.index as usize];
         loc.set_chunk_coord(destination);
         loc.block_id = dst_bid;
         loc.row_index = dst_row;
-        Ok(())
+        Ok(RuntimeTails {
+            source: retained.then_some(source),
+            destination: (usize::from(dst_row) + 1 < BLOCK_ENTITY_CAPACITY).then_some(dst_bid),
+        })
     }
 
     fn apply_crossings_checked<const REVALIDATE: bool>(
@@ -390,6 +458,9 @@ impl World {
         on_full: &mut dyn FnMut(&mut World, &MigrationRequest) -> Result<Recovery>,
     ) -> Result<u32> {
         self.last_streaming_stats.migrations_this_frame = 0;
+        if requests.is_empty() {
+            return Ok(0);
+        }
         let result = self.commit_crossings::<REVALIDATE>(requests, on_full);
         // Earlier moves remain committed even if a later request failed.
         // A retry may have no crossings left to invalidate a stationary view.
@@ -406,6 +477,7 @@ impl World {
         on_full: &mut dyn FnMut(&mut World, &MigrationRequest) -> Result<Recovery>,
     ) -> Result<()> {
         let mut routes = None;
+        let mut cache = BatchTails::default();
         for req in requests {
             let Some(&src_loc) = self.registry.location(req.entity) else {
                 continue;
@@ -422,15 +494,28 @@ impl World {
                 req.to_chunk
             );
 
-            if self.rehome_singleton(req, &src_loc) {
-                self.last_streaming_stats.migrations_this_frame += 1;
-                continue;
-            }
-            if self.spatial.arena.free_blocks_count() == 0 && !src_loc.is_authored() {
-                let moved = exchange::Routes::exchange(&mut routes, self, requests, req, src_loc);
-                if moved != 0 {
-                    self.last_streaming_stats.migrations_this_frame += moved;
+            let tails = if src_loc.is_authored() {
+                RuntimeTails::default()
+            } else {
+                RuntimeTails {
+                    source: cache.get(req.from_chunk),
+                    destination: cache.get(req.to_chunk),
+                }
+            };
+            if tails.destination.is_none() {
+                if self.rehome_singleton(req, &src_loc) {
+                    cache.put(req.from_chunk, None);
+                    self.last_streaming_stats.migrations_this_frame += 1;
                     continue;
+                }
+                if self.spatial.arena.free_blocks_count() == 0 && !src_loc.is_authored() {
+                    let moved =
+                        exchange::Routes::exchange(&mut routes, self, requests, req, src_loc);
+                    if moved != 0 {
+                        cache = BatchTails::default();
+                        self.last_streaming_stats.migrations_this_frame += moved;
+                        continue;
+                    }
                 }
             }
             let mut row = block_soa::read_row(
@@ -439,12 +524,21 @@ impl World {
             );
             row.transform.position = req.new_local_pos.to_array();
 
-            if let Err(err) = self.move_to_runtime(req.entity, src_loc, req.to_chunk, row) {
-                debug_assert_eq!(self.spatial.arena.free_blocks_count(), 0);
-                match on_full(self, req)? {
-                    Recovery::NoSpace => return Err(err),
-                    Recovery::Archived => {}
-                    Recovery::Defer => break,
+            match self.move_to_runtime(src_loc, req.to_chunk, row, tails) {
+                Ok(next) => {
+                    if !src_loc.is_authored() {
+                        cache.put(req.from_chunk, next.source);
+                    }
+                    cache.put(req.to_chunk, next.destination);
+                }
+                Err(err) => {
+                    cache = BatchTails::default();
+                    debug_assert_eq!(self.spatial.arena.free_blocks_count(), 0);
+                    match on_full(self, req)? {
+                        Recovery::NoSpace => return Err(err),
+                        Recovery::Archived => {}
+                        Recovery::Defer => break,
+                    }
                 }
             }
             self.last_streaming_stats.migrations_this_frame += 1;

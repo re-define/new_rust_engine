@@ -51,7 +51,9 @@ function Invoke-StreamingChecks {
     foreach ($profile in 'mesh', 'linked') {
         Invoke-CargoCheck "partition-$profile" @('run', '--locked', '--release', '-p', 'engine-world', '--example', 'partition_bench', '--', '100000', '4', 'wcell', $profile)
     }
-    Invoke-CargoCheck 'migration' @('run', '--locked', '--release', '-p', 'engine-world', '--example', 'migration_bench', '--', '240')
+    foreach ($pattern in 'grouped', 'interleaved', 'disjoint') {
+        Invoke-CargoCheck "migration-$pattern" @('run', '--locked', '--release', '-p', 'engine-world', '--example', 'migration_bench', '--', '240', $pattern)
+    }
 }
 
 function Invoke-WorkspaceChecks {
