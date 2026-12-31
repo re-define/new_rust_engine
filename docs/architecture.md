@@ -108,7 +108,7 @@ sequenceDiagram
 ### 并发隔离与防死锁不变量
 
 1. **统一 Chase-Lev 工作窃取 `WorkerPool` 与限额 `IoPool`**：GT 模拟侧（`NpcMover`、UAF 姿态求值、带 `WaveCost` 门控的 ECS `Schedule`）与 RT 渲染侧（并行管线编译、并行次级命令录制）共享同一 `WorkerPool`，避免线程超配；Worker 派生子任务经线程局部 `ActiveWorker` 直推本地 LIFO 队列，空闲线程经 `Stealer` 偷取；`parallel_for` 通过栈上 `AtomicUsize` 区间游标实现零装箱负载均衡；`IoPool` 按累计字节配额流控防超读。
-2. **有界单步背压通道（`bounded(1)`）**：`GT -> PT`、`GT -> RT` 与 `RT -> RHI` 均采用 `bounded(1)` 背压控制并配合 GPU `MAX_FRAMES_IN_FLIGHT = 2`，兼顾 CPU-GPU 流水重叠与端到端输入延迟有界。
+2. **背压与帧槽**　[物理线程](../crates/engine-physics/src/thread.rs)与[渲染线程](../crates/engine-runtime/src/render_thread/connection.rs)和 GT 之间的命令与回执各用容量为 1 的通道。[RHI 消息通道](../crates/engine-rhi-vulkan/src/rhi_thread.rs)容量为 `MAX_FRAMES_IN_FLIGHT + 4`，还承载控制消息。GPU 在途帧上限由帧槽与时间线约束。
 3. **无阻塞输入交换与焦点隔离**：Win32 子类过程仅向 `engine-input` 双 128 槽数组写入视口键鼠事件，短暂加锁交换后在锁外分发；游戏线程采样 XInput 手柄与震动，控制台与视口共享焦点标志（完整契约见[跨模块接口契约](contracts-and-interfaces.md)）。
 4. **按需遥测轮询与有序关停**：工作台前台任务每约 16 ms 读取三缓冲遥测与预览，Vulkan 提交独立于 UI 轮询；关闭时先发 `Shutdown`，待游戏线程释放运行时与交换链并断开桥接后再销毁 HWND，RHI 线程另配独立退出通知通道防止异常退出阻塞等待方。
 

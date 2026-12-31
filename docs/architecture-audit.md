@@ -22,11 +22,11 @@
 | 领域 | 当前结构不变量与设计保障 | 可重复验证入口 |
 | --- | --- | --- |
 | 分层与边界隔离 | 六层单向无环依赖；`engine-sim` 及场景包经 `engine_sim::authoring` 保持传递零 GPU/Vulkan；`engine-rdg` 与所有 `render-*`（`render-ngx` 可选 `sdk` 特性除外）零 Vulkan 泄漏；`engine-render-core` 零 `engine-world` / `engine-vfx` 依赖。 | `module_boundaries`（`scripts/check.ps1 -Suite Contracts`） |
-| 跨语言 ABI 与着色器 | `engine-gpu-abi` 为核心 25 项、VFX 4 项、HUD 2 项共享布局与常量唯一真源；`engine-shader-build` 统一编译期反射 Push Constant（`<= 128 B`）并生成字段偏移断言；187 个 `.slang` 归入规范功能子目录且零孤立。 | `engine-shader-build` 单测、`repo_hygiene`、`optical_shader_contracts` |
+| 跨语言 ABI 与着色器 | 布局、位域和反馈槽以 [GPU ABI](modules/engine-gpu-abi.md) 为准。编译期反射推送常量并校验偏移。着色器可达性由入口追到公共头。 | [构建器](modules/engine-shader-build.md)、`repo_hygiene`、`optical_shader_contracts` |
 | ECS 与分区流送 | 主区块与叠加层按标签隔离，区块目录携带真实内容边界，严格刷新接管在途请求与分批构建；按页驻留过滤与 `SpatialHashSceneIndex` 增量同步驱动 `.ndag` 预取；大反向关系表按完整代际实体 ID 索引，I/O 线程回传逻辑字节，后台 LOD 跳过休眠角色。 | `partition_bench`（2,048 行上限与两轮查询 ID 顺序核对）、`engine-world` / `engine-sim` 单测、`migration_bench` 的往返行址与块数校验 |
 | 物理、移动与动画 | `QueryWorld` 拆分动静 QBVH 原点（4 km 宽容阈值避免跨 128 m 静态重平衡尖峰），为高速刚体提供子步外推包络与移动平台跟随；`Mover` 支持步内时间退还与保序修饰器回收；`UAF` 采用扁平连续 `MotionBank`、单位化最短弧插值与远景相位桶蒙皮共享。 | `engine-physics`、`engine-mover`、`engine-uaf`（含文档内嵌 JSON 校验） |
 | 资产与离线烘焙 | 跨场景材质按含位移槽的完整纹理归档键去重；冷 CPU 几何回收同锁校验实例与磁盘可恢复性；`.ndag` v13 与 `.vtex` v5 支持纯 CPU 并行离线烘焙，损坏页校验失败保留重试能力。 | `engine-assets`、`engine-baker`、`engine-render-core` 重载恢复测试 |
-| RHI 与 RDG 编译 | `RhiFramePacket` 提交前校验拆分屏障配对、Push Constant 边界与未汇合队列尾部；暂存环回绕按物理偏移对齐；RDG 合并通道保持读后写屏障偏序，并行次级录制逐 Pass 执行资源审计；瞬态池延迟至下帧视口绑定前按观察周期重排。 | `engine-rhi`、`engine-rhi-vulkan`、`engine-rdg` 单测与 `--validate-resources` |
+| RHI 与 RDG 编译 | 提交前校验批次等待、拆分屏障、上传范围与汇合。RDG 以实际执行偏序限制跨队列别名。图像槽整批申请，瞬态重排失败保留在途资源。 | [RHI](modules/engine-rhi.md)、[Vulkan](modules/engine-rhi-vulkan.md)与[RDG](modules/engine-rdg.md)的拒绝和恢复测试、`--validate-resources` |
 | 渲染总装与惰性资源 | `RvtBake` 先于硬件/软件光栅与细分执行，相机、蒙皮与纹理页表显式声明读写；VSM、Niagara 与帧目标历史按视口隔离；体素、细分、VSM 与 RVT 的缓冲及管线束按场景特性按需分配，默认不复制甘特图资源名。 | RDG 总装顺序测试、多视口测试与日间 VSM 开关对照 |
 | 静态网格流送 | 新静态页按工作池并行准备、按原序分配 GPU 槽并合并首帧组表写入；解绑退役共享页的原资产，带基础缓冲的 DAG 在帧完成后释放，光追映射变更同步刷新静态绑定。 | `engine-render-core` 共享页复用、溢出回读与静态页重绑测试 |
 | 光追持久池与 KHR 回退 | 静态页（131,072 槽）与动态实例（65,536 槽）预算分离，预检拒绝超限时保持既有映射；几何页、CLAS 与 TLAS 绑定同一加速后端，近场风动按 22 m 筛选且远景保留静态几何；PTLAS、KHR-TLAS 与标准 KHR 均复用 `PersistentRayPool`，动态蒙皮按精确矩阵去重并对齐已退休上传槽。 | 三后端 240 帧资源审计、131,072 静态槽边界与碎片复用测试 |
@@ -34,12 +34,13 @@
 | 时域、地表与 HUD | 原生 TAA 对齐风格化半影与反照率，区分天空粒子与几何轮廓亚像素换面，外部重构按输入法线判天；RVT 保留静态覆雪遮罩，换季按当帧矩阵与雪量实时着色；`HudComposite` 合并诊断与自定义图元且置于调试视图之后，不进入时域历史。 | `--quality-gate`、`--flicker-audit`、三季过渡与 HUD 真机像素读回 |
 | 交互音频 | 原生播放由 Studio 的 `ui` 特性或 Windows 独立宿主装配。游戏时钟驱动有界队列，切场景时先释放旧混音器。 | `engine-audio` 原生混音测试、`engine-sim` 时钟与场景烘焙测试、`audio_probe` 真机验证 |
 | 视口、窗口与工程管理 | 主视口键鼠与 XInput 振动归 `engine-input`，GPUI 负责控制台与按需订阅面板；资产预览绑定独立相机且不改动场景实例；项目切换按代次隔离异步回执并事务化移交活体交换链，停机先停帧、释放交换链再销毁原生窗口。 | `engine-input` 原生窗口测试、`engine-ui` 与 `citadel-studio` 开关窗及热切回归 |
-| 自动化门禁与代码卫生 | `-Suite Contracts` 锁死依赖边界、文档路径与代码卫生（禁用 `#[allow(dead_code/too_many_arguments/warnings)]`、环境变量白名单、着色器目录规范、生产/测试文件行数上限 700/800 与 GPU 测试隔离）；`-Suite Gpu` 串行验收光学、GPU 套件、双场景画质门禁、日间 VSM 与 GPUI 窗口。 | `scripts/check.ps1`、`.githooks/pre-push`、`crates/engine-runtime/tests/repo_hygiene.rs` |
+| 自动化门禁与代码卫生 | [本地门禁](automation.md)检查边界、文档、卫生、原生与无界面构建、流送、设备和独立游戏。钩子在检查前后核对参与构建的文件。 | [套件](../scripts/check.ps1)、[钩子](../.githooks/pre-push)和[卫生检查](../crates/engine-runtime/tests/repo_hygiene.rs) |
 
 ## 已知权衡与后续关注项
 
 - **纯 KHR 光追回退成本**：标准 KHR 路径需为不同活跃蒙皮姿态维护独立 BLAS，在密集人群场景下显存峰值与渲染线程耗时显著高于 PTLAS / KHR-TLAS，且植被走静态 BLAS 不含风动反射变形；后续优先压缩活跃蒙皮 BLAS 驻留开销。
 - **整帧瓶颈与长帧来源**：ECS 按页查询已显著降低激活筛选成本，但大区块同步发布、碰撞就绪、父子级联与 GPU 静态页突发注册仍是主要 CPU 长帧源；GPU 侧以 PTLAS 脏分区比例、GI 探针失效与光追阴影射线数为主要优化抓手。
+- **图像资源所有权**　批量申请能拒绝容量不足。槽号重新分配后，裸索引无法识别旧持有者。跨代持有时应连同资源身份或代次使用，别只缓存 `u32`。辅助视口注册和状态隔离有测试，`record_secondary_viewport` 尚未接入日常宿主。
 - **平台输入与外设验证**：`engine-input` 当前原生后端面向 Windows（Win32 + XInput），其他桌面平台需按需补充原生接入；实体手柄的物理摇杆、扳机与震动体验需在真机外设上人工复核。
 - **HUD 排版范围**：`engine-hud` 当前面向固定位图字形与 16×16 分块像素合成，暂不包含动态字体图集与复杂文本排版。
 

@@ -2,7 +2,7 @@
 
 NewRustEngine 用 Rust 2024、Vulkan 和 Slang 构建实时大世界。可以开发独立游戏，在 Studio 检查场景，或用无界面工具烘焙资源和测量画质。
 
-[开发与导出](docs/game-projects.md) · [架构与单帧交接](docs/architecture.md) · [模块与契约](docs/README.md) · [游戏验收](docs/game-validation.md) · [本地检查与运维](docs/automation.md)
+[开发与导出](docs/game-projects.md) · [架构与单帧交接](docs/architecture.md) · [模块与契约](docs/README.md) · [游戏验收](docs/game-validation.md) · [逐包审查](docs/module-review.md) · [实测记录](docs/validation.md) · [本地检查与运维](docs/automation.md)
 
 ## 开发环境
 

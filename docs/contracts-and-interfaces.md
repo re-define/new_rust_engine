@@ -125,7 +125,8 @@ pub trait RenderSystem: Send + Sync {
   - `GpuCamera.camera_flags` 分开传递反射屏幕预查（`--rays auto` 开启、`--rays hardware` 关闭）与 GI/透射硬件求交，详见[渲染 API 手册](modules/engine-render-api.md)。
 
 ### 3.3 纯 CPU `SimRuntime`、全生命周期 `EnginePlugin` 与无头裁剪
-- `engine-sim` 承载纯 CPU 仿真与提取运行时 `SimRuntime`（`SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`step_frame`、`step_cpu`、`load_scene`、`ExtractionCache` 与 `WorldSystemGraph` 16 阶段 `BuiltinStep` 分发），以及宿主无关的 `SceneHost`（由 `CpuSceneContext`、`SimRuntime`、`EngineRuntime` 共同实现）与 `SceneBuilder<'a>`；场景包仅依赖 `engine-sim` + `engine-render-api`，CPU 构建与 GPU 加载复用同一装配闭包。
+- `engine-sim` 承载纯 CPU 仿真与提取运行时 `SimRuntime`（`SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`step_frame`、`step_cpu`、`load_scene`、`ExtractionCache` 与 [世界系统图](../crates/engine-sim/src/graph.rs)分发的 `BuiltinStep`），以及宿主无关的 `SceneHost`（由 `CpuSceneContext`、`SimRuntime`、`EngineRuntime` 共同实现）与 `SceneBuilder<'a>`；场景包仅依赖 `engine-sim` + `engine-render-api`，CPU 构建与 GPU 加载复用同一装配闭包。
+- 世界系统图还包含组件调度阶段和场景作业。用 `--system-graphs <dir>` 读取当前项目的 `world.json`，不要用内建步骤的枚举数推断总节点数。
 - `EngineRuntime` 组合 `SimRuntime`、`RenderThread`、`Reconstruction` 与 `StudioState`；`EnginePlugin` 覆盖全生命周期：`build_render(&mut RenderSystemGraph)` 经 `EngineConfig::with_plugin` 在 `RenderThread` 校验与瞬态装箱前注入自定义 `RenderSystem` 与 `declare_transient_image`，`build(&mut PluginApp)` 在游戏线程注册 ECS、`WorldExtractor` 与 `UiCommand`。
 - `engine-procgen` 定义共享 `TerrainSurface` trait（`engine-sim` 重导出为 `HiGenSurface`），`HiGenCellKey::fast_geo_page_tag()` 采用无碰撞位打包编码；`engine-baker` 的 `OfflineBaker` 跨场景共享 `.ndag` 与 `.vtex` 去重集；`FrameTimelineHistory` 直接内嵌 `pub rdg: RdgTelemetrySummary`。
 - `engine-harness` 经 `engine-runtime` 与 `engine-render-api` 执行无头评测、系统图、截图、视频、帧间稳定性与队列检查；`citadel-studio` 的 `ui` 特性统一启用 `engine-ui`、`engine-input/native` 与 `engine-audio/native`，`--no-default-features` 保留输入协议与无头 HUD 合成并剥离 GPUI 与原生设备挂接。`--quality-gate` 与 `BenchmarkOptions::check_queues` 契约见[评测手册](modules/engine-harness.md)。
