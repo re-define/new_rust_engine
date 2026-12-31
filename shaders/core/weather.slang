@@ -39,7 +39,7 @@ float cloudDepth(GpuCamera cam,float3 start,float3 dir,float limit,out float cen
     [unroll] for(int i=0;i<4;i++) {
         float t=range.x+(float(i)+0.5)*stepM;
         float2 uv=a.cloud_origin+(start.xz+dir.xz*t)/a.cloud_wind.z;
-        float4 column=gTextures[a.cloud_slot].SampleLevel(gSamplers[0],uv,0);
+        float4 column=gTextures[a.cloud_slot].SampleLevel(gSamplers[SAMPLER_ANISO_REPEAT],uv,0);
         float height=clamp(((h-layer.x)+t*dir.y)/layer.y*4-0.5,0,3);
         float4 weights=saturate(1-abs(float4(0,1,2,3)-height));
         sum+=dot(column,weights);
@@ -78,7 +78,7 @@ float2 skyCoords(float3 dir) {
 
 float3 sampleSkyViewDir(uint slot,float3 dir) {
     // Azimuth wraps, elevation is clamped to the last texel centre.
-    return gTextures[slot].SampleLevel(gSamplers[0],skyCoords(dir),0).rgb;
+    return gTextures[slot].SampleLevel(gSamplers[SAMPLER_ANISO_REPEAT],skyCoords(dir),0).rgb;
 }
 
 // Normalize the projected emitter area after widening a subpixel disk.

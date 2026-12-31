@@ -161,7 +161,7 @@ float4 vtReadTile<let MASK:bool>(GpuVtDescriptor out_desc, uint entry, uint req_
     if (ly2 > max_grad2) phys_ddy *= (max_grad * rsqrt(ly2));
 
     float4 value=gTextures[NonUniformResourceIndex(out_desc.physical_slot)].SampleGrad(
-        gSamplers[2], phys_uv, phys_ddx, phys_ddy
+        gSamplers[SAMPLER_ANISO_CLAMP], phys_uv, phys_ddx, phys_ddy
     );
     if (MASK) return vtFilterMip(out_desc,res_mip,uv_wrap,value);
     if ((out_desc.flags&VT_FLAG_NORMAL_MAP)!=0)
@@ -270,13 +270,13 @@ float4 vtSampleGradEx<let MASK:bool,let SINGLE_MIP:bool=false,let EMIT_FEEDBACK:
     uint lo=uint(lod);
     uint hi=min(lo+1u,out_desc.mip_levels-1u);
     if (MASK && out_desc.cutoff!=0 && (out_desc.flags&VT_FLAG_RESIDENT)!=0) {
-        float4 fine=gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[0],uv,float(lo));
+        float4 fine=gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[SAMPLER_ANISO_REPEAT],uv,float(lo));
         fine=vtFilterMip(out_desc,lo,uv,fine);
         if (frac(lod)==0) return fine;
-        float4 coarse=gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[0],uv,float(hi));
+        float4 coarse=gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[SAMPLER_ANISO_REPEAT],uv,float(hi));
         return lerp(fine,vtFilterMip(out_desc,hi,uv,coarse),frac(lod));
     }
-    float4 value=gTextures[NonUniformResourceIndex(slot)].SampleGrad(gSamplers[0],uv,ddx_uv,ddy_uv);
+    float4 value=gTextures[NonUniformResourceIndex(slot)].SampleGrad(gSamplers[SAMPLER_ANISO_REPEAT],uv,ddx_uv,ddy_uv);
     if ((out_desc.flags&VT_FLAG_NORMAL_MAP)!=0)
         value.a=lerp(float(vtResponse(out_desc,lo)),float(vtResponse(out_desc,hi)),frac(lod))/65535.0;
     return value;
@@ -353,7 +353,7 @@ float vtSampleAlphaBound(
     uint lo = uint(lod);
     uint hi = min(lo + 1u, d.mip_levels - 1u);
     if (d.cutoff != 0 && (d.flags & VT_FLAG_RESIDENT) != 0) {
-        float fine_a = vtFilterMip(d, lo, uv, gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[0], uv, float(lo))).a;
+        float fine_a = vtFilterMip(d, lo, uv, gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[SAMPLER_ANISO_REPEAT], uv, float(lo))).a;
         float f = frac(lod);
         if (f == 0.0) return fine_a;
         if (alpha_thresh >= 0.0) {
@@ -362,10 +362,10 @@ float vtSampleAlphaBound(
             float hi_a = lo_a + f;
             if (hi_a < alpha_thresh - 1e-6) return hi_a;
         }
-        float coarse_a = vtFilterMip(d, hi, uv, gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[0], uv, float(hi))).a;
+        float coarse_a = vtFilterMip(d, hi, uv, gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[SAMPLER_ANISO_REPEAT], uv, float(hi))).a;
         return lerp(fine_a, coarse_a, f);
     }
-    float4 value = gTextures[NonUniformResourceIndex(slot)].SampleGrad(gSamplers[0], uv, dx, dy);
+    float4 value = gTextures[NonUniformResourceIndex(slot)].SampleGrad(gSamplers[SAMPLER_ANISO_REPEAT], uv, dx, dy);
     if ((d.flags & VT_FLAG_NORMAL_MAP) != 0)
         value.a = lerp(float(vtResponse(d, lo)), float(vtResponse(d, hi)), frac(lod)) / 65535.0;
     return value.a;

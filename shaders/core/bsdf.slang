@@ -72,14 +72,14 @@ float ellipticalD(float3 n, float3 h, Lobes l, float alpha) {
 }
 
 float3 layerSpecular(Lobes l,float3 color,float metal,float nv,float rough,uint lut) {
-    float2 f=gTextures[lut].SampleLevel(gSamplers[3],float2(saturate(nv),rough),0).rg;
+    float2 f=gTextures[lut].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP],float2(saturate(nv),rough),0).rg;
     return baseF0(l,color,metal)*f.x+f.y;
 }
 
 float3 reflectedSky(Lobes l,float3 color,float metal,float nv,float rough,float3 dir,uint sky,uint lut) {
     float3 result = sampleSkyPrefilter(sky,dir,rough)*layerSpecular(l,color,metal,nv,rough,lut);
     if (l.coat>0) {
-        float2 f=gTextures[lut].SampleLevel(gSamplers[3],float2(saturate(nv),l.coatRough),0).rg;
+        float2 f=gTextures[lut].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP],float2(saturate(nv),l.coatRough),0).rg;
         float3 clear=sampleSkyPrefilter(sky,dir,l.coatRough)*(0.04*f.x+f.y);
         float t=coatTransmission(l,nv);
         result=result*t*t+l.coat*clear;

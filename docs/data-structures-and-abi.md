@@ -154,7 +154,7 @@ RVT 由两张 `RGBA8_UNORM` 表面图（sRGB 底色 + 遮罩；八面体法线 X
 
 ## 4. Rust 与 Slang 的共享布局
 
-`engine-gpu-abi` 维护所有共享布局常量。构建期 `compile_crate_shaders` 依据 `engine-shader-build/src/structs.rs` 的三张结构表，为 `engine`、`vfx`、`hud` 分别生成 `*_structs.slang` 与 `*_struct_checks.rs`，在 `engine-render-core/src/snapshot.rs`、`render-effects/src/niagara/state.rs` 与 `render-post/src/hud.rs` 中按 Vulkan Scalar Layout 静态断言共 31 个结构体。下表列出 25 个核心结构体：
+[GPU ABI](modules/engine-gpu-abi.md)统一定义布局常量、Set 0 绑定、采样器顺序和推送上限。[构建器](modules/engine-shader-build.md)从同一份声明生成资源、结构和 Rust 偏移断言，消费端按 Scalar Layout 检查。字段语义仍需逐个核对读写者。
 
 | # | Slang 结构体名 | Rust 对应路径 | 精确字节数 | 核心字段与位域摘要 |
 | :-: | :--- | :--- | :---: | :--- |

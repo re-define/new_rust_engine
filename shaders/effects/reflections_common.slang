@@ -101,7 +101,7 @@ bool loadReflSurface(GpuCamera cam, uint2 pixel, out ReflSurface s) {
     if (l.coat > 0.0) {
         float coatW = traceWeight(l.coatRough);
         if (coatW > 0.0) {
-            float2 f = gTextures[brdfSlot].SampleLevel(gSamplers[3], float2(nv, l.coatRough), 0).rg;
+            float2 f = gTextures[brdfSlot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], float2(nv, l.coatRough), 0).rg;
             s.coat = (0.04 * f.x + f.y) * l.coat * coatW;
         }
     }
@@ -267,7 +267,7 @@ float3 traceSsr(float4 origin, float4 step, float rough, float2 size, float jitt
 }
 
 float3 reflRadiance(float2 uv) {
-    return gTextures[pc.lighting].SampleLevel(gSamplers[3], uv, 0).rgb;
+    return gTextures[pc.lighting].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv, 0).rgb;
 }
 
 float3 reflScreenLight(float2 uv, float cone) {

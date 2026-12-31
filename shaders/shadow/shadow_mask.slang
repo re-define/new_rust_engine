@@ -56,7 +56,7 @@ float samplePcf12(uint smap_slot, float2 uv, float receiver_z, float2x2 rot, flo
     [unroll]
     for (int i = 0; i < 12; ++i) {
         float2 off = mul(rot, POISSON_12[i]) * radius;
-        float d = gTextures[smap_slot].SampleLevel(gSamplers[1], uv + off, 0).r;
+        float d = gTextures[smap_slot].SampleLevel(gSamplers[SAMPLER_NEAREST_CLAMP], uv + off, 0).r;
         vis += (receiver_z >= d) ? 1.0 : 0.0;
     }
     return vis / 12.0;
@@ -165,7 +165,7 @@ bool sampleVsmLevelSmrtWave(
         // VSM physical pool is exact power-of-two 2048 x 4096: UV lands dead-center on
         // {base_i, base_i+(1,0), base_i+(0,1), base_i+(1,1)} strictly inside `center_tile`.
         float2 gather_uv = (float2(center_tile + base_i) + 1.0) * float2(1.0 / 2048.0, 1.0 / 4096.0);
-        float4 g = gTextures[pc.vsm_pool_slot].GatherRed(gSamplers[1], gather_uv);
+        float4 g = gTextures[pc.vsm_pool_slot].GatherRed(gSamplers[SAMPLER_NEAREST_CLAMP], gather_uv);
         float g_min = min(min(g.x, g.y), min(g.z, g.w));
         float g_max = max(max(g.x, g.y), max(g.z, g.w));
 

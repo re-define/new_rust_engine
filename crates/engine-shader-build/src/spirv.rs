@@ -1,7 +1,8 @@
 //! Shared SPIR-V word-stream parser, `PerPrimitiveEXT` bytecode patcher, and
 //! push-constant block size reflector used by `engine-shader-build`.
 
-use std::collections::{HashMap, HashSet};
+use engine_gpu_abi::bindless::Binding;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 
@@ -13,7 +14,10 @@ const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
 const OP_TYPE_MATRIX: u16 = 24;
+const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLER: u16 = 26;
 const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_CONSTANT: u16 = 43;
@@ -26,9 +30,12 @@ const EXT_MESH_SHADER: &[u8] = b"SPV_EXT_mesh_shader";
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_MATRIX_STRIDE: u32 = 7;
 const DEC_LOCATION: u32 = 30;
+const DEC_BINDING: u32 = 33;
+const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
 const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
 const STORAGE_INPUT: u32 = 1;
+const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 const STORAGE_PUSH_CONSTANT: u32 = 9;
 
 fn parse_words(bytes: &[u8]) -> Result<Vec<u32>, String> {
@@ -211,6 +218,8 @@ enum SpvType<'a> {
     Vector(u32, usize),
     Matrix(u32, usize),
     Array(u32, u32),
+    RuntimeArray(u32),
+    Resource(Binding),
     Struct(&'a [u32]),
     Pointer { storage: u32, pointee: u32 },
 }
@@ -222,7 +231,9 @@ impl SpvType<'_> {
             Self::Vector(elem, _) | Self::Matrix(elem, _) | Self::Array(elem, _) => {
                 std::slice::from_ref(elem)
             }
-            Self::Scalar(_) | Self::Pointer { .. } => &[],
+            Self::Scalar(_) | Self::Pointer { .. } | Self::Resource(_) | Self::RuntimeArray(_) => {
+                &[]
+            }
         }
     }
 }
@@ -285,6 +296,9 @@ impl PushLayout<'_> {
                     }
                     stride.checked_mul(len).ok_or_else(overflow)?
                 }
+                SpvType::Resource(_) | SpvType::RuntimeArray(_) => {
+                    return Err(format!("invalid inline SPIR-V push type {id}"));
+                }
                 SpvType::Pointer { .. } => 8,
                 SpvType::Struct(members) => {
                     let mut end = 0;
@@ -310,13 +324,65 @@ impl PushLayout<'_> {
     }
 }
 
-/// Reflect the exact byte span of a shader's `StorageClass::PushConstant` block directly from
-/// compiled SPIR-V (`OpVariable` -> `OpTypePointer` -> `OpTypeStruct` + `OpMemberDecorate Offset`),
-/// enabling compile-time Rust↔Slang push-constant ABI verification and enforcing Vulkan's 128 B cap.
-pub(crate) fn reflect_push_constant_bytes(bytes: &[u8]) -> Result<usize, String> {
+// Decorations precede declarations. Check only descriptors used in the compiled
+// entry point. Slang trims unused heaps from each variant.
+#[derive(Default)]
+struct Descriptor {
+    set: Option<u32>,
+    binding: Option<u32>,
+    pointer: Option<u32>,
+    repeated: bool,
+}
+
+fn check_descriptors(
+    descriptors: BTreeMap<u32, Descriptor>,
+    types: &HashMap<u32, SpvType<'_>>,
+) -> Result<(), String> {
+    let mut used = HashSet::new();
+    for (id, desc) in descriptors {
+        if desc.set != Some(0) || desc.repeated {
+            return Err(format!(
+                "descriptor %{id} needs one set 0 and one binding, got set {:?} and binding {:?}",
+                desc.set, desc.binding
+            ));
+        }
+        let kind = desc
+            .pointer
+            .and_then(|ptr| types.get(&ptr))
+            .and_then(|pointer| match pointer {
+                SpvType::Pointer {
+                    storage: STORAGE_UNIFORM_CONSTANT,
+                    pointee,
+                } => types.get(pointee),
+                _ => None,
+            })
+            .and_then(|array| match array {
+                SpvType::RuntimeArray(element) => types.get(element),
+                _ => None,
+            });
+        let Some(SpvType::Resource(kind)) = kind else {
+            return Err(format!(
+                "descriptor %{id} must point to a runtime array of 2D images or samplers"
+            ));
+        };
+        let expected = *kind as u32;
+        if desc.binding != Some(expected) || !used.insert(expected) {
+            return Err(format!(
+                "descriptor %{id} ({kind:?}) needs unique binding {expected}, got {:?}",
+                desc.binding
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check the global descriptor ABI and resolve the byte span of push constants
+/// from the same instruction stream. Rust checks each span at its call site.
+pub(crate) fn reflect_shader_interface(bytes: &[u8]) -> Result<usize, String> {
     let words = parse_words(bytes)?;
     let mut layout = PushLayout::default();
     let mut push_ptr_types = Vec::<u32>::new();
+    let mut descriptors = BTreeMap::<u32, Descriptor>::new();
 
     for_each_instruction(&words, |op, args| match op {
         OP_TYPE_INT | OP_TYPE_FLOAT if args.len() >= 2 => {
@@ -333,6 +399,23 @@ pub(crate) fn reflect_push_constant_bytes(bytes: &[u8]) -> Result<usize, String>
             layout
                 .types
                 .insert(args[0], SpvType::Matrix(args[1], args[2] as usize));
+        }
+        OP_TYPE_IMAGE if matches!(args, [_, _, 1, _, 0, 0, 1 | 2, _, ..]) => {
+            // Dim 2D, non-arrayed, single sample. The Sampled operand selects read or write.
+            let kind = if args[6] == 1 {
+                Binding::Sampled
+            } else {
+                Binding::Storage
+            };
+            layout.types.insert(args[0], SpvType::Resource(kind));
+        }
+        OP_TYPE_SAMPLER if !args.is_empty() => {
+            layout
+                .types
+                .insert(args[0], SpvType::Resource(Binding::Samplers));
+        }
+        OP_TYPE_RUNTIME_ARRAY if args.len() >= 2 => {
+            layout.types.insert(args[0], SpvType::RuntimeArray(args[1]));
         }
         OP_TYPE_ARRAY if args.len() >= 3 => {
             layout
@@ -356,6 +439,19 @@ pub(crate) fn reflect_push_constant_bytes(bytes: &[u8]) -> Result<usize, String>
             let hi = args.get(3).map_or(0, |&w| u64::from(w) << 32);
             layout.constants.insert(args[1], lo | hi);
         }
+        OP_DECORATE if args.len() >= 3 && matches!(args[1], DEC_BINDING | DEC_DESCRIPTOR_SET) => {
+            let d = descriptors.entry(args[0]).or_default();
+            let field = if args[1] == DEC_BINDING {
+                &mut d.binding
+            } else {
+                &mut d.set
+            };
+            d.repeated |= field.replace(args[2]).is_some();
+        }
+        OP_VARIABLE if args.len() >= 3 && args[2] == STORAGE_UNIFORM_CONSTANT => {
+            let d = descriptors.entry(args[1]).or_default();
+            d.repeated |= d.pointer.replace(args[0]).is_some();
+        }
         OP_VARIABLE if args.len() >= 3 && args[2] == STORAGE_PUSH_CONSTANT => {
             push_ptr_types.push(args[0]);
         }
@@ -375,6 +471,7 @@ pub(crate) fn reflect_push_constant_bytes(bytes: &[u8]) -> Result<usize, String>
         _ => {}
     })?;
 
+    check_descriptors(descriptors, &layout.types)?;
     let mut max_push = 0;
     for ptr in push_ptr_types {
         if let Some(SpvType::Pointer {

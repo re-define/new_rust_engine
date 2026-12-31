@@ -106,8 +106,8 @@ LightResponse evalLtcAreaLight(
 
     float ndv = saturate(dot(N, V));
     float2 ltc_uv = clamp(float2(roughness, sqrt(max(1.0 - ndv, 0.0))), float2(0.01), float2(0.99));
-    float4 t1 = gTextures[pc.ltc&65535u].SampleLevel(gSamplers[3], ltc_uv, 0);
-    float2 t2 = gTextures[pc.ltc>>16].SampleLevel(gSamplers[3], ltc_uv, 0).rg;
+    float4 t1 = gTextures[pc.ltc&65535u].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], ltc_uv, 0);
+    float2 t2 = gTextures[pc.ltc>>16].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], ltc_uv, 0).rg;
 
     float3x3 minv_spec = float3x3(
         float3(t1.x, 0.0, t1.y),

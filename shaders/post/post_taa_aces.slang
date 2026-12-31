@@ -129,11 +129,11 @@ float3 sampleHistoryCatmullRom(uint slot, float2 uv, float2 texSize) {
     float2 tc3 = clamp((center + 2.0) / texSize, minUv, maxUv);
     float2 tc12 = clamp((center + w2 / max(w12, 1e-4)) / texSize, minUv, maxUv);
 
-    float3 s0 = gTextures[slot].SampleLevel(gSamplers[3], float2(tc12.x, tc0.y), 0).rgb;
-    float3 s1 = gTextures[slot].SampleLevel(gSamplers[3], float2(tc0.x, tc12.y), 0).rgb;
-    float3 s2 = gTextures[slot].SampleLevel(gSamplers[3], float2(tc12.x, tc12.y), 0).rgb;
-    float3 s3 = gTextures[slot].SampleLevel(gSamplers[3], float2(tc3.x, tc12.y), 0).rgb;
-    float3 s4 = gTextures[slot].SampleLevel(gSamplers[3], float2(tc12.x, tc3.y), 0).rgb;
+    float3 s0 = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], float2(tc12.x, tc0.y), 0).rgb;
+    float3 s1 = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], float2(tc0.x, tc12.y), 0).rgb;
+    float3 s2 = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], float2(tc12.x, tc12.y), 0).rgb;
+    float3 s3 = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], float2(tc3.x, tc12.y), 0).rgb;
+    float3 s4 = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], float2(tc12.x, tc3.y), 0).rgb;
 
     float cw0 = w12.x * w0.y;
     float cw1 = w0.x * w12.y;
@@ -188,7 +188,7 @@ void cs_taa(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid 
     if (pc.enable_taa == 2u) {
         if (tid.x >= pc.width || tid.y >= pc.height) return;
         float2 uv = (float2(tid.xy) + 0.5) / float2(pc.width, pc.height);
-        float3 rgb = gTextures[pc.hdr_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
+        float3 rgb = gTextures[pc.hdr_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv, 0).rgb;
         gStorageImages[pc.out_history_slot][tid.xy] = float4(rgb, 0.0);
         return;
     }
@@ -380,7 +380,7 @@ void cs_tonemap(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 g
     }
 
     // Post-TAA 6-Level Dual-Kawase HDR Bloom Pyramid + 64-Bin Log-Luminance Histogram Auto-Exposure!
-    float3 bloom = gTextures[pc.bloom_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
+    float3 bloom = gTextures[pc.bloom_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv, 0).rgb;
     float3 mapped = acesFilmic(finiteScene(sharpHdr + bloom * 0.065) * expScale);
     float3 srgb = linearToSrgb(mapped);
     gStorageImages[pc.out_ldr_slot][tid.xy] = float4(srgb, 1.0);

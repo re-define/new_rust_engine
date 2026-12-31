@@ -13,6 +13,7 @@ Rust 分配器、命令录制器和 Slang 生成器从这里取同一组容量�
 
 ### 常量导出与使用方
 
+- [bindless](../../crates/engine-gpu-abi/src/bindless.rs) 记录全局描述符种类、内置采样器的名字与顺序及推送上限。新增绑定须在构建器和 [Vulkan 后端](engine-rhi-vulkan.md)补齐类型映射。采样器的过滤和寻址策略归后端，着色器用 `SAMPLER_*` 名称引用。
 - `engine-assets` 通过 `dag_bvh` 重导出 `dag_limits`，每个网格簇最多 128 个顶点和 128 个三角形，BVH 分支数上限为 8。`engine-world` 使用 `GPU_MAX_MESHES` 控制合并资源数量。
 - `engine-render-api` 和 `engine-render-core` 将本包重导出为 `layout`。渲染特性通过这些接口访问常量。渲染内核的构建脚本也直接使用噪声尺寸生成 1024 × 1024 的 STBN 图集，其中有 8 × 8 张 128 × 128 的切片。
 - [write_engine_layout](../../crates/engine-shader-build/src/lib.rs) 按 `ALL_SLANG_TABLES` 顺序读取顶层 `TOP_LEVEL_SLANG` 和各领域 `SLANG` 表，拒绝重复符号，将常量写入 `OUT_DIR/engine_layout.slang`。`layout_word` 和 `shared_constants!` 在编译期检查数值能否用 32 位无符号数表示。[结构生成器](../../crates/engine-shader-build/src/structs.rs) 从这些表解析 `VSM_LEVELS`、`RVT_MAX_VOLUMES` 等命名数组长度，同步计算 Rust 字段偏移。

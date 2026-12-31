@@ -193,7 +193,7 @@ RvtSurfaceSample rvtSampleSurface<let EMIT_FEEDBACK:bool, let COLOR_ONLY:bool = 
     if (ly2 > max_grad2) phys_ddy *= (max_grad * rsqrt(ly2));
 
     float4 col_srgb = gTextures[vol.atlas_slots_flags.x].SampleGrad(
-        gSamplers[2], phys_uv, phys_ddx, phys_ddy
+        gSamplers[SAMPLER_ANISO_CLAMP], phys_uv, phys_ddx, phys_ddy
     );
     if (col_srgb.a < 0.25) return o;
     o.paletteMask = saturate((col_srgb.a * 255.0 - 128.0) * (1.0 / 127.0));
@@ -205,7 +205,7 @@ RvtSurfaceSample rvtSampleSurface<let EMIT_FEEDBACK:bool, let COLOR_ONLY:bool = 
         return o;
     }
     float4 nrm_rm = gTextures[vol.atlas_slots_flags.y].SampleGrad(
-        gSamplers[2], phys_uv, phys_ddx, phys_ddy
+        gSamplers[SAMPLER_ANISO_CLAMP], phys_uv, phys_ddx, phys_ddy
     );
     float4 surface = coatPaletteSurface(float4(dry, nrm_rm.z), o.coatCoverage, ws);
     o.albedo = surface.rgb;
@@ -277,7 +277,7 @@ RvtHeightSample rvtSampleHeight<let EMIT_FEEDBACK:bool>(
     }
 
     float4 h = gTextures[vol.atlas_slots_flags.z].SampleLevel(
-        gSamplers[3], phys_uv, 0
+        gSamplers[SAMPLER_LINEAR_CLAMP], phys_uv, 0
     );
     if (h.w < 0.25) return o;
     o.world_height = h.x;
@@ -302,7 +302,7 @@ float rvtSampleDisplacementDelta(GpuCamera cam, float2 world_xz) {
     float edge = smoothstep(0.002, 0.02, uv.x) * smoothstep(0.998, 0.98, uv.x)
                * smoothstep(0.002, 0.02, uv.y) * smoothstep(0.998, 0.98, uv.y);
     float4 h = gTextures[vol.atlas_slots_flags.z].SampleLevel(
-        gSamplers[3], phys_uv, 0
+        gSamplers[SAMPLER_LINEAR_CLAMP], phys_uv, 0
     );
     return (h.w > 0.25) ? (h.y * edge) : 0.0;
 }
@@ -322,7 +322,7 @@ float rvtSampleFoliageTrampleVol(GpuRvtVolume vol, float2 world_xz, out float2 o
     if ((entry & RVT_PAGE_FLAG_HAS_HEIGHT_DETAIL) == 0u) return 0.0;
 
     uint slot = vol.atlas_slots_flags.z;
-    float4 c = gTextures[slot].SampleLevel(gSamplers[3], phys_uv, 0);
+    float4 c = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], phys_uv, 0);
     if (c.w <= 0.25) return 0.0;
     float trample = saturate((1.0 - c.z) * 1.45);
     if (trample <= 0.01) return 0.0;
@@ -330,10 +330,10 @@ float rvtSampleFoliageTrampleVol(GpuRvtVolume vol, float2 world_xz, out float2 o
     float step_uv = 2.0 * inv_atlas;
     float2 tile_min, tile_max;
     rvtTileClampBounds(phys_uv, inv_atlas, tile_min, tile_max);
-    float aL = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv - float2(step_uv, 0.0), tile_min, tile_max), 0).z;
-    float aR = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv + float2(step_uv, 0.0), tile_min, tile_max), 0).z;
-    float aD = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv - float2(0.0, step_uv), tile_min, tile_max), 0).z;
-    float aU = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv + float2(0.0, step_uv), tile_min, tile_max), 0).z;
+    float aL = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], clamp(phys_uv - float2(step_uv, 0.0), tile_min, tile_max), 0).z;
+    float aR = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], clamp(phys_uv + float2(step_uv, 0.0), tile_min, tile_max), 0).z;
+    float aD = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], clamp(phys_uv - float2(0.0, step_uv), tile_min, tile_max), 0).z;
+    float aU = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], clamp(phys_uv + float2(0.0, step_uv), tile_min, tile_max), 0).z;
     float2 g = float2(aR - aL, aU - aD);
     float glen = length(g);
     out_push_xz = (glen > 1e-4) ? (g / glen) : float2(1.0, 0.0);
@@ -427,16 +427,16 @@ float rvtApplyHeightDetail(
     }
 
     uint slot = vol.atlas_slots_flags.z;
-    float4 c = gTextures[slot].SampleLevel(gSamplers[3], phys_uv, 0);
+    float4 c = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], phys_uv, 0);
     if (c.w < 0.25) return 1.0;
 
     float step_uv = 1.5 * inv_atlas;
     float2 tile_min, tile_max;
     rvtTileClampBounds(phys_uv, inv_atlas, tile_min, tile_max);
-    float4 tL = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv - float2(step_uv, 0.0), tile_min, tile_max), 0);
-    float4 tR = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv + float2(step_uv, 0.0), tile_min, tile_max), 0);
-    float4 tD = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv - float2(0.0, step_uv), tile_min, tile_max), 0);
-    float4 tU = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv + float2(0.0, step_uv), tile_min, tile_max), 0);
+    float4 tL = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], clamp(phys_uv - float2(step_uv, 0.0), tile_min, tile_max), 0);
+    float4 tR = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], clamp(phys_uv + float2(step_uv, 0.0), tile_min, tile_max), 0);
+    float4 tD = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], clamp(phys_uv - float2(0.0, step_uv), tile_min, tile_max), 0);
+    float4 tU = gTextures[slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], clamp(phys_uv + float2(0.0, step_uv), tile_min, tile_max), 0);
     float hL = (tL.w >= 0.25) ? tL.y : c.y;
     float hR = (tR.w >= 0.25) ? tR.y : c.y;
     float hD = (tD.w >= 0.25) ? tD.y : c.y;

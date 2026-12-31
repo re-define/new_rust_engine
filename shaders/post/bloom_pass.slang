@@ -71,14 +71,14 @@ void bloomDownsample<let PREFILTER : bool>(uint3 tid, uint3 gid, uint3 gtid, uin
         uint ly = i / 10u;
         uint lx = i - ly * 10u;
         float2 uv = (base_px + float2(float(lx) - 0.5, float(ly) - 0.5)) * inv_dst;
-        float3 s = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
+        float3 s = gTextures[pc.src_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv, 0).rgb;
         sBloomOuter[i] = PREFILTER ? softThreshold(s, thresh, knee, cap) : s;
     }
     for (uint i = lane; i < 81u; i += 64u) {
         uint ly = i / 9u;
         uint lx = i - ly * 9u;
         float2 uv = (base_px + float2(float(lx), float(ly))) * inv_dst;
-        float3 s = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
+        float3 s = gTextures[pc.src_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv, 0).rgb;
         sBloomInner[i] = PREFILTER ? softThreshold(s, thresh, knee, cap) : s;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -159,15 +159,15 @@ void cs_upsample(uint3 tid : SV_DispatchThreadID) {
     float2 r = inv_dst * 1.5;
 
     float3 s = float3(0.0);
-    s += gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-r.x, -r.y), 0).rgb * 1.0;
-    s += gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 0.0, -r.y), 0).rgb * 2.0;
-    s += gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( r.x, -r.y), 0).rgb * 1.0;
-    s += gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-r.x,  0.0), 0).rgb * 2.0;
-    s += gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv,                      0).rgb * 4.0;
-    s += gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( r.x,  0.0), 0).rgb * 2.0;
-    s += gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-r.x,  r.y), 0).rgb * 1.0;
-    s += gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 0.0,  r.y), 0).rgb * 2.0;
-    s += gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( r.x,  r.y), 0).rgb * 1.0;
+    s += gTextures[pc.src_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv + float2(-r.x, -r.y), 0).rgb * 1.0;
+    s += gTextures[pc.src_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv + float2( 0.0, -r.y), 0).rgb * 2.0;
+    s += gTextures[pc.src_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv + float2( r.x, -r.y), 0).rgb * 1.0;
+    s += gTextures[pc.src_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv + float2(-r.x,  0.0), 0).rgb * 2.0;
+    s += gTextures[pc.src_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv,                      0).rgb * 4.0;
+    s += gTextures[pc.src_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv + float2( r.x,  0.0), 0).rgb * 2.0;
+    s += gTextures[pc.src_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv + float2(-r.x,  r.y), 0).rgb * 1.0;
+    s += gTextures[pc.src_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv + float2( 0.0,  r.y), 0).rgb * 2.0;
+    s += gTextures[pc.src_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv + float2( r.x,  r.y), 0).rgb * 1.0;
     s *= (1.0 / 16.0);
 
     float3 base = gStorageImages[pc.dst_slot][tid.xy].rgb;

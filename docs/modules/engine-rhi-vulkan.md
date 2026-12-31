@@ -43,12 +43,10 @@
 
 #### 全局唯一 `BindlessHeap` + 64-bit BDA 管线布局
 
-全引擎 Graphics 与 Compute 管线共享同一 `VkPipelineLayout`：
-- **Push Constants**　`128 Bytes`（`stageFlags = ALL`）。
-- **Set 0（`PARTIALLY_BOUND | UPDATE_AFTER_BIND | UPDATE_UNUSED_WHILE_PENDING`）**
-  - `Binding 0`：`SAMPLED_IMAGE[4096]`，布局按采样用途选择，可用通用、着色器只读或深度只读布局。
-  - `Binding 1`：`STORAGE_IMAGE[1024]`（`GENERAL`）；
-  - `Binding 2`：`SAMPLER[64]`（预绑 4 个全局采样器：`0 = Linear+Repeat+8xAniso`、`1 = Nearest+Clamp`、`2 = Linear+Clamp+8xAniso` [SVT 带边框图集]、`3 = Linear+Clamp`）。
+图形与计算管线共享同一布局。[GPU ABI](engine-gpu-abi.md)决定 Set 0 各绑定及内置采样器顺序。后端按类型选择容量、过滤和寻址，池大小从布局生成。推送上限在编译时与 RHI 栈内容量核对。
+
+- 采样图像允许通用、着色器只读或深度只读布局。存储图像用 `GENERAL`。集合允许部分绑定、绑定后更新和更新处于挂起状态但未使用的描述符。
+- SVT 带边框图集使用 `SAMPLER_ANISO_CLAMP`，普通钳位线性取样使用 `SAMPLER_LINEAR_CLAMP`。创建中断时已写入的采样器随堆析构。
 - **共享模式与硬件 DCC 保护**　所有 `GpuBuffer` 启用 `SHADER_DEVICE_ADDRESS` 与跨唯一队列族 `CONCURRENT`。非深度图像启用 `CONCURRENT`，**Depth/Stencil 图像始终保持 `EXCLUSIVE`** 以保留硬件 Hi-Z / Delta Depth Compression。
 
 [瞬态堆](../../crates/engine-rhi-vulkan/src/resources/images.rs)使用独立的非零编号标识物理分配，图像和缓冲缓存都用它区分同偏移的不同堆。设备审计的编号只用于资源账本，关闭审计不影响缓存键。

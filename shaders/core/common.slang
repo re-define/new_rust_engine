@@ -21,16 +21,6 @@ uint lightGridOffset(float2 uv, float view_z) {
     return ((z * LG_DIM_Y + xy.y) * LG_DIM_X + xy.x) * LG_STRIDE;
 }
 
-// Shared bindless and device-address layouts used by the render passes.
-// Descriptor Set 0 (global long-lived BindlessHeap):
-//   binding 0: SampledImage2D[]
-//   binding 1: StorageImage2D[] (RWTexture2D)
-//   binding 2: SamplerState[]   (0=linear_repeat_aniso, 1=nearest_clamp, 2=linear_clamp_aniso_svt, 3=linear_clamp)
-
-[[vk::binding(0, 0)]] Texture2D<float4> gTextures[];
-[[vk::binding(1, 0)]] RWTexture2D<float4> gStorageImages[];
-[[vk::binding(2, 0)]] SamplerState gSamplers[];
-
 static const uint LIGHT_FLAG_MOVABLE = 4u;
 
 // The light grid, proposal, direct BRDF and volume must agree on support.

@@ -145,7 +145,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 #endif
     if(pc.work!=0)((uint*)pc.work)[index]=packRadiance(direct.diffuse);
 
-    float4 gtao_sample = gTextures[pc.shadowAO>>16].SampleLevel(gSamplers[3], uv, 0);
+    float4 gtao_sample = gTextures[pc.shadowAO>>16].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv, 0);
     float ao = saturate(gtao_sample.r);
     float bent_w = 0.65 * saturate(dot(N, gtao_sample.gba));
     float3 bent_raw = lerp(N, gtao_sample.gba, bent_w);

@@ -2,6 +2,10 @@
 //! (`engine-assets`, `engine-world`, `engine-hud`, `engine-render-api`, `engine-render-core`,
 //! `engine-shader-build`, and `render-*`) and the generated `engine_layout.slang` shader header.
 
+/// Set zero is shared by all render pipelines. Array order fixes sampler slots.
+/// Vulkan translates each kind to device settings. Slang gets matching names.
+pub mod bindless;
+
 /// Canonical cluster DAG limits shared by the offline baker, page budgets,
 /// mesh shaders, and software compute rasterizers.
 /// Local indices are `u8`; visibility stores 7 bits of triangle ID.

@@ -93,13 +93,13 @@ float2 transmittanceUv(float r_km, float mu) {
 
 float3 sampleTransmittance(uint trans_slot, float r_km, float mu) {
     float2 uv = transmittanceUv(clamp(r_km, ATMO_R_BOTTOM + 0.01, ATMO_R_TOP - 0.01), clamp(mu, -1.0, 1.0));
-    return gTextures[trans_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
+    return gTextures[trans_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv, 0).rgb;
 }
 
 float3 sampleMultiScatter(uint ms_slot, float r_km, float mu_sun) {
     float u = saturate(mu_sun * 0.5 + 0.5);
     float v = saturate((r_km - ATMO_R_BOTTOM) / (ATMO_R_TOP - ATMO_R_BOTTOM));
-    return gTextures[ms_slot].SampleLevel(gSamplers[3], float2(u, v), 0).rgb;
+    return gTextures[ms_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], float2(u, v), 0).rgb;
 }
 
 // =============================================================================

@@ -70,8 +70,8 @@ float4 sampleAerialLutTrilinear(uint aerial_slot, float2 uv, float dist_km) {
     float2 cuv = clamp(uv, float2(0.016), float2(0.984));
     float2 uv0 = float2((float(s0) + cuv.x) / 32.0, cuv.y);
     float2 uv1 = float2((float(s1) + cuv.x) / 32.0, cuv.y);
-    float4 a0 = gTextures[aerial_slot].SampleLevel(gSamplers[3], uv0, 0);
-    float4 a1 = gTextures[aerial_slot].SampleLevel(gSamplers[3], uv1, 0);
+    float4 a0 = gTextures[aerial_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv0, 0);
+    float4 a1 = gTextures[aerial_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], uv1, 0);
     return lerp(a0, a1, f);
 }
 

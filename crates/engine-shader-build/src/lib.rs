@@ -4,6 +4,7 @@
 //! the shared `engine_layout.slang` GPU constants header, keeping shader ownership
 //! decentralized and enabling fast crate-local incremental rebuilds.
 
+use engine_gpu_abi::bindless::{BINDINGS, Binding, PUSH_BYTES, SAMPLERS};
 use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::ffi::OsStr;
@@ -156,6 +157,24 @@ fn write_engine_layout(out_dir: &Path) {
     for &(name, value) in engine_gpu_abi::ALL_SLANG_TABLES.iter().copied().flatten() {
         assert!(names.insert(name), "duplicate Slang constant {name}");
         writeln!(header, "static const uint {name} = {value}u;").unwrap();
+    }
+    for (slot, (name, _)) in SAMPLERS.into_iter().enumerate() {
+        assert!(names.insert(name), "duplicate sampler constant {name}");
+        // Slang array indices use the signed literal type. Keep the existing SPIR-V constant pool.
+        writeln!(header, "static const int {name} = {slot};").unwrap();
+    }
+    for binding in BINDINGS {
+        let resource = match binding {
+            Binding::Sampled => "Texture2D<float4> gTextures",
+            Binding::Storage => "RWTexture2D<float4> gStorageImages",
+            Binding::Samplers => "SamplerState gSamplers",
+        };
+        writeln!(
+            header,
+            "[[vk::binding({}, 0)]] {resource}[];",
+            binding as u32
+        )
+        .unwrap();
     }
     fs::write(out_dir.join("engine_layout.slang"), header).expect("write shared GPU layout");
 }
@@ -376,7 +395,7 @@ pub fn compile_test_compute(
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    let actual = spirv::reflect_push_constant_bytes(&output.stdout)
+    let actual = spirv::reflect_shader_interface(&output.stdout)
         .map_err(|e| Error::other(format!("reflect {source}: {e}")))?;
     if actual != push_bytes {
         return Err(Error::other(format!(
@@ -408,15 +427,15 @@ fn compile_target(t: &ShaderTarget, compiler: &OsStr, shader_dir: &Path, out_dir
     } else {
         raw
     };
-    let push_bytes = spirv::reflect_push_constant_bytes(&bytes).unwrap_or_else(|e| {
+    let push_bytes = spirv::reflect_shader_interface(&bytes).unwrap_or_else(|e| {
         panic!(
-            "SPIR-V push-constant reflection failed for {} ({}): {e}",
+            "SPIR-V interface reflection failed for {} ({}): {e}",
             t.symbol, t.output
         )
     });
     assert!(
-        push_bytes <= 128,
-        "shader {} push constant block ({push_bytes} B) exceeds Vulkan 128 B limit",
+        push_bytes <= PUSH_BYTES as usize,
+        "shader {} push constant block ({push_bytes} B) exceeds pipeline limit {PUSH_BYTES} B",
         t.symbol
     );
     push_bytes

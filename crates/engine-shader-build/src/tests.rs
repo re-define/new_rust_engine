@@ -172,6 +172,56 @@ fn per_primitive_patch_is_idempotent_and_rejects_missing_inputs() {
 }
 
 #[test]
+fn reflect_checks_descriptor_sets_kinds_and_unbounded_arrays() {
+    let module = |set, binding, sampled, array| {
+        spv_module(&[
+            (71, &[5, 34, set]), // DescriptorSet
+            (71, &[5, 33, binding]),
+            (22, &[1, 32]),
+            (25, &[2, 1, 1, 2, 0, 0, sampled, 0]), // 2D float image
+            (29, &[3, 2]),                         // runtime array of images
+            (32, &[4, 0, array]),
+            (59, &[4, 5, 0]),
+        ])
+    };
+    for (binding, kind) in [(Binding::Sampled, 1), (Binding::Storage, 2)] {
+        let b = binding as u32;
+        let reflect =
+            |set, sampled, array| spirv::reflect_shader_interface(&module(set, b, sampled, array));
+        assert_eq!(reflect(0, kind, 3).unwrap(), 0);
+        for (error, expected) in [
+            (reflect(1, kind, 3), "set"),
+            (reflect(0, 3 - kind, 3), "binding"),
+            (reflect(0, kind, 2), "array"),
+        ] {
+            let message = error.unwrap_err();
+            assert!(
+                message.contains(expected) && message.contains("%5"),
+                "{message}"
+            );
+        }
+    }
+    let sampler = |decorations: &[(u16, &[u32])]| {
+        let mut raw = spv_module(decorations);
+        let block = spv_module(&[
+            (26, &[2]),
+            (29, &[3, 2]),
+            (32, &[4, 0, 3]),
+            (59, &[4, 5, 0]),
+        ]);
+        raw.extend_from_slice(&block[20..]);
+        spirv::reflect_shader_interface(&raw)
+    };
+    let set = (71, [5, 34, 0].as_slice());
+    let binding = (71, [5, 33, Binding::Samplers as u32].as_slice());
+    sampler(&[set, binding]).unwrap();
+    for decorations in [&[binding][..], &[set], &[set, binding, binding]] {
+        let error = sampler(decorations).unwrap_err();
+        assert!(error.contains("%5") && error.contains("binding"), "{error}");
+    }
+}
+
+#[test]
 fn reflect_push_constant_bytes_computes_exact_struct_span() {
     let raw = spv_module(&[
         (21, &[1, 64, 0]),
@@ -183,11 +233,11 @@ fn reflect_push_constant_bytes_computes_exact_struct_span() {
         (72, &[3, 1, 35, 8]),
         (72, &[3, 2, 35, 16]),
     ]);
-    assert_eq!(spirv::reflect_push_constant_bytes(&raw).unwrap(), 20);
+    assert_eq!(spirv::reflect_shader_interface(&raw).unwrap(), 20);
     // Missing the last Offset must not silently place that member at byte zero.
     let missing = &raw[..raw.len() - 5 * 4];
     assert!(
-        spirv::reflect_push_constant_bytes(missing)
+        spirv::reflect_shader_interface(missing)
             .unwrap_err()
             .contains("missing Offset")
     );
@@ -214,8 +264,8 @@ fn reflect_resolves_shared_structs_and_strides_but_rejects_by_value_cycles() {
             (59, &[9, 10, 9]),
         ])
     };
-    assert_eq!(spirv::reflect_push_constant_bytes(&module(4)).unwrap(), 112);
-    let error = spirv::reflect_push_constant_bytes(&module(8)).unwrap_err();
+    assert_eq!(spirv::reflect_shader_interface(&module(4)).unwrap(), 112);
+    let error = spirv::reflect_shader_interface(&module(8)).unwrap_err();
     assert!(error.contains("recursive SPIR-V type id 8"), "{error}");
 }
 
@@ -240,7 +290,7 @@ fn reflect_rejects_overflowing_array_spans() {
         (32, &[5, 9, 4]),
         (59, &[5, 6, 9]),
     ]);
-    let err = spirv::reflect_push_constant_bytes(&raw).unwrap_err();
+    let err = spirv::reflect_shader_interface(&raw).unwrap_err();
     assert!(err.contains("overflow") && err.contains("3"), "{err}");
 }
 
@@ -254,7 +304,7 @@ fn reflect_rejects_inconsistent_push_types() {
             (32, &[3, storage, block]),
             (59, &[3, 4, 9]), // PushConstant requires a PushConstant pointer to a struct.
         ]);
-        let err = spirv::reflect_push_constant_bytes(&raw).unwrap_err();
+        let err = spirv::reflect_shader_interface(&raw).unwrap_err();
         assert!(err.contains("pointer") && err.contains("3"), "{err}");
     }
 }

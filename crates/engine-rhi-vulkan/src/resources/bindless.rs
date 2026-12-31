@@ -4,6 +4,7 @@ use crate::convert::{
 use crate::device::VulkanDevice;
 use anyhow::{Context, Result, ensure};
 use ash::vk::{self, TaggedStructure as _};
+use engine_gpu_abi::bindless::{BINDINGS, Binding, PUSH_BYTES, SAMPLERS, Sampler};
 use engine_rhi::{
     DescriptorSetHandle, ImageLayout, ImageViewHandle, PipelineLayoutHandle, RhiImageBinding,
 };
@@ -43,10 +44,10 @@ impl SlotState {
 }
 
 impl DescriptorSlots {
-    fn new(binding: u32, capacity: u32) -> Self {
+    fn new(binding: Binding) -> Self {
         Self {
-            binding,
-            capacity,
+            binding: binding as u32,
+            capacity: descriptor(binding).1,
             state: Mutex::new(SlotState::default()),
         }
     }
@@ -129,51 +130,62 @@ fn create_sampler(
     Ok(unsafe { device.create_sampler(&info, None) }?)
 }
 
-fn create_builtin_samplers(device: &ash::Device, samplers: &mut [vk::Sampler; 4]) -> Result<()> {
+type BuiltinSamplers = [vk::Sampler; SAMPLERS.len()];
+
+fn create_builtin_samplers(device: &ash::Device, samplers: &mut BuiltinSamplers) -> Result<()> {
     use vk::{Filter, SamplerAddressMode as Address, SamplerMipmapMode as Mipmap};
-    // Order is the shader ABI. Slot 2 samples the bordered SVT tile atlas.
-    let settings = [
-        (
-            Filter::LINEAR,
-            Mipmap::LINEAR,
-            Address::REPEAT,
-            Some(8.0),
-            vk::LOD_CLAMP_NONE,
-        ),
-        (
-            Filter::NEAREST,
-            Mipmap::NEAREST,
-            Address::CLAMP_TO_EDGE,
-            None,
-            0.0,
-        ),
-        (
-            Filter::LINEAR,
-            Mipmap::LINEAR,
-            Address::CLAMP_TO_EDGE,
-            Some(8.0),
-            vk::LOD_CLAMP_NONE,
-        ),
-        (
-            Filter::LINEAR,
-            Mipmap::LINEAR,
-            Address::CLAMP_TO_EDGE,
-            None,
-            vk::LOD_CLAMP_NONE,
-        ),
-    ];
-    for (slot, (filter, mipmap, address, aniso, lod)) in settings.into_iter().enumerate() {
-        samplers[slot] = create_sampler(device, filter, mipmap, address, aniso, lod)
-            .with_context(|| format!("create bindless sampler {slot}"))?;
+    for (output, (name, kind)) in samplers.iter_mut().zip(SAMPLERS) {
+        let (filter, mipmap, address, aniso, lod) = match kind {
+            Sampler::AnisoRepeat => (
+                Filter::LINEAR,
+                Mipmap::LINEAR,
+                Address::REPEAT,
+                Some(8.0),
+                vk::LOD_CLAMP_NONE,
+            ),
+            Sampler::NearestClamp => (
+                Filter::NEAREST,
+                Mipmap::NEAREST,
+                Address::CLAMP_TO_EDGE,
+                None,
+                0.0,
+            ),
+            Sampler::AnisoClamp => (
+                Filter::LINEAR,
+                Mipmap::LINEAR,
+                Address::CLAMP_TO_EDGE,
+                Some(8.0),
+                vk::LOD_CLAMP_NONE,
+            ),
+            Sampler::LinearClamp => (
+                Filter::LINEAR,
+                Mipmap::LINEAR,
+                Address::CLAMP_TO_EDGE,
+                None,
+                vk::LOD_CLAMP_NONE,
+            ),
+        };
+        *output = create_sampler(device, filter, mipmap, address, aniso, lod)
+            .with_context(|| format!("create bindless sampler {name}"))?;
     }
     Ok(())
 }
 
+fn descriptor(binding: Binding) -> (vk::DescriptorType, u32) {
+    match binding {
+        Binding::Sampled => (
+            vk::DescriptorType::SAMPLED_IMAGE,
+            BindlessHeap::MAX_SAMPLED_IMAGES,
+        ),
+        Binding::Storage => (
+            vk::DescriptorType::STORAGE_IMAGE,
+            BindlessHeap::MAX_STORAGE_IMAGES,
+        ),
+        Binding::Samplers => (vk::DescriptorType::SAMPLER, BindlessHeap::MAX_SAMPLERS),
+    }
+}
+
 /// Global Bindless Descriptor Heap (single long-lived DescriptorSet bound once per pass).
-/// - Binding 0: `SAMPLED_IMAGE[4096]`
-/// - Binding 1: `STORAGE_IMAGE[1024]`
-/// - Binding 2: `SAMPLER[64]`
-///
 /// All buffers are addressed directly via 64-bit Buffer Device Address (BDA) in push constants.
 pub struct BindlessHeap {
     pub device: Arc<VulkanDevice>,
@@ -183,40 +195,35 @@ pub struct BindlessHeap {
     pub(crate) vk_pipeline_layout: vk::PipelineLayout,
     pub set: DescriptorSetHandle,
     pub pipeline_layout: PipelineLayoutHandle,
-    samplers: [vk::Sampler; 4],
+    samplers: BuiltinSamplers,
     sampled: DescriptorSlots,
     storage: DescriptorSlots,
 }
+
+const _: () = {
+    assert!(SAMPLERS.len() <= BindlessHeap::MAX_SAMPLERS as usize);
+    assert!(engine_rhi::PushConstants::MAX_BYTES == PUSH_BYTES as usize);
+};
 
 impl BindlessHeap {
     pub const MAX_SAMPLED_IMAGES: u32 = 4096;
     pub const MAX_STORAGE_IMAGES: u32 = 1024;
     pub const MAX_SAMPLERS: u32 = 64;
-    pub const PUSH_CONSTANT_BYTES: u32 = 128;
 
     pub fn new(device: Arc<VulkanDevice>) -> Result<Arc<Self>> {
-        let bindings = [
+        let bindings = BINDINGS.map(|binding| {
+            let (ty, count) = descriptor(binding);
             vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(Self::MAX_SAMPLED_IMAGES)
-                .stage_flags(vk::ShaderStageFlags::ALL),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(Self::MAX_STORAGE_IMAGES)
-                .stage_flags(vk::ShaderStageFlags::ALL),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .descriptor_count(Self::MAX_SAMPLERS)
-                .stage_flags(vk::ShaderStageFlags::ALL),
-        ];
+                .binding(binding as u32)
+                .descriptor_type(ty)
+                .descriptor_count(count)
+                .stage_flags(vk::ShaderStageFlags::ALL)
+        });
 
         let flags = vk::DescriptorBindingFlags::PARTIALLY_BOUND
             | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
             | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
-        let binding_flags = [flags; 3];
+        let binding_flags = [flags; BINDINGS.len()];
         let mut ext_flags =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
         let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
@@ -239,25 +246,15 @@ impl BindlessHeap {
             vk_pipeline_layout: vk::PipelineLayout::null(),
             set: DescriptorSetHandle::null(),
             pipeline_layout: PipelineLayoutHandle::null(),
-            samplers: [vk::Sampler::null(); 4],
-            sampled: DescriptorSlots::new(0, Self::MAX_SAMPLED_IMAGES),
-            storage: DescriptorSlots::new(1, Self::MAX_STORAGE_IMAGES),
+            samplers: [vk::Sampler::null(); SAMPLERS.len()],
+            sampled: DescriptorSlots::new(Binding::Sampled),
+            storage: DescriptorSlots::new(Binding::Storage),
         };
         let vk_device = &heap.device.device;
-        let pool_sizes = [
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: Self::MAX_SAMPLED_IMAGES,
-            },
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: Self::MAX_STORAGE_IMAGES,
-            },
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: Self::MAX_SAMPLERS,
-            },
-        ];
+        let pool_sizes = bindings.map(|binding| vk::DescriptorPoolSize {
+            ty: binding.descriptor_type,
+            descriptor_count: binding.descriptor_count,
+        });
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
             .max_sets(1)
@@ -276,7 +273,7 @@ impl BindlessHeap {
         let pc_range = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::ALL,
             offset: 0,
-            size: Self::PUSH_CONSTANT_BYTES,
+            size: PUSH_BYTES,
         }];
         let pl_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&layouts)
@@ -291,9 +288,9 @@ impl BindlessHeap {
             .map(|sampler| vk::DescriptorImageInfo::default().sampler(sampler));
         let sampler_write = [vk::WriteDescriptorSet::default()
             .dst_set(heap.vk_set)
-            .dst_binding(2)
+            .dst_binding(Binding::Samplers as u32)
             .dst_array_element(0)
-            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .descriptor_type(descriptor(Binding::Samplers).0)
             .image_info(&sampler_infos)];
         unsafe { vk_device.update_descriptor_sets(&sampler_write, &[]) };
 
@@ -370,18 +367,16 @@ impl BindlessHeap {
         for binding in bindings {
             if let Some(layout) = binding.sampled_layout {
                 self.write_image_descriptor(
-                    0,
+                    Binding::Sampled,
                     binding.sampled_slot,
-                    vk::DescriptorType::SAMPLED_IMAGE,
                     binding.view,
                     vk_image_layout(layout),
                 );
             }
             if binding.storage {
                 self.write_image_descriptor(
-                    1,
+                    Binding::Storage,
                     binding.storage_slot,
-                    vk::DescriptorType::STORAGE_IMAGE,
                     binding.view,
                     vk::ImageLayout::GENERAL,
                 );
@@ -423,23 +418,22 @@ impl BindlessHeap {
 
     fn write_image_descriptor(
         &self,
-        binding: u32,
+        binding: Binding,
         slot: u32,
-        ty: vk::DescriptorType,
         view: ImageViewHandle,
         layout: vk::ImageLayout,
     ) {
         self.device
             .validation
-            .binding(self.set, binding, slot, view);
+            .binding(self.set, binding as u32, slot, view);
         let img = [vk::DescriptorImageInfo::default()
             .image_view(vk_image_view(view))
             .image_layout(layout)];
         let write = [vk::WriteDescriptorSet::default()
             .dst_set(self.vk_set)
-            .dst_binding(binding)
+            .dst_binding(binding as u32)
             .dst_array_element(slot)
-            .descriptor_type(ty)
+            .descriptor_type(descriptor(binding).0)
             .image_info(&img)];
         unsafe { self.device.device.update_descriptor_sets(&write, &[]) };
     }

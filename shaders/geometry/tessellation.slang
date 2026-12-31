@@ -333,9 +333,9 @@ float sampleDisplacementTextureDesc(
         float2 phys_uv = displacementAtlasUv(
             svt_page_table_bda, d.vt_page_base, d.width, d.height, max_mip, inv_atlas, uv, uniform_lod
         );
-        return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[3], phys_uv, 0.0).r;
+        return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], phys_uv, 0.0).r;
     }
-    return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[0], uv, max(uniform_lod, 0.0)).r;
+    return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[SAMPLER_ANISO_REPEAT], uv, max(uniform_lod, 0.0)).r;
 }
 
 // =============================================================================
@@ -454,9 +454,9 @@ float sampleDisplacementFromState(TessDomainState s, float2 uv, float uniform_lo
             s.svt_page_table_bda, s.disp_page_base, s.disp_w, s.disp_h,
             s.disp_max_mip, s.disp_inv_atlas, uv, uniform_lod
         );
-        return gTextures[phys_slot].SampleLevel(gSamplers[3], phys_uv, 0.0).r;
+        return gTextures[phys_slot].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], phys_uv, 0.0).r;
     }
-    return gTextures[phys_slot].SampleLevel(gSamplers[0], uv, max(uniform_lod, 0.0)).r;
+    return gTextures[phys_slot].SampleLevel(gSamplers[SAMPLER_ANISO_REPEAT], uv, max(uniform_lod, 0.0)).r;
 }
 
 float4 evaluateTessDomainState(
@@ -523,7 +523,7 @@ float4 evaluateTessDomainState(
                 float edge = smoothstep(0.002, 0.02, ruv.x) * smoothstep(0.998, 0.98, ruv.x)
                            * smoothstep(0.002, 0.02, ruv.y) * smoothstep(0.998, 0.98, ruv.y);
                 float4 h = gTextures[WaveReadLaneFirst(s.rvt_height_slot)].SampleLevel(
-                    gSamplers[3], phys_uv, 0.0
+                    gSamplers[SAMPLER_LINEAR_CLAMP], phys_uv, 0.0
                 );
                 if (h.w > 0.25) {
                     dh += ((h.y * edge) * s.inv_inst_scale) * fade;
