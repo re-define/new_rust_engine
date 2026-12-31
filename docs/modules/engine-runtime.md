@@ -101,7 +101,7 @@ crates/engine-runtime/
 
 - [`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)：基于离线 Cargo 元数据与共享 [分层表](../../crates/engine-runtime/tests/module_boundaries/layers.rs) 校验六层依赖方向、特性转发与源码隔离（`cargo test -p engine-runtime --test module_boundaries`）。
 - [`documentation.rs`](../../crates/engine-runtime/tests/documentation.rs)：核对模块手册、分层清单、架构图、源码树、Markdown 标题锚点、命令中的包名与脚本路径、区分大小写的本地文件引用（`cargo test -p engine-runtime --test documentation`）。
-- [`repo_hygiene.rs`](../../crates/engine-runtime/tests/repo_hygiene.rs)：校验 `#[allow]` 禁令、环境变量白名单、着色器入口与传递依赖可达性、文件行数上限、GPU `#[ignore]` 隔离及门禁过滤名（`cargo test -p engine-runtime --test repo_hygiene`）。
+- [`repo_hygiene.rs`](../../crates/engine-runtime/tests/repo_hygiene.rs)：校验 `#[allow]` 禁令、环境变量白名单、着色器入口与传递依赖可达性、文件行数上限、GPU `#[ignore]` 隔离及[必跑用例](../../scripts/required-tests.json)的分组与源码归属（`cargo test -p engine-runtime --test repo_hygiene`）。
 
 ### 关联文档
 

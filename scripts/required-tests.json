@@ -1,0 +1,76 @@
+[
+  {
+    "label": "boundaries",
+    "tests": [
+      "feature_packages_do_not_import_their_consumers_or_peers",
+      "rdg_core_has_zero_vulkan_imports",
+      "render_features_and_reconstruction_have_zero_vulkan_leaks"
+    ]
+  },
+  {
+    "label": "documentation",
+    "tests": [
+      "manuals_and_layers_match_workspace",
+      "local_links_and_source_references_resolve",
+      "module_manuals_follow_maintenance_guide"
+    ]
+  },
+  {
+    "label": "hygiene",
+    "tests": [
+      "no_forbidden_allow_attributes",
+      "env_vars_restricted_to_toolchain_allowlist",
+      "shader_directory_layout_and_no_orphans",
+      "test_ignore_and_vulkan_device_isolation",
+      "rust_source_file_size_ceiling",
+      "gate_scripts_pinned_tests_exist"
+    ]
+  },
+  {
+    "label": "audio-example",
+    "tests": [
+      "build_cpu_and_cook_cells_run_without_vulkan"
+    ]
+  },
+  {
+    "label": "headless-tests",
+    "tests": [
+      "reference_tours_reject_overrides_in_either_order"
+    ]
+  },
+  {
+    "label": "native-input",
+    "tests": [
+      "owned_and_standalone_windows_release_hooks_and_route_keyboard_and_mouse"
+    ]
+  },
+  {
+    "label": "native-audio",
+    "tests": [
+      "decoded_samples_obey_transport_pause_volume_seek_and_retirement",
+      "stream_decodes_off_thread_and_stops_while_game_is_paused"
+    ]
+  },
+  {
+    "label": "optics",
+    "tests": [
+      "optical_shader_contracts"
+    ]
+  },
+  {
+    "label": "gpu",
+    "tests": [
+      "afterlight_daylight_vsm_shades_the_market_and_recovers",
+      "meadow_ground_follows_seasons_and_returns_to_summer",
+      "parent_culling_preserves_ordered_froxel_lists",
+      "startup_and_evaluation_failure_leave_a_complete_native_frame"
+    ]
+  },
+  {
+    "label": "dlss",
+    "tests": [
+      "ngx_evaluates_both_resolutions_and_resets_on_camera_cuts",
+      "swapchain_receives_the_full_resolved_image"
+    ]
+  }
+]

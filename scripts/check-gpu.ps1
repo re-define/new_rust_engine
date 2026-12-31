@@ -85,19 +85,11 @@ function Build-Studio {
 function Invoke-GpuChecks {
     $tests = @('test', '--release', '--locked', '-p')
     $serial = @('--', '--ignored', '--test-threads=1')
-    $optics = $tests + @('engine-render-core', 'optical_shader_contracts') + $serial
-    Invoke-CargoCheck 'optics' $optics @('optical_shader_contracts')
-    $required = @(
-        'afterlight_daylight_vsm_shades_the_market_and_recovers',
-        'meadow_ground_follows_seasons_and_returns_to_summer',
-        'parent_culling_preserves_ordered_froxel_lists',
-        'startup_and_evaluation_failure_leave_a_complete_native_frame'
-    )
-    Invoke-CargoCheck 'gpu' ($tests + 'engine-gpu-tests' + $serial) $required
+    Invoke-CargoCheck 'optics' ($tests + @('engine-render-core', $plan['optics'][0]) + $serial)
+    Invoke-CargoCheck 'gpu' ($tests + 'engine-gpu-tests' + $serial)
     if ($Dlss) {
         Invoke-CargoCheck 'dlss-clippy' @('clippy', '--locked', '-p', 'engine-gpu-tests', '--features', 'dlss', '--all-targets', '--', '-D', 'warnings')
-        $extra = @('ngx_evaluates_both_resolutions_and_resets_on_camera_cuts', 'swapchain_receives_the_full_resolved_image')
-        Invoke-CargoCheck 'dlss' ($tests + @('engine-gpu-tests', '--features', 'dlss') + $serial) ($required + $extra)
+        Invoke-CargoCheck 'dlss' ($tests + @('engine-gpu-tests', '--features', 'dlss') + $serial)
     }
     $studio = Build-Studio
 

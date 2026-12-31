@@ -293,68 +293,104 @@ fn test_ignore_and_vulkan_device_isolation() -> Result<()> {
     check_rust_sources(|s, errors| check_isolation(&s.facts, &s.rel, errors))
 }
 
-#[test]
-fn gate_scripts_pinned_tests_exist() -> Result<()> {
-    let root = &*WORKSPACE_ROOT;
-    let sources = rust_sources()?;
-    let pinned: &[(&str, &[&str])] = &[
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Gate {
+    label: String,
+    tests: Vec<String>,
+}
+
+fn check_gates(groups: &[Gate], sources: &[Source]) -> Result<()> {
+    // These independent floors protect the required suites even if a whole
+    // group vanishes from the manifest. They are not a census of the workspace.
+    let policy = [
         (
-            "scripts/check.ps1",
-            &[
-                "build_cpu_and_cook_cells_run_without_vulkan",
-                "test_ignore_and_vulkan_device_isolation",
-                "rust_source_file_size_ceiling",
-                "gate_scripts_pinned_tests_exist",
-                "module_manuals_follow_maintenance_guide",
-                "decoded_samples_obey_transport_pause_volume_seek_and_retirement",
-                "stream_decodes_off_thread_and_stops_while_game_is_paused",
-                "feature_packages_do_not_import_their_consumers_or_peers",
-                "rdg_core_has_zero_vulkan_imports",
-                "render_features_and_reconstruction_have_zero_vulkan_leaks",
-                "manuals_and_layers_match_workspace",
-                "local_links_and_source_references_resolve",
-                "no_forbidden_allow_attributes",
-                "env_vars_restricted_to_toolchain_allowlist",
-                "shader_directory_layout_and_no_orphans",
-                "reference_tours_reject_overrides_in_either_order",
-                "owned_and_standalone_windows_release_hooks_and_route_keyboard_and_mouse",
-            ],
+            "boundaries",
+            "crates/engine-runtime/tests/module_boundaries",
+            3,
         ),
         (
-            "scripts/check-gpu.ps1",
-            &[
-                "optical_shader_contracts",
-                "afterlight_daylight_vsm_shades_the_market_and_recovers",
-                "meadow_ground_follows_seasons_and_returns_to_summer",
-                "parent_culling_preserves_ordered_froxel_lists",
-                "startup_and_evaluation_failure_leave_a_complete_native_frame",
-                "ngx_evaluates_both_resolutions_and_resets_on_camera_cuts",
-                "swapchain_receives_the_full_resolved_image",
-            ],
+            "documentation",
+            "crates/engine-runtime/tests/documentation",
+            3,
         ),
+        ("hygiene", "crates/engine-runtime/tests/repo_hygiene", 6),
+        ("audio-example", "crates/engine-sim/src/", 1),
+        ("headless-tests", "apps/citadel-studio/src/", 1),
+        ("native-input", "crates/engine-input/src/", 1),
+        ("native-audio", "crates/engine-audio/src/", 2),
+        ("optics", "crates/engine-render-core/src/optics_tests.rs", 1),
+        ("gpu", "crates/engine-gpu-tests/tests/", 4),
+        ("dlss", "crates/engine-gpu-tests/tests/", 2),
     ];
-    let tests: BTreeSet<_> = sources
-        .iter()
-        .flat_map(|s| s.facts.tests.iter().map(|t| t.name.as_str()))
-        .collect();
-    let mut errors = Vec::new();
-    for &(script, names) in pinned {
-        let text = fs::read_to_string(root.join(script))?;
-        for &name in names {
-            if !text
-                .lines()
-                .any(|line| !line.trim_start().starts_with('#') && line.contains(name))
-            {
-                errors.push(format!("{script}: missing expected gate entry `{name}`"));
-            }
-            if !tests.contains(name) {
-                errors.push(format!(
-                    "{script}: pinned test `{name}` has no `#[test]` definition in workspace"
-                ));
-            }
+    let mut names = BTreeSet::new();
+    for (label, path, minimum) in policy {
+        let group = groups
+            .iter()
+            .find(|g| g.label == label)
+            .with_context(|| format!("missing test group {label}"))?;
+        ensure!(
+            group.tests.len() >= minimum,
+            "{label}: expected at least {minimum} cases"
+        );
+        for name in &group.tests {
+            ensure!(
+                names.insert(name),
+                "{label}: duplicate required test {name}"
+            );
+            let mut found = sources
+                .iter()
+                .filter(|s| s.rel.starts_with(path))
+                .flat_map(|s| &s.facts.tests)
+                .filter(|test| test.name == *name);
+            let test = found
+                .next()
+                .with_context(|| format!("{label}: missing #[test] {name} under {path}"))?;
+            ensure!(found.next().is_none(), "{label}: ambiguous test {name}");
+            let device = matches!(label, "gpu" | "dlss" | "optics");
+            ensure!(
+                test.ignore.is_some() == device,
+                "{label}: wrong ignore mode for {name}"
+            );
         }
     }
-    ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    ensure!(
+        groups.len() == policy.len(),
+        "unknown or repeated group in scripts/required-tests.json"
+    );
+    Ok(())
+}
+
+fn gates() -> Result<Vec<Gate>> {
+    Ok(serde_json::from_str(include_str!(
+        "../../../scripts/required-tests.json"
+    ))?)
+}
+
+#[test]
+fn gate_scripts_pinned_tests_exist() -> Result<()> {
+    check_gates(&gates()?, rust_sources()?)
+}
+
+#[test]
+fn gate_registry_rejects_omissions_wrong_owners_and_repeated_cases() -> Result<()> {
+    let groups = gates()?;
+    let sources = rust_sources()?;
+    let rejects = |edit: fn(&mut Vec<Gate>)| {
+        let mut broken = groups.clone();
+        edit(&mut broken);
+        assert!(check_gates(&broken, sources).is_err());
+    };
+    rejects(|g| g.retain(|item| item.label != "gpu"));
+    rejects(|g| g.push(g[0].clone()));
+    rejects(|g| g[0].tests.clear());
+    rejects(|g| g[0].tests[0] = "absent_test".into());
+    rejects(|g| g[0].tests[0] = g[1].tests[0].clone());
+    rejects(|g| {
+        let a = g.iter().position(|s| s.label == "optics").unwrap();
+        let b = g.iter().position(|s| s.label == "audio-example").unwrap();
+        (g[a].tests[0], g[b].tests[0]) = (g[b].tests[0].clone(), g[a].tests[0].clone());
+    });
     Ok(())
 }
 

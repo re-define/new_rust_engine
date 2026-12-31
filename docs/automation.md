@@ -27,7 +27,7 @@ git rev-parse --git-path hooks/pre-push
 
 ## 手动执行与检查套件
 
-在仓库根目录用 PowerShell 7 运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite <套件>`。脚本校验每步退出码与关键用例，避免过滤名失效时空跑成功。
+在仓库根目录用 PowerShell 7 运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite <套件>`。脚本校验每步退出码。关键用例改名时只改测试和[必跑清单](../scripts/required-tests.json)。[仓库检查](../crates/engine-runtime/tests/repo_hygiene.rs)独立校验分组、来源、唯一性与忽略标记。[执行检查](../scripts/test-gates.ps1)要求每组实际通过且逐项出现成功记录，拒绝整组漏跑、重复、零匹配和 GPU 套件过滤。DLSS 须同时通过基础 GPU 项和特性项。
 
 | 套件 | 执行内容 |
 | --- | --- |
