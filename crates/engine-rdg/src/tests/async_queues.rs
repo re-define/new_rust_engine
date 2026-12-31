@@ -462,6 +462,84 @@ fn work_dimensions_and_tlas_reads_are_independent() {
 }
 
 #[test]
+fn ranged_indirect_dispatch_tracks_three_words_without_unrelated_bytes() {
+    for (offset, size) in [(0, 4), (64, 4), (68, 4), (64, 12)] {
+        let mut graph = GpuSystemGraph::new();
+        graph.capture(GraphSnapshot::default());
+        let args = graph.track_buffer(BufferHandle::from_raw(1));
+        graph.fill_buffer_range("Unrelated", RdgQueue::Graphics, args, 128, 4, 0);
+        graph.fill_buffer_range("Prepare", RdgQueue::Graphics, args, 64, 12, 1);
+        graph.add_system_ranged(
+            "Dispatch",
+            RdgQueue::Graphics,
+            vec![],
+            vec![RdgBufferRange::range(
+                args,
+                RdgBufferUsage::ComputeStorageRead,
+                offset,
+                size,
+            )],
+            DispatchSize::Indirect {
+                args_buffer: args,
+                args_offset: 64,
+            }
+            .command(PipelineHandle::null(), &(), false),
+            true,
+        );
+        let (packet, report) = graph.compile(0, vec![]).unwrap();
+        let capture = report.graph.unwrap();
+        let edges: Vec<_> = capture
+            .gpu
+            .edges
+            .iter()
+            .map(|edge| (edge.from, edge.to))
+            .collect();
+        assert_eq!(edges, [(1, 2)], "shader range {offset} + {size}");
+        let Some(CompiledPassSubmit::ComputeDispatchIndirect { barriers, .. }) =
+            packet.batches[0].passes.last()
+        else {
+            panic!("indirect dispatch missing");
+        };
+        assert!(
+            barriers.buffer_barriers.iter().any(|barrier| {
+                barrier.offset == 64
+                    && barrier.size == 12
+                    && barrier.dst_stage.contains(StageFlags::DRAW_INDIRECT)
+                    && barrier
+                        .dst_access
+                        .contains(AccessFlags::INDIRECT_COMMAND_READ)
+                    && barrier.src_access.contains(AccessFlags::TRANSFER_WRITE)
+            }),
+            "incomplete argument visibility for shader range {offset} + {size}"
+        );
+    }
+}
+
+#[test]
+fn reject_wrapping_indirect_argument_range_before_submission() {
+    let mut graph = GpuSystemGraph::new();
+    let args = graph.track_buffer(BufferHandle::from_raw(1));
+    graph.add_image_system(
+        "WrappedArgs",
+        vec![],
+        DispatchSize::Indirect {
+            args_buffer: args,
+            args_offset: u64::MAX - 3,
+        }
+        .command(PipelineHandle::null(), &(), false),
+        true,
+    );
+    let err = graph
+        .compile(0, vec![])
+        .err()
+        .expect("wrapped argument address accepted");
+    assert!(
+        err.to_string()
+            .contains("WrappedArgs indirect argument range overflows")
+    );
+}
+
+#[test]
 fn reject_misaligned_dispatch_offset_before_submission() {
     for ray in [false, true] {
         let mut graph = GpuSystemGraph::new();

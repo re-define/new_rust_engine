@@ -35,11 +35,16 @@ fn validate_pass_command(
                 args_offset.is_multiple_of(4),
                 "{name} indirect offset is not word aligned"
             );
+            let args = RdgBufferRange::dispatch_args(args_buffer, args_offset);
+            ensure!(
+                args_offset.checked_add(args.size).is_some(),
+                "{name} indirect argument range overflows at byte {args_offset} on {args_buffer:?}"
+            );
             ensure!(
                 system
                     .buffer_slice(pass_buffers)
                     .iter()
-                    .any(|r| r.id == args_buffer
+                    .any(|r| r.covers(args)
                         && matches!(
                             r.usage,
                             RdgBufferUsage::IndirectArgsRead

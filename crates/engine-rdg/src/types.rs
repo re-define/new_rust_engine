@@ -422,6 +422,25 @@ pub struct RdgBufferRange {
 }
 
 impl RdgBufferRange {
+    /// The indirect dispatch operand contains the X, Y and Z group counts.
+    pub(crate) const fn dispatch_args(id: RdgBufferId, offset: DeviceSize) -> Self {
+        Self::range(
+            id,
+            RdgBufferUsage::IndirectArgsRead,
+            offset,
+            size_of::<[u32; 3]>() as DeviceSize,
+        )
+    }
+
+    pub(crate) fn covers(self, range: Self) -> bool {
+        self.id == range.id
+            && range
+                .offset
+                .checked_sub(self.offset)
+                .and_then(|start| start.checked_add(range.size))
+                .is_some_and(|end| end <= self.size)
+    }
+
     #[inline]
     pub const fn whole(id: RdgBufferId, usage: RdgBufferUsage) -> Self {
         Self {

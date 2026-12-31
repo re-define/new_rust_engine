@@ -24,6 +24,7 @@ RDG 把渲染系统声明的资源访问转成确定的执行批次、屏障和�
 
 - 编译器以外部输出为初始需求，按声明逆序扫描一次，保留 `pinned` 或写入活跃资源的 Pass。先清除纯覆盖写满足的需求，再登记该 Pass 的读和部分写。图像按层和 mip 分槽，缓冲剔除按整个缓冲追踪，局部覆盖不能截断其他字节的生产者。
 - `ImageStateTrack::access_slots` 直接使用登记时分配的子资源范围，剔除、依赖和屏障共享偏移。`ImageSlotHistory` 收集同槽的 `ComputeStorageOverlap` 写者。`RangedBufferHistory` 对整缓冲采用快速路径，局部访问按半开字节区间检查冲突，允许 `ComputeAtomicOverlap` 和 `GraphicsAtomicOverlap` 之间的可交换写并行。
+- `DispatchSize::Indirect` 从 `args_offset` 读取三个 32 位组数。编译前检查 4 字节对齐和 12 字节范围溢出。同一缓冲另有着色器访问时，只有完整覆盖参数的声明才能代替独立的间接读。局部相交的声明保留间接读取阶段，缺少完整覆盖时补入精确参数范围。缓冲实际容量由[设备资源审计](../../crates/engine-rhi-vulkan/src/validation/audit.rs)核对。
 - 光追构建命令 `GpuCommand::Acceleration` 与 `reads_tlas` 查询经独立 `AccessHistory` 建立执行依赖；绑定表、几何页和 GPU 变形数据由消费 Pass 声明读取。仅 CPU 写入且本帧 GPU 只读的 KHR 顶点、索引和表面数据由渲染核心通过 `ResourceAuditFrame` 逐帧登记一次；若改为 GPU 上传或计算写入，生产者和消费者均须在图中声明访问。
 - `RdgBufferUsage` 为加速结构构建区分四种访问（均在 `ACCELERATION_STRUCTURE_BUILD` 阶段同步）：`AccelerationInput`（几何与已有结构）、`AccelerationIndirectInput`（`INDIRECT_COMMAND_READ`，命令记录与计数）、`AccelerationOutput`（`ACCELERATION_STRUCTURE_WRITE`，结果/地址/尺寸）与 `AccelerationScratch`（加速结构读写，保证连续复用同一临时区时插入读写屏障）。剔除与抓图仅将纯写用途视为无读取依赖，详见 [屏障回归测试](../../crates/engine-rdg/src/tests/barriers.rs)。
 

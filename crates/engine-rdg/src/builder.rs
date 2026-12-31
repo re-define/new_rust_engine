@@ -381,25 +381,13 @@ impl GpuSystemGraph {
                     .push(RdgBufferRange::whole(dst_buffer, TransferDst));
             }
             GpuCommand::Dispatch {
-                size: DispatchSize::Indirect { args_buffer, .. },
+                size:
+                    DispatchSize::Indirect {
+                        args_buffer,
+                        args_offset,
+                    },
                 ..
-            } => {
-                if let Some(entry) = self.pass_buffers[buf_start as usize..]
-                    .iter_mut()
-                    .find(|r| r.id == args_buffer)
-                {
-                    entry.usage = match entry.usage {
-                        ComputeStorageRead | AllShaderStorageRead => IndirectAndComputeRead,
-                        ComputeStorageWrite | ComputeStorageReadWrite | ComputeAtomicOverlap => {
-                            IndirectAndComputeReadWrite
-                        }
-                        other => other,
-                    };
-                } else {
-                    self.pass_buffers
-                        .push(RdgBufferRange::whole(args_buffer, IndirectArgsRead));
-                }
-            }
+            } => self.declare_dispatch_args(buf_start as usize, args_buffer, args_offset),
             _ => {}
         }
         let img_end = self.pass_images.len() as u32;
@@ -412,6 +400,42 @@ impl GpuSystemGraph {
             kind,
             queue,
             pinned,
+        });
+    }
+
+    fn declare_dispatch_args(&mut self, start: usize, buffer: RdgBufferId, offset: DeviceSize) {
+        use RdgBufferUsage::*;
+        let args = RdgBufferRange::dispatch_args(buffer, offset);
+        let mut declared = false;
+        for entry in self.pass_buffers[start..]
+            .iter_mut()
+            .filter(|r| r.id == buffer)
+        {
+            declared = true;
+            if !entry.overlaps(args) {
+                continue;
+            }
+            // Keep the indirect scope on overlapping shader accesses as well, including
+            // a partial declaration that would otherwise consume a prior writer's state.
+            entry.usage = match entry.usage {
+                ComputeStorageRead | AllShaderStorageRead => IndirectAndComputeRead,
+                ComputeStorageWrite | ComputeStorageReadWrite | ComputeAtomicOverlap => {
+                    IndirectAndComputeReadWrite
+                }
+                IndirectArgsRead | IndirectAndComputeRead | IndirectAndComputeReadWrite => {
+                    entry.usage
+                }
+                _ => return, // Pre-cull command validation reports the conflicting usage.
+            };
+            if entry.covers(args) {
+                return;
+            }
+        }
+        self.pass_buffers.push(if declared {
+            args
+        } else {
+            // Preserve the whole-buffer fast path when no shader range was declared.
+            RdgBufferRange::whole(buffer, IndirectArgsRead)
         });
     }
 }
