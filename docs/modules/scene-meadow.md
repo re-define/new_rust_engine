@@ -45,7 +45,7 @@ $$\mathbf{n}_i = \operatorname{normalize}\!\left(\frac{\mathbf{p}_i - \mathbf{c}
 - **GPU 草丛风浪**　草丛经 `engine_sim::authoring::skin_foliage_mesh` 绑定 12 骨植物骨架，`FastGeoInstance` 携带 `EntityTags::WIND_ANIMATED`，由共享 32 变体风场调色板在 GPU 蒙皮摆动（零 WPO、精确运动矢量）。
 - **GPU RVT 踩踏倒伏**　夏秋两季角色每移动 $0.32\text{ m}$ 写入 `GpuRvtStamp::grass_trample`（复用 `HeightSculpt`，`disp_delta = 0`，仅降低 `HeightDisp.z` cavity AO，强度 $0.62$、半径 $0.95\text{ m}$）。草材质启用 `RVT_SAMPLE_HEIGHT | VERTEX_PALETTE` 且非 `RVT_WRITER`，顶点阶段 `rvtSampleFoliageTrample` 读取踩踏量 $\tau = \operatorname{saturate}(1.45(1 - \text{ao}))$ 与 AO 四邻差分梯度方向 $\hat{\mathbf{g}}$，按叶片高度 $v = \text{uv}.y$ 令 $b = \tau v$：
   $$y' = y\,(1 - 0.72\,b), \qquad \mathbf{p}' = \mathbf{p} + 0.28\,b\,\mathbf{M}^{-1}(\hat g_x, 0, \hat g_z)$$
-  `shaders/geometry/cluster_mesh.slang`、`shaders/geometry/cluster_soft_rast.slang`、`shaders/geometry/geometry_vis.slang` 与 `shaders/material/material_resolve.slang` 共用同一公式（`applyClusterRvtFoliageTrample` / `rvtSampleFoliageTrample`，前后帧同偏移），全场景所有道具、角色与 641 株草丛统一运行在 Cluster DAG 下保持可见性与材质重建一致。夏秋踩踏与冬季雪印切换时清空动态图章。
+  [RVT 位移](../../shaders/core/rvt.slang)的 `applyClusterRvtFoliageTrampleCtx` 与 `applyClusterRvtFoliageTrampleUnchecked` 分别复用预计算上下文或直接采样。修改踩踏时要对照软硬光栅、材质重建和运动矢量，确保前后帧使用相同位移约定。切换踩踏和雪印时清空动态图章。
 - **冬季草地切换**　$w_{\text{win}} > 0.65$ 时 `MEADOW_GRASS_LAYER` 切至 `DataLayerState::Loaded`，从世界摘下该页并保留图层内容。回到 `Activated` 时重新挂载同一页。
 
 #### 季节系统更新契约
@@ -87,9 +87,4 @@ CPU 回归检查潜水钟底层接缝两端的顶点与绕序、逐像素比较�
 
 同一路径跨季节往返检查边界、色彩和雪印位置。用 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu` 验证远景切换和资产预览窗口，保留路线及季节时间。
 
-### 关联文档
-
-- 纯 CPU 场景构建契约：[engine-sim.md](engine-sim.md)
-- 零 Vulkan 渲染配置与 RVT API：[engine-render-api.md](engine-render-api.md)
-- GPU 曲面细分与 RVT 烘焙管线：[render-geometry.md](render-geometry.md)、[render-material.md](render-material.md)
-- 风格化天穹与高饱和半影后处理：[render-effects.md](render-effects.md)、[render-post.md](render-post.md)
+参阅 [engine-sim](engine-sim.md) · [engine-render-api](engine-render-api.md) · [render-geometry](render-geometry.md) · [render-material](render-material.md) · [render-effects](render-effects.md) · [render-post](render-post.md)。

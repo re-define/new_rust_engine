@@ -52,7 +52,7 @@ $$\|\mathbf{r}\|\cdot d_s \tan\theta_\odot \le 1.35\cdot \max\!\Big((z_{\text{oc
 
 ```text
 crates/render-shadow/
-├── build.rs         # 24 个 Slang 目标（3 变体 ray_shadow 与 21 个 VSM 剔除/分配/光栅/SMRT 目标）
+├── build.rs         # 射线阴影、剔除与光栅入口和变体
 └── src/
     ├── lib.rs       # RayShadow 与 VSM 各阶段 RenderSystem 实现及 ShadowMask 解析
     ├── vsm_state.rs # 按视口持有 VsmShadowState，按帧发布 VsmContext 与 RDG 句柄
@@ -62,7 +62,7 @@ crates/render-shadow/
     └── schedule.rs  # add_shadow_systems 双后端条件图编排
 ```
 
-- **Push Constants**　共享片元前缀 `VsmRaster` (24 B) 以及 12 个派发和绘制结构使用编译期 ABI 校验，分别为 `VsmTilePush` (24 B)、`VsmMarkPush` (40 B)、`RayShadowPush` (48 B)、`VsmInvalidPush` (48 B)、`ShadowDepthPush` (64 B)、`VsmAllocPush` (64 B)、`ShadowMaskPush` (64 B)、`ClusterShadowPush` (72 B)、`BrickShadowPush` (80 B)、`IndexedShadowPush` (88 B)、`ShadowWalkPush` (104 B)、`ShadowCullPush` (128 B)。
+[推送布局](../../crates/render-shadow/src/lib.rs)由编译期 ABI 断言约束。修改共享光栅前缀或间接任务计数时，要对照 [VSM 剔除](../../crates/render-shadow/src/culling.rs)和[绘制](../../crates/render-shadow/src/raster.rs)，尤其注意同宽字段、命令偏移与重试容量。
 
 ## 验证与排障
 
@@ -72,7 +72,4 @@ crates/render-shadow/
 
 固定接收面、遮挡物与单灯，分别比较开关投影和两种后端。暗部不明显时先查直射贡献与可见性，再区分反射、环境光和曝光。长路线重点看 `shadow_retried`、`shadow_jobs_dropped` 和 `vsm_cache_hits`。重试后有丢弃时应先定位哪一组容量不足。
 
-### 关联文档
-
-- 太阳阴影时间降噪器（`TemporalShadow`）见 [render-denoise.md](render-denoise.md)
-- 多光源随机阴影（MegaLights）见 [render-lighting.md](render-lighting.md)
+参阅 [render-denoise](render-denoise.md) · [render-lighting](render-lighting.md)。

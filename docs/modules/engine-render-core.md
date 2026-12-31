@@ -17,23 +17,21 @@
 
 [原生视口重建](../../crates/engine-render-core/src/viewport.rs)在会话副本上协商尺寸，将[持久目标、重构辅助图和初始瞬态图](../../crates/engine-render-core/src/gpu_scene/targets.rs)的视图放在同一批次登记。只有成功后才发布新尺寸、重置历史并退役旧目标及尺寸相关特性。失败或返回旧尺寸时原视口仍可用，外部重建会话沿用协商的固定尺寸。
 
-### 协作模块与运行条件
+### 系统装配与资源归属
 
-`engine-render-core` 是渲染线程的主干运行时与所有 `render-*` 特性包的去中心化宿主：
+[宿主](../../crates/engine-runtime/src/render_systems.rs)选择阶段，[系统图](../../crates/engine-render-core/src/systems/mod.rs)在逻辑依赖上编译计划。特性在 `request_resources` 阶段提交需求。确认设备、视口和加速结构后执行启用检查并录入 RDG。跨阶段产物和黑板写权限见[接口契约](../contracts-and-interfaces.md)。
 
-1. **去中心化特性编排框架**　`RenderSystemGraph` 基于强类型 `prod::*` 令牌对高层 `RenderSystem` 拓扑排序；`RenderBlackboard` 以强类型 `BlackboardSlot` 托管特性私有图像与跨特性信号（`CameraLightGrid` / `DiffuseExitance` / `SkySpecular` / `FilteredShadow` / `DiffuseSignal` / `SpecularSignal` / `LightingCacheFrame` / `DirectionalCache` / `ScreenProbeSeeds` 等），并在执行期审计写声明与 `SystemSpec::writes` 一致；设备资源创建与即时提交经 `RenderDeviceShared::rhi: Arc<dyn RhiDevice>` 路由；跨特性资源协商采用栈内联 16 槽 `DemandSet`，配合跨帧复用竞技场 `rdg_scratch`、LPT 并行管线编译、按 `TypeId` 隔离的 `FeatureStorage` 及编译后并行 Secondary Compute 录制。三阶段 `RenderSystem` 协议与插件扩展见 [跨模块契约](../contracts-and-interfaces.md)。
-2. **列式快照消费与共享静态页缓存**　只读消费 `engine-render-api::RenderSnapshot` 与 `engine-assets::StaticFrame`（含 HLOD 页、`FastGeoPage` 与 `0.15 s` 可逆过渡表 `StaticOverlap`），在 `GpuWorldScene::shared_page_cache` 中按 `Arc::as_ptr` + `Weak::strong_count` + `(mesh_edits, surface_edits, assembly_edits, scene_origin)` 缓存共享静态页的预解析行、批组与唯一资源集合，稳态直接拷贝至跨帧复用 `sync_entities`/`sync_rows`/`sync_motion` 暂存表。
-3. **1024 m 量化 LWC 与四层生命周期 `GpuSceneCache`**　按生命周期拆分为 `shared: RenderDeviceShared`（设备、Bindless、管线注册表、设备共享 `features`、延迟删除、细分表、光学 LUT、`.ndag` 目录）、`world: GpuWorldScene`（`RayScene`、SVT、RVT、`.ndag` 流式、网格/装配/实例/材质持久表、`SpatialHashSceneIndex`）、`slots: InFlightSlotPool`（`MAX_FRAMES_IN_FLIGHT` 帧缓冲环与 `N-2` 反馈回读）与 `viewport: RenderViewport`（目标、历史、重建会话与视口隔离 `features`）。`131,072` 容量的持久实例表中，动态实体从 `0` 向上按 `100 B` `GpuInstancePatch` 脏槽修补，静态/FastGeo 页从 `131,072` 向下常驻分配。
-4. **混合硬件光线追踪与统一 `.ndag` MegaGeometry（`RayScene`）**
-   - **Per-Page NV CLAS 与蒙皮模板紧缩池（`src/geometry_streaming/clas_pool/`）**　在支持 `VK_NV_cluster_acceleration_structure` 的设备上与 `GeometryStreamingSystem` 锁步，通过 4 阶段纯 `AsyncCompute` 流水线（`cs_clas_prepare` 钳制 `DAG_MAX_VERTICES/TRIANGLES` 且模板置 `info.id = 0u` $\to$ `BUILD_TRIANGLE_CLUSTER (IMPLICIT, count_address)` $\to$ `cs_clas_plan_move` 基于 `WavePrefixSum` 压紧非溢出搬移项并经 `ComputeStorageReadWrite` 回写压紧计数、溢出置 `0ull` 避免 `noMoveOverlap` 冲突 $\to$ `MOVE_OBJECTS`）直接以 `24 B` `VertexData` 步长从驻留 `.ndag` 页构建硬件三角簇（`clusterID = packed_page_cluster`），存入 best-fit 复用的 `8 MiB -> 32 MiB` `ClasArenaSlab`（2 帧延迟游标回读与 `N-2` 退役）；对 `PAGE_FLAG_HAS_SKIN` 页同步预编译紧缩 `TriangleClusterTemplate`，页驱逐时由 `cs_clas_clear_pages` 清零。
-   - **3 档 CLOD Cluster-BLAS 池（`src/ray_scene/dag_blas/`）**　所有 `.ndag` 静态网格（含小道具、体素树与 `PROXY_HLOD | DAG_ELIGIBLE` 远景 HLOD 代理）在 `PersistentRayPool` 写入间接句柄 `DAG_BLAS_TAG_BIT | runtime_asset_id` 与 `row.batch = 0`，命中端经 `fetchRayTriangle` 三模协议直读 `fetchPagedCluster` 并回写 `markGeomPageUsed` 驱动流式反馈。多 LOD 资产按物空间误差构建 3 档 Cluster-BLAS（`< 35 m`: `0.0`；`35..100 m`: `max(0.012·R, 0.02)`；`>= 100 m`: `max(0.045·R, 0.08)`），单页小网格单次构建并镜像至 3 槽；页修订变化时批处理 `cs_blas_select` $\to$ `BUILD_CLUSTERS_BOTTOM_LEVEL (IMPLICIT)` $\to$ `cs_blas_plan_move` $\to$ `MOVE_OBJECTS` 发布至 `asset_blas_table[aid * 3 + tier]`；`cs_compact_tlas` 基于 `16 m` 量化相机锚点选档（格内 Refit 稳定，跨格触发完整 `BUILD`）。
-   - **统一蒙皮与风场 MegaGeometry 池（`src/ray_scene/deformed_mega/`、`shaders/raytracing/ray_mega_deform.slang`）**　所有蒙皮角色（含 `UAFMass` 共享骨骼切片的人群 NPC，每角色占 `1` 个 TLAS 实例：`< 45 m` 最细驻留割集、`45..140 m` `RootPage` 粗切面、`>= 140 m` 静态 Cluster-BLAS）与近场 `< 22 m` 风场植被按 `(aid, skin_offset, skin_count, clod_tier)` 去重，经 5 阶段 GPU 流水线（`cs_deform_select` 有界 CAS 预留 $\to$ `cs_deform_skin` `DispatchIndirect` 直读 `.ndag` 页并输出 `32 B` `DeformedVertex` $\to$ `INSTANTIATE_TRIANGLE_CLUSTER` $\to$ `BUILD_CLUSTERS_BOTTOM_LEVEL` $\to$ `cs_deform_publish` 发布 `32 B` `DeformedPoseHeader`）更新，实例以 `DEFORM_BLAS_TAG_BIT | pose_slot` 经 Mode 3 直读 `.ndag` 索引与 UV 并回写 `markGeomPageUsed`。
-   - **体素树粗三角保底切面（Voxel-to-Triangle BFS Pin）**　对 `has_voxel_bricks` 资产沿 `MESHLET_FLAG_VOXEL_BRICKS` 簇的 `m.flags >> 16` 做 BFS，定位紧贴体素层下方的最小水密三角流式页集合与 `min_voxel_error` 并置入 `pinned_ray_pages`（豁免 LRU 驱逐、Frame 0 限流预载且 staging ring 保留 `8 MiB` 余量），避免体素树出现 `blas_bda == 0` 阴影/反射缺失。
-   - **空间分区 PTLAS 与双级回退（`src/ray_scene/persistent/`）**　`PersistentRayPool` 为动态实例预留前 `65,536` 槽（`RAY_DYN_RESERVED`，按距相机优先发射并暴露 `ray_dyn_instances` 遥测），静态/HLOD 与 FastGeo 共用后续 `131,072` 槽，三条后端路径共享同一 24 位实例 ID（总计 `196,608` 槽：`12 MiB` `RayInstance` + `3 MiB` `Binding` 与运动尾区）。`sync_static_pages` 先统计具备 BLAS 的活动页需求，超限在替换常驻页、恢复风场和分配槽位前即报错；通过检查后先释放退出页，再复用碎片区间与尾部空间。静态槽按帧代次记录最后一次补丁或清空的列表下标，相反操作互相抵消并修正换入下标，同帧驱逐、复用和风动切换也只向 GPU 发射一次最终操作。动态槽顺序追加，缩短时仅清空尾段，无需静态去重表。静态坐标、分区计数和增量写入列表共用一次遍历。支持 PTLAS 的设备使用单份常驻 `PtlasTopLevel` 原地更新（`src_as = dst_as`），全局动态与静态容量按 2 的幂增长；`cs_ptlas_emit` 将静态实例按 `128 m` 格网哈希 `((uint(cz) & partition_mask) << partition_shift) | (uint(cx) & partition_mask)`（`64` / `256` 分区）写入空间分区，动态与蒙皮归入 `PTLAS_PARTITION_GLOBAL` (`0xFFFF_FFFF`)，增量帧仅发射 `dyn_count.max(prev_dyn)` 与脏静态槽位。双级回退由 `RenderOptions::ray_backend` 控制：`--ray-backend khr-tlas`（NV CLAS + 额外 `12 MiB` 压紧缓冲驱动 KHR TLAS `ALLOW_UPDATE` Refit）与 `--ray-backend khr`（全量厂商无关 KHR BLAS + TLAS，经 `ensure_static_or_ndag` 从 `.ndag` `RootPage` 解包三角形，支持 `ReleaseAfterGpuUpload`、装配体展开与 CPU 蒙皮 Refit）。
-5. **虚拟几何（`.ndag` v13）与双虚拟纹理（SVT + RVT）**　驱动超前 `20%` 屏幕误差预取、同批次原子 `FixupChunk` 水密页安装、SVT 8 步跨 Mip 时间淡入与 RVT 3 层地形图集 8 帧脏页原地旋转。
-6. **无裂缝细分查表与光学 LUT**　生成 `560 + 120` 套边界对称细分表、`128×128×64` 模拟退火时空蓝噪声（STBN）、Karis Split-Sum BRDF 与 Heitz LTC 表。
+| 有效期 | 归属 | 典型失效条件 |
+| --- | --- | --- |
+| 设备 | `shared` | 管线、共享表与 LUT 随设备退役 |
+| 世界 | `world` | 静态页、动态实例、光追场景随世界替换或资产换代失效 |
+| 提交 | `slots` | GPU 完成后才可重写缓冲、读取反馈或复用地址 |
+| 视口 | `viewport` | 历史、重建、曝光和临时缓冲按视口隔离，切镜、尺寸和特性变更单独处理 |
 
-### 核心架构与生命周期契约
+#### 几何、蒙皮与光追
+
+- [紧缩池](../../crates/engine-render-core/src/geometry_streaming/clas_pool/arena.rs)用 `CompactArena` 管理 `ClasSlab`。在支持 NV 簇加速结构的设备上，[录制](../../crates/engine-render-core/src/geometry_streaming/clas_pool/record.rs)随几何页安装和撤销维护 CLAS 与蒙皮模板。压紧时不要让越界项进入搬移列表，旧地址按完成时间线释放。
+- [几何帧](../../crates/engine-render-core/src/ray_scene/mega_frame/mod.rs)按活动网格和变形姿态生成底层结构。相同几何可以共享静态内容，不同姿态不能覆盖在途数据。[持久实例](../../crates/engine-render-core/src/ray_scene/persistent/mod.rs)在发布前检查容量与槽号。顶层分区更新和 KHR 回退的退役要求见下。
 
 `config`、`exposure`、`products` 与 `paging` 从 [engine-render-api](engine-render-api.md) 重导出；25 个核心跨 Rust $\leftrightarrow$ Slang 结构体的编译期布局断言位于 `src/snapshot.rs`（完整字节大小与字段字典见 [数据结构与 ABI](../data-structures-and-abi.md)）；[dispatch.rs](../../crates/engine-render-core/src/dispatch.rs) 对总数 `n` 生成 `[min(n, 65535), max(1, ceil(n / 65535)), 1]`（`dispatch_64` 按 64 项折算一组），与 [dispatch_queue.slang](../../shaders/sampling/dispatch_queue.slang) 共享行宽。
 
@@ -53,7 +51,7 @@
 
 - **特性初始化与退休**　[FeatureStorage](../../crates/engine-render-core/src/pipeline_registry.rs)先查现有同类型对象，未命中才在锁外构建。多个候选并发完成时只发布一个，其余对象在锁外按时间线 0 调用退役回调，随后释放。已发布对象在热重载或尺寸失效时按最后一次提交的时间线退役。
 - **瞬态别名的物理身份**　[图像和缓冲池](../../crates/engine-render-core/src/gpu_scene/transient_pools/mod.rs)按实选内存类型、基址对齐和线性类别核对建堆条件。所有新增堆都分配成功后，才一次替换缓存并按时间线退役旧堆。仅改变逻辑用途时原地复用，缓存键包含独立于审计开关的物理堆编号。
-- **按需显存与瞬态队列**　13 条可见性/细分中间队列与 9 条 VSM 阴影队列通过 `buf::*` 类型键由 `TransientBufferPool` 帧内别名装箱；`TransientTargetPool` / `TransientBufferPool` 内置 `mem_req_cache` 缓存内存需求并在堆收缩时经 `DeferredDeletionQueue` 退役空闲物理堆；`.ndag` 流式页池按 `8 × 32 MiB` Bank 按需增长（启动 0 分配）；`brick_vis/soft_pass1/2_buf` 启动挂载 `64 B` 哑缓冲，存在体素资产时惰性分配；`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 起 $2\times$ 扩容；`FrameRenderTargets::compute_buffers` 支持尺寸/用途变化重分配与 32 帧未访问 LRU GC。
+- **按需分配**　[帧缓冲](../../crates/engine-render-core/src/gpu_scene/frame_buffers/alloc.rs)对体素使用占位缓冲，按需增加实例补丁和蒙皮容量。中间队列由 `buf::*` 键进入瞬态池。保留的空闲物理堆、流送页和视口命名缓冲分别统计，避免把它们当作同一种占用。
 - **跨帧重排隔离**　编译后 `observe_transient_pools` 仅合并当前配置观测到的生存区间并标记待重排，下一帧 `ensure_transient_targets` 在绑定前才执行重排，避免提前退役在录命令或读回仍在使用的描述符。图拓扑、尺寸、异步模式、体素与细分需求进入 `transient_config_hash`，键变更时丢弃旧细化区间，保留尚未完成的重排请求。
 - **重排中断和重试**　[图像池](../../crates/engine-render-core/src/gpu_scene/transient_pools/images.rs)和[缓冲池](../../crates/engine-render-core/src/gpu_scene/transient_pools/buffers.rs)在解析需求和分配候选堆时保留原有绑定。整批图像和各级视图建成后才登记新槽。绑定失败时撤回部分布局，同一物理堆上已发布的对象回到放置缓存，换堆对象和描述符按完成时间线退役。[图像回归](../../crates/engine-render-core/src/gpu_scene/transient_pools/images/tests.rs)与[缓冲回归](../../crates/engine-render-core/src/gpu_scene/transient_pools/buffers/tests.rs)在真实设备上覆盖命中缓存后第二项失败、换堆与重新绑定。
 - **整景生命周期**　[初始化](../../crates/engine-render-core/src/gpu_scene/init.rs)先建主视口，后续任一步失败时按时间线 0 退役未提交的视口。退出时宿主先排空 GPU，再销毁 `GpuSceneCache`。视口、特性、光照查找表、SVT 和 RVT 都要归还各自的槽，共享堆可以继续存在。
@@ -110,17 +108,7 @@
 
 新增渲染阶段应声明 `RenderSystem` 输入、输出和 `BlackboardSlot`，在关闭时仍提供消费端需要的结果。扩容时同步生产容量、上传预算、故障读回与重试条件。
 
-### 子系统布局
-
-| 子系统 | 入口文件 | 核心职责 |
-| :--- | :--- | :--- |
-| **构建期烘焙与着色器** | `crates/engine-render-core/build.rs` | 缓存烘焙 4 MiB STBN 图集，编译维护、CLAS（`shaders/raytracing/clas_page_build.slang`）、Cluster-BLAS（`shaders/raytracing/ray_blas_assemble.slang`）与变形（`shaders/raytracing/ray_mega_deform.slang`）着色器 |
-| **去中心化框架与上下文** | `src/systems/mod.rs`、`src/context.rs`、`src/blackboard.rs`、`src/pipeline_registry.rs`、`src/viewport.rs` | `RenderSystemGraph` 拓扑调度、生命周期缓存、多视口隔离、`RenderBlackboard`、LPT 并行管线编译与不透明 `SecondaryRenderEncoder` |
-| **后端无关资源与信号** | `src/resources.rs`、`src/signals.rs`、`src/history.rs`、`src/reconstruction.rs`、`src/dispatch.rs` | `RenderBuffer`/`RenderImage`/`BufferRef`、天空/曝光信号、视口历史、重建会话与二维派发工具 |
-| **持久 GPUScene** | `src/gpu_scene.rs`、`src/gpu_scene/transient_pools/mod.rs` | 四层 `GpuSceneCache`、双端 131,072 实例表、增量空间哈希、瞬态图像/缓冲别名池与帧缓冲环 |
-| **混合光线追踪** | `src/ray_scene.rs`、`src/ray_scene/persistent/mod.rs`、`src/ray_scene/khr_blas/mod.rs` | `PersistentRayPool`（PTLAS / KHR TLAS）、`dag_blas`、`deformed_mega`、装配体展开与 KHR 动/静 BLAS 池 |
-| **流式几何与虚拟纹理** | `src/geometry_streaming.rs`、`src/virtual_texture.rs`、`src/streaming.rs` | `.ndag` 共享 64 KiB 根页、Per-Page CLAS 池、体素保底切面、原子割集更新、SVT/RVT 运行时 |
-| **ABI 校验、细分与 LUT** | `src/snapshot.rs`、`src/tessellation/mod.rs`、`src/lighting_luts.rs` | GPU 材质编码、阴影投影基、25 个核心跨语言 ABI 断言、无裂缝细分表与 STBN/BRDF/LTC 烘焙 |
+修改页依赖先查[几何流送](../../crates/engine-render-core/src/geometry_streaming.rs)和[虚拟纹理](../../crates/engine-render-core/src/virtual_texture.rs)的代次判断。表面错误先确认[快照布局](../../crates/engine-render-core/src/snapshot.rs)和[实际管线](../../crates/engine-render-core/src/pipeline_registry.rs)，再查对应着色器。
 
 ## 验证与排障
 
@@ -134,11 +122,4 @@
 
 从丢弃计数、溢出帧和绑定代次追查缺失实例。先运行 CPU 资源测试，再做真机加载、切换、长路线和关停。正常负载应无溢出、无实例丢弃，超限后应能恢复。
 
-### 关联文档
-
-- 后端无关渲染契约：[engine-render-api.md](engine-render-api.md)
-- 跨语言 C-ABI 布局字典：[../data-structures-and-abi.md](../data-structures-and-abi.md)
-- RDG 图编译器：[engine-rdg.md](engine-rdg.md)
-- GPU 可见性与细分执行端：[render-geometry.md](render-geometry.md)
-- 材质分箱与 RVT 烘焙执行端：[render-material.md](render-material.md)
-- HUD 叠加与显示输出：[render-post.md](render-post.md)
+参阅 [render-geometry](render-geometry.md) · [render-post](render-post.md)。

@@ -60,9 +60,3 @@
 在仓库根目录运行 `cargo test --locked -p engine-rhi`。检查传输队列时区分独立汇合与计算队列已传递等待两种情况。光追分级需要同时具备射线查询和加速结构能力。
 
 先构造非法资源引用或错误提交顺序，确认审计设备能发现。再核对实际后端录制，检查提交后没有引用被提前重用，设备退出时无存活资源。
-
-### 关联文档
-
-- Vulkan 1.4/1.3 后端实现：[engine-rhi-vulkan.md](engine-rhi-vulkan.md)
-- 纯 CPU 确定性 RDG 图编译器：[engine-rdg.md](engine-rdg.md)
-- 跨模块 RHI 与模块边界契约：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)

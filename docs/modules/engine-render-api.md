@@ -69,9 +69,3 @@ Studio 和独立宿主共用 [RayAccelBackend](../../crates/engine-render-api/sr
 其中 [RVT 单测](../../crates/engine-render-api/src/rvt/tests.rs)覆盖超预算后的顺序重试、完成值滞后时的失效回收、同批物理槽互斥，并逐页对照最近驻留祖先与高度标记。设备侧还需核对实际图集容量、提交时间线和上传结果。
 
 构造缺扩展、旧帧反馈和视口切换。核对当前帧始终有完整输出，并确保历史有效位和资源尺寸保持一致。改变后端选择时补测能力不足的回退。
-
-### 关联文档
-
-- 渲染线程宿主与持久 GPUScene：[engine-render-core.md](engine-render-core.md)
-- 跨语言 C-ABI 布局字典：[../data-structures-and-abi.md](../data-structures-and-abi.md)
-- 跨模块边界与接口契约：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)

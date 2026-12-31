@@ -91,30 +91,15 @@
 
 新增设备特性先列出协商条件和不支持时的路径，再补齐创建、命令转换、错误上报与销毁。交换链尺寸变化或最小化时要保留旧提交的依赖，避免覆盖仍在使用的内存。
 
-### 子系统布局
-
-| 子系统 | 入口文件 | 核心职责 |
-| :--- | :--- | :--- |
-| **设备与时钟** | `src/device/mod.rs`、`src/vulkan_interop.rs` | Vulkan 1.4/1.3 探针、多队列创建、`VulkanRhiDevice` 适配、`VK_KHR_calibrated_timestamps` 与 NGX 原生互操作 |
-| **提交与呈现** | `src/rhi_thread.rs`、`src/swapchain.rs`、`src/batch_pool.rs` | 四时间线 `RhiThread`、`FrameSlot`、回执/关停同步、交换链围栏退役池、主 CB 与 `DEVICE_ONLY` Event 池 |
-| **内存与资源** | `src/memory.rs`、`src/resources/mod.rs` | `gpu-allocator` 单锁分配、`VK_EXT_memory_budget`、`GpuBuffer`/`GpuImage`/`TransientMemoryHeap`/`BindlessHeap`/`StagingRingBuffer`/`DeferredDeletionQueue` |
-| **命令、屏障与管线** | `src/commands.rs`、`src/convert/barriers.rs`、`src/pipelines.rs` | `WorkerCommandPools`、`SecondaryRecorder`、Sync2 全局屏障折叠、`PipelinePool` 与 `.vkcache` 磁盘缓存 |
-| **剖析与校验** | `src/profiler.rs`、`src/validation.rs` | `GpuProfiler` 硬件时间戳解析、代际资源存活账本、BDA 区间树、别名校验与 BC 拷贝足迹审计 |
-| **硬件光线追踪** | `src/ray_tracing.rs`、`src/mega.rs` | KHR 静态/动态 BLAS 模板与共享暂存池；NV CLAS / PTLAS / KHR TLAS 封装与不透明 `TlasRefitHandle` |
-
+队列停滞先查[提交与等待](../../crates/engine-rhi-vulkan/src/rhi_thread.rs)，再对照[屏障转换](../../crates/engine-rhi-vulkan/src/convert/barriers.rs)。显存异常先对照[物理分配](../../crates/engine-rhi-vulkan/src/memory.rs)和[资源审计](../../crates/engine-rhi-vulkan/src/validation.rs)。
 ## 验证与排障
 
 PTLAS 与三角簇求交测试使用 [engine-shader-build](engine-shader-build.md) 的生产编译选项，追加 `spvRayQueryKHR`，入管线前核对 TLAS 与输出地址共 16 B。
 
 在仓库根目录运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。
 
-运行 `cargo test --locked -p engine-rhi-vulkan` 后核对真机日志的 `live=0`、`faults=0` 和有效提交数。队列停滞时沿信号值回溯等待链，区分 CPU 帧槽等待与 GPU 时间。
+`cargo test --locked -p engine-rhi-vulkan -- --test-threads=1` 包含真实设备测试。核对 `live=0`、`faults=0` 和有效提交数。沿时间线回溯等待链，区分 CPU 帧槽等待与 GPU 时间。
 
 [内存账本真机用例](../../crates/engine-rhi-vulkan/src/memory/tests.rs)覆盖类型筛选、无可用类型、非法绑定和共享堆退役。[上传与提交真机用例](../../crates/engine-rhi-vulkan/src/rhi_thread/tests.rs)在关闭资源审计时验证重复退役不会提前或重复回收描述符槽。
 
-### 关联文档
-
-- 后端无关 RHI 抽象契约：[engine-rhi.md](engine-rhi.md)
-- 多队列 RDG 编译器：[engine-rdg.md](engine-rdg.md)
-- 渲染核心持久 `GPUScene` 与 `RayScene`：[engine-render-core.md](engine-render-core.md)
-- 跨语言与硬件加速结构 ABI：[../data-structures-and-abi.md](../data-structures-and-abi.md)
+参阅 [engine-rhi](engine-rhi.md) · [engine-rdg](engine-rdg.md) · [engine-render-core](engine-render-core.md)。

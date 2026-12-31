@@ -13,15 +13,15 @@
 
 ### 协作模块与运行条件
 
-`render-denoise` 将降噪与上游光线采样解耦（共 **3 个 Compute 着色器目标**），按信号物理特性提供三条独立滤波器（启用 Ray Reconstruction 时由重建器接管降噪，仅保留漫反射节点的 HDR 合成）：
+滤波器按信号独立接入。Ray Reconstruction 接管降噪时，仍须保留漫反射节点的 HDR 合成。
 
 1. **`TemporalShadow`（`add_shadow_filter`）**　针对太阳圆盘软阴影的 `10×10` LDS 分块邻域统计、平面相容度与深度门控重投影及方差扩张十字邻域历史钳制（含二阶矩 `m2` 重同步与裁剪帧龄封顶）。
-2. **`RelaxAtrous`（`add_diffuse_filter`）**　对低频 `IndirectDiffuse` 执行 `12×12` LDS 预载的边缘保持 3×3 步长-2 À-Trous 小波滤波（自发光/金属表面早退，保持 `DirectLighting` 与 `SkySpecular` 原始锐度），随后调制反照率合成初始 HDR 场景颜色。
+2. **漫反射**　`RelaxAtrous` 对 `raw_indirect` 做步长 2 的保边滤波，跳过发光与纯金属表面。合成时再调制反照率，保留直接光和天空镜面细节。
 3. **`TemporalReflections`（`add_reflection_filter`）**　以 `8×8` 输出块共享 `10×10` 的射线结果、深度、运动标签与法线。屏幕外的边界保持未命中，所有线程先同步再退出。结合粗糙度锥空间预聚合、`motion.z > 0` 与当前 `vis64` 深度验证及**镜面虚像点（Virtual-Point）视差重投影**的时间高光滤波器，并将反射消失的单帧响应标记写入反射历史元数据，交由下游反射合成。
 
 ### 跨帧状态契约
 
-- **源码分工**　`src/lib.rs`（`RelaxAtrous` 与 HDR 合成）、`src/temporal.rs`（`TemporalShadow` / `TemporalReflections` 共享时间历史驱动）、`src/pipelines.rs`（`DenoisePipelines` 懒加载）、`src/schedule.rs`（三项注册入口）、`build.rs`（3 个 Compute 目标）。
+[注册顺序](../../crates/render-denoise/src/schedule.rs)决定逻辑依赖，[历史驱动](../../crates/render-denoise/src/temporal.rs)维护阴影与反射，[漫反射合成](../../crates/render-denoise/src/lib.rs)必须在关闭滤波时仍有完整输出。
 - **Push Constants**　`DenoisePush`（56 B）、`temporal::Push`（72 B）。
 - **图资源与模式切换**　三个内核均声明 `View`、`Visibility` 与 `GBuffer`，`receiver_buffers` 在启用几何引导时登记当前帧相机与 `vis64` 的 `ComputeStorageRead`，法线由采样图提供。`DenoiseMode::Off` 与 `RayReconstruction` 关闭两个时间滤波节点，漫反射节点走直通合成并跳过法线、相机与可见性读取（Gi12 三级探针滤波仍正常运行）。`SuperResolution` 允许输入先经引擎内降噪。
 - **独立启停**　`Temporal::Shadow` 额外要求有效主阴影光源。启用反射滤波时请求遮挡物修订号，[historyLighting](../../shaders/lighting/world_cache/world_lights.slang) 读取接收点所在网格的结构修订号。动态反射物还要通过命中端点和运动校验。关闭主阴影时仍可过滤反射。
@@ -36,7 +36,7 @@ $$r = 0.025 + 0.11\sqrt{\max(0,\ m_2 - \mu^2)}$$
 将历史阴影钳制在 $[s_{\min} - r,\ s_{\max} + r]$ 内并同步钳制二阶矩 `m2` 防止历史方差漂移，裁剪触发时封顶有效帧龄；高速屏幕运动（$> 2\text{ px}$）上限收紧至 `4` 帧，静止放宽至 `10` 帧。
 
 #### 深度归一化平面核与 `12×12` SoA LDS 漫反射 À-Trous 滤波（`shaders/denoise/denoise_atrous.slang`）
-步长为 2，同一像素只需要同奇偶性的行。成对的工作组分别负责 16 行中的奇数和偶数行，横向线程保持连续，每组边缘预取由 80 个点降至 56 个点。末尾不足一对的工作组按连续行处理，保留两侧各两行边界。工作组采用无填充 `12×12` SoA LDS 瓦片（5,760 B）共享步长-2 邻域采样，各线程自持中心像素寄存器以消除屏障后对 `vis64`、`GBuf_Normal`、`GBuf_Albedo` 与 `in_indirect` 的二次读取，对 `SHADING_EMITTER` 与纯金属早退，中心抽头赋权 `0.25` 并拒绝跨表面类型邻域；标准不透明表面的联合边缘停止权重结合视图空间**深度归一化切平面距离**与**相对深度差**
+步长为 2，同一像素只需要同奇偶性的行。成对的工作组分别负责 16 行中的奇数和偶数行，横向线程保持连续，每组边缘预取由 80 个点降至 56 个点。末尾不足一对的工作组按连续行处理，保留两侧各两行边界。工作组采用无填充 `12×12` SoA LDS 瓦片（5,760 B）共享步长-2 邻域采样，各线程自持中心像素寄存器以消除屏障后对 `vis64`、`GBuf_Normal`、`GBuf_Albedo` 与 `in_indirect_slot` 的二次读取，对 `SHADING_EMITTER` 与纯金属早退，中心抽头赋权 `0.25` 并拒绝跨表面类型邻域；标准不透明表面的联合边缘停止权重结合视图空间**深度归一化切平面距离**与**相对深度差**
 $$w = k_{\Delta x}k_{\Delta y}\,\operatorname{saturate}(\mathbf N_0\cdot\mathbf N_q)^{16}\,2^{-10000(\mathbf N_{0,v}\cdot\Delta\mathbf P/d_0)^2-120(|\Delta z|/d_0)^2}$$
 `SHADING_FOLIAGE` 分支改用 $0.25+0.75|\mathbf N_0\cdot\mathbf N_q|$ 与 $\exp[-2.5(\|\Delta\mathbf P\|/\max(0.12d_0,0.25))^2]$。
 
@@ -57,7 +57,4 @@ $$\mathbf{P}_{\text{virt}} = \mathbf{H}_{\text{old}} - 2\mathbf{N}\Big((\mathbf{
 
 分开观察静止无抖动、静止抖动和运动序列。若出现拖影，查看历史拒绝和运动向量。若细节变糊，对照原始信号与滤波结果，保持曝光固定。
 
-### 关联文档
-
-- 上游阴影、直接光与漫反射 GI：[render-shadow.md](render-shadow.md)、[render-lighting.md](render-lighting.md)
-- 上游混合光线追踪反射与下游合成：[render-effects.md](render-effects.md)
+参阅 [render-shadow](render-shadow.md) · [render-lighting](render-lighting.md) · [render-effects](render-effects.md)。

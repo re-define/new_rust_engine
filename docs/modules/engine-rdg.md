@@ -58,17 +58,6 @@ RDG 把渲染系统声明的资源访问转成确定的执行批次、屏障和�
 
 新增访问模式时把显式资源、间接地址引用和队列阶段一起纳入冲突分析。加入一组必须同步和一组允许并行的反例，再修改编译与降级逻辑。
 
-### 子系统布局
-
-| 编译阶段 / 子系统 | 入口文件 | 核心职责 |
-| :--- | :--- | :--- |
-| **图构建与声明类型** | `src/lib.rs`、`src/builder.rs`、`src/types.rs`、`src/command.rs` | `GpuSystemGraph` 线性竞技场、命令构建器、`RdgImageAccess`/`RdgBufferRange`/`RdgBufferUsage` 与 `RdgCompileReport` |
-| **阶段 1：依赖与剔除** | `src/plan.rs`、`src/plan/hazards.rs`、`src/plan/validate.rs` | 子资源槽与字节区间冲突追踪、覆盖感知死 Pass 剔除、编译前范围与别名冲突校验 |
-| **阶段 2：多队列与因果证明** | `src/batches.rs`、`src/validation.rs` | 双趟窗口收紧 + EDF 3 队列 Fork/Join 调度、3D 向量时钟 `verify_waits` 与 `ResourceAuditFrame` 导出 |
-| **阶段 3：瞬态装箱与缓存** | `src/transient.rs`、`src/transient/pack.rs`、`src/transient/cache.rs` | 组锚定生命周期、最大体积优先 1D 装箱 `pack_transient_intervals` 与多槽位 `PlacedResourceCache` |
-| **阶段 4：屏障与指令下降** | `src/lower.rs`、`src/lower/split.rs`、`src/lower/finalize.rs`、`src/lower/epilogue.rs` | 子资源/字节区间屏障、别名交接 `AliasOccupant`、Split-Barrier 提升、`MergeRenderPasses` 融合与尾声刷新 |
-| **诊断抓图** | `src/capture.rs` | `RenderGraphCapture`、`QueueBatch` 与 2D 显存别名甘特图导出 |
-
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p engine-rdg`，以下 CPU 回归均应通过。
@@ -78,7 +67,4 @@ RDG 把渲染系统声明的资源访问转成确定的执行批次、屏障和�
 - [瞬态测试](../../crates/engine-rdg/src/tests/transient.rs)切换传输队列并复用图，检查提前执行的读回不会与并发图形任务复用同一段内存。装箱测试逐个枚举对齐位置，缓存测试核对同代顺序和每个对象只退役一次。
 - 这些测试检查编译结果与模拟资源审计。设备屏障与实际队列重叠需用[真机回归](engine-gpu-tests.md)和[队列评测](engine-harness.md)另行验证。
 
-### 关联文档
-
-- 底层提交包与无头测试桩：[engine-rhi.md](engine-rhi.md)
-- 高层 `RenderSystemGraph` 与物理瞬态池宿主：[engine-render-core.md](engine-render-core.md)
+参阅 [engine-rhi](engine-rhi.md) · [engine-render-core](engine-render-core.md)。

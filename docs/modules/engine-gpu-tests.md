@@ -27,11 +27,9 @@
 
 [间接资源断言](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/graph/contracts.rs)在已编译的帧图上核对每条实际执行路径。VSM 按剔除与光栅方式读取网格和装配表，`GiProjectBrdf` 读取世界光网格，远场 GI 和缓存传播读取可见性帧数据。混合反射着色与透射写入命中页位图及反馈计数，纯屏幕路径不写命中页。最终回读节点必须以该位图为源。
 
-### 共享夹具与运行条件
+[共享引导器](../../crates/engine-gpu-tests/tests/gpu_suite/packages.rs)通过 `StudioRun::load_offscreen` 和 `load_with` 装配离屏与 Win32 交换链运行时，注入重构工厂、资源验证器与时钟。
 
-`engine-gpu-tests` 集中承载需 Vulkan 设备的端到端回归测试，包含两个集成测试入口：[`tests/light_grid.rs`](../../crates/engine-gpu-tests/tests/light_grid.rs) 与 [`tests/gpu_suite.rs`](../../crates/engine-gpu-tests/tests/gpu_suite.rs)。`cargo test --workspace` 校验全套测试编译，实际真机执行须显式传入 `--ignored` 并串行运行（`--test-threads=1`）。共享引导器 [`tests/gpu_suite/packages.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/packages.rs)（`StudioRun::load_offscreen` / `StudioRun::load_with`）统一装配离屏与 Win32 交换链运行时，注入重构工厂、资源验证器与时钟。
-
-#### 关键不变量与合成夹具约束
+### 合成夹具与场景约束
 
 - **大世界烘焙与回读**　`afterlight_world.rs` 使用 128 m 分区的 374 个源区块核对烘焙前后已登记区块的坐标、文件长度与世界边界，验证街灯卸载与回访（出生点管灯含投影与补光灯，回访逐灯核对位置与投影标志）。临时包写入 `target/tmp/gpu-cells-*`，GPU 排空与引擎释放后显式清理。
 - **宽实例与宽索引打包**　`blocks.rs` 独立构造 $128 \times 72$ 个传统可见网格核对 `VisBuffer64` 9,216 个不重叠实例编号（跨过 8,192 边界），Afterlight 天际线另覆盖混合簇负载。`ndag/synthetic.rs` 对 `TRADITIONAL_MESH` 插入含 `1 << VIS_INDEXED_PRIM_BITS` 退化三角形的前缀段，回读核对实例分段槽、段内图元编号与材质颜色。
@@ -43,9 +41,9 @@
 
 ## 验证与排障
 
-在仓库根目录运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。
+在仓库根目录运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。普通工作区只编译这里的设备用例。定向复现时用 `cargo test --locked --release -p engine-gpu-tests --test gpu_suite -- --ignored --test-threads=1 --nocapture`，先确认实际通过数，再查校验报告和关键帧。
 
-确认实际运行了目标用例，普通工作区测试会跳过标为忽略的真机项。检查校验报告和关键帧，区分缺少设备、SDK 或资产与结果超出阈值。
+[光学契约](../../crates/engine-render-core/src/optics_tests.rs)另行执行 [Slang 探针](../../shaders/tests/optical_contracts.slang)。完整检查需要 Vulkan、所测加速结构能力和可开窗的桌面。带 RTX、SDK 和运行库时按[自动化手册](../automation.md)加 `-Dlss` 验证 [NGX](render-ngx.md) 与交换链呈现。
 
 ### 真机测试套件覆盖总览
 
@@ -67,28 +65,4 @@
 | [RVT 调色与动态雪](../../crates/engine-gpu-tests/tests/gpu_suite/optics/rvt.rs) | 非对称矩阵验证 RGB 行列方向、调色范围与首帧响应；贴花粗糙度确认图集命中；增雪时积雪材质连续变化且非积雪材质不变、无重烘；满雪脚印可见，且 `RvtRasterTile` 声明读取 `world_surface_buf`。 |
 | [重构与 Win32 呈现](../../crates/engine-gpu-tests/tests/gpu_suite/optics/reconstruction.rs)（[`present.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/optics/reconstruction/present.rs)） | 发光面/天空边界保留 RGB 线性过滤且按输入像素区分天空（不依赖外部重构 Alpha）；原生 TAA 边缘居中预热 32 帧后用 `oscillation` 检验 16 帧亮度反转及对比度；含 Win32 交换链呈现验证。 |
 
-### 常用验证命令
-
-```powershell
-# 无 GPU 环境编译检查
-cargo test -p engine-gpu-tests --no-run
-
-# 串行执行全量 GPU 集成测试（含 light_grid 与 gpu_suite）
-cargo test --release -p engine-gpu-tests -- --ignored --test-threads=1 --nocapture
-
-# 独立验证渲染内核中 286 项 Slang 光学契约与 5 组 SVT 键打包
-cargo test --release -p engine-render-core optical_shader_contracts -- --ignored --test-threads=1
-
-# 定向子集示例（HUD/天气、日间 VSM、HLOD 连续性）
-cargo test --release -p engine-gpu-tests --test gpu_suite -- --ignored --test-threads=1 post_hud_composes cloud_extinction
-cargo test --release -p engine-gpu-tests --test gpu_suite afterlight_daylight_vsm -- --ignored --test-threads=1 --nocapture
-cargo test --release -p engine-gpu-tests --test gpu_suite continuity -- --ignored --test-threads=1
-```
-
-完整套件覆盖 NV 簇、硬件光追与 Windows 交换链呈现（需可用桌面）。启用 `dlss` 特性的原生重构测试需 RTX 显卡、NGX SDK 与运行库（见 [render-ngx.md](render-ngx.md)）。[光学着色器入口](../../crates/engine-render-core/src/optics_tests.rs) 编译执行 [optical_contracts.slang](../../shaders/tests/optical_contracts.slang)；全量真机验收编排见 [自动化手册](../automation.md)。
-
-### 关联文档
-
-- 宿主与 CLI 入口：[citadel-studio.md](citadel-studio.md)
-- 无头评测与画质门禁：[engine-harness.md](engine-harness.md)
-- 自动化门禁与依赖边界：[../automation.md](../automation.md)、[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
+参阅 [citadel-studio](citadel-studio.md)。

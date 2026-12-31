@@ -55,7 +55,7 @@ $$E_{t} = E_{\text{target}} + (E_{t-1} - E_{\text{target}})\exp(-k\,\Delta t), \
 
 ### 录制契约
 
-- [构建脚本](../../crates/render-post/build.rs)声明 10 个计算着色器目标。[管线表](../../crates/render-post/src/pipelines.rs)按设备延迟创建。修改推送常量时同步核对 Slang 字段和 Rust 的 `assert_push_abi!`。
+- [构建脚本](../../crates/render-post/build.rs)声明着色器入口和编译参数。[管线表](../../crates/render-post/src/pipelines.rs)按设备延迟创建。修改推送常量时同步核对 Slang 字段和 Rust 的 `assert_push_abi!`。
 - 所有使用相机地址的阶段都声明 `prod::View` 及相机缓冲读取。外部提供者从 `prod::ReconstructionInputs` 取得引导，输出声明 `ExternalWrite`，预留的计算回退读取相机和 HDR。原生路径输出声明 `ComputeStorageWrite`。
 - [Bloom](../../crates/render-post/src/bloom.rs)首级读取重构 HDR 与当前曝光，降采样按层读前一级，升采样对目标级读改写。输出尺寸不足时同时省略不存在的降采样和对应升采样。
 - [调试着色器](../../shaders/post/debug_view.slang)所有内置模式都读相机、可见性描述和 `vis64`。模式 1–4 额外读取十个传统网格、三角簇和体素列表。模式 1–6 采样法线图，模式 7 只采样运动图。新增分支要同步更新 [debug_view.rs](../../crates/render-post/src/debug_view.rs) 的描述符与缓冲依赖。
@@ -66,8 +66,4 @@ $$E_{t} = E_{\text{target}} + (E_{t-1} - E_{\text{target}})\exp(-k\,\Delta t), \
 
 运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`，按[真机夹具](engine-gpu-tests.md)核对冷曝光与模式切换、切镜后的边缘像素、外部求值失败当帧和后续帧、调试视图后的 HUD 字形与透明叠加。NGX 真机分支另需 SDK 和 RTX 设备。
 
-### 关联文档
-
-- 显示历史 Alpha、HUD 结构体与 ABI：[data-structures-and-abi.md](../data-structures-and-abi.md)
-- NVIDIA NGX DLAA / DLSS-SR / DLSS-RR 原生重构插件：[render-ngx.md](render-ngx.md)
-- ISO 12232 EV100 物理曝光基准：[engine-render-core.md](engine-render-core.md)
+参阅 [render-ngx](render-ngx.md) · [engine-render-core](engine-render-core.md)。

@@ -29,9 +29,9 @@ Rust 分配器、命令录制器和 Slang 生成器从这里取同一组容量�
 | 地表参数 | `WORLD_SURFACE_BYTES` 为 168 B，供 `engine-assets` 和 `engine-shader-build` 共同校验 `GpuWorldSurfaceParams`（8 组四分量参数、3 行线性 RGB 调色矩阵与 1 个混合权重）。 |
 | 几何流送 | 根页每组 512 页，流送页每组 256 页，最多 2,048 个流送页。 |
 | 光照与材质 | 光源网格为 16 × 10 × 24，光源索引使用 11 位，最多 2,048 盏灯。材质按 6 个模型桶与 1 个扩展桶分箱。 |
-| `cluster_args` | 间接参数占 324 个 `u32`，共 1,296 B。两次光栅阶段各有独立的 PatchSplit 参数区。每区含 6 级分裂和 1 条终止记录，每条记录包含分派维度 XYZ、数量和起始位置，共 35 个字。 |
+| `cluster_args` | 以 [BYTE_COUNT](../../crates/engine-gpu-abi/src/lib.rs) 分配间接参数。两次光栅各有独立的 PatchSplit 参数区，含 6 级分裂与一条终止记录，每条按 XYZ、数量和起点排列。 |
 | HUD 与二维派发 | `HUD_TILE_SIZE = 16` 同时决定 [CPU 分块](../../crates/engine-hud/src/batch.rs) 与 [GPU 线程组](../../shaders/post/hud.slang)的边长。`DISPATCH_ROW_GROUPS = 65535` 同时决定 [工作组排布](../../crates/engine-render-core/src/dispatch.rs) 和 [线性索引还原](../../shaders/sampling/dispatch_queue.slang)的行宽。 |
-| `feedback` | [GpuFeedbackPacket](../../crates/engine-render-api/src/abi.rs) 读取 142 个计数字，共 568 B。`SHADOW_DEMAND` 与 `RESAMPLE_REFLECTION` 各占连续 4 个字。流送请求单独使用 [paging.rs](../../crates/engine-render-api/src/paging.rs) 定义的 32,776 B 哈希表。 |
+| `feedback` | [GpuFeedbackPacket](../../crates/engine-render-api/src/abi.rs) 读取 `feedback::WORD_COUNT` 个字。`SHADOW_DEMAND` 与 `RESAMPLE_REFLECTION` 各占连续 4 个字。流送请求走[单独的哈希表](../../crates/engine-render-api/src/paging.rs)。 |
 
 `draw_flags` 统一重导出相机、世界光源、世界缓存、辐射缓存、辐照度场和实例标志。独立的 `culling`、`svt`、`rvt`、`tess` 和 `lighting_stride` 负责剔除、纹理、细分及照明记录步长。
 
@@ -51,8 +51,4 @@ Rust 分配器、命令录制器和 Slang 生成器从这里取同一组容量�
 
 先查反射跨度、`size_of` 和字段偏移，再检查单位与哨兵值。仅编译常量包无法发现着色器消费端语义错误，需重建引用管线并执行真机检查。
 
-### 关联文档
-
-- [HUD 图元、分块及像素坐标](engine-hud.md)
-- [着色器构建与结构体生成](engine-shader-build.md)
-- [数据结构与跨语言 ABI 字典](../data-structures-and-abi.md)
+参阅 [engine-hud](engine-hud.md) · [engine-shader-build](engine-shader-build.md)。

@@ -17,7 +17,7 @@
 2. [簇播种](../../shaders/geometry/cluster_instances.slang)按 Morton 单元、实例和装配部件展开根节点。[BVH 遍历](../../shaders/geometry/cluster_bvh.slang)按烘焙的 `frontier` 掩码分配 64 个线程，决定沿 8 叉树推进一层或两层。恢复遍以 `HiZMid` 重测延迟任务，包含整棵树可在根部截断的实例。
 3. [簇选择](../../shaders/geometry/cluster_occlusion.slang)结合屏幕误差和驻留标记取舍细节。仍需细分但替代页缺失时，`MESHLET_FLAG_STREAMING_LEAF` 保留粗簇。`visibleClusterPage` 标记已使用页，必要时按优先级请求子页。此时即使后续测试认为投影不覆盖像素，也会保留细节需求。[页安装](../../crates/engine-render-core/src/geometry_streaming/install.rs)在预算内保护待处理的父页、提交就绪页并更新链接。
 4. [硬件绘制](../../crates/render-geometry/src/raster.rs)按单面不透明、双面不透明、透明裁切或 HLOD 过渡分箱。传统索引和簇命令可由 RDG 合并。硬件网格两个入口共享页解码、蒙皮、踩踏和绕序，分别输出不透明与覆盖测试的载荷。软件光栅在变换顶点之前按原线程顺序预取最多两个三角索引。软件微三角形与细分光栅共用 [24.8 定点边界](../../shaders/geometry/soft_rast_24_8.slang)。跨管线对照深度时需同时检查 [FMA 变换](../../shaders/core/common.slang)、`precise` 编译选项和裁切前的屏幕导数。
-5. 低倍细分走 `ClusterTessRast`，高倍走六层补丁分裂与 `TessPatchRasterize`，可见性都指回基底三角形。SGGX 体素砖块按 64 个对数深度桶从前往后散射，再按投影跨度分流到硬件和软件 DDA。场景没有相应内容时不录制砖块排序与光栅或细分阶段。
+5. 低倍细分直接光栅化，高倍走多级补丁分裂和[补丁光栅](../../crates/render-geometry/src/tessellation.rs)。主遍和补洞遍的可见性都指回基底三角形。SGGX 体素砖按对数深度桶排序，按投影跨度选择硬件或软件 DDA。没有对应内容时不录制该类工作。
 6. 主遍产出 `HiZMid`，恢复遍补绘后产出 `HiZFinal`。空视图仍清零深度并保留中间金字塔供下一帧使用。最终金字塔按屏幕追踪需求增加最近深度层。
 
 ### 计算方法与适用条件
@@ -51,11 +51,11 @@ $$A = \cos\alpha \cdot |c_n|, \quad B = \sqrt{(1 - \cos^2\alpha)(1 - c_n^2)}, \q
 
 修改簇或可见性位编码时，核对烘焙数据、CPU 容量、Slang 写入和材质解码。加入新的细分路径要同步边界、绕序、位移、历史失效和间接参数访问。
 
-[构建脚本](../../crates/render-geometry/build.rs)登记 16 个计算与 13 个光栅着色器目标。修改推送常量时在 [push.rs](../../crates/render-geometry/src/push.rs) 将同一结构的全部变体列入 `assert_push_abi!`，尤其是传统可见性和簇覆盖率片段着色器的 `NO_VM` 变体。字节跨度检查无法识别同宽字段交换，仍须比对地址、字偏移和各遍计数器的含义。
+[构建脚本](../../crates/render-geometry/build.rs)声明入口、阶段和宏。在 [push.rs](../../crates/render-geometry/src/push.rs) 给同一结构的全部变体补齐 `assert_push_abi!`。特别检查传统可见性与簇覆盖率的 `NO_INTERPRETED_MATERIALS` 分支。字节跨度检查无法识别同宽字段交换，需比对地址、字偏移和两遍计数器的含义。
 
 ### 可见性与 RDG 资源依赖
 
-- [缓冲键](../../crates/engine-render-api/src/products/buf.rs)把 8 条可见性中间队列和 5 条细分队列交给瞬态池。最终列表保留在帧槽内，材质与[调试视图](render-post.md)通过 `track_visibility_lists` 共享同一组 RDG 句柄。
+- [缓冲键](../../crates/engine-render-api/src/products/buf.rs)把 可见性与细分中间队列交给瞬态池。最终列表保留在帧槽内，材质与[调试视图](render-post.md)通过 `track_visibility_lists` 共享同一组 RDG 句柄。
 - [剔除阶段](../../crates/render-geometry/src/culling.rs)主遍通过 `instMesh` 读取网格表。恢复遍单独读取 `HIZ_DEFERRED`，原子写入 `HIZ_RECOVERED` 和 `INDEXED_TRIS`。后一个计数来自 [appendDraw](../../shaders/geometry/cull_frustum.slang)。两项写入构成连续的 8 字节区间，其他反馈写入仍可重叠。
 - 簇播种、BVH 遍历与遮挡复用 `cluster_accesses`。软硬簇光栅和细分同样通过 [GpuSceneCache::cluster_tables](../../crates/engine-render-core/src/gpu_scene.rs) 登记相机间接引用的网格表和装配变换表，按实际入口选择计算或图形读取阶段。
 - [Hi-Z 构建](../../shaders/geometry/hiz_build.slang) 每次派发最多生成 5 级 mip。`HiZMid` 与 `HiZFinal` 仅在 `write_footer != 0` 的末次派发读取相机并写入本帧投影视图矩阵、世界位置和有效位。首组读取 `VisBuffer64`，后续分组读写同一深度金字塔。
@@ -69,9 +69,4 @@ $$A = \cos\alpha \cdot |c_n|, \quad B = \sqrt{(1 - \cos^2\alpha)(1 - c_n^2)}, \q
 
 再运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。[合成几何夹具](../../crates/engine-gpu-tests/tests/gpu_suite/ndag/synthetic.rs)对照软硬覆盖、裁切孔洞、遮挡恢复和混合权重包围体。[城区审计](../../crates/engine-gpu-tests/tests/gpu_suite/ndag.rs)在驻留集合一致时对照剔除路径。若出现裂缝或漏绘，先查两遍溢出计数、恢复数和请求页，再核对同像素的深度与标识。
 
-### 关联文档
-
-- 核心位域与缓冲布局：[data-structures-and-abi.md](../data-structures-and-abi.md)
-- `.ndag` v13 几何与 SGGX 体素离线烘焙：[engine-assets.md](engine-assets.md)
-- 无裂缝 `TessellationTable` 与流式页安装：[engine-render-core.md](engine-render-core.md)
-- 下游材质分箱与位移重心逆解：[render-material.md](render-material.md)
+参阅 [render-material](render-material.md)。

@@ -56,9 +56,4 @@
 
 真机运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。用 [UHD 单材质覆盖](../../crates/engine-gpu-tests/tests/gpu_suite/blocks.rs) 核查二维派发的最后一行，用 [RVT 测试](../../crates/engine-gpu-tests/tests/gpu_suite/optics/rvt.rs) 核查实时调色和积雪无需重烘、脚印会触发局部更新。遇到黑材质先检查分箱和绑定，再查缺页反馈、采样空间与导数。
 
-### 关联文档
-
-- Slim GBuffer、RVT 图集与 `GpuWorldSurfaceParams` ABI：[data-structures-and-abi.md](../data-structures-and-abi.md)
-- 上游 `VisBuffer64` 与 Nanite 曲面细分：[render-geometry.md](render-geometry.md)
-- SVT / RVT 页表与脏页旋转管理：[engine-render-core.md](engine-render-core.md)
-- 下游直接光与全局光照消费端：[render-lighting.md](render-lighting.md)
+参阅 [render-lighting](render-lighting.md)。

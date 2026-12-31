@@ -25,7 +25,7 @@
    - **灯带（`TubeArea`）逐采样点 BRDF 积分（[tube_light.slang](../../shaders/lighting/direct/tube_light.slang)）**　在裁剪至接收面地平线（`dot(N, q(s)) >= -r`）的脊线区间 $[s_{\min}, s_{\max}]$ 上，以无三角函数的双分支 Student-t $(1 + x^2)^{-3/2}$ 混合分布（50% 以垂直投影 $s_\perp$ 为中心的漫反射分支 + 50% 以反射射线最近点 $s_R$ 和局部半程导数 $\|d\mathbf{H}/ds\|$ 标定的高光分支）逐点采样，独立计算前柱面阴影终点并在采样方向 $\mathbf{L}_j$ 上按 $1/(L\cdot p(s_j)\cdot\max(\ell_j^2, r^2))$ 权重积分漫反射与镜面高光（横截面仅保留局部管径 $r$）。无投影灯带在 `Clustered` 采用 8 点确定性积分、在 `MegaLights` 提案与着色采用 4 点确定性积分。
    - **着色管线选择**　没有局部灯时只运行全局光。有局部灯时，`MegaLights` 的可见性队列每项独占 `(包号, 通道)`，只读同包共享头和自身的标量权重。GI12 没有表面查询 TLAS 时，着色与无光追的 `Clustered` 共用 `lighting_direct`，由整次派发一致的非零 `packets` 选择采样分支，以减少与异步探针投影并发时的等待。其余采样路径使用专用 `lighting_mega`。两者均消费同一批可见性结果。`Clustered` 需要逐灯光追时使用 `lighting_rt`。两种模式共用接收面、采样和 BRDF 数学。
    - **MegaLights 与 Clustered 双路径统一**　`LightPacket`（`STRIDE_LIGHT_PACKET = 40`）复用 `ids` 每条 16-bit 通道的 14..15 位打包 8-bit 接收面粗糙度与地平线裁剪标志，使 `cs_visibility` 与 `cs_main` 无需额外读取 GBuffer 即可复现每个投影灯带槽位的精确样点与混合 PDF（投影灯带置 `LIGHT_INDEPENDENT` 保持分层抽样不合并）。[逐灯参考路径](../../shaders/lighting/direct/mega_lights.slang) 在 `Clustered` 开启直接光滤波时，对长度超过 8 倍直径的投影灯带取 8 个确定性分层样点（4 高光 + 4 漫反射）逐点测阴影并积分 BRDF（不进入随机光照历史）；短灯带取 4 样点，关闭滤波时取 1 随机样点。
-   - 在 `AsyncCompute` 上结合历史可见性引导、预曝光 BRDF 重要性、逆时针 LTC 与镜面感知 `lightInRange` 构建 4 层分层 CDF（`StratifiedCdf4`），非投影灯投票在 `cs_generate` 直接发布，仅将需追踪的阴影射线压入 1-线程-1-射线紧致队列，由 `MegaLightsVisibility`（`fixed_rt`/`no_vm_rt`/`rt`/`screen_rt` 四变体 + 子群同瓦片去重 `publishGuide`）发射屏幕 Hi-Z + 硬件 `RayQuery` 阴影光线并与主阴影并发执行；经 `AsyncCompute` `FilterLightVisibility` 解调 YCoCg 时间滤波与法线一致性门控（`< 0.75`）`sDisk8` 视空间圆盘空间滤波；零局部光时提案/时域/空域/可见性滤波均走 `[1,1,1]` 哨兵快路径并跳过 `STOCHASTIC_DIRECT` 分配。
+   - 采样路径由历史可见性和接收面 BRDF 建立分布。`cs_generate` 直接发布无需投影的结果，仅为待追踪项分配射线。`MegaLightsVisibility` 按表面种类与设备能力选择[编译变体](../../crates/render-lighting/build.rs)，屏幕查询与硬件查询的顺序要同[渲染配置](engine-render-api.md)一致。检查提案、追踪、可见性和时域记录时保持同一包号与通道。
 3. **三层协同全局光照架构（`add_indirect_systems`）**
    - **世界层 `WorldCache`**　24 级联（$0.128\text{ m} \sim 1073\text{ km}$）毫米级整数锚点 XXHash32 空间哈希辐射缓存，含平面扇区 `worldTag` 防穿墙漏光、过渡带一致 `s -> worldParent` 查询、屏外 `WC_TERMINAL` 终态着色与尾部逆序碎片整理；`!ray` 路径的 `LightingCache::Direct` 运行于 `AsyncCompute`；
    - **远场方向层 `ProbeUpdate`**　泛型三段式波前追踪（`Trace -> DecodeHits -> ShadeHits`，其中 `RadianceTrace` 位于独立 `AsyncCompute` 节点与直接光并发，含单面背面剔除、`65535u` 溢出守卫与 `limitRadiance(sky)`）同时驱动 32×32 八面体自适应方向 `RadianceCache`（`sRankHist[33]` LDS 直方图 + 波前聚合 `cs_mark`/`cs_scatter` + 4 子瓦片中心 `cs_tiles`，`ProbeUpdate::Filter` 运行于 `AsyncCompute`）与带 Chebyshev 矩和视无关重定位的 `IrradianceVolume`（`fieldVisibility` 直接使用 Chebyshev 可见度无人工下限、64 线程 `radiance_filter`、`AsyncCompute` `IrradianceIntegrate`/`IrradianceOcclusion` 与 WorldCache 补洞扣减重复天空 SH）；
@@ -77,35 +77,17 @@
 - 采用毫米级整数锚点哈希与 4 步线性探测 XXHash32 目录表；哈希键内编码法线量化方向与局部平面有向偏移扇区版本号 `worldTag`，从键空间隔离薄墙正反两面；新分配格优先继承上一级粗父级联辐照度以消除冷启动黑斑。
 
 #### 视差重投影方向缓存与 `Gi12` 恒定 64 射线 PDF 分裂（`shaders/lighting/radiance/radiance_cache.slang`、`shaders/lighting/gi/gi_*.slang`）
-- **方向探针视差重投影**　复用相邻探针命中点重投影至当前着色方向时直接对 `bounce + sky` 做角重采样（不做立体角雅可比缩放），并经 64 线程空间滤波与 `rcBlocked` 局部遮挡门控保持漏光隔离。
+- **方向探针重投影**　相邻探针的 `bounce + sky` 按角度重采样，不额外乘立体角雅可比。[空间过滤](../../shaders/lighting/radiance/radiance_filter.slang)分别用 `rcBlockedLocal` 和 `rcBlockedKey` 检查本地与相邻方向的遮挡。
 - **`Gi12` 方向分裂与弹射**　[方向调度器](../../shaders/lighting/gi/gi_schedule.slang)融合时间亮度先验、远场引导与接收面 L2 余弦瓣密度。每次分裂将一个高权重方向拆成四条子射线，同时停用三个可让出预算的低权重方向。单个探针最多分裂 16 次，始终保留 64 条射线。硬件路径对缺少缓存的漫反射命中按反射率抽样二次弹射，射线未命中几何时采样 `SkyPrefilter`。
 
 ## 修改与扩展
 
 新增光源参数先定义单位和范围，再同步场景提取、GPU 布局、光源筛选、采样和回退。改缓存时明确新旧坐标原点、重投影条件与覆盖范围。
 
-### 源码导览
-
-```text
-crates/render-lighting/
-├── build.rs                # Slang 计算目标与材质特化宏
-└── src/
-    ├── lib.rs              # 天空大气 LUT（SkyLutDirtyKey 脏跳过）与半分辨率 HZB GTAO 系统
-    ├── pipelines.rs        # SkyGtao / Direct / WorldCache / Gi12 / Radiance / IrradianceField 六组惰性管线束
-    ├── light_grid.rs       # 两级对数 Froxel 光源裁剪与全局光头
-    ├── world_grid.rs       # WorldLightGrid 与 WorldOccluders 世界空间体素光源/遮挡索引
-    ├── direct.rs           # MegaLights 提案、可见性追踪与主直接光
-    │   └── filter.rs       # 直接光时域/空域重构（72 B FilterPush）与可见性引导哈希滤波
-    ├── cache.rs            # 24 级联空间哈希 WorldCache（探测、尾部紧缩、多弹射追踪与父级联冷启动回填）
-    ├── radiance.rs         # 泛型 ProbeUpdate<IRRADIANCE> 卷布局、管线与资源分配
-    │   └── trace.rs & update.rs # 三段式波前探针追踪与异步调度/滤波/辐照度积分
-    ├── irradiance.rs       # 带探针重定位与 Chebyshev 方差遮挡矩的世界辐照度体积（IrradianceSamples 单帧瞬态池化）
-    ├── gi.rs               # Gi12 均匀+自适应屏幕探针、恒定 64 射线重分配与管线编排
-    │   └── resolve.rs & wavefront.rs # 方向散射/三遍滤波/解析与 1024 桶空间+方向相干排序波前追踪
-    ├── tests.rs            # 云场覆盖率与上传参数一致性回归
-    └── schedule.rs         # add_environment_systems / add_direct_systems 环境与直接光图编排
-        └── indirect.rs     # add_indirect_systems 间接光图编排（WorldCache / ProbeVolume / Gi12 / IrradianceField）
-```
+| 改动 | 跟踪入口 |
+| --- | --- |
+| 灯光可见性和时域引导 | [分层光源列表](../../crates/render-lighting/src/light_grid.rs) → [直接光](../../crates/render-lighting/src/direct.rs) → [重构](../../crates/render-lighting/src/direct/filter.rs) |
+| 间接光和缓存 | [调度依赖](../../crates/render-lighting/src/schedule/indirect.rs) → [世界缓存](../../crates/render-lighting/src/cache.rs)、[方向探针](../../crates/render-lighting/src/radiance.rs)、[辐照度场](../../crates/render-lighting/src/irradiance.rs)和[屏幕探针](../../crates/render-lighting/src/gi.rs) |
 
 ## 验证与排障
 
@@ -113,7 +95,4 @@ crates/render-lighting/
 
 运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`，在[实际帧图断言](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/graph/contracts.rs)中核查读依赖。首帧检查 `GiProjectBrdf` 的世界光网格读取，启用方向缓存后检查远场求值和续查。比较纯屏幕与硬件路径时同时检查射线计数、资源校验、画面和独立时间戳。设备未执行的路径单列。
 
-### 关联文档
-
-- 漫反射 GI À-Trous 降噪与合成：[render-denoise.md](render-denoise.md)
-- 混合光线追踪反射、透射与积云合成：[render-effects.md](render-effects.md)
+参阅 [render-denoise](render-denoise.md) · [render-effects](render-effects.md)。
