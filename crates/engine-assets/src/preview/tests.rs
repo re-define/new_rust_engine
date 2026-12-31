@@ -1,6 +1,57 @@
 use super::*;
 
 #[test]
+fn oversized_texture_preview_keeps_background_and_recovers_after_reload() {
+    let registry = AssetRegistry::new();
+    for (w, h, bytes) in [
+        (65_536, 65_536, 0),
+        (u32::MAX, u32::MAX, 4),
+        (2, 1, 7),
+        (0, 1, 4),
+    ] {
+        let texture = registry.insert_named(
+            "preview",
+            TextureAsset::new("large", w, h, true, vec![180; bytes]),
+        );
+        let output =
+            render_texture_preview(&registry, texture.id, 64, 64, TextureChannelMode::Rgb).unwrap();
+        assert_eq!(output.bgra8.len(), 64 * 64 * 4);
+        assert!(
+            output
+                .bgra8
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [24, 19, 15, 255])
+        );
+        assert!(
+            output
+                .stats_lines
+                .iter()
+                .any(|s| s.contains("Invalid RGBA8"))
+        );
+    }
+
+    // Preview accepts a complete first pixel even if a source has trailing bytes.
+    let texture = registry.insert_named(
+        "preview",
+        TextureAsset::new("reloaded", 1, 1, true, vec![20, 40, 80, 255, 1]),
+    );
+    let output =
+        render_texture_preview(&registry, texture.id, 64, 64, TextureChannelMode::Rgb).unwrap();
+    assert_eq!(
+        output.bgra8.as_chunks::<4>().0[32 * 64 + 32],
+        [80, 40, 20, 255]
+    );
+    assert!(
+        !output
+            .stats_lines
+            .iter()
+            .any(|s| s.contains("Invalid RGBA8"))
+    );
+}
+
+#[test]
 fn renders_mesh_material_texture_and_skeleton_previews_with_non_uniform_pixels() {
     let reg = AssetRegistry::new();
     let tex = reg.insert_named_from_path(

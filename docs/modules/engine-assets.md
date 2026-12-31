@@ -77,6 +77,7 @@
 
 - **`AssetRegistry` 双层游标协议**　写入通过 `insert_named` / `insert_with_id` 发布不可变 `Arc<T>` 并以 `Ordering::Release` 递增 `revision: AtomicU64`。消费者持值类型 `AssetCursor` 调用 `poll_changes_of::<T>(&mut cursor)` 读取类型隔离环形日志（默认容量 `16,384`），避免大批量网格导入冲刷材质或骨骼窗口。收到 `TypedAssetDelta::Overflowed` 时须执行全量回退同步。
 - **资产预览与只读隔离**　`render_mesh_preview` 通过 `AssetRegistry::mesh_snapshot` 原子取得网格与恢复记录。CPU 顶点/索引已释放时按 `(AssetId, dag_hash)` 缓存或从 `.ndag` `RootPage` 重建三角面，无可用几何时在 `PreviewOutput.stats_lines` 说明原因。`PreviewCamera` 的操作仅影响预览视图，不接收 `World` 或实体变换写权限（工程引用与既有 `placements` 由[engine-sim](engine-sim.md)管理）。
+- **异常纹理预览**　[Studio 预览线程](../../apps/citadel-studio/src/preview_worker.rs)调用 [render_texture_preview](../../crates/engine-assets/src/preview/mod.rs) 时，按 64 位像素数核对可读的完整 RGBA8 像素。空尺寸或数据不足时仍返回背景帧，`stats_lines` 指出声明尺寸和实收字节数。修复后同一资产 ID 的下一次请求可以正常显示。预览只读取尺寸范围内的像素，烘焙要求长度严格匹配。
 - **`.ndag` 水密割集（Valid Cut）安装契约**　页分配满足拓扑单调性 $\text{page}(\text{parent}) \le \text{page}(\text{child})$。安装流式页 $p$ 前必须确认全部 `page_dependencies` 已驻留。安装时原子写入各 `GroupFixup` 的 `resident_page_cluster` 并清除父 Meshlet 的 `MESHLET_FLAG_STREAMING_LEAF` 位，驱逐时逆向恢复，防止 GPU 端出现裂缝或父子双重光栅化。
 - **原子磁盘缓存发布**　离线与按需产物通过 `cache::publish` 在目标同目录写入 `NamedTempFile` 后原子 `persist` 重命名，避免暴露半写文件。
 
