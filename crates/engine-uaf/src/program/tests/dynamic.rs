@@ -129,29 +129,22 @@ fn release_at_sequence_end_works_even_when_presentation_is_skipped() {
 
 #[test]
 fn invalid_owned_players_and_channels_fail_during_linking() {
-    let mut bank = bank();
-    let value: serde_json::Value = serde_json::from_slice(LAYERS).unwrap();
-    for (path, replacement) in [
-        ("/nodes/1/actions/tap/blend_in_s", serde_json::json!(-1.0)),
-        ("/nodes/1/actions/tap/until", serde_json::json!("bad")),
-        (
-            "/nodes/1/actions/tap/graph/nodes/0/loop_mode",
-            serde_json::json!("force_loop"),
-        ),
-        (
-            "/nodes/1/actions/lift/graph/nodes/0/clip",
-            serde_json::json!("unknown"),
-        ),
-        ("/nodes/1/actions/lift/mask", serde_json::json!("missing")),
-    ] {
-        let mut broken = value.clone();
-        *broken.pointer_mut(path).unwrap() = replacement;
-        assert!(
-            bank.set_evaluation_graph(broken.to_string().as_bytes())
-                .is_err(),
-            "{path}"
-        );
-    }
+    reject_graph_edits(
+        LAYERS,
+        &[
+            ("/nodes/1/actions/tap/blend_in_s", serde_json::json!(-1.0)),
+            ("/nodes/1/actions/tap/until", serde_json::json!("bad")),
+            (
+                "/nodes/1/actions/tap/graph/nodes/0/loop_mode",
+                serde_json::json!("force_loop"),
+            ),
+            (
+                "/nodes/1/actions/lift/graph/nodes/0/clip",
+                serde_json::json!("unknown"),
+            ),
+            ("/nodes/1/actions/lift/mask", serde_json::json!("missing")),
+        ],
+    );
 }
 
 pub(super) fn interruption_graph() -> serde_json::Value {

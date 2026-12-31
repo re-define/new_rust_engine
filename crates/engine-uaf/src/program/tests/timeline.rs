@@ -5,14 +5,11 @@ use super::*;
 #[test]
 fn documented_stride_graph_follows_the_same_fraction_of_the_marker_interval() {
     let mut bank = bank();
-    let example = include_str!("../../../../../docs/modules/engine-uaf.md")
-        .split("```json")
-        .nth(2)
-        .unwrap()
-        .split_once("```")
-        .unwrap()
-        .0;
-    bank.set_evaluation_graph(example.as_bytes()).unwrap();
+    bank.set_evaluation_graph(graph_example(
+        UAF_MANUAL,
+        "标记相位同步组、`blend_stack` 与 `post_ik` 历史采样",
+    ))
+    .unwrap();
     let frames = |name: &str| {
         bank.clips()
             .iter()

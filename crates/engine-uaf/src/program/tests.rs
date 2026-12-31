@@ -18,6 +18,54 @@ use engine_core::EntityId;
 use engine_jobs::WorkerPool;
 use glam::{DVec3, Mat4, Quat};
 
+const UAF_MANUAL: &str = include_str!("../../../../docs/modules/engine-uaf.md");
+
+fn graph_example(manual: &'static str, title: &str) -> &'static [u8] {
+    let mut sections = manual.split("\n#").filter(|section| {
+        section
+            .lines()
+            .next()
+            .is_some_and(|heading| heading.trim_start_matches('#').trim() == title)
+    });
+    let section = sections
+        .next()
+        .unwrap_or_else(|| panic!("missing section: {title}"));
+    assert!(sections.next().is_none(), "ambiguous section: {title}");
+    let mut blocks = section.split("\n```json").skip(1);
+    let (json, _) = blocks
+        .next()
+        .and_then(|s| s.split_once("\n```"))
+        .unwrap_or_else(|| panic!("missing JSON example in {title}"));
+    assert!(blocks.next().is_none(), "ambiguous JSON example in {title}");
+    json.as_bytes()
+}
+
+fn reject_graph_edits(json: &[u8], edits: &[(&str, serde_json::Value)]) {
+    let mut bank = bank();
+    bank.set_evaluation_graph(json)
+        .expect("valid unmodified fixture");
+    let original = bank.graph.evaluation().id;
+    let valid: serde_json::Value = serde_json::from_slice(json).unwrap();
+    for &(path, ref replacement) in edits {
+        let mut broken = valid.clone();
+        let field = broken
+            .pointer_mut(path)
+            .unwrap_or_else(|| panic!("missing JSON pointer {path}"));
+        assert_ne!(field, replacement, "unchanged edit at {path}");
+        field.clone_from(replacement);
+        assert!(
+            bank.set_evaluation_graph(&serde_json::to_vec(&broken).unwrap())
+                .is_err(),
+            "accepted {path} = {replacement}"
+        );
+        assert_eq!(
+            bank.graph.evaluation().id,
+            original,
+            "replaced live graph after failed edit at {path}"
+        );
+    }
+}
+
 fn actor(bank: &MotionBank, id: u32) -> UafInstance {
     let mut inst = UafInstance::new(EntityId::new(id, 1), bank.bone_names.len(), 0., false);
     inst.desired_clip_range = bank.sample_range_by_prefix("walk");
@@ -379,14 +427,8 @@ fn bone_and_uniform_masks_cull_hidden_inputs_and_blend_weights() {
 #[test]
 fn documented_layer_graph_loads_and_prunes_the_overlay() {
     let mut bank = bank();
-    let example = include_str!("../../../../docs/modules/engine-uaf.md")
-        .split_once("```json")
-        .unwrap()
-        .1
-        .split_once("```")
-        .unwrap()
-        .0;
-    bank.set_evaluation_graph(example.as_bytes()).unwrap();
+    bank.set_evaluation_graph(graph_example(UAF_MANUAL, "分层遮罩与零权重分支剪枝"))
+        .unwrap();
     let mut inst = actor(&bank, 1);
     let stack = TraitStack::default();
     let ctx = context(&bank);

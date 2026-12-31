@@ -174,17 +174,8 @@ fn malformed_machines_fail_during_compilation() {
 #[test]
 fn documented_state_graph_selects_sequence_and_returns_to_locomotion() {
     let mut bank = bank();
-    let json = include_str!("../../../../../docs/modules/engine-uaf.md")
-        .split("### 场景自定义状态机")
-        .nth(1)
-        .unwrap()
-        .split("```json")
-        .nth(1)
-        .unwrap()
-        .split("```")
-        .next()
+    bank.set_evaluation_graph(graph_example(UAF_MANUAL, "场景自定义状态机"))
         .unwrap();
-    bank.set_evaluation_graph(json.as_bytes()).unwrap();
     let mut a = actor(&bank, 1);
     let graph = bank.graph.evaluation();
     let armed = graph.parameter("armed").unwrap();

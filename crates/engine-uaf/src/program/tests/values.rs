@@ -180,22 +180,16 @@ fn signatures_separate_sync_notifies_and_values_and_preserve_cow_cache() {
 
 #[test]
 fn malformed_channels_are_rejected_at_load_time() {
-    let mut bank = bank();
-    for (path, value) in [
-        ("/channels/wrist/bone", serde_json::json!("missing")),
-        ("/nodes/2/tracks/closed/1/1", serde_json::json!(0.0)),
-        ("/nodes/2/tracks/grip/1/0", serde_json::json!(0.0)),
-        ("/nodes/2/tracks/size/0/1", serde_json::json!([-1, 0, 1])),
-        ("/channels/size/role", serde_json::json!("translation")),
-    ] {
-        let mut graph: serde_json::Value = serde_json::from_slice(GRAPH).unwrap();
-        *graph.pointer_mut(path).unwrap() = value;
-        assert!(
-            bank.set_evaluation_graph(graph.to_string().as_bytes())
-                .is_err(),
-            "{path}"
-        );
-    }
+    reject_graph_edits(
+        GRAPH,
+        &[
+            ("/channels/wrist/bone", serde_json::json!("missing")),
+            ("/nodes/2/tracks/closed/1/1", serde_json::json!(0.0)),
+            ("/nodes/2/tracks/grip/1/0", serde_json::json!(0.0)),
+            ("/nodes/2/tracks/size/0/1", serde_json::json!([-1, 0, 1])),
+            ("/channels/size/role", serde_json::json!("translation")),
+        ],
+    );
 }
 
 #[test]
@@ -236,21 +230,14 @@ fn additive_delta_keeps_the_base_and_does_not_modify_the_cached_input() {
 #[test]
 fn documented_mover_and_vm_examples_play_through_the_public_api() {
     let mut bank = bank();
-    for doc in [
-        include_str!("../../../../../docs/modules/engine-uaf.md")
-            .split("### 动画 VM 的姿态包与算子")
-            .nth(1)
-            .unwrap(),
-        include_str!("../../../../../docs/modules/engine-mover.md"),
+    for json in [
+        graph_example(UAF_MANUAL, "动画 VM 的姿态包与算子"),
+        graph_example(
+            include_str!("../../../../../docs/modules/engine-mover.md"),
+            "根运动与动画协同契约",
+        ),
     ] {
-        let json = doc
-            .split("```json")
-            .nth(1)
-            .unwrap()
-            .split("```")
-            .next()
-            .unwrap();
-        bank.set_evaluation_graph(json.as_bytes()).unwrap();
+        bank.set_evaluation_graph(json).unwrap();
         let mut a = actor(&bank, 1);
         TraitStack::default().tick(&context(&bank), &mut a);
         assert_eq!(a.last_evaluation.samples, 1);

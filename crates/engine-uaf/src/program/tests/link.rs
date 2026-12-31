@@ -1,21 +1,13 @@
 use super::*;
 
-fn example() -> &'static str {
-    include_str!("../../../../../docs/modules/engine-uaf.md")
-        .split("### 可复用子图、动作槽与 Chooser")
-        .nth(1)
-        .unwrap()
-        .split("```json")
-        .nth(1)
-        .unwrap()
-        .split("```")
-        .next()
-        .unwrap()
+fn example() -> &'static [u8] {
+    graph_example(UAF_MANUAL, "可复用子图、动作槽与 Chooser")
 }
+
 #[test]
 fn slots_share_an_input_but_own_their_player_and_freeze_edges_for_evaluation() {
     let mut bank = bank();
-    bank.set_evaluation_graph(example().as_bytes()).unwrap();
+    bank.set_evaluation_graph(example()).unwrap();
     let stack = TraitStack::default();
     let mut ctx = context(&bank);
     let mut a = actor(&bank, 0);
@@ -66,7 +58,7 @@ fn slots_share_an_input_but_own_their_player_and_freeze_edges_for_evaluation() {
     stack.tick(&ctx, &mut a);
     assert_eq!(a.last_evaluation.samples, 1);
     assert_eq!(a.notifies()[0].kind, NotifyKind::End);
-    bank.set_evaluation_graph(example().as_bytes()).unwrap();
+    bank.set_evaluation_graph(example()).unwrap();
     assert!(
         bank.graph
             .evaluation()
@@ -140,26 +132,20 @@ fn deep_shared_graphs_grow_bitsets_and_do_not_recurse_on_the_worker_stack() {
 
 #[test]
 fn linker_rejects_recursion_bad_ports_and_wrong_pin_types() {
-    for (path, bad) in [
-        ("/nodes/1/inputs", serde_json::json!({})),
-        (
-            "/nodes/1/inputs",
-            serde_json::json!({"base":"move","extra":"move"}),
-        ),
-        (
-            "/subgraphs/hold/nodes/0",
-            serde_json::json!({"id":"body","op":"subgraph","graph":"hold"}),
-        ),
-        ("/parameters/strength", serde_json::json!(false)),
-        ("/nodes/2/graph", serde_json::json!("absent")),
-    ] {
-        let mut bank = bank();
-        let mut desc: serde_json::Value = serde_json::from_str(example()).unwrap();
-        *desc.pointer_mut(path).unwrap() = bad;
-        assert!(
-            bank.set_evaluation_graph(desc.to_string().as_bytes())
-                .is_err(),
-            "{path}"
-        );
-    }
+    reject_graph_edits(
+        example(),
+        &[
+            ("/nodes/1/inputs", serde_json::json!({})),
+            (
+                "/nodes/1/inputs",
+                serde_json::json!({"base":"move","extra":"move"}),
+            ),
+            (
+                "/subgraphs/hold/nodes/0",
+                serde_json::json!({"id":"body","op":"subgraph","graph":"hold"}),
+            ),
+            ("/parameters/strength", serde_json::json!(false)),
+            ("/nodes/2/graph", serde_json::json!("absent")),
+        ],
+    );
 }
