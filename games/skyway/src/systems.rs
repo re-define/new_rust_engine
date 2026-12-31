@@ -1,4 +1,4 @@
-use crate::course::{self, LAST, TILE};
+use crate::course::{self, LAST, LEG_METERS, ROUTE_METERS};
 use engine_physics::PhysicsSceneQuery;
 use engine_sim::{
     InputEvent, SceneBuilder, SceneControls, SceneQueries,
@@ -74,6 +74,15 @@ impl Run {
     }
     fn frozen(&self) -> bool {
         self.paused || self.finished || self.waiting
+    }
+
+    fn update_meters(&mut self, feet: DVec3) {
+        let outbound = (course::center(0).z - feet.z).clamp(0., LEG_METERS);
+        self.meters = if self.returning {
+            2. * LEG_METERS - outbound
+        } else {
+            outbound
+        } as f32;
     }
 }
 
@@ -170,6 +179,8 @@ fn control(world: &mut World, _: SystemContext, _: &mut Commands) {
     }
     run.waiting = true;
     let feet = course::center(run.checkpoint);
+    // A paused or cold destination can skip PlatformContact for many frames.
+    run.update_meters(feet);
     let returning = run.returning;
     world
         .component_mut::<MoverComponent>(actor)
@@ -252,13 +263,7 @@ fn collision(world: &mut World, ctx: SystemContext, _: &mut Commands) {
     run.elapsed += ctx.time.input.game_s();
     run.jumps += u32::from(jumped);
     run.landings += u32::from(landed);
-    let leg = TILE * f64::from(LAST);
-    let outbound = (course::center(0).z - feet.z).clamp(0., leg);
-    run.meters = if run.returning {
-        2. * leg - outbound
-    } else {
-        outbound
-    } as f32;
+    run.update_meters(feet);
     if let Some(id) = contact
         && let Some(&Platform(index)) = world.component::<Platform>(id)
         && world.has_component::<Checkpoint>(id)
@@ -278,7 +283,7 @@ fn advance(world: &mut World, cursor: &mut MessageCursor<Touch>) {
             run.checkpoint = run.checkpoint.min(index);
             if index == 0 {
                 run.finished = true;
-                run.meters = (2. * TILE * f64::from(LAST)) as f32;
+                run.meters = ROUTE_METERS;
             }
         } else {
             run.checkpoint = run.checkpoint.max(index);
@@ -327,12 +332,12 @@ fn camera(world: &mut World, ctx: SystemContext, _: &mut Commands) {
             .sweep_sphere(feet + DVec3::Y * 0.72, 0.15, Vec3::Y * 0.65, Some(actor))
             .is_some()
             || low_opening(&q, actor, feet, ahead));
-    let behind = orbit.lowered > 0. && low_opening(&q, actor, feet, away * orbit.arm);
-    let mut lowered = if approach || behind {
-        (orbit.lowered + ctx.dt() * 7.).min(1.)
-    } else {
-        (orbit.lowered - ctx.dt() * 4.).max(0.)
-    };
+    let mut lowered =
+        if approach || (orbit.lowered > 0. && low_opening(&q, actor, feet, away * orbit.arm)) {
+            (orbit.lowered + ctx.dt() * 7.).min(1.)
+        } else {
+            (orbit.lowered - ctx.dt() * 4.).max(0.)
+        };
     let cast = |low: f32| {
         let pitch = orbit.pitch + (0.012 - orbit.pitch) * low;
         let back = away * pitch.cos() + Vec3::Y * pitch.sin();
@@ -382,11 +387,17 @@ pub fn inspect(world: &World) -> serde_json::Value {
         .map(|p| p.0);
     let under = world.chunk_coord_for_pos(m.position);
     let active_parts = world
-        .query_activated::<engine_sim::AgentPart>()
-        .filter(|(part, binding)| {
-            binding.0 == id && world.location(*part).is_some_and(|l| l.chunk_coord() == at)
-        })
-        .count();
+        .component::<engine_sim::AgentParts>(id)
+        .map_or(0, |parts| {
+            parts
+                .0
+                .iter()
+                .filter(|&&part| {
+                    world.is_entity_activated(part)
+                        && world.location(part).is_some_and(|l| l.chunk_coord() == at)
+                })
+                .count()
+        });
     serde_json::json!({
         "player": [id.index,id.generation], "position": m.position.to_array(),
         "chunk": at.to_array(), "active": world.is_entity_activated(id), "sample": uaf.current_sample,

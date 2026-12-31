@@ -66,6 +66,12 @@ function Test-TraversalImages($trace, $samples, $shots) {
                 $cue = $image.GetPixel(583,543)
                 Assert-Condition (((@($cue.R,$cue.G,$cue.B) -join ',') -eq '80,173,255') -eq $runner.movement.window) "Mistimed dash cue at $tick"
             }
+            if ($tick -in 1430..1432) {
+                # The left end of the distance bar must clear on the same paused frame.
+                $bar = $image.GetPixel(40,58)
+                $color = if ($tick -eq 1430) { '101,244,224' } else { '49,73,90' }
+                Assert-Condition ((@($bar.R,$bar.G,$bar.B) -join ',') -eq $color) "Stale recovery HUD at $tick"
+            }
             if ($tick -eq 515) {
                 # A retracted camera used to fill the lower half with the robot's head.
                 $gold = 0
@@ -84,9 +90,31 @@ function Test-TraversalImages($trace, $samples, $shots) {
     return $gold
 }
 
+function Test-PausedRecovery($samples) {
+    $before, $back = $samples[1429..1430]
+    Assert-Condition ($before.game.paused -and $before.game.meters -gt 8 -and
+        $before.game.chunk[2] -lt 0) 'Paused recovery must start beyond the first cell'
+    Assert-Condition ($back.cut -and $back.epoch -eq $back.tick -and
+        $back.stream.migrations -eq 7) 'Expected a single full-actor migration and history reset'
+    foreach ($sample in $samples[1430..1434]) {
+        $runner = $sample.game
+        Assert-Condition ($runner.paused -and $sample.step -eq $before.step -and
+            $runner.meters -eq 0 -and $runner.checkpoint -eq 0 -and $runner.support -eq 0 -and
+            ($runner.chunk -join ',') -eq '0,0,0' -and ($runner.position -join ',') -eq '6,0,6') 'Paused recovery failed to commit the checkpoint immediately'
+    }
+    foreach ($sample in $samples[1431..1436]) {
+        Assert-Condition (-not $sample.cut -and $sample.epoch -eq $back.epoch -and
+            $sample.stream.migrations -eq 0) 'Repeated recovery after a paused teleport'
+    }
+    $resume, $next = $samples[1435..1436]
+    Assert-Condition (-not $resume.game.paused -and $resume.step -eq $before.step -and
+        $next.step -eq $before.step + 1 -and $next.game.support -eq 0) 'Simulation did not resume on the next step'
+}
+
 function Test-Traversal($samples, $trace, $run, $shots, $stride) {
     Assert-Condition ($samples.Count -eq 1487 -and $samples[-1].exit -and $samples[-1].game.restarts -eq 9) 'Incomplete traversal route'
     Test-TraversalMoves $samples
+    Test-PausedRecovery $samples
     $presented = 0
     $switches = 0
     $migrations = 0

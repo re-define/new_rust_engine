@@ -1,7 +1,8 @@
 use super::*;
 use engine_sim::{
-    FrameInput, HudFrame, InputEvent, SceneControls, SimConfig, SimRuntime, SimStepOptions,
-    authoring::MoverComponent,
+    AgentPart, FrameInput, HudFrame, InputEvent, RenderSnapshot, SceneControls, SimConfig,
+    SimRuntime, SimStepOptions,
+    authoring::{MoverComponent, UafInstance},
     game::{ActionMap, GameFlow, GameInput},
     input_keys::*,
 };
@@ -114,6 +115,9 @@ impl Game {
         );
         assert!(frame.stream.committed_entities <= world.config().max_spawns_per_frame as u32);
         let state = Skyway::inspect(world);
+        if frame.time.resets_history() || state["paused"] == true {
+            check_runner_publication(world, &frame.snapshot, &state);
+        }
         let cut = &frame.snapshot.scene.static_frame;
         let actual = course::deck_mask(cut.pages.iter().flat_map(|p| cut.sources(p)));
         assert_eq!(
@@ -152,6 +156,59 @@ impl Game {
     }
 }
 
+fn check_runner_publication(world: &World, frame: &RenderSnapshot, state: &serde_json::Value) {
+    let actor = world.resource::<SceneControls>().unwrap().actor;
+    let mover = world.component::<MoverComponent>(actor).unwrap();
+    let position = mover
+        .display_pose(frame.time.steps.alpha)
+        .map_or(mover.state.position, |p| p.0);
+    let palette = &world.component::<UafInstance>(actor).unwrap().palette;
+    assert!(!palette.is_empty());
+    // Read source relationships independently of the inverse index used by inspect.
+    let parts = world
+        .query_activated::<AgentPart>()
+        .filter_map(|(id, part)| (part.0 == actor).then_some(id))
+        .collect::<Vec<_>>();
+    assert!(!parts.is_empty());
+    assert_eq!(state["active_parts"], parts.len(), "{state}");
+    for id in std::iter::once(actor).chain(parts) {
+        let item = frame
+            .scene
+            .instances()
+            .find(|row| row.entity() == id)
+            .unwrap();
+        assert!(
+            item.transform().position.distance(position) < 1e-5,
+            "stale runner transform for {id:?}: {:?}, expected {position} at {state}",
+            item.transform().position,
+        );
+        let skin = item.skin();
+        let start = skin.offset as usize;
+        let end = start + skin.count as usize;
+        assert_eq!(&frame.scene.skin_matrices[start..end], palette.as_slice());
+        if frame.time.resets_history() {
+            assert!(!item.motion_valid(), "stale motion for {id:?}");
+        } else if frame.time.input.dt() == 0. {
+            assert_eq!(skin.previous, skin.offset, "paused skin for {id:?}");
+        }
+    }
+
+    let hud = frame.extensions.get::<HudFrame>().unwrap();
+    let distance = format!("{:03}M", state["meters"].as_f64().unwrap() as u32);
+    let mut text = HudFrame::default();
+    text.text([0, 0], &distance, 1, [255; 4]);
+    let expected = text.primitives();
+    assert!(
+        hud.primitives().windows(expected.len()).any(|glyphs| {
+            glyphs
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.glyph_scale > 0 && a.mask_lo == b.mask_lo && a.mask_hi == b.mask_hi)
+        }),
+        "missing HUD distance {distance} at {state}"
+    );
+}
+
 #[test]
 fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction() -> Result<()> {
     let mut game = Game::load(30)?;
@@ -174,6 +231,7 @@ fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction()
     let mut evicted = false;
     let mut returned = false;
     let mut recovered = false;
+    let mut recalled = false;
     let mut visited = std::collections::BTreeSet::new();
     let mut samples = std::collections::BTreeSet::new();
     let mut strides = [false; 2];
@@ -223,6 +281,7 @@ fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction()
         }
         if state["falls"] == 1 && !recovered {
             assert_eq!(state["checkpoint"], 2, "{state}");
+            assert_eq!(state["meters"], 24., "{state}");
             assert!(game.feet().distance(course::center(2)) < 0.5, "{state}");
             assert!(game.sim.frame_time().resets_history(), "respawn history");
             recovered = true;
@@ -234,6 +293,23 @@ fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction()
             assert!(game.sim.frame_time().resets_history(), "turn history");
             returning = true;
             jump_at = 99.5;
+        }
+        if returning
+            && !recalled
+            && state["checkpoint"] == 6
+            && state["meters"].as_f64().unwrap() > 121.
+        {
+            game.tick(tap(KEY_PAUSE))?;
+            let home = game.tick(tap(KEY_Q))?;
+            assert!(game.sim.frame_time().resets_history());
+            assert_eq!(home["paused"], true);
+            assert_eq!(home["returning"], true);
+            assert_eq!(home["support"], 6);
+            assert_eq!(home["meters"], 120., "{home}");
+            assert_eq!(home["falls"], 1);
+            assert_eq!(game.feet(), course::center(6));
+            state = game.tick(tap(KEY_PAUSE))?;
+            recalled = true;
         }
         if state["finished"] == true {
             break;
@@ -247,7 +323,7 @@ fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction()
         "{jump_states:?}"
     );
     assert!(tucked, "the jump did not lift both feet in model space");
-    assert!(recovered && returned && returning, "{state}");
+    assert!(recovered && returned && returning && recalled, "{state}");
     assert!(
         visited.len() >= 9 && samples.len() > 5,
         "{visited:?} {samples:?}"
@@ -260,6 +336,7 @@ fn cooked_round_trip_keeps_the_same_mover_and_rebinds_colliders_after_eviction()
     assert!(game.sim.frame_time().resets_history(), "restart history");
     assert_eq!(reset["finished"], false);
     assert_eq!(reset["checkpoint"], 0);
+    assert_eq!(reset["meters"], 0.);
     assert_eq!(reset["player"], player);
     assert!(game.feet().distance(course::center(0)) < 0.01);
     Ok(())
@@ -393,6 +470,7 @@ fn rapid_reversals_and_restart_to_a_cold_cell_keep_the_player_and_controls_live(
     assert_eq!(state["falls"], 0);
     state = game.tick([InputEvent::Reset].into_iter().chain(tap(KEY_R)))?;
     assert!(game.sim.frame_time().resets_history());
+    assert_eq!(state["meters"], 0.);
     for _ in 0..240 {
         assert_eq!(state["player"], actor);
         assert!(game.feet().distance(course::center(0)) < 0.04, "{state}");
@@ -413,6 +491,47 @@ fn rapid_reversals_and_restart_to_a_cold_cell_keep_the_player_and_controls_live(
     }
     assert!(state["meters"].as_f64().unwrap() > 1., "{state}");
     assert_eq!(state["falls"], 0);
+    Ok(())
+}
+
+#[test]
+fn paused_recovery_keeps_checkpoint_progress_and_world_pose_in_sync() -> Result<()> {
+    let mut game = Game::load(60)?;
+    game.ready()?;
+    game.tick([InputEvent::KeyState {
+        code: KEY_W,
+        pressed: true,
+    }])?;
+    for _ in 0..72 {
+        game.tick([])?;
+    }
+    let away = game.tick([InputEvent::Reset].into_iter().chain(tap(PAD_START)))?;
+    assert_eq!(away["paused"], true);
+    assert_eq!(away["checkpoint"], 0);
+    assert!(away["meters"].as_f64().unwrap() > 7., "{away}");
+    assert_eq!(away["chunk"][2], -1);
+
+    for recovering in [true, false] {
+        let state = game.tick(recovering.then(|| tap(PAD_BACK)).into_iter().flatten())?;
+        assert_eq!(game.sim.frame_time().resets_history(), recovering);
+        let world = &game.sim.world;
+        let actor = world.resource::<SceneControls>().unwrap().actor;
+        let spawn = course::center(0);
+        assert_eq!(state["paused"], true);
+        assert_eq!(state["elapsed"], away["elapsed"]);
+        assert_eq!(state["player"], away["player"]);
+        assert_eq!(game.feet(), spawn);
+        assert_eq!(state["support"], 0);
+        for id in std::iter::once(actor).chain(world.children(actor)) {
+            assert_eq!(world.world_position(id), Some(spawn), "{id:?} {state}");
+        }
+        assert_eq!(state["chunk"][2], 0);
+        assert_eq!(state["meters"], 0.);
+    }
+    game.tick(tap(KEY_PAUSE))?;
+    let jump = game.tick(tap(KEY_SPACE))?;
+    assert_eq!(jump["jumps"], 1, "{jump}");
+    assert_eq!(jump["grounded"], false);
     Ok(())
 }
 

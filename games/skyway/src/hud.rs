@@ -1,7 +1,4 @@
-use crate::{
-    course::{LAST, TILE},
-    systems::Run,
-};
+use crate::{course::ROUTE_METERS, systems::Run};
 use engine_sim::{
     ExtractContext, HudFrame, WorldExtractor,
     authoring::{MoverComponent, World},
@@ -47,7 +44,7 @@ impl WorldExtractor for RelayHud {
         hud.bar(
             [18 * s, 28 * s],
             [131 * s, 3 * s],
-            run.meters / (2. * TILE * f64::from(LAST)) as f32,
+            run.meters / ROUTE_METERS,
             TRACK,
             color,
         );

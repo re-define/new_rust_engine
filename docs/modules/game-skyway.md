@@ -14,12 +14,14 @@
 
 | 阶段与系统 | 生产和消费 |
 | --- | --- |
-| `PreStreaming / RunControl` | 处理暂停、重开、退出或掉落。传送后等待真实平台，申请重置历史 |
+| `PreStreaming / RunControl` | 处理暂停、重开、退出、掉落或手动返回检查点。调用 `MoverComponent::teleport`，在暂停时也按当前方向重算里程，申请一次历史重置，等待目标平台激活。角色与六个子部件由 [engine-sim](engine-sim.md) 一起提交 |
 | `StreamingCommit / BindStreamedPlatforms` | 只看新增名称组件，恢复区块所带的 `Platform` 和 `Checkpoint`，重访不沿用旧句柄 |
 | `PreMovement / MoveAndJump` | 按相机水平基向量生成运动输入，`PlayerInput.actions` 同时交付跳、冲刺与蹲的按住状态和按下边缘。Mover 在固定步消费，由物理查询决定支撑 |
 | `LateTransform / PlatformContact` | 累积移动事件，角色在激活检查点中心落稳时发布 `Touch` |
-| `CheckpointAndGoal` → `FollowCamera` | 独立消息游标推进检查点、折返和完成状态。相机用半径 0.19 m 的扫球避开立柱和横梁。低姿态前探、竖向净空和后方双高度扫球识别低梁，先压低视点，离开后渐进恢复。遇实墙仍收回相机臂 |
+| `CheckpointAndGoal` → `FollowCamera` | 独立消息游标推进检查点、折返和完成状态。相机用半径 0.19 m 的扫球避开立柱和横梁。低姿态时先检查竖向净空和前方开口。若角色已离开低梁但视点仍低，再向后做双高度扫球，等相机通过后渐进恢复。遇实墙仍收回相机臂 |
 | `RelayHud` | 提取时组合进 `HudFrame`。显示距离、方向、检查点、坠落、暂停与通关。底部显示动作、水平速度、体力和冲刺跳提示 |
+
+暂停时按 Q 或手柄 Back 可回到检查点。传送当帧更新角色、跟随相机和 HUD，保持停表，手动返回不增加坠落数。`Run::update_meters` 同时用于正常移动和传送，返程用全程减去角色沿路线距起点的距离。即使目标区块仍在加载，也能显示正确里程。恢复游戏且查询命中已激活的平台后，角色才继续移动。
 
 ### 移动与体力
 
@@ -52,7 +54,7 @@
 
 - 改关卡先保证可见尺寸与物理形状一致。`DECK` 名称只用于本项目重建组件，不要求引擎认识平台。变更间距后重算两程跳距并调整[输入录像](../../games/skyway/route-input.json)。
 - 角色用项目资源里的 glTF、骨架和动作库。更换角色时一起检查关节名、蒙皮姿态、胶囊和脚底高度。
-- 新行为在 `register` 里设置阶段及必要顺序。`inspect` 只负责导出可选诊断，不能写游戏状态。调整按键要同步初学者提示和回放。
+- 新行为在 `register` 里设置阶段及必要顺序。`inspect` 只负责导出可选诊断，不能写游戏状态。`active_parts` 从玩家的 [`AgentParts` 反向关系](../../crates/engine-sim/src/simulation.rs)中统计已激活且与根同区的部件。调整按键要同步初学者提示和回放。
 
 ## 验证与排障
 
@@ -65,4 +67,6 @@ pwsh -NoProfile -File scripts/check.ps1 -Suite Game
 
 [移动回归](../../games/skyway/src/movement/tests.rs)覆盖 30、60、144、240 Hz 一致性、回滚、时机边界、次数与体力、低顶阻力和双击失效。[组合动作录像](../../games/skyway/traversal-input.json)由 `-Traversal` 选择，[断言](../../games/skyway/check-traversal.ps1)检查位移、胶囊、关节和相机。抓图时还检查冲刺跳蓝条及低梁下的遮挡。
 
-[CPU 回归](../../games/skyway/src/tests.rs)覆盖烘焙后往返、故意漏跳、真实支撑、高频边界折返、冷区重开，以及 120 Hz 下半推摇杆每周期的位移。[窗口验收](../../games/skyway/verify.ps1)检查平台代次、缺口、相机、HLOD、预算、动画状态、手脚交替和退出。加 `-Capture` 还检查连续帧里的双腿轮廓和腾空收腿。丢碰撞时先对齐区块驻留、平台激活位和查询支撑，再检查 Mover 步数。`visual_mask` 按当前可见静态页的原始来源与平台中心计算。CPU 测试单独从实际快照反查，区分渲染选页与碰撞实体。命令和实测见[游戏验收](../game-validation.md)。
+[CPU 回归](../../games/skyway/src/tests.rs)覆盖烘焙后往返、故意漏跳、真实支撑、高频边界折返、冷区重开，以及 120 Hz 下半推摇杆每周期的位移。暂停时分别从去程跨区返回起点和从返程回到第六号平台，里程应为 0 m 和 120 m。暂停帧与历史重置帧从 `AgentPart` 正向关系核对部件数，逐件检查渲染快照中的位姿、蒙皮和历史有效性，再核对 HUD 数字字形。
+
+[窗口验收](../../games/skyway/verify.ps1)检查平台代次、缺口、相机、HLOD、预算、动画状态、手脚交替和退出。加 `-Capture` 还检查连续帧里的双腿轮廓和腾空收腿。丢碰撞时先对齐区块驻留、平台激活位和查询支撑，再检查 Mover 步数。`visual_mask` 按当前可见静态页的原始来源与平台中心计算。CPU 测试单独从实际快照反查，区分渲染选页与碰撞实体。命令和实测见[游戏验收](../game-validation.md)。

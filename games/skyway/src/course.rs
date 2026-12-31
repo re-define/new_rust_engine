@@ -8,6 +8,8 @@ use glam::{DVec3, IVec3, Quat, Vec3};
 
 pub const LAST: i32 = 8;
 pub const TILE: f64 = 12.;
+pub const LEG_METERS: f64 = TILE * LAST as f64;
+pub const ROUTE_METERS: f32 = (2. * LEG_METERS) as f32;
 pub const DECK: &str = "deck/";
 const WIDTH: f32 = 6.;
 const LIP: f32 = 1.;
