@@ -1,9 +1,9 @@
-// Input is scene-linear. Only the display transform calls exposeScene().
+// Input is scene-linear. Apply display exposure after sharpening and bloom.
 float3 finiteScene(float3 color) {
     return all(isfinite(color)) ? clamp(color,0.0,65504.0) : float3(0);
 }
-float3 exposeScene(float3 color,float ev) {
-    return finiteScene(color)*exp2(clamp(ev,-32.0,32.0));
+float displayExposureScale(float ev) {
+    return exp2(clamp(ev,-32.0,32.0));
 }
 
 uint luminanceBin(float3 hdr) {

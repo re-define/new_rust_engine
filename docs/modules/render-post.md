@@ -41,7 +41,7 @@ $$E_{t} = E_{\text{target}} + (E_{t-1} - E_{\text{target}})\exp(-k\,\Delta t), \
 [自动曝光](../../shaders/post/auto_exposure.slang)的直方图与适应在 `AsyncCompute` 队列共用视口的 272 B 缓冲。适应时清空桶并写入跨帧输出。首帧、帧号不连续、`CAMERA_FLAG_RESET_PROBES` 或上帧 EV 非有限时重置。仅触发 `CAMERA_FLAG_CAMERA_CUT` 的连续快速转向仍平滑适应。固定曝光与物理曝光不派发这两步。
 
 #### 曝光自适应 5 象限 Karis Bloom、CAS 与风格化半影
-- **Bloom**　`BloomPrefilterDownMip0` 读取 `prod::Exposure::NAME` 并与 `cs_tonemap` 共享 `shaders/core/lighting_exposure.slang` 的 `resolvedExposureEv`（读取本帧 `ExposureAdapt` 已更新的 `stamp == frame + 1` EV），按曝光缩放自适应阈值、软膝与保色相萤火虫上限，将 13-tap 采样拆为 5 个重叠 $2\times 2$ 象限分别乘以 $w_k = \frac{1}{1 + Y_k}$ 合成。上下采样采用 `10×10` / `9×9` LDS 瓦片预载。
+- **Bloom**　`BloomPrefilterDownMip0` 读取 `prod::Exposure::NAME` 并与 `cs_tonemap` 共享 `shaders/core/lighting_exposure.slang` 的 `resolvedExposureEv`（读取本帧 `ExposureAdapt` 已更新的 `stamp == frame + 1` EV），按曝光缩放自适应阈值、软膝与保色相萤火虫上限，将 13-tap 采样拆为 5 个重叠 $2\times 2$ 象限分别乘以 $w_k = \frac{1}{1 + Y_k}$ 合成。预滤波和降采样采用 `10×10` 与 `9×9` 共享瓦片。升采样直接取九个双线性样本，以 1、2、1 可分离权重归一化后叠加到目标级。显示阶段与光学回归共用 `displayExposureScale`，曝光量限制在 ±32 EV。
 - **CAS、半影与 ACES**　`gradePenumbra` 按场景线性亮度与反照率亮度之比定位明暗交界（`SHADING_EMITTER` 取单位反照率）。原生 TAA 在读取当前 HDR 与 `GBuf_Albedo` 时先调色再执行统计、钳制与混合（不重复处理历史，测光与 Bloom 消费调色后图像）；其他路径在 `cs_tonemap` 调色。`cs_tonemap` 对原生几何执行 5-tap CAS，合成 Bloom、应用曝光与 ACES 输出 sRGB；`DebugViewPass` 仅在调试视图 `1..=7` 内派发。
 
 #### 最终显示空间 HUD 合成

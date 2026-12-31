@@ -348,7 +348,7 @@ void cs_tonemap(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 g
     float2 uv = (float2(tid.xy) + 0.5) / texSize;
 
     float ev = resolvedExposureEv(cam, pc.exposure_bda);
-    float expScale = exp2(clamp(ev, -32.0, 32.0));
+    float expScale = displayExposureScale(ev);
 
     // True Post-TAA Contrast Adaptive Sharpening from LDS tile: exposure-normalized contrast +
     // clamped to local `[nbMin, nbMax]` to eliminate dark/bright ringing halos!

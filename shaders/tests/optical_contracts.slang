@@ -221,7 +221,10 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[14]=sizeof(SurfaceRecord)==32 && sizeof(RadianceRecord)==32;
     r[15]=sizeof(WorldVertex)==48 && sizeof(WorldSum)==STRIDE_WC_SUM && sizeof(GpuMaterial)==240 && sizeof(GpuVoxelCell)==24;
     float3 scene=float3(0.15,3.0,16.0);
-    r[16]=all(abs(exposeScene(scene,-1.0)*2.0-exposeScene(scene,0.0))<0.00001);
+    float3 hdrAtZero=finiteScene(scene)*displayExposureScale(0.0);
+    r[16]=all(hdrAtZero==scene) && all(abs(finiteScene(scene)*displayExposureScale(-1.0)*2.0-hdrAtZero)<0.00001)
+        && displayExposureScale(-40.0)==displayExposureScale(-32.0)
+        && displayExposureScale(40.0)==displayExposureScale(32.0);
     r[17]=luminanceBin(float3(asfloat(0x7f800000u)))==0 && luminanceBin(float3(asfloat(0x7fc00000u)))==0
         && luminanceBin(0)==0 && luminanceBin(1)>0 && luminanceBin(63000)==63;
     float ev=adaptTo(0,2,1.0/60.0,false);
