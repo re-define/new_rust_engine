@@ -64,6 +64,18 @@ impl SubmissionSlots {
         self.sequence = self.sequence.wrapping_add(1);
     }
 
+    fn finish_attempt<T>(
+        &self,
+        before: u64,
+        result: Result<T>,
+        discard: impl FnOnce(),
+    ) -> Result<T> {
+        if result.is_err() && self.sequence == before {
+            discard();
+        }
+        result
+    }
+
     fn finish_flush(&mut self, result: Result<()>) -> Result<()> {
         result?;
         self.in_flight.fill(0);
@@ -257,39 +269,53 @@ impl RenderWorker {
         let gpu_wait_ms = t_wait.elapsed().as_secs_f32() * 1000.0;
 
         let t0 = Instant::now();
-        let (packet, rdg_report) = self.pipeline.record(RenderFrame {
-            snapshot,
-            config,
-            workers: &self.workers,
-            cmd_pools: &self.cmd_pools,
-            gpu_scene: &mut self.gpu_scene,
-            assets: &self.assets,
-            transfer: &mut self.transfer,
-            frame_slot,
-            readback_rgba,
-            has_swapchain: self.has_swapchain,
-            gpu_profiler_active: self.rhi.gpu_profiler.will_sample(snapshot.time.frame_id)
-                || tr.enabled(),
+        let before = self.slots.sequence;
+        let result = self
+            .pipeline
+            .record(RenderFrame {
+                snapshot,
+                config,
+                workers: &self.workers,
+                cmd_pools: &self.cmd_pools,
+                gpu_scene: &mut self.gpu_scene,
+                assets: &self.assets,
+                transfer: &mut self.transfer,
+                frame_slot,
+                readback_rgba,
+                has_swapchain: self.has_swapchain,
+                gpu_profiler_active: self.rhi.gpu_profiler.will_sample(snapshot.time.frame_id)
+                    || tr.enabled(),
+            })
+            .and_then(|(packet, rdg_report)| {
+                let rt_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                let stats = if readback_rgba {
+                    let stats = self.rhi.submit_and_wait_notified(packet, |target| {
+                        self.slots.submitted(frame_slot, target);
+                    })?;
+                    // The synchronous wait completed. No slot wait remains for this packet.
+                    self.slots.in_flight[frame_slot] = 0;
+                    stats
+                } else {
+                    let target = self.rhi.submit_async(packet)?;
+                    self.slots.submitted(frame_slot, target);
+                    self.rhi.latest_stats()
+                };
+                Ok((rdg_report, rt_ms, stats))
+            });
+        let (rdg_report, rt_ms, rhi_stats) = self.slots.finish_attempt(before, result, || {
+            self.gpu_scene.discard_unsubmitted_view();
         })?;
-        let rt_ms = t0.elapsed().as_secs_f32() * 1000.0;
-
-        // Commit immediately after enqueue or synchronous completion. Neither
-        // a later readback failure nor delayed RHI errors undo a submission.
-        let (rhi_stats, rgba) = if readback_rgba {
-            let stats = self.rhi.submit_and_wait(packet)?;
-            self.slots.submitted(frame_slot, 0);
-            let bytes = self
-                .gpu_scene
-                .viewport
-                .targets
-                .readback_rgba8
-                .read_mapped()?
-                .to_vec();
-            (stats, Some(bytes))
+        let rgba = if readback_rgba {
+            Some(
+                self.gpu_scene
+                    .viewport
+                    .targets
+                    .readback_rgba8
+                    .read_mapped()?
+                    .to_vec(),
+            )
         } else {
-            let target_tl = self.rhi.submit_async(packet)?;
-            self.slots.submitted(frame_slot, target_tl);
-            (self.rhi.latest_stats(), None)
+            None
         };
 
         if tr.enabled() {
@@ -369,6 +395,32 @@ impl RenderWorker {
                 .collect(),
         ))
     }
+}
+
+#[test]
+fn recording_failure_rolls_back_only_until_packet_acceptance() {
+    let mut slots = SubmissionSlots::default();
+    let before = slots.sequence;
+    let (slot, _) = slots.current();
+    let mut discards = 0;
+    let failed = || Err::<(), _>(anyhow::anyhow!("frame failed"));
+    assert!(
+        slots
+            .finish_attempt(before, failed(), || discards += 1)
+            .is_err()
+    );
+    assert_eq!(slots.current(), (slot, 0));
+    assert_eq!(discards, 1);
+
+    // The same attempt failed in a synchronous wait, after its packet was sent.
+    slots.submitted(slot, 73);
+    assert!(
+        slots
+            .finish_attempt(before, failed(), || discards += 1)
+            .is_err()
+    );
+    assert_eq!(slots.in_flight[slot], 73);
+    assert_eq!(discards, 1);
 }
 
 #[test]

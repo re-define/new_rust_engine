@@ -161,6 +161,7 @@ impl RenderSystemGraph {
         demands: crate::DemandSet,
         rays: crate::config::RayDemand,
     ) -> Result<(RhiFramePacket, RdgCompileReport)> {
+        frame.gpu_scene.viewport.targets.begin_recording();
         let plan = self.graph.plan()?;
         let viewport_start_idx = plan
             .order

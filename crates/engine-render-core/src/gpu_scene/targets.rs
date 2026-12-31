@@ -20,7 +20,10 @@ use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MemoryClass, MemoryLocation,
     VulkanDevice,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 /// Bindless descriptor slots for the persistent (non-aliased) screen targets.
 #[derive(Clone, Copy, Debug)]
@@ -34,14 +37,71 @@ pub struct TargetBindlessSlots {
 }
 
 /// Persistent named compute buffer paired with its last-accessed frame ID for 32-frame LRU GC.
-pub(crate) struct CachedComputeBuffer {
-    pub buffer: GpuBuffer,
+pub(crate) struct CachedComputeBuffer<B = GpuBuffer> {
+    pub buffer: B,
     pub last_used_frame: u64,
+    // None keeps an unsubmitted allocation for a fresh retry without exposing
+    // it as previous history. Tag the recording attempt, not the simulation clock.
+    first_use: Option<u64>,
+}
+
+impl<B> CachedComputeBuffer<B> {
+    pub(crate) fn acquire<'a>(
+        slot: Entry<'a, &'static str, Self>,
+        frame: u64,
+        attempt: u64,
+        compatible: impl FnOnce(&B) -> bool,
+        allocate: impl FnOnce() -> Result<B>,
+        retire: impl FnOnce(B),
+    ) -> Result<(&'a B, bool)> {
+        let new = || -> Result<Self> {
+            Ok(Self {
+                buffer: allocate()?,
+                last_used_frame: frame,
+                first_use: Some(attempt),
+            })
+        };
+        match slot {
+            Entry::Vacant(slot) => Ok((&slot.insert(new()?).buffer, true)),
+            Entry::Occupied(slot) => {
+                let entry = slot.into_mut();
+                if compatible(&entry.buffer) {
+                    entry.last_used_frame = frame;
+                    let fresh = entry.first_use.is_none();
+                    if fresh {
+                        entry.first_use = Some(attempt);
+                    }
+                    Ok((&entry.buffer, fresh))
+                } else {
+                    let old = std::mem::replace(entry, new()?);
+                    // A failed first use never transferred ownership to the RHI.
+                    // Only storage that can still be referenced needs retirement.
+                    if old.first_use.is_some() {
+                        retire(old.buffer);
+                    }
+                    Ok((&entry.buffer, true))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn can_be_history(&self) -> bool {
+        self.first_use.is_some()
+    }
+
+    pub(super) fn discard_unsubmitted(pool: &mut HashMap<&'static str, Self>, attempt: u64) {
+        for entry in pool.values_mut() {
+            if entry.first_use == Some(attempt) {
+                entry.first_use = None;
+            }
+        }
+    }
 }
 
 /// Resolution-dependent persistent images, dynamically packed transient image & buffer pools,
 /// and visibility buffers.
 pub struct FrameRenderTargets {
+    pub(crate) recording_attempt: u64,
     pub(crate) compute_buffers: std::sync::Mutex<HashMap<&'static str, CachedComputeBuffer>>,
     /// Runtime type guard ensuring two features never alias a named buffer with incompatible element types.
     #[cfg(debug_assertions)]
@@ -75,6 +135,10 @@ pub struct FrameRenderTargets {
 }
 
 impl FrameRenderTargets {
+    pub(crate) fn begin_recording(&mut self) {
+        self.recording_attempt = self.recording_attempt.wrapping_add(1);
+    }
+
     /// Safely retire all persistent, transient, and reconstruction bindless descriptor slots
     /// and GPU allocations onto `deletions` at `retire_timeline` (zero slot leak on resize!).
     pub fn retire(
@@ -392,6 +456,7 @@ impl FrameRenderTargets {
             display_width: display[0],
             display_height: display[1],
             guides,
+            recording_attempt: 0,
             compute_buffers: Default::default(),
             #[cfg(debug_assertions)]
             compute_buffer_types: Default::default(),
@@ -478,4 +543,73 @@ impl TargetBindlessSlots {
             taa_u: [taa0.storage_slot, taa1.storage_slot],
         }
     }
+}
+
+#[test]
+fn failed_recording_cannot_publish_uncleared_compute_storage() -> Result<()> {
+    // Use the actual cache admission path with CPU allocation identities.
+    let mut pool = HashMap::new();
+    let mut retired = Vec::new();
+    let acquire = |pool: &mut HashMap<&'static str, CachedComputeBuffer<u64>>,
+                   name: &'static str,
+                   frame: u64,
+                   size: u64,
+                   retired: &mut Vec<u64>| {
+        CachedComputeBuffer::acquire(
+            pool.entry(name),
+            1, // Repeated simulation frame, independent recording attempts.
+            frame,
+            |b| *b == size,
+            || Ok(size),
+            |old| retired.push(old),
+        )
+        .map(|(_, fresh)| fresh)
+    };
+    assert!(acquire(&mut pool, "existing", 6, 64, &mut retired)?);
+    assert!(acquire(&mut pool, "resize", 6, 32, &mut retired)?);
+    // Frame 7 records first clears for the new and replaced buffers.
+    assert!(!acquire(&mut pool, "existing", 7, 64, &mut retired)?);
+    assert!(acquire(&mut pool, "new", 7, 128, &mut retired)?);
+    assert!(acquire(&mut pool, "resize", 7, 256, &mut retired)?);
+    assert_eq!(retired, [32]);
+    // A subsequent allocation fails, so none of frame 7's clears are submitted.
+    let failed = CachedComputeBuffer::acquire(
+        pool.entry("existing"),
+        1,
+        7,
+        |_| false,
+        || anyhow::bail!("allocation failed"),
+        |old| retired.push(old),
+    );
+    assert!(failed.is_err());
+    CachedComputeBuffer::discard_unsubmitted(&mut pool, 7);
+    assert!(!pool["new"].can_be_history());
+    assert!(!pool["resize"].can_be_history());
+    assert!(pool["existing"].can_be_history());
+    assert!(
+        acquire(&mut pool, "new", 8, 128, &mut retired)?,
+        "lost first clear"
+    );
+    assert!(acquire(&mut pool, "resize", 8, 256, &mut retired)?);
+    assert!(!acquire(&mut pool, "existing", 8, 64, &mut retired)?);
+    // Repeated failures must not grow the deferred queue or reallocate.
+    for frame in 8..12 {
+        CachedComputeBuffer::discard_unsubmitted(&mut pool, frame);
+        let (_, fresh) = CachedComputeBuffer::acquire(
+            pool.entry("new"),
+            1,
+            frame + 1,
+            |b| *b == 128,
+            || anyhow::bail!("unexpected allocation"),
+            |old| retired.push(old),
+        )?;
+        assert!(fresh);
+    }
+    assert!(!acquire(&mut pool, "new", 13, 128, &mut retired)?);
+    // Replacing an unsubmitted allocation drops it without a GPU retirement.
+    assert!(acquire(&mut pool, "resize", 13, 512, &mut retired)?);
+    assert_eq!(retired, [32]);
+    assert!(acquire(&mut pool, "new", 13, 256, &mut retired)?);
+    assert_eq!(retired, [32, 128]);
+    Ok(())
 }

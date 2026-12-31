@@ -47,7 +47,7 @@ Studio 从当帧流送统计发布动态休眠与重建计数，入口为 `ecs.s
 
 游戏线程在 [`EngineRuntime::step_frame`](../../crates/engine-runtime/src/runtime.rs) 取回已退役的 CPU 缓冲，不等待上一帧。仿真生成快照后追加诊断 HUD，按视图和面板状态生成本帧配置。派发新快照前，游戏线程取回任何在途的渲染结果。渲染线程结束对快照的读取后，`RenderSnapshot::into_buffers` 释放共享页引用并归还瞬态列。游戏线程核对指标帧号与 `SnapshotBuffers.skin_frame` 后才接纳回执。普通流水线通常在第 N 帧复用第 N−2 帧的 CPU 缓冲。
 
-[提交槽](../../crates/engine-runtime/src/render_thread/worker.rs)按 RHI 的提交次序轮转，同一游戏帧的多个视口可以占用不同槽。先等待选中槽的旧时间线，再录制。等待、录制或入队失败时保留原槽和等待值。异步入队成功立即登记新时间线，同步提交完成后登记零。两者都在读回像素前推进序号，后续回读或异步执行出错不会撤销提交。排空成功只清空等待值，保留轮转位置。
+[提交槽](../../crates/engine-runtime/src/render_thread/worker.rs)按 RHI 的提交次序轮转，同一游戏帧的多个视口可以占用不同槽。先等待选中槽的旧时间线，再录制。等待旧槽、录制或入队失败时保留原槽和等待值。同步与异步提交都在 [RHI 接收包](../../crates/engine-rhi-vulkan/src/rhi_thread.rs)后立即登记新时间线并推进序号。同步等待成功才将该槽等待值清零。接收后的等待、执行或回读错误都不撤销提交。排空成功只清空等待值，保留轮转位置。
 
 #### 渲染回执、热切换回滚与工作台按需订阅
 

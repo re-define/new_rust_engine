@@ -90,6 +90,7 @@
 - **Push Constant 编译期 ABI 校验（`assert_push_abi!`）**：`engine-shader-build` 在内存中反射每个 SPIR-V 的 `StorageClass::PushConstant` 字节跨度导出 `<SYM>_PUSH_BYTES`，`engine-render-core` 导出 `assert_push_abi!` 宏并在 `engine-render-core` 与全部 7 个核心 `render-*` 包中覆盖每一条 GPU 派发与光栅 Push 结构体。
 - `RhiFramePacket::prepare_submission()` 入队前校验因果不变量（前向批次等待、传递规约去重、外部内核回退合法性、32 槽 Split-Event 配对、帧尾 `AsyncCompute/Transfer` 汇合至最末 `Graphics` 批次）。`parallel_record_compute_batches` 折叠连续 Compute/Transfer 为 `ParallelSecondary` 前，逐 Pass 调用 `ResourceAuditFrame::audit_pass(queue, pass)`。
 - **多视口同帧提交槽位**：`RenderFrame::frame_slot` 与 `RhiExecutor` 按单调提交计数 `submission_seq % MAX_FRAMES_IN_FLIGHT`（`total_submitted % MAX_FRAMES_IN_FLIGHT`）轮转并等待对应时间线，禁止用 `frame_id % MAX_FRAMES_IN_FLIGHT` 推导槽位。
+- [视口计算缓冲](../crates/engine-render-core/src/context/buffers.rs)首次分配或更换后，本次录制若在入队前失败，宿主调用 `GpuSceneCache::discard_unsubmitted_view` 重置该视口历史。失败帧首次使用的分配不能充当上一帧数据，同尺寸重试保留分配并重新初始化。RHI 接收包后禁止撤销。
 - 提交、排空与交换链移交同时等待对应回执与 RHI 线程退出通知：回执已交付时优先消费，线程异常退出时上报首个保存错误，工作队列中残留发送端不阻塞等待方，且退出通知不改变 GPU 时间线。
 
 ### 3.2 `RenderSystem`、`BlackboardSlot`、`WorldExtractor` 与 `RayScene`

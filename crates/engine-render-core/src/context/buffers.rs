@@ -8,7 +8,6 @@ use crate::{
 use anyhow::Result;
 use engine_rhi::BufferUsage;
 use std::any::TypeId;
-use std::collections::hash_map::Entry;
 
 impl RenderContext<'_> {
     /// A uint4 trailer records the actual submitted frame, jitter and
@@ -47,7 +46,7 @@ impl RenderContext<'_> {
                 .lock()
                 .unwrap();
             pool.get_mut(names[ping ^ 1])
-                .filter(|b| b.buffer.size == bytes)
+                .filter(|b| b.buffer.size == bytes && b.can_be_history())
                 .map(|b| {
                     b.last_used_frame = self.snapshot.time.frame_id;
                     ComputeBuffer {
@@ -79,45 +78,27 @@ impl RenderContext<'_> {
             .compute_buffers
             .lock()
             .unwrap();
-        let (buf, fresh) = match pool.entry(name) {
-            Entry::Occupied(e) => {
-                let entry = e.into_mut();
-                if entry.buffer.size == bytes && entry.buffer.usage.contains(usage) {
-                    entry.last_used_frame = frame_id;
-                    (&entry.buffer, false)
-                } else {
-                    // Auto-reallocate cleanly when a config toggle changes buffer size or usage.
-                    let replacement = engine_rhi_vulkan::GpuBuffer::new(
-                        self.gpu_scene.shared.device.clone(),
-                        engine_rhi_vulkan::MemoryClass::Compute,
-                        name,
-                        bytes,
-                        usage,
-                        engine_rhi_vulkan::MemoryLocation::GpuOnly,
-                    )?;
-                    let old = std::mem::replace(&mut entry.buffer, replacement);
-                    entry.last_used_frame = frame_id;
-                    let retire_tl = self.gpu_scene.shared.device.reserved_graphics_timeline()
-                        + engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT as u64;
-                    self.gpu_scene.shared.deletions.push(retire_tl, old);
-                    (&entry.buffer, true)
-                }
-            }
-            Entry::Vacant(e) => {
-                let inserted = e.insert(CachedComputeBuffer {
-                    buffer: engine_rhi_vulkan::GpuBuffer::new(
-                        self.gpu_scene.shared.device.clone(),
-                        engine_rhi_vulkan::MemoryClass::Compute,
-                        name,
-                        bytes,
-                        usage,
-                        engine_rhi_vulkan::MemoryLocation::GpuOnly,
-                    )?,
-                    last_used_frame: frame_id,
-                });
-                (&inserted.buffer, true)
-            }
-        };
+        let (buf, fresh) = CachedComputeBuffer::acquire(
+            pool.entry(name),
+            frame_id,
+            self.gpu_scene.viewport.targets.recording_attempt,
+            |buffer| buffer.size == bytes && buffer.usage.contains(usage),
+            || {
+                engine_rhi_vulkan::GpuBuffer::new(
+                    self.gpu_scene.shared.device.clone(),
+                    engine_rhi_vulkan::MemoryClass::Compute,
+                    name,
+                    bytes,
+                    usage,
+                    engine_rhi_vulkan::MemoryLocation::GpuOnly,
+                )
+            },
+            |old| {
+                let retire_tl = self.gpu_scene.shared.device.reserved_graphics_timeline()
+                    + engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT as u64;
+                self.gpu_scene.shared.deletions.push(retire_tl, old);
+            },
+        )?;
         let id = if fresh {
             rdg.track_buffer(buf.handle)
         } else {

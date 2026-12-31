@@ -12,6 +12,7 @@ impl RenderSystemGraph {
     /// `GPUScene` instance/skin/light sync, `.ndag`/SVT/RVT streaming, and `RayScene` updates
     /// once per frame before any viewport records its RDG passes.
     pub fn tick_world_scene(&self, frame: &mut RenderFrame<'_>) -> Result<WorldTickState> {
+        frame.gpu_scene.viewport.targets.begin_recording();
         anyhow::ensure!(
             frame.config.options.ray_backend == frame.gpu_scene.world.geom_streaming.ray_backend,
             "changing the ray acceleration backend requires a new GPU scene"

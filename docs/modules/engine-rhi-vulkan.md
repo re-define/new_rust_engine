@@ -86,6 +86,8 @@
 - **动态网格与模板共享**　`KhrBlasIndices::new` 上传只读 `u32` 索引并校验非空三元组及最大索引；`KhrBlasTemplate::new(&indices, vertex_count, opaque)` 查询一次[构建尺寸](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetAccelerationStructureBuildSizesKHR.html) 并持有一份覆盖构建/更新的对齐临时缓冲；`KhrBlas::build_dynamic(&template, positions)` 为每份姿态分配独立顶点与加速结构存储并通过 `Arc` 共享模板的索引和临时缓冲。共享临时缓冲的构建须拆分为独立命令，禁止同一命令多个 `pInfos` 重叠临时区（[构建与同步约束](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBuildAccelerationStructuresKHR.html)）。
 - **同步、原地更新与审计**　`AccelerationBuild::record` 在每条命令后发出 `ACCELERATION_STRUCTURE_BUILD_KHR` 加速结构读写屏障（`SHADER_WRITE` 仅配合含 `COMPUTE_SHADER` 的目标阶段，符合 [VUID-03909](https://docs.vulkan.org/spec/latest/chapters/synchronization.html#VUID-VkMemoryBarrier2-srcAccessMask-03909)）。动态构建启用 `PREFER_FAST_BUILD | ALLOW_UPDATE`，`refit(positions)` 复原同顶点数量/拓扑/不透明标志且须在上次读取提交完成后写入 `CpuToGpu` 顶点内存。资源校验开启时，`KhrBlasPool::declare` 按本帧活跃网格登记一次 `KhrBlasIndices`，仅对发生构建/更新的模板登记临时区，由 `KhrBlasBuild::validate` 在提交时复核设备地址、临时缓冲范围和加速结构句柄。
 
+`submit_and_wait_notified` 在入队成功后立即把已保留时间线交给渲染线程，之后才等回执。接收前失败可以取消首次使用，接收后失败仍须保留槽位和退役责任。
+
 ## 修改与扩展
 
 [同步阶段转换](../../crates/engine-rhi-vulkan/src/convert.rs)将光栅化前着色阶段集合映射到 `VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT`。它按设备支持的阶段展开，覆盖网格着色器并避免给缺少 Mesh 扩展的设备指定该扩展位。见 [Vulkan 同步阶段定义](https://docs.vulkan.org/refpages/latest/refpages/source/VkPipelineStageFlagBits2.html)。

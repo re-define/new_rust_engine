@@ -195,8 +195,19 @@ impl RhiThread {
     }
 
     pub fn submit_and_wait(&self, packet: RhiFramePacket) -> Result<RhiStats> {
+        self.submit_and_wait_notified(packet, |_| {})
+    }
+
+    /// Report packet ownership immediately after enqueue. A later wait error
+    /// must not cause the producer to roll back resources the RHI can still use.
+    pub fn submit_and_wait_notified(
+        &self,
+        packet: RhiFramePacket,
+        enqueued: impl FnOnce(u64),
+    ) -> Result<RhiStats> {
         let (tx, rx) = bounded(1);
-        self.enqueue(packet, Some(tx))?;
+        let target = self.enqueue(packet, Some(tx))?;
+        enqueued(target);
         self.replies.wait(rx, "synchronous frame submission")?
     }
 

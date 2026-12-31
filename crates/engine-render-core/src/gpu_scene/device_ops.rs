@@ -46,6 +46,19 @@ impl GpuSceneCache {
         self.shared
             .pipeline_registry
             .retire_all(&self.shared.deletions, retire_timeline);
+        self.reset_view_histories();
+    }
+
+    /// A failed recording never ran its first-use clears. Preserve allocations from
+    /// older submissions, but prevent any history lookup from accepting this view.
+    /// Only call this before ownership of the packet passes to the RHI.
+    pub fn discard_unsubmitted_view(&mut self) {
+        let pool = self.viewport.targets.compute_buffers.get_mut().unwrap();
+        CachedComputeBuffer::discard_unsubmitted(pool, self.viewport.targets.recording_attempt);
+        self.reset_view_histories();
+    }
+
+    fn reset_view_histories(&mut self) {
         self.viewport.view_history = crate::history::ViewHistory::default();
         self.viewport.key_history = light_history::KeyHistory::default();
         self.viewport.reset_reconstruction = true;
