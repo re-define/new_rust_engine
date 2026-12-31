@@ -25,6 +25,10 @@
 
 对于无索引、只匹配到一条循环片段的角色，可在 `UafInstance.wanted_play_rate` 给出正的播放倍率区间。仿真调用 `MotionBank::loop_playback_rate`，用整周期水平位移和时长估算参考速度，按实际移动速度调节节奏。静止片段、多个片段、无效范围或未设置倍率的实例沿用默认规则。显式指定动作仍以场景给出的速度为准。
 
+### 项目动作库
+
+[动作库加载](../../crates/engine-uaf/src/motion_bank.rs)区分项目和独立工具。项目使用 `load_from_assets` 或带注册表的变体。库目录、导入子库和各文件以项目资产根为界，禁止绝对路径、父目录跳转和指向根外的链接。[读取器](../../crates/engine-uaf/src/motion_bank/files.rs)记录主库、子库片段、骨架映射、搜索数据、动作配置、图和轨道中实际消费的相对路径。缺省图仍可使用。工具通过 `load_from_dir` 加载的外部子库没有项目来源，无法直接导出。
+
 ### 姿态搜索的骨骼位置
 
 [骨骼位置通道](../../crates/engine-uaf/src/motion_bank/pose_search/features/position.rs)在建库与查询时共用源骨架前向运动学。`bank.json` 可按 `bones` 顺序提供 `bone_parents`（根为 `null`，父索引小于子索引）与 `bind_translations`（逐骨局部绑定平移，米）。旧库未指定父表时沿用语义骨链推断。

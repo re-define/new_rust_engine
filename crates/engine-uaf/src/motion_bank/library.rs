@@ -23,9 +23,9 @@ pub(super) struct Linked {
     pub primary_samples: usize,
 }
 
-fn manifest(dir: &Path) -> Result<BankManifest> {
+fn manifest(files: &mut BankFiles, dir: &Path) -> Result<BankManifest> {
     let path = dir.join("bank.json");
-    let file = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    let file = files.required(&path)?;
     let data: BankManifest =
         serde_json::from_slice(&file).with_context(|| format!("parse {}", path.display()))?;
     ensure!(
@@ -56,7 +56,11 @@ fn manifest(dir: &Path) -> Result<BankManifest> {
     ensure!(
         data.bind_translations.is_empty()
             || (data.bind_translations.len() == data.bones.len()
-                && data.bind_translations.iter().flatten().all(|v| v.is_finite())),
+                && data
+                    .bind_translations
+                    .iter()
+                    .flatten()
+                    .all(|v| v.is_finite())),
         "bind_translations must be empty or one finite local translation per bone in {}",
         path.display()
     );
@@ -64,8 +68,12 @@ fn manifest(dir: &Path) -> Result<BankManifest> {
 }
 
 impl Linked {
-    pub fn load(dir: &Path) -> Result<Self> {
-        let mut root = manifest(dir)?;
+    pub fn load(
+        files: &mut BankFiles,
+        primary_cfg: Option<&crate::AbstractSkeletonConfig>,
+    ) -> Result<Self> {
+        let dir = Path::new("");
+        let mut root = manifest(files, dir)?;
         let imports = std::mem::take(&mut root.libraries);
         let main = std::mem::take(&mut root.clips);
         let mut data = Self {
@@ -76,7 +84,7 @@ impl Linked {
             pose_rotations: Vec::new(),
             primary_samples: 0,
         };
-        data.append(dir, main, None, None)?;
+        data.append(files, dir, main, None, None)?;
         data.primary_samples = data.poses.len();
         let mut namespaces = HashSet::new();
         for import in imports {
@@ -87,8 +95,9 @@ impl Linked {
                     && namespaces.insert(import.namespace.clone()),
                 "invalid or duplicate library '{ns}'"
             );
-            let path = dir.join(&import.path);
-            let other = manifest(&path)?;
+            let path = &import.path;
+            let other = manifest(files, path)
+                .with_context(|| format!("load motion library '{ns}' at {}", path.display()))?;
             ensure!(
                 data.manifest.fps == other.fps,
                 "incompatible frame rate in library '{ns}'"
@@ -97,23 +106,17 @@ impl Linked {
                 other.libraries.is_empty(),
                 "library '{ns}' must contain direct clips only"
             );
-            let primary_abs_path = dir.join("abstract-skeleton.json");
-            let import_abs_path = path.join("abstract-skeleton.json");
-            let allow_retarget =
-                import.retarget || primary_abs_path.exists() || import_abs_path.exists();
             let remap = if data.manifest.bones == other.bones {
                 None
             } else {
+                let i_cfg: Option<crate::AbstractSkeletonConfig> =
+                    files.optional_json(&path.join("abstract-skeleton.json"))?;
                 ensure!(
-                    allow_retarget,
+                    import.retarget || primary_cfg.is_some() || i_cfg.is_some(),
                     "incompatible skeleton in library '{ns}' (enable retarget or provide abstract-skeleton.json)"
                 );
-                let p_cfg: Option<crate::AbstractSkeletonConfig> =
-                    load_optional_json(&primary_abs_path)?;
-                let i_cfg: Option<crate::AbstractSkeletonConfig> =
-                    load_optional_json(&import_abs_path)?;
                 let primary_abs =
-                    crate::create_default_bindings(&data.manifest.bones, p_cfg.as_ref())?;
+                    crate::create_default_bindings(&data.manifest.bones, primary_cfg)?;
                 let import_abs = crate::create_default_bindings(&other.bones, i_cfg.as_ref())?;
                 let map = primary_abs.label_binding.map_bones_from(
                     &other.bones,
@@ -126,7 +129,7 @@ impl Linked {
                 );
                 Some((other.bones.len(), map))
             };
-            data.append(&path, other.clips, Some(ns), remap.as_ref())?;
+            data.append(files, path, other.clips, Some(ns), remap.as_ref())?;
         }
         let mut names = HashSet::new();
         for (_, name) in &data.clips {
@@ -137,6 +140,7 @@ impl Linked {
 
     fn append(
         &mut self,
+        files: &mut BankFiles,
         dir: &Path,
         entries: Vec<BankClipEntry>,
         namespace: Option<&str>,
@@ -161,7 +165,7 @@ impl Linked {
             offset = end;
         }
         let path = dir.join("poses.bin");
-        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let bytes = files.required(&path)?;
         let source_bones = remap.map_or(self.manifest.bones.len(), |(n, _)| *n);
         let width = 28 + 4 * source_bones;
         let len = offset - first;

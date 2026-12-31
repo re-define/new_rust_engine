@@ -8,6 +8,7 @@ mod tests;
 pub(crate) use clip::{Clip, TraversalSample};
 pub use state::AnimState;
 
+use crate::motion_bank::BankFiles;
 use crate::program::GraphCompileEnv;
 use crate::traversal::Variant;
 use crate::{CompactPose, MotionBank, PhysicsAnimFeedback};
@@ -15,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use engine_core::motion::TraversalKind;
 use glam::{Quat, Vec3};
 use serde::Deserialize;
-use std::{fs, path::Path};
+use std::path::Path;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,14 +65,14 @@ impl AnimationGraph {
     }
 
     pub(crate) fn load(
-        dir: &Path,
+        files: &mut BankFiles,
         profile: Option<&crate::CharacterProfile>,
         fps: f32,
         env: GraphCompileEnv<'_>,
     ) -> Result<Self> {
-        let path = dir.join("pose-graphs/locomotion.json");
-        let rules: Rules = if path.exists() {
-            serde_json::from_slice(&fs::read(path)?)?
+        let path = Path::new("pose-graphs/locomotion.json");
+        let rules: Rules = if let Some(rules) = files.optional_json(path)? {
+            rules
         } else {
             Rules {
                 priority: vec![
@@ -118,10 +119,10 @@ impl AnimationGraph {
                 .all(|x| x.is_finite() && *x > 0.),
             "invalid locomotion graph"
         );
-        let program_path = dir.join("pose-graphs/evaluation.json");
-        let json = match fs::read(&program_path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let program_path = Path::new("pose-graphs/evaluation.json");
+        let json = match files.optional(program_path)? {
+            Some(bytes) => bytes,
+            None => {
                 // The default program is a property of the evaluator. A standalone
                 // runtime must not depend on any installed character or scene.
                 serde_json::to_vec(&serde_json::json!({
@@ -139,7 +140,6 @@ impl AnimationGraph {
                     ]
                 }))?
             }
-            Err(e) => return Err(e.into()),
         };
         let evaluation = crate::EvaluationGraph::compile_with_env(&json, env)
             .with_context(|| format!("compile {}", program_path.display()))?;
@@ -159,7 +159,7 @@ impl AnimationGraph {
                             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
                     "invalid action name"
                 );
-                let clip = Clip::load(dir, name, bones.len(), Some(profile))?
+                let clip = Clip::load(files, name, bones.len(), Some(profile))?
                     .with_context(|| format!("missing traversal track {name}"))?;
                 let variant = Variant::new(name, clip, spec, fps)?;
                 ensure!(
@@ -172,10 +172,10 @@ impl AnimationGraph {
         Ok(Self {
             evaluation,
             rules,
-            jump: Clip::load(dir, "jump", bones.len(), profile)?,
+            jump: Clip::load(files, "jump", bones.len(), profile)?,
             variants,
-            slide: Clip::load(dir, "slide", bones.len(), profile)?,
-            dash: Clip::load(dir, "dash", bones.len(), profile)?,
+            slide: Clip::load(files, "slide", bones.len(), profile)?,
+            dash: Clip::load(files, "dash", bones.len(), profile)?,
             chest: bones
                 .iter()
                 .position(|b| b.to_lowercase().contains("chest")),

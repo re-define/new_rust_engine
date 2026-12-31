@@ -91,14 +91,16 @@ pub fn spawn(builder: &mut SceneBuilder<'_>, root: &Path) -> Result<EntityId> {
         ShadingModel::PBR,
     )?;
     let rig = *model.skeletons.first().context("runner has no skeleton")?;
-    let motion = root.join("skyway/runner");
+    let motion = Path::new("skyway/runner");
+    let bank = Arc::new(MotionBank::load_from_assets(root, motion)?);
     for name in ["jump", "dash", "slide", "mantle"] {
         let path = motion.join("traversal").join(format!("{name}.bin"));
-        let file = std::fs::metadata(&path)
-            .with_context(|| format!("runner needs the {name} track at {}", path.display()))?;
-        ensure!(file.is_file(), "expected a file at {}", path.display());
+        ensure!(
+            bank.asset_inputs()?.any(|(input, _, _)| input == path),
+            "runner needs the {name} track at {}",
+            path.display()
+        );
     }
-    let bank = Arc::new(MotionBank::load_from_dir(&motion)?);
     let profile = bank
         .profile
         .as_ref()

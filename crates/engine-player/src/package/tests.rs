@@ -13,8 +13,43 @@ impl GameProject for EmptyProject {
     const ACTIONS: &'static [&'static str] = &["move", "trigger"];
 
     fn register(registry: &mut SceneRegistry<SceneClock>) -> Result<()> {
-        register_project_builder(registry)
+        register_project_builder(registry)?;
+        registry.register("animated", build_animated, |eye| eye)
     }
+}
+
+fn build_animated(
+    builder: &mut engine_sim::SceneBuilder<'_>,
+    assets: &Path,
+    _: usize,
+) -> Result<SceneClock> {
+    use engine_sim::authoring::{MotionBank, SkeletonAsset, TraitStack};
+    let bank = MotionBank::load_from_assets(assets, Path::new("hero"))?;
+    let skeleton = builder.assets().insert_named(
+        "hero",
+        SkeletonAsset {
+            name: "rig".into(),
+            joint_names: bank.bone_names.clone(),
+            parents: vec![None],
+            inverse_bind_matrices: vec![Default::default()],
+            bind_local_transforms: vec![Default::default()],
+        },
+    );
+    builder.set_locomotion_for_skeleton(skeleton, bank.into(), TraitStack::default());
+    Ok(SceneClock {
+        hour: 12.,
+        cycle_seconds: 0.,
+        audit_shots: &[],
+        video_cycle_multiplier: 1.,
+        sky: |hour| engine_sim::CelestialFrame {
+            hour,
+            phase: "day",
+            true_sun_dir: [0., 1., 0.].into(),
+            true_moon_dir: [0., -1., 0.].into(),
+            exposure_ev: 0.,
+            wind_strength: 0.,
+        },
+    })
 }
 
 fn manifest() -> serde_json::Value {
@@ -30,6 +65,91 @@ fn manifest() -> serde_json::Value {
 fn write_project(data: &Path, document: serde_json::Value) -> Result<Project> {
     fs::write(data.join("game.json"), serde_json::to_vec(&document)?)?;
     Project::open::<EmptyProject>(&data.join("game.json"), None)
+}
+
+#[test]
+fn publishing_preserves_authored_motion_and_rejects_silent_fallback_or_drift() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let root = source.path();
+    let scene = create_new_project(&root.join("zone"), "Animated")?;
+    let mut description: serde_json::Value = read_json(&scene)?;
+    description["builder"] = json!("animated");
+    fs::write(scene, description.to_string())?;
+    let hero = root.join("assets/hero");
+    let library = hero.join("extra");
+    fs::create_dir_all(&library)?;
+    let mut bank = json!({
+        "version":1,"fps":30,"bones":["hips"],"clips":[{"name":"take","frames":2}]
+    });
+    fs::write(library.join("bank.json"), bank.to_string())?;
+    bank["libraries"] = json!([{"namespace":"shared","path":"extra"}]);
+    fs::write(hero.join("bank.json"), bank.to_string())?;
+    let mut row = [0_f32; 32];
+    row[31] = 1.;
+    let poses = row
+        .repeat(2)
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    for dir in [&hero, &library] {
+        fs::write(dir.join("poses.bin"), &poses)?;
+    }
+    let graph = r#"{"root":"play","parameters":{"marker":true},
+        "nodes":[{"id":"play","op":"sequence","clip":"shared/take"}]}"#;
+    fs::create_dir(hero.join("pose-graphs"))?;
+    fs::write(hero.join("pose-graphs/evaluation.json"), graph)?;
+    fs::write(hero.join("draft.txt"), "local editor notes")?;
+
+    let stage = tempfile::tempdir()?;
+    let data = stage.path().join("data");
+    let mut doc = manifest();
+    // The main file is also declared manually. All remaining inputs are implicit.
+    doc["assets"] = json!(["hero/bank.json"]);
+    let mut project = write_project(root, doc.clone())?;
+    let Prepared {
+        ctx,
+        copies,
+        motion,
+    } = Prepared::load(&project, &data)?;
+    project
+        .scene
+        .cook_cells(&ctx.world, &ctx.assets, &data.join("zone"), 0)?;
+    drop(ctx);
+    copies.copy()?;
+    source.close()?;
+    let staged = write_project(&data, doc)?;
+    assert!(!staged.assets.join("hero/draft.txt").exists());
+    let loaded = verify_contents(&staged, Some(&motion))?;
+    let (bank, _) = loaded.locomotion_sets.values().next().unwrap();
+    assert!(bank.graph.evaluation().parameter("marker").is_some());
+    assert!(bank.sample_range_by_prefix("shared/take").is_some());
+    drop(loaded);
+
+    let path = staged.assets.join("hero/pose-graphs/evaluation.json");
+    // Equal length, still valid, but a different program.
+    fs::write(&path, graph.replace("marker", "marked"))?;
+    let changed = verify_contents(&staged, Some(&motion))
+        .err()
+        .context("accepted changed graph")?;
+    assert!(
+        changed.to_string().contains("changed staged motion input")
+            && changed.to_string().contains("evaluation.json"),
+        "{changed:#}"
+    );
+    fs::remove_file(path)?;
+    let missing = verify_contents(&staged, Some(&motion))
+        .err()
+        .context("accepted missing graph")?;
+    assert!(
+        missing.to_string().contains("missing staged motion input")
+            && missing.to_string().contains("evaluation.json"),
+        "{missing:#}"
+    );
+    // Authoring the same project with no custom graph is intentionally legal.
+    let defaulted = verify(&staged)?;
+    let (bank, _) = defaulted.locomotion_sets.values().next().unwrap();
+    assert!(bank.graph.evaluation().parameter("marker").is_none());
+    Ok(())
 }
 
 #[test]

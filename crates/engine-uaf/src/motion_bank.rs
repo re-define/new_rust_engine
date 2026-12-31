@@ -5,7 +5,6 @@ use engine_assets::Asset;
 use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::ops::Range;
 use std::path::Path;
 
@@ -39,6 +38,8 @@ struct BankManifest {
     bind_translations: Vec<[f32; 3]>,
 }
 
+mod files;
+pub(crate) use files::BankFiles;
 mod library;
 mod pose_search;
 pub use pose_search::{
@@ -80,8 +81,9 @@ pub struct CharacterProfile {
     pub actions: HashMap<String, ActionSpec>,
 }
 
-/// A motion bank directory contains `{bank.json, poses.bin, search.json, character-profile.json}`.
+/// Linked motion samples, the compiled graph and their optional authoring data.
 pub struct MotionBank {
+    inputs: Option<files::Inputs>,
     pub graph: crate::AnimationGraph,
     pub fps: f32,
     pub bone_names: Vec<String>,
@@ -147,11 +149,43 @@ impl MotionBank {
         Ok(())
     }
 
+    /// Load an unrestricted standalone bank. Use load_from_assets for a game project.
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         Self::load_with_registry(dir, &crate::TraitRegistry::default())
     }
 
     pub fn load_with_registry(dir: &Path, registry: &crate::TraitRegistry) -> Result<Self> {
+        Self::load(BankFiles::standalone(dir), registry)
+    }
+
+    /// Project banks use portable asset-relative paths and reject escaping links before reads.
+    pub fn load_from_assets(root: &Path, dir: &Path) -> Result<Self> {
+        Self::load_from_assets_with_registry(root, dir, &crate::TraitRegistry::default())
+    }
+
+    pub fn load_from_assets_with_registry(
+        root: &Path,
+        dir: &Path,
+        registry: &crate::TraitRegistry,
+    ) -> Result<Self> {
+        Self::load(BankFiles::project(root, dir)?, registry)
+            .with_context(|| format!("load motion bank {}", dir.display()))
+    }
+
+    /// Asset-relative path, length and CRC-32 of each file used by this project bank.
+    /// Standalone loads have no project root, so they cannot be safely republished.
+    pub fn asset_inputs(&self) -> Result<impl Iterator<Item = (&Path, u64, u32)>> {
+        let inputs = self.inputs.as_ref().context(
+            "untracked motion bank: project builders must use MotionBank::load_from_assets",
+        )?;
+        Ok(inputs
+            .iter()
+            .map(|(path, &(bytes, crc))| (path.as_path(), bytes, crc)))
+    }
+
+    fn load(mut files: BankFiles, registry: &crate::TraitRegistry) -> Result<Self> {
+        let abs_cfg: Option<crate::AbstractSkeletonConfig> =
+            files.optional_json(Path::new("abstract-skeleton.json"))?;
         let library::Linked {
             manifest,
             clips,
@@ -159,10 +193,10 @@ impl MotionBank {
             pose_rotations,
             features,
             primary_samples,
-        } = library::Linked::load(dir)?;
+        } = library::Linked::load(&mut files, abs_cfg.as_ref())?;
 
-        let index_path = dir.join("search.json");
-        let kd_tree = match load_optional_json::<SearchJsonFile>(&index_path)? {
+        let index_path = Path::new("search.json");
+        let kd_tree = match files.optional_json::<SearchJsonFile>(index_path)? {
             None => None,
             Some(file) => {
                 file.tree
@@ -173,7 +207,7 @@ impl MotionBank {
         };
 
         let profile: Option<CharacterProfile> =
-            load_optional_json(&dir.join("character-profile.json"))?;
+            files.optional_json(Path::new("character-profile.json"))?;
 
         let fps = manifest.fps as f32;
         let (cumulative_root_xz, valid_runway, cycle_travel) =
@@ -191,8 +225,6 @@ impl MotionBank {
             ],
         );
 
-        let abs_cfg: Option<crate::AbstractSkeletonConfig> =
-            load_optional_json(&dir.join("abstract-skeleton.json"))?;
         let abstract_skeleton = crate::create_default_bindings(&manifest.bones, abs_cfg.as_ref())?;
         let bone_parents = manifest.bone_parents.or_else(|| {
             infer_default_bone_parents(&abstract_skeleton.label_binding, &manifest.bones)
@@ -225,13 +257,16 @@ impl MotionBank {
             abstract_skeleton: Some(&abstract_skeleton),
             attribute_schema: Some(&attribute_schema),
         };
-        let graph = crate::AnimationGraph::load(dir, profile.as_ref(), fps, compile_env)?;
+        let graph = crate::AnimationGraph::load(&mut files, profile.as_ref(), fps, compile_env)?;
         let bind_translations: Vec<Vec3> = manifest
             .bind_translations
             .into_iter()
             .map(Vec3::from)
             .collect();
+        let path = Path::new("pose-search.json");
+        let search = files.optional(path)?;
         let mut bank = Self {
+            inputs: files.finish(),
             graph,
             clip_by_sample: vec![0; poses.len()],
             cycle_travel,
@@ -257,8 +292,7 @@ impl MotionBank {
             bind_translations,
         };
         bank.build_style_ranges();
-        let path = dir.join("pose-search.json");
-        if let Some(bytes) = read_optional_file(&path)? {
+        if let Some(bytes) = search {
             bank.set_pose_search(&bytes)
                 .with_context(|| format!("compile {}", path.display()))?;
         }
@@ -493,23 +527,6 @@ fn compute_clip_travel(
         cycle_travel.push(clip.looped.then_some(acc));
     }
     (cumulative_root_xz, valid_runway, cycle_travel)
-}
-
-fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-    }
-}
-
-fn load_optional_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
-    let Some(bytes) = read_optional_file(path)? else {
-        return Ok(None);
-    };
-    let parsed =
-        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
-    Ok(Some(parsed))
 }
 
 /// Infer a topologically valid parent hierarchy (`parent < child`) for a `MotionBank`'s

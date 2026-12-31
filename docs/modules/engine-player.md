@@ -25,6 +25,8 @@
 
 [游戏线程入口](../../crates/engine-player/src/session.rs)在开窗前用同一文件句柄检查录像长度并限制读取量，与解析器共用 `Replay::MAX_SOURCE_BYTES`。解析和请求的截图帧号全部通过后，才采用录像的频率和结束帧。回放时每帧仍排空原生输入，只有录像事件进入 `GameInput`。关闭窗口和 Esc 仍由窗口线程处理。事件单位、时钟范围和容量见[数据布局](../data-structures-and-abi.md#游戏清单安装索引与输入录像)。
 
+[发布准备](../../crates/engine-player/src/package.rs)构建源场景时按已注册骨架收集动作库的相对输入，按路径去重。暂存副本再走相同的加载入口，比较输入集合、绑定次数、长度与 CRC-32，防止漏包后悄悄改用默认图。安装完整性仍由包索引的 SHA-256 校验。仅在游戏回调里动态读取、未注册到场景的文件仍需显式列入清单。
+
 ## 修改与扩展
 
 - 清单、索引、回放各自带版本。新增字段同步[格式表](../data-structures-and-abi.md)、[发布脚本](../../scripts/export-game.ps1)及旧版本处理。输入设备映射归 [engine-input](engine-input.md)，动作与时间语义归 [engine-sim](engine-sim.md)。

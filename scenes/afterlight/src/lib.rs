@@ -8,7 +8,7 @@ mod traffic;
 
 use anyhow::{Context, Result, ensure};
 use engine_sim::authoring::{
-    ChunkBlueprint, EntitySpawnDesc, EntityTags as T, LightComponent, LightKind,
+    ChunkBlueprint, EntitySpawnDesc, EntityTags as T, LightComponent, LightKind, MotionBank,
 };
 use engine_sim::scene::{SceneBuilder, SceneClock, SceneRegistry};
 use glam::{DVec3, IVec3, Quat, Vec3};
@@ -322,10 +322,14 @@ fn collect_parked_cabs(
     Ok(())
 }
 
+fn dispatch_bank(asset_root: &Path) -> Result<MotionBank> {
+    MotionBank::load_from_assets(asset_root, Path::new("afterlight/dispatch"))
+}
+
 fn load_base_district(
     builder: &mut SceneBuilder,
     assets: &Path,
-) -> Result<(std::path::PathBuf, District, library::Library, Inventory)> {
+) -> Result<(District, library::Library, Inventory)> {
     let root = assets.join("afterlight");
     let path = root.join("district.json");
     let doc: District = serde_json::from_slice(
@@ -334,7 +338,7 @@ fn load_base_district(
     ensure!(doc.version == 2, "unsupported district version");
     let library = library::load(&root, &builder.assets(), &doc.libraries, &doc.materials)?;
     let vehicles = run_transit(builder, &doc, &library)?;
-    Ok((root, doc, library, vehicles))
+    Ok((doc, library, vehicles))
 }
 
 fn publish_district_cells(
@@ -400,7 +404,7 @@ fn publish_district_cells(
 }
 
 fn build(builder: &mut SceneBuilder, assets: &Path, count: usize) -> Result<SceneClock> {
-    let (root, doc, library, mut vehicles) = load_base_district(builder, assets)?;
+    let (doc, library, mut vehicles) = load_base_district(builder, assets)?;
     let board = std::sync::Arc::new(traffic::TrafficBoard::default());
     let mut parked = Vec::new();
     collect_parked_cabs(&doc, &doc.world, Pose::IDENTITY, 0, &mut parked)?;
@@ -420,7 +424,7 @@ fn build(builder: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scen
     )?;
     dispatch::install(
         builder,
-        &root,
+        assets,
         &library,
         &doc.walks,
         board,
@@ -432,8 +436,8 @@ fn build(builder: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scen
 }
 
 fn build_combat(builder: &mut SceneBuilder, assets: &Path, _count: usize) -> Result<SceneClock> {
-    let (root, doc, library, mut vehicles) = load_base_district(builder, assets)?;
-    combat::install(builder, &root, &library, &mut vehicles)?;
+    let (doc, library, mut vehicles) = load_base_district(builder, assets)?;
+    combat::install(builder, assets, &library, &mut vehicles)?;
     publish_district_cells(builder, &doc, &library, vehicles, true)?;
     sky::install(builder)
 }

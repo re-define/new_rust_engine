@@ -93,7 +93,7 @@ pwsh -NoProfile -File ../new_rust_engine/scripts/export-game.ps1 -Project ./game
 
 ### 资源如何纳入发布包
 
-- 项目代码通过资产根读取的模型、动作库和其他文件列在 `game.json` 的 `assets` 中。发布脚本的 `-Assets` 选择开发资产根，省略时取项目清单旁的 `assets` 目录。应用代码必须使用传入的根目录。
+- 项目代码直接读取的模型和其他文件列在 `game.json` 的 `assets` 中。角色动作库通过 `MotionBank::load_from_assets(资产根, 相对目录)` 加载并注册到场景，导出器自动收集它实际读取的文件，见[发布契约](modules/engine-player.md)。发布脚本的 `-Assets` 选择开发资产根，省略时取项目清单旁的 `assets` 目录。应用代码必须使用传入的根目录。
 - 场景声明的资源按场景目录、相对 `asset_roots` 和全局资产根解析。模型的外部图像和缓冲区由[共同的 URI 解析器](../crates/engine-assets/src/gltf_loader.rs)收集。场景音频文件由烘焙器按相对路径复制。
 - 引用必须在所属目录内，不能用盘符、网络 URI、上级路径或 Windows 设备名。暂存目录中会重建 CPU 场景，解码全部区块和远景归档，再按最终资产注册表生成 `.ndag` 和 `.vtex`。暂存失败时不发布半成品。
 - 自定义逻辑可以任意打开文件，工具无法静态推断所有条件分支。对延迟读取的文件也要显式登记，并在脱离开发目录后触发对应动作。

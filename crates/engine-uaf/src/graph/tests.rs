@@ -45,9 +45,14 @@ fn invalid_traversal_tracks_fail_before_movement() {
     let profile = bank.profile.as_ref().unwrap();
     let valid = serde_json::to_value(&profile.actions["vault"].motion).unwrap();
     let load = || {
-        Clip::load(dir, "vault", bank.bone_names.len(), Some(profile))
-            .unwrap()
-            .unwrap()
+        Clip::load(
+            &mut BankFiles::standalone(dir),
+            "vault",
+            bank.bone_names.len(),
+            Some(profile),
+        )
+        .unwrap()
+        .unwrap()
     };
     for (field, value) in [
         ("markers", serde_json::json!([0.7, 0.2])),

@@ -1,10 +1,10 @@
 //! Phase-sampled traversal/action clips loaded from `traversal/<name>.bin`.
 
-use super::AnimState;
+use super::{AnimState, BankFiles};
 use crate::CompactPose;
 use anyhow::{Result, ensure};
 use glam::{Quat, Vec3, Vec4};
-use std::{fs, path::Path};
+use std::path::Path;
 
 pub(crate) struct Clip {
     pub(super) frames: Vec<CompactPose>,
@@ -15,16 +15,15 @@ pub(crate) struct Clip {
 
 impl Clip {
     pub(super) fn load(
-        dir: &Path,
+        files: &mut BankFiles,
         name: &str,
         count: usize,
         profile: Option<&crate::CharacterProfile>,
     ) -> Result<Option<Self>> {
-        let path = dir.join("traversal").join(format!("{name}.bin"));
-        if !path.exists() {
+        let path = Path::new("traversal").join(format!("{name}.bin"));
+        let Some(data) = files.optional(&path)? else {
             return Ok(None);
-        }
-        let data = fs::read(&path)?;
+        };
         let has_root = profile
             .and_then(|p| p.actions.get(name))
             .is_some_and(|a| a.motion.is_some());

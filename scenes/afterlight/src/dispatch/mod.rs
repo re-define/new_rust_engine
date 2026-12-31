@@ -373,7 +373,7 @@ fn spawn_pedestrian(
 /// storefronts, and signal-controlled crosswalks, plus the `AfterlightCrowdGrid` ECS system.
 pub(super) fn install(
     builder: &mut SceneBuilder,
-    root: &Path,
+    asset_root: &Path,
     library: &library::Library,
     paths: &[Route],
     board: Arc<TrafficBoard>,
@@ -388,7 +388,7 @@ pub(super) fn install(
     let rig = model.rig.context("missing Pico armature")?;
     let assets = builder.assets();
     let skeleton = assets.get(rig).context("missing Pico skeleton")?;
-    let bank = Arc::new(MotionBank::load_from_dir(&root.join("dispatch"))?);
+    let bank = Arc::new(super::dispatch_bank(asset_root)?);
     ensure!(
         skeleton.joint_names.len() == bank.bone_names.len()
             && skeleton
@@ -404,7 +404,7 @@ pub(super) fn install(
 
     let (hero_legs, city_legs) = sidewalk_legs();
     let outfit_materials = register_outfits(&assets, model);
-    let mut review = review::Review::load(root)?;
+    let mut review = review::Review::load(&asset_root.join("afterlight"))?;
     let spawn_ctx = CrowdSpawnCtx {
         model,
         rig_id: rig.id,

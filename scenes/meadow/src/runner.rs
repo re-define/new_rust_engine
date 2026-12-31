@@ -88,8 +88,9 @@ pub(crate) fn spawn_stylized_runner(
     let spine_idx = u16::try_from(spine_idx).context("spine socket exceeds the rig index range")?;
     let rig = assets.insert_named("meadow/runner/skeleton", (*rig_skel).clone());
 
-    let bank = Arc::new(MotionBank::load_from_dir(
-        &assets_root.join("afterlight").join("dispatch"),
+    let bank = Arc::new(MotionBank::load_from_assets(
+        assets_root,
+        Path::new("afterlight/dispatch"),
     )?);
     builder.set_locomotion_for_skeleton(rig, Arc::clone(&bank), TraitStack::default());
 

@@ -24,8 +24,8 @@ use clips::append_combat_clips;
 use director::CombatVfxDirector;
 use engine_sim::authoring::{
     AssetHandle, AssetId, BodyKind, BoneSocketAttachment, ColliderShape, DrawDistance, EntityId,
-    EntitySpawnDesc, EntityTags as T, MaterialAsset, MotionBank, MoverComponent, Phase,
-    PhysicsBodySpawn, ShadingModel, SkinComponent, TraitStack, UafInstance, VfxWorld,
+    EntitySpawnDesc, EntityTags as T, MaterialAsset, MoverComponent, Phase, PhysicsBodySpawn,
+    ShadingModel, SkinComponent, TraitStack, UafInstance, VfxWorld,
 };
 use engine_sim::{AgentBehavior, AgentPart, NpcAgent, scene::SceneBuilder};
 use glam::{DVec3, Quat, Vec3};
@@ -296,7 +296,7 @@ fn register_combat_vfx(
 
 pub(super) fn install(
     builder: &mut SceneBuilder,
-    root: &Path,
+    asset_root: &Path,
     library: &library::Library,
     info: &mut Inventory,
 ) -> Result<()> {
@@ -304,7 +304,7 @@ pub(super) fn install(
 
     let model = library.get("Pico").context("missing Pico model")?;
     let rig = model.rig.context("missing Pico armature")?;
-    let mut bank = MotionBank::load_from_dir(&root.join("dispatch"))?;
+    let mut bank = super::dispatch_bank(asset_root)?;
     append_combat_clips(&mut bank);
     let hand_r_idx = builder
         .assets()

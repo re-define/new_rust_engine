@@ -3,7 +3,7 @@
 use crate::project::{Project, contained, read_json, relative, unique_entries};
 use anyhow::{Context, Result, ensure};
 use engine_baker::OfflineBaker;
-use engine_sim::{SceneAssetKind, game::GameProject, resolve_asset_path};
+use engine_sim::{CpuSceneContext, SceneAssetKind, game::GameProject, resolve_asset_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -288,14 +288,90 @@ impl Copies {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct MotionInput {
+    bytes: u64,
+    crc32: u32,
+    bindings: usize,
+}
+
+type MotionInputs = BTreeMap<PathBuf, MotionInput>;
+
+struct Prepared {
+    ctx: CpuSceneContext,
+    copies: Copies,
+    motion: MotionInputs,
+}
+
+impl Prepared {
+    /// Discover motion data through the real scene builder. A bank may share
+    /// inputs with another rig or a manifest entry, but never disagree on bytes.
+    fn load(project: &Project, data: &Path) -> Result<Self> {
+        let mut copies = Copies::collect(project, data)?;
+        let (ctx, _) =
+            project
+                .scene
+                .build_cpu(&project.assets, project.scene.default_npcs(), None)?;
+        let target = data.join("assets");
+        let mut motion = MotionInputs::new();
+        for (bank, _) in ctx.locomotion_sets.values() {
+            for (path, bytes, crc32) in bank.asset_inputs()? {
+                match motion.entry(path.to_owned()) {
+                    Entry::Vacant(entry) => {
+                        copies.record(target.join(path), contained(&project.assets, path)?)?;
+                        entry.insert(MotionInput {
+                            bytes,
+                            crc32,
+                            bindings: 1,
+                        });
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let input = entry.get_mut();
+                        ensure!(
+                            (input.bytes, input.crc32) == (bytes, crc32),
+                            "inconsistent motion input across banks: {}",
+                            path.display()
+                        );
+                        input.bindings += 1;
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            ctx,
+            copies,
+            motion,
+        })
+    }
+}
+
 /// Validate the same rendered and simulated content used for publishing.
 /// No source asset search path remains once this is called on the staged copy.
-pub(crate) fn verify(project: &Project) -> Result<engine_sim::CpuSceneContext> {
-    Copies::collect(project, Path::new("data"))?;
-    let (mut ctx, _) =
-        project
-            .scene
-            .build_cpu(&project.assets, project.scene.default_npcs(), None)?;
+pub(crate) fn verify(project: &Project) -> Result<CpuSceneContext> {
+    verify_contents(project, None)
+}
+
+fn verify_contents(project: &Project, source: Option<&MotionInputs>) -> Result<CpuSceneContext> {
+    let Prepared {
+        mut ctx, motion, ..
+    } = Prepared::load(project, Path::new("data"))?;
+    if let Some(source) = source {
+        // Optional authored inputs can disappear without failing compilation:
+        // the default graph and a bank without a search index are both legal.
+        for (path, expected) in source {
+            let actual = motion
+                .get(path)
+                .with_context(|| format!("missing staged motion input {}", path.display()))?;
+            ensure!(
+                actual == expected,
+                "changed staged motion input {}",
+                path.display()
+            );
+        }
+        if let Some(path) = motion.keys().find(|path| !source.contains_key(*path)) {
+            anyhow::bail!("unexpected staged motion input {}", path.display());
+        }
+    }
     engine_world::static_scene::archive::prepare_for_bake(&mut ctx.world, &ctx.assets)?;
     ctx.systems.validate()?;
     ctx.world_graph.validate()?;
@@ -333,10 +409,13 @@ pub(crate) fn export<P: GameProject>(
     let data = root.join("data");
     let assets = data.join("assets");
     let scene_out = data.join(project.manifest.entry.parent().unwrap());
-    let copies = Copies::collect(&project, &data)?;
     fs::create_dir_all(&assets)?;
     let count = project.scene.default_npcs();
-    let (ctx, _) = project.scene.build_cpu(&project.assets, count, None)?;
+    let Prepared {
+        ctx,
+        copies,
+        motion,
+    } = Prepared::load(&project, &data)?;
     let cells = project
         .scene
         .cook_cells(&ctx.world, &ctx.assets, &scene_out, count)?;
@@ -349,7 +428,7 @@ pub(crate) fn export<P: GameProject>(
     // Bake only meshes reachable from the final cooked catalog, including
     // cold aggregates. Temporary source reduction meshes are not distributable.
     let staged = Project::open::<P>(&root.join(MANIFEST), None)?;
-    let ctx = verify(&staged)?;
+    let ctx = verify_contents(&staged, Some(&motion))?;
     let mut baker = OfflineBaker::new(
         data.join(DAG_DIR),
         data.join(engine_assets::ArchiveDirs::VTEX_DIR),
