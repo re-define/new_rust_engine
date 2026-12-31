@@ -8,6 +8,8 @@ use engine_rhi::DynamicRenderingPassDesc;
 /// Lowered pass paired with all its graphics access handles so `MergeRenderPasses` can safely hoist
 /// conflict-free Prologue barriers across consecutive compatible `GraphicsSecondary` passes.
 pub(super) struct LoweredPass {
+    sets: u32,
+    waits: u32,
     cmd: CompiledPassSubmit,
     clobbers: Vec<CompiledPassSubmit>,
     accessed_images: Vec<ImageHandle>,
@@ -144,6 +146,8 @@ pub(super) fn lower_command(
     };
 
     LoweredPass {
+        sets: 0,
+        waits: 0,
         cmd,
         clobbers,
         accessed_images,
@@ -220,7 +224,6 @@ fn try_merge_render_pass(
     prev: &mut CompiledPassSubmit,
     lowered: &LoweredPass,
     active: &mut ActiveRenderPass,
-    sets: u32,
     metrics: &mut LowerMetrics,
 ) -> bool {
     let CompiledPassSubmit::GraphicsSecondary {
@@ -290,7 +293,7 @@ fn try_merge_render_pass(
     active
         .accessed_buffers
         .extend_from_slice(&lowered.accessed_buffers);
-    active.pending_sets |= sets;
+    active.pending_sets |= lowered.sets;
     metrics.merged_render_passes += 1;
     true
 }
@@ -301,40 +304,44 @@ fn try_merge_render_pass(
 pub(super) fn splice_and_merge_passes(
     queue: RhiQueueKind,
     enable_merge: bool,
-    local_compiled: Vec<LoweredPass>,
+    local_compiled: &mut Vec<LoweredPass>,
+    extra_passes: usize,
     splits: &mut SplitEvents,
     metrics: &mut LowerMetrics,
 ) -> Vec<CompiledPassSubmit> {
     let mut batch_passes: Vec<CompiledPassSubmit> =
-        Vec::with_capacity(local_compiled.len() + splits.len() * 2);
+        Vec::with_capacity(local_compiled.len() + splits.len() * 2 + extra_passes);
+    for (producer, consumer, mask) in splits.masks() {
+        local_compiled[producer].sets |= mask;
+        local_compiled[consumer].waits |= mask;
+    }
     // Track all accessed resources and deferred epilogue split-sets for the active merged RenderPass.
     let mut active = ActiveRenderPass::default();
 
-    for (local_pos, lowered) in local_compiled.into_iter().enumerate() {
-        let events = splits.pass(local_pos);
+    for lowered in local_compiled.drain(..) {
         let can_try_merge = enable_merge
             && queue == RhiQueueKind::Graphics
             && lowered.clobbers.is_empty()
-            && events.waits == 0;
+            && lowered.waits == 0;
         let merged = can_try_merge
-            && batch_passes.last_mut().is_some_and(|prev| {
-                try_merge_render_pass(prev, &lowered, &mut active, events.sets, metrics)
-            });
+            && batch_passes
+                .last_mut()
+                .is_some_and(|prev| try_merge_render_pass(prev, &lowered, &mut active, metrics));
 
         if !merged {
             // Flush any sunk epilogue split-sets from the previous RenderPass before starting a new pass.
             splits.emit_sets(active.pending_sets, &mut batch_passes);
-            splits.emit_waits(events.waits, &mut batch_passes);
+            splits.emit_waits(lowered.waits, &mut batch_passes);
             batch_passes.extend(lowered.clobbers);
             let is_gfx_rp = matches!(lowered.cmd, CompiledPassSubmit::GraphicsSecondary { .. });
             batch_passes.push(lowered.cmd);
             if is_gfx_rp {
                 active.accessed_images = lowered.accessed_images;
                 active.accessed_buffers = lowered.accessed_buffers;
-                active.pending_sets = events.sets;
+                active.pending_sets = lowered.sets;
             } else {
                 active.clear();
-                splits.emit_sets(events.sets, &mut batch_passes);
+                splits.emit_sets(lowered.sets, &mut batch_passes);
             }
         }
     }

@@ -51,10 +51,20 @@ pub(super) fn claim<Id: Copy + Eq>(
     acquire_stage: StageFlags,
 ) -> Option<(StageFlags, AccessFlags)> {
     let mut scope = None;
-    for old in users
-        .iter()
-        .filter(|old| old.id != id && old.region.overlaps(region))
-    {
+    for old in users.iter_mut() {
+        if old.id == id {
+            // Different IDs never own overlapping bytes. A full claim on
+            // this queue therefore rules out any handoff, unlike a fragment.
+            if old.queue == queue && old.region == region {
+                old.stage |= stage;
+                old.access |= access;
+                return None;
+            }
+            continue;
+        }
+        if !old.region.overlaps(region) {
+            continue;
+        }
         let (stages, accesses) = scope.get_or_insert((StageFlags::NONE, AccessFlags::NONE));
         if old.queue == queue {
             *stages |= old.stage;
@@ -68,21 +78,13 @@ pub(super) fn claim<Id: Copy + Eq>(
     if scope.is_some() {
         release_region(users, region);
     }
-    if let Some(existing) = users
-        .iter_mut()
-        .find(|old| old.id == id && old.queue == queue)
-    {
-        existing.stage |= stage;
-        existing.access |= access;
-    } else {
-        users.push(AliasOccupant {
-            id,
-            region,
-            stage,
-            access,
-            queue,
-        });
-    }
+    users.push(AliasOccupant {
+        id,
+        region,
+        stage,
+        access,
+        queue,
+    });
     scope
 }
 

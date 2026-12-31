@@ -195,11 +195,11 @@ impl GpuSystemGraph {
         kind: GpuCommand,
         pinned: bool,
     ) {
-        self.add_system(
+        self.append_system(
             name,
             RdgQueue::Graphics,
-            accesses.into_iter().map(RdgImageAccess::from).collect(),
-            Vec::new(),
+            accesses.into_iter().map(RdgImageAccess::from),
+            [],
             kind,
             pinned,
         );
@@ -326,11 +326,14 @@ impl GpuSystemGraph {
         kind: GpuCommand,
         pinned: bool,
     ) {
-        let ranged = buffer_accesses
-            .into_iter()
-            .map(RdgBufferRange::from)
-            .collect();
-        self.add_system_ranged(name, queue, image_accesses, ranged, kind, pinned);
+        self.append_system(
+            name,
+            queue,
+            image_accesses,
+            buffer_accesses.into_iter().map(RdgBufferRange::from),
+            kind,
+            pinned,
+        );
     }
 
     /// Declare one schedulable GPU operation with full subresource image accesses and
@@ -344,12 +347,40 @@ impl GpuSystemGraph {
         kind: GpuCommand,
         pinned: bool,
     ) {
-        use RdgBufferUsage::*;
+        self.append_system(name, queue, image_accesses, buffer_accesses, kind, pinned);
+    }
+
+    // Expand whole-resource shorthand directly into the reused declaration arenas.
+    fn append_system(
+        &mut self,
+        name: &'static str,
+        queue: RdgQueue,
+        image_accesses: impl IntoIterator<Item = RdgImageAccess>,
+        buffer_accesses: impl IntoIterator<Item = RdgBufferRange>,
+        kind: GpuCommand,
+        pinned: bool,
+    ) {
         let img_start = self.pass_images.len() as u32;
         self.pass_images.extend(image_accesses);
         let buf_start = self.pass_buffers.len() as u32;
         self.pass_buffers.extend(buffer_accesses);
-        match kind {
+        self.declare_operands(buf_start as usize, &kind);
+        let img_end = self.pass_images.len() as u32;
+        let buf_end = self.pass_buffers.len() as u32;
+        self.passes.push(GpuSystem {
+            group: self.group,
+            name,
+            image_accesses: img_start..img_end,
+            buffer_accesses: buf_start..buf_end,
+            kind,
+            queue,
+            pinned,
+        });
+    }
+
+    fn declare_operands(&mut self, buf_start: usize, kind: &GpuCommand) {
+        use RdgBufferUsage::*;
+        match *kind {
             GpuCommand::FillBuffer {
                 buffer,
                 offset,
@@ -387,20 +418,9 @@ impl GpuSystemGraph {
                         args_offset,
                     },
                 ..
-            } => self.declare_dispatch_args(buf_start as usize, args_buffer, args_offset),
+            } => self.declare_dispatch_args(buf_start, args_buffer, args_offset),
             _ => {}
         }
-        let img_end = self.pass_images.len() as u32;
-        let buf_end = self.pass_buffers.len() as u32;
-        self.passes.push(GpuSystem {
-            group: self.group,
-            name,
-            image_accesses: img_start..img_end,
-            buffer_accesses: buf_start..buf_end,
-            kind,
-            queue,
-            pinned,
-        });
     }
 
     fn declare_dispatch_args(&mut self, start: usize, buffer: RdgBufferId, offset: DeviceSize) {

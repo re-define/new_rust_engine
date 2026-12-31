@@ -147,7 +147,7 @@ sequenceDiagram
    - **光学、天空、特效与后处理**：`render-effects` 执行屏幕优先硬件补查混合反射、Snell 电介质透射、积云天穹、环境粒子与 65K Niagara 特效/刀光；`render-post` 执行原生 GCS 5 点 Catmull-Rom TAA（半影调色先与材质对齐）或转交 `render-ngx` 执行 DLAA / DLSS-SR / DLSS-RR，随后完成 64 桶自动曝光、六层 Bloom、ACES 色调映射与调试视图。
    - **画面内叠加**：`HudComposite` 在调试视图之后、`FrameOutput` 之前按 16×16 像素块将 HUD 合成到 LDR 输出（无图元时跳过，不进入曝光、降噪或 TAA 历史）。
 3. **四阶段 RDG 编译**：
-   - 阶段 1：二维子资源/字节子区间覆盖感知反向死 Pass 剔除（被剔除特性的 `Deferred` 闭包零执行）；
+   - 阶段 1：逆序标记活跃 Pass，按声明顺序输出。剔除时图像按层和 mip 跟踪，缓冲按整体保守保留。建立依赖时再按字节区间区分缓冲冲突。
    - 阶段 2：双趟窗口收紧 + EDF 单调多波次 3 队列（`Graphics / AsyncCompute / Transfer`）Fork/Join 调度 + 3D 向量时钟因果完备性证明；
    - 阶段 3：记录资源寿命并计算图像/缓冲双轨瞬态堆的放置与别名（已录制命令保持当帧地址有效，重排后的布局在下帧绑定目标前生效，配置变更时失效重算）；
    - 阶段 4：32 槽 Split-Barrier 提升 + `MergeRenderPasses` + `WorkerPool` 并行录制连续 Compute 次级命令缓冲，产出 `RhiFramePacket`。

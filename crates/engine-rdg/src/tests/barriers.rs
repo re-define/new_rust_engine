@@ -459,6 +459,49 @@ fn replacing_a_buffer_range_keeps_all_unsynchronized_source_stages() {
 }
 
 #[test]
+fn ranged_feedback_keeps_the_clear_and_orders_readers_around_atomic_runs() {
+    use RdgBufferUsage::{ComputeAtomicOverlap, ComputeStorageRead, GraphicsAtomicOverlap};
+    let mut graph = GpuSystemGraph::new();
+    let counters = graph.track_buffer(BufferHandle::from_raw(222));
+    graph.fill_buffer("Clear", counters, 0);
+    for (name, usage, offset, size) in [
+        ("Raster", GraphicsAtomicOverlap, 0, 8),
+        ("Resolve", ComputeAtomicOverlap, 0, 8),
+        ("ReadLow", ComputeStorageRead, 0, 8),
+        ("ReadHigh", ComputeStorageRead, 8, 8),
+        ("UpdateHigh", ComputeAtomicOverlap, 8, 8),
+        ("UpdateBoth", ComputeAtomicOverlap, 0, 16),
+        ("ReadBoth", ComputeStorageRead, 0, 16),
+    ] {
+        graph.add_system_ranged(
+            name,
+            RdgQueue::Graphics,
+            vec![],
+            vec![RdgBufferRange::range(counters, usage, offset, size)],
+            dispatch(),
+            true,
+        );
+    }
+    let plan = graph.schedule().unwrap();
+    // Raster and Resolve commute, as do UpdateHigh and UpdateBoth. Reads
+    // only depend on overlapping writes and must be ordered before the next one.
+    let expected: &[&[usize]] = &[
+        &[],
+        &[0],
+        &[0],
+        &[0, 1, 2],
+        &[0],
+        &[0, 4],
+        &[0, 3, 4],
+        &[0, 1, 2, 5, 6],
+    ];
+    assert_eq!(plan.systems.len(), expected.len());
+    for (i, producers) in expected.iter().enumerate() {
+        assert_eq!(plan.dependencies.predecessors(i), *producers, "pass {i}");
+    }
+}
+
+#[test]
 fn wave_a_cross_queue_epilogue_flushes_dirty_buffer_subranges() {
     let mut g = GpuSystemGraph::new();
     g.set_debug_config(RdgDebugConfig {

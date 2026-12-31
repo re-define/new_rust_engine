@@ -42,6 +42,7 @@ struct PassOutput<'a> {
 
 struct LowerState {
     surviving: Vec<Option<GpuSystem>>,
+    local_compiled: Vec<finalize::LoweredPass>,
     metrics: LowerMetrics,
     alias_occupants: Vec<AliasOccupant<RdgImageId>>,
     alias_buf_occupants: Vec<AliasOccupant<RdgBufferId>>,
@@ -77,8 +78,14 @@ impl GpuSystemGraph {
             ..
         } = plan;
         let executed = surviving.len();
+        let largest_batch = batch_plans
+            .iter()
+            .map(|b| b.pass_indices.len())
+            .max()
+            .unwrap_or(0);
         let mut state = LowerState {
             surviving: surviving.into_iter().map(Some).collect(),
+            local_compiled: Vec::with_capacity(largest_batch),
             metrics: LowerMetrics::default(),
             alias_occupants: Vec::new(),
             alias_buf_occupants: Vec::new(),
@@ -127,9 +134,13 @@ impl GpuSystemGraph {
         state: &mut LowerState,
     ) -> RhiSubmitBatch {
         let queue = bplan.queue;
-        let num_local = bplan.pass_indices.len();
-        let mut local_compiled: Vec<finalize::LoweredPass> = Vec::with_capacity(num_local);
-        let mut splits = SplitEvents::new(num_local);
+        debug_assert!(state.local_compiled.is_empty());
+        let mut splits = SplitEvents::default();
+        // Each epilogue may append one command after the last ordinary pass.
+        let mut extra_passes =
+            usize::from(
+                !bplan.epilogue_read_images.is_empty() || !bplan.epilogue_read_buffers.is_empty(),
+            ) + usize::from(is_last_gfx && !self.external_final_usages.is_empty());
 
         for (local_pos, &pi) in bplan.pass_indices.iter().enumerate() {
             let pass = state.surviving[pi]
@@ -170,6 +181,7 @@ impl GpuSystemGraph {
             );
 
             // 5C. Lower command payload and record graphics resource handles for RenderPass merging
+            extra_passes += clobbers.len();
             let compiled = finalize::lower_command(
                 &self.images,
                 &self.buffers,
@@ -179,14 +191,15 @@ impl GpuSystemGraph {
                 barriers,
                 clobbers,
             );
-            local_compiled.push(compiled);
+            state.local_compiled.push(compiled);
         }
 
         // 5D. Splice Split Barriers, Clobber passes & Automatic RenderPass Merging (with Hoisting)
         let mut batch_passes = finalize::splice_and_merge_passes(
             queue,
             self.debug.enable_render_pass_merge,
-            local_compiled,
+            &mut state.local_compiled,
+            extra_passes,
             &mut splits,
             &mut state.metrics,
         );

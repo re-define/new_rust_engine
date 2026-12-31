@@ -16,6 +16,8 @@ pub(super) struct ImageSlotHistory {
 
 impl ImageSlotHistory {
     pub(super) fn access(&mut self, deps: &mut Dependencies, pass: usize, usage: RdgUsage) {
+        // Passes visit each slot in declaration order. A repeated access by
+        // this pass can only be at the end of either active list.
         let is_overlap = usage == RdgUsage::ComputeStorageOverlap;
         let is_write = usage.is_write();
         if is_overlap {
@@ -30,7 +32,7 @@ impl ImageSlotHistory {
                     deps.add(prev, pass);
                 }
             }
-            if !self.writers.contains(&pass) {
+            if self.writers.last() != Some(&pass) {
                 self.writers.push(pass);
             }
         } else if is_write {
@@ -55,7 +57,7 @@ impl ImageSlotHistory {
                     deps.add(prev, pass);
                 }
             }
-            if !self.writers.contains(&pass) && !self.readers.contains(&pass) {
+            if self.writers.last() != Some(&pass) && self.readers.last() != Some(&pass) {
                 self.readers.push(pass);
             }
         }
@@ -67,42 +69,68 @@ impl ImageSlotHistory {
 /// Commutative `ComputeAtomicOverlap` / `GraphicsAtomicOverlap` writers overlap freely with
 /// each other and synchronize against non-overlap readers/writers before and after.
 #[derive(Default)]
-pub(super) struct RangedBufferHistory {
+pub(super) struct RangedBufferHistory<'a> {
     whole: AccessHistory,
-    has_partial: bool,
-    has_atomic_overlap: bool,
-    /// `(pass_idx, range)` used when a buffer sees partial byte-range or atomic-overlap accesses.
-    records: Vec<(usize, RdgBufferRange)>,
+    keep_prefix: bool,
+    ranged: bool,
+    records: Vec<(usize, &'a RdgBufferRange)>,
+    writes_end: usize,
+    non_atomic_end: usize,
 }
 
-impl RangedBufferHistory {
-    pub(super) fn access(&mut self, deps: &mut Dependencies, pass: usize, range: RdgBufferRange) {
+impl<'a> RangedBufferHistory<'a> {
+    /// Only a buffer with a partial or commutative access will ever consult
+    /// its range log. Such buffers must retain the preceding whole accesses.
+    pub(super) fn for_graph(count: usize, ranges: &'a [RdgBufferRange]) -> Vec<Self> {
+        let mut histories: Vec<Self> = (0..count).map(|_| Self::default()).collect();
+        for &range in ranges {
+            if !range.is_whole() || range.usage.is_atomic_overlap() {
+                histories[range.id.0 as usize].keep_prefix = true;
+            }
+        }
+        histories
+    }
+
+    pub(super) fn access(
+        &mut self,
+        deps: &mut Dependencies,
+        pass: usize,
+        range: &'a RdgBufferRange,
+    ) {
         let is_atomic_overlap = range.usage.is_atomic_overlap();
         let is_write = range.usage.is_write();
-        if !self.has_partial && !self.has_atomic_overlap && !is_atomic_overlap && range.is_whole() {
+        if !self.ranged && !is_atomic_overlap && range.is_whole() {
             self.whole.access(deps, pass, is_write);
-            self.records.push((pass, range));
-            return;
-        }
-        if !range.is_whole() {
-            self.has_partial = true;
-        }
-        if is_atomic_overlap {
-            self.has_atomic_overlap = true;
-        }
-        // Pairwise check against prior overlapping accesses on this buffer (bounded per-frame list).
-        for &(prev_pass, prev) in &self.records {
-            if prev_pass == pass || !prev.overlaps(range) {
-                continue;
+            if !self.keep_prefix {
+                return;
             }
-            if prev.usage.is_atomic_overlap() && is_atomic_overlap {
-                // Commutative device-scope atomics (e.g. feedback counters) do not serialize each other.
-                continue;
-            }
-            if prev.usage.is_write() || is_write {
-                deps.add(prev_pass, pass);
+        } else {
+            self.ranged = true;
+            // Readers can skip a trailing run of readers. Commutative updates
+            // can skip a trailing run of atomics, but must still see earlier reads.
+            let end = if is_atomic_overlap {
+                self.non_atomic_end
+            } else if !is_write {
+                self.writes_end
+            } else {
+                self.records.len()
+            };
+            for &(prev_pass, prev) in &self.records[..end] {
+                if prev_pass != pass
+                    && (prev.usage.is_write() || is_write)
+                    && !(prev.usage.is_atomic_overlap() && is_atomic_overlap)
+                    && prev.overlaps(*range)
+                {
+                    deps.add(prev_pass, pass);
+                }
             }
         }
         self.records.push((pass, range));
+        if is_write {
+            self.writes_end = self.records.len();
+        }
+        if !is_atomic_overlap {
+            self.non_atomic_end = self.records.len();
+        }
     }
 }

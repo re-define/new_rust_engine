@@ -122,8 +122,8 @@ fn capture_tracks_live_mips_and_disabled_compute_without_phantom_edges() {
     let mut graph = GpuSystemGraph::new();
     graph.capture(GraphSnapshot::default());
     graph.set_group("MipTest");
-    let image = graph.register_image(dummy_img(9, 3), ImageLayout::Undefined);
-    for (mip, name) in ["A", "Dead", "B"].into_iter().enumerate() {
+    let image = graph.register_image(dummy_img(9, 4), ImageLayout::Undefined);
+    for (mip, name) in ["A", "Dead", "B", "Unused"].into_iter().enumerate() {
         graph.add_system(
             name,
             RdgQueue::AsyncCompute,
@@ -149,7 +149,7 @@ fn capture_tracks_live_mips_and_disabled_compute_without_phantom_edges() {
         true,
     );
     let (_, report) = graph.compile(55, vec![]).unwrap();
-    assert_eq!((report.executed_passes, report.culled_dead_passes), (3, 1));
+    assert_eq!((report.executed_passes, report.culled_dead_passes), (3, 2));
     let snapshot = report.graph.unwrap();
     assert_eq!(snapshot.frame_index, 55);
     assert_eq!(snapshot.batches.len(), 1);
@@ -168,7 +168,14 @@ fn capture_tracks_live_mips_and_disabled_compute_without_phantom_edges() {
             .all(|n| n.batch == Some(0) && n.queue == "Graphics")
     );
     assert!(snapshot.gpu.nodes.iter().all(|n| n.group == "MipTest"));
-    assert!(snapshot.gpu.nodes[3].skipped && snapshot.gpu.nodes[3].name == "Dead");
+    let skipped: Vec<_> = snapshot
+        .gpu
+        .nodes
+        .iter()
+        .filter(|node| node.skipped)
+        .map(|node| node.name.as_str())
+        .collect();
+    assert_eq!(skipped, ["Dead", "Unused"]);
 }
 
 #[test]

@@ -1,36 +1,32 @@
 //! A single barrier list per producer/consumer pair. Sets and waits in the
 //! output packet must carry identical barriers, even for a merged render pass.
-use crate::{BarrierPlan, CompiledPassSubmit, HashMap, ImageBarrierDesc, MAX_SPLIT_BARRIER_EVENTS};
+use crate::{BarrierPlan, CompiledPassSubmit, ImageBarrierDesc, MAX_SPLIT_BARRIER_EVENTS};
 
 const _: () = assert!(MAX_SPLIT_BARRIER_EVENTS <= u32::BITS as usize);
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct PassEvents {
-    pub sets: u32,
-    pub waits: u32,
+struct SplitEvent {
+    producer: usize,
+    consumer: usize,
+    barriers: BarrierPlan,
 }
 
+/// A batch typically needs zero or one event. IDs are insertion positions
+/// in this bounded list, even when a full list receives another barrier.
+#[derive(Default)]
 pub(super) struct SplitEvents {
-    passes: Vec<PassEvents>,
-    pairs: HashMap<(usize, usize), usize>,
-    plans: Vec<BarrierPlan>,
+    events: Vec<SplitEvent>,
 }
 
 impl SplitEvents {
-    pub(super) fn new(pass_count: usize) -> Self {
-        Self {
-            passes: vec![PassEvents::default(); pass_count],
-            pairs: HashMap::new(),
-            plans: Vec::new(),
-        }
-    }
-
     pub(super) fn len(&self) -> usize {
-        self.plans.len()
+        self.events.len()
     }
 
-    pub(super) fn pass(&self, index: usize) -> PassEvents {
-        self.passes[index]
+    pub(super) fn masks(&self) -> impl Iterator<Item = (usize, usize, u32)> {
+        self.events
+            .iter()
+            .enumerate()
+            .map(|(idx, event)| (event.producer, event.consumer, 1u32 << idx))
     }
 
     pub(super) fn try_add(
@@ -39,22 +35,22 @@ impl SplitEvents {
         consumer: usize,
         barrier: ImageBarrierDesc,
     ) -> bool {
-        use std::collections::hash_map::Entry;
-        let idx = match self.pairs.entry((producer, consumer)) {
-            Entry::Occupied(pair) => *pair.get(),
-            Entry::Vacant(pair) => {
-                let idx = self.plans.len();
-                if idx == MAX_SPLIT_BARRIER_EVENTS {
-                    return false;
-                }
-                self.passes[producer].sets |= 1u32 << idx;
-                self.passes[consumer].waits |= 1u32 << idx;
-                self.plans.push(BarrierPlan::default());
-                pair.insert(idx);
-                idx
-            }
-        };
-        self.plans[idx].image_barriers.push(barrier);
+        let idx = self
+            .events
+            .iter()
+            .position(|e| e.producer == producer && e.consumer == consumer)
+            .unwrap_or(self.events.len());
+        if idx == MAX_SPLIT_BARRIER_EVENTS {
+            return false;
+        }
+        if idx == self.events.len() {
+            self.events.push(SplitEvent {
+                producer,
+                consumer,
+                barriers: BarrierPlan::default(),
+            });
+        }
+        self.events[idx].barriers.image_barriers.push(barrier);
         true
     }
 
@@ -64,7 +60,7 @@ impl SplitEvents {
             commands.push(CompiledPassSubmit::SetSplitEvent {
                 name: "RdgSplitBarrierSet",
                 event_idx,
-                barriers: self.plans[event_idx as usize].clone(),
+                barriers: self.events[event_idx as usize].barriers.clone(),
             });
             mask &= mask - 1;
         }
@@ -76,7 +72,7 @@ impl SplitEvents {
             commands.push(CompiledPassSubmit::WaitSplitEvent {
                 name: "RdgSplitBarrierWait",
                 event_idx,
-                barriers: std::mem::take(&mut self.plans[event_idx as usize]),
+                barriers: std::mem::take(&mut self.events[event_idx as usize].barriers),
             });
             mask &= mask - 1;
         }

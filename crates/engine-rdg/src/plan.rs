@@ -112,29 +112,31 @@ impl GpuSystemGraph {
     fn cull_dead_passes(&mut self) -> (Vec<GpuSystem>, Vec<GpuSystem>) {
         let total = self.passes.len();
         let image_slots = self.image_subresources.len();
-        let mut live = vec![false; image_slots + self.buffers.len()];
-        let (live_images, live_buffers) = live.split_at_mut(image_slots);
+        let mut live = vec![false; image_slots + self.buffers.len() + total];
+        let (live_images, rest) = live.split_at_mut(image_slots);
+        let (live_buffers, keep) = rest.split_at_mut(self.buffers.len());
         for &image in &self.external_outputs {
             live_images[self.images[image.0 as usize].sub_range()].fill(true);
         }
         for &buffer in &self.external_buffer_outputs {
             live_buffers[buffer.0 as usize] = true;
         }
-        let mut culled = Vec::new();
-        let mut systems = Vec::with_capacity(total);
-        for system in self.passes.drain(..).rev() {
+        let mut count = 0;
+        for (system, needed) in self.passes.iter().zip(keep.iter_mut()).rev() {
             let img_acc = system.image_slice(&self.pass_images);
             let buf_acc = system.buffer_slice(&self.pass_buffers);
-            let writes_live_image = img_acc.iter().any(|&a| {
-                a.usage.is_write()
-                    && self.images[a.id.0 as usize]
-                        .access_slots(a)
-                        .any(|s| live_images[s])
-            });
-            let writes_live_buffer = buf_acc
-                .iter()
-                .any(|br| br.usage.is_write() && live_buffers[br.id.0 as usize]);
-            if system.pinned || writes_live_image || writes_live_buffer {
+            *needed = system.pinned
+                || img_acc.iter().any(|&a| {
+                    a.usage.is_write()
+                        && self.images[a.id.0 as usize]
+                            .access_slots(a)
+                            .any(|s| live_images[s])
+                })
+                || buf_acc
+                    .iter()
+                    .any(|br| br.usage.is_write() && live_buffers[br.id.0 as usize]);
+            if *needed {
+                count += 1;
                 // First clear subresources completely overwritten by this pass (before marking reads!).
                 for &a in img_acc {
                     if a.is_pure_overwrite() {
@@ -161,13 +163,23 @@ impl GpuSystemGraph {
                         live_buffers[br.id.0 as usize] = true;
                     }
                 }
-                systems.push(system);
-            } else if self.capture.is_some() {
-                culled.push(system);
             }
         }
-        systems.reverse();
-        culled.reverse();
+        // Preserve both declaration orders, including disabled nodes in captures.
+        // The common all-live path moves the command payloads once as a single block.
+        let mut systems = Vec::with_capacity(count);
+        let mut culled = Vec::new();
+        if count == total {
+            systems.append(&mut self.passes);
+        } else {
+            for (system, &needed) in self.passes.drain(..).zip(keep.iter()) {
+                if needed {
+                    systems.push(system);
+                } else if self.capture.is_some() {
+                    culled.push(system);
+                }
+            }
+        }
         (systems, culled)
     }
 
@@ -176,9 +188,8 @@ impl GpuSystemGraph {
         let mut image_history: Vec<ImageSlotHistory> = (0..self.image_subresources.len())
             .map(|_| ImageSlotHistory::default())
             .collect();
-        let mut buffer_history: Vec<RangedBufferHistory> = (0..self.buffers.len())
-            .map(|_| RangedBufferHistory::default())
-            .collect();
+        let mut buffer_history =
+            RangedBufferHistory::for_graph(self.buffers.len(), &self.pass_buffers);
         let mut acceleration = AccessHistory::default();
         let mut image_users = vec![Vec::new(); self.images.len()];
         let mut buffer_users = vec![Vec::new(); self.buffers.len()];
@@ -203,7 +214,7 @@ impl GpuSystemGraph {
                     image_users[image].push(i);
                 }
             }
-            for &br in system.buffer_slice(&self.pass_buffers) {
+            for br in system.buffer_slice(&self.pass_buffers) {
                 let buf = br.id.0 as usize;
                 buffer_history[buf].access(&mut dependencies, i, br);
                 buffer_spans[buf].record(i);

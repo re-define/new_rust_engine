@@ -100,21 +100,28 @@ fn merged_graphics_pass_sinks_one_set_for_both_image_transitions() {
 fn saturated_split_budget_keeps_later_pairs_inline() {
     let mut rdg = GpuSystemGraph::new();
     let mut reads = Vec::new();
+    let also_first = rdg.register_image(dummy_img(100, 1), ImageLayout::Undefined);
     for i in 0..=MAX_SPLIT_BARRIER_EVENTS {
         let img = rdg.register_image(dummy_img(i as u64 + 1, 1), ImageLayout::Undefined);
-        rdg.add_image_system(
-            "produce",
-            vec![(img, RdgUsage::ComputeStorageWrite)],
-            dispatch(),
-            false,
-        );
+        let mut writes = vec![(img, RdgUsage::ComputeStorageWrite)];
+        if i == 0 {
+            writes.push((also_first, RdgUsage::ComputeStorageWrite));
+        }
+        rdg.add_image_system("produce", writes, dispatch(), false);
         reads.push((img, RdgUsage::ShaderSampledRead));
     }
+    // After the overflow, an existing pair must still accept more transitions.
+    reads.push((also_first, RdgUsage::ShaderSampledRead));
     rdg.add_image_system("gap", vec![], dispatch(), true);
     rdg.add_image_system("consume", reads, dispatch(), true);
     let (mut packet, report) = rdg.compile(1, vec![]).unwrap();
     packet.prepare_submission().unwrap();
     assert_eq!(report.split_barrier_events, MAX_SPLIT_BARRIER_EVENTS);
+    assert!(packet.batches[0].passes.iter().any(|pass| matches!(pass,
+        CompiledPassSubmit::WaitSplitEvent { event_idx: 0, barriers, .. }
+        if barriers.image_barriers.len() == 2 &&
+           barriers.image_barriers[1].image == ImageHandle::from_raw(100)
+    )));
     assert!(
         matches!(packet.batches[0].passes.last(), Some(CompiledPassSubmit::ComputeDispatch { barriers, .. })
         if barriers.image_barriers.len() == 1 && barriers.image_barriers[0].image == ImageHandle::from_raw(MAX_SPLIT_BARRIER_EVENTS as u64 + 1))
