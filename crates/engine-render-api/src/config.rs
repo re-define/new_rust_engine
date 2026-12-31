@@ -41,6 +41,20 @@ pub enum RayAccelBackend {
     /// Vendor-agnostic `VK_KHR_acceleration_structure` BLAS + TLAS (disables NV CLAS & PTLAS).
     StandardKhr,
 }
+
+impl std::str::FromStr for RayAccelBackend {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "khr-tlas" => Ok(Self::KhrTlas),
+            "khr" => Ok(Self::StandardKhr),
+            _ => anyhow::bail!("unknown ray backend {value:?}, expected auto, khr-tlas or khr"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum SecondaryRays {
     /// Reflections try the screen first, then hardware when available.

@@ -262,10 +262,13 @@ fn reject_incompatible_projects_and_conflicting_cli_modes_before_loading() -> Re
     ] {
         assert!(relative(Path::new(path)).is_err(), "{path}");
     }
+    let args = Args::read(["--ray-backend", "khr-tlas"].into_iter().map(Into::into))?;
+    assert_eq!(args.backend, engine_render_api::RayAccelBackend::KhrTlas);
     for args in [
         "--export game",
         "--assets x",
         "--profile vsm --verify",
+        "--ray-backend unsupported",
         "--frames 0",
         "--capture 2",
         "--report x --capture 3 --frames 2",

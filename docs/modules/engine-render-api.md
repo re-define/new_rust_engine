@@ -54,7 +54,7 @@
 
 #### 光追后端与二次射线配置时机
 
-`RenderOptions::ray_backend`（`RayAccelBackend`）在 GPU 场景创建时绑定：`Auto` 按设备能力选择加速结构，`KhrTlas` 禁用分区顶层（PTLAS），`StandardKhr` 同时禁用 NV CLAS 与 PTLAS；更换后端须重新加载场景。运行中的 `shadow`、`rays`、`ray_wind` 可按帧调整。
+Studio 和独立宿主共用 [RayAccelBackend](../../crates/engine-render-api/src/config.rs) 解析 `--ray-backend`。`auto` 按设备能力选择，`khr-tlas` 禁用 PTLAS，`khr` 同时禁用 NV CLAS 和 PTLAS。GPU 场景创建时绑定后端，更换后须重新加载场景。运行中的 `shadow`、`rays`、`ray_wind` 可按帧调整。
 
 默认 `SecondaryRays::Auto` 搭配 `SurfaceMode::Hybrid` 时，反射先在屏幕空间查找，缺失或置信度不足才交给硬件补查（无硬件查询时仅走屏幕路径）；`Mega` 同样先查屏幕但要求支持硬件；`Hardware` 跳过预查，硬件命中经校验后仍可复用屏幕光照。`--reflections screen` 仅限制反射，`--rays screen` 限制全部二次表面查询；GI、透射与局部可见性由 `SecondaryRays::screen_first` 决定是否预查。
 

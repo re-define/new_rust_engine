@@ -4,8 +4,8 @@ use anyhow::{Result, bail};
 use engine_render_api::reconstruction::ReconstructionQuality as Quality;
 use engine_render_api::{
     CameraExposure, CloudMode, DenoiseMode, DirectMode, IndirectMode, LightSamples, LocalShadows,
-    ParticleMode, PcgMode, RadianceMode, RayAccelBackend, RayWind, ReflectionCache, SecondaryRays,
-    ShadowMode, SurfaceMode,
+    ParticleMode, PcgMode, RadianceMode, RayWind, ReflectionCache, SecondaryRays, ShadowMode,
+    SurfaceMode,
 };
 
 impl Options {
@@ -103,17 +103,7 @@ impl Options {
                     &[("near", RayWind::Near), ("static", RayWind::Static)],
                 )?;
             }
-            "--ray-backend" => {
-                r.ray_backend = enum_arg(
-                    args,
-                    flag,
-                    &[
-                        ("auto", RayAccelBackend::Auto),
-                        ("khr-tlas", RayAccelBackend::KhrTlas),
-                        ("khr", RayAccelBackend::StandardKhr),
-                    ],
-                )?;
-            }
+            "--ray-backend" => r.ray_backend = value::<String>(args, flag)?.parse()?,
             "--radiance-cache" => {
                 r.radiance_cache = enum_arg(
                     args,

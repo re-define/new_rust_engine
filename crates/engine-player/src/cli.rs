@@ -52,14 +52,7 @@ impl Args {
                         next()?.to_string_lossy().into_owned(),
                     ))?);
                 }
-                "--ray-backend" => {
-                    args.backend = match next()?.to_string_lossy().as_ref() {
-                        "auto" => RayAccelBackend::Auto,
-                        "khr" => RayAccelBackend::StandardKhr,
-                        "khr-tlas" => RayAccelBackend::KhrTlas,
-                        _ => bail!("expected auto, khr or khr-tlas"),
-                    }
-                }
+                "--ray-backend" => args.backend = next()?.to_string_lossy().parse()?,
                 "--gpu-stride" => {
                     args.gpu_stride = next()?.to_string_lossy().parse()?;
                     ensure!(

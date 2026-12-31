@@ -3,7 +3,7 @@ use anyhow::Result;
 use engine_harness::benchmark::QueueCheck;
 use engine_render_api::{
     CloudMode, DirectMode, IndirectMode, LightSamples, ParticleMode, PcgMode, RadianceMode,
-    ReflectionCache, RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
+    RayAccelBackend, ReflectionCache, RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 use engine_runtime::{GpuProfileMode, telemetry::DebugViewId};
 use std::path::PathBuf;
@@ -380,6 +380,25 @@ fn reconstruction_options_are_order_independent() -> Result<()> {
 #[test]
 fn render_provider_backends_reuse_and_debug_views() -> Result<()> {
     let defaults = parse("")?.render;
+    let backends = super::HELP
+        .split_once("--ray-backend ")
+        .unwrap()
+        .1
+        .split_once(']')
+        .unwrap()
+        .0;
+    for (key, expected) in [
+        ("auto", RayAccelBackend::Auto),
+        ("khr-tlas", RayAccelBackend::KhrTlas),
+        ("khr", RayAccelBackend::StandardKhr),
+    ] {
+        assert!(backends.split('|').any(|name| name == key), "{key}");
+        assert_eq!(
+            parse(&format!("--ray-backend {key}"))?.render.ray_backend,
+            expected,
+            "{key}"
+        );
+    }
     assert!(!defaults.reflection_resampling);
     let specular = parse("--reflection-resampling on")?.render;
     assert!(specular.reflection_resampling);
