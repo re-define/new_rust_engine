@@ -125,7 +125,8 @@ fn verify_heap_repack_retry(
     assert_eq!(deletions.stats().pending, 1);
     deletions.collect(17);
     assert_eq!(deletions.stats().pending, 0);
-    Ok(())
+    TransientBufferPool::verify_repack_retry(device, deletions)?;
+    TransientTargetPool::verify_repack_retry(device, deletions)
 }
 
 fn verify_feedback_publication(device: &Arc<VulkanDevice>) -> Result<()> {

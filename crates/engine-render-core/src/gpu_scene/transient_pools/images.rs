@@ -14,6 +14,9 @@ use engine_rhi_vulkan::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PlacedImageKey {
     extent: [u32; 2],
@@ -47,6 +50,32 @@ pub struct AllocatedTransient {
 }
 
 impl AllocatedTransient {
+    fn has_slots(&self) -> bool {
+        self.sampled_slot != u32::MAX || !self.mip_sampled_slots.is_empty()
+    }
+
+    /// Only publish after every image and view in the batch has been created.
+    /// Cache hits keep their slots, which may still be referenced by the GPU.
+    fn publish_slots(&mut self, bindless: &BindlessHeap) {
+        if self.has_slots() {
+            return;
+        }
+        let ro = ImageLayout::ShaderReadOnlyOptimal;
+        if self.key.per_mip_views {
+            self.mip_sampled_slots.reserve(self.mip_views.len());
+            self.mip_storage_slots.reserve(self.mip_views.len());
+            for &view in &self.mip_views {
+                self.mip_sampled_slots
+                    .push(bindless.register_sampled_image(view, ro));
+                self.mip_storage_slots
+                    .push(bindless.register_storage_image(view));
+            }
+        } else {
+            self.sampled_slot = bindless.register_sampled_image(self.image.view, ro);
+            self.storage_slot = bindless.register_storage_image(self.image.view);
+        }
+    }
+
     pub fn as_rdg_resource(&self) -> RenderImageResource {
         let sampled = if !self.mip_sampled_slots.is_empty() {
             self.mip_sampled_slots[0]
@@ -180,7 +209,7 @@ impl TransientTargetPool {
         config_hash: u64,
     ) -> bool {
         if self.last_config_hash != config_hash {
-            self.needs_repack =
+            self.needs_repack |=
                 self.topology_hash != base.topology_hash || !self.observed_intervals.is_empty();
             self.observed_intervals.clear();
             self.last_config_hash = config_hash;
@@ -265,7 +294,7 @@ impl TransientTargetPool {
     }
 
     fn bind_placed_image(
-        req: &TransientTargetRepack<'_>,
+        device: &Arc<VulkanDevice>,
         desc: &TransientImageDesc,
         pending: Option<TransientImage<'static>>,
         heap: &Arc<TransientMemoryHeap>,
@@ -275,7 +304,7 @@ impl TransientTargetPool {
         let pending = match pending {
             Some(img) => img,
             None => TransientImage::color_2d(
-                req.device,
+                device,
                 desc.name,
                 key.extent,
                 key.format,
@@ -286,55 +315,52 @@ impl TransientTargetPool {
         let img = pending
             .at_offset(placement.byte_start)
             .bind_into_heap(Arc::clone(heap))?;
-        let ro = ImageLayout::ShaderReadOnlyOptimal;
-        let mut mip_views = Vec::new();
-        let mut mip_sampled_slots = Vec::new();
-        let mut mip_storage_slots = Vec::new();
-        let (sampled_slot, storage_slot) = if desc.per_mip_views {
-            for lvl in 0..img.mip_levels {
-                let view = img.create_mip_view(lvl).inspect_err(|_| {
-                    for &v in &mip_views {
-                        unsafe { img.destroy_mip_view(v) };
-                    }
-                })?;
-                mip_sampled_slots.push(req.bindless.register_sampled_image(view, ro));
-                mip_storage_slots.push(req.bindless.register_storage_image(view));
-                mip_views.push(view);
-            }
-            (u32::MAX, u32::MAX)
-        } else {
-            (
-                req.bindless.register_sampled_image(img.view, ro),
-                req.bindless.register_storage_image(img.view),
-            )
-        };
-        Ok(AllocatedTransient {
+        let mut item = AllocatedTransient {
             name: desc.name,
             image: img,
-            mip_views,
-            sampled_slot,
-            storage_slot,
-            mip_sampled_slots,
-            mip_storage_slots,
+            mip_views: Vec::new(),
+            sampled_slot: u32::MAX,
+            storage_slot: u32::MAX,
+            mip_sampled_slots: Vec::new(),
+            mip_storage_slots: Vec::new(),
             region: placement.as_rdg_region(),
             key,
-        })
+        };
+        if desc.per_mip_views {
+            item.mip_views.reserve(item.image.mip_levels as usize);
+            for lvl in 0..item.image.mip_levels {
+                item.mip_views.push(item.image.create_mip_view(lvl)?);
+            }
+        }
+        Ok(item)
+    }
+
+    /// Previous placements can be in flight. Newly bound, unpublished images
+    /// own their views via Drop and are safe to discard on a later failure.
+    fn release_items(&mut self, req: &TransientTargetRepack<'_>) {
+        for item in self.items.drain(..) {
+            if !item.has_slots() {
+                continue;
+            }
+            if self
+                .heaps
+                .get(item.region.heap_id as usize)
+                .is_some_and(|h| h.allocation_id() == item.key.heap_alloc_id)
+            {
+                self.cache.release(item.key, item, self.epoch);
+            } else {
+                item.retire_slots(req.bindless, req.retire_tl);
+                req.deletions.push(req.retire_tl, item);
+            }
+        }
     }
 
     /// Repack transient images in place using persistent pooled physical heaps and
     /// `PlacedResourceCache` (avoids reallocating `VkDeviceMemory` or `VkImage` on hit!).
     pub fn repack(&mut self, req: TransientTargetRepack<'_>) -> Result<()> {
-        self.epoch += 1;
-        let epoch = self.epoch;
-        for item in self.items.drain(..) {
-            let key = item.key;
-            self.cache.release(key, item, epoch);
-        }
-
-        // 1. Resolve Vulkan memory requirements (hitting `mem_req_cache` on steady-state repacks).
+        // Keep the current bindings intact until every required heap is available.
+        self.needs_repack = true;
         let mut resolved = self.resolve_specs(&req)?;
-
-        // 2. Pack all images via 1D dual-pipe interval bin-packing & reconcile persistent heaps.
         let packed = pack_transient_intervals(&resolved.specs);
         let cache = &mut self.cache;
         reconcile_heaps(
@@ -356,9 +382,13 @@ impl TransientTargetPool {
             },
         )?;
 
-        // 3. Acquire cached Placed images or bind newly placed `TransientImage`s into pooled heaps.
-        let mut items = Vec::with_capacity(req.descs.len());
-        let mut gantt = Vec::with_capacity(req.descs.len());
+        self.epoch += 1;
+        self.release_items(&req);
+        self.items.reserve(req.descs.len());
+        self.packed_intervals.clear();
+        self.gantt.clear();
+        self.physical_bytes = self.heaps.iter().map(|h| h.size_bytes).sum();
+        self.saved_bytes = 0;
         for (idx, desc) in req.descs.iter().enumerate() {
             let p = packed.placements[idx];
             let heap = &self.heaps[p.heap_id as usize];
@@ -377,35 +407,40 @@ impl TransientTargetPool {
                 cached.region = p.as_rdg_region();
                 cached
             } else {
-                Self::bind_placed_image(&req, desc, resolved.unbound[idx].take(), heap, p, key)?
+                Self::bind_placed_image(
+                    req.device,
+                    desc,
+                    resolved.unbound[idx].take(),
+                    heap,
+                    p,
+                    key,
+                )
+                .inspect_err(|_| self.release_items(&req))?
             };
-            gantt.push(make_gantt_bar(
-                desc.name,
-                false,
-                p.heap_id,
-                p.byte_start,
-                p.byte_end,
-                resolved.specs[idx].interval,
-            ));
-            items.push(item);
+            self.items.push(item);
         }
 
-        // 4. Garbage-collect stale cached images past the 16-cycle latency window.
-        for evicted in self.cache.collect_garbage(epoch) {
+        for evicted in self.cache.collect_garbage(self.epoch) {
             evicted.retire_slots(req.bindless, req.retire_tl);
             req.deletions.push(req.retire_tl, evicted);
         }
 
         self.topology_hash = req.plan.map_or(0, |p| p.topology_hash);
-        self.packed_intervals.clear();
-        for (desc, spec) in req.descs.iter().zip(&resolved.specs) {
-            self.packed_intervals.insert(desc.name, spec.interval);
+        self.gantt.reserve(self.items.len());
+        for (item, spec) in self.items.iter_mut().zip(&resolved.specs) {
+            item.publish_slots(req.bindless);
+            self.packed_intervals.insert(item.name, spec.interval);
+            self.gantt.push(make_gantt_bar(
+                item.name,
+                false,
+                item.region.heap_id,
+                item.region.byte_start,
+                item.region.byte_end,
+                spec.interval,
+            ));
         }
-        self.items = items;
         self.needs_repack = false;
-        self.physical_bytes = self.heaps.iter().map(|h| h.size_bytes).sum();
         self.saved_bytes = packed.unaliased_bytes.saturating_sub(self.physical_bytes);
-        self.gantt = gantt;
         Ok(())
     }
 
