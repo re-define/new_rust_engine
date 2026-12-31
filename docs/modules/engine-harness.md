@@ -58,6 +58,7 @@
 | Afterlight `market` | 48–72 | 45–70 |
 | Meadow `summer_hero` | 148–172 | 55–78 |
 
+- **相机与游戏时间**　`progress` 只控制轨迹机位。`quality.json` 的 `sample_game_s` 为首末采样帧的实际游戏结束时间（秒）。16 个样本跨 15 个间隔，冻结组必须保持时钟，动态组按 30 Hz 推进 0.5 秒。Meadow 的 `summer_hero`、`autumn_hero` 和 `winter_hero` 沿用相机轨迹的机位名，短序列不会经历完整换季。变色、积雪和夏季恢复另用[游戏时钟驱动的 GPU 回归](engine-gpu-tests.md)验收。
 - **投影抖动与防停帧验证**　固定投影与轮换投影分别要求 0 个和 8 个不同非零采样偏移。冻结组比较相邻帧 reverse-Z 深度变化比例 `depth_change_fraction`（忽略相邻正深度仅 1 ULP 的舍入差异，保留零深度与几何间变化，不计绘制槽重排。原始位变化记录于 `depth_bit_change_fraction`）：固定投影须 $< 1\%$，轮换投影须 $\ge 1\%$。`held_jitter` 与 `steady_jitter` 同时要求每对相邻颜色帧亮度平均绝对差 $> 0$，防止颜色回读停滞。
 - **报告与纯 CPU 负例验证**　门禁在判定失败前写出 `quality.json`（含 `passed`、`failures`、`limits` 与按机位索引的 `cases`）及 `frame8_*.png`、`frame9_*.png`、`heatmap_*.png`、`visibility_*.csv`。`cargo test -p engine-harness capture::quality` 在纯 CPU 上验证单像素反转、黑屏、空深度、深度舍入、伪抖动、重复帧、静止运动组与遗漏对照组等失败条件。
 

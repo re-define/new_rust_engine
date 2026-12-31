@@ -50,6 +50,7 @@ fn capture(case: Case, mut edit: impl FnMut(u32, &mut [u8], &mut [u64])) -> Meas
             _ => 0.06,
         },
         first_frame: 33,
+        sample_game_s: if case.held() { [1., 1.] } else { [1., 1.5] },
         warmup_jittered,
         phases: phases.len(),
         frames,
@@ -244,6 +245,25 @@ fn wrong_tour_missing_controls_and_partial_readbacks_are_rejected() {
     let mut failures = Vec::new();
     check_sequence(&profile, &route, &mut failures);
     assert!(failures.is_empty(), "{failures:?}");
+    // A moving camera or animated color alone cannot prove the sim clock advanced.
+    let mut stopped = capture(Case::SteadyMotion, pulse);
+    stopped.sample_game_s = [2., 2.];
+    assert!(
+        profile
+            .check(&stopped)
+            .unwrap_err()
+            .to_string()
+            .contains("game clock")
+    );
+    let mut drifting = capture(Case::HeldNoJitter, |_, _, _| {});
+    drifting.sample_game_s = [1.0, 1.01];
+    assert!(
+        profile
+            .check(&drifting)
+            .unwrap_err()
+            .to_string()
+            .contains("game clock")
+    );
     route.truncate(route.len() - 1);
     route.last_mut().unwrap().frames.truncate(15);
     check_sequence(&profile, &route, &mut failures);

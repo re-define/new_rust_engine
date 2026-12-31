@@ -10,6 +10,7 @@ use engine_runtime::{
 use std::{collections::HashSet, path::Path};
 
 pub(super) const SAMPLES: u32 = 16;
+pub(super) const SAMPLE_FPS: u32 = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Case {
@@ -69,6 +70,8 @@ pub(super) struct Measurement {
     pub case: Case,
     pub progress: f32,
     pub first_frame: u64,
+    /// Actual simulation end time at the first and last sampled frames, not camera progress.
+    pub sample_game_s: [f64; 2],
     pub warmup_jittered: u32,
     pub phases: usize,
     pub frames: Vec<FrameStats>,
@@ -164,7 +167,7 @@ fn measure(
     let input = if case.held() {
         FrameInput::WARMUP
     } else {
-        FrameInput::offline(30)?
+        FrameInput::offline(SAMPLE_FPS)?
     };
     let mut audit = Audit::new(
         size,
@@ -172,6 +175,7 @@ fn measure(
         scene.camera().near.max(0.05),
     )?;
     let mut frames = Vec::with_capacity(SAMPLES as usize);
+    let mut sample_game_s = [0.; 2];
     let mut warmup_jittered = 0;
     let mut phases = Vec::new();
     let start = engine.frame_time().frame_id + 1;
@@ -205,6 +209,10 @@ fn measure(
             continue;
         };
         verify_sample_outcome(&out, start, step, f, view, input)?;
+        if f == 0 {
+            sample_game_s[0] = out.time.game_end_s;
+        }
+        sample_game_s[1] = out.time.game_end_s;
         if phase != [0.; 2] && !phases.contains(&phase) {
             phases.push(phase);
         }
@@ -236,6 +244,7 @@ fn measure(
         case,
         progress,
         first_frame: start + u64::from(case.warmup()),
+        sample_game_s,
         warmup_jittered,
         phases: phases.len(),
         frames,
