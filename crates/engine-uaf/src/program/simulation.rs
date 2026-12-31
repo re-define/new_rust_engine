@@ -76,7 +76,7 @@ impl UafInstance {
             self.prev_pose.copy_from(&self.current_pose);
         }
         self.history.clear();
-        self.cadence = Default::default();
+        self.invalidate_cadence();
         self.simulation = Some(Box::new(SimulationState {
             drive,
             last: None,
@@ -108,7 +108,7 @@ impl UafInstance {
             self.program.clocks.events.clear();
             self.program.changes.clear();
             self.history.clear();
-            self.cadence = Default::default();
+            self.invalidate_cadence();
         }
     }
     /// Once per display frame, even when no simulation steps were scheduled.
@@ -172,6 +172,7 @@ impl TraitStack {
             dt: FIXED_DT,
             ..*ctx
         };
+        inst.prepare_fixed_pose(ctx.bank);
         graph.update(self, &tick, inst);
         let root = inst.last_root_motion;
         inst.simulation.as_mut()?.pending = Some((id, root));

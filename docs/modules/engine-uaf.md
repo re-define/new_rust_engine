@@ -165,6 +165,15 @@
 
 固定步图的 [PoseWorker](../../crates/engine-uaf/src/traits/presentation.rs) 仅展示已提交端点。移动器休眠而动画仍在激活范围时使用最新端点，恢复活动后按固定步时钟插值。展示阶段不重复更新足锁、写入姿态历史、发通知或计入新的图求值。
 
+#### 骨骼 LOD 与按需执行
+
+1. [绑定](../../crates/engine-uaf/src/motion_bank/lod.rs)分别对网格骨架和动作库补齐父链。动作库按原下标保留求值通道，含姿态搜索的关节、位置参考链和镜像来源。同一需求沿用原计划。用 `set_required_joints(skeleton, 0..count)` 恢复完整网格需求并重建远景计划。
+2. [展示任务](../../crates/engine-uaf/src/traits/presentation/demand.rs)在 VM 前确定计划。固定步、完整历史和显式全骨请求保持完整旋转。只有实际执行惯性化、历史捕获混合、动态层、注入、外部算子等需要未声明通道的操作时，VM 才对该次稀疏请求回退全骨。FK 仍使用展示计划。
+3. [虚拟机](../../crates/engine-uaf/src/program/vm/demand.rs)按需采样、缓存、混合和局部修饰。髋位移、属性、根运动及通知独立保留。纯局部图层的遮罩与需求没有交集、髋权重为零且图无属性时，直接跳过压栈、叶节点采样与混合。共享缓存、网格空间混合和有副作用的节点不走这条捷径。
+4. 稀疏实例只额外保存两个插值端点的旋转指令及其取样游标和修饰参数。升档、接入深层挂点、进入固定步或捕获过渡源时，按原时刻补齐旋转，不重发事件、不变更根运动或求值版本。换图时丢弃不兼容记录，等待首个有效任务。重建搜索库后重绑骨架，在此之前以全骨求值保护新查询。
+
+`evaluated_channels()` 返回两个端点都可读的动作库下标，`None` 表示稠密。完整读取前调用 `ensure_full_pose(bank)` 并检查返回值。需要更新休眠角色的蒙皮时调用 `complete_display(skeleton, binding, bank)`，它保留冻结时的插值和已解算父骨修正。查看[跳过与恢复回归](../../crates/engine-uaf/src/program/tests/demand.rs)和[切换测试](../../crates/engine-uaf/src/program/tests/lod.rs)。
+
 #### 动画 VM 的姿态包与算子
 
 `channels` 定义随 `CompactPose` 一同在 `EvaluationVm` 姿态栈中混合与传播的类型化附加通道（`PoseValues`：`f32`、`Vec3`、`bool`），可直接绑定手部接触角色或骨骼局部平移偏移：

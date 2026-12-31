@@ -59,7 +59,15 @@ fn authored_offsets_and_mirrored_live_pose_share_hip_relative_fk() {
     for mirror in [false, true] {
         actor.mirrored = mirror;
         actor.last_evaluation.revision = 1;
-        crate::traits::sample_pose(&bank, 1, 1, 0., mirror, &mut actor.current_pose);
+        crate::traits::sample_pose(
+            &bank,
+            1,
+            1,
+            0.,
+            mirror,
+            &mut actor.current_pose,
+            Default::default(),
+        );
         actor.current_pose.hip = Vec3::new(0.15, 0.08, -0.32);
         let query = PoseQuery::new(&actor, &prediction);
         let hit = bank.match_pose(&query).unwrap();

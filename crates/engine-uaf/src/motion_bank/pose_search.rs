@@ -104,6 +104,17 @@ impl<'a> PoseQuery<'a> {
 }
 
 impl MotionBank {
+    /// Every database compiled from a schema shares its unique generation.
+    pub(crate) fn pose_query_generation(&self) -> Option<DatabaseId> {
+        self.pose_search.as_ref()?.databases.first().map(|db| db.id)
+    }
+
+    pub(super) fn pose_query_inputs(&self) -> Box<[usize]> {
+        self.pose_search
+            .as_ref()
+            .map_or_else(Default::default, |index| index.schema.rotation_inputs(self))
+    }
+
     /// Build against this exact bank. Install atomically after validation.
     pub fn set_pose_search(&mut self, json: &[u8]) -> Result<()> {
         let config: Config = serde_json::from_slice(json)?;

@@ -142,6 +142,8 @@ pub struct UafInstance {
     pub desired_clip_range: Option<std::ops::Range<usize>>,
     /// Planar speed relative to the authored gait.
     pub playback_speed: f32,
+    /// Display LOD can leave rotations outside `evaluated_channels` at identity.
+    /// Full-pose consumers must first call `ensure_full_pose` with the bound bank.
     pub current_pose: CompactPose,
     /// Previous evaluated pose. The pose interval can span multiple display frames.
     pub prev_pose: CompactPose,
@@ -354,7 +356,11 @@ impl TraitStack {
 
     /// Advance state and events once per simulation frame, even at reduced pose rates.
     pub fn update(&self, ctx: &UafEvalContext, inst: &mut UafInstance) -> bool {
-        inst.simulation.is_none() && ctx.bank.graph.evaluation().update(self, ctx, inst)
+        if inst.simulation.is_some() {
+            return false;
+        }
+        inst.ensure_full_pose(ctx.bank);
+        ctx.bank.graph.evaluation().update(self, ctx, inst)
     }
 
     pub fn tick(&self, ctx: &UafEvalContext, inst: &mut UafInstance) -> RootMotionDelta {

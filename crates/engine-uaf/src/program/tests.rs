@@ -1,3 +1,4 @@
+mod demand;
 mod dynamic;
 mod interfaces;
 mod link;
@@ -196,6 +197,7 @@ fn traversal_skips_locomotion_but_keeps_root_clock_and_transition_endpoints() {
     bank.graph.sample_action(
         inst.graph.traversal_sample(&bank, &ctx.physics).unwrap(),
         &mut expected,
+        Default::default(),
     );
     assert_eq!(inst.current_pose.rotations, expected.rotations);
     assert_eq!(inst.current_pose.hip, expected.hip);
@@ -236,7 +238,7 @@ fn identical_and_shared_subgraphs_are_sampled_once() {
         (1, 1, 1)
     );
     stack.update(&ctx, &mut b);
-    b.sample_current(&bank);
+    assert!(b.sample_current(&bank, Default::default()).is_some());
     let base = b.current_pose.clone();
     UpperBodyOverlayTrait::apply(&ctx, &mut b);
     assert!(base.rotations != b.current_pose.rotations);
@@ -410,7 +412,7 @@ fn bone_and_uniform_masks_cull_hidden_inputs_and_blend_weights() {
     let ctx = context(&bank);
     stack.tick(&ctx, &mut inst);
     stack.update(&ctx, &mut base);
-    base.sample_current(&bank);
+    assert!(base.sample_current(&bank, Default::default()).is_some());
     assert_eq!(inst.last_evaluation.samples, 2);
     assert_eq!(inst.current_pose.hip, base.current_pose.hip);
     let other_rotations = bank.pose_rotations(other_sample);

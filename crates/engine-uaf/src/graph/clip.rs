@@ -92,20 +92,20 @@ impl Clip {
         )
     }
 
-    pub(super) fn sample(&self, pose: &mut CompactPose, f: f32) {
+    pub(super) fn sample(&self, pose: &mut CompactPose, f: f32, demand: crate::BoneDemand<'_>) {
         let i = f.floor() as usize;
         let a = &self.frames[i];
         let b = &self.frames[(i + 1).min(self.frames.len() - 1)];
         let w = f.fract();
         pose.hip = a.hip.lerp(b.hip, w);
-        for ((out, x), y) in pose
+        let n = pose
             .rotations
-            .iter_mut()
-            .zip(&a.rotations)
-            .zip(&b.rotations)
-        {
-            *out = x.slerp(*y, w);
-        }
+            .len()
+            .min(a.rotations.len())
+            .min(b.rotations.len());
+        demand.for_each_mut(&mut pose.rotations[..n], |i, out| {
+            *out = a.rotations[i].slerp(b.rotations[i], w);
+        });
     }
 }
 

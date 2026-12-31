@@ -23,24 +23,40 @@ impl BoneSpace {
     pub fn local_to_mesh_rotation(local: &[Quat], parents: &[Option<u16>], out: &mut [Quat]) {
         debug_assert_eq!(local.len(), out.len());
         for i in 0..local.len() {
-            out[i] = match parents.get(i).copied().flatten() {
-                Some(p) if usize::from(p) < i => (out[usize::from(p)] * local[i]).normalize(),
-                _ => local[i].normalize(),
-            };
+            out[i] = Self::to_mesh_at(i, local[i], parents, out);
         }
     }
 
     /// Converts mesh/component rotation space back into parent-local rotations (`MeshRotationToLocal`).
     pub fn mesh_rotation_to_local(mesh: &[Quat], parents: &[Option<u16>], out: &mut [Quat]) {
         debug_assert_eq!(mesh.len(), out.len());
-        // Walk child-to-parent so `out` may alias `mesh` in place safely when copied first.
         for i in (0..mesh.len()).rev() {
-            out[i] = match parents.get(i).copied().flatten() {
-                Some(p) if usize::from(p) < i => {
-                    (mesh[usize::from(p)].conjugate() * mesh[i]).normalize()
-                }
-                _ => mesh[i].normalize(),
-            };
+            out[i] = Self::to_local_at(i, mesh, parents);
+        }
+    }
+
+    /// Requires the parent mesh rotation to have already been written.
+    #[inline]
+    pub(crate) fn to_mesh_at(
+        i: usize,
+        local: Quat,
+        parents: &[Option<u16>],
+        mesh: &[Quat],
+    ) -> Quat {
+        match parents.get(i).copied().flatten() {
+            Some(p) if usize::from(p) < i => (mesh[usize::from(p)] * local).normalize(),
+            _ => local.normalize(),
+        }
+    }
+
+    /// For in-place conversion, consume children before replacing their parent.
+    #[inline]
+    pub(crate) fn to_local_at(i: usize, mesh: &[Quat], parents: &[Option<u16>]) -> Quat {
+        match parents.get(i).copied().flatten() {
+            Some(p) if usize::from(p) < i => {
+                (mesh[usize::from(p)].conjugate() * mesh[i]).normalize()
+            }
+            _ => mesh[i].normalize(),
         }
     }
 }

@@ -1,7 +1,9 @@
 //! Lower the currently relevant graph into a worker-local task list, then apply it.
 
 mod compose;
+mod demand;
 mod eval;
+pub(super) use demand::DeferredEndpoints;
 mod lower;
 
 use super::*;
@@ -15,7 +17,12 @@ pub(super) enum Task {
     Tracks(usize),
     Operation(usize),
     Traversal(TraversalSample),
-    Modify(Modifier),
+    Inertialize,
+    Hip(glam::Vec3),
+    Legs(f32, [[f32; 2]; 2]),
+    Overlay(f32),
+    DoubleJump(f32),
+    Hit(f32),
     Push,
     Blend(f32, Mask, bool, crate::BlendRotationSpace),
     BranchRecord(usize),

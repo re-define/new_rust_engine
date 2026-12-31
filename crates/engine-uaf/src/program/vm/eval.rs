@@ -5,6 +5,14 @@ use super::compose::{
 };
 use super::{EvaluationVm, Task, pose_slot};
 use crate::program::*;
+use crate::{BoneDemand, motion_bank::lod::JointPlan};
+
+pub(super) struct PoseContext<'a> {
+    pub graph: &'a EvaluationGraph,
+    pub bank: &'a crate::MotionBank,
+    pub demand: BoneDemand<'a>,
+    pub blended: &'a mut usize,
+}
 
 impl EvaluationVm {
     pub(crate) fn evaluate(
@@ -13,12 +21,26 @@ impl EvaluationVm {
         ctx: &UafEvalContext,
         inst: &mut UafInstance,
     ) -> RootMotionDelta {
-        self.evaluate_graph(ctx.bank.graph.evaluation(), stack, ctx, inst)
+        self.evaluate_for_plan(stack, ctx, inst, None)
+    }
+
+    pub(crate) fn evaluate_for_plan(
+        &mut self,
+        stack: &TraitStack,
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+        plan: Option<&Arc<JointPlan>>,
+    ) -> RootMotionDelta {
+        if inst.pose_demand_changed(plan) {
+            self.restore_pose_endpoints(ctx.bank, inst);
+        }
+        self.evaluate_graph(ctx.bank.graph.evaluation(), plan, stack, ctx, inst)
     }
 
     fn evaluate_graph(
         &mut self,
         graph: &EvaluationGraph,
+        plan: Option<&Arc<JointPlan>>,
         stack: &TraitStack,
         ctx: &UafEvalContext,
         inst: &mut UafInstance,
@@ -27,22 +49,47 @@ impl EvaluationVm {
         {
             return inst.last_root_motion;
         }
-        let mut stats = self.lower(graph, inst);
+        let mut stats = self.lower(graph, ctx, inst);
         debug_assert_eq!(stats.active, inst.last_update.active);
         stats
             .newly_relevant
             .clone_from(&inst.last_update.newly_relevant);
         stats.revision = inst.last_evaluation.revision.wrapping_add(1);
         stats.task_count = self.tasks.len();
-        inst.begin_pose(ctx.dt);
         let bones = ctx.bank.bone_names.len();
+        let demand = self.begin_demand(ctx, inst, plan);
+        stats.requested_rotations = plan.map_or(bones, |p| p.channels.len());
+        stats.evaluated_rotations = demand.count(bones);
         let mut depth = 0;
-        for ti in 0..self.tasks.len() {
+        let mut cursor = 0;
+        while cursor < self.tasks.len() {
+            let ti = cursor;
+            if matches!(self.tasks[ti], Task::Push)
+                && let Some(channels) = demand.channels()
+                && self.layer_unused(ti, graph, ctx.bank, channels)
+            {
+                // Keep the original instructions for a later full-pose request.
+                cursor += 3;
+                stats.skipped_tasks += 3;
+                stats.task_count -= 3;
+                continue;
+            }
+            cursor += 1;
             match self.tasks[ti] {
                 Task::Operation(i) => self.eval_operation(graph, ctx, inst, i, &mut depth),
                 Task::MotionMatch => {
                     inst.current_pose.values.reset(&graph.schema);
-                    inst.sample_current(ctx.bank);
+                    if let Some((a, b, t)) = inst.sample_current(ctx.bank, demand) {
+                        if demand.channels().is_some() {
+                            self.tasks[ti] = Task::Sequence(mover::Sample {
+                                a,
+                                b,
+                                t,
+                                mirrored: inst.mirrored,
+                            });
+                        }
+                        stats.sampled_rotations += stats.evaluated_rotations;
+                    }
                     stats.samples += 1;
                 }
                 Task::Previous => {
@@ -57,43 +104,37 @@ impl EvaluationVm {
                         track.sample(phase, &mut inst.current_pose.values);
                     }
                 }
-                Task::Reference => {
-                    inst.current_pose.values.reset(&graph.schema);
-                    inst.current_pose.hip = glam::Vec3::ZERO;
-                    inst.current_pose.rotations.fill(glam::Quat::IDENTITY);
-                }
-                Task::Traversal(sample) => {
-                    inst.current_pose.values.reset(&graph.schema);
-                    ctx.bank.graph.sample_action(sample, &mut inst.current_pose);
-                    stats.samples += 1;
-                }
-                Task::Sequence(mover::Sample { a, b, t, mirrored }) => {
-                    inst.current_pose.values.reset(&graph.schema);
-                    sample_pose(ctx.bank, a, b, t, mirrored, &mut inst.current_pose);
-                    stats.samples += 1;
-                }
-                Task::Modify(modifier) => apply_modifier(modifier, stack, ctx, inst),
-                Task::Decorator(i) => {
-                    inst.program.memory.evaluate(i, ctx, &mut inst.current_pose);
-                }
-                Task::Push => {
-                    let slot = pose_slot(&mut self.stack, depth, bones);
-                    std::mem::swap(slot, &mut inst.current_pose);
-                    depth += 1;
-                }
-                Task::Blend(w, mask, additive, rotation_space) => {
-                    self.eval_blend_task(
-                        graph,
-                        ctx.bank,
-                        &mut depth,
+                task @ (Task::Reference
+                | Task::Legs(..)
+                | Task::DoubleJump(_)
+                | Task::Hit(_)
+                | Task::Overlay(_)
+                | Task::Sequence(_)
+                | Task::Traversal(_)
+                | Task::Push
+                | Task::Blend(..)
+                | Task::Cache(_)
+                | Task::Restore(_)) => {
+                    if matches!(task, Task::Traversal(_) | Task::Sequence(_)) {
+                        stats.samples += 1;
+                        stats.sampled_rotations += stats.evaluated_rotations;
+                    }
+                    self.run_pose_task(
+                        task,
                         &mut inst.current_pose,
-                        BlendSpec {
-                            map: WeightMap::Uniform(w),
-                            mask,
-                            additive,
-                            rotation_space,
+                        &mut depth,
+                        &mut PoseContext {
+                            graph,
+                            bank: ctx.bank,
+                            demand,
+                            blended: &mut stats.blended_rotations,
                         },
                     );
+                }
+                Task::Hip(offset) => inst.current_pose.hip += offset,
+                Task::Inertialize => stack.inertialization.apply(inst, demand),
+                Task::Decorator(i) => {
+                    inst.program.memory.evaluate(i, ctx, &mut inst.current_pose);
                 }
                 Task::BranchRecord(slot) => {
                     depth -= 1;
@@ -154,13 +195,10 @@ impl EvaluationVm {
                     };
                     self.eval_layers(&frame, inst, slot, &mut stats);
                 }
-                Task::Cache(slot) => {
-                    pose_slot(&mut self.cache, slot, bones).copy_from(&inst.current_pose)
-                }
-                Task::Restore(slot) => inst.current_pose.copy_from(&self.cache[slot]),
             }
         }
         debug_assert_eq!(depth, 0);
+        self.record_demand(inst);
         inst.last_evaluation = stats;
         inst.program.evaluated = inst.last_update.revision;
         inst.last_root_motion
@@ -189,23 +227,74 @@ impl EvaluationVm {
         *depth = start;
     }
 
-    fn eval_blend_task(
+    /// Operations shared verbatim by the live solve and cold endpoint recovery.
+    pub(super) fn run_pose_task(
         &mut self,
-        graph: &EvaluationGraph,
-        bank: &crate::MotionBank,
-        depth: &mut usize,
+        task: Task,
         out: &mut CompactPose,
-        spec: BlendSpec<'_>,
+        depth: &mut usize,
+        ctx: &mut PoseContext<'_>,
     ) {
-        *depth -= 1;
-        let a = &self.stack[*depth];
-        let mut blend_ctx = BlendCtx {
-            graph,
-            bank,
-            mesh_a: &mut self.mesh_a,
-            mesh_b: &mut self.mesh_b,
-        };
-        combine(&mut blend_ctx, a, out, spec);
+        let bones = ctx.bank.bone_names.len();
+        let demand = ctx.demand;
+        match task {
+            Task::Legs(bend, lengths) => {
+                FootIkTrait::adjust_legs(ctx.bank, lengths, bend, out, demand)
+            }
+            Task::Overlay(wave) => UpperBodyOverlayTrait::apply_wave(ctx.bank, wave, out, demand),
+            Task::DoubleJump(time) => crate::GraphPlayer::double_jump(time, ctx.bank, out, demand),
+            Task::Hit(weight) => crate::GraphPlayer::apply_hit(weight, ctx.bank, out, demand),
+            Task::Reference => {
+                out.values.reset(&ctx.graph.schema);
+                out.hip = glam::Vec3::ZERO;
+                demand.for_each_mut(&mut out.rotations, |_, q| *q = glam::Quat::IDENTITY);
+            }
+            Task::Traversal(sample) => {
+                out.values.reset(&ctx.graph.schema);
+                ctx.bank.graph.sample_action(sample, out, demand);
+            }
+            Task::Sequence(mover::Sample { a, b, t, mirrored }) => {
+                out.values.reset(&ctx.graph.schema);
+                sample_pose(ctx.bank, a, b, t, mirrored, out, demand);
+            }
+            Task::Push => {
+                let slot = pose_slot(&mut self.stack, *depth, bones);
+                // Dense writes replace all channels. Sparse writes must keep
+                // the actor buffer, never expose another job's omitted joints.
+                if demand.channels().is_some() {
+                    slot.copy_from_demanded(out, demand);
+                } else {
+                    std::mem::swap(slot, out);
+                }
+                *depth += 1;
+            }
+            Task::Blend(w, mask, additive, rotation_space) => {
+                *depth -= 1;
+                combine(
+                    &mut BlendCtx {
+                        graph: ctx.graph,
+                        bank: ctx.bank,
+                        demand,
+                        blended: ctx.blended,
+                        mesh_a: &mut self.mesh_a,
+                        mesh_b: &mut self.mesh_b,
+                    },
+                    &self.stack[*depth],
+                    out,
+                    BlendSpec {
+                        map: WeightMap::Uniform(w),
+                        mask,
+                        additive,
+                        rotation_space,
+                    },
+                );
+            }
+            Task::Cache(slot) => {
+                pose_slot(&mut self.cache, slot, bones).copy_from_demanded(out, demand)
+            }
+            Task::Restore(slot) => out.copy_from_demanded(&self.cache[slot], demand),
+            _ => unreachable!("only replayable pose tasks are admitted"),
+        }
     }
 
     fn eval_injection_site(
@@ -233,7 +322,7 @@ impl EvaluationVm {
                     instance,
                 } => {
                     let nested = self.nested.get_or_insert_with(Default::default);
-                    nested.evaluate_graph(sub_graph, frame.stack, frame.ctx, instance);
+                    nested.evaluate_graph(sub_graph, None, frame.stack, frame.ctx, instance);
                     merge_sub_stats(stats, &instance.last_evaluation, frame.depth);
                     target.copy_from(&instance.current_pose);
                 }
@@ -264,8 +353,10 @@ impl EvaluationVm {
                         sample.t,
                         sample.mirrored,
                         pose,
+                        BoneDemand::default(),
                     );
                     stats.samples += 1;
+                    stats.sampled_rotations += frame.bones;
                     target.copy_from(pose);
                 }
             }
@@ -273,6 +364,8 @@ impl EvaluationVm {
                 let mut blend_ctx = BlendCtx {
                     graph: frame.graph,
                     bank: frame.ctx.bank,
+                    demand: BoneDemand::default(),
+                    blended: &mut stats.blended_rotations,
                     mesh_a: &mut self.mesh_a,
                     mesh_b: &mut self.mesh_b,
                 };
@@ -323,7 +416,13 @@ impl EvaluationVm {
                 continue;
             }
             let spec = &frame.graph.stacks[slot].actions[entry.action];
-            nested.evaluate_graph(&spec.graph, frame.stack, frame.ctx, &mut entry.instance);
+            nested.evaluate_graph(
+                &spec.graph,
+                None,
+                frame.stack,
+                frame.ctx,
+                &mut entry.instance,
+            );
             merge_sub_stats(stats, &entry.instance.last_evaluation, frame.depth);
             let target = pose_slot(&mut self.stack, frame.depth, frame.bones);
             target.copy_from(&entry.instance.current_pose);
@@ -332,6 +431,8 @@ impl EvaluationVm {
             let mut blend_ctx = BlendCtx {
                 graph: frame.graph,
                 bank: frame.ctx.bank,
+                demand: BoneDemand::default(),
+                blended: &mut stats.blended_rotations,
                 mesh_a: &mut self.mesh_a,
                 mesh_b: &mut self.mesh_b,
             };
@@ -353,21 +454,6 @@ impl EvaluationVm {
                 &mut inst.current_pose,
             );
         }
-    }
-}
-
-fn apply_modifier(
-    modifier: Modifier,
-    stack: &TraitStack,
-    ctx: &UafEvalContext,
-    inst: &mut UafInstance,
-) {
-    match modifier {
-        Modifier::Inertialize => stack.inertialization.apply(inst),
-        Modifier::FootIk => FootIkTrait::apply(ctx, inst),
-        Modifier::UpperBody => UpperBodyOverlayTrait::apply(ctx, inst),
-        Modifier::DoubleJump => inst.graph.double_jump(ctx.bank, &mut inst.current_pose),
-        Modifier::Hit => inst.graph.apply_hit(ctx.bank, &mut inst.current_pose),
     }
 }
 

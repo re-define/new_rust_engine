@@ -8,11 +8,61 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(crate) struct JointPlan {
+    pub generation: u64,
+    pub query: Option<crate::DatabaseId>,
     pub joints: Box<[usize]>,
     pub channels: Box<[usize]>,
     /// Omitted joint to retained ancestor, sorted by joint for sparse history lookups.
     pub inherited: Box<[(usize, usize)]>,
     pub rig: Option<FullBodyRig>,
+}
+
+/// A mesh and its source clips need not use the same hierarchy or order.
+/// Read both dependency sets once, when binding the asset.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BankDependencies {
+    generation: u64,
+    query: Option<crate::DatabaseId>,
+    parents: Option<Arc<[Option<u16>]>>,
+    live_query: Box<[usize]>,
+}
+
+impl BankDependencies {
+    pub(super) fn new(bank: &super::MotionBank) -> Self {
+        Self {
+            generation: bank.graph.evaluation().generation(),
+            query: bank.pose_query_generation(),
+            parents: bank.bone_parents.as_deref().map(Arc::from),
+            live_query: bank.pose_query_inputs(),
+        }
+    }
+
+    fn close(&self, channels: &mut Vec<usize>) {
+        channels.extend_from_slice(&self.live_query);
+        if let Some(parents) = &self.parents {
+            let mut needed = vec![false; parents.len()];
+            for &i in channels.iter() {
+                needed[i] = true;
+            }
+            for (j, &parent) in parents.iter().enumerate().rev() {
+                if needed[j]
+                    && let Some(p) = parent
+                {
+                    needed[usize::from(p)] = true;
+                }
+            }
+            channels.clear();
+            channels.extend(
+                needed
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &keep)| keep.then_some(i)),
+            );
+        } else {
+            channels.sort_unstable();
+            channels.dedup();
+        }
+    }
 }
 
 impl SkeletonBankBinding {
@@ -67,7 +117,16 @@ impl SkeletonBankBinding {
                 keep[j] = true;
             }
         }
-        if keep.iter().all(|&k| k) {
+        let dense = keep.iter().all(|&k| k);
+        if self.lod.as_deref().map_or(dense, |plan| {
+            plan.joints
+                .iter()
+                .copied()
+                .eq(keep.iter().enumerate().filter_map(|(j, &k)| k.then_some(j)))
+        }) {
+            return Ok(());
+        }
+        if dense {
             self.lod = None;
             self.attribute_schema = Arc::new(crate::AttributeSchema::bake(
                 &self.set_binding,
@@ -82,6 +141,7 @@ impl SkeletonBankBinding {
             &keep,
             &skeleton.parents,
             &self.joint_to_bank_bone,
+            &self.bank_dependencies,
             self.full_body.as_ref().map(|rig| rig.for_joints(&keep)),
         );
         let full: Vec<usize> = (0..n).collect();
@@ -155,12 +215,9 @@ impl SkeletonBankBinding {
             &keep,
             &skeleton.parents,
             &self.joint_to_bank_bone,
+            &self.bank_dependencies,
             None,
         )));
-    }
-
-    pub fn use_full_skeleton(&mut self) {
-        self.lod = None;
     }
 
     /// Mesh-space indices in FK order. None denotes a dense binding.
@@ -178,6 +235,7 @@ fn build_joint_plan(
     keep: &[bool],
     parents: &[Option<u16>],
     joint_to_bank_bone: &[Option<u16>],
+    bank: &BankDependencies,
     rig: Option<FullBodyRig>,
 ) -> JointPlan {
     let mut joints = Vec::new();
@@ -197,9 +255,10 @@ fn build_joint_plan(
             inherited.push((j, source[j]));
         }
     }
-    channels.sort_unstable();
-    channels.dedup();
+    bank.close(&mut channels);
     JointPlan {
+        generation: bank.generation,
+        query: bank.query,
         joints: joints.into(),
         channels: channels.into(),
         inherited: inherited.into(),

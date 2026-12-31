@@ -199,10 +199,15 @@ impl AnimationGraph {
         }
     }
 
-    pub(crate) fn sample_action(&self, sample: TraversalSample, pose: &mut CompactPose) {
+    pub(crate) fn sample_action(
+        &self,
+        sample: TraversalSample,
+        pose: &mut CompactPose,
+        demand: crate::BoneDemand<'_>,
+    ) {
         self.action(sample.action, sample.clip_id)
             .expect("selected traversal clip")
-            .sample(pose, sample.frame);
+            .sample(pose, sample.frame, demand);
     }
 
     pub fn locomotion(&self, speed: f32) -> (&'static str, f32) {
@@ -250,10 +255,19 @@ impl GraphPlayer {
         dt: f32,
         last: &CompactPose,
     ) -> bool {
+        let next = self.next_state(bank, signals, dt);
+        self.advance_to(next, bank, signals, dt, last)
+    }
+
+    pub(crate) fn next_state(
+        &self,
+        bank: &MotionBank,
+        signals: &PhysicsAnimFeedback,
+        dt: f32,
+    ) -> AnimState {
         let rules = &bank.graph.rules;
-        self.time += dt;
         let speed = signals.velocity.x.hypot(signals.velocity.z);
-        let next = rules
+        rules
             .priority
             .iter()
             .copied()
@@ -269,7 +283,7 @@ impl GraphPlayer {
                 AnimState::LAND => {
                     signals.grounded
                         && ((signals.landed && self.state != AnimState::MANTLE)
-                            || self.state == AnimState::LAND && self.time < rules.landing_s)
+                            || self.state == AnimState::LAND && self.time + dt < rules.landing_s)
                 }
                 AnimState::DOUBLE_JUMP => {
                     !signals.grounded && signals.jumps >= 2 && signals.velocity.y >= 0.
@@ -283,7 +297,19 @@ impl GraphPlayer {
                 AnimState::IDLE => true,
                 _ => false,
             })
-            .unwrap_or(AnimState::IDLE);
+            .unwrap_or(AnimState::IDLE)
+    }
+
+    pub(crate) fn advance_to(
+        &mut self,
+        next: AnimState,
+        bank: &MotionBank,
+        signals: &PhysicsAnimFeedback,
+        dt: f32,
+        last: &CompactPose,
+    ) -> bool {
+        let rules = &bank.graph.rules;
+        self.time += dt;
         let changed = next != self.state;
         if changed {
             if next != AnimState::LAND || self.state != AnimState::VAULT {
@@ -408,10 +434,16 @@ impl GraphPlayer {
         })
     }
 
-    pub(crate) fn double_jump(&self, bank: &MotionBank, pose: &mut CompactPose) {
-        let bend = (self.time * 9.).min(std::f32::consts::PI).sin();
+    pub(crate) fn double_jump(
+        time: f32,
+        bank: &MotionBank,
+        pose: &mut CompactPose,
+        demand: crate::BoneDemand<'_>,
+    ) {
+        let bend = (time * 9.).min(std::f32::consts::PI).sin();
         for (i, index) in bank.leg_ik_bones.iter().enumerate() {
             if let Some(j) = index
+                && demand.contains(*j)
                 && let Some(q) = pose.rotations.get_mut(*j)
             {
                 let angle = [-0.44, 0.68, -0.2, 0.34][i] * bend;
@@ -420,13 +452,19 @@ impl GraphPlayer {
         }
     }
 
-    pub(crate) fn apply_hit(&self, bank: &MotionBank, pose: &mut CompactPose) {
+    pub(crate) fn apply_hit(
+        weight: f32,
+        bank: &MotionBank,
+        pose: &mut CompactPose,
+        demand: crate::BoneDemand<'_>,
+    ) {
         let graph = &bank.graph;
-        if self.hit_weight > 0.
+        if weight > 0.
             && let Some(j) = graph.chest
+            && demand.contains(j)
             && let Some(q) = pose.rotations.get_mut(j)
         {
-            *q = (*q * Quat::from_rotation_x(-0.32 * self.hit_weight)).normalize();
+            *q = (*q * Quat::from_rotation_x(-0.32 * weight)).normalize();
         }
     }
 }

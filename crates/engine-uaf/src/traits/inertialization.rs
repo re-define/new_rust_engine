@@ -33,6 +33,9 @@ impl InertializationTrait {
         if target_idx == inst.current_sample {
             return;
         }
+        // Velocity and rotation offsets read both solve endpoints, even for
+        // channels omitted on the previous display frames.
+        inst.ensure_full_pose(bank);
         let clip = bank.clip_range_of(target_idx);
         let next_idx = bank.next_sample_in_clip(target_idx);
         let target_pose = &bank.poses[target_idx];
@@ -85,7 +88,7 @@ impl InertializationTrait {
         inst.hermite_elapsed_s < inst.hermite_duration_s
     }
 
-    pub(crate) fn apply(&self, inst: &mut UafInstance) {
+    pub(crate) fn apply(&self, inst: &mut UafInstance, demand: crate::BoneDemand<'_>) {
         let (w0, w1) = Self::hermite_weights(inst.hermite_elapsed_s, inst.hermite_duration_s);
         let hip_off = inst.hermite_hip_x0 * w0 + inst.hermite_hip_v0 * w1;
         inst.current_pose.hip += hip_off;
@@ -96,14 +99,12 @@ impl InertializationTrait {
             .len()
             .min(inst.hermite_rot_x0.len())
             .min(inst.hermite_rot_v0.len());
-        for i in 0..n {
+        demand.for_each_mut(&mut inst.current_pose.rotations[..n], |i, q| {
             let off = inst.hermite_rot_x0[i] * w0 + inst.hermite_rot_v0[i] * w1;
             let len = off.length();
             if len > 1e-4 {
-                inst.current_pose.rotations[i] = (Quat::from_axis_angle(off / len, len)
-                    * inst.current_pose.rotations[i])
-                    .normalize();
+                *q = (Quat::from_axis_angle(off / len, len) * *q).normalize();
             }
-        }
+        });
     }
 }

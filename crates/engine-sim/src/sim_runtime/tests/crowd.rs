@@ -234,7 +234,16 @@ fn attaching_to_a_sleeping_follower_completes_its_hand_without_waking_the_graph(
     let (mut sim, camera, [leader, owner, sibling]) = actors(false)?;
     tick(&mut sim, &camera)?;
     assert_eq!(sim.animation.publication.stats.crowd_aliased, 2);
-    let before = sim.agent(owner).unwrap().uaf.last_update.revision;
+    let frozen_state = |a: &UafInstance| {
+        (
+            a.last_update.revision,
+            a.last_evaluation.revision,
+            a.notify_serial(),
+            a.current_sample,
+            a.sample_fraction,
+        )
+    };
+    let before = frozen_state(sim.agent(owner).unwrap().uaf);
     let inputs = std::mem::take(&mut sim.animation.inputs);
     let weapon = sim.world.spawn(EntitySpawnDesc::default())?;
     sim.world.insert_component(
@@ -247,8 +256,11 @@ fn attaching_to_a_sleeping_follower_completes_its_hand_without_waking_the_graph(
     );
     tick(&mut sim, &camera)?;
     let actor = sim.agent(owner).unwrap().uaf;
-    assert_eq!(actor.last_update.revision, before);
+    assert_eq!(frozen_state(actor), before);
     assert_eq!(actor.solved_joints, 5);
+    for other in [leader, sibling] {
+        assert_eq!(sim.agent(other).unwrap().uaf.displayed_joint_count(), 3);
+    }
     let expected = actor.palette[2] * Mat4::from_rotation_z(0.4) * Mat4::from_rotation_x(0.6);
     assert!(actor.palette[4].abs_diff_eq(expected, 1e-5));
     let position =

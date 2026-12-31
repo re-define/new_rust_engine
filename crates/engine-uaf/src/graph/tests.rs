@@ -114,6 +114,45 @@ fn no_solver_step_preserves_contact_but_a_measured_gap_rearms_it() {
 }
 
 #[test]
+fn sparse_traversal_interpolates_only_requested_joints_and_skips_inactive_hit() {
+    let bank = crate::test_motion::bank();
+    let player = GraphPlayer {
+        time: 0.16,
+        hit_weight: 0.75,
+        ..Default::default()
+    };
+    let sample = TraversalSample {
+        action: AnimState::DOUBLE_JUMP,
+        clip_id: None,
+        frame: 3.375,
+    };
+    let evaluate = |demand| {
+        let mut pose = CompactPose::identity(bank.bone_names.len());
+        bank.graph.sample_action(sample, &mut pose, demand);
+        GraphPlayer::double_jump(player.time, &bank, &mut pose, demand);
+        GraphPlayer::apply_hit(player.hit_weight, &bank, &mut pose, demand);
+        pose
+    };
+    let dense = evaluate(Default::default());
+    let demand = crate::BoneDemand::sparse(&[0, 1, 13, 14]);
+    let sparse = evaluate(demand);
+    assert_eq!(sparse.hip, dense.hip);
+    assert_ne!(dense.rotations[bank.graph.chest.unwrap()], Quat::IDENTITY);
+    assert_ne!(
+        dense.rotations[bank.leg_ik_bones[3].unwrap()],
+        Quat::IDENTITY
+    );
+    for (i, &actual) in sparse.rotations.iter().enumerate() {
+        let expected = if demand.contains(i) {
+            dense.rotations[i]
+        } else {
+            Quat::IDENTITY
+        };
+        assert_eq!(actual, expected, "bone {i}");
+    }
+}
+
+#[test]
 fn movement_selects_traversal_then_landing_with_independent_hit_layer() {
     let bank = crate::test_motion::bank();
     assert!(bank.graph.jump.is_some() && bank.graph.variants.len() == 4);
@@ -150,7 +189,8 @@ fn movement_selects_traversal_then_landing_with_independent_hit_layer() {
         player.advance(&bank, &feedback, 0.1, &last);
         assert_eq!(player.state, expected);
         if let Some(sample) = player.traversal_sample(&bank, &feedback) {
-            bank.graph.sample_action(sample, &mut last);
+            bank.graph
+                .sample_action(sample, &mut last, Default::default());
         }
         assert!(last.rotations.iter().all(|q| q.is_normalized()));
     }
@@ -159,7 +199,7 @@ fn movement_selects_traversal_then_landing_with_independent_hit_layer() {
     assert_eq!(player.state, AnimState::VAULT);
     assert!(player.hit_weight > 0.);
     let before = last.clone();
-    player.apply_hit(&bank, &mut last);
+    GraphPlayer::apply_hit(player.hit_weight, &bank, &mut last, Default::default());
     let chest = bank.graph.chest.unwrap();
     assert_ne!(last.rotations[chest], before.rotations[chest]);
     assert_eq!(last.rotations[0], before.rotations[0]);

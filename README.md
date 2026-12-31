@@ -38,6 +38,7 @@ cargo run --release --locked -p citadel-studio -- --scene afterlight
 
 | 操作 | 命令 |
 | --- | --- |
+| [查看玩家或选中角色的动画与骨骼求值](docs/modules/engine-runtime.md#查看角色动画) | `anim.inspect`、`anim.inspect selected` |
 | 查看帮助、查询面板、关闭侧栏 | `help`、`ui list`、`ui hide` |
 | 打开资产、分区、控制、环境、GPU 或时间线面板 | `ui assets`、`ui chunks`、`ui controls`、`ui environment`、`ui gpu`、`ui timeline` |
 | 控制内置叠加与分项开关 | `hud on`、`hud off`、`hud stats on`、`hud ecs on`、`hud stream on`、`hud crosshair off` |

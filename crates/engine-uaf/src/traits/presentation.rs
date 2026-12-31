@@ -1,4 +1,5 @@
 //! Pose cadence, worker-local scratch and publication of display-space skin matrices.
+mod demand;
 mod skinning;
 pub use skinning::bake_skin_matrices_bound;
 use skinning::{display_pose, forward_kinematics, local_matrix, skin_palette};
@@ -23,7 +24,10 @@ pub(crate) struct PoseCadence {
     warm: bool,
     alpha: f32,
     plan: Option<Arc<JointPlan>>,
+    binding: std::sync::Weak<crate::AbstractSkeletonSetBinding>,
+    full_on_resume: bool,
     steady_valid: bool,
+    last_mirrored: bool,
     last_grounded: bool,
     last_dashing: bool,
     last_sliding: bool,
@@ -40,7 +44,8 @@ impl PoseCadence {
         self.sample_span = 0.0;
         self.until_next = 0.0;
         self.warm = false;
-        self.alpha = 1.0;
+        // Frozen attachments still need the interpolation used to publish
+        // the last palette. The next tick starts a fresh interval.
         self.steady_valid = false;
     }
 
@@ -63,8 +68,9 @@ impl PoseCadence {
     }
 
     #[inline]
-    fn record_inputs(&mut self, ctx: &UafEvalContext) {
+    fn record_inputs(&mut self, ctx: &UafEvalContext, mirrored: bool) {
         self.steady_valid = true;
+        self.last_mirrored = mirrored;
         self.last_grounded = ctx.physics.grounded;
         self.last_dashing = ctx.physics.dashing;
         self.last_sliding = ctx.physics.slide_phase.is_some();
@@ -247,7 +253,7 @@ impl PoseJob<'_> {
                 let key = (
                     std::ptr::from_ref(job.binding),
                     std::ptr::from_ref(job.ctx.bank),
-                    job.bone_lod,
+                    job.instance.cadence.plan.as_ref().map(Arc::as_ptr),
                     phase,
                     job.instance.mirrored,
                 );
@@ -277,7 +283,6 @@ impl PoseJob<'_> {
             // another solve. Preserve the displayed pose and its exact LOD
             // without replacing the follower's own interpolation endpoints.
             dst.palette.clone_from(&source.palette);
-            dst.cadence.plan.clone_from(&source.cadence.plan);
             dst.solved_joints = 0;
             dst.contacts = Default::default();
         }
@@ -364,60 +369,6 @@ impl UafInstance {
     pub fn invalidate_cadence(&mut self) {
         self.cadence.invalidate();
     }
-
-    /// A newly bound mesh or socket may need a branch previously omitted on
-    /// a sleeping actor. It must not cause a time step, notification or re-IK.
-    pub fn needs_display_refresh(&self, binding: &SkeletonBankBinding) -> bool {
-        self.needs_display_refresh_for(binding, false)
-    }
-
-    pub fn needs_display_refresh_for(
-        &self,
-        binding: &SkeletonBankBinding,
-        force_full: bool,
-    ) -> bool {
-        self.cadence.plan.as_ref().is_some_and(|old| {
-            force_full
-                || binding
-                    .required_joints()
-                    .is_none_or(|next| next.iter().any(|j| old.joints.binary_search(j).is_err()))
-        })
-    }
-
-    /// Complete the frozen palette from the original interpolation endpoints.
-    /// The retained parent already includes its last displayed IK correction.
-    pub fn complete_display(&mut self, skeleton: &SkeletonAsset, binding: &SkeletonBankBinding) {
-        let count = skeleton.joint_names.len();
-        if self.palette.len() != count || binding.joint_to_bank_bone.len() != count {
-            return;
-        }
-        let Some(old) = self.cadence.plan.take() else {
-            return;
-        };
-        WORKER.with_borrow_mut(|worker| {
-            let pose = display_pose(
-                &mut worker.blended,
-                &self.prev_pose,
-                &self.current_pose,
-                self.cadence.alpha,
-                None,
-            );
-            let global = &mut worker.model;
-            global.resize(count, Mat4::IDENTITY);
-            for &j in &old.joints {
-                global[j] = self.palette[j] * binding.bind_model[j];
-            }
-            for &(j, _) in &old.inherited {
-                let local = local_matrix(skeleton, binding, pose, j);
-                global[j] = match skeleton.parents[j] {
-                    Some(p) if (p as usize) < j => global[p as usize] * local,
-                    _ => local,
-                };
-                self.palette[j] = global[j] * skeleton.inverse_bind_matrices[j];
-            }
-        });
-        self.solved_joints = count;
-    }
 }
 
 impl PoseWorker {
@@ -431,21 +382,26 @@ impl PoseWorker {
         if resized || task.reset {
             inst.release_foot_locks();
         }
-        let graph = task.ctx.bank.graph.evaluation();
-        let stage = graph.history;
+        let bank = task.ctx.bank;
+        let graph = bank.graph.evaluation();
         inst.history.prepare(
-            stage,
-            graph.instance_history_scope(inst, task.ctx.bank.matching_needs_feet()),
+            graph.history,
+            graph.instance_history_scope(inst, bank.matching_needs_feet()),
             task.binding,
             count,
         );
+        let plan = self.prepare_demand(task);
+        let inst = &mut *task.instance;
+        let fresh = std::mem::take(&mut inst.cadence.full_on_resume);
         let was_hit = inst.graph.hit_weight > 0.;
         let pre_active_blend = inst.graph.transition_weight(task.ctx.bank) < 1.
             || was_hit
             || inst.graph.state == AnimState::LAND;
         if !task.reset
+            && !fresh
             && !resized
             && !pre_active_blend
+            && inst.cadence.last_mirrored == inst.mirrored
             && inst.cadence.will_skip_steady(&task.ctx, task.interval)
             && graph.try_advance_throttled_steady_state(&task.ctx, inst)
         {
@@ -455,8 +411,10 @@ impl PoseWorker {
             debug_assert!(step.is_none());
             return (0, alpha);
         }
-        let changed = task.stack.update(&task.ctx, inst);
-        inst.cadence.record_inputs(&task.ctx);
+        let changed = graph.update(task.stack, &task.ctx, inst);
+        let mirror_changed =
+            inst.cadence.steady_valid && inst.cadence.last_mirrored != inst.mirrored;
+        inst.cadence.record_inputs(&task.ctx, inst.mirrored);
         // A one-shot refresh must not change the configured interval:
         // otherwise returning to it would force a second refresh next tick.
         // A throttled actor must also publish the first neutral frame after a hit.
@@ -468,14 +426,14 @@ impl PoseWorker {
             task.ctx.dt,
             task.interval,
             inst.entity.index,
-            changed || active_blend || task.reset || resized,
+            changed || active_blend || task.reset || resized || fresh || mirror_changed,
         );
         if let Some(delta) = step {
             let eval = UafEvalContext {
                 dt: delta,
                 ..task.ctx
             };
-            self.vm.evaluate(task.stack, &eval, inst);
+            self.vm.evaluate_for_plan(task.stack, &eval, inst, plan);
         }
         (usize::from(step.is_some()), alpha)
     }
@@ -488,14 +446,13 @@ impl PoseWorker {
         let (evaluations, alpha) = if let Some(simulation) = task.instance.simulation() {
             // Only an active Mover owns a live interpolation clock. When
             // the Mover sleeps the world transform is already at its endpoint.
-            (
-                0,
-                if task.mover_active {
-                    simulation.display_alpha()
-                } else {
-                    1.
-                },
-            )
+            let alpha = if task.mover_active {
+                simulation.display_alpha()
+            } else {
+                1.
+            };
+            self.prepare_demand(task);
+            (0, alpha)
         } else {
             self.advance_display(task)
         };
@@ -505,22 +462,8 @@ impl PoseWorker {
     fn solve(&mut self, task: &mut PoseJob<'_>) {
         let inst = &mut *task.instance;
         let count = task.skeleton.joint_names.len();
-        let plan = (!task.force_full_skeleton && inst.history.scope() != crate::HistoryScope::Full)
-            .then(|| {
-                if task.bone_lod > 0 && task.binding.distant_lod.is_some() {
-                    task.binding.distant_lod.as_ref()
-                } else {
-                    task.binding.lod.as_ref()
-                }
-            })
-            .flatten();
-        let lod = plan.map(AsRef::as_ref);
+        let lod = inst.cadence.plan.as_deref();
         inst.solved_joints = lod.map_or(count, |plan| plan.joints.len());
-        match (&inst.cadence.plan, plan) {
-            (None, None) => {}
-            (Some(old), Some(next)) if Arc::ptr_eq(old, next) => {}
-            _ => inst.cadence.plan = plan.cloned(),
-        }
         let pose = display_pose(
             &mut self.blended,
             &inst.prev_pose,
@@ -649,6 +592,7 @@ pub(crate) fn evaluate_simulation(
 ) {
     WORKER.with_borrow_mut(|worker| {
         worker.vm.evaluate(stack, ctx, inst);
+        inst.cadence.full_on_resume = false;
         let Some(rig) = rig else {
             return;
         };

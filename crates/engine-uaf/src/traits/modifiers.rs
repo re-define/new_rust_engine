@@ -45,30 +45,65 @@ impl FootIkTrait {
         (d_thigh, d_knee)
     }
 
-    pub fn apply(ctx: &UafEvalContext, inst: &mut UafInstance) {
+    pub(crate) fn adjustments(ctx: &UafEvalContext, inst: &UafInstance) -> (Vec3, Option<f32>) {
         if !ctx.physics.grounded {
-            return;
+            return (Vec3::ZERO, None);
         }
         // The graph drives both chest recoil and knee compression with the
         // same envelope, including render frames with no physics sample.
         let crouch = inst.graph.hit_weight * 0.18;
         let ground_off = ctx.physics.ground_height_offset.clamp(-0.30, 0.30);
-        let up = ctx.mesh_to_world.inverse() * Vec3::Y;
-        inst.current_pose.hip += up * (ground_off - crouch);
+        let bend = (crouch - ground_off * 0.65).clamp(-0.22, 0.28);
+        let hip = ground_off - crouch;
+        let offset = if hip != 0. {
+            (ctx.mesh_to_world.inverse() * Vec3::Y) * hip
+        } else {
+            Vec3::ZERO
+        };
+        (offset, (bend.abs() > 0.005).then_some(bend))
+    }
 
-        let [r_thigh, r_knee, l_thigh, l_knee] = ctx.bank.leg_ik_bones;
-        let leg_pairs = [(0usize, r_thigh, r_knee), (1usize, l_thigh, l_knee)];
+    pub fn apply(ctx: &UafEvalContext, inst: &mut UafInstance) {
+        Self::apply_demanded(ctx, inst, Default::default());
+    }
 
-        let total_adjust = (crouch - ground_off * 0.65).clamp(-0.22, 0.28);
-        for (foot_i, thigh_opt, knee_opt) in leg_pairs {
-            if total_adjust.abs() > 0.005 {
-                let [upper_len, lower_len] = ctx.leg_bone_lengths[foot_i];
-                let (d_thigh, d_knee) =
-                    Self::solve_two_bone_knee_delta(upper_len, lower_len, total_adjust);
-                for (bone, angle) in [(thigh_opt, d_thigh), (knee_opt, d_knee)] {
-                    if let Some(q) = bone.and_then(|i| inst.current_pose.rotations.get_mut(i)) {
-                        *q = (Quat::from_rotation_x(angle) * *q).normalize();
-                    }
+    pub(crate) fn apply_demanded(
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+        demand: crate::BoneDemand<'_>,
+    ) {
+        let (hip, bend) = Self::adjustments(ctx, inst);
+        inst.current_pose.hip += hip;
+        if let Some(bend) = bend {
+            Self::adjust_legs(
+                ctx.bank,
+                ctx.leg_bone_lengths,
+                bend,
+                &mut inst.current_pose,
+                demand,
+            );
+        }
+    }
+
+    pub(crate) fn adjust_legs(
+        bank: &crate::MotionBank,
+        lengths: [[f32; 2]; 2],
+        bend: f32,
+        pose: &mut crate::CompactPose,
+        demand: crate::BoneDemand<'_>,
+    ) {
+        let [r_thigh, r_knee, l_thigh, l_knee] = bank.leg_ik_bones;
+        for (foot_i, thigh, knee) in [(0usize, r_thigh, r_knee), (1usize, l_thigh, l_knee)] {
+            let thigh = thigh.filter(|&i| demand.contains(i));
+            let knee = knee.filter(|&i| demand.contains(i));
+            if thigh.is_none() && knee.is_none() {
+                continue;
+            }
+            let [upper_len, lower_len] = lengths[foot_i];
+            let (d_thigh, d_knee) = Self::solve_two_bone_knee_delta(upper_len, lower_len, bend);
+            for (bone, angle) in [(thigh, d_thigh), (knee, d_knee)] {
+                if let Some(q) = bone.and_then(|i| pose.rotations.get_mut(i)) {
+                    *q = (Quat::from_rotation_x(angle) * *q).normalize();
                 }
             }
         }
@@ -80,14 +115,36 @@ pub struct UpperBodyOverlayTrait;
 
 impl UpperBodyOverlayTrait {
     pub fn apply(ctx: &UafEvalContext, inst: &mut UafInstance) {
+        Self::apply_demanded(ctx, inst, Default::default());
+    }
+
+    pub(crate) fn apply_demanded(
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+        demand: crate::BoneDemand<'_>,
+    ) {
         if !inst.upper_body_overlay {
             return;
         }
-        let wave = (inst.clip_time_s * 3.0 + inst.phase_offset).sin() * 0.26;
-        let mask = &ctx.bank.upper_body_mask.weights;
-        for (joint, &w) in inst.current_pose.rotations.iter_mut().zip(mask) {
+        Self::apply_wave(ctx.bank, Self::wave(inst), &mut inst.current_pose, demand);
+    }
+
+    pub(crate) fn wave(inst: &UafInstance) -> f32 {
+        (inst.clip_time_s * 3.0 + inst.phase_offset).sin() * 0.26
+    }
+
+    pub(crate) fn apply_wave(
+        bank: &crate::MotionBank,
+        wave: f32,
+        pose: &mut crate::CompactPose,
+        demand: crate::BoneDemand<'_>,
+    ) {
+        let mask = &bank.upper_body_mask.weights;
+        let n = pose.rotations.len().min(mask.len());
+        demand.for_each_mut(&mut pose.rotations[..n], |i, joint| {
+            let w = mask[i];
             if w <= 1e-3 {
-                continue;
+                return;
             }
             let q_delta = if w >= 0.8 {
                 Quat::from_rotation_z(wave * w)
@@ -95,6 +152,6 @@ impl UpperBodyOverlayTrait {
                 Quat::from_rotation_y(wave * 0.45 * w)
             };
             *joint = (q_delta * *joint).normalize();
-        }
+        });
     }
 }

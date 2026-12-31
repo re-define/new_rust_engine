@@ -65,6 +65,10 @@ Offset 65344  [ Tail Padding        (   192 B) — 对齐补齐至 65,536 B     
 
 ---
 
+### 角色姿态与蒙皮
+
+[骨骼需求](modules/engine-uaf.md)只影响 CPU 计算范围。`CompactPose` 与动画缓存仍按动作库原通道编号，`JointPlan` 分别记录动作库旋转通道和网格 FK 关节。省略关节的蒙皮矩阵继承最近保留祖先。稀疏端点指令仅在实例内随姿态周转，不进入场景包、GPU 结构或存档。
+
 ### 世界存档
 
 [世界差分](../crates/engine-world/src/persistence.rs)用字节 `80 00 4E 52 45 57` 加版本 `01` 标识，接 postcard 编码的区块差分和[休眠目录](../crates/engine-world/src/persistence/dormant.rs)。原有无头单映射仍可读取。未知版本、截断、尾随数据、非法来源和重复占用的源槽会被拒绝。可选标签显式写入 Option 判别位。空间目录按 `(z, x, y)` 记录目的区，行存可选来源和紧凑载荷，省略活动句柄和反向索引。加载后重建反向索引。原有 `.wcell` 与 GPU 布局不变。`EntityLocation.flags` 的第 3 位标记写过变换的蓝图动态行，复用槽位或晋升时清除。

@@ -16,7 +16,7 @@ fn mirrored_sampling_swaps_pairs_and_reflects_the_interpolated_pose_once() {
         Quat::from_rotation_z(1.2),
     ]);
     let mut pose = CompactPose::identity(3);
-    sample_pose(&bank, 0, 1, 0.5, true, &mut pose);
+    sample_pose(&bank, 0, 1, 0.5, true, &mut pose, Default::default());
     assert_eq!(pose.hip, Vec3::new(-1., 2., 3.));
     let expected = [
         Quat::from_rotation_y(-0.4),
@@ -25,6 +25,97 @@ fn mirrored_sampling_swaps_pairs_and_reflects_the_interpolated_pose_once() {
     ];
     for (q, want) in pose.rotations.iter().zip(expected) {
         assert!(q.abs_diff_eq(want, 1e-6));
+    }
+
+    // Arm 0 needs source 1 from both bank frames, even when destination 1 is absent.
+    let mut sparse = CompactPose::identity(3);
+    let sentinel = Quat::from_rotation_x(-1.4);
+    sparse.rotations.fill(sentinel);
+    sample_pose(
+        &bank,
+        0,
+        1,
+        0.5,
+        true,
+        &mut sparse,
+        crate::BoneDemand::sparse(&[0, 2]),
+    );
+    assert_eq!(sparse.hip, pose.hip);
+    assert_eq!(
+        sparse.rotations,
+        [pose.rotations[0], sentinel, pose.rotations[2]]
+    );
+}
+
+#[test]
+fn sparse_modifiers_preserve_inactive_joints_and_always_adjust_hips() {
+    let bank = motion_bank();
+    let mut ctx = UafEvalContext {
+        dt: 1. / 60.,
+        world_pos: DVec3::ZERO,
+        world_rot: Quat::IDENTITY,
+        mesh_to_world: Quat::IDENTITY,
+        trajectory: Default::default(),
+        warp_targets: &[],
+        physics: PhysicsAnimFeedback {
+            grounded: true,
+            ground_height_offset: 0.003,
+            ..Default::default()
+        },
+        bank: &bank,
+        leg_bone_lengths: [[0.42, 0.42]; 2],
+    };
+    let n = bank.bone_names.len();
+    let mut dense = UafInstance::new(EntityId::new(1, 1), n, 0.2, true);
+    let demand = crate::BoneDemand::sparse(&[0, 1, 2, 5, 6, 13, 14]);
+    let hip = dense.current_pose.hip;
+    assert!(FootIkTrait::adjustments(&ctx, &dense).1.is_none());
+    FootIkTrait::apply_demanded(&ctx, &mut dense, demand);
+    assert_eq!(dense.current_pose.hip, hip + Vec3::Y * 0.003);
+    assert!(
+        dense
+            .current_pose
+            .rotations
+            .iter()
+            .all(|&q| q == Quat::IDENTITY)
+    );
+
+    ctx.physics.ground_height_offset = 0.12;
+    dense.graph.hit_weight = 0.7;
+    dense.clip_time_s = 0.3;
+    dense.hermite_elapsed_s = 0.05;
+    dense.hermite_duration_s = 0.2;
+    dense.hermite_hip_x0 = Vec3::Z * 0.1;
+    dense.hermite_rot_x0.fill(Vec3::X * 0.2);
+    dense.hermite_rot_v0.fill(Vec3::Y * 0.1);
+    let mut sparse = dense.clone();
+    let sentinel = Quat::from_rotation_y(-0.7);
+    for (i, q) in sparse.current_pose.rotations.iter_mut().enumerate() {
+        if !demand.contains(i) {
+            *q = sentinel;
+        }
+    }
+    let inertia = InertializationTrait::default();
+    inertia.apply(&mut dense, Default::default());
+    inertia.apply(&mut sparse, demand);
+    let before = dense.current_pose.clone();
+    assert!(FootIkTrait::adjustments(&ctx, &dense).1.is_some());
+    FootIkTrait::apply(&ctx, &mut dense);
+    FootIkTrait::apply_demanded(&ctx, &mut sparse, demand);
+    UpperBodyOverlayTrait::apply(&ctx, &mut dense);
+    UpperBodyOverlayTrait::apply_demanded(&ctx, &mut sparse, demand);
+    assert_ne!(dense.current_pose.hip, before.hip);
+    assert_eq!(sparse.current_pose.hip, dense.current_pose.hip);
+    for i in [6, 10, 14, 18] {
+        assert_ne!(dense.current_pose.rotations[i], before.rotations[i]);
+    }
+    for (i, &actual) in sparse.current_pose.rotations.iter().enumerate() {
+        let expected = if demand.contains(i) {
+            dense.current_pose.rotations[i]
+        } else {
+            sentinel
+        };
+        assert_eq!(actual, expected, "bone {i}");
     }
 }
 

@@ -300,9 +300,15 @@ impl EvaluationGraph {
         if rebind {
             self.rebind_instance(ctx, inst);
         }
-        let transition = inst
-            .graph
-            .advance(ctx.bank, &ctx.physics, ctx.dt, &inst.current_pose);
+        let next = inst.graph.next_state(ctx.bank, &ctx.physics, ctx.dt);
+        if (next != inst.graph.state && inst.graph.initialized())
+            || !inst.pose_query_ready(ctx.bank)
+        {
+            inst.ensure_full_pose(ctx.bank);
+        }
+        let transition =
+            inst.graph
+                .advance_to(next, ctx.bank, &ctx.physics, ctx.dt, &inst.current_pose);
         let traversal = inst.graph.traversal_sample(ctx.bank, &ctx.physics);
         if transition {
             let locomotion = ctx
@@ -461,7 +467,7 @@ impl EvaluationGraph {
         inst.program.graph_id = self.id;
         inst.history.clear();
         let count = ctx.bank.bone_names.len();
-        if inst.current_pose.rotations.len() != count {
+        if inst.program.deferred.take().is_some() || inst.current_pose.rotations.len() != count {
             inst.current_pose = CompactPose::identity(count);
             inst.prev_pose = inst.current_pose.clone();
             inst.graph = Default::default();

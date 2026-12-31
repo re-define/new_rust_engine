@@ -131,8 +131,11 @@ impl RigConsumers {
                 .and_then(|set| self.required(set, assets, rig.skeleton.joint_names.len()));
             if let Some(joints) = joints {
                 rig.binding.set_required_joints(&rig.skeleton, joints)?;
-            } else {
-                rig.binding.use_full_skeleton();
+            } else if rig.binding.required_joints().is_some() {
+                // A previously narrowed mask can also constrain distant LOD.
+                // Rebuild its parent closure when removing that upper bound.
+                let count = rig.skeleton.joint_names.len();
+                rig.binding.set_required_joints(&rig.skeleton, 0..count)?;
             }
         }
         // Reconcile even sleeping actors when demand grows. Do this before
@@ -149,7 +152,7 @@ impl RigConsumers {
                     .is_some_and(|a| a.needs_display_refresh_for(&rig.binding, force_full))
                 && let Some(a) = world.component_mut::<UafInstance>(id)
             {
-                a.complete_display(&rig.skeleton, &rig.binding);
+                a.complete_display(&rig.skeleton, &rig.binding, &rig.bank);
             }
         }
         Ok(())

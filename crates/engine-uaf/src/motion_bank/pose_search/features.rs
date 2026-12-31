@@ -299,6 +299,26 @@ pub(super) struct Schema {
 }
 
 impl Schema {
+    /// Both parities are needed because a query can change the mirror bit
+    /// before the next pose is sampled.
+    pub(super) fn rotation_inputs(&self, bank: &MotionBank) -> Box<[usize]> {
+        let mut inputs = Vec::new();
+        let mut add = |i| {
+            inputs.push(i);
+            inputs.push(bank.mirror_table.source_bone(i, true));
+        };
+        for ch in &self.channels {
+            match ch.source {
+                Feature::BoneRotation { .. } => add(ch.joint),
+                Feature::BonePosition { .. } => ch.position.rotation_inputs().for_each(&mut add),
+                _ => {}
+            }
+        }
+        inputs.sort_unstable();
+        inputs.dedup();
+        inputs.into()
+    }
+
     pub fn compile(
         channels: Vec<Channel>,
         normalize: bool,
@@ -371,7 +391,9 @@ impl Schema {
             frame.feet = feet;
         }
         if actor.last_evaluation.revision != 0 {
-            if actor.current_pose.rotations.len() != bank.bone_names.len() {
+            if actor.current_pose.rotations.len() != bank.bone_names.len()
+                || !actor.pose_query_ready(bank)
+            {
                 return None;
             }
             frame.hip = actor.current_pose.hip;

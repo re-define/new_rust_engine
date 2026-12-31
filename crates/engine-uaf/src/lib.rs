@@ -26,6 +26,8 @@ pub use module::{
     UafModuleInstance, UafModuleSpec, UserEventSpec, VariableHandle, VariableScope, VariableSpec,
     VariableValue, schedule_module_waves,
 };
+mod demand;
+pub(crate) use demand::BoneDemand;
 pub mod program;
 pub use program::{
     ActiveState, AnimOp, AnimationNotify, AnimationTrait, BlendCurve, BlendMethod, Channel,

@@ -246,7 +246,15 @@ pub struct EvaluationStats {
     pub active: NodeSet,
     pub newly_relevant: NodeSet,
     pub task_count: usize,
+    /// Lowered tasks avoided because a local layer has no demanded outputs.
+    pub skipped_tasks: usize,
     pub samples: usize,
+    /// Rotation channels requested by the display binding and actually run per pose.
+    pub requested_rotations: usize,
+    pub evaluated_rotations: usize,
+    /// Per-operator rotation work, including nested graphs. FK is counted separately.
+    pub sampled_rotations: usize,
+    pub blended_rotations: usize,
     pub cache_hits: usize,
     pub blend_depth: usize,
 }
@@ -286,6 +294,7 @@ impl Signals {
 #[derive(Default, Clone, Debug)]
 pub(crate) struct ProgramState {
     graph_id: u64,
+    deferred: Option<Box<vm::DeferredEndpoints>>,
     walk: walk::Walk,
     evaluated: u64,
     signals: Signals,

@@ -136,6 +136,10 @@ pub(super) struct Schema {
     contacts: [Option<usize>; 4],
 }
 impl Schema {
+    pub(super) fn is_empty(&self) -> bool {
+        self.defaults.is_empty()
+    }
+
     pub fn compile(
         graph: u64,
         specs: BTreeMap<String, Spec>,

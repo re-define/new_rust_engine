@@ -131,29 +131,35 @@ fn describe_pose(
         eval.revision,
     ));
     // A newly installed graph must never interpret the previous graph's mask.
-    let bound = match bank {
-        None => {
-            lines.push("No motion bank for this skeleton".into());
-            None
-        }
-        Some(b) if generation == Some(b.graph.evaluation().generation()) => {
-            lines.push(format!(
-                "active nodes={}  tasks={} samples={} cache hits={}",
-                names(b.graph.evaluation().active_nodes(&update.active)),
-                eval.task_count,
-                eval.samples,
-                eval.cache_hits,
+    let bound =
+        match bank {
+            None => {
+                lines.push("No motion bank for this skeleton".into());
+                None
+            }
+            Some(b) if generation == Some(b.graph.evaluation().generation()) => {
+                lines.push(format!(
+                    "active nodes={}  tasks={} samples={} cache hits={}",
+                    names(b.graph.evaluation().active_nodes(&update.active)),
+                    eval.task_count,
+                    eval.samples,
+                    eval.cache_hits,
+                ));
+                lines.push(format!(
+                "VM rotations requested={} evaluated={}/{} sampled={} blended={} skipped tasks={}",
+                eval.requested_rotations, eval.evaluated_rotations, b.bone_names.len(),
+                eval.sampled_rotations, eval.blended_rotations, eval.skipped_tasks
             ));
-            Some(b)
-        }
-        Some(b) => {
-            lines.push(format!(
-                "Awaiting bind to graph={}",
-                b.graph.evaluation().generation()
-            ));
-            None
-        }
-    };
+                Some(b)
+            }
+            Some(b) => {
+                lines.push(format!(
+                    "Awaiting bind to graph={}",
+                    b.graph.evaluation().generation()
+                ));
+                None
+            }
+        };
     if let Some(bank) = bound {
         let mut sequences = bank.graph.evaluation().active_sequences(actor);
         for (node, start, clock) in sequences.by_ref().take(MAX_ITEMS) {

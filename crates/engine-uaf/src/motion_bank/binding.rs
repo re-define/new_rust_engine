@@ -15,6 +15,7 @@ pub struct SkeletonBankBinding {
     /// at depth >= 3 inherit rigidly from their parent and skip distant FullBodyIK).
     pub(crate) distant_lod: Option<Arc<lod::JointPlan>>,
     pub joint_to_bank_bone: Vec<Option<u16>>,
+    pub(crate) bank_dependencies: lod::BankDependencies,
     pub hip_joint_idx: Option<usize>,
     pub(crate) ankles_left_right: [Option<usize>; 2],
     pub(crate) bind_model: Vec<Mat4>,
@@ -97,6 +98,7 @@ impl SkeletonBankBinding {
         let mut binding = Self {
             lod: None,
             distant_lod: None,
+            bank_dependencies: lod::BankDependencies::new(bank),
             ankles_left_right,
             bind_model: skeleton
                 .inverse_bind_matrices

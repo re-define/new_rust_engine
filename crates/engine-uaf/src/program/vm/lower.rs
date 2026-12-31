@@ -7,6 +7,7 @@ impl EvaluationVm {
     pub(super) fn lower(
         &mut self,
         graph: &EvaluationGraph,
+        ctx: &UafEvalContext,
         inst: &mut UafInstance,
     ) -> EvaluationStats {
         let mut stats = EvaluationStats {
@@ -15,7 +16,6 @@ impl EvaluationVm {
             ..Default::default()
         };
         stats.active.clear(graph.nodes.len());
-        let signals = inst.program.signals;
         let mut depth = 0;
         self.tasks.clear();
         self.pending.clear();
@@ -53,7 +53,7 @@ impl EvaluationVm {
                 self.pending.push(Work::Run(Task::Decorator(i)));
             }
             let edges = inst.program.walk.children(id);
-            if self.lower_op(graph, inst, signals, node.op, edges) {
+            if self.lower_op(graph, inst, ctx, node.op, edges) {
                 continue;
             }
             if let Some((first, layers)) = edges.split_first() {
@@ -79,10 +79,11 @@ impl EvaluationVm {
         &mut self,
         graph: &EvaluationGraph,
         inst: &UafInstance,
-        signals: Signals,
+        ctx: &UafEvalContext,
         op: Op,
         edges: &[walk::Edge],
     ) -> bool {
+        let signals = inst.program.signals;
         match op {
             Op::Operation(i) => {
                 self.pending.push(Work::Run(Task::Operation(i)));
@@ -143,16 +144,31 @@ impl EvaluationVm {
                 }
             }
             Op::Modify(_, modifier) => {
-                let enabled = match modifier {
-                    Modifier::Inertialize => signals.inertializing,
-                    Modifier::FootIk => signals.grounded,
-                    Modifier::UpperBody => signals.overlay,
-                    Modifier::DoubleJump => inst.graph.state == AnimState::DOUBLE_JUMP,
-                    Modifier::Hit => signals.hit > 0.,
+                // Freeze pure corrections with the sample cursor. Later recovery
+                // cannot read the actor's new phase or the next physics reply.
+                let step = match modifier {
+                    Modifier::Inertialize if signals.inertializing => Task::Inertialize,
+                    Modifier::FootIk if signals.grounded => {
+                        let (hip, bend) = FootIkTrait::adjustments(ctx, inst);
+                        if let Some(bend) = bend {
+                            self.pending
+                                .push(Work::Run(Task::Legs(bend, ctx.leg_bone_lengths)));
+                        }
+                        if hip == glam::Vec3::ZERO {
+                            return false;
+                        }
+                        Task::Hip(hip)
+                    }
+                    Modifier::UpperBody if signals.overlay => {
+                        Task::Overlay(UpperBodyOverlayTrait::wave(inst))
+                    }
+                    Modifier::DoubleJump if inst.graph.state == AnimState::DOUBLE_JUMP => {
+                        Task::DoubleJump(inst.graph.time)
+                    }
+                    Modifier::Hit if signals.hit > 0. => Task::Hit(signals.hit),
+                    _ => return false,
                 };
-                if enabled {
-                    self.pending.push(Work::Run(Task::Modify(modifier)));
-                }
+                self.pending.push(Work::Run(step));
             }
             Op::Blend {
                 dynamic: Some(slot),

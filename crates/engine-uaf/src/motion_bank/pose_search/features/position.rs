@@ -82,6 +82,13 @@ impl Binding {
         Ok(Self { joint, reference })
     }
 
+    pub(super) fn rotation_inputs(&self) -> impl Iterator<Item = usize> + '_ {
+        self.joint
+            .iter()
+            .chain(&self.reference)
+            .map(|link| usize::from(link.parent))
+    }
+
     pub(super) fn sample(&self, frame: &Frame, bank: &MotionBank) -> Vec3 {
         let values = frame
             .actor

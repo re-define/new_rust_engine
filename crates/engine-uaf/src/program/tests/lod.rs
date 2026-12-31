@@ -1,6 +1,18 @@
 use super::*;
 use glam::Vec3;
 
+fn animated_bank() -> MotionBank {
+    let mut bank = bank();
+    bank.set_evaluation_graph(
+        br#"{"root":"walk","nodes":[
+        {"id":"walk","op":"sequence","clip":"walk_41",
+         "timeline":{"notifies":[{"name":"foot","phase":0.003}]}}
+    ]}"#,
+    )
+    .unwrap();
+    bank
+}
+
 pub(super) fn hierarchy(bank: &MotionBank) -> SkeletonAsset {
     // Root, torso/head, two arms and two legs. Deliberately omit the head and
     // toes from one skin. Contact chains must remain exact without the tips
@@ -117,7 +129,7 @@ fn sparse_fk_matches_interpolated_dense_contacts_and_fills_new_sockets_without_t
         );
         assert!(!frozen.needs_display_refresh(&sparse));
         assert!(frozen.needs_display_refresh(&dense));
-        frozen.complete_display(&skeleton, &dense);
+        frozen.complete_display(&skeleton, &dense, &bank);
         assert!(!frozen.needs_display_refresh(&dense));
         for (j, m) in frozen.palette.iter().enumerate() {
             assert!(
@@ -200,4 +212,195 @@ fn distant_bone_lod_prunes_distal_joints_while_keeping_valid_palette() {
             "{sampled} != {displayed}"
         );
     }
+}
+
+#[test]
+fn expanding_demand_between_deadlines_recovers_both_endpoints_without_replaying_time() {
+    let bank = animated_bank();
+    let skeleton = hierarchy(&bank);
+    let binding = SkeletonBankBinding::build(&skeleton, &bank);
+    let stack = TraitStack::default();
+    let pool = WorkerPool::new("expand", 1);
+    let mut full = actor(&bank, 0);
+    let mut reduced = full.clone();
+    let mut jobs =
+        [(&mut full, true), (&mut reduced, false)].map(|(instance, force_full_skeleton)| PoseJob {
+            ctx: context(&bank),
+            instance,
+            skeleton: &skeleton,
+            binding: &binding,
+            stack: &stack,
+            interval: 1. / 15.,
+            reset: false,
+            force_full_skeleton,
+            bone_lod: 1,
+            mover_active: true,
+        });
+    for frame in 0..=6 {
+        for job in &mut jobs {
+            job.instance.mirrored = frame >= 4;
+        }
+        // First a normal near transition, then a deep socket while still distant.
+        jobs[1].bone_lod = u8::from(frame != 3);
+        jobs[1].force_full_skeleton = frame == 6;
+        let due = evaluate_pose_jobs(&pool, &mut jobs);
+        let [a, b] = &jobs;
+        let (a, b) = (&*a.instance, &*b.instance);
+        assert_eq!(a.notifies(), b.notifies());
+        assert_eq!(a.notify_serial(), b.notify_serial());
+        assert_eq!(a.sequence_state(0), b.sequence_state(0));
+        assert_eq!(a.last_update.revision, b.last_update.revision);
+        assert_eq!(a.last_evaluation.revision, b.last_evaluation.revision);
+        if matches!(frame, 2 | 5) {
+            assert!(
+                b.pose_demand_changed(None),
+                "expected sparse VM work at {frame}"
+            );
+            let mut frozen = b.clone();
+            // The skipped display can be between samples. A teleport must
+            // preserve that palette's interpolation until its socket is filled.
+            frozen.reset_frozen_history();
+            frozen.complete_display(&skeleton, &binding, &bank);
+            assert_eq!(frozen.notify_serial(), b.notify_serial());
+            assert_eq!(frozen.sequence_state(0), b.sequence_state(0));
+            assert_eq!(frozen.last_evaluation.revision, b.last_evaluation.revision);
+            for (x, y) in frozen.palette.iter().zip(&a.palette) {
+                assert!(x.abs_diff_eq(*y, 2e-5));
+            }
+        }
+        if matches!(frame, 3 | 6) {
+            assert_eq!(due, 0, "expansion must not force a new sample");
+            assert!(!b.pose_demand_changed(None));
+            assert_eq!(a.current_pose.rotations, b.current_pose.rotations);
+            assert_eq!(a.prev_pose.rotations, b.prev_pose.rotations);
+            assert_eq!(a.palette, b.palette);
+        }
+    }
+    assert_eq!(jobs[1].instance.notify_serial(), 1);
+}
+
+#[test]
+fn sparse_pose_is_completed_for_zero_step_display_or_first_admitted_mover_step() {
+    let bank = animated_bank();
+    with_warm_pose(&bank, |pool, job| {
+        assert!(job.instance.pose_demand_changed(None));
+        let mut direct = job.instance.clone();
+        let mut expected = direct.clone();
+        expected.complete_display(job.skeleton, job.binding, &bank);
+        direct.enable_simulation(GraphDrive::FollowMover);
+        job.instance.enable_simulation(GraphDrive::FollowMover);
+        job.instance.begin_simulation_frame(0.25, false);
+        assert_eq!(evaluate_pose_jobs(pool, std::slice::from_mut(job)), 0);
+        assert!(!job.instance.pose_demand_changed(None));
+        assert_eq!(job.instance.notify_serial(), expected.notify_serial());
+        assert_eq!(
+            job.instance.last_update.revision,
+            expected.last_update.revision
+        );
+        assert_eq!(
+            job.instance.current_pose.rotations,
+            expected.current_pose.rotations
+        );
+        assert_eq!(
+            job.instance.prev_pose.rotations,
+            expected.prev_pose.rotations
+        );
+
+        direct.begin_simulation_frame(0.25, false);
+        let root = job
+            .stack
+            .update_step(10, &job.ctx, &mut direct, None)
+            .unwrap();
+        assert!(!direct.pose_demand_changed(None));
+        assert_eq!(
+            direct.current_pose.rotations,
+            expected.current_pose.rotations
+        );
+        assert!(
+            job.stack
+                .evaluate_step(10, &job.ctx, &mut direct, None, root)
+        );
+        assert_eq!(
+            direct.last_update.revision,
+            expected.last_update.revision + 1
+        );
+        assert_eq!(
+            direct.last_evaluation.revision,
+            expected.last_evaluation.revision + 1
+        );
+        assert_eq!(direct.simulation().unwrap().steps_this_frame(), 1);
+    });
+}
+
+#[test]
+fn rebinding_a_frozen_pose_rebuilds_the_new_rig_and_rejects_an_old_graph_recipe() {
+    let bank = animated_bank();
+    let replacement = animated_bank();
+    with_warm_pose(&bank, |pool, job| {
+        assert!(job.instance.pose_demand_changed(None));
+        let mut remapped = job.skeleton.clone();
+        // Equal joint counts and parent indices do not imply equal channel bindings.
+        remapped.joint_names.swap(14, 18);
+        let binding = SkeletonBankBinding::build(&remapped, &bank);
+        let mut rebound = job.instance.clone();
+        assert!(rebound.needs_display_refresh(&binding));
+        rebound.complete_display(&remapped, &binding, &bank);
+        assert!(!rebound.needs_display_refresh(&binding));
+        assert_ne!(rebound.palette[14], job.instance.palette[14]);
+        assert_eq!(
+            rebound.last_update.revision,
+            job.instance.last_update.revision
+        );
+        let mut reference = actor(&bank, 0);
+        let mut dense = PoseJob {
+            ctx: context(&bank),
+            instance: &mut reference,
+            skeleton: &remapped,
+            binding: &binding,
+            stack: job.stack,
+            interval: job.interval,
+            reset: false,
+            force_full_skeleton: true,
+            bone_lod: 0,
+            mover_active: true,
+        };
+        dense.ctx.physics.velocity.x = 1.;
+        for _ in 0..2 {
+            evaluate_pose_jobs(pool, std::slice::from_mut(&mut dense));
+        }
+        assert_eq!(reference.palette, rebound.palette);
+
+        let mut resumed = job.instance.clone();
+        let next = SkeletonBankBinding::build(job.skeleton, &replacement);
+        resumed.complete_display(job.skeleton, &next, &replacement);
+        assert!(!resumed.pose_demand_changed(None));
+        assert!(resumed.palette.iter().all(|m| *m == Mat4::IDENTITY));
+        assert_eq!(resumed.notify_serial(), job.instance.notify_serial());
+        let mut fresh = PoseJob {
+            ctx: context(&replacement),
+            instance: &mut resumed,
+            skeleton: job.skeleton,
+            binding: &next,
+            stack: job.stack,
+            interval: job.interval,
+            reset: false,
+            force_full_skeleton: false,
+            bone_lod: 1,
+            mover_active: true,
+        };
+        assert_eq!(
+            evaluate_pose_jobs(pool, std::slice::from_mut(&mut fresh)),
+            1
+        );
+        assert_eq!(
+            resumed.graph_generation(),
+            Some(replacement.graph.evaluation().generation())
+        );
+        assert!(!resumed.pose_demand_changed(None));
+        assert_eq!(resumed.solved_joints, job.skeleton.joint_names.len());
+        assert_eq!(
+            resumed.last_update.revision,
+            job.instance.last_update.revision + 1
+        );
+    });
 }

@@ -438,21 +438,21 @@ impl UafInstance {
         self.prev_dt = dt.max(1. / 120.);
     }
 
-    pub(crate) fn sample_current(&mut self, bank: &MotionBank) {
+    pub(crate) fn sample_current(
+        &mut self,
+        bank: &MotionBank,
+        demand: crate::BoneDemand<'_>,
+    ) -> Option<(usize, usize, f32)> {
         if bank.poses.is_empty() {
-            self.current_pose.copy_from(&self.prev_pose);
-            return;
+            self.current_pose
+                .copy_from_demanded(&self.prev_pose, demand);
+            return None;
         }
         let a = self.current_sample.min(bank.poses.len() - 1);
         let b = bank.next_sample_in_clip(a);
-        sample_pose(
-            bank,
-            a,
-            b,
-            self.sample_fraction.clamp(0., 1.),
-            self.mirrored,
-            &mut self.current_pose,
-        );
+        let t = self.sample_fraction.clamp(0., 1.);
+        sample_pose(bank, a, b, t, self.mirrored, &mut self.current_pose, demand);
+        Some((a, b, t))
     }
 }
 
@@ -463,6 +463,7 @@ pub(crate) fn sample_pose(
     t: f32,
     mirrored: bool,
     pose: &mut CompactPose,
+    demand: crate::BoneDemand<'_>,
 ) {
     let pa = &bank.poses[a];
     let pb = &bank.poses[b];
@@ -471,11 +472,11 @@ pub(crate) fn sample_pose(
     // Swap left/right sources during sampling. Reflection across the YZ
     // plane negates hip X and the Y/Z components of each quaternion.
     pose.hip = crate::MirrorBoneTable::mirror_hip(pa.hip.lerp(pb.hip, t), mirrored);
-    for (i, dst) in pose.rotations.iter_mut().enumerate() {
+    demand.for_each_mut(&mut pose.rotations, |i, dst| {
         let src = bank.mirror_table.source_bone(i, mirrored);
         let (Some(a), Some(b)) = (ra.get(src), rb.get(src)) else {
-            continue;
+            return;
         };
         *dst = crate::MirrorBoneTable::mirror_rotation(a.slerp(*b, t), mirrored);
-    }
+    });
 }
