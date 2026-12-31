@@ -12,14 +12,22 @@
 
 ## 数据流与生命周期
 
-默认反射路径先查屏幕空间，未命中时按配置与设备能力使用硬件射线补查。有效命中还需取得材质与入射光再合成。粒子和大气各自声明输入输出，避免读到尚未完成的目标。
+[运行时注册](../../crates/engine-runtime/src/render_systems.rs)先提交反射追踪，再由 [render-denoise](render-denoise.md) 按需过滤，随后依次合成反射、透射和大气。[RenderConfig::ray_demand](../../crates/engine-render-api/src/config.rs) 根据渲染配置和设备能力确定硬件光线查询需求。窗口与无头共用这些入口。
+
+| 选择 | 反射 | 透射 |
+| --- | --- | --- |
+| `SurfaceMode::Off` | 跳过反射分类、追踪和合成，保留上游天空高光 | 跳过透射。场景没有透射材质时也会跳过 |
+| `SurfaceMode::Screen` 或没有可用的表面 TLAS | 全屏追踪可见深度，屏外物体无法命中 | 读已合成光照，写到另一张图，再交换 `ReflectionScratchSlot` |
+| `Hybrid` 且有表面 TLAS | 异步分类，追踪后只为无法复用屏幕光照的硬件命中追加着色 | 异步分类，只更新透明像素。读取其他像素时必须确认其为不透明背景 |
+
+`--rays auto` 在设备缺少光线查询时允许屏幕回退。`--rays mega` 和 `--rays hardware` 在请求硬件表面查询且设备不支持时返回错误。显式关闭某个效果的硬件查询后，它不会借用其他效果建立的 TLAS。
 
 ### 协作模块与运行条件
 
 `render-effects`（共 **33 个着色器目标**　29 Compute + 4 Raster，含反射追踪/着色与透射的 `FIXED_OPAQUE_SURFACES` / `NO_INTERPRETED_MATERIALS` 特化变体，复用 `shaders/effects/reflections_common.slang` 的 SSR 二次步进追踪器与 `shaders/core/noise.slang` 噪声函数）负责主表面光照解析后的高阶光学层、大气体积合成与粒子特效：
 
-1. **三段式混合光线追踪反射与镜面相位空间 ReSTIR（`ReflectionClassify` + `ReflectionTrace` + `ReflectionComposite`）**　`ReflectionClassify` 在 `AsyncCompute` 上基于 `GBuffer`/`Vis64`（先按着色模型早退再读 `pixelLobes`）生成反射工作列表（无 `ResolvedLighting` 读依赖，与直接光并发）；后续融合 IGN 抖动二次步进 SSR（32-bit 深度读取、追踪二分深度并将 5-tap `reflScreenLight` 延后至 `visibleProjection` 通过后执行）、远场 `DirectionalCache` 与硬件 `RayQuery` + `WorldCache` 命中着色（`pending._pad` 复用 `origin.w`，未查缓存走轻量 `hitSurface`，金属离屏回退采样 `SkyPrefilter` IBL），并对中高粗糙度表面（`rough > 0.20`）启用截断 GGX 相位空间时空重采样（ReSTIR）；`ReflectionComposite` 对 `data.y == 0` 的非反射像素跳过读写。
-2. **原地更新 Snell 电介质折射透射（`TransmissionClassify` + `Transmission`）**　`TransmissionClassify` 在 `AsyncCompute` 上完成透明像素波前预分类（无 `ResolvedLighting` 读依赖），硬件追踪路径原地更新 `resolved_lighting`（延后读取目标光照以降低射线循环寄存器压力），计算精确非偏振 Fresnel 透射、Beer-Lambert 体积吸收、最多 3 层透明穿透与闭合介质最多 2 次全内反射（TIR），通过显式 `exited` 标志在循环结束未穿出时回退天空辐照度。
+1. **反射**　`ReflectionClassify` 通过 `loadReflSurface` 筛选接收面，无需等待直接光。追踪阶段按需读取方向缓存，离屏命中着色可查世界缓存。启用 `reflection_resampling` 时只为有效粗糙度 `s.width > 0.20` 的表面执行 ReSTIR。合成阶段对 `data.y == 0` 的像素跳过读写，保留上游光照。
+2. **透射**　`TransmissionClassify` 通过 `clearMedium` 筛选透明像素。硬件路径用 `pc.lighting = u32::MAX` 选择原地读取和写回，最多穿透 3 层介质，每个闭合介质最多经历 2 次全内反射。若无法确认入射界面，先按材质厚度近似光程，再按 `CAMERA_FLAG_HARDWARE_TRACE` 选择预滤波天空或屏幕背景查询。
 3. **物理空中透视与吉卜力风格多瓣积云天穹（`add_atmosphere`）**　融合三线性 `AerialPerspective` 3D LUT、连续海拔指数地平线薄雾、反走样星空以及基于无缝柱面 `fbm3(cos, sin, y)` 噪声的 7 塔 28 瓣花椰菜体积积云 SDF 三色阶着色（单 `sqrt` 最小平方距离、无三角函数方位角折返与两级解析 `fbm3` 上界早退；前景像素延后读取 `GpuStylizedParams`；风格化天空权重 `>= 0.999` 时跳过物理天空采样）。
 4. **无状态 PCG 环境粒子与 Niagara GPU 特效管线（`add_particle_systems`）**
    - 无状态环境粒子在 `AsyncCompute` 上求值相机跟随 $13^3$ 格点的萤火虫/飞雪轨迹（单次 `view_proj` 变换 + 平滑亚像素圆形窗口）并以定点原子累加实现顺序无关发光混合；
@@ -31,7 +39,7 @@
 - **相位空间重采样**　采样与时空水塘重采样（2 Sobol 候选 + 时间/空间 `ReuseBudget {2, 1}`）定义在截断 GGX 径向斜率 CDF 的二维相位空间 $\mathbf{u} \in [0, 1)^2$ 上：
   $$\text{cdf} = 0.75\,u_y, \qquad r_{\text{slope}} = \frac{\text{cdf}}{1 - \text{cdf}}$$
   胜出相位 $\mathbf{u}^*$ 映射回当前接收像素的局部切线镜面标架再评估 BRDF 权重；`ReflectionComposite` 仅替换被遮挡的天空高光差量 $\mathbf{c} \leftarrow \mathbf{c} + w_{\text{conf}}(\mathbf{L}_{\text{hit}} - \mathbf{L}_{\text{sky\_spec}})$。
-- **分类与屏幕优先查询**　[reflections.rs](../../crates/render-effects/src/reflections.rs) 的分类与追踪共用 `Push::surface` 并经 `loadReflSurface` 计算能量（`luts` 低 16 位为 BRDF 槽，高 16 位分类留零、追踪写入预滤波天空槽）。[reflections_rt_trace.slang](../../shaders/effects/reflections_rt_trace.slang) 在默认与 `--rays mega` 下先用 `evalSsrHit` 查询当前帧可见深度并按深度/朝向/粗糙度/距离评估置信度；达到 `0.94` 直接复用屏幕光照，其余发起硬件查询（命中投影通过校验则复用屏幕光照，否则进入独立命中着色）；严格 `--rays hardware` 跳过屏幕预查。
+- **分类与屏幕优先查询**　[reflections.rs](../../crates/render-effects/src/reflections.rs) 的分类和追踪共用 `Push::surface`。两者都将 BRDF 槽放在 `luts` 低 16 位，把清漆开关放在 `temporal` 的第 1 位。分类只在第 0 位补入重采样开关，追踪将预滤波天空槽写入 `luts` 高 16 位。[硬件追踪](../../shaders/effects/reflections_rt_trace.slang) 在默认与 `--rays mega` 下先用 `evalSsrGeometry` 查询可见深度，投影和朝向通过验证后才读取五点屏幕光照。置信度达到 `0.94` 时直接复用，其余发起硬件补查。`--rays hardware` 跳过预查，确认硬件命中后仍可在深度、朝向及材质一致时复用屏幕光照。
 - **粗糙反射预算与天空高光替换**　`shaders/core/bsdf.slang` 的 `traceWeight` 按感知粗糙度 $r$ 与 GGX 宽度 $\alpha = r^2$ 计算各波瓣权重：
   $$w(r) = 1 - \operatorname{smoothstep}(0.18^2,\,0.38^2,\,\alpha)$$
   $r \le 0.18$ 保留全部追踪权重，$r \ge 0.38$（`TRACE_ROUGHNESS_LIMIT`）回退预滤波天空；双层材质以底层与清漆最小粗糙度决定是否追踪并分别计算贡献，命中与天空响应应用同一权重后取差值避免重复叠加（世界缓存使用同一权重分配方向采样概率，能量门槛 `0.001`）。
@@ -56,7 +64,7 @@ $$\mathbf{v}_{\text{curl}} = \left(\frac{\partial \psi_3}{\partial y} - \frac{\p
 crates/render-effects/
 ├── build.rs            # 33 个 Slang 目标（29 Compute 含硬件光追特化变体与 Alpha 深度排序 + 4 个 Niagara 光栅目标）
 └── src/
-    ├── lib.rs          # Atmosphere 天穹/积云/空中透视合成与表面波动矩写入
+    ├── lib.rs          # 命中着色的共同依赖、天空与空中透视合成
     ├── reflections.rs  # ReflectionClassify -> Hybrid/ReSTIR Trace -> Shade -> ReflectionComposite
     ├── transmission.rs # 透明像素波前分类与 Snell + Beer-Lambert 原地透射折射
     ├── particles.rs    # AsyncCompute 无状态环境发光粒子散射与能量网格合成
@@ -75,15 +83,18 @@ crates/render-effects/
 
 #### RDG 访问、逻辑产品与视口生命周期
 
-各阶段通过 `BlackboardSlot` 发布中间结果并受 `RenderSystemGraph` 写审计；屏幕空间透射通过 `ReflectionScratchSlot` 交换输入与输出，硬件追踪路径原地写入。所有使用 `GpuCamera` 的阶段显式声明实际缓冲读取：
+各阶段通过 `BlackboardSlot` 发布中间结果并受 `RenderSystemGraph` 写审计。反射派发的设备地址写入 `Push`，`TraceInputs` 保存图资源 ID 和跨帧路径。改动着色器间接读取时同步核对实际录制的访问。
 
 | 阶段 | 帧常量及访问方式 |
 | --- | --- |
-| 反射/透射分类、屏幕空间反射/透射、硬件反射追踪 | `ComputeStorageRead` 读取 `camera_buf`；屏幕空间分支采样预滤波天空，不读天空球谐与云密度 |
-| `HybridReflectionsShade`、`HybridTransmission` | 读取相机、由 `weather(cam)` 间接读取的 `atmosphere_buf` 与天空球谐；启用云场时读取云密度 |
-| `AtmosphereComposite` | 读取相机、大气与风格化参数 |
+| 分类和屏幕路径 | 读取相机、`vis64`、表面键与材质表。屏幕路径采样预滤波天空。仅重采样反射额外读取运动与 `vis_frame_buf`，并原子写入重采样计数 |
+| `HybridReflections` 与重采样变体 | `secondary_reads` 声明求交及覆盖测试的资源和几何页使用位图。方向缓存或重采样启用时写入反馈计数。此阶段不执行完整材质着色 |
+| `HybridReflectionsShade`、`HybridTransmission` | `secondary_surface_reads` 追加 RVT 卷表、页表及物理图集读取。`declare_hit_lighting` 登记大气、天空球谐及 `feedback_buf` 原子读写。只在反射启用世界缓存并取得发布结果时添加缓存读取。启用云场时读取云密度 |
+| `AtmosphereComposite` | 读取相机、大气、风格化参数和天空球谐，云场按需读取 |
 | `WorldScatter`、`ParticleSplat`、`ParticleComposite` | 通过 `View` 以 `ComputeStorageRead` 读取相机（`ParticleClear` 仅清空能量） |
 | `NiagaraRenderHDR` | `GraphicsStorageRead` 读取相机（`ReflectionComposite` 无需相机或大气常量） |
+
+[离屏命中着色](../../shaders/raytracing/ray_surface.slang) 在 `evaluateSurface` 前清空局部副本的 `svt_feedback_bda`，仍可采样已驻留的虚拟纹理。普通反馈有独立地址。[localHitLighting](../../shaders/raytracing/hit_lighting.slang) 通过 `viewFeedback(cam)` 累加 `FB_HIT_*`，即使关闭世界缓存也要用 `ComputeAtomicOverlap` 让读回等待这些写入。
 
 | 逻辑产品 | 发布者 | 消费方式 |
 | --- | --- | --- |
@@ -95,10 +106,13 @@ crates/render-effects/
 
 - **HDR Alpha 协作**　物理天空在星点与日月盘写入 `HdrColor.a = 0.25`、普通天空写入 `0`；环境粒子合成将有贡献天空像素的 Alpha 提升至 `>= 0.25`；Niagara 仅混合 RGB 保留上述标记（原生 TAA 消费规则见 [render-post.md](render-post.md)）。
 - **Niagara 生命周期与上传**　管线按设备共享，粒子池与上一帧相机位置保存在 `RenderViewport.features`，上传槽跟随 `RenderContext::frame_slot()`，存活列表仅在有 GPU 工作的帧翻转。首次使用、`reset_pool` 或镜头历史失效触发一次清池；上传成功后先保存新相机位置，未重置时以双精度计算 `prev - curr` 再压缩为 `vec3` 位移。丝带按加法/烟雾分组并保持组内顺序，已有序帧直传映射缓冲、交错时复用排序暂存区；帧包编译器限制发射器、生成批次及丝带数量，上传失败经 RHI 返回错误。
+- **帧包边界**　[validate_packet](../../crates/render-effects/src/niagara/upload.rs) 在创建粒子池、分组丝带或推进历史前按 [VFX 容量](../../crates/engine-vfx/src/gpu_types.rs) 校验三类上传长度。`pad0[0].to_bits()` 与 `header[0]` 指向持久发射器表，可使用高于本帧更新数量的槽位。同帧描述符写入必须互斥，多个生成批次可以共用一个槽。`requested_particles` 仅统计裁剪前的 CPU 需求。渲染端按各批次实际提交的 `header[1]` 扣减粒子池剩余预算，防止并发写绕回同一环形槽。超额、重复更新和越界索引直接返回包含字段或批次号的错误。
 
 ## 验证与排障
 
-在仓库根目录运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。
+在仓库根目录运行 `cargo test -p render-effects --lib --offline --locked`。CPU 回归编译一张只保留反馈读回的图，检查有无世界缓存的着色都先于读回，两个原子写之间没有额外依赖。Niagara 回归覆盖上传上限、持久槽冲突、跨批次粒子预算、相机历史和丝带分组。
+
+真机运行 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu`。结合[帧图回归](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/graph.rs)、[离屏镜像](../../crates/engine-gpu-tests/tests/gpu_suite/optics/reflections.rs)与[多层透射](../../crates/engine-gpu-tests/tests/gpu_suite/optics/materials.rs)检查硬件命中统计与屏幕回退。
 
 固定相机，将同一物体置于屏幕内、局部遮挡与屏幕外。分别观察命中位置、取色和最终亮度。结合 `--rays screen`、`--ray-backend khr-tlas` 与 `--ray-backend khr` 验证回退。
 

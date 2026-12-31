@@ -34,6 +34,25 @@ pub(crate) fn surface_read_buffers(
     .map(|handle| (rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead))
 }
 
+/// Both off-screen shading kernels can call outgoingRadiance. Even without a
+/// cache, localHitLighting accumulates FB_HIT_* through viewFeedback(cam).
+fn declare_hit_lighting(
+    buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
+    atmosphere: RdgBufferId,
+    sky_sh: RdgBufferId,
+    feedback: RdgBufferId,
+    cache: Option<RdgBufferId>,
+) {
+    buffers.extend([
+        (atmosphere, RdgBufferUsage::ComputeStorageRead),
+        (sky_sh, RdgBufferUsage::ComputeStorageRead),
+        (feedback, RdgBufferUsage::ComputeAtomicOverlap),
+    ]);
+    if let Some(cache) = cache {
+        buffers.push((cache, RdgBufferUsage::ComputeStorageRead));
+    }
+}
+
 /// Active hardware ray-tracing TLAS address when `mode` selects hybrid surface queries.
 pub(crate) fn hybrid_tlas(env: &RenderContext, mode: SurfaceMode) -> u64 {
     if mode == SurfaceMode::Hybrid {
@@ -118,6 +137,56 @@ impl RenderSystem for Atmosphere {
             GpuCommand::compute(pipes.sky_effects, &pc, [w.div_ceil(8), h.div_ceil(8), 1]),
             false,
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_rhi::{BufferHandle, PipelineHandle};
+
+    #[test]
+    fn hit_lighting_feedback_orders_readback_independently_of_cache() -> Result<()> {
+        let mut rdg = GpuSystemGraph::new();
+        rdg.capture(Default::default());
+        let [atmosphere, sky, feedback, cache, host] =
+            [1, 2, 3, 4, 5].map(|h| rdg.track_buffer(BufferHandle::from_raw(h)));
+        rdg.fill_buffer("Weather", atmosphere, 0);
+        rdg.fill_buffer("SkySH", sky, 0);
+        rdg.fill_buffer("ResetFeedback", feedback, 0);
+        rdg.fill_buffer("WorldCache", cache, 0);
+        for (name, cache) in [("UncachedHit", None), ("CachedHit", Some(cache))] {
+            let mut buffers = Vec::new();
+            declare_hit_lighting(&mut buffers, atmosphere, sky, feedback, cache);
+            rdg.add_system(
+                name,
+                RdgQueue::Graphics,
+                vec![],
+                buffers,
+                GpuCommand::compute(PipelineHandle::null(), &(), [1; 3]),
+                false,
+            );
+        }
+        // Keep only the readback live. Missing atomic writes would cull a shading pass.
+        rdg.copy_buffer("Readback", feedback, host, 16);
+        rdg.mark_external_buffer_output(host);
+        let (_, report) = rdg.compile(1, vec![])?;
+        let capture = report.graph.unwrap();
+        let graph = &capture.gpu;
+        let edge = |from: &str, to: &str| {
+            graph
+                .edges
+                .iter()
+                .any(|e| graph.nodes[e.from].name == from && graph.nodes[e.to].name == to)
+        };
+        for pass in ["UncachedHit", "CachedHit"] {
+            assert!(edge("Weather", pass) && edge("SkySH", pass));
+            assert!(edge("ResetFeedback", pass) && edge(pass, "Readback"));
+        }
+        assert!(edge("WorldCache", "CachedHit"));
+        assert!(!edge("WorldCache", "UncachedHit"));
+        assert!(!edge("UncachedHit", "CachedHit"));
         Ok(())
     }
 }

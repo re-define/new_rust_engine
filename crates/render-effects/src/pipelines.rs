@@ -45,36 +45,16 @@ engine_render_core::define_compute_pipelines! {
     }
 }
 
-fn select_trace_variant(
-    rays: &RayScene,
-    fixed: PipelineHandle,
-    no_vm: PipelineHandle,
-    full: PipelineHandle,
-) -> PipelineHandle {
-    rays.select_traversal_pipeline(fixed, no_vm, full)
-}
-
-fn select_shade_variant(
-    rays: &RayScene,
-    fixed: PipelineHandle,
-    no_vm: PipelineHandle,
-    full: PipelineHandle,
-) -> PipelineHandle {
-    rays.select_shade_pipeline(fixed, no_vm, full)
-}
-
 impl ReflectionsPipelines {
     pub(crate) fn select_rt_trace(&self, resampled: bool, rays: &RayScene) -> PipelineHandle {
         if resampled {
-            select_trace_variant(
-                rays,
+            rays.select_traversal_pipeline(
                 self.resampled_reflections_rt_trace_fixed,
                 self.resampled_reflections_rt_trace_no_vm,
                 self.resampled_reflections_rt_trace,
             )
         } else {
-            select_trace_variant(
-                rays,
+            rays.select_traversal_pipeline(
                 self.reflections_rt_trace_fixed,
                 self.reflections_rt_trace_no_vm,
                 self.reflections_rt_trace,
@@ -83,8 +63,7 @@ impl ReflectionsPipelines {
     }
 
     pub(crate) fn select_rt_shade(&self, rays: &RayScene) -> PipelineHandle {
-        select_shade_variant(
-            rays,
+        rays.select_shade_pipeline(
             self.reflections_rt_shade_fixed,
             self.reflections_rt_shade_no_vm,
             self.reflections_rt_shade,
@@ -108,8 +87,7 @@ engine_render_core::define_compute_pipelines! {
 
 impl TransmissionPipelines {
     pub(crate) fn select_rt(&self, rays: &RayScene) -> PipelineHandle {
-        select_shade_variant(
-            rays,
+        rays.select_shade_pipeline(
             self.transmission_rt_fixed,
             self.transmission_rt_no_vm,
             self.transmission_rt,

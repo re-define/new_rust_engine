@@ -1,15 +1,62 @@
 //! Mapped upload slots follow in-flight GPU frames. The particle history advances
 //! only on frames with Niagara work, independently of the upload slot.
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use bytemuck::Pod;
 use engine_render_core::{MemoryClass, MemoryLocation, RenderBuffer, RenderContext};
 use engine_rhi::{BufferHandle, BufferUsage};
 use engine_vfx::{
-    GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_RIBBON_QUADS, GPU_VFX_MAX_SPAWN_BATCHES, GpuVfxEmitterDesc,
-    GpuVfxRibbonQuad, GpuVfxSpawnBatch, VfxFramePacket, VfxRibbonStyle,
+    GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_PARTICLES, GPU_VFX_MAX_RIBBON_QUADS,
+    GPU_VFX_MAX_SPAWN_BATCHES, GPU_VFX_PERSISTENT_EMITTERS, GpuVfxEmitterDesc, GpuVfxRibbonQuad,
+    GpuVfxSpawnBatch, VfxFramePacket, VfxRibbonStyle,
 };
 use glam::DVec3;
+
+pub(super) fn validate_packet(vfx: &VfxFramePacket) -> Result<()> {
+    for (field, count, limit) in [
+        ("emitters", vfx.emitters.len(), GPU_VFX_MAX_EMITTERS),
+        ("spawns", vfx.spawns.len(), GPU_VFX_MAX_SPAWN_BATCHES),
+        (
+            "ribbon_quads",
+            vfx.ribbon_quads.len(),
+            GPU_VFX_MAX_RIBBON_QUADS,
+        ),
+    ] {
+        ensure!(
+            count <= limit as usize,
+            "Niagara {field} count {count} exceeds upload capacity {limit}"
+        );
+    }
+    // cs_clear_indirect scatters 16 lanes per update. Aliased slots would
+    // race, even when the number of uploaded descriptors fits the buffer.
+    let mut updated = [false; GPU_VFX_PERSISTENT_EMITTERS as usize];
+    for (index, emitter) in vfx.emitters.iter().enumerate() {
+        let slot = emitter.pad0[0].to_bits();
+        ensure!(
+            slot < GPU_VFX_PERSISTENT_EMITTERS,
+            "Niagara emitter {index} has invalid persistent slot {slot}"
+        );
+        ensure!(
+            !updated[slot as usize],
+            "Niagara emitter {index} repeats persistent slot {slot}"
+        );
+        updated[slot as usize] = true;
+    }
+    // Batches may share a persistent slot. All waves reserve from one ring,
+    // so a dispatch must never wrap onto a slot it has already written.
+    let mut remaining = GPU_VFX_MAX_PARTICLES;
+    for (index, batch) in vfx.spawns.iter().enumerate() {
+        let [slot, count, ..] = batch.header;
+        ensure!(
+            slot < GPU_VFX_PERSISTENT_EMITTERS,
+            "Niagara spawn batch {index} has invalid persistent slot {slot}"
+        );
+        remaining = remaining.checked_sub(count).with_context(|| {
+            format!("Niagara spawn batch {index} requests {count} particles, {remaining} remain")
+        })?;
+    }
+    Ok(())
+}
 
 pub(super) struct NiagaraUploads {
     emitters: [RenderBuffer; 2],

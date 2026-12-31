@@ -141,15 +141,16 @@ fn record_hybrid(
     env.read_clouds(bb, &mut trace_images);
     let mut trace_buffers = Vec::with_capacity(22);
     trace_buffers.extend(crate::surface_read_buffers(env, rdg));
-    trace_buffers.extend([
-        (
-            rdg.track_buffer(env.frame_buffers().atmosphere_buf.handle),
-            Buffer::ComputeStorageRead,
-        ),
-        (work.id, Buffer::ComputeStorageRead),
-        (sky.sky_sh_id, Buffer::ComputeStorageRead),
-    ]);
-    env.secondary_reads(rdg, &mut trace_buffers);
+    trace_buffers.push((work.id, Buffer::ComputeStorageRead));
+    let frame = env.frame_buffers();
+    crate::declare_hit_lighting(
+        &mut trace_buffers,
+        rdg.track_buffer(frame.atmosphere_buf.handle),
+        sky.sky_sh_id,
+        rdg.track_buffer(frame.feedback_buf.handle),
+        None,
+    );
+    env.secondary_surface_reads(rdg, &mut trace_images, &mut trace_buffers);
     rdg.add_system(
         "HybridTransmission",
         RdgQueue::Graphics,

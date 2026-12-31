@@ -4,10 +4,10 @@ use crate::pipelines::ReflectionsPipelines;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    BlackboardSlot, ComputeBuffer, DispatchSize, GpuCommand, GpuSystemGraph,
-    RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Access,
-    ReflectionCache, RenderBlackboard, RenderContext, RenderRequests, RenderSystem, SkyResources,
-    SkySpecular, SpecularSignal, SurfaceMode, prod,
+    BlackboardSlot, ComputeBuffer, DispatchSize, GpuCommand, GpuSystemGraph, PixelHistory,
+    RdgBufferId, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgImageId, RdgQueue,
+    RdgUsage as Access, ReflectionCache, RenderBlackboard, RenderContext, RenderRequests,
+    RenderSystem, SkySpecular, SpecularSignal, SurfaceMode, prod,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -143,14 +143,14 @@ fn classify(
         engine_render_core::buf::REFLECTION_HITS,
         16 + pixels * engine_render_core::layout::lighting_stride::REFL_PENDING_HIT,
     )?;
-    let pc = Push {
+    let mut pc = Push {
         signal: signal.address,
         work: work.address,
         hits: hits.address,
-        temporal: u32::from(env.config.options.reflection_resampling)
-            | (u32::from(scene.has_clearcoat()) << 1),
         ..Push::surface(env, rdg, bb, 0)
     };
+    // Keep the clearcoat bit from surface(). Only classification needs the resampling bit.
+    pc.temporal |= u32::from(env.config.options.reflection_resampling);
     env.reset_indirect_queues(
         rdg,
         "ResetReflectionQueues",
@@ -183,13 +183,13 @@ fn classify(
     Ok(())
 }
 
-fn sampled_surfaces(bb: &RenderBlackboard, sky: SkyResources) -> Vec<Image> {
+fn sampled_surfaces(bb: &RenderBlackboard, prefilter: RdgImageId) -> Vec<Image> {
     let mut images = Vec::with_capacity(5);
     images.extend([
         Image::all(bb.resolved_lighting, Access::ShaderSampledRead),
         Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
         Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
-        Image::all(sky.prefilter, Access::ShaderSampledRead),
+        Image::all(prefilter, Access::ShaderSampledRead),
     ]);
     images
 }
@@ -263,30 +263,35 @@ fn trace(
     };
     let inputs = TraceInputs {
         pc,
-        sky,
+        prefilter: sky.prefilter,
+        sky_sh: sky.sky_sh_id,
         paths,
-        env_specular,
-        signal,
-        cache,
-        directional,
+        env_specular: env_specular.id,
+        signal: signal.id,
+        cache: cache.map(|b| b.id),
+        directional: directional.map(|b| b.id),
     };
 
     if let Some(work) = work_state {
-        inputs.record_hybrid(env, rdg, bb, pipes, work);
+        inputs.record_hybrid_trace(env, rdg, bb, pipes, work);
+        inputs.record_hybrid_shade(env, rdg, bb, pipes, work.hits.id);
     } else {
         inputs.record_screen(env, rdg, bb, pipes);
     }
     Ok(())
 }
 
+/// Addresses are already packed in the push constants. Retain graph IDs
+/// for each dispatch and the history pair for its cross-frame declaration.
 struct TraceInputs {
     pc: Push,
-    sky: SkyResources,
-    paths: Option<engine_render_core::PixelHistory>,
-    env_specular: ComputeBuffer,
-    signal: ComputeBuffer,
-    cache: Option<ComputeBuffer>,
-    directional: Option<ComputeBuffer>,
+    prefilter: RdgImageId,
+    sky_sh: RdgBufferId,
+    paths: Option<PixelHistory>,
+    env_specular: RdgBufferId,
+    signal: RdgBufferId,
+    cache: Option<RdgBufferId>,
+    directional: Option<RdgBufferId>,
 }
 
 impl TraceInputs {
@@ -300,12 +305,12 @@ impl TraceInputs {
         let targets = &env.gpu_scene.viewport.targets;
         let frame = env.frame_buffers();
         let groups = [targets.width.div_ceil(8), targets.height.div_ceil(8), 1];
-        let mut images = sampled_surfaces(bb, self.sky);
+        let mut images = sampled_surfaces(bb, self.prefilter);
         let mut buffers = Vec::with_capacity(10);
         buffers.extend(crate::surface_read_buffers(env, rdg));
         buffers.extend([
-            (self.env_specular.id, Buffer::ComputeStorageRead),
-            (self.signal.id, Buffer::ComputeStorageWrite),
+            (self.env_specular, Buffer::ComputeStorageRead),
+            (self.signal, Buffer::ComputeStorageWrite),
             (
                 rdg.track_buffer(env.gpu_scene.world.material_table_buf.handle),
                 Buffer::ComputeStorageRead,
@@ -332,19 +337,6 @@ impl TraceInputs {
         rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
     }
 
-    fn record_hybrid(
-        self,
-        env: &RenderContext,
-        rdg: &mut GpuSystemGraph,
-        bb: &RenderBlackboard,
-        pipes: &ReflectionsPipelines,
-        work_state: ReflectionWorkState,
-    ) {
-        debug_assert_eq!(self.signal.id, work_state.signal.id);
-        self.record_hybrid_trace(env, rdg, bb, pipes, work_state);
-        self.record_hybrid_shade(env, rdg, bb, pipes, work_state.hits);
-    }
-
     // Stage 2: Trace compacted active rays (no hitSurfaceMotion / outgoingRadiance).
     fn record_hybrid_trace(
         &self,
@@ -355,21 +347,21 @@ impl TraceInputs {
         work_state: ReflectionWorkState,
     ) {
         let frame = env.frame_buffers();
-        let mut trace_images = sampled_surfaces(bb, self.sky);
+        let mut trace_images = sampled_surfaces(bb, self.prefilter);
         let mut trace_buffers = Vec::with_capacity(24);
         trace_buffers.extend(crate::surface_read_buffers(env, rdg));
         trace_buffers.extend([
-            (self.env_specular.id, Buffer::ComputeStorageRead),
+            (self.env_specular, Buffer::ComputeStorageRead),
             (work_state.work.id, Buffer::ComputeStorageRead),
             (work_state.hits.id, Buffer::ComputeStorageReadWrite),
-            (self.signal.id, Buffer::ComputeStorageReadWrite),
+            (self.signal, Buffer::ComputeStorageReadWrite),
         ]);
         if let Some(paths) = self.paths {
             paths.declare(rdg, &mut trace_buffers);
             trace_images.push(Image::all(bb.motion_vectors, Access::ShaderSampledRead));
         }
         if let Some(dir_cache) = self.directional {
-            trace_buffers.push((dir_cache.id, Buffer::ComputeStorageRead));
+            trace_buffers.push((dir_cache, Buffer::ComputeStorageRead));
         }
         if self.paths.is_some() || self.directional.is_some() {
             trace_buffers.push((
@@ -402,41 +394,36 @@ impl TraceInputs {
         rdg: &mut GpuSystemGraph,
         bb: &RenderBlackboard,
         pipes: &ReflectionsPipelines,
-        hits: ComputeBuffer,
+        hits: RdgBufferId,
     ) {
         let frame = env.frame_buffers();
-        let mut shade_images = sampled_surfaces(bb, self.sky);
+        let mut shade_images = sampled_surfaces(bb, self.prefilter);
         env.read_clouds(bb, &mut shade_images);
         let mut shade_buffers = Vec::with_capacity(24);
         shade_buffers.extend(crate::surface_read_buffers(env, rdg));
         shade_buffers.extend([
-            (
-                rdg.track_buffer(frame.atmosphere_buf.handle),
-                Buffer::ComputeStorageRead,
-            ),
-            (self.env_specular.id, Buffer::ComputeStorageRead),
-            (hits.id, Buffer::ComputeStorageRead),
-            (self.signal.id, Buffer::ComputeStorageReadWrite),
-            (self.sky.sky_sh_id, Buffer::ComputeStorageRead),
+            (self.env_specular, Buffer::ComputeStorageRead),
+            (hits, Buffer::ComputeStorageRead),
+            (self.signal, Buffer::ComputeStorageReadWrite),
         ]);
         if let Some(paths) = self.paths {
             shade_buffers.push((paths.current.id, Buffer::ComputeStorageReadWrite));
         }
-        if let Some(world_cache) = self.cache {
-            shade_buffers.push((world_cache.id, Buffer::ComputeStorageRead));
-            shade_buffers.push((
-                rdg.track_buffer(frame.feedback_buf.handle),
-                Buffer::ComputeAtomicOverlap,
-            ));
-        }
-        env.secondary_reads(rdg, &mut shade_buffers);
+        crate::declare_hit_lighting(
+            &mut shade_buffers,
+            rdg.track_buffer(frame.atmosphere_buf.handle),
+            self.sky_sh,
+            rdg.track_buffer(frame.feedback_buf.handle),
+            self.cache,
+        );
+        env.secondary_surface_reads(rdg, &mut shade_images, &mut shade_buffers);
         let shade_pipe = pipes.select_rt_shade(&env.gpu_scene.world.rays);
         rdg.add_system(
             "HybridReflectionsShade",
             RdgQueue::Graphics,
             shade_images,
             shade_buffers,
-            DispatchSize::indirect(hits.id).command(shade_pipe, &self.pc, true),
+            DispatchSize::indirect(hits).command(shade_pipe, &self.pc, true),
             false,
         );
     }

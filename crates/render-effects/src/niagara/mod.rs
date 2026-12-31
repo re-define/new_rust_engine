@@ -12,7 +12,7 @@ mod state;
 mod upload;
 
 use crate::pipelines::NiagaraPipelines;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engine_render_core::{GpuSystemGraph, RenderBlackboard, RenderContext, RenderSystem};
 use state::NiagaraGpuState;
 
@@ -35,17 +35,20 @@ impl RenderSystem for NiagaraStage {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
+        let vfx = env
+            .snapshot
+            .extensions
+            .get::<engine_vfx::VfxFramePacket>()
+            .context("Niagara requires a VfxFramePacket")?;
+        // Simulation is the first consumer. Reject malformed extension packets
+        // before creating a viewport pool, uploading data or advancing history.
+        if matches!(self, Self::Simulate) {
+            upload::validate_packet(vfx)?;
+        }
         let state = NiagaraGpuState::get_or_init(env)?;
         let pipes = NiagaraPipelines::get(env)?;
         match *self {
-            Self::Simulate => {
-                let vfx = env
-                    .snapshot
-                    .extensions
-                    .get::<engine_vfx::VfxFramePacket>()
-                    .expect("NiagaraStage::is_enabled requires a VfxFramePacket");
-                simulate::record(env, rdg, bb, vfx, &state, &pipes)
-            }
+            Self::Simulate => simulate::record(env, rdg, bb, vfx, &state, &pipes),
             Self::Render => render::record(env, rdg, bb, &state, &pipes),
         }
     }
