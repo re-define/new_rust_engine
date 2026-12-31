@@ -5,7 +5,7 @@ use engine_render_core::{
     layout::draw_flags::{WORLD_LIGHT_ANCHORS, WORLD_LIGHT_TAIL},
 };
 
-// Hold the WorldCache layer constant across both transitions. Mega still
+// Hold the WorldCache layer constant across trace-mode switches. Mega still
 // traces misses in hardware even though its initial lookup is screen-first.
 pub(super) fn check_world_gi_switches(
     engine: &mut EngineRuntime,
@@ -15,6 +15,8 @@ pub(super) fn check_world_gi_switches(
     for rays in [
         SecondaryRays::Mega,
         SecondaryRays::Screen,
+        SecondaryRays::Mega,
+        SecondaryRays::Hardware,
         SecondaryRays::Mega,
     ] {
         engine.render_config.options = RenderOptions {
@@ -28,15 +30,34 @@ pub(super) fn check_world_gi_switches(
             let result =
                 engine.step_frame(camera.clone(), FrameInput::WARMUP, false, None, phase)?;
             let graph = result.metrics.rdg.graph.as_ref().unwrap();
-            let reads = |name: &str, prefix: &str| {
-                let pass = graph
+            let pass = |name: &str| {
+                graph
                     .gpu
                     .nodes
                     .iter()
                     .find(|p| p.name == name && !p.skipped)
-                    .unwrap_or_else(|| panic!("missing {name} in {rays:?}"));
-                node_reads(pass, prefix)
+                    .unwrap_or_else(|| panic!("missing {name} in {rays:?}"))
             };
+            let reads = |name: &str, prefix: &str| node_reads(pass(name), prefix);
+            let scratch = pass("GiSpawnAdaptive")
+                .reads
+                .iter()
+                .find(|label| label.starts_with("GiScratch [B"))
+                .expect("missing adaptive scratch");
+            assert!(pass("Gi12Filter1").writes.contains(scratch));
+            let wavefront = rays == SecondaryRays::Hardware;
+            assert_eq!(pass("Gi12TraceProbes").reads.contains(scratch), wavefront);
+            for name in [
+                "ResetGiRayBins",
+                "GiBinCount",
+                "GiBinPrefix",
+                "GiBinScatter",
+            ] {
+                assert_eq!(pass_ran(&graph.gpu.nodes, name), wavefront, "{rays:?}");
+                if wavefront {
+                    assert!(pass(name).writes.contains(scratch), "{name}");
+                }
+            }
             for pass in ["TraceWorldCache", "GiTraceBounces"] {
                 assert_eq!(reads(pass, "sky_prefilter [I"), hardware, "{pass} {rays:?}");
             }

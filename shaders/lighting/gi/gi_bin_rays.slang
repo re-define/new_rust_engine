@@ -14,8 +14,6 @@ struct GiPush {
 };
 [[vk::push_constant]] ConstantBuffer<GiPush> pc;
 
-static const uint GI_BIN_COUNT = 1024u;
-
 uint giRayBin(GpuCamera cam, uint slot) {
     uint3 job = decodeJob(((uint*)pc.work)[4u + slot]);
     Probe p = ((Probe*)pc.probes)[job.x];
@@ -52,6 +50,7 @@ groupshared uint sBinTotals[256];
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void cs_bin_prefix(uint lane : SV_GroupIndex) {
+    static_assert(GI_BIN_COUNT == 256u * 4u, "Gi12 prefix scans four counters per lane");
     uint* counts = (uint*)pc.historyDst;
     uint base = lane * 4u;
     uint c0 = counts[base + 0u];

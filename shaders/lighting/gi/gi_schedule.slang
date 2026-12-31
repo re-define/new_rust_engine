@@ -147,9 +147,12 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     // its 64-ray budget, including the back hemisphere and foliage.
     uint* queue=(uint*)pc.work;
     if(lane==0) {
+        probes[index].phaseOrGuide=probePhase(cam,p,grid,pc.noise);
         uint base=reserveJobs64(queue,PROBE_RAYS);
         groupOffset=base;
-        uint flags=p.flagsAndSpeed|(sharedHistory.covered!=0?PROBE_HAS_FAR:0u);
+        // Coverage requires eight valid corners from this exact region.
+        uint flags=p.flagsAndSpeed;
+        if(sharedHistory.covered!=0)flags|=coveredProbeFlags(sharedRcRegion.level);
         probes[index].firstRay=base;
         probes[index].flagsAndSpeed=flags|packPair(float2(0,sharedHistory.speed));
         incrementCounter(fb,index<uniformCount(grid)?FB_GI_PRIMARY:FB_GI_EDGE);

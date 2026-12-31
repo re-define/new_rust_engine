@@ -64,10 +64,8 @@ GatherRay loadRay(GpuCamera cam,uint index,bool continuation) {
     } else {
         uint3 job=decodeJob(((uint*)pc.work)[4+index]);
         Probe p=((Probe*)pc.probes)[job.x];
-        uint2 grid=probeGrid(cam.screen_and_counts.xy);
-        float2 phase=probePhase(cam,p,grid,pc.noise);
         ray.output=index;
-        ray.direction=probeRay(job.y,job.z,phase);
+        ray.direction=probeRay(job.y,job.z,p.phaseOrGuide);
         ray.point=p.position;
         ray.depth=p.depth;
         ray.speed=probeSpeed(p);

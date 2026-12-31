@@ -40,7 +40,7 @@ void integrateProbeBin(uint index, uint lane, DirectionBin bin) {
     if(lane==0) {
         float3 a=totals[0];
         [loop]for(uint k=1;k<waveCount;k++)a+=totals[k];
-        ((Probe*)pc.probes)[index].guide=float2(a.y/max(a.x,1.),a.z/PROBE_RAYS);
+        ((Probe*)pc.probes)[index].phaseOrGuide=float2(a.y/max(a.x,1.),a.z/PROBE_RAYS);
     }
     float3 irradiance=m.diffuse(irradianceAxis(lane));
     ((IrradianceTile*)pc.scratch)[index].texel[lane]=packRadiance(irradiance);

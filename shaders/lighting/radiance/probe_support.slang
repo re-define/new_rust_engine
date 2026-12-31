@@ -10,11 +10,20 @@ struct Probe {
     uint pixel;
     uint firstRay;
     uint flagsAndSpeed;
-    float2 guide; // inverse hit distance and moving fraction after integration
+    // GiScheduleRays publishes the full precision blue-noise phase to all rays.
+    // Only after scatter and filtering does integration reuse it for
+    // inverse hit distance and moving fraction, consumed by Gi12Resolve.
+    float2 phaseOrGuide;
 };
 static const uint PROBE_FOLIAGE=1u;
 static const uint PROBE_YOUNG=2u;
 static const uint PROBE_HAS_FAR=4u;
+// Low half: three flags, then the covered clipmap level. High half: speed.
+uint coveredProbeFlags(uint level) {
+    static_assert(RC_LEVELS<=16u, "Probe far level must fit in four bits");
+    return PROBE_HAS_FAR | (level<<3u);
+}
+uint coveredProbeLevel(Probe p) { return (p.flagsAndSpeed>>3u)&15u; }
 bool foliageProbe(Probe p) { return (p.flagsAndSpeed&PROBE_FOLIAGE)!=0; }
 
 uint2 seedPixel(Probe p,uint width) {

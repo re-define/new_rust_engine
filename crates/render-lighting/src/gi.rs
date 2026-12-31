@@ -13,7 +13,7 @@ use engine_render_core::{
     GpuSystemGraph, IndirectMode, LightingCacheFrame, PixelHistory, RdgBufferUsage as Buffer,
     RdgImageAccess as Image, RdgQueue, RdgUsage as Usage, RenderBlackboard, RenderContext,
     RenderRequests, RenderSystem, ScreenProbeSeeds,
-    layout::draw_flags::{PROBE_SPACING, PROBE_TRACE_SIDE},
+    layout::draw_flags::{GI_BIN_COUNT, PROBE_SPACING, PROBE_TRACE_SIDE},
 };
 use resolve::FilterStage;
 
@@ -147,6 +147,9 @@ struct ProbeLayout {
 }
 
 impl ProbeLayout {
+    // gi_bin_rays.slang scans 4 x 4 spatial tiles and 64 octahedral cones.
+    const BIN_HEADER_BYTES: u64 = GI_BIN_COUNT as u64 * 4;
+
     fn new(w: u32, h: u32, surface_tlas: u64) -> Result<Self> {
         let tiles = u64::from(w.div_ceil(PROBE_SPACING)) * u64::from(h.div_ceil(PROBE_SPACING));
         let count = tiles + tiles / 2;
@@ -163,6 +166,19 @@ impl ProbeLayout {
         })
     }
 
+    fn atlas_bytes(&self) -> u64 {
+        16 + u64::from(self.count) * lighting_stride::DIRECTION_TILE
+    }
+
+    fn scratch_bytes(&self, wavefront: bool) -> u64 {
+        let atlas = self.atlas_bytes();
+        if wavefront {
+            atlas.max(Self::BIN_HEADER_BYTES + self.jobs * 4)
+        } else {
+            atlas
+        }
+    }
+
     // Only the trace stage knows whether a directional volume was
     // published. cs_trace_primary checks this address before appending.
     fn far_queue_bytes(jobs: u64, directional: u64) -> u64 {
@@ -172,12 +188,13 @@ impl ProbeLayout {
 
 fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackboard) -> Result<()> {
     let t = &env.gpu_scene.viewport.targets;
+    let layout = ProbeLayout::new(t.width, t.height, env.gpu_scene.world.rays.surface())?;
     let ProbeLayout {
         tiles,
         count,
         jobs,
         hardware_jobs,
-    } = ProbeLayout::new(t.width, t.height, env.gpu_scene.world.rays.surface())?;
+    } = layout;
     let slots = u64::from(count);
     // One contiguous span per tile and a single adaptive allocation head.
     let directory = u64::from(tiles) * 8 + 4;
@@ -187,7 +204,7 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
         slots * lighting_stride::PROBE + directory,
     )?;
     let brdf = env.transient_buffer_typed(rdg, engine_render_core::buf::GI_BRDF, slots)?;
-    let bytes = 16 + slots * lighting_stride::DIRECTION_TILE;
+    let bytes = layout.atlas_bytes();
     // The filtered directional atlas guides the next distribution.
     // Only the pixel history accumulates lighting across frames.
     let atlas = env.compute_history_bytes(
@@ -202,8 +219,13 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
         engine_render_core::HistorySignal::Indirect,
         engine_render_core::buf::GI_PIXELS,
     )?;
-    // Eight adaptive candidates per tile retire before directional filtering.
-    let scratch = env.transient_buffer_bytes(rdg, engine_render_core::buf::GI_SCRATCH, bytes)?;
+    // Spawn consumes adaptive candidates before ray binning. Primary trace consumes
+    // the sorted indices before Filter1 overwrites scratch with directional tiles.
+    let scratch = env.transient_buffer_bytes(
+        rdg,
+        engine_render_core::buf::GI_SCRATCH,
+        layout.scratch_bytes(wavefront::enabled(env)),
+    )?;
     let work =
         env.transient_queue_bytes(rdg, engine_render_core::buf::GI_RAY_QUEUE, 16 + jobs * 4)?;
     // Only USE_RAY_QUERY appends bounces or shade jobs. cs_place still
@@ -519,6 +541,21 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_holds_bins_and_sorted_slots_at_tiny_and_normal_extents() -> Result<()> {
+        // A one-tile atlas alone is smaller than the histogram, even before the
+        // first sorted slot. With ten tiles, sorted indices fit exactly.
+        let tiny = ProbeLayout::new(1, 1, 0x1000)?;
+        assert_eq!(tiny.scratch_bytes(true), 4352);
+        assert!(tiny.scratch_bytes(false) < ProbeLayout::BIN_HEADER_BYTES);
+        let boundary = ProbeLayout::new(160, 1, 0x1000)?;
+        assert_eq!(boundary.scratch_bytes(true), 7936);
+        assert_eq!(boundary.scratch_bytes(false), boundary.scratch_bytes(true));
+        let normal = ProbeLayout::new(1920, 1080, 0x1000)?;
+        assert_eq!(normal.scratch_bytes(true), normal.atlas_bytes());
         Ok(())
     }
 

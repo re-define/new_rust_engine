@@ -70,17 +70,17 @@ void writePendingHit(uint64_t queue, uint slotWord, RayHit hit) {
     giPendingHits(queue)[appendJob64((uint*)queue)] = h;
 }
 
-void loadPrimaryOriginDir(GpuCamera cam, uint slot, out Probe p, out float3 origin,
-                          out float3 dir, out float area, out bool hasFar) {
+bool loadPrimaryOriginDir(uint slot, out float3 origin, out float3 dir,
+                          out float area, out float limit) {
     uint3 job = decodeJob(((uint*)pc.work)[4u + slot]);
-    p = ((Probe*)pc.probes)[job.x];
-    uint2 grid = probeGrid(cam.screen_and_counts.xy);
-    float2 phase = probePhase(cam, p, grid, pc.noise);
-    dir = probeRay(job.y, job.z, phase);
+    Probe p = ((Probe*)pc.probes)[job.x];
+    dir = probeRay(job.y, job.z, p.phaseOrGuide);
     bool skipScreen = foliageProbe(p) && dot(dir, p.normal) < 0.0;
     origin = offsetSurface(p.position, p.normal, skipScreen ? dir : p.normal);
     area = cellArea(job.z);
-    hasFar = pc.directional != 0 && (p.flagsAndSpeed & PROBE_HAS_FAR) != 0u;
+    bool hasFar = pc.directional != 0 && (p.flagsAndSpeed & PROBE_HAS_FAR) != 0u;
+    limit = hasFar ? rcNearEnd(coveredProbeLevel(p)) : RC_EXTENT;
+    return hasFar;
 }
 
 [shader("compute")]
@@ -90,18 +90,12 @@ void cs_trace_primary(uint3 id : SV_DispatchThreadID) {
     if (index >= ((uint*)pc.work)[3]) return;
     // Read spatially + directionally sorted ray slot produced by `gi_bin_rays.slang`.
     uint slot = (pc.historySrc != 0)
-        ? ((uint*)(pc.historySrc + 4096ull))[index]
+        ? ((uint*)pc.historySrc)[GI_BIN_COUNT + index]
         : index;
     GpuCamera cam = *(GpuCamera*)pc.camera;
-    Probe p;
     float3 origin, dir;
-    float area;
-    bool hasFar;
-    loadPrimaryOriginDir(cam, slot, p, origin, dir, area, hasFar);
-
-    RcRegion region = (RcRegion)0;
-    bool farField = hasFar && rcRegion(cam, p.position, region);
-    float limit = farField ? rcNearEnd(region.level) : RC_EXTENT;
+    float area, limit;
+    bool farField = loadPrimaryOriginDir(slot, origin, dir, area, limit);
 
     uint64_t fb = viewFeedback(cam);
     incrementCounter(fb, FB_GI_HW_FIRST);
@@ -128,14 +122,10 @@ void cs_trace_resume(uint3 id : SV_DispatchThreadID) {
     if (index >= ((uint*)pc.scratch)[3]) return;
     uint slot = ((uint*)pc.scratch)[4u + index];
     GpuCamera cam = *(GpuCamera*)pc.camera;
-    Probe p;
     float3 origin, dir;
-    float area;
-    bool hasFar;
-    loadPrimaryOriginDir(cam, slot, p, origin, dir, area, hasFar);
-
-    RcRegion region = (RcRegion)0;
-    float limit = rcRegion(cam, p.position, region) ? rcNearEnd(region.level) : 0.008;
+    float area, limit;
+    // Resume entries come from covered primary misses only.
+    if (!loadPrimaryOriginDir(slot, origin, dir, area, limit)) limit = 0.008;
 
     RayHit hit;
     if (closestSurfaceFrom(cam, pc.bindings, pc.tlas, origin, dir, limit, RC_EXTENT, PROBE_CONE, hit)) {

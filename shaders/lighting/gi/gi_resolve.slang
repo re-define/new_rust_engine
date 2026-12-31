@@ -268,7 +268,7 @@ void cs_resolve(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint l
                         uint slot = slots[k];
                         value += (readIrradiance(pc.scratch, slot, front) +
                                   tint * readIrradiance(pc.scratch, slot, back)) * wk;
-                        guide += probes[slot].guide * wk;
+                        guide += probes[slot].phaseOrGuide * wk;
                         totalW += wk;
                     }
                     float invW = rcp(max(totalW, 1.e-4));
@@ -278,7 +278,7 @@ void cs_resolve(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint l
                     uint pick = chooseProbe(weights, blueRand);
                     uint slot = slots[pick];
                     value = readIrradiance(pc.scratch, slot, resolveIrradianceLookupUnit(n));
-                    guide = probes[slot].guide;
+                    guide = probes[slot].phaseOrGuide;
                 }
             }
             float4 motion = gTextures[pc.motion].Load(int3(id.xy, 0));

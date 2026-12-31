@@ -4,7 +4,7 @@
 groupshared uint energyR[PROBE_RAYS],energyG[PROBE_RAYS],energyB[PROBE_RAYS];
 groupshared uint areas[PROBE_RAYS],motionArea[PROBE_RAYS],nearest[PROBE_RAYS];
 groupshared uint movingQuarters;
-groupshared float2 sScatterPhase, sScatterDither;
+groupshared float2 sScatterDither;
 groupshared float sScatterCap;
 
 [shader("compute")]
@@ -21,7 +21,6 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         movingQuarters=0;
         uint frame=cam.screen_and_counts.w&7u;
         uint2 tile=probeTile(cam,p,grid);
-        sScatterPhase=blueSample(pc.noise,tile,frame);
         uint halfPeriod=(NOISE_FRAMES_PER_ROW*NOISE_FRAMES_PER_ROW-1u)/2u;
         sScatterDither=blueSample(pc.noise,tile,frame+halfPeriod);
         sScatterCap=10./lightingExposure(cam,pc.scratch,(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0);
@@ -34,7 +33,7 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint3 job=decodeJob(((uint*)pc.work)[4+slot]);
     uint2 hit=((uint2*)pc.rayLights)[slot];
     float2 info=unpackPair(hit.y);
-    uint dstBin=scatterBin(job.y,job.z,sScatterPhase,sScatterDither);
+    uint dstBin=scatterBin(job.y,job.z,p.phaseOrGuide,sScatterDither);
 
     float cap=sScatterCap;
     float3 raw=unpackRadiance(hit.x);

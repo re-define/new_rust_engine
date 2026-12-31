@@ -26,9 +26,7 @@ void cs_eval_far(uint3 id : SV_DispatchThreadID) {
     GpuCamera cam = *(GpuCamera*)pc.camera;
     uint3 job = decodeJob(((uint*)pc.work)[4u + slot]);
     Probe p = ((Probe*)pc.probes)[job.x];
-    uint2 grid = probeGrid(cam.screen_and_counts.xy);
-    float2 phase = probePhase(cam, p, grid, pc.noise);
-    float3 dir = probeRay(job.y, job.z, phase);
+    float3 dir = probeRay(job.y, job.z, p.phaseOrGuide);
     float area = cellArea(job.z);
 
     RcRegion region = (RcRegion)0;

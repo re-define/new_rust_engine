@@ -114,9 +114,7 @@ void cs_decode_hits(uint3 id : SV_DispatchThreadID) {
         output = rawIndex;
         uint3 job = decodeJob(((uint*)pc.work)[4u + rawIndex]);
         Probe p = ((Probe*)pc.probes)[job.x];
-        uint2 grid = probeGrid(cam.screen_and_counts.xy);
-        float2 phase = probePhase(cam, p, grid, pc.noise);
-        dir = probeRay(job.y, job.z, phase);
+        dir = probeRay(job.y, job.z, p.phaseOrGuide);
         point = p.position;
         depth = p.depth;
         speed = probeSpeed(p);

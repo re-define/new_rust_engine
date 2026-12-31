@@ -24,6 +24,10 @@ struct PrimaryQueues {
     resume: ComputeBuffer,
 }
 
+pub(super) fn enabled(env: &RenderContext) -> bool {
+    env.gpu_scene.world.rays.surface() != 0 && !env.config.options.rays.screen_first(true)
+}
+
 pub(super) fn record_trace(
     is_bounce: bool,
     env: &RenderContext,
@@ -40,11 +44,10 @@ pub(super) fn record_trace(
         res,
         pc,
     };
-    let ray_query = pc.tlas != 0;
-    if ray_query && !env.config.options.rays.screen_first(true) {
+    if enabled(env) {
         ctx.record_wavefront(is_bounce, env, rdg, bb)
     } else {
-        ctx.record_monolithic(is_bounce, ray_query, env, rdg, bb)
+        ctx.record_monolithic(is_bounce, pc.tlas != 0, env, rdg, bb)
     }
 }
 
@@ -55,7 +58,7 @@ impl TraceContext<'_> {
             .context("Gi12 hardware trace requires a hit shading queue")
     }
 
-    /// Default hardware-RT path (`!screen_first`): 3-stage wavefront split + spatial/octahedral
+    /// Hardware-first path (`!screen_first`): 3-stage wavefront split + spatial/octahedral
     /// ray binning (eliminates 456 KB monolithic uber-kernel & 180-360° divergent RT warps).
     fn record_wavefront(
         &self,
@@ -92,7 +95,7 @@ impl TraceContext<'_> {
             RdgQueue::Graphics,
             sorted_slots.id,
             0,
-            4096,
+            ProbeLayout::BIN_HEADER_BYTES,
             0,
         );
         let mut bin_pc = self.pc;
@@ -152,8 +155,7 @@ impl TraceContext<'_> {
         let fb = env.frame_buffers();
         let rays = &scene.world.rays;
         let jobs = u64::from(self.res.seeds.count) * u64::from(RAYS);
-        let sorted_slots =
-            env.transient_buffer_typed(rdg, engine_render_core::buf::GI_SORTED_SLOTS, 1024 + jobs)?;
+        let sorted_slots = self.res.scratch;
         let far_bytes = ProbeLayout::far_queue_bytes(jobs, self.pc.directional);
         let far_miss =
             env.transient_queue_bytes(rdg, engine_render_core::buf::GI_FAR_MISS_QUEUE, far_bytes)?;

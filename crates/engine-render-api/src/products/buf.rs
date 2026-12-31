@@ -82,7 +82,6 @@ pub const GI_BRDF: BufferKey<[u8; lighting_stride::PROBE_SH as usize]> = BufferK
 pub const GI_FILTERED: BufferKey<GiDirectionAtlasLayout> = BufferKey::new("GiFiltered");
 pub const GI_SCRATCH: BufferKey<GiDirectionAtlasLayout> = BufferKey::new("GiScratch");
 pub const GI_RAY_QUEUE: BufferKey<IndirectQueueLayout> = BufferKey::new("GiRayQueue");
-pub const GI_SORTED_SLOTS: BufferKey<u32> = BufferKey::new("GiSortedSlots");
 pub const GI_PENDING_HITS: BufferKey<IndirectQueueLayout> = BufferKey::new("GiPendingHits");
 pub const GI_FAR_MISS_QUEUE: BufferKey<IndirectQueueLayout> = BufferKey::new("GiFarMissQueue");
 pub const GI_RESUME_QUEUE: BufferKey<IndirectQueueLayout> = BufferKey::new("GiResumeQueue");

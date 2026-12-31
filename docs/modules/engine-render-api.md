@@ -23,6 +23,8 @@
 5. **CPU 分页策略与虚拟纹理契约（`src/paging.rs`、`src/vt.rs`、`src/rvt/`）**　提供 `PageBudgets`、`PageLru`、`QualityScale`、`TableRanges`、`FEEDBACK_*`，SVT 64 B 描述符与 8 步时间淡入页表编码，以及 Runtime Virtual Texture CPU 状态机（`RvtWorld`、`RuntimeVirtualTexture` 与 `GpuRvtStamp` / `GpuRvtVolume` / `GpuRvtVolumeTable`）。
 6. **后端无关重建接口（`src/reconstruction.rs`）**　定义 `ReconstructionProvider`、`Reconstruction`、`ReconstructionFrame`、`RayGuides` 与 Halton `jitter`，供外部超分/光追重建插件（如 `render-ngx`）经 `NativeDeviceHandle` 接入。`ReconstructionRequest::validate_input_size` 同时供后端创建特性前和公共初始化时使用。每个输入维度至少 16 像素且不超过对应输出维度，原生质量要求尺寸一致。
 
+`buf::GI_SCRATCH` 在同帧依次承载自适应候选、可选的硬件射线排序数据和滤波图集。三阶段声明同一缓冲的读写，尺寸和切换顺序由 [render-lighting](render-lighting.md) 维护。
+
 ### 帧快照、页反馈与 RVT 契约
 
 - **批次与列式索引**　`RenderScene::batch_refs` 保持提交顺序，`instance_batches` 与 `instances` 共用同一范围解析逻辑（共享页覆盖整页，瞬态批次仅访问声明行区间，`static_frame` 单独计数）。`FrameColumn<T>` 通过 `FAST_GEO_GEN_BIT` 区分 ECS 与 FastGeo 视觉页目录（物理句柄不得写入渲染列）（每页 256 行），查询核对完整代次，交换删除只更新被移动元素行号，清空时保留分页空间。

@@ -150,6 +150,8 @@ RVT 由两张 `RGBA8_UNORM` 表面图（sRGB 底色 + 遮罩；八面体法线 X
 | BRDF 分箱 | 仅方向卷的全速任务按任务号访问。只要有全速任务，整批任务数就不超过 400，每项 9 个 SH 系数加 1 个权重，共 40 B |
 | 原始网格 | 保留全分辨率。滤波会读取粗采样复制出的全部纹素 |
 
+屏幕探针 `Probe` 仍为 48 B。`flagsAndSpeed` 的位 0–2 为植被、年轻和远场覆盖标记，位 3–6 仅在已覆盖时表示裁剪层，高 16 位保留速度。末尾 `float2 phaseOrGuide` 在积分前后有两种用途，见[光照模块](modules/render-lighting.md)。`GiScratch` 使用同一 RDG 资源标识。波前排序需要 `GI_BIN_COUNT × 4` 字节直方图和每射线 4 B 索引，与图集取较大者，包含图集容不下直方图的小视口。
+
 ## 4. Rust 与 Slang 的共享布局
 
 `engine-gpu-abi` 维护所有共享布局常量。构建期 `compile_crate_shaders` 依据 `engine-shader-build/src/structs.rs` 的三张结构表，为 `engine`、`vfx`、`hud` 分别生成 `*_structs.slang` 与 `*_struct_checks.rs`，在 `engine-render-core/src/snapshot.rs`、`render-effects/src/niagara/state.rs` 与 `render-post/src/hud.rs` 中按 Vulkan Scalar Layout 静态断言共 31 个结构体。下表列出 25 个核心结构体：

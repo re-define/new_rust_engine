@@ -247,6 +247,12 @@ pub(super) fn assert_cache_layer_frame(
         .any(|n| !n.skipped && n.writes.iter().any(|s| s.starts_with("DiffuseExitance ")));
     assert_eq!(produced, surface || far || gather || field);
     let gi_wavefront = opts.rays != SecondaryRays::Screen && !opts.rays.screen_first(true);
+    assert_eq!(ran("GiBinScatter"), gather && gi_wavefront, "{opts:?}");
+    assert_eq!(
+        ran("Gi12TraceResume"),
+        gather && gi_wavefront && far,
+        "{opts:?}"
+    );
     for node in nodes.iter().filter(|p| !p.skipped) {
         // Split ray passes only find hits; screen lighting (`DiffuseExitance`) is sampled during
         // pure-compute decode, while non-split paths sample it directly.

@@ -340,6 +340,7 @@ pub mod irradiance_field {
         FIELD_GATHER_STRIDE: u32 = 2;
         PROBE_SPACING: u32 = 16;
         PROBE_TRACE_SIDE: u32 = 8;
+        GI_BIN_COUNT: u32 = 4 * 4 * 64;
         DISPATCH_ROW_GROUPS: u32 = 65535;
     }
 }
@@ -373,7 +374,7 @@ pub mod draw_flags {
     };
     pub use super::irradiance_field::{
         DISPATCH_ROW_GROUPS, FIELD_GATHER_STRIDE, FIELD_IRR_RES, FIELD_LEVELS, FIELD_MARK_STRIDE,
-        FIELD_RES, FIELD_SIDE, FIELD_UNUSED_FRAMES, PROBE_SPACING, PROBE_TRACE_SIDE,
+        FIELD_RES, FIELD_SIDE, FIELD_UNUSED_FRAMES, GI_BIN_COUNT, PROBE_SPACING, PROBE_TRACE_SIDE,
     };
     pub use super::radiance_cache::{
         RC_BASE_RES, RC_BUDGET, RC_CONTROL_WORDS, RC_COST_BUDGET, RC_LEVELS, RC_MAX_UPDATES,
