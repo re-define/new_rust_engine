@@ -82,11 +82,11 @@
 
 ## 3. RHI、RDG、渲染特性与运行时契约
 
-### 3.1 窄编码器、后端无关设备抽象与帧提交包（`engine-rhi`）
+### 3.1 设备录制与提交
 - `PushConstants::from_pod` 在编译期限制载荷至 128 B 栈内联零堆分配。批内每个声明的 Split 事件槽须设置一次并至少等待一次，提交前校验配对。
 - `engine-rhi` 定义 `RhiDevice`、`RhiBuffer`、`RhiImage` 与无头审计桩 `MockResourceAudit`；生产端由 `engine_rhi_vulkan::VulkanRhiDevice` 实现并托管于 `RenderDeviceShared::rhi`，供 `GpuSceneCache` 统一路由资源创建、Bindless 注册与即时提交。`engine-render-core` 的 `resources.rs`、`signals.rs`、`blackboard.rs`、`reconstruction.rs` 不导入 Vulkan 后端。
 - 绑定申请使用 [`RhiImageBinding`](../crates/engine-rhi/src/device.rs) 和 `register_images`。整批视图共享一次容量判断，失败不占用任何新槽。注册方只在成功后发布编号，撤销或热切换时按最后使用值退役。已预留和已完成的区别见 [RHI 后端](modules/engine-rhi-vulkan.md)。
-- 上层渲染模块经 `RenderEncoder`（光栅次级录制）与 `ImmediateEncoder`（计算/传输录制）发令；`DeviceCapabilities::r11g11b10_storage` 向上层声明 `B10G11R11_UFLOAT` 存储图像支持。
+- 光栅次级录制用 `RenderEncoder`，计算和传输用 `ImmediateEncoder`。使用压缩浮点存储图像前检查 `DeviceCapabilities::r11g11b10_storage`。
 - [全局描述符约定](modules/engine-gpu-abi.md)供着色器构建器和 Vulkan 后端共同读取。构建检查编译产物实际使用的绑定和推送跨度，调用方用 `assert_push_abi!` 对照 Rust 结构及各变体的 `<SYM>_PUSH_BYTES`。命令抽象层维持独立，后端编译时核对双方推送容量。
 - `RhiFramePacket::prepare_submission()` 入队前校验因果不变量（前向批次等待、传递规约去重、外部内核回退合法性、32 槽 Split-Event 配对、帧尾 `AsyncCompute/Transfer` 汇合至最末 `Graphics` 批次）。`parallel_record_compute_batches` 折叠连续 Compute/Transfer 为 `ParallelSecondary` 前，逐 Pass 调用 `ResourceAuditFrame::audit_pass(queue, pass)`。
 - **多视口同帧提交槽位**：`RenderFrame::frame_slot` 与 `RhiExecutor` 按单调提交计数 `submission_seq % MAX_FRAMES_IN_FLIGHT`（`total_submitted % MAX_FRAMES_IN_FLIGHT`）轮转并等待对应时间线，禁止用 `frame_id % MAX_FRAMES_IN_FLIGHT` 推导槽位。
@@ -97,27 +97,14 @@
 - 帧间资源由对应视口持有，帧内绑定经 `BlackboardSlot` 声明生产者与消费者。`MaterialPassRegistry` 允许在 GPU 间接调度表的已有槽位中替换执行器，扩容须同步更新 ABI 与分桶着色器。
 - `RvtBake` 须早于软件三角形与硬件植被光栅；`VsmClearMask` 发布 `VsmContext` 后依次标记、分配和遍历；几何、光影、后处理与降噪阶段须显式声明通过 BDA 读取的缓冲区。
 
-所有 `render-*` 特性包通过实现 `RenderSystem` 并声明 `prod::*` 产品令牌接入 `RenderSystemGraph`：
+以 [RenderSystem](../crates/engine-render-core/src/context.rs) 为准，按[实际装配顺序](../crates/engine-runtime/src/render_systems.rs)注册阶段。逻辑依赖与物理读写都必须完整。
 
-```rust
-pub trait RenderSystem: Send + Sync {
-    fn name(&self) -> &'static str { std::any::type_name::<Self>() }
-    fn request_resources(&self, _requests: &mut RenderRequests) {}
-    fn is_enabled(&self, _ctx: &RenderContext) -> bool { true }
-    fn record(
-        &self,
-        ctx: &RenderContext,
-        rdg: &mut GpuSystemGraph,
-        blackboard: &mut RenderBlackboard,
-    ) -> anyhow::Result<()>;
-}
-```
+1. [提取器](../crates/engine-sim/src/extractor.rs)把场景数据写入 `SnapshotExtensions`。动态灯包合入场景光源时要经过预算和选择，生产端不直接写 GPU 缓冲。
+2. 在 `request_resources` 提交类型化需求。[DemandSet](../crates/engine-render-api/src/products/demands.rs)按类型去重。能力协商与光追场景准备完成后才检查 `is_enabled`。记录阶段不能临时假设一个未申请的资源存在。
+3. 装配阶段用 `prod::*` 声明逻辑产物和依赖。`record` 中的跨阶段图像通过 `BlackboardSlot` 审计写权限，再由 RDG 记录具体资源、范围和队列。禁用阶段时验证替代生产者或空值消费路径。
+4. 设备共享的管线放在 `shared.features`，曝光等历史归视口。持久状态替换和提交槽重用都受完成时间线约束，禁止把上一帧黑板句柄当作本帧历史。
 
-- **强类型黑板槽位与写审计（`BlackboardSlot`）**：特性私有中间图与全部 9 项跨特性信号（`CameraLightGrid`、`DiffuseExitance`、`SkySpecular`、`FilteredShadow`、`DiffuseSignal`、`SpecularSignal`、`LightingCacheFrame`、`DirectionalCache`、`ScreenProbeSeeds`）均经 `engine_render_api::products::BlackboardSlot`（含 `ALLOWED_WRITERS` 白名单）按 `TypeId` 读写，`RenderSystemGraph` 在每个系统前后执行 `begin_system_writes` / `verify_system_writes` 捕获未声明写操作；插件通过 `declare_transient_image` 注册的瞬态图经 `RenderBlackboard::{transient_image, require_transient_image}` 解析。
-- **快照提取协议（`WorldExtractor` + `SnapshotExtensions` + `DynamicLightPacket`）**：`engine-sim` 定义 `WorldExtractor` 及默认注册集（`EnvironmentConfigExtractor`、`VfxExtractor`、`RvtExtractor`）与 `ExtractionCache`，每帧按序向 `RenderSnapshot.extensions: SnapshotExtensions` 写入只读帧包（`VfxFramePacket`、`DynamicLightPacket`、`RvtFramePacket`），隔离 `engine-render-core` 与 `engine-world`/`engine-vfx`。
-- **零耦合需求协商（`DemandSet`）**：消费者在 `request_resources` 中调用 `requests.request::<DemandToken>()`（栈内联 16 槽 `[TypeId; 16]` + 溢出 `Vec<TypeId>`），生产者与 `RayScene` 经只读 `ctx.has_demand::<DemandToken>()` 按需激活。
-- **管线与持久状态分层**：`GpuSceneCache` 字段按生命周期划分为 `shared` / `world` / `slots` / `viewport` 四层。特性包经 `shared.features.get_or_init(...)` 懒加载设备共享管线与缓冲，视口隔离状态（如 `ExposureState`）存于 `viewport.features`；按名共享持久 Compute Buffer 须经强类型 `BufferKey<T>`（断言 `TypeId` 一致，支持尺寸/用途重分配与 32 帧 LRU GC）。
-- **MegaGeometry 与双级光追回退（`RayScene`）**：
+#### 光追场景与回退
   - `PersistentRayPool` 与 `fetchRayTriangle` 三模协议将静态 `.ndag` 网格（含小网格、体素树与远景 HLOD 代理，`DAG_BLAS_TAG_BIT`）和蒙皮角色/22 m 内风动植被（`DEFORM_BLAS_TAG_BIT`，每角色 1 个 TLAS 实例）统一绑定至驻留 `.ndag` 物理页，并在命中端回写 `markGeomPageUsed` 驱动流式反馈。
   - `PersistentRayPool` 对静态页与动态区分别维护独立槽位预算（容量见[数据结构与 ABI](data-structures-and-abi.md)）。静态同步先按有 BLAS 的活动页预检容量，确认后才退役和复用槽位；溢出时保留上一批常驻映射，可用合法输入重试。
   - 顶层默认启用原地 PTLAS（依赖 `engine-rhi-vulkan/src/rhi_thread/submit.rs` 帧首 `graphics_timeline` 等待确保无数据竞争），并由初始化时的 `RenderOptions::ray_backend`（`--ray-backend auto|khr-tlas|khr`）选择回退路径；运行时变更后端会在上传前返回错误，`ray_wind` 与风场开关支持帧边界热切并恢复被覆盖槽位的原 BLAS。
@@ -125,8 +112,9 @@ pub trait RenderSystem: Send + Sync {
   - 加速结构构建提交至 `GpuCommand::acceleration` 时，在 [RDG](modules/engine-rdg.md) 分别声明 `AccelerationInput`、`AccelerationIndirectInput`、`AccelerationOutput` 与 `AccelerationScratch`；开启资源审计时，共享索引每活跃网格审计一次，模板临时缓冲仅在本帧构建/更新时审计，姿态私有资源按本帧实际使用审计。
   - `GpuCamera.camera_flags` 分开传递反射屏幕预查（`--rays auto` 开启、`--rays hardware` 关闭）与 GI/透射硬件求交，详见[渲染 API 手册](modules/engine-render-api.md)。
 
-### 3.3 纯 CPU `SimRuntime`、全生命周期 `EnginePlugin` 与无头裁剪
-- `engine-sim` 承载纯 CPU 仿真与提取运行时 `SimRuntime`（`SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`step_frame`、`step_cpu`、`load_scene`、`ExtractionCache` 与 [世界系统图](../crates/engine-sim/src/graph.rs)分发的 `BuiltinStep`），以及宿主无关的 `SceneHost`（由 `CpuSceneContext`、`SimRuntime`、`EngineRuntime` 共同实现）与 `SceneBuilder<'a>`；场景包仅依赖 `engine-sim` + `engine-render-api`，CPU 构建与 GPU 加载复用同一装配闭包。
+### 3.3 仿真、插件与无界面宿主
+
+- [SimRuntime](modules/engine-sim.md)只组合 CPU 领域和提取器。独立游戏、Studio、烘焙及无设备测试共用场景构建入口。
 - 世界系统图还包含组件调度阶段和场景作业。用 `--system-graphs <dir>` 读取当前项目的 `world.json`，不要用内建步骤的枚举数推断总节点数。
 - `EngineRuntime` 组合 `SimRuntime`、`RenderThread`、`Reconstruction` 与 `StudioState`；`EnginePlugin` 覆盖全生命周期：`build_render(&mut RenderSystemGraph)` 经 `EngineConfig::with_plugin` 在 `RenderThread` 校验与瞬态装箱前注入自定义 `RenderSystem` 与 `declare_transient_image`，`build(&mut PluginApp)` 在游戏线程注册 ECS、`WorldExtractor` 与 `UiCommand`。
 - `engine-procgen` 定义共享 `TerrainSurface` trait（`engine-sim` 重导出为 `HiGenSurface`），`HiGenCellKey::fast_geo_page_tag()` 采用无碰撞位打包编码；`engine-baker` 的 `OfflineBaker` 跨场景共享 `.ndag` 与 `.vtex` 去重集；`FrameTimelineHistory` 直接内嵌 `pub rdg: RdgTelemetrySummary`。
@@ -153,23 +141,20 @@ pub trait RenderSystem: Send + Sync {
 
 ---
 
-## 4. 全引擎开放式扩展注册表清单
+## 4. 扩展注册与冲突处理
 
-引擎核心扩展点统一采用开放 ID 与运行时注册表：
+稳定 ID、调度依赖与运行时可用性有不同的来源。注册新类型时按下表确认生效范围。
 
-| 扩展维度 | 开放标识 / Trait | 宿主注册表 | 内置/自定义分界规则 |
-| :--- | :--- | :--- | :--- |
-| **资产类别** | `trait Asset` | `AssetRegistry` | 任意 `'static + Send + Sync` 类型按 `TypeId` 动态建仓与独立变更游标 |
-| **材质着色模型** | `ShadingModel(pub u16)` | `MaterialSchemaRegistry` | 内置 `0..=5`，插件自定义模型从 `FIRST_CUSTOM = 16` 起动态分配 |
-| **延迟材质分箱** | `MaterialBinId(pub usize)` | `MaterialPassRegistry` | 内置 `0..=6` 共 7 个分箱，支持注入自定义 Compute 解析管线 |
-| **角色运动模式** | `ModeId(pub u32)` / `MovementMode` | `MoverComponent::custom_modes` | 内置 `0..=4`，自定义模式 `>= 1024`（支持编译期 FNV-1a `ModeId::from_name`） |
-| **动画状态与算子** | `AnimState(pub u32)` / `AnimOp` / `PoseTrait` | `ProgramRegistry` | 内置状态 `0..=10`，自定义 `>= 1024`；支持自定义 JSON 求值图节点与 StateTree 任务 |
-| **可视化调试视图** | `DebugViewId(pub u32)` / `DebugViewDesc` | `debug_view_registry()` (`engine-telemetry`) | 内置 `0..=7`，任意 `render-*` 插件动态注册 `>= 8` 自定义视图并自动暴露到 UI/CLI |
-| **编辑器控制命令** | `UiCommand::new(cmd)` | `UiCommandRegistry` (`EnginePlugin`) | 宿主与插件注册类型化处理器，控制台按命令解析成具体类型 |
-| **工作台面板** | `PanelId(&'static str)` / `StudioPanel` | `StudioView::register_panel` | 6 个内置面板与已注册扩展均可通过 `ui <name>` 打开 |
-| **渲染黑板中间图槽** | `trait BlackboardSlot` | `RenderBlackboard` (`engine-render-api`) | 任意 `render-*` 插件声明强类型槽位并绑定 `prod::*` 写审计 |
-| **世界渲染快照扩展** | `trait WorldExtractor` | `SnapshotExtensions` (`engine-sim` / `engine-render-api`) | 任意子系统/场景插件按 `TypeId` 向不可变渲染快照注入只读帧包 |
-| **超分与光线重构** | `trait ReconstructionProvider` + `ExtensionRequest` | `EngineConfig::reconstruction_factory` | 切换原生 GCS TAA 与外部 `render-ngx` DLAA/DLSS-SR/DLSS-RR |
+| 扩展对象 | 入口 | 修改时必须守住的约束 |
+| --- | --- | --- |
+| 资产与着色模型 | [资产注册表](modules/engine-assets.md)、`MaterialSchemaRegistry` | 资产按类型分仓，模型用 `ShadingModel::FIRST_CUSTOM` 区分自定义 ID。模型 ID 不会自动分配可执行的 GPU 槽 |
+| 延迟材质 | [MaterialPassRegistry](../crates/render-material/src/registry.rs) | 可替换已分配槽的执行器。越过 `MATERIAL_BIN_COUNT` 在录图前拒绝 |
+| 角色运动 | [ModeId](../crates/engine-mover/src/modes.rs)、`MovementMode` | 模式编号要避开内置区，自定义逻辑挂在对应角色上 |
+| 动画 | [AnimState::from_name](../crates/engine-uaf/src/graph/state.rs) 与 [TraitRegistry](../crates/engine-uaf/src/program/registry.rs) | 状态按名登记。姿态、通用节点、[算子](../crates/engine-uaf/src/program/operation.rs)和状态树任务分别注册。空名或重复键拒绝，链接失败保留当前图 |
+| 调试视图 | [DebugViewRegistry](modules/engine-telemetry.md) | 别名碰撞保留先前解析。新增显示模式还要接入实际着色路径 |
+| 命令与面板 | [EnginePlugin](modules/engine-runtime.md)、[StudioView](../crates/engine-ui/src/studio.rs) | 命令按类型处理，扩展面板同 ID 替换，控制台 `ui <name>` 解析入口也须可达 |
+| 渲染与提取 | [RenderSystemGraph](modules/engine-render-core.md)、[WorldExtractor](modules/engine-sim.md) | 公开类型决定帧数据槽，声明读写和空值行为，见本页 3.2 |
+| 图像重构 | [ReconstructionProvider](modules/render-ngx.md)、`EngineConfig::reconstruction_factory` | 区分启动失败、帧内失败和尺寸变化，保留原生回退，按完成帧退役旧资源 |
 
 ---
 
@@ -181,19 +166,11 @@ pub trait RenderSystem: Send + Sync {
 
 ### 5.1 生产依赖方向
 
-[分层表](../crates/engine-runtime/tests/module_boundaries/layers.rs)与文档检查共用。低层包不得依赖高层包；`scene-*`、`game-*`、`player-*` 与 `render-*` 自动套用对应规则，其他新成员须在表中明确层级。以下策略由[依赖规则](../crates/engine-runtime/tests/module_boundaries/policy.rs)执行：
+[六层目录](README.md#六层模块目录)只回答模块归属。以[层级和允许边](../crates/engine-runtime/tests/module_boundaries/layers.rs)及[实际依赖检查](../crates/engine-runtime/tests/module_boundaries.rs)判断能否新增依赖。策略独立于现有依赖，不能用当前图反推合法边。
 
-| 范围 | 检查内容 |
-| --- | --- |
-| 场景与模拟 | 场景直接使用的工作区包限于 `engine-sim` 和 `engine-render-api`，作者经 `engine_sim::authoring` 访问底层类型。场景与模拟可经渲染 API 使用抽象 RDG，传递依赖排除运行时、渲染内核、渲染特性、Vulkan 后端和 UI。 |
-| 游戏项目 | `game-*` 允许使用纯 CPU 领域包与场景包。传递依赖排除渲染执行器、窗口宿主和 UI。不能直接引入原生窗口库或别的游戏。`player-*` 的工作区生产依赖限 `engine-player` 和游戏库。两类独立宿主均排除 Studio、GPUI、评测库与录屏依赖。 |
-| 世界与动画 | `engine-world` 的依赖路径不得通向物理、移动、UAF 或渲染执行器。`engine-uaf` 不直接依赖 `engine-mover`、`engine-physics`（两者可作为开发依赖用于集成测试）。 |
-| 抽象契约 | `engine-rhi` 不依赖其他工作区包、Vulkan 或窗口平台库。`engine-rdg` 的工作区直接依赖仅限 `engine-core`、`engine-rhi`。三者（含 `engine-render-api`）的传递依赖均排除世界、渲染执行器、Vulkan 后端与 UI。 |
-| 渲染内核与特性 | `engine-render-core` 与 `render-*` 的传递依赖排除 `engine-world` 及其他渲染特性，内核另排除 `engine-vfx`，由 `engine-runtime` 统一组装。仅 `render-ngx` 可为原生桥接声明可选 Vulkan 直接依赖，其余特性经内核与 RHI 使用后端。 |
-| 基础包与工作台 | `engine-gpu-abi` 无生产依赖；`engine-input` 和 `engine-audio` 无工作区依赖；`engine-hud` 仅可直接引用 `engine-gpu-abi`；`engine-ui` 仅经 `engine-telemetry` 接入工作区，遥测仅可直接依赖 `engine-core`、`engine-jobs`。GPUI 系列包（含 `gpui_platform`）仅允许工作台与 Studio 直接引入。 |
-| 工具 | `engine-baker` 依赖路径排除 GPU 执行器、UI、MP4 和 OpenH264；`engine-harness` 经运行时与渲染接口采集，排除 UI 并禁止直连 UAF、资产、渲染内核、渲染特性与 Vulkan 后端；`engine-shader-build` 用作构建依赖。 |
-
-构建依赖与开发依赖不参与上述生产路径遍历。`engine-render-core` 和 `engine-rhi-vulkan` 的设备测试用开发依赖复用 `engine-shader-build`。生产渲染器只加载嵌入的字节码。`engine-gpu-tests` 仅允许开发依赖并沿后续生产路径排除 UI，其他包在任何依赖类型中均不得引用测试包。
+- 场景从 `engine-sim` 和 `engine-render-api` 接入。游戏库可以使用纯 CPU 包和场景，应用入口再组合窗口、渲染和设备。
+- 世界不依赖物理、移动、动画或渲染执行。抽象 RHI 与 RDG 留在硬件后端之外，渲染内核和特性包不能反向依赖宿主或彼此的实现。
+- 工具只带任务所需的依赖。生产路径与开发、构建路径分开检查，新增特性还要验证间接启用的依赖。
 
 ### 5.2 特性与源码检查
 

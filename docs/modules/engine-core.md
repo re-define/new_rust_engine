@@ -44,48 +44,15 @@
 3. **`GraphProduct` 编译期产品命名契约**
    - 通过 `pub trait GraphProduct { const NAME: &'static str; const ASYNC_COMPUTE: bool = false; }` 与 `const fn product<P>()` 统一声明跨系统资源键，避免手写字符串拼写不一致。
 
-### 计算方法与适用条件
+### 确定性、距离与固定步
 
-#### 64 位 FNV-1a、SplitMix64 与水平迟滞激活带（`ActivationBand`）
+- [基础算法](../../crates/engine-core/src/lib.rs)的 FNV-1a 和 SplitMix64 参与稳定键或种子。调整常量、字节序或输入顺序时核查所有派生数据。它们不提供安全校验。
+- 多观察点激活对水平距离做带半径的比较。未激活对象使用进入半径，已激活对象使用退出半径，任一观察点命中即保留。大型物体要加自身半径。
+- [时钟](../../crates/engine-core/src/time.rs)固定步 60 Hz，交互帧最多推进 0.05 秒，超出部分进入 `dropped_s`。离线模式不截断。暂停时保留相机的 `view_dt`。浮点边界吸附防止高刷新率漏步，单步后恢复的零步帧须保持显示插值到终点，避免倒退。
 
-- **FNV-1a 64**　基值 $\text{OFFSET} = \text{0xcbf29ce484222325}$，质数 $\text{PRIME} = \text{0x00000100000001b3}$。`AssetId::from_path` 取 `fnv1a_64(bytes).max(1)` 保证非零有效。
-- **SplitMix64**
+### 依赖与波次
 
-$$
-z_1 = z_0 + \text{0x9E3779B97F4A7C15},\quad z_2 = (z_1 \oplus (z_1 \gg 30))\cdot\text{0xBF58476D1CE4E5B9},\quad z_3 = (z_2 \oplus (z_2 \gg 27))\cdot\text{0x94D049BB133111EB},\quad \text{out} = z_3 \oplus (z_3 \gg 31)
-$$
-
-- **多观察点水平迟滞激活带（`contains_xz_with_radius`）**　要求 $0 \le r_{\text{enter}} \le r_{\text{exit}} < \infty$，对主观察点与附加观察点集合 $O$ 计算最近水平平方距离 $d_{\min}^2 = \min_{\mathbf{o}\in O}\bigl((p_x - o_x)^2 + (p_z - o_z)^2\bigr)$，对水平覆盖半径为 $R_{\text{ext}} \ge 0$ 的实体（点实体 $R_{\text{ext}} = 0$，大型静态碰撞体传入自身 XZ 包围半径），状态更新为：
-
-$$
-\text{active}' = \begin{cases}
-d_{\min}^2 \le (r_{\text{exit}} + R_{\text{ext}})^2, & \text{was\_active} = \text{true} \\
-d_{\min}^2 \le (r_{\text{enter}} + R_{\text{ext}})^2, & \text{was\_active} = \text{false}
-\end{cases}
-$$
-
-实现先判断主观察点，未命中时再依次检查附加观察点并在首个命中处短路返回。
-
-#### `EngineClock` 固定步长累加与单步恢复防倒退规则
-
-常量 `FIXED_HZ = 60`（$\Delta t_{\text{fixed}} = \frac{1}{60}\text{ s}$），交互模式单帧最大推进限幅 `REALTIME_LIMIT = 0.05 s`（超出部分记入 `dropped_s`；暂停态 `game_s = 0` 但保留 `view_dt` 供自由镜头移动；`Offline` 录屏模式不截断）：
-
-$$
-\text{ticks} = \text{fraction} + 60 \cdot \text{game\_s}, \qquad
-\text{count} = \lfloor \text{ticks} + 10^{-12} \rfloor, \qquad
-\text{fraction}' = \max(0,\; \text{ticks} - \text{count})
-$$
-
-其中 $+10^{-12}$ 边界吸附避免 144 Hz 等刷新率下浮点尾数累积不足 1 步导致的周期性漏步。展示插值系数 $\alpha$ 遵循防回退锁定：当处于 `SingleStep`，或从 `self.current.steps.alpha == 1.0` 恢复播放且首帧 `count == 0` 时，强制 $\alpha = 1.0$ 防止姿态倒退回上一固定步起点；其余情况 $\alpha = \text{fraction}'$。
-
-#### `SystemGraph<T>` 最小堆 Kahn 拓扑编译、两阶段 Hazard 定向与前缀保护
-
-1. **保声明序拓扑排序（`Dependencies::order`）**　使用最小堆 `BinaryHeap<Reverse<usize>>` 维护所有入度为 0 的节点，每次弹出注册序号最小的节点，在无依赖约束处保留注册顺序，复杂度 $O((V + E)\log V)$。存在环（`order.len() < V`）时，从任一残余入度非零节点沿未消解前驱逆向追踪至首次重访顶点，截断前置支路输出极小纯环路径。
-2. **两阶段读写 Hazard 推导（`AccessHistory::access`）**　先由显式 `before` / `after` / `constrain` 算出拓扑序 `order`，再按 `order` 扫描各系统的 `reads` 与 `writes`：
-   - 存在前序 `writer != sys` 时补 `writer -> sys`（RAW / WAW）；
-   - 当前为 `write` 时排空 `readers`，对所有 `reader != sys` 补 `reader -> sys`（WAR），并令 `writer = Some(sys)`；
-   - 当前为 `read` 且 `writer != Some(sys)` 时加入 `readers`（支持多 Reader 同波次并发，且同一系统读写同一产品不产生自环）。
-3. **最早并行波次分层与前缀锁定**　沿 `order` 正向动态规划 $\text{level}[v] = \max_{(u,v)\in E}(\text{level}[u] + 1)$；调用 `preserve_dependencies()` 固化已有 `SystemPlan` 边集，防止后续追加带 `.before(...)` 的扩展系统在重编译时翻转既有读写因果。
+[系统图](../../crates/engine-core/src/system_graph.rs)用声明序打破就绪节点之间的平局。读等前一个写，写等前一写和未完成的读，同系统内部不加自环。`preserve_dependencies()` 固化已装配阶段的边，追加插件后仍要重新检查冲突和环。
 
 #### `Trace` 弱引用车道采样与双轨导出
 
@@ -95,19 +62,7 @@ $$
 
 新增时间模式时同时列出真实秒、游戏秒和固定步的推进条件，核对暂停、单步、离线录制与切镜。调整块头时先核对对齐，再更新空间列偏移和提取缓存失效条件。
 
-### 源码布局
-
-| 源码文件 | 核心公开类型与函数 | 职责说明 |
-| :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-core/src/lib.rs) | `splitmix64`、`smoothstep`、`smoothstep_range`、`ActivationBand` | 顶层导出、SplitMix64 混洗、Hermite 平滑插值与多观察点水平迟滞激活带 |
-| [`src/arena.rs`](../../crates/engine-core/src/arena.rs) | `CHUNK_BLOCK_BYTES (65536)`、`CHUNK_BLOCK_HEADER_BYTES (64)`、`CHUNK_BLOCK_PAYLOAD_BYTES (65472)`、`CHUNK_BLOCK_ALIGN (64)`、`BlockId`、`BlockHeader`、`WorldMemoryArena` | 64 B 缓存行对齐块头、位图双重释放保护与连续预分配 64 KiB 块池 |
-| [`src/handles.rs`](../../crates/engine-core/src/handles.rs) | `EntityId`、`AssetId`、`AssetHandle<T>`、`Transform`、`fnv1a_64`、`fnv1a_64_extend` | 代次句柄、64 位 FNV-1a 哈希、协变强类型资产句柄与 40 B `Transform` |
-| [`src/tags.rs`](../../crates/engine-core/src/tags.rs) | `EntityTags`、`TagRegistry`、`tag_registry()` | 128 位实体位掩码与线程安全自定义位分配器 |
-| [`src/gameplay_tags.rs`](../../crates/engine-core/src/gameplay_tags.rs) | `GameplayTag`、`GameplayTagRegistry`、`GameplayTagContainer` | 点分层级语义标签驻留表与二分有序标签容器 |
-| [`src/motion.rs`](../../crates/engine-core/src/motion.rs) + [`src/motion/program.rs`](../../crates/engine-core/src/motion/program.rs) | `RootMotionDelta`、`TrajectoryPoint`、`TrajectoryAnalysis`、`TrajectoryPrediction`（过去/未来各 3 采样点与启停/急转/贴墙分析）、`TraversalProbe`、`TraversalPath`、`TraversalMotion`、`Playback`、`MotionStep`、`MotionProposal`、`MotionProgram` | 角色固定步长根运动、轨迹预测与四阶段翻越抽象协议（解耦 `engine-mover` 与 `engine-uaf`） |
-| [`src/system_graph.rs`](../../crates/engine-core/src/system_graph.rs) + [`src/system_graph/tests.rs`](../../crates/engine-core/src/system_graph/tests.rs) | `Dependencies`、`AccessHistory`、`GraphProduct`、`product<P>()`、`GraphSystem`、`system<S>()`、`SystemSpec`、`SystemPlan`、`SystemGraph<T>`、`GraphSnapshot` | 最小堆 Kahn 拓扑排序、两阶段读写 Hazard 推导、环最小路径诊断与前缀锁定 |
-| [`src/time.rs`](../../crates/engine-core/src/time.rs) | `FIXED_HZ (60)`、`FIXED_DT`、`TimeMode`、`FrameInput`、`StepPlan`、`QueryStamp`、`PhysicsStamp`、`FrameTime`、`EngineClock` | 交互/暂停/单步/离线四态帧时钟与固定步长累加器 |
-| [`src/trace.rs`](../../crates/engine-core/src/trace.rs) + [`src/trace/export.rs`](../../crates/engine-core/src/trace/export.rs) | `Trace`、`TraceFrame`、`Span`、`TraceSummary` | 弱引用 TLS 车道缓存采样与双进程轨（CPU `pid=1` / GPU `pid=2`）Chrome Trace JSON 流式导出 |
+句柄回收查[代次](../../crates/engine-core/src/handles.rs)。新空间标签和玩法标签分别走[固定标记](../../crates/engine-core/src/tags.rs)与[分层注册表](../../crates/engine-core/src/gameplay_tags.rs)。改变块大小、局部坐标或对齐时，同时复核[内存池](../../crates/engine-core/src/arena.rs)与[存储布局](../data-structures-and-abi.md)。
 
 ## 验证与排障
 

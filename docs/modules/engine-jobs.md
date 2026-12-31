@@ -44,39 +44,11 @@
 
 [目标池](../../crates/engine-jobs/src/pool/mod.rs)先销毁时，若外池前置仍可能唤醒后继，销毁方立即返回，避免阻塞前置任务的完成。最后一份使用权释放时通知全部工作线程排空并退出，不在工作线程上等待自己或其他线程。使用权只弱引用调度器，保留 `JobDep` 不会延长线程寿命。普通同池任务仍走原来的关停等待。跨池依赖必须能最终完成，循环等待不会被自动解除。
 
-#### SMT 物理核优先散列绑定（`CoreAffinityPolicy::SpreadPhysical`）
+#### 工作线程与公平性
 
-设系统逻辑核心数为 $n$。当 $n \ge 4 \land n \bmod 2 = 0$ 时，记物理核数 $P = n / 2$，对带物理核偏移 `phys_off` 的第 $\text{idx}$ 个 Worker 令 $s = \text{phys\_off} + \text{idx}$：
-
-$$
-\text{pass} = \left\lfloor \frac{s}{P} \right\rfloor \bmod 2, \qquad
-\text{phys} = s \bmod P, \qquad
-\text{core} = \text{cores}\bigl[(2 \cdot \text{phys} + \text{pass}) \bmod n\bigr]
-$$
-
-当 `phys_off = 0` 时，首轮优先选择偶数槽，随后选择奇数槽（假定相邻逻辑核属于同一物理核，具体映射取决于操作系统）。`engine_sim::create_default_pools` 在可用并行度达到 `2 * (worker_threads + 2)` 时使用 `SpreadPhysical(2)`，否则不设置亲和性。`EngineRuntime` 创建单个共享 `WorkerPool` 供仿真与渲染线程使用，并另建 `IoPool` 处理阻塞读取。
-
-#### 并行循环分块与自适应自旋休眠
-
-- `parallel_for_with_priority` 在栈上分配共享 `AtomicUsize` 游标并派生 `W.min(chunk_count)` 个任务闭包，各 Worker 原子递增游标动态拉取未处理分块：
-
-$$
-C_{\text{target}} = \max(1,\; 4W), \qquad
-G = \max\!\left(1,\; G_{\min},\; \left\lceil \frac{N}{C_{\text{target}}} \right\rceil\right)
-$$
-
-- **两段式自旋休眠**　空闲 Worker 先执行 `spin_iters`（默认 32）次 `spin_loop()`，每 8 次重探任务队列。仍为空则在 `park_lock` 内执行 `sleeping.fetch_add(1, SeqCst)` 并二次校验 `!shutdown && !has_any_work()` 后挂起于 `Condvar`。入队端执行 `fence(SeqCst)` 后仅当 `sleeping.load(Relaxed) > 0` 时唤醒休眠线程。
-
-#### `IoPool` 线性老化防饥饿打分方程
-
-每次 I/O 线程取任务时，基于全局已派发序号 `dispatched` 与任务入队序号 `queued_at` 计算动态得分：
-
-$$
-\text{age} = \text{dispatched} - \text{queued\_at}, \qquad
-\text{score} = \text{priority} + 1024 \cdot \text{age}
-$$
-
-由于静态优先级 `priority` 为 `u16`（上限 $65{,}535$），任意 `priority = 0` 的低优预取请求在等待 $\lceil 65536 / 1024 \rceil = 64$ 次派发后得分即达 $65{,}536 > 65{,}535$，保证超越持续涌入的高优请求流（同分按 `Reverse(receipt.id)` 保持 FIFO）。
+- [工作池](../../crates/engine-jobs/src/pool/)按逻辑核列表分散线程。`SpreadPhysical` 假设相邻逻辑核心共享物理核，实际拓扑由系统决定。仿真与渲染共享工作池，阻塞读取另走 I/O 池。
+- 并行循环用共享原子游标分发块，最后一块可能不足指定粒度。线程在挂起前登记并再次检查工作与关停信号。改变自旋、唤醒和队列顺序时重新覆盖单工人嵌套、窃取与关停。
+- [I/O 选取](../../crates/engine-jobs/src/io.rs)按已派发次数老化。等待 64 次后，最低优先级也会超过刚入队的最高优先级。同分按票号先后，积压中已有的旧请求仍可能排在前面。
 
 #### `TripleBuffer` 单字节无锁状态机
 
@@ -87,16 +59,7 @@ $$
 
 给新流送来源建立独立通道，定义计量单位和优先级。把等待依赖表示为图边，避免工作线程同步等待同一池中的后继工作。更换队列策略时保持取消和回执互斥。
 
-### 源码布局
-
-| 源码文件 | 核心公开类型 | 职责说明 |
-| :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-jobs/src/lib.rs) | 顶层重导出 | 导出 `WorkerPool`、DAG、`IoPool`、`PageStreamer` 与 `TripleBuffer` |
-| [`src/pool/`](../../crates/engine-jobs/src/pool/) (`mod.rs` / `worker.rs` / `parallel.rs` / `tests.rs`) | `JobPriority`、`CoreAffinityPolicy`、`PoolConfig`、`TaskContext`、`PoolStats`、`WorkerPool`、`JobScope` | 线程池生命周期与物理核亲和绑定 (`mod.rs`)、Chase-Lev 窃取循环与自适应自旋休眠 (`worker.rs`)、`ScopeLatch` / `JobScope` 及 `parallel_for` / `count_chunks_mut` / `try_map_*` (`parallel.rs`) |
-| [`src/dag.rs`](../../crates/engine-jobs/src/dag.rs) + [`src/dag/scoped.rs`](../../crates/engine-jobs/src/dag/scoped.rs) + [`src/dag/tests.rs`](../../crates/engine-jobs/src/dag/tests.rs) | `JobDep`、`JobHandle<T>`、`JobNodeId`、`ScopedJobGraph` | 引用计数驱动的 `'static` 异步依赖句柄与 `'scope` 栈借用无屏障 DAG 执行器 |
-| [`src/io.rs`](../../crates/engine-jobs/src/io.rs) + [`src/io/worker.rs`](../../crates/engine-jobs/src/io/worker.rs) + [`src/io/tests.rs`](../../crates/engine-jobs/src/io/tests.rs) | `IoPool`、`IoLane`、`IoRequest`、`IoReceipt`、`IoTicket<T>`、`IoContext`、`IoStats` | 多车道预约配额、单次原子结算许可 `Permit`、线性老化优先队列与线程局部 16 槽 LRU 文件句柄缓存 |
-| [`src/streamer.rs`](../../crates/engine-jobs/src/streamer.rs) + [`src/streamer/tests.rs`](../../crates/engine-jobs/src/streamer/tests.rs) | `PageStreamerConfig`、`PageStreamerStats`、`ReadyPage<K, P>`、`PageStreamer<K, P>` | 世代隔离异步流送队列、帧安装限流与页数/字节双上限带 Pin 保护 LRU 驱逐器 |
-| [`src/triple_buffer.rs`](../../crates/engine-jobs/src/triple_buffer.rs) | `TripleBuffer`、`TripleWriter<T>`、`TripleReader<T>` | 单字节原子交换无锁 SPSC 最新快照通道 |
+跨池依赖和异常传播查[任务图](../../crates/engine-jobs/src/dag.rs)。页状态和淘汰查[流送器](../../crates/engine-jobs/src/streamer.rs)，只需最新快照时查[三缓冲](../../crates/engine-jobs/src/triple_buffer.rs)。
 
 ## 验证与排障
 

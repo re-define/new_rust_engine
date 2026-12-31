@@ -73,9 +73,9 @@ Offset 65344  [ Tail Padding        (   192 B) — 对齐补齐至 65,536 B     
 
 场景 JSON v1 新增可选 `audio` 字段，空配置保存时省略。旧资产可继续加载。使用 `deny_unknown_fields` 的旧引擎会明确拒绝带新字段的清单。烘焙时音频文件按相对路径原样复制，最后发布清单，保持 `.wcell` 与 GPU ABI 不变。字段、单位和容量见[音频手册](modules/engine-audio.md)。
 
-## 2. 三大磁盘流式二进制归档格式
+## 2. 磁盘归档与版本
 
-### 2.1 `.wcell` v4 世界分区区块格式（`engine-world/src/streaming/cell.rs`）
+### 2.1 [区块文件](../crates/engine-world/src/streaming/cell.rs)与[静态目录](../crates/engine-world/src/static_scene/archive.rs)
 
 - **Header（24 B LE）**：`magic: *b"NRECell\0"`（8 B）+ `version: 4u32`（4 B，解码兼容 v1/v2/v3）+ `coord: [i32; 3]`（12 B）。
 - **Layer Directory（4 × 12 B = 48 B，总头长 72 B）**：每项 `{ len: u64, crc32: u32 }`，依次对应 `[0 = shared, 1 = legacy_proxy, 2 = detail, 3 = fast_geo]`；v4 冷加载仅 Seek 读取并做 CRC32 校验槽 `0`、`2`、`3`。
@@ -88,13 +88,13 @@ v4 的 `FastGeoCollider` 只保存世界位置、旋转、缩放、形状、碰�
 
 `static.rpack` 仍为 v5。CPU 缓存按 `AssetId` 保存可重读的 `Chunk { offset, len, crc }`，反向页号表、网格租约、闲置队列和预算统计只存在于运行时。`StreamingConfig` 新增可选的 JSON 字段 `hlod_cache_bytes` 与 `hlod_cache_idle_frames`，默认值见[世界分区](modules/engine-world.md)。
 
-### 2.2 `.ndag` v13 虚拟几何与稀疏体素归档（`engine-assets/src/dag_paging/`）
+### 2.2 [.ndag 虚拟几何与体素](../crates/engine-assets/src/dag_paging/archive.rs)
 
 - **物理段结构**：`[NdagHeader (80 B, magic = "NDAG", version = 13)]` $\to$ `[Metadata + Root Pages 连续启动段（64 B BvhNodes | 32 B PagedGroups | PageStreamingStates | u32 Dependencies | 64 KiB RootPage_0..R-1，整体受 header_crc32 保护）]` $\to$ `[128 KiB StreamingPage_0..S-1（各自带独立 page_crc32）]`。
 - **页块编码**：`[FixupChunk 明文 ("FXUP" 16 B 头 + 32 B GroupFixup[] + 16 B PartFixup[] + 16 B ParentFixup[])]` + `[页载荷：64 B GpuMeshlet[] / 32 B GpuVoxelBrick[] 与剥离局部三角形第 4 零字节（4 B/tri -> 3 B/tri）后的 LZ4 压缩块；解码时在页缓冲尾部原地逆向展开]`。
 - **共享 64 KiB `RootPage` 与统一流送**：所有非水体网格（含小道具与 `PROXY_HLOD | DAG_ELIGIBLE` 远景 HLOD 代理）均进入统一 `.ndag` Cluster DAG；单 Root 小网格在 GPU 侧由 `SharedRootPool` 按固定偏移区段合装共享 64 KiB 物理 Root 页（无蒙皮：128 簇 / 1,664 顶 / 4,336 三角 = 64 KiB；蒙皮：96 簇 / 1,200 顶 / 4,400 三角 / 832 骨影响 = 64 KiB）；静/动光追直接零拷贝复用驻留 `.ndag` 物理页。
 
-### 2.3 `.vtex` v5 稀疏虚拟纹理归档（`engine-assets/src/bcn/archive.rs`）
+### 2.3 [.vtex 虚拟纹理](../crates/engine-assets/src/bcn/archive.rs)
 
 - **Header（76 B，`#[repr(C)]`）**：`magic: *b"VTEX"`（4 B）+ `version: 5u32`（4 B）+ `format: u32`（`0=Rgba8, 1=Bc7Srgb, 2=Bc7Unorm, 3=Bc5Unorm`）+ `width: u32` + `height: u32` + `tiles: u32` + `key: [u8; 16]`（SHA-256 前 128 位）+ `response: [u16; 16]`（各级 Mip Toksvig 法线方差或解码态 Alpha 覆盖率校准中心）+ `crc: u32`。
 - **Root Tile 置顶记录表**：紧接 `tiles.max(1) × 8 B` `{ stored: u32, crc: u32 }` 目录后，`Record[0]` 物理置顶存放最粗 Mip 的 **Root Tile**（物理分辨率 `136 × 136` = `128` 内核 + 四周 `4` 纹素环绕边框，BC5/BC7 单瓦片展开恒为 **18,496 B**），启动时一次顺序读即完成常驻回退绑定。
@@ -124,7 +124,7 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 - **帧内可见性 & VSM 瞬态队列与按需显存池（`engine-render-core`）**：
   - 13 条可见性/细分队列（`VIS_DEFERRED_OCC`、`VIS_BVH_NODES_A/B`、`VIS_BVH_DEFERRED`、`VIS_CLUSTER_CANDIDATES/DEFERRED`、`VIS_BRICK_VIS/SOFT_UNSORTED`、`TESS_*` × 5）、9 条 VSM 阴影队列（`VSM_BVH_NODES_A/B`、`VSM_CLUSTER_CANDIDATES`、`VSM_NEAR/FAR_TRIANGLES`、`VSM_VISIBLE_NEAR/FAR`、`VSM_NEAR/FAR_BRICKS`）与 4 条 Niagara 排序缓冲（`NIAGARA_ALIVE_*` / `NIAGARA_ALPHA_BUCKETS`，详见 `crates/engine-render-api/src/products/buf.rs`）均由 `TransientBufferPool` 按单帧 Pass 区间与 Lighting/GI/Post 缓冲别名装箱。
   - `.ndag` 流式页池采用 `8 × 32 MiB` 按需分段 Bank（`GEOM_STREAM_BANK_PAGES = 256`），着色器 `geomPageBda` 经 `stream_addresses[phys_slot / 256]` 寻址。
-  - `brick_vis/soft_pass1/2_buf` 启动仅挂载 64 B 共享哑缓冲，存在体素资产时惰性升级；`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 按 $2\times$ 动态扩容；`FrameRenderTargets::compute_buffers` 附带 32 帧未访问 LRU 自动 GC 与尺寸变更自动重分配。
+  - 体素缓冲先挂 64 B 占位，加载体素资产后扩容。[帧缓冲分配器](../crates/engine-render-core/src/gpu_scene/frame_buffers/alloc.rs)分别管理 `DirtyPatches` 和 `SkinsBank_GpuOnly`，按需要增长。尺寸变化或回收后，旧引用要等完成时间线。
 - **`GpuFeedbackPacket`（568 B = `142 × u32`）** 与 **流式请求哈希表 `FEEDBACK_BYTES`（32,776 B = `1 + 4096` 个 8 B 开放寻址原子桶）**。
 
 ### 3.3 RVT 物理图集与地表参数
@@ -156,33 +156,14 @@ RVT 由两张 `RGBA8_UNORM` 表面图（sRGB 底色 + 遮罩；八面体法线 X
 
 [GPU ABI](modules/engine-gpu-abi.md)统一定义布局常量、Set 0 绑定、采样器顺序和推送上限。[构建器](modules/engine-shader-build.md)从同一份声明生成资源、结构和 Rust 偏移断言，消费端按 Scalar Layout 检查。字段语义仍需逐个核对读写者。
 
-| # | Slang 结构体名 | Rust 对应路径 | 精确字节数 | 核心字段与位域摘要 |
-| :-: | :--- | :--- | :---: | :--- |
-| 1 | `VertexData` | `engine_assets::GpuVertex` | **24 B** | `pos: float3` (+0), `oct_normal: uint` (+12), `uv: float2` (+16) |
-| 2 | `GpuSkinVertex` | `engine_assets::GpuSkinVertex` | **8 B** | `joints_u8x4: uint` (+0), `weights_u8x4: uint` (+4, 精确和 255) |
-| 3 | `GpuMeshTableEntry` | `engine_render_core::GpuMeshTableEntry` | **40 B** | `vertex_bda`, `skin_verts_bda`, `index_bda`, `cluster_asset_bda` (4×8 B), `mesh_flags`, `index_count` |
-| 4 | `GpuPrevModel` | `engine_render_core::GpuPrevModel` | **48 B** | 3×4 行主序上一帧相机/场景原点相对仿射矩阵 `row0..2` |
-| 5 | `GpuCamera` | `engine_render_core::GpuCamera` | **864 B** | 相机矩阵组、6 视锥平面、太阳/风场/曝光响应、`scene_origin_delta` 及全局表 BDA 根指针（外包 `CameraPacket` = **1,056 B**，尾挂 `root_addresses: [u64; 16]` + `stream_addresses: [u64; 8]` 按需分 Bank 表，`geom_stream_pool_bda` 指向 `stream_addresses`） |
-| 6 | `GpuAtmosphereParams` | `snapshot::AtmosphereFrame` | **96 B** | 空中透视/气辉、地平线薄雾、云层高度/风速、大气全局参数与云图槽位 |
-| 7 | `GpuStylizedParams` | `engine_render_core::GpuStylizedParams` | **112 B** | 高饱和明暗交界线 `penumbra_*`、阴影冷暖着色、天顶/地平线渐变与多瓣积云受光参数 |
-| 8 | `GpuLight` | `engine_render_core::GpuLight` | **64 B** | `align(64)`：`pos_and_range`, `dir_and_type`, `color_and_power`, `shape_params`（`.w` 位打包阴影/双面/动态位与 21-bit 稳定随机键） |
-| 9 | `GpuMaterial` | `engine_render_core::GpuMaterial` | **240 B** | 反照率/粗糙度/金属度、8 贴图/SVT 槽、清漆/折射/Beer-Lambert 吸收、SSA `program` BDA 与曲面细分参数 |
-| 10 | `GpuAssemblyPart` | `engine_render_core::GpuAssemblyPart` | **64 B** | 单 64 B 缓存行：`NaniteAssembly` 子部件局部 3×4 矩阵 (48 B)、子网格/材质/父风场骨骼索引与染色 (16 B) |
-| 11 | `GpuDrawInstance` | `engine_render_core::GpuDrawInstance` | **96 B** | 3×4 模型矩阵 (48 B)、包围球 (16 B)、`tint_packed`、`mesh_and_material` (u16×2)、`prev_model_and_group` (u16×2, `0xFFFF`=静态)、双帧蒙皮偏移、`flags_and_skin`（低 16b 含 `INST_FLAG_MOTION_INVALID` bit 7、16..23b 骨骼数、高 8b HLOD 覆盖码）、`assembly_slice` (u16×2) 与 `motion_key` |
-| 12 | `GpuInstancePatch` | `engine_render_core::GpuInstancePatch` | **100 B** | 零填充打包：`dst_slot: uint` (4 B) + 内嵌 `GpuDrawInstance` (96 B) |
-| 13 | `GpuWorldSurfaceParams` | `engine_assets::GpuWorldSurfaceParams` | **168 B** | 三平面尺度、覆雪、岩层、湿度、SVT 偏置、线性调色矩阵与权重 |
-| 14 | `GpuVisFrameDesc` | `engine_render_core::GpuVisFrameDesc` | **200 B** | 25 个 `uint64_t` BDA 指针汇总表（`camera`, `vis64`, `instances`, `materials`, 双遍可见队列与分箱列表等） |
-| 15 | `GpuVsmFrame` | `engine_render_core::GpuVsmFrame` | **176 B** | `world_to_sun` 矩阵、5 级 Clipmap 环形页原点 `levels[5]`、物理池限制与太阳视点中心 |
-| 16 | `GpuBvhNode` | `engine_assets::GpuBvhNode` | **64 B** | 单 64 B 缓存行：`lod_sphere`、`box_center` + `sphere_radius`、`max_error`、`box_extent`、`bone_mask`、`first_child_or_group`、`child_count_and_level` (u16×2) 与 64-lane `frontier` |
-| 17 | `GpuGeomPageHeader` | `engine_assets::GpuGeomPageHeader` | **64 B** | 64 KiB / 128 KiB 物理几何页首部 7 条子流 16 B 对齐偏移表与资产页标识 |
-| 18 | `GpuClusterGroup` | `engine_assets::GpuPagedClusterGroup` | **32 B** | `bounds_sphere`、`geometric_error`、`parent_error`、`resident_page_cluster` 与 `count_and_page` |
-| 19 | `GpuMeshlet` | `engine_assets::GpuMeshlet` | **64 B** | 单 64 B 缓存行：统一三角形/SGGX 体素集群 `lod_sphere`、`box_center`/`box_extent` + `sphere_radius`、`cluster_error`、页内打包 `vertex_off_and_cnt`/`tri_off_and_cnt`/`bone_off_and_meta` 与 `flags`（含 `STREAMING_LEAF` 与 `child_page`） |
-| 20 | `GpuVoxelBrick` | `engine_assets::GpuVoxelBrick` | **32 B** | 半 64 B 缓存行（零填充）：`[origin_xyz, voxel_size]`、反转占据位 `rev_occ_lo/hi`、`bounds_and_meta`（`[0..12] bounds_packed` / `[12..20] joint_idx` / `[20..27] cell_count`）与 `cell_offset` |
-| 21 | `GpuVoxelCell` | `engine_assets::GpuVoxelCell` | **24 B** | 材质标签、`sqrt(RGB)+rough`、RGB9E5 发光、`[ao,cls,metal,slope]`、SGGX 主轴+`ndf_alpha` 与 6 面暴露/覆盖率/UV |
-| 22 | `GpuClusterAsset` | `engine_assets::GpuClusterAsset` | **64 B** | 每资产 `bvh_bda`、`groups_bda`、层级统计与根/流式页计数描述符 |
-| 23 | `GpuRvtStamp` | `engine_render_core::GpuRvtStamp` | **64 B** | 动态 RVT 图章中心/半尺寸、方向/深度强度、颜色/粗糙度与类型元数据 |
-| 24 | `GpuRvtVolume` | `engine_render_core::GpuRvtVolume` | **96 B** | RVT 世界投影边界、虚拟页维度、3 张图集 Bindless 槽、`page_table_bda` 与 `stamps_bda` |
-| 25 | `GpuRvtVolumeTable` | `engine_render_core::GpuRvtVolumeTable` | **400 B** | 16 B 头部（`volume_count`、主地表/高度体积索引）+ `4 × 96 B` `GpuRvtVolume` |
+| 要查的内容 | 权威定义 | 人工核对 |
+| --- | --- | --- |
+| 采样图、存储图、采样器 | [Set 0 绑定和采样器顺序](../crates/engine-gpu-abi/src/bindless.rs) | 名称和槽含义与过滤、寻址行为一致。设备容量与退休策略归 [Vulkan 后端](../crates/engine-rhi-vulkan/src/resources/bindless.rs) |
+| 顶点、相机、灯、材质、实例、DAG、VSM、RVT | [主结构表](../crates/engine-shader-build/src/structs/core.rs) | 用 `slang_name` 查 `rust_path`、`expected_size` 和字段。要区分世界米与模型单位、当前与上一帧、根与流送页、全局地址与页内偏移 |
+| 特效与界面 | [粒子和 HUD 表](../crates/engine-shader-build/src/structs/vfx_hud.rs) | 发射器槽和每帧生成预算分开，批次共享环容量。HUD 的绘制顺序不受分块影响 |
+| 编译产物 | [SPIR-V 接口检查](../crates/engine-shader-build/src/spirv.rs)与各包 `assert_push_abi!` | 按实际入口核对可见描述符和推送范围。等宽字段交换、分支未读或同类图像绑错还需对照调用端与设备结果 |
+
+修改字段后重建所有引用管线。生成文件只在 `OUT_DIR` 中使用。不要在手册或着色器里复制整张结构表。
 
 在 `GpuCamera.camera_flags` 中，bit 4（`CAMERA_FLAG_HARDWARE_TRACE`）控制 GI 与透射使用硬件求交，bit 9（`CAMERA_FLAG_REFLECTION_SSR`）控制混合反射先查屏幕空间；默认硬件光追模式下两位同时为 1。位掩码由 [engine-gpu-abi](../crates/engine-gpu-abi/src/lib.rs) 同步生成至 Slang。
 
@@ -208,5 +189,5 @@ HUD 使用输出像素坐标和非预乘 RGBA8（最低字节为红色）。`gly
 | **NV CLAS rev 4 (`engine-rhi-vulkan/src/mega/abi.rs`)** | `TriangleClusterInfo / Template / Instantiate / Bottom / MoveObjectsInfo` | **64 / 72 / 32 / 16 / 8 B** | `VK_NV_cluster_acceleration_structure` rev 4 全原语间接描述符（`IMPLICIT_DESTINATIONS`、`MOVE_OBJECTS`、自定义 `clusterID` 与间接 `count_address`） |
 | **NV PTLAS rev 1 (`engine-rhi-vulkan/src/mega/ptlas.rs` + `shaders/raytracing/ray_scene_update.slang`)** | `PtlasWriteInstance / PtlasIndirectCommand / PtlasEmitPush / CompactPush` | **104 / 24 / 112 / 80 B** | `VK_NV_partitioned_acceleration_structure` rev 1 128 m 空间分区顶层加速结构写入指令、间接发射参数与 `cs_ptlas_emit` / `cs_compact_tlas` 推送常量（`PTLAS_PARTITION_GLOBAL = 0xFFFF_FFFF`） |
 | **统一变形 MegaGeometry (`engine-render-core/src/ray_scene/surfaces.rs`、`engine-render-core/src/ray_scene/deformed_mega/` + `shaders/raytracing/ray_mega_deform.slang`)** | `RayGeometry / DeformedPoseHeader / DeformedVertex / DeformedClusterMeta / DeformSlotDesc / DeformSelectPush` | **32 / 32 / 32 / 16 / 96 / 56 B** | 半缓存行 32 B 表面/变形头、蒙皮角色与近场风场植被统一 GPU 变形顶点（`pos + oct_normal + prev_delta_xyz + pad`）、每簇元数据（`packed_page_cluster + vert_offset + tri_count + pad`）与每槽只读描述符 |
-| **Niagara VFX (`engine-vfx` / `render-effects`)** | `GpuVfxParticle / EmitterDesc / SpawnBatch / RibbonQuad / VfxStateHeader / VfxAlphaBuckets / NiagaraSimPush` | **64 / 256 / 112 / 112 / 80 / 2048 / 120 B** | 65K 粒子池（`4.0 MiB`，以 `emitter_slot: u16` 索引 1,024 槽发射器表 `256 KiB`）、Ping-Pong 存活列表间接模拟参数（`sim_dispatch` @64 B）、生成批次、双边 Catmull-Rom 刀光/闪电四边形与 256 桶对数深度计数排序缓冲（`bytemuck::Pod` + SPIR-V `*_PUSH_BYTES` 静态断言） |
+| **VFX** | 粒子、发射器、批次及模拟间接参数 | 见 [VFX 契约](modules/engine-vfx.md) | 共享表由构建器验证，间接派发的偏移和重置时机仍要核对 [GPU 消费端](modules/render-effects.md) |
 | **NVIDIA NGX (`render-ngx`)** | `native::Image` / `native::Frame` | **32 B / 464 B** | Rust `native.rs` 与 C++17 `bridge.cpp` 双端 `static_assert` 锁定的 DLSS-SR / DLSS-RR 评估帧包 |

@@ -40,40 +40,17 @@
 2. **分配与回收**　[Vulkan 分配器](../../crates/engine-rhi-vulkan/src/memory.rs) 通过 `charge` 和 `release` 更新总账与分类账。累计分配字节数和次数包含已释放的资源，达到 `u64::MAX` 后保持饱和，后续分配和释放仍更新在用量与峰值。瞬态内存节省比例按节省量除以物理量与节省量之和计算，分母以 `u128` 相加，总量为零时显示 0%。
 3. **显存压力（`MemoryPressure`）**　仅供遥测告警与报表展示，不反向影响流送决策、队列容量或渲染画质。
 
-### 计算方法与适用条件
+### 显存压力与迟滞
 
-#### 双量表整数交叉乘法迟滞显存压力状态机（`MemoryPressure::next`）
+[压力判定](../../crates/engine-telemetry/src/memory.rs)独立检查驱动使用量与预算、引擎本地活分配与软上限。缺少驱动预算时用本地活分配和物理堆代替。两个量表可能重叠，不能相加。忽略零上限，比例用 `u128` 交叉相乘防止溢出。
 
-同时独立评估两个可能重叠的物理量表（不相加）：
-- 量表 1（驱动预算或物理堆）：若 `driver_budget_bytes > 0` 取 $(U_1, L_1) = (\text{driver\_usage}, \text{driver\_budget})$，否则取 $(\text{live\_local}, \text{heap\_bytes})$；
-- 量表 2（引擎可选软上限）：$(U_2, L_2) = (\text{live\_local}, \text{target})$。
+任一有效量表达到 97% 进入 `Critical`，回落到 92% 以下才退出。非危急状态达到 90% 进入 `High`，回落到 85% 以下才恢复。
 
-采用 `u128` 整数交叉乘法判定是否达到百分比阈值 $P\%$（无 `u64` 溢出与浮点舍入）：
-
-$$
-\text{at\_least}(P) \iff \exists i \in \{1, 2\}:\; L_i > 0 \;\land\; 100 \cdot U_i \ge P \cdot L_i
-$$
-
-带迟滞环的状态转移规则：
-- **`Critical`**　当前已处 `Critical` 时维持阈值为 **$92\%$**，从低态进入阈值为 **$97\%$**。
-- **`High`**（未达 `Critical` 时）：从 `Normal` 进入阈值为 **$90\%$**，当前已处 `High` 或从 `Critical` 回落时维持阈值为 **$85\%$**（降至 $<85\%$ 才恢复 `Normal`）。
-- **`Normal`**　其余情况。
-
-#### 120 帧滚动动态基线卡顿（Hitch）检测
+### 滚动窗口中的长帧
 
 当 [UI 桥已连接或 HUD 可见](../../crates/engine-runtime/src/runtime.rs) 时，[运行时](../../crates/engine-runtime/src/studio.rs) 每帧记录墙钟耗时，暂停仿真时也更新。订阅时间轴时，[快照提取](../../crates/engine-runtime/src/runtime/inspection.rs) 才把有界历史与当帧 RDG 甘特图一起发布给[时间轴面板](../../crates/engine-ui/src/studio/timeline.rs)。
 
-`FrameTimelineHistory` 维护最近 $N \le 120$ 帧样本，推入新帧前根据当前滑动均值 $\bar{t}$ 计算自适应卡顿门限。
-
-$$
-t_{\text{base}} = \begin{cases}
-16.67\text{ ms}, & N < 8 \\
-\bar{t}, & N \ge 8
-\end{cases}, \qquad
-t_{\text{hitch}} = \max(20.0\text{ ms},\; 2.0 \cdot t_{\text{base}})
-$$
-
-当 `sample.frame_ms > t_hitch` 时标记 `hitch = true` 并累加 `hitch_count`。`hitch_threshold_ms` 保留判定本帧时使用的阈值，防止尖峰抬高用于解释自身的基线。
+[历史窗口](../../crates/engine-telemetry/src/timeline.rs)先用已有样本判定本帧，避免尖峰抬高自身阈值。样本不足 8 帧时基线取 16.67 ms，否则用过去最多 120 帧的平均值。超过 20 ms 且超过基线两倍才计入 `hitch_count`。报告中的 `hitch_threshold_ms` 保留当时的阈值。
 
 推入后，最近秩 P99 等于升序第 $\lceil 99N / 100 \rceil$ 个样本。窗口不足 100 帧时取最大值，100–120 帧时取第二大值，重复峰值分别计数。计算均值时按时间顺序扫描一次，同时保留这两个值。若将容量扩展到 200 帧或更多，须同步修改秩选择算法，编译期断言会提示此限制。
 
@@ -81,17 +58,7 @@ $$
 
 新增可选诊断块优先用 `TelemetrySections`，明确订阅条件、采样周期与过期值处理。新增命令需同时覆盖构造、运行时分发、失败回报和 UI 展示。
 
-### 源码布局
-
-| 源码文件 | 核心公开类型 | 职责说明 |
-| :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-telemetry/src/lib.rs) | `DebugViewId`、`DebugViewDesc`、`DebugViewRegistry`、`debug_view_registry()`、`mib()` | 开放调试视图注册表、CLI 解析、图例、快捷键循环与 MiB 换算 |
-| [`src/gpu.rs`](../../crates/engine-telemetry/src/gpu.rs) | `GpuQueue`、`GpuPassKind`、`GpuPass`、`GpuBatch`、`GpuProfileMode`、`GpuFrame` | Graphics / AsyncCompute / Transfer 三队列剖析记录与 `Isolated` / `Overlap` 计时模式 |
-| [`src/memory.rs`](../../crates/engine-telemetry/src/memory.rs) | `MemoryClass`、`MemoryUsage`、`GpuMemoryStats`、`DeviceMemoryBudget`、`DeletionStats`、`MemoryPressure`、`RenderMemoryStats` | 14 类显存实时/峰值账本与整数迟滞压力评估 |
-| [`src/preview.rs`](../../crates/engine-telemetry/src/preview.rs) | `AssetPreviewMode`、`PreviewLightPreset`、`TextureChannelMode`、`MaterialShapeMode` | 无特性依赖的资产预览模式单源枚举（由 `engine-assets` 与 `engine-ui` 共用） |
-| [`src/assets.rs`](../../crates/engine-telemetry/src/assets.rs) | `AssetOriginKind`、`AssetCategory`、`SceneProjectEntry`、`SceneAssetSummary`、`SceneProjectSnapshot`、`SelectedEntityAssets`、`AssetPreviewRequest`、`AssetPreviewFrame` | `catalog` 特性：工程目录、资产来源清单与预览子窗口 DTO |
-| [`src/bridge.rs`](../../crates/engine-telemetry/src/bridge.rs) | `UiCommand`、`commands::*`、`TelemetrySections`、`TelemetrySnapshot`、`UiBridge`、`EngineBridgeEnd`、`create_ui_bridge` | `bridge` 特性：开放命令通道、三缓冲遥测快照与预览帧三缓冲通道 |
-| [`src/timeline.rs`](../../crates/engine-telemetry/src/timeline.rs) | `FrameTimingSample`、`RdgGanttEntry`、`RdgTelemetrySummary`、`FrameTimelineHistory` | `bridge` 特性：120 帧滚动时间轴、卡顿检测与 RDG 甘特图摘要 |
+[命令桥](../../crates/engine-telemetry/src/bridge.rs)负责时序交接，[GPU 时间线](../../crates/engine-telemetry/src/gpu.rs)要区分已校准和相对时间戳。[资产列表](../../crates/engine-telemetry/src/assets.rs)与[预览](../../crates/engine-telemetry/src/preview.rs)分开发送，过期预览不能配给新会话。
 
 ## 验证与排障
 

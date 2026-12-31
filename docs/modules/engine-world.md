@@ -15,17 +15,9 @@
 
 ### 内存布局与所有权
 
-#### 64 KiB `SpatialBlock` SoA 布局（`block_soa.rs`）
+[空间块](../../crates/engine-world/src/block_soa.rs)按区块和来源分组，存放变换、边界和定位信息。原型页按组件集和归属分组。迁移可改变空间行号，不能让旧地址继续代表原实体。64 KiB 空间块、32 KiB 目标列页和磁盘层目录的大小、对齐、精度见[布局与版本](../data-structures-and-abi.md)。
 
-每个 `WorldMemoryArena` 物理块固定 `65,536 B`，最多容纳 **`BLOCK_ENTITY_CAPACITY = 816`** 行，所有 SoA 列首地址按 64 B 缓存行对齐（完整字节偏移表见[数据结构与 ABI](../data-structures-and-abi.md)）。`BlockHeader.archetype_id` 区分 `0`（动态/晋升）、`1`（`AUTHORED`）与 `2`（`SHARED`）；删除行采用 `swap_remove_row` 保持稠密排列，修改仿真活跃位通过 `block_metadata_mut` 避免触发渲染块 `version` 递增。
-
-#### 32 KiB `Archetype` 页、`.wcell` v4 与 `FastGeo`
-
-- **32 KiB `Archetype` 页容量公式**　设单行字节数 $B_{\text{row}} = 8 + \sum_k (\operatorname{sizeof}(T_k) + 16)$，每页行数取不超过 32 KiB 的最大 2 的幂：
-  $$N_{\text{raw}} = \operatorname{clamp}\!\left(\left\lfloor \frac{32768}{B_{\text{row}}} \right\rfloor,\ 1,\ 512\right), \qquad \text{capacity} = 2^{\lfloor \log_2 N_{\text{raw}} \rfloor}$$
-  流式区块页存于 `cells: HashMap<IVec3, Owner>`，动态实体存于 `runtime: Owner`；区块卸载调用 `retire_cell(coord)` 整页回收。
-- **`.wcell` v4 二进制格式（`streaming/cell.rs`）**　72 B 头部（24 B 文件头 + 4 槽层目录 `[shared, legacy_proxy, detail, fast_geo]`，详见[数据结构与 ABI](../data-structures-and-abi.md)）。v4 冷加载仅按偏移读取并校验槽 `0`、`2`、`3`，跳过保留槽 `1`。
-- **`FastGeoStaticCluster`（`fast_geo.rs`）**　零 ECS 实体聚合静态网格实例与代理碰撞体。物理句柄只在挂载同步时分配，v3 文件中的旧编号读取后丢弃。`FastGeoTransformMode::Auto` 优先使用相对区块水平中心的 44 B FP32 实例，逐实例校验往返误差 $\le 0.05\text{ cm}$，超限簇升级为 64 B FP64（布局见[数据结构与 ABI](../data-structures-and-abi.md)）。
+[FastGeo](../../crates/engine-world/src/fast_geo.rs)批量发布不可变几何和碰撞数据，[HLOD](../../crates/engine-world/src/representation.rs)按镜头选择原始或代理页。两者都不按可交互物体创建 ECS 实体。需要可独立运动、交互或存档的对象应走实体路径。
 
 ### 流式驻留与结构变更
 
@@ -69,8 +61,6 @@
 
 ECS 存储策略、关系、钩子与多消费者消息的跨模块协议总览见[接口契约](../contracts-and-interfaces.md)；本模块关键运行不变量如下：
 
-- **实体空间迁移与原位可见性**　流式行首次跨区块时经 `PromotedActor` 转入运行时组件页，后续迁移只搬移空间行（启用 `chunk_height_m` 时 Y 轴同样按迁移滞回距离判断越界）。`World::set_visible(id, visible) -> bool` 与 `World::is_visible(id)` 直接读写 `VisibilityComponent`，状态未变时提前返回不触发 ECS 变更刻度，渲染提取据此剔除实体。
-
 - **三态流式驻留与查询语义（`ChunkResidency`）**
   - `Unloaded` 区块尚未发布；`Loaded` 已发布实体与组件，常规查询可读，渲染和模拟需遵守驻留状态；`Activated` 挂载 `FastGeoPage`（主区块用标签 `0`，叠加层用独立非零标签）并广播 `ResidencyEvent`。后两态切换无需读盘或重建实体，但收集通知与撤销活动仍有逐实体成本。
   - `World::query_activated<T>` 对表列按页所属区块筛选（运行时页直接参与），稀疏列按实体驻留检查；`query_active` 使用独立仿真域掩码 `SystemActivity`。可用 `cargo run --release -p engine-world --example partition_bench -- 100000 4 wcell mesh` 验证两种驻留查询实体顺序与中位耗时。
@@ -95,91 +85,28 @@ ECS 存储策略、关系、钩子与多消费者消息的跨模块协议总览�
 - **帧提交与同步刷新**　每帧依次收集候选、调整优先级并按预算提交（多层世界按内容包围盒算距离）。`Build::step` 将新实体留在未发布块与页内，每 32 个源行检查一次时间，达到 `max_spawns_per_frame` 或 `commit_budget_ms` 后转入后续帧，`Build::publish` 一次性完成句柄发布、页挂接与通知。同步刷新复用在途请求与部分构建结果，碰撞阻塞加载会越过普通帧预算。
 - **稳定视角早退与计数语义**　跳过候选重算需同时满足连续预算帧、无延迟转换、无在途/待提交请求、无暂存构建、无保留倒计时与无待推进 HLOD 交接。进入重算即清除旧视角缓存，本轮正常返回前才记录新视角。若传送途中已卸载原区、新区读取失败，返回原区时会重新申请缺失的内容。`StreamIndex::visit` 归并 `retention_active`，仅当计时器抬高需求驻留等级时继续推进。`SpatialStore` 增量维护 `activated` 与 `loaded`（含纯运行时区块），`StreamIndex::unloaded` 为蓝图总数减已驻留蓝图数，三项之和未必等于蓝图总数。
 
-### 计算方法与适用条件
+### 视角、切换与预热
 
-#### 俯仰极点平滑扇形流式增益与速度-视角调制优先级（`streaming/view.rs`）
-- **极点连续过渡**　将垂直半视场投影到水平面 $\text{front} = \|\mathbf{d}_{xz}\| - |d_y|\tan(\frac{\text{fov}_y}{2})$，通过 $t = \operatorname{clamp}(6\cdot\text{front}, 0, 1)$ 的平滑阶跃 $g_{\text{omni}} = 1 - t^2(3 - 2t)$ 在俯视/仰视极点无突变展开为全向圆盘覆盖，避免俯视相机视锥退化漏块。
-- **紧急度排序键**　设合成运动轴 $\hat{\mathbf{m}} = \operatorname{normalize}(\hat{\mathbf{f}}_{xz} + \widehat{\mathbf{v}_{xz}})$，区块最近点到源向量为 $\mathbf{u}$：
-  $$r_d = \operatorname{clamp}\!\left(\frac{\|\mathbf{u}\|^2}{R_{\text{shape}}^2},\ 0,\ 1\right), \quad r_\theta = \frac{1}{2}(\hat{\mathbf{m}}\cdot\hat{\mathbf{u}}) + \frac{1}{2}, \quad P_{\text{sort}} = r_d \cdot r_\theta$$
-  正前方来向区块（$\hat{\mathbf{u}} = -\hat{\mathbf{m}} \Rightarrow P_{\text{sort}} = 0$）获得最高 I/O 调度优先级。
+[视野规划](../../crates/engine-world/src/streaming/view.rs)在接近俯视或仰视时逐渐收缩朝向影响，结合速度和视角预测调整加载优先级。变焦、反向移动、附加来源与滞留到期都可能让静止位置需要重新计算。
 
-#### HLOD 像素误差裁剪与 5 帧双向 GPU 预热门控（`representation.rs`）
-- 层级 $L$、几何误差 $e_m$ 的 HLOD 节点合并距离阈值为（焦距像素因子 $f_{\text{px}} = \frac{H_{\text{px}}}{2\tan(\text{fov}_y/2)}$）：
-  $$D_{\text{cutoff}} = \max\!\left(D_{\text{aggregate}}\cdot 2^L,\ e_m \cdot \frac{f_{\text{px}}}{E_{\max\_\text{px}}}\right)$$
-- **双重防破洞门控**　① 细化目标覆盖的任一 128 m 世界区块尚未 `Activated` 时锁定父级 HLOD。② 目标切口对应的 GPU 网格/贴图页尚未全部驻留时，维持旧切口倒计时最多 `warmup_frames = 5` 帧，同时向 `.ndag` 与 SVT 注入预热屏幕像素需求 $\text{ScreenSize} = \operatorname{clamp}(\frac{2r}{d}f_{\text{px}}, 1, 2048)$。
+[选择器](../../crates/engine-world/src/representation/visitor.rs)同时检查距离与投影像素误差。细化前核对目标区域是否已激活，以及选择的几何能否覆盖原切面。GPU 未就绪时短暂保留旧侧并预热新侧，超时策略由 `warmup_frames` 指定。镜头切换与视角变化也要重算待退场的子树。
 
 **烘焙远景代理的 CPU 预算**　`StreamingConfig.hlod_cache_bytes` 默认为 128 MiB，`hlod_cache_idle_frames` 默认为 120，两个值均可为 0。缓存只计 `static.rpack` 已解码网格的几何数组容量，同一网格供多页使用只计一次。先按最后离开需求集的顺序淘汰，低于预算时仍会回收达到闲置窗口的项。正在显示、预热、淡出或随快照提交的网格保持可用，超额会在后续帧重试。可从 `StaticScene::archive_stats` 和控制台 `stream.stats` 查看驻留与超额。仅在离线校验和烘焙时用 `prepare_for_bake` 要求全量驻留。
 
 目录安装时构建网格到页号的反向索引。运行中重装选择索引会核对页数并恢复全部冷热位，清除上个索引的完成标记。显卡只发送增减量，所以同一目录沿用 GPU 已驻留集合，替换整个目录时重新确认。冷标记与 GPU 驻留分开。安装或逐出代理仅修改对应页，稳定视角直接复用已完成的需求集，未完成请求、闲置计时仍推进。冷页先显示原始覆盖，重访按保留的归档偏移重新校验并解码。元数据、原始行、异步通道和显存单独管理。未烘焙的内存场景没有重读来源，不用这个预算逐出原始几何。
 
-#### O(N) 250 桶硬配额仿真 LOD 与错峰变步长调度（`lod_buckets.rs`）
-- Pass 1 按距离将实体统计进可见直方图 `visible_buckets[3][250]` 与视锥外直方图 `off_frustum_buckets[3][250]`；在每档 `lod_max_count[tier]` 配额下优先满足视锥内由近及远的实体，超额时收缩该层截止半径并将视锥外配额压零。
-- Pass 2 施加向内晋升滞回因子 $1 - \frac{\text{hysteresis\_pct}}{100}$；新入场实体按 `splitmix64(entity_id)` 打散初始相位，每次 Tick 后下一周期取 $T_{\text{tier}}(1 + \text{jitter})$（$\text{jitter} \in [-10\%, +10\%]$），避免整块激活时同帧算力共振。
+[仿真 LOD](../../crates/engine-world/src/lod_buckets.rs)按可见性和距离分桶，执行分层硬配额、晋升滞回与更新错峰。它独立于渲染代理的选择。
 
 ## 修改与扩展
 
 稳定且高频扫描的组件放表列，频繁增删且只附着少量实体的组件可用稀疏存储。只读批处理首选 `query_activated_batches`，需要兼容稀疏列时用 `query_activated`。改迁移先核对源槽、晋升标记、尾行回填、块版本和被回填实体的位置索引。不要按物理行号保存跨帧身份。
 
-### 源码导览
-
-```text
-crates/engine-world/src/
-├── lib.rs                      # 顶层公共符号导出
-├── block_soa.rs                # 64 KiB SpatialBlock 内 64 B 对齐 SoA 列布局 (最多 816 实体/块)
-├── fast_geo.rs & fast_geo/     # FastGeoStaticCluster (Auto FP32/FP64), FastGeoCollider, registry.rs, transform.rs 与 tests.rs
-├── representation.rs           # RepresentationIndex 后序 HLOD 树、配置校验与 GPU/归档驻留状态
-│   ├── roots.rs                # KD 分组 HLOD 根节点空间索引
-│   ├── visitor.rs              # 后序像素误差裁剪、预热尺寸计算与 5 帧双向 GPU 预热门控遍历器
-│   └── tests.rs                # 5 帧双向预热门控与 HLOD 切换单元测试
-├── data_layers.rs              # DataLayerManager 3 态运行时内容叠加层 (page_tag 0x4000_0000+)
-├── persistence.rs & persistence/ # WorldPersistenceStore 区块增量、dormant.rs 休眠记录及 tests.rs
-├── lh_grid.rs                  # LooseHierarchicalGrid 0.25 悬挑容差多级松散层级网格
-├── lod_buckets.rs & lod_buckets/ # LodBucketScheduler O(N) 250 桶硬封顶与 ±10% 错峰变步长仿真 LOD (含 tests.rs)
-├── spatial_hash.rs             # SpatialHashGrid 2D XZ / 3D 空间哈希与 SpatialIndexed 自动钩子
-├── static_scene.rs & static_scene/ # 不可变静态页 StaticScene、Cluster-LOD HLOD 归并 (上限 32,768 三角) / archive v5 缓存与 0.15s 可逆 Handoffs
-│   ├── build.rs                # 源区块分流、静态原始页构建
-│   ├── aggregate.rs & aggregate/cache.rs # HLOD 归并与简化结果缓存
-│   ├── archive.rs & archive/    # 磁盘目录、静态页 streaming.rs 与 tests.rs
-│   └── handoff.rs & handoff/    # 过渡权重与交接 tests.rs
-├── scene_graph.rs              # 双链表兄弟 O(1) 摘除与拓扑深度维护的 SceneGraph
-├── light.rs                    # 7 类光源 LightKind 与 LightComponent
-├── world.rs                    # World 主门面与核心构造/状态访问
-│   ├── dynamic.rs              # 动态描述符、组件编解码、快照与句柄再绑定
-│   ├── entity_ops.rs           # spawn/despawn/retire_entity、世界变换、可见性 set_visible/is_visible、仿真域活跃与标签写入
-│   ├── registry.rs             # 32 B EntityLocation 与代际 EntityRegistry
-│   ├── spatial.rs & spatial/   # SpatialStore 增量驻留计数、64 KiB 块分配、滞回迁移与 PromotedActor 晋升
-│   ├── hierarchy.rs            # ChildOf / BoneSocketAttachment 挂载与单趟拓扑深度变换传播
-│   ├── inspect.rs              # 块/实体遍历器与 Studio UI 区块网格摘要
-│   └── partition.rs & partition/ # WorldPartition、SourceRows、build.rs 多帧暂存、actors.rs 动态休眠与恢复、stream.rs 驻留状态与 HLOD 交接
-├── streaming.rs & streaming/   # 流式配置与源定义 (含 tests.rs)
-│   ├── activation.rs           # SimulationDomain 与 SystemActivity 独立仿真域激活掩码
-│   ├── cell.rs                 # .wcell v1-v4 二进制分层编码、CRC32 校验与按需冷加载
-│   ├── source.rs               # 区块目录、内容边界校验与解码载荷估算
-│   ├── index.rs                # StreamIndex 的 Z/X/Y 排序索引、LooseHierarchicalGrid 联合候选集与驻留保留计时
-│   ├── queue.rs                # StreamQueue 异步 IoPool 读取队列 (MAX_PENDING=32，支持提权与抢占取消)
-│   └── view.rs & view/         # StreamView 俯仰极点平滑扇形增益、量化位姿哈希与滞留计时
-│       └── demand.rs & tests.rs # 三态驻留需求评估、速度调制优先级与视图覆盖单元测试
-└── ecs.rs                      # ECS 核心容器与 16 B 对齐线性字节带 Commands（跨帧容量复用）
-    ├── archetype.rs & archetype/ # Column, Packed(512位脏掩码+last_added+ComponentTicks), PageContentionMask, Table (world_ops.rs, tests.rs)
-    ├── pages.rs                # 32 KiB 分页 Archetype (流式 Cell 页与 Runtime 页隔离, ActivityMasks, RowMask)
-    ├── presentation.rs         # 内置组件与 7-bit 组合签名 O(1) 预建表缓存 (spawn_tables: [usize; 128])
-    ├── bundle.rs               # 1..=6 元组 Bundle 单次迁移写入
-    ├── changes.rs              # 全局单调 change_tick 与每组件 4,096 容量移除环形日志 Removed
-    ├── sparse.rs & sparse/     # 二级 256 槽分页 SparseSet<T> 零原型迁移存储
-    │   └── world_ops.rs        # SparseStorage 容器与 World 稀疏组件增删查改接口
-    ├── metadata.rs             # StoragePolicy, 传递防环 requires, 延迟 HookQueue 与 ComponentRegistry
-    ├── relationship.rs         # Relationship / RelationshipTarget、内置逆向边索引、ForeignRelationshipSpec
-    ├── events.rs               # StructuralEvent 与 8,192 容量统一出口 StructuralEventBus
-    ├── messages.rs             # MessageBus / MessageCursor<M> 双 Epoch 消息通道与 ObserverRegistry
-    ├── resources.rs            # 单例资源 Resources 与惰性写刻度守卫 ResMut<R>
-    ├── query_typed.rs & query_typed/ # Added<T>, Changed<T>, With<T>, Without<T>, WorldFilter 与 WorldFetch 组合查询
-    │   └── delta.rs            # RemovedEvents、ComponentDelta<T> 与 World 过滤查询执行入口
-    ├── select.rs & select/     # 别名安全稀疏批量可变借用 select_mut / select_pair_mut / select_pair_with_mut 与 column_reader (支持 Table 与 Sparse)
-    └── schedule.rs             # 10 阶段 Phase, SystemSet, 自适应 WaveCost 并行门控与读写冒险图编译
-        ├── query.rs            # QueryBuilder 与页视图 PageView (含行级 matching_indices / contention_words)
-        └── execute.rs & execute/ # 基于 ScopedJobGraph 的无波次屏障并行 DAG 执行器
-            └── views.rs & tests.rs # 按页不交 PageView 组装、行级刻度/稀疏过滤与调度执行单元测试
-```
+| 症状 | 先沿哪条路径检查 |
+| --- | --- |
+| 跨区后找不到实体或重复 | [空间迁移](../../crates/engine-world/src/world/spatial.rs) → [激活与休眠](../../crates/engine-world/src/world/partition/actors.rs) → [持久索引](../../crates/engine-world/src/persistence/dormant.rs) |
+| 读到半个区块或撤销后不回收 | [分帧构建](../../crates/engine-world/src/world/partition/build.rs) → [发布与退役](../../crates/engine-world/src/world/partition/stream.rs) |
+| 查到旧行或写入冲突 | [类型化过滤](../../crates/engine-world/src/ecs/query_typed.rs) → [按行借用](../../crates/engine-world/src/ecs/select.rs) → [调度读写声明](../../crates/engine-world/src/ecs/schedule.rs) |
+| 远景空洞或代理不退役 | [代理载入](../../crates/engine-world/src/static_scene/archive.rs) → [表示选择](../../crates/engine-world/src/representation.rs) → [交接权重](../../crates/engine-world/src/static_scene/handoff.rs) |
 
 ## 验证与排障
 
@@ -191,9 +118,4 @@ crates/engine-world/src/
 
 `pending_read_bytes` 积压时查 I/O 和解码。`ready_bytes`、`pending_builds` 或 `deferred_transitions` 上升时看提交预算、钩子与整区发布。另查 `blocking_flushes`，单次加载收敛不代表重复进入时的等待上界。
 
-### 关联文档
-
-- 64 KiB `WorldMemoryArena` 与基础类型：[engine-core.md](engine-core.md)
-- 无波次屏障 DAG 任务系统：[engine-jobs.md](engine-jobs.md)
-- 跨模块接口与 ECS 契约总表：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
-- 渲染快照与静态 HLOD 交接：[engine-render-core.md](engine-render-core.md)
+参阅 [engine-core](engine-core.md) · [engine-jobs](engine-jobs.md) · [engine-render-core](engine-render-core.md)。
