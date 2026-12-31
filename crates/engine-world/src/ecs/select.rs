@@ -327,6 +327,78 @@ impl World {
         Ok(out)
     }
 
+    /// Gather matching rows in caller order. Only `A` is marked changed, so
+    /// observing `B` does not invalidate readers of its change cursor.
+    pub fn select_mut_with_ref<A: Component, B: Component>(
+        &mut self,
+        ids: &[EntityId],
+    ) -> anyhow::Result<Vec<Option<(&mut A, &B)>>> {
+        let ta = TypeId::of::<A>();
+        let tb = TypeId::of::<B>();
+        anyhow::ensure!(ta != tb, "duplicate component in mutable selection");
+        let a_sparse = self.meta.is_sparse(ta);
+        let b_sparse = self.meta.is_sparse(tb);
+        if !a_sparse && !b_sparse {
+            let mut out = none_vec(ids.len());
+            self.visit_selected(ids, &[ta], |page, rows, tick| {
+                let Some([a, b]) = page.cols.pair_mut::<A, B>() else {
+                    return;
+                };
+                let mut a = selected_column::<A>(a, rows, tick);
+                let b = values::<B>(&*b.data);
+                let mut start = 0;
+                for r in rows {
+                    out[r.index] = a.nth(r.row - start).zip(b.get(r.row));
+                    start = r.row + 1;
+                }
+            })?;
+            return Ok(out);
+        }
+
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        ensure_unique_live_ids(&self.registry, ids)?;
+        let allowed: Vec<_> = ids.iter().map(|&id| self.has_component::<B>(id)).collect();
+        let tick = self.components.changes.advance();
+        self.components.changes.write(ta);
+        if b_sparse {
+            let (a, b) = if a_sparse {
+                let (sa, sb) = self.sparse.sets_pair_mut::<A, B>();
+                (
+                    gather_sparse_column(sa, ids, Some(&allowed), tick),
+                    sb.map(|s| &*s),
+                )
+            } else {
+                (
+                    gather_table_column::<A>(
+                        &mut self.components,
+                        &self.registry,
+                        ids,
+                        &allowed,
+                        tick,
+                    ),
+                    self.sparse.set::<B>(),
+                )
+            };
+            return Ok(a
+                .into_iter()
+                .zip(ids)
+                .map(|(a, &id)| Some((a?, b?.get(id)?)))
+                .collect());
+        }
+
+        let a = gather_sparse_column(self.sparse.set_mut::<A>(), ids, Some(&allowed), tick);
+        Ok(a.into_iter()
+            .zip(ids)
+            .map(|(a, &id)| {
+                let loc = self.registry.location(id)?;
+                let b = self.components.page(loc)?.get::<B>()?;
+                Some((a?, b.get(loc.table_row as usize)?))
+            })
+            .collect())
+    }
+
     /// Joint selection marks only rows which have both requested components.
     /// Transparently supports any combination of `StoragePolicy::Table` and `StoragePolicy::Sparse`.
     pub fn select_pair_mut<A: Component, B: Component>(

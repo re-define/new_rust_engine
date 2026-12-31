@@ -19,6 +19,8 @@
 
 [FastGeo](../../crates/engine-world/src/fast_geo.rs)批量发布不可变几何和碰撞数据，[HLOD](../../crates/engine-world/src/representation.rs)按镜头选择原始或代理页。两者都不按可交互物体创建 ECS 实体。需要可独立运动、交互或存档的对象应走实体路径。
 
+[混合列选择](../../crates/engine-world/src/ecs/select.rs)用 `select_mut_with_ref::<A, B>` 获取可写 A 与只读 B。只有两列齐全的当前代次行会标记 A 已修改，B 的读游标不失效。两列可独立使用表或稀疏存储。重复活实体与同型读写在借用前报错，已卸载的行原位返回 `None`。
+
 ### 流式驻留与结构变更
 
 #### 高频跨区的处理顺序

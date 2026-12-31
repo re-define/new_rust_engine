@@ -95,6 +95,77 @@ fn sparse_edits_preserve_input_order_across_pages_and_reject_aliases() -> anyhow
 }
 
 #[test]
+fn select_mut_with_ref_preserves_reader_ticks_across_storage_and_recycling() -> anyhow::Result<()> {
+    use StoragePolicy::{Sparse, Table};
+    for (a, b) in [
+        (Table, Table),
+        (Table, Sparse),
+        (Sparse, Table),
+        (Sparse, Sparse),
+    ] {
+        let mut world = World::new(Default::default(), 2)?;
+        world.register_component::<u32>().storage(a);
+        world.register_component::<i64>().storage(b);
+        let ids = world.spawn_batch(
+            (0..700u32).map(|i| (EntitySpawnDesc::default(), (i, i64::from(i) + 10))),
+        )?;
+        world.remove_component::<u32>(ids[1]);
+        world.remove_component::<i64>(ids[2]);
+        let stale = ids[3];
+        world.despawn(stale);
+        let next = world.spawn(Default::default())?;
+        assert_eq!(stale.index, next.index);
+        world.insert_bundle(next, (800u32, 810i64));
+        let before = world.change_tick();
+        let read_ticks = world.component_ticks::<i64>(next);
+        assert!(
+            world
+                .select_mut_with_ref::<u32, i64>(&[next, next])
+                .is_err()
+        );
+        assert!(world.select_mut_with_ref::<u32, u32>(&[next]).is_err());
+        assert_eq!(world.change_tick(), before);
+
+        let selected = [ids[620], stale, ids[1], next, ids[2], stale, ids[0]];
+        let rows: Vec<_> = world
+            .select_mut_with_ref::<u32, i64>(&selected)?
+            .into_iter()
+            .map(|pair| {
+                pair.map(|(writer, reader)| {
+                    let result = (*writer, *reader);
+                    *writer += 1;
+                    result
+                })
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                Some((620, 630)),
+                None,
+                None,
+                Some((800, 810)),
+                None,
+                None,
+                Some((0, 10))
+            ],
+            "{a:?}/{b:?}"
+        );
+        assert_eq!(world.component::<u32>(next), Some(&801));
+        assert_eq!(world.query_changed::<u32>(before).count(), 3);
+        assert_eq!(world.component_ticks::<i64>(next), read_ticks);
+        assert!(!world.delta::<i64>(before).has_any(), "{a:?}/{b:?}");
+        assert!(
+            !world
+                .components
+                .changes
+                .was_written_after(TypeId::of::<i64>(), before)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn sparse_reader_invalidates_on_page_signature_and_generation() -> anyhow::Result<()> {
     let mut world = World::new(Default::default(), 2)?;
     let ids = world.spawn_batch((0..700).map(|i| (EntitySpawnDesc::default(), (i,))))?;
