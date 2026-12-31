@@ -10,7 +10,7 @@
 
 - **编译特性**　`dlss = ["render-ngx/sdk"]`
 
-- **依赖边界**　生产 `[dependencies]` 为空，端到端测试依赖（运行时、渲染核心、Vulkan RHI、评测框架与 `scene-afterlight`）集中于 `[dev-dependencies]`，且无其他包反向依赖本包（详见 [契约与接口](../contracts-and-interfaces.md)）。
+- **依赖边界**　生产 `[dependencies]` 为空，端到端测试依赖（运行时、渲染核心、Vulkan RHI、评测框架、`scene-afterlight` 与 `scene-meadow`）集中于 `[dev-dependencies]`，且无其他包反向依赖本包（详见 [契约与接口](../contracts-and-interfaces.md)）。
 
 ## 数据流与生命周期
 
@@ -64,6 +64,7 @@
 | [直接光、面光源遮挡与光照图依赖](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights.rs)（[`dense.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/dense.rs)、[`indirect.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/indirect.rs)、[`visibility.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/visibility.rs)、[`graph.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/graph.rs)、[`contracts.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights/graph/contracts.rs)） | 球形面光源半影与遮挡；8 m 投影 `TubeArea` 灯带在金属高光面与哑光面分别验证中央 20% 与两端 80% 遮挡及 `Clustered`/`Mega` 能量一致；缓存层读写边（方向缓存与辐照度场仅在 `DecodeHits` 读 `DiffuseExitance`，禁用 `RawDirect` 替代）及 `assert_frame_reads` 对 `camera_buf`/`atmosphere_buf`/`vsm_frame_buf`/`vsm_wanted_buf`、两遍 Hi-Z 与条件 Pass 的声明校验。 |
 | [市场湿地](../../crates/engine-gpu-tests/tests/gpu_suite/optics/market.rs) | 固定时钟、交互时钟与反射重采样场景各采 224 帧：近处反射与邻砖蓝通道均值差 $> 15$，各区逐像素标准差均值 $< 1.45$，并核查反向突变与历史复用。 |
 | [HUD 合成](../../crates/engine-gpu-tests/tests/gpu_suite/optics/hud.rs) | 空列表零录制；逐帧切换诊断层并保留提取器共享图元；321×185 输出核对 `DebugViewPass` 先于 `HudComposite`、字形位图与右下角透明混合。 |
+| [草甸季节循环](../../crates/engine-gpu-tests/tests/gpu_suite/optics/seasons.rs) | 固定 640×360 机位、13.5 时与 24 Hz。跨过秋季、积雪和下一轮夏天，检查地表参数、前景颜色、两处过渡和下一轮恢复。取下方五分之一中间半幅，夏秋红绿差各保留至少 12 级方向裕量，覆雪后蓝通道比秋季高 70 级以上。中间采样离两端均超过 5 级，恢复后三通道与首轮相差各小于 12 级。基线见[验证记录](../validation.md)。 |
 | [RVT 调色与动态雪](../../crates/engine-gpu-tests/tests/gpu_suite/optics/rvt.rs) | 非对称矩阵验证 RGB 行列方向、调色范围与首帧响应；贴花粗糙度确认图集命中；增雪时积雪材质连续变化且非积雪材质不变、无重烘；满雪脚印可见，且 `RvtRasterTile` 声明读取 `world_surface_buf`。 |
 | [重构与 Win32 呈现](../../crates/engine-gpu-tests/tests/gpu_suite/optics/reconstruction.rs)（[`present.rs`](../../crates/engine-gpu-tests/tests/gpu_suite/optics/reconstruction/present.rs)） | 发光面/天空边界保留 RGB 线性过滤且按输入像素区分天空（不依赖外部重构 Alpha）；原生 TAA 边缘居中预热 32 帧后用 `oscillation` 检验 16 帧亮度反转及对比度；含 Win32 交换链呈现验证。 |
 

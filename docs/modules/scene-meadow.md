@@ -82,7 +82,7 @@ scenes/meadow/
 
 ## 验证与排障
 
-在仓库根目录运行 `cargo test --locked -p scene-meadow`。
+在仓库根目录运行 `cargo test --locked -p scene-meadow`。换季改动另跑 `cargo test --release --locked -p engine-gpu-tests --test gpu_suite meadow_ground_follows_seasons_and_returns_to_summer -- --ignored --test-threads=1 --nocapture`。该[真机回归](engine-gpu-tests.md)按游戏秒跨越完整季节周期。画质门禁中的三个作者机位仅按相机进度切换。
 
 CPU 回归检查潜水钟底层接缝两端的顶点与绕序、逐像素比较叶簇纹理，还会沿盛夏、秋色、积雪和回环调用实际的环境提取器。若稳定帧仍产生地表变更，先查可变借用，再比对世界变更序号与提取后的权重。
 

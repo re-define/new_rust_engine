@@ -325,6 +325,7 @@ fn gate_scripts_pinned_tests_exist() -> Result<()> {
             &[
                 "optical_shader_contracts",
                 "afterlight_daylight_vsm_shades_the_market_and_recovers",
+                "meadow_ground_follows_seasons_and_returns_to_summer",
                 "parent_culling_preserves_ordered_froxel_lists",
                 "startup_and_evaluation_failure_leave_a_complete_native_frame",
                 "ngx_evaluates_both_resolutions_and_resets_on_camera_cuts",

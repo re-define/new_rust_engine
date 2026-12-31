@@ -207,6 +207,7 @@ mod ray_fixture;
 mod reconstruction;
 mod reflections;
 mod rvt;
+mod seasons;
 
 fn image(
     e: &mut EngineRuntime,

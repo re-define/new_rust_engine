@@ -1,4 +1,4 @@
-//! Shared Afterlight paths and the same runtime loader for headless and WSI tests.
+//! Shared scene paths and the same runtime loader for headless and WSI tests.
 
 use anyhow::Result;
 use engine_render_api::reconstruction::ReconstructionFactory;
@@ -27,11 +27,16 @@ pub fn scratch() -> Result<tempfile::TempDir> {
 pub fn catalog() -> Result<SceneRegistry<SceneClock>> {
     let mut registry = SceneRegistry::default();
     scene_afterlight::register(&mut registry)?;
+    scene_meadow::register(&mut registry)?;
     Ok(registry)
 }
 
 pub fn afterlight() -> Result<StudioScene> {
     catalog()?.open(root().join("scenes/afterlight"))
+}
+
+pub fn meadow() -> Result<StudioScene> {
+    catalog()?.open(root().join("scenes/meadow"))
 }
 
 #[derive(Default)]

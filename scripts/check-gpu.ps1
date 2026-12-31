@@ -89,6 +89,7 @@ function Invoke-GpuChecks {
     Invoke-CargoCheck 'optics' $optics @('optical_shader_contracts')
     $required = @(
         'afterlight_daylight_vsm_shades_the_market_and_recovers',
+        'meadow_ground_follows_seasons_and_returns_to_summer',
         'parent_culling_preserves_ordered_froxel_lists',
         'startup_and_evaluation_failure_leave_a_complete_native_frame'
     )
