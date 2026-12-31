@@ -14,7 +14,7 @@
 
 [项目接口](../../crates/engine-sim/src/game.rs)在 CPU 侧定义动作映射、运行请求与[回放事件](../../crates/engine-sim/src/game/replay.rs)。场景系统可以在提取前请求本帧切镜。[投影、抖动和流送预热](../../crates/engine-sim/src/camera/view.rs)由 Studio、采集工具和独立宿主共用。注册与消费时序见[接口契约](../contracts-and-interfaces.md)。
 
-[步态选择](../../crates/engine-sim/src/sim_runtime/animation.rs)使用 Mover 水平速度。显示求值和固定步求值共用选择逻辑。显式 `AgentMotion.clip` 优先，缺失时不替换成其他动作族。没有显式请求时，PoseSearch 继续自由检索，其余动作库采用 [UAF 的步态规则](engine-uaf.md#自动步态与缺片)。
+[步态选择](../../crates/engine-sim/src/sim_runtime/animation.rs)使用 Mover 水平速度。显示求值和固定步求值共用选择逻辑。显式 `AgentMotion.clip` 优先，缺失时不替换成其他动作族。没有显式请求时，PoseSearch 继续自由检索，其余动作库采用 [UAF 的步态规则](engine-uaf.md#自动步态与缺片)。需要按实测水平速度同步单循环步幅的角色通过 `UafInstance.wanted_play_rate` 启用。
 
 载入场景后建立世界资源与系统图。帧时钟先确定本次游戏增量和固定步，再运行流送、激活、模拟与提取。快照、消息和物理回执各有独立的消费时机。已提交的帧数据不能由下一帧直接覆盖。
 

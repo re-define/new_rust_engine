@@ -312,6 +312,25 @@ impl MotionBank {
         world_rot * Vec3::new(delta_xz.x, 0.0, delta_xz.y)
     }
 
+    /// Match an unindexed, single-loop family to planar movement. Databases
+    /// choose their own rate, and several clips have no single stride length.
+    pub fn loop_playback_rate(
+        &self,
+        range: &Range<usize>,
+        speed: f32,
+        (min, max): (f32, f32),
+    ) -> Option<f32> {
+        if self.pose_search.is_some() || self.kd_tree.is_some() || range.is_empty() {
+            return None;
+        }
+        let &clip = self.clip_by_sample.get(range.start)?;
+        if self.clips[clip].0 != *range || !(min > 0. && min <= max && max.is_finite()) {
+            return None;
+        }
+        let natural = self.cycle_travel[clip]?.length() * self.fps / range.len() as f32;
+        (natural.is_finite() && natural > 0.05).then(|| (speed / natural).clamp(min, max))
+    }
+
     pub(crate) fn is_looped(&self, sample: usize) -> bool {
         self.clip_by_sample
             .get(sample)

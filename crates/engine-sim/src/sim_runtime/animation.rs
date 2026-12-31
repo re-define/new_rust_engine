@@ -100,12 +100,17 @@ pub(super) fn set_gait(
         bank.locomotion_range(speed)
     };
     let changed = uaf.desired_clip_range != clip;
-    uaf.desired_clip_range = clip;
     uaf.playback_speed = if natural <= 1e-4 {
         1.
+    } else if hint.is_none()
+        && let (Some(limits), Some(range)) = (uaf.wanted_play_rate, clip.as_ref())
+        && let Some(rate) = bank.loop_playback_rate(range, speed, limits)
+    {
+        rate
     } else {
         (speed / natural.max(0.4)).clamp(0.70, 1.65)
     };
+    uaf.desired_clip_range = clip;
 
     changed
 }

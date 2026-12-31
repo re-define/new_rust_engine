@@ -61,6 +61,18 @@ fn a_fast_start_uses_the_available_stride_without_overriding_an_explicit_family(
     assert!(!set_gait(&mut actor, &bank, None, Vec3::Z));
     assert!(actor.playback_speed < 1.);
 
+    // This bank authored walk at 1.6 m/s. Match one second of mover
+    // displacement even when the default walk reference differs.
+    actor.wanted_play_rate = Some((0.45, 1.65));
+    assert!(!set_gait(&mut actor, &bank, None, Vec3::Z * 1.6));
+    assert!((actor.playback_speed - 1.).abs() < 1e-5);
+    assert!(!set_gait(
+        &mut actor,
+        &bank,
+        Some(("walk", 1.2)),
+        Vec3::Z * 1.6
+    ));
+    assert!(actor.playback_speed > 1.3);
     assert!(set_gait(&mut actor, &bank, Some(("guard", 1.)), sprint));
     assert_eq!(
         actor.desired_clip_range,

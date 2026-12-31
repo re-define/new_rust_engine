@@ -123,7 +123,9 @@ pub struct UafInstance {
     pub interrupt_mode: crate::PoseSearchInterruptMode,
     /// Pending one-shot UE6 PoseSearch Event Tag query (consumed on next Motion Matching update).
     pub pending_event_tag: Option<String>,
-    /// Optional UE6 `WantedPlayRate` range `[min, max]` scaling playback speed to match trajectory speed.
+    /// Optional rate limits for PoseSearch or a single unindexed gait loop.
+    /// PoseSearch matches the trajectory. The simulation matches an automatic
+    /// loop to planar mover speed using its full-cycle authored travel.
     pub wanted_play_rate: Option<(f32, f32)>,
     /// Actor-local float variables queried by PoseSearch `variable_float` / `variable_bool` channels.
     pub pose_search_vars: std::collections::BTreeMap<String, f32>,

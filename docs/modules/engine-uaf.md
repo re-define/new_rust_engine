@@ -18,6 +18,8 @@
 
 `AnimationGraph::locomotion` 根据水平速度给出目标步态。`MotionBank::locomotion_range` 再查可用片段。没有 PoseSearch 和旧式 KD 索引时，缺跑步改用步行，缺步行改用跑步，两者都缺时尝试待机。回退使用实际选中步态的参考速度。没有任何匹配片段时保持无范围约束。状态机仍报告物理状态，实际片段要查 `current_sample` 所在区间。验证动作还要核对最终姿态或蒙皮矩阵，连续变化的样本编号也可能来自待机循环。
 
+对于无索引、只匹配到一条循环片段的角色，可在 `UafInstance.wanted_play_rate` 给出正的播放倍率区间。仿真调用 `MotionBank::loop_playback_rate`，用整周期水平位移和时长估算参考速度，按实际移动速度调节节奏。静止片段、多个片段、无效范围或未设置倍率的实例沿用默认规则。显式指定动作仍以场景给出的速度为准。
+
 ### 求值环境与骨架
 
 `engine-uaf` 采用 Unreal Animation Framework（AnimNext）架构，将角色动画解耦为五大正交子系统：
