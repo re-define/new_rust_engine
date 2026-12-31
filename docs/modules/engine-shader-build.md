@@ -6,84 +6,54 @@
 
 ## 职责与边界
 
-构建脚本以 `compile_crate_shaders` 声明本包的编译目标。构建器从 `engine-gpu-abi` 导入公共限制，输出 Rust 和 Slang 共用的布局及已编译字节码，运行时只读取产物。
+[渲染内核](../../crates/engine-render-core/build.rs)与七个渲染特性包各自在 `build.rs` 注册 `ShaderTarget`，由 `compile_crate_shaders` 编译本包的目标。构建器从 [engine-gpu-abi](engine-gpu-abi.md) 读取常量，生成共享布局、推送常量大小与字节码绑定。运行时直接使用嵌入程序的 SPIR-V，独立游戏无需分发 Slang 源码和编译器。
 
 ## 数据流与生命周期
 
-每个目标收集传递包含文件并注册重编译条件。生成结构与常量后编译、反射推送常量和校验字节码，最后在包的 `OUT_DIR` 发布。编译失败应保留目标与源文件上下文。
+### 构建依赖与失效
 
-###  Vulkan Scalar Layout 不变量
+`shader_dependencies` 从相对 `shaders/` 且带后缀的入口开始，按行扫描两类引用。双引号 `#include` 先查源文件所在目录，再查着色器根目录。`import core.common;` 指向 [core/common.slang](../../shaders/core/common.slang)。同一文件作为多个入口或被多个模块引用时只读取一次。`BTreeSet` 决定 Cargo 监视路径的输出顺序。Windows 上保留本地盘符和 UNC 共享根。
 
-#### `ShaderTarget` 编译目标描述符
+构建脚本监视以下输入。
 
-- `ShaderTarget::cs(source)` / `ShaderTarget::cs_entry(name, source, entry)`：定义 Compute 目标（`source` 为相对于 `shaders/` 的分类路径，如 `"geometry/hiz_build"`，`cs()` 提取末段文件名生成 `HIZ_BUILD_COMP` 与 `hiz_build.comp.spv`）；链式 `.precise()` 开启 `-fp-mode precise` 严格 IEEE-754 浮点模式（用于 24.8 定点软件光栅与 Nanite 细分拆分/光栅，配合 `shaders/core/common.slang` 的显式 FMA `preciseDot4`/`preciseMul4`/`preciseMul4x4` 锁定舍入）；链式 `.define(key, value)` 透传 `-D KEY=VAL` 宏定义给 `slangc`。
-- `ShaderTarget::raster(symbol, source, entry, stage, output_stem, per_primitive)`：定义 `vertex` / `mesh` / `fragment` 阶段目标及需要注入 `PerPrimitiveEXT` 修饰符的 `Location` 列表。
+- 已解析的源文件、`build.rs` 及 `SLANGC` 环境变量。入口或已找到的依赖读取失败会报告路径。扫描器只登记物理文件，由 `slangc` 判断预处理后仍缺失的引用。
+- `SLANGC` 指向现有编译器文件时也监视该文件，原地替换会触发重编译。仅通过 PATH 查找的命令没有对应的文件监视项。切换工具链时可将 `SLANGC` 设为新编译器的绝对路径。
+- Cargo 跟踪构建依赖的源码变化。每次重跑时重新生成本包 `OUT_DIR` 下的常量头、结构头和布局断言。生成头本身不进入源文件监视列表。
 
-#### Vulkan Scalar Layout (`-fvk-use-scalar-layout`) 规则
+### 共享布局
 
-在 `structs.rs` 中，`F32`、`U32`、`Float2`、`Float3`、`Float4`、`Int3`、`Uint4`、`Float4x4` 的标量对齐均为 **4 B**，`U64`（64 位 BDA）对齐为 **8 B**（例如 `GpuWorldSurfaceParams` 以 `engine_gpu_abi::WORLD_SURFACE_BYTES` 约束 168 B，将三行线性 RGB 系数声明为连续 `Float3` 以锁定步长并避免隐式矩阵行列约定）。生成器对三组共 **31 个共享结构体**（完整字段与字节表见[数据结构与 ABI](../data-structures-and-abi.md)）强制执行两项静态不变量：
+[结构生成器](../../crates/engine-shader-build/src/structs.rs) 在 Vulkan 标量布局下逐字段计算偏移，普通 32 位分量对齐到 4 B，64 位设备地址对齐到 8 B。嵌套结构复用同一张表内已校验的大小和最大对齐。数组长度取自 Slang 声明中的十进制字面量或 `ALL_SLANG_TABLES` 中的同名常量。例如 `GpuRvtVolumeTable.volumes` 使用先前声明的 `GpuRvtVolume` 和 `RVT_MAX_VOLUMES`，无需另填元素字节数和对齐。
 
-$$
-\forall f_k:\; \text{offset}(f_k) \bmod \text{align}(f_k) = 0, \qquad
-\text{total\_size} \bmod \max_k \text{align}(f_k) = 0
-$$
+生成器拒绝隐式字段填充、尾部填充或总大小不符的表。消费包引入对应的 `*_struct_checks.rs`，用 `size_of` 和 `offset_of!` 静态核对 Rust 类型与映射字段。数值与单位见[数据结构与 ABI](../data-structures-and-abi.md)。
 
-所有填充字均在表内显式声明。生成器校验总大小，各消费方以 `size_of` 与逐字段 `offset_of!` 校验 Rust 布局（下表文件均输出至各自包的 `OUT_DIR`）：
-
-| 表及记录 | Slang 头文件 | 编译断言及消费方 |
+| 布局入口 | 生成头 | 编译断言消费方 |
 | --- | --- | --- |
-| `SHARED_STRUCTS`（25 项） | `engine_structs.slang` | `engine_struct_checks.rs`，由 [engine-render-core/src/snapshot.rs](../../crates/engine-render-core/src/snapshot.rs) 引入 |
-| `VFX_STRUCTS`（4 项：粒子、发射器、生成批次、拖尾） | `vfx_structs.slang` | `vfx_struct_checks.rs`，由 [render-effects/src/niagara/state.rs](../../crates/render-effects/src/niagara/state.rs) 引入 |
-| `HUD_STRUCTS`（2 项：32 B `GpuHudPrimitive`、16 B `GpuHudTile`） | `hud_structs.slang` | `hud_struct_checks.rs`，由 [render-post/src/hud.rs](../../crates/render-post/src/hud.rs) 校验 [engine-hud](engine-hud.md) 类型 |
+| [SHARED_STRUCTS](../../crates/engine-shader-build/src/structs/core.rs) | `engine_structs.slang` | [engine-render-core 的 snapshot](../../crates/engine-render-core/src/snapshot.rs) |
+| [VFX_STRUCTS](../../crates/engine-shader-build/src/structs/vfx_hud.rs) | `vfx_structs.slang` | [Niagara 状态](../../crates/render-effects/src/niagara/state.rs) |
+| [HUD_STRUCTS](../../crates/engine-shader-build/src/structs/vfx_hud.rs) | `hud_structs.slang` | [HUD 合成](../../crates/render-post/src/hud.rs) |
 
-`HudPush` 为独立 40 B 推送常量，由 SPIR-V 反射校验，不计入共享结构表。
+### 编译、补丁与发布
 
-### 实现机制
+调度前检查每个输出文件名和 Rust 符号名的唯一性。工作线程按共享游标领取目标，数量由 `NUM_JOBS` 或系统可用并行度决定，非空时最多每个目标一个线程。编译参数固定为列主序、`-fvk-use-scalar-layout`、`-O2` 和 SPIR-V 1.6。
 
-#### 传递着色器依赖闭包扫描与并行 `slangc` 调度
-
-1. **DFS 依赖扫描（`shader_dependencies` / `emit_transitive_shader_watches`）**　从目标列表对应的 `shaders/` 分类路径 `.slang` 文件出发，逐行解析 `#include "..."`（优先当前目录，回退至 `shaders/` 根目录）与 `import core.common;`（映射为 `shaders/core/common.slang`），仅对物理存在的文件（`path.is_file()`）剥离 Windows `\\?\` Verbatim 前缀后输出 `cargo:rerun-if-changed=`，跳过生成于 `OUT_DIR` 的 `engine_layout.slang`、`engine_structs.slang`、`vfx_structs.slang` 与 `hud_structs.slang`。通过 `BTreeSet` 去重并确定输出顺序；源码或已发现依赖读取失败时显式报错。`ShaderTarget::output_stem` 按阶段生成 `.comp.spv`（Compute）与 `.spv`（Raster）。
-2. **并行编译**　调度前校验同一目标列表内 SPIR-V 输出路径与 Rust 符号名均唯一。线程数取 `NUM_JOBS`（缺省为系统可用并行度）并夹限在 `1..=targets.len()`，在 `std::thread::scope` 内通过共享 `AtomicUsize` 游标动态领取目标调用 `slangc`，随后直接在工作线程内存中执行 `reflect_push_constant_bytes` 反射：
-   ```text
-   slangc [-fp-mode precise] [-DK=V ...] <src> -I shaders -I <OUT_DIR> -O2 -target spirv -profile spirv_1_6 \
-          -matrix-layout-column-major -fvk-use-scalar-layout -entry <entry> -stage <stage> -o <out.spv>
-   ```
-
-#### SPIR-V 解码与 Push Constant 校验
-
-[`src/spirv.rs`](../../crates/engine-shader-build/src/spirv.rs) 将字节流按 4 字节切片拆分为字流与尾部，长度不足 5 个字或存在尾部即拒绝解析，再按小端解码并核对魔数 `0x0723_0203`。
-
-`reflect_push_constant_bytes` 收集类型、常量、数组/矩阵步长与成员偏移，`PushLayout::size` 递归计算成员最大结束位置（无 Push Constant 的阶段返回 `0`）。若存在 Push Constant 声明但指针类型无效或结构体成员缺少 `Offset` 修饰，构建直接报告对应类型或字段编号，避免低估推送区大小。
-
-#### SPIR-V 二进制级 `PerPrimitiveEXT` 注入（`inject_per_primitive_ext`）
-
-针对 Vulkan Mesh Shader 管线中逐图元输出传入 Fragment Shader 时 Slang 未自动附带 `PerPrimitiveEXT` 的场景，重写 32 位 SPIR-V 字流：
-
-1. **第一遍线性扫描**（从 `word = 5` 开始，按 `word_count = w >> 16`、`opcode = w & 0xFFFF` 步进）：
-   - 检测 `OpCapability(17) MeshShadingEXT(5283)` 与 `OpExtension(10) "SPV_EXT_mesh_shader"`；
-   - 记录所有 `StorageClass == Input(1)` 的 `OpVariable(59)` 结果 `%id`；
-   - 记录所有 `OpDecorate(71)` 上的 `Location(30)` 映射 `%id -> loc` 及已有 `PerPrimitiveEXT(5271)` 集合。
-2. **第二遍保段序重写与缺失拦截**　对 `per_primitive` 中的每个目标 `Location`，若位于接口块成员的 `OpMemberDecorate` 或未匹配到独立输入 `OpVariable`，立即返回错误阻断构建；否则按 SPIR-V 指令段序插入 `OpCapability MeshShadingEXT`（2 字）、4 字节对齐的 `OpExtension "SPV_EXT_mesh_shader\0"`（6 字）以及各目标 `%id` 的 `OpDecorate %id PerPrimitiveEXT`（3 字）。
+1. 带逐图元输入的片元阶段先执行 `inject_per_primitive_ext`。它按 `Location` 匹配独立输入变量，按 ID 顺序补齐 `PerPrimitiveEXT` 装饰以及需要的扩展和能力。已补齐的模块重复处理保持字节一致。缺失、仅为输出或仅存在于接口块成员的位置会报错。
+2. `reflect_push_constant_bytes` 核对小端字流的长度、魔数和指令边界。推送变量须通过匹配存储类别的指针指向结构。显式栈按依赖顺序计算类型跨度，复用同一类型的结果，按数组和矩阵步长、成员偏移求最大结束字节。按值循环、缺失偏移、跨度运算溢出或超过引擎 128 B 上限均中止构建。无推送变量时跨度为零。
+3. 全部目标成功后按注册顺序写出 `compiled_shaders.rs`。每个目标同时提供字节码和 `<SYM>_PUSH_BYTES`。例如 [HudPush](../../crates/render-post/src/hud.rs) 通过 [assert_push_abi!](../../crates/engine-render-core/src/lib.rs) 与 `HUD_COMP_PUSH_BYTES` 比较。该断言检查总跨度，字段语义仍需单独核对。
 
 ## 修改与扩展
 
-新增共享字段要同时维护 Rust 定义、生成表、偏移断言及每个消费管线。新增着色器从所属包的构建脚本登记入口，并测试共享头的传递重编译。避免提交本机生成副本。
-
-### 源码布局
-
-| 源码文件 | 核心公开类型与函数 | 职责说明 |
-| :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-shader-build/src/lib.rs) | `ShaderTarget`（含 `.define(k, v)` / `.precise()`）、`compile_crate_shaders`、`shader_dependencies` | 编译目标 DSL、传递依赖追踪、并发 `slangc` 调度与单目标编译入口 `compile_target` |
-| [`src/spirv.rs`](../../crates/engine-shader-build/src/spirv.rs) | `inject_per_primitive_ext`、`reflect_push_constant_bytes` | 32 位 SPIR-V 字流解码、`PushLayout` 推送常量跨度反射（`<= 128 B`）与 `PerPrimitiveEXT` 字节码重写 |
-| [`src/tests.rs`](../../crates/engine-shader-build/src/tests.rs) | 构建契约测试 | 覆盖阶段文件名、传递依赖、缺失逐图元输入与结构体偏移 |
-| [`src/structs.rs`](../../crates/engine-shader-build/src/structs.rs) | `FieldType`、`FieldSpec`、`StructSpec`、`write_engine_structs` | 校验 Vulkan Scalar Layout 对齐，生成 Slang 定义及 Rust `size_of` / `offset_of!` 断言 |
-| [`src/structs/core.rs`](../../crates/engine-shader-build/src/structs/core.rs) | `SHARED_STRUCTS` (25 项) | 核心引擎与资产层共享 GPU 结构体 ABI 表 |
-| [`src/structs/vfx_hud.rs`](../../crates/engine-shader-build/src/structs/vfx_hud.rs) | `VFX_STRUCTS` (4 项)、`HUD_STRUCTS` (2 项) | Niagara VFX 与 HUD 共享 GPU 结构体 ABI 表 |
+- 新增阶段可参考 [render-geometry 的目标表](../../crates/render-geometry/build.rs)。`ShaderTarget::cs("geometry/hiz_build")` 使用 `cs_main`，生成 `HIZ_BUILD_COMP` 和 `hiz_build.comp.spv`。其他入口用 `cs_entry`，顶点、网格和片元阶段用 `raster`。`.output_stem()` 保留计算与光栅目标各自的扩展名。
+- 编译变体用 `.define(key, value)`，要求精确舍入的路径沿用 `.precise()`。在管线注册点使用新字节码，在推送结构旁核对每个变体的反射常量。新增目标构造形式时同步更新[仓库入口识别](../../crates/engine-runtime/tests/repo_hygiene/lexer.rs)。
+- 修改共享字段时同步维护 Rust 定义、布局表和全部读写管线。新增数组和嵌套结构要先登记依赖的常量与元素结构。只修改源表，生成物由构建脚本更新。
 
 ## 验证与排障
 
-在仓库根目录运行 `cargo test --locked -p engine-shader-build`。
+在仓库根目录按改动范围运行以下检查。
 
-新增目标时在构建脚本使用 `ShaderTarget` 的源路径参数。构建和仓库孤立文件检查共用 `shader_dependencies`，入口相对 `shaders/` 且带后缀，返回去重后的绝对文件路径。新增构造形式时同步迁移[入口识别](../../crates/engine-runtime/tests/repo_hygiene/lexer.rs)。
+| 命令 | 通过时覆盖 |
+| --- | --- |
+| `cargo test --locked -p engine-shader-build` | [合成字节码和依赖闭包](../../crates/engine-shader-build/src/tests.rs)、共享表生成和嵌套数组对齐 |
+| `cargo test --locked -p engine-runtime --test repo_hygiene shader_directory_layout_and_no_orphans` | 生产编译目标和设备测试入口可达全部着色器源文件 |
+| `cargo build --locked -p engine-runtime` | 重建受影响的着色器包，编译 Rust 布局和推送常量断言 |
 
-反射失败时先定位目标与首个不一致字段，再看布局模式和编译参数。改公共头时重建全部依赖包，确认没有遗漏的着色器目标。
+反射错误先查目标、类型编号和字段偏移。生成物等价性可逐包比较共享头、布局断言、推送常量值和 SPIR-V 字节。构建通过后，渲染结果和设备兼容性按[真机检查](engine-gpu-tests.md)验证。

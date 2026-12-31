@@ -97,7 +97,9 @@ impl ShaderTarget {
 /// [`engine_gpu_abi::ALL_SLANG_TABLES`].
 fn write_engine_layout(out_dir: &Path) {
     let mut header = String::new();
+    let mut names = HashSet::new();
     for &(name, value) in engine_gpu_abi::ALL_SLANG_TABLES.iter().copied().flatten() {
+        assert!(names.insert(name), "duplicate Slang constant {name}");
         writeln!(header, "static const uint {name} = {value}u;").unwrap();
     }
     fs::write(out_dir.join("engine_layout.slang"), header).expect("write shared GPU layout");
@@ -108,11 +110,47 @@ fn clean_watch_path(path: &Path) -> PathBuf {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
     {
-        if let Some(s) = resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-            return PathBuf::from(s);
+        if let Some(path) = resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            if let Some(share) = path.strip_prefix(r"UNC\") {
+                return PathBuf::from(format!(r"\\{share}"));
+            }
+            if Path::new(path).is_absolute() {
+                return PathBuf::from(path);
+            }
         }
     }
     resolved
+}
+
+fn dependency_path(
+    line: &str,
+    parent: &Path,
+    shader_dir: &Path,
+    watched: &BTreeSet<PathBuf>,
+) -> Option<PathBuf> {
+    let line = line.trim_start();
+    let candidate = if let Some(rest) = line.strip_prefix('#') {
+        let rest = rest.trim_start().strip_prefix("include")?.trim_start();
+        let (quoted, _) = rest.strip_prefix('"')?.split_once('"')?;
+        let local = parent.join(quoted);
+        if watched.contains(&local) {
+            return None;
+        }
+        if local.is_file() {
+            return Some(local);
+        }
+        shader_dir.join(quoted)
+    } else {
+        let rest = line
+            .strip_prefix("import")?
+            .strip_prefix(char::is_whitespace)?;
+        let module = rest.split_once(';').map_or(rest, |(name, _)| name).trim();
+        if module.is_empty() || module.contains(char::is_whitespace) {
+            return None;
+        }
+        shader_dir.join(format!("{}.slang", module.replace('.', "/")))
+    };
+    (!watched.contains(&candidate) && candidate.is_file()).then_some(candidate)
 }
 
 /// Walk `#include "..."` and `import <module>;` references so each crate's `build.rs`
@@ -125,9 +163,15 @@ pub fn shader_dependencies(
     shader_dir: &Path,
     entries: impl IntoIterator<Item = impl AsRef<Path>>,
 ) -> std::io::Result<BTreeSet<PathBuf>> {
+    // Many stages share an entry or import core.common. Normalize the root
+    // once so the common case can skip both metadata and canonicalization.
+    let shader_dir = clean_watch_path(shader_dir);
     let mut watched = BTreeSet::new();
     let mut queue: Vec<_> = entries.into_iter().map(|p| shader_dir.join(p)).collect();
     while let Some(path) = queue.pop() {
+        if watched.contains(&path) {
+            continue;
+        }
         let clean = clean_watch_path(&path);
         if !watched.insert(clean.clone()) {
             continue;
@@ -138,31 +182,10 @@ pub fn shader_dependencies(
                 format!("read shader dependency {}: {e}", clean.display()),
             )
         })?;
-        let parent = clean.parent().unwrap_or(shader_dir);
+        let parent = clean.parent().unwrap_or(&shader_dir);
         for line in src.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("#include") {
-                let rest = rest.trim();
-                if let Some(quoted) = rest.strip_prefix('"').and_then(|s| s.split('"').next()) {
-                    let local = parent.join(quoted);
-                    if local.is_file() {
-                        queue.push(local);
-                    } else {
-                        let global = shader_dir.join(quoted);
-                        if global.is_file() {
-                            queue.push(global);
-                        }
-                    }
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("import ") {
-                let module = rest.split_once(';').map_or(rest, |(name, _)| name).trim();
-                if !module.is_empty() && !module.contains(' ') {
-                    let rel = format!("{}.slang", module.replace('.', "/"));
-                    let candidate = shader_dir.join(&rel);
-                    if candidate.is_file() {
-                        queue.push(candidate);
-                    }
-                }
+            if let Some(dependency) = dependency_path(line, parent, &shader_dir, &watched) {
+                queue.push(dependency);
             }
         }
     }
@@ -189,8 +212,8 @@ pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
     write_engine_layout(&out_dir);
     structs::write_engine_structs(&out_dir);
 
-    let mut outputs = HashSet::new();
-    let mut symbols = HashSet::new();
+    let mut outputs = HashSet::with_capacity(targets.len());
+    let mut symbols = HashSet::with_capacity(targets.len());
     for t in targets {
         assert!(
             outputs.insert(&t.output),
@@ -205,6 +228,14 @@ pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
     }
 
     let compiler = env::var_os("SLANGC").unwrap_or_else(|| "slangc".into());
+    // A compiler replaced in place leaves SLANGC unchanged. Never register
+    // a bare command found through PATH as a nonexistent file in this crate.
+    if Path::new(&compiler).is_file() {
+        println!(
+            "cargo:rerun-if-changed={}",
+            clean_watch_path(Path::new(&compiler)).display()
+        );
+    }
     let push_sizes: Vec<AtomicUsize> = (0..targets.len()).map(|_| AtomicUsize::new(0)).collect();
     let next_idx = AtomicUsize::new(0);
 
@@ -234,7 +265,7 @@ pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
         let push_bytes = push_sizes[idx].load(Ordering::Relaxed);
         writeln!(
             code,
-            "pub const {}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{}\"));\n#[allow(dead_code)]\npub const {}_PUSH_BYTES: usize = {};",
+            "pub const {}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{}\"));\npub const {}_PUSH_BYTES: usize = {};",
             t.symbol, t.output, t.symbol, push_bytes
         )
         .unwrap();
@@ -275,13 +306,17 @@ fn compile_target(t: &ShaderTarget, compiler: &OsStr, shader_dir: &Path, out_dir
         .arg("-o")
         .arg(&dst)
         .status()
-        .expect("invoke slangc");
-    assert!(status.success(), "slangc failed on {file}:{}", t.entry);
-    let raw = fs::read(&dst).expect("read compiled SPIR-V");
+        .unwrap_or_else(|e| panic!("invoke {compiler:?} for {file}:{}: {e}", t.entry));
+    assert!(
+        status.success(),
+        "slangc failed on {file}:{} ({status})",
+        t.entry
+    );
+    let raw = fs::read(&dst).unwrap_or_else(|e| panic!("read {}: {e}", dst.display()));
     let bytes = if !t.per_primitive.is_empty() {
         let patched = spirv::inject_per_primitive_ext(&raw, t.per_primitive)
             .unwrap_or_else(|e| panic!("PerPrimitiveEXT patch failed for {file}: {e}"));
-        fs::write(&dst, &patched).expect("write patched SPIR-V");
+        fs::write(&dst, &patched).unwrap_or_else(|e| panic!("write {}: {e}", dst.display()));
         patched
     } else {
         raw

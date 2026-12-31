@@ -16,6 +16,12 @@ pub mod dag_limits {
 // GPUScene index. Wide entries use one pass bit and a compacted draw slot.
 pub const VIS_DIRECT_PRIM_BITS: u32 = 13;
 pub const VIS_INDEXED_PRIM_BITS: u32 = 16;
+// A wide visibility entry stores the instance and the segment number together.
+// The same draw may still take the direct path for its first primitives.
+const _: () = assert!(
+    VIS_DIRECT_PRIM_BITS <= VIS_INDEXED_PRIM_BITS
+        && (30 - VIS_DIRECT_PRIM_BITS) + (29 - VIS_INDEXED_PRIM_BITS) <= u32::BITS
+);
 /// Persistent Two-Ended GPUScene capacity: dynamic entities grow up from `0`,
 /// static/FastGeo blocks grow down from `GPU_MAX_INSTANCES`.
 pub const GPU_MAX_INSTANCES: u32 = 131_072;
@@ -70,7 +76,8 @@ pub const DAG_CELL_WIDTH: u32 = 32;
 pub const DAG_ROW_GROUPS: u32 = 32_768;
 /// VisBuffer64 reserves 21 bits per triangle queue (pass and HW/SW are separate).
 pub const DAG_TRI_LIMIT: u32 = 1 << 21;
-pub const DAG_BRICK_LIMIT: u32 = 524_288;
+/// packVisBrick reserves 19 bits for a job before its 3 brick and 6 cell bits.
+pub const DAG_BRICK_LIMIT: u32 = 1 << 19;
 pub const DAG_FANOUT: u32 = layout_word(dag_limits::MAX_BVH_FANOUT);
 pub const DAG_MAX_VERTICES: u32 = layout_word(dag_limits::MAX_MESHLET_VERTS);
 pub const DAG_MAX_TRIANGLES: u32 = layout_word(dag_limits::MAX_MESHLET_TRIS);
@@ -639,6 +646,22 @@ pub mod feedback {
         AUDIT_VM_PROGRAMS: usize = 141;
     }
     pub const WORD_COUNT: usize = AUDIT_VM_PROGRAMS + 1;
+    // Check every exported slot, including counters between the group boundaries
+    // below. Only demand and reflection occupy four words in the packed packet.
+    const _: () = {
+        let mut index = 0;
+        let mut next = 0;
+        while index < SLANG.len() {
+            let word = SLANG[index].1 as usize;
+            assert!(word == next, "overlap or gap in feedback packet");
+            next += match word {
+                SHADOW_DEMAND | RESAMPLE_REFLECTION => 4,
+                _ => 1,
+            };
+            index += 1;
+        }
+        assert!(next == WORD_COUNT);
+    };
     const _: () = assert!(
         RESAMPLE_REFLECTION + 4 == GI_SCREEN_FIRST
             && GI_SCREEN_FIRST + 8 == GI_LIT_MIXED

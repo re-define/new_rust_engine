@@ -2,8 +2,6 @@
 
 use super::{FieldSpec as F, FieldType as T, StructSpec};
 
-const VSM_LEVELS_COUNT: usize = engine_gpu_abi::VSM_PAGE_WIDTHS.len();
-
 pub(super) const SHARED_STRUCTS: &[StructSpec] = &[
     // 1. 24-byte slim static vertex
     StructSpec {
@@ -64,16 +62,7 @@ pub(super) const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("prev_view_proj", T::Float4x4),
             F::same("shadow_direction_radius", T::Float4),
             F::same("shadow_view_proj_far", T::Float4x4),
-            F::same(
-                "frustum_planes",
-                T::Array {
-                    elem: "float4",
-                    count_expr: "6",
-                    count_val: 6,
-                    elem_size: 16,
-                    elem_align: 4,
-                },
-            ),
+            F::array("frustum_planes", T::Float4, "6"),
             F::same("camera_world_pos", T::Float4),
             F::same("sun_dir_and_hour", T::Float4),
             F::same("camera_response", T::Float4),
@@ -227,14 +216,7 @@ pub(super) const SHARED_STRUCTS: &[StructSpec] = &[
         expected_size: 100,
         fields: &[
             F::same("dst_slot", T::U32),
-            F::same(
-                "inst",
-                T::Struct {
-                    slang: "GpuDrawInstance",
-                    size: 96,
-                    align: 4,
-                },
-            ),
+            F::same("inst", T::Struct("GpuDrawInstance")),
         ],
     },
     // 12. Global world surface parameters, including the dry palette transform.
@@ -297,16 +279,7 @@ pub(super) const SHARED_STRUCTS: &[StructSpec] = &[
         expected_size: 176,
         fields: &[
             F::same("world_to_sun", T::Float4x4),
-            F::same(
-                "levels",
-                T::Array {
-                    elem: "int4",
-                    count_expr: "VSM_LEVELS",
-                    count_val: VSM_LEVELS_COUNT,
-                    elem_size: 16,
-                    elem_align: 4,
-                },
-            ),
+            F::array("levels", T::Int4, "VSM_LEVELS"),
             F::same("limits", T::Uint4),
             F::same("view_center", T::Float4),
         ],
@@ -469,16 +442,7 @@ pub(super) const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("active_surface_vol", T::U32),
             F::same("active_height_vol", T::U32),
             F::same("pad0", T::U32),
-            F::same(
-                "volumes",
-                T::Array {
-                    elem: "GpuRvtVolume",
-                    count_expr: "RVT_MAX_VOLUMES",
-                    count_val: engine_gpu_abi::rvt::MAX_VOLUMES as usize,
-                    elem_size: 96,
-                    elem_align: 8,
-                },
-            ),
+            F::array("volumes", T::Struct("GpuRvtVolume"), "RVT_MAX_VOLUMES"),
         ],
     },
 ];

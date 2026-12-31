@@ -6,6 +6,7 @@
 mod core;
 mod vfx_hud;
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -19,90 +20,72 @@ enum FieldType {
     Float3,
     Float4,
     Int3,
+    Int4,
     Uint4,
     Float4x4,
-    Array {
-        elem: &'static str,
-        count_expr: &'static str,
-        count_val: usize,
-        elem_size: usize,
-        elem_align: usize,
-    },
-    Struct {
-        slang: &'static str,
-        size: usize,
-        align: usize,
-    },
+    Struct(&'static str),
 }
 
 impl FieldType {
-    const fn size(self) -> usize {
+    /// Slang spelling, byte size and scalar alignment. Named types must have
+    /// already been emitted and validated in this header.
+    fn scalar_layout(
+        self,
+        structs: &HashMap<&str, (usize, usize)>,
+    ) -> (&'static str, usize, usize) {
         match self {
-            Self::F32 | Self::U32 => 4,
-            Self::U64 | Self::Float2 => 8,
-            Self::Float3 | Self::Int3 => 12,
-            Self::Float4 | Self::Uint4 => 16,
-            Self::Float4x4 => 64,
-            Self::Array {
-                count_val,
-                elem_size,
-                ..
-            } => count_val * elem_size,
-            Self::Struct { size, .. } => size,
-        }
-    }
-
-    const fn align(self) -> usize {
-        match self {
-            Self::F32
-            | Self::U32
-            | Self::Float2
-            | Self::Float3
-            | Self::Float4
-            | Self::Int3
-            | Self::Uint4
-            | Self::Float4x4 => 4,
-            Self::U64 => 8,
-            Self::Array { elem_align, .. } => elem_align,
-            Self::Struct { align, .. } => align,
-        }
-    }
-
-    fn write_slang_field(self, out: &mut String, name: &str, offset: usize) {
-        let ty = match self {
-            Self::F32 => "float",
-            Self::U32 => "uint",
-            Self::U64 => "uint64_t",
-            Self::Float2 => "float2",
-            Self::Float3 => "float3",
-            Self::Float4 => "float4",
-            Self::Int3 => "int3",
-            Self::Uint4 => "uint4",
-            Self::Float4x4 => "float4x4",
-            Self::Struct { slang, .. } => slang,
-            Self::Array {
-                elem, count_expr, ..
-            } => {
-                writeln!(out, "    {elem} {name}[{count_expr}]; // +{offset}").unwrap();
-                return;
+            Self::F32 => ("float", 4, 4),
+            Self::U32 => ("uint", 4, 4),
+            Self::U64 => ("uint64_t", 8, 8),
+            Self::Float2 => ("float2", 8, 4),
+            Self::Float3 => ("float3", 12, 4),
+            Self::Float4 => ("float4", 16, 4),
+            Self::Int3 => ("int3", 12, 4),
+            Self::Int4 => ("int4", 16, 4),
+            Self::Uint4 => ("uint4", 16, 4),
+            Self::Float4x4 => ("float4x4", 64, 4),
+            Self::Struct(name) => {
+                let &(size, align) = structs
+                    .get(name)
+                    .unwrap_or_else(|| panic!("undefined Slang struct {name}"));
+                (name, size, align)
             }
-        };
-        writeln!(out, "    {ty} {name}; // +{offset}").unwrap();
+        }
     }
+}
+
+// Array declarations and their Rust offset checks use the same literal or
+// generated uint. Do not duplicate the numeric value in the schema.
+fn array_length(expr: &str) -> usize {
+    expr.parse::<u32>()
+        .ok()
+        .or_else(|| {
+            engine_gpu_abi::ALL_SLANG_TABLES
+                .iter()
+                .copied()
+                .flatten()
+                .find_map(|&(name, value)| (name == expr).then_some(value))
+        })
+        .filter(|&n| n != 0)
+        .unwrap_or_else(|| panic!("invalid Slang array length {expr}")) as usize
 }
 
 struct FieldSpec {
     slang_name: &'static str,
     rust_field: Option<&'static str>,
     ty: FieldType,
+    array_len: Option<&'static str>,
 }
 
 impl FieldSpec {
     const fn same(name: &'static str, ty: FieldType) -> Self {
+        Self::mapped(name, name, ty)
+    }
+
+    const fn array(name: &'static str, ty: FieldType, count: &'static str) -> Self {
         Self {
-            slang_name: name,
-            rust_field: Some(name),
-            ty,
+            array_len: Some(count),
+            ..Self::same(name, ty)
         }
     }
 
@@ -111,6 +94,7 @@ impl FieldSpec {
             slang_name,
             rust_field: Some(rust_field),
             ty,
+            array_len: None,
         }
     }
 
@@ -119,6 +103,7 @@ impl FieldSpec {
             slang_name,
             rust_field: None,
             ty,
+            array_len: None,
         }
     }
 }
@@ -156,6 +141,7 @@ fn render_struct_table(specs: &[StructSpec]) -> (String, String) {
          const _: () = {\n",
     );
 
+    let mut layouts = HashMap::new();
     for spec in specs {
         let mut offset = 0usize;
         let mut max_align = 1usize;
@@ -174,7 +160,7 @@ fn render_struct_table(specs: &[StructSpec]) -> (String, String) {
         .unwrap();
 
         for field in spec.fields {
-            let align = field.ty.align();
+            let (ty, mut size, align) = field.ty.scalar_layout(&layouts);
             max_align = max_align.max(align);
             assert!(
                 offset.is_multiple_of(align),
@@ -182,9 +168,14 @@ fn render_struct_table(specs: &[StructSpec]) -> (String, String) {
                 spec.slang_name,
                 field.slang_name
             );
-            field
-                .ty
-                .write_slang_field(&mut slang, field.slang_name, offset);
+            write!(slang, "    {ty} {}", field.slang_name).unwrap();
+            if let Some(count) = field.array_len {
+                write!(slang, "[{count}]").unwrap();
+                size = size
+                    .checked_mul(array_length(count))
+                    .expect("ABI array size overflow");
+            }
+            writeln!(slang, "; // +{offset}").unwrap();
             if let Some(rust_field) = field.rust_field {
                 writeln!(
                     checks,
@@ -193,7 +184,7 @@ fn render_struct_table(specs: &[StructSpec]) -> (String, String) {
                 )
                 .unwrap();
             }
-            offset += field.ty.size();
+            offset = offset.checked_add(size).expect("ABI struct size overflow");
         }
 
         assert!(
@@ -205,6 +196,13 @@ fn render_struct_table(specs: &[StructSpec]) -> (String, String) {
             offset, spec.expected_size,
             "ABI size mismatch for {} (computed {offset}, expected {})",
             spec.slang_name, spec.expected_size
+        );
+        assert!(
+            layouts
+                .insert(spec.slang_name, (offset, max_align))
+                .is_none(),
+            "duplicate Slang struct {}",
+            spec.slang_name
         );
         writeln!(slang, "}};\n").unwrap();
     }
@@ -225,6 +223,9 @@ mod tests {
         assert!(slang.contains("struct GpuDrawInstance {"));
         assert!(slang.contains("struct GpuVisFrameDesc {"));
         assert!(slang.contains("struct GpuVsmFrame {"));
+        assert!(slang.contains("int4 levels[VSM_LEVELS]; // +64"));
+        assert!(slang.contains("GpuRvtVolume volumes[RVT_MAX_VOLUMES]; // +16"));
+        assert!(slang.contains("GpuDrawInstance inst; // +4"));
         assert!(checks.contains("std::mem::size_of::<crate::GpuCamera>() == 864"));
         assert!(checks.contains("std::mem::offset_of!(crate::GpuCamera, atmosphere_bda) == 824"));
         assert!(checks.contains("std::mem::size_of::<crate::GpuAssemblyPart>() == 64"));
@@ -246,11 +247,35 @@ mod tests {
         assert!(vfx_slang.contains("struct GpuVfxEmitterDesc {"));
         assert!(vfx_slang.contains("struct GpuVfxSpawnBatch {"));
         assert!(vfx_slang.contains("struct GpuVfxRibbonQuad {"));
+        assert!(vfx_slang.contains("float4 color_stops[4]; // +128"));
         assert!(vfx_checks.contains("std::mem::size_of::<engine_vfx::GpuVfxParticle>() == 64"));
         assert!(
             vfx_checks.contains(
                 "std::mem::offset_of!(engine_vfx::GpuVfxEmitterDesc, color_stops) == 128"
             )
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "hidden padding before Outer.items (offset 4, align 8)")]
+    fn nested_arrays_inherit_the_alignment_of_the_declared_element() {
+        const SCHEMA: &[StructSpec] = &[
+            StructSpec {
+                slang_name: "Inner",
+                rust_path: "Inner",
+                expected_size: 8,
+                fields: &[FieldSpec::same("address", FieldType::U64)],
+            },
+            StructSpec {
+                slang_name: "Outer",
+                rust_path: "Outer",
+                expected_size: 20,
+                fields: &[
+                    FieldSpec::same("count", FieldType::U32),
+                    FieldSpec::array("items", FieldType::Struct("Inner"), "2"),
+                ],
+            },
+        ];
+        render_struct_table(SCHEMA);
     }
 }

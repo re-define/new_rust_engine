@@ -29,16 +29,7 @@ pub(super) const VFX_STRUCTS: &[StructSpec] = &[
             F::same("attractor_pos_strength", T::Float4),
             F::same("bounce_render", T::Float4),
             F::same("render_flags", T::Uint4),
-            F::same(
-                "color_stops",
-                T::Array {
-                    elem: "float4",
-                    count_expr: "4",
-                    count_val: 4,
-                    elem_size: 16,
-                    elem_align: 4,
-                },
-            ),
+            F::array("color_stops", T::Float4, "4"),
             F::same("size_stops", T::Float4),
             F::same("extra", T::Float4),
             F::same("pad0", T::Float4),
