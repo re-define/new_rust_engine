@@ -12,6 +12,7 @@ mod studio_session;
 use anyhow::{Context, Result};
 use cli::{Mode, Options};
 use engine_harness::ensure_parent_dir;
+use engine_runtime::assets::ArchiveDirs;
 use engine_runtime::scene::{SceneClock, SceneRegistry};
 use packages::{StudioScene, catalog, resolve_root};
 use std::path::{Path, PathBuf};
@@ -162,7 +163,11 @@ fn dispatch_mode(
     match args.mode {
         Mode::Bake => bake::run_bake_dags(&assets, vec![scene]),
         Mode::CookCells(path) => {
-            let (ctx, _) = scene.build_cpu(&assets, run.npcs, Some(assets.join("baked_dag")))?;
+            let (ctx, _) = scene.build_cpu(
+                &assets,
+                run.npcs,
+                Some(assets.join(ArchiveDirs::DEV_DAG_DIR)),
+            )?;
             let count = scene.cook_cells(&ctx.world, &ctx.assets, &path, run.npcs)?;
             let rows = ctx
                 .world

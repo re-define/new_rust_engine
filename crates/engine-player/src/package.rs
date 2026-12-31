@@ -16,6 +16,7 @@ use std::{
 #[cfg(test)]
 mod tests;
 
+pub(crate) const DAG_DIR: &str = "baked_dags";
 const INDEX: &str = "package.json";
 const MANIFEST: &str = "data/game.json";
 
@@ -112,6 +113,8 @@ fn scan(
 }
 
 impl Index {
+    const VERSION: u32 = 1;
+
     fn build(dir: &Path, executable: &str) -> Result<Self> {
         let mut files = BTreeMap::new();
         scan(dir, executable, |path, key, _| {
@@ -122,7 +125,7 @@ impl Index {
             Ok(())
         })?;
         Ok(Self {
-            version: 1,
+            version: Self::VERSION,
             executable: executable.into(),
             files,
         })
@@ -138,11 +141,15 @@ impl Index {
         );
         let mut expected: Self = read_json(&index)?;
         ensure!(
-            expected.version == 1
-                && exe
-                    .file_name()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&expected.executable)),
-            "incompatible package or executable name"
+            expected.version == Self::VERSION,
+            "unsupported {INDEX} version {}, expected {}",
+            expected.version,
+            Self::VERSION
+        );
+        ensure!(
+            exe.file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&expected.executable)),
+            "incompatible executable name for {INDEX}"
         );
         // Consume the private map as files match. No second index, hashing
         // unlisted payloads or reading files whose size already disagrees.
@@ -343,7 +350,10 @@ pub(crate) fn export<P: GameProject>(
     // cold aggregates. Temporary source reduction meshes are not distributable.
     let staged = Project::open::<P>(&root.join(MANIFEST), None)?;
     let ctx = verify(&staged)?;
-    let mut baker = OfflineBaker::new(data.join("baked_dags"), data.join("baked_vtex"))?;
+    let mut baker = OfflineBaker::new(
+        data.join(DAG_DIR),
+        data.join(engine_assets::ArchiveDirs::VTEX_DIR),
+    )?;
     let bake = baker.bake_registry(&ctx.assets, &ctx.workers)?;
     drop(ctx);
     let binary = &project.manifest.export.executable;

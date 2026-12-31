@@ -16,6 +16,11 @@ pub struct ArchiveDirs {
 }
 
 impl ArchiveDirs {
+    /// Host-independent directory names. Published games own their separate DAG path.
+    pub const DEV_DAG_DIR: &str = "baked_dag";
+    pub const VTEX_DIR: &str = "baked_vtex";
+    pub const PIPELINE_CACHE_DIR: &str = "pipeline_cache";
+
     pub fn cache(path: impl Into<PathBuf>) -> Self {
         Self {
             installed: None,

@@ -116,7 +116,7 @@ fn archive_dirs(
         }
     };
     Ok(engine_assets::ArchiveDirs {
-        installed: install.map(|dir| dir.join("data/baked_dags")),
+        installed: install.map(|dir| dir.join("data").join(package::DAG_DIR)),
         writable,
     })
 }
@@ -128,7 +128,7 @@ fn prepare_cache(dir: &Path, install: Option<&Path>) -> Result<PathBuf> {
     check_output(dir, install)?;
     std::fs::create_dir_all(dir).with_context(|| format!("create cache {}", dir.display()))?;
     let root = dir.canonicalize()?;
-    let dags = root.join("baked_dags");
+    let dags = root.join(package::DAG_DIR);
     let probe = |path: &Path| {
         tempfile::NamedTempFile::new_in(path)
             .and_then(|file| file.close())
@@ -137,9 +137,9 @@ fn prepare_cache(dir: &Path, install: Option<&Path>) -> Result<PathBuf> {
     probe(&root)?;
     for path in [
         dags.clone(),
-        dags.join("hlod"),
-        root.join("baked_vtex"),
-        root.join("pipeline_cache"),
+        dags.join(engine_world::static_scene::ReductionCache::DIRECTORY),
+        root.join(engine_assets::ArchiveDirs::VTEX_DIR),
+        root.join(engine_assets::ArchiveDirs::PIPELINE_CACHE_DIR),
     ] {
         if output_exists(&path)? {
             check_output(&path, install)?;

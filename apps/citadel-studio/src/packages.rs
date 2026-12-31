@@ -1,5 +1,6 @@
 //! Studio composition root. Only this file links the built-in builders.
 use anyhow::Result;
+use engine_runtime::assets::ArchiveDirs;
 use engine_runtime::scene::SceneClock;
 use engine_runtime::{
     EngineConfig, EngineRuntime,
@@ -122,7 +123,7 @@ pub fn config(assets: &Path, run: &StudioRun) -> EngineConfig {
         validation: run.validation.clone(),
         width,
         height,
-        dag_dirs: engine_runtime::assets::ArchiveDirs::cache(assets.join("baked_dag")),
+        dag_dirs: ArchiveDirs::cache(assets.join(ArchiveDirs::DEV_DAG_DIR)),
         ..Default::default()
     }
 }

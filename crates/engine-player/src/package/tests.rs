@@ -53,7 +53,20 @@ fn player_rejects_shadowed_file_records_in_an_otherwise_valid_index() -> Result<
     let exe = root.join("Sandbox.exe");
     fs::write(&exe, b"compiled")?;
     fs::create_dir(root.join("data"))?;
-    let json = serde_json::to_string(&Index::build(root, "Sandbox.exe")?)?;
+    let index = Index::build(root, "Sandbox.exe")?;
+    let mut unsupported = serde_json::to_value(&index)?;
+    assert_eq!(unsupported["version"], 1);
+    unsupported["version"] = json!(2);
+    fs::write(root.join(INDEX), serde_json::to_vec(&unsupported)?)?;
+    let error = Index::read(&exe).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported package.json version 2"),
+        "{error:#}"
+    );
+
+    let json = serde_json::to_string(&index)?;
     let bad = json.replacen(
         r#""files":{"#,
         r#""files":{"Sandbox.exe":{"bytes":0,"sha256":"wrong"},"#,
@@ -227,10 +240,20 @@ fn project_and_replay_enforce_action_edges_and_cancel_stale_input() -> Result<()
 fn reject_incompatible_projects_and_conflicting_cli_modes_before_loading() -> Result<()> {
     let root = tempfile::tempdir()?;
     create_new_project(&root.path().join("zone"), "Sandbox")?;
-    let mut cases = vec![
+    for path in ["assets", "GAME.JSON", "baked_dags", "BAKED_VTEX"] {
+        let mut document = manifest();
+        document["entry"] = json!(format!("{path}/scene.json"));
+        let Err(error) = write_project(root.path(), document) else {
+            panic!("reserved entry accepted: {path}")
+        };
+        assert!(
+            error.to_string().contains("reserved data directory"),
+            "{path}: {error:#}"
+        );
+    }
+    let cases = [
         ("/version", json!(0)),
         ("/logic", json!("unlinked")),
-        ("/entry", json!("assets/scene.json")),
         ("/entry", json!("../scene.json")),
         ("/assets", json!(["a.bin", "A.bin"])),
         ("/actions/move", json!(["w", "w"])),
@@ -242,7 +265,7 @@ fn reject_incompatible_projects_and_conflicting_cli_modes_before_loading() -> Re
         ("/export/executable", json!("dir/foo.exe")),
         ("/id", json!("con")),
     ];
-    for (path, replacement) in cases.drain(..) {
+    for (path, replacement) in cases {
         let mut document = manifest();
         *document.pointer_mut(path).unwrap() = replacement;
         assert!(write_project(root.path(), document).is_err(), "{path}");
@@ -328,6 +351,12 @@ fn portable_closure_rejects_missing_modified_or_extra_payload_and_isolates_cache
         let cache = fixture.path().join("scratch");
         let mut args = Args::read(["--cache".into(), cache.clone().into_os_string()].into_iter())?;
         let dirs = crate::archive_dirs("sandbox", &args, Some(&install))?;
+        let textures = dirs.sibling(engine_assets::ArchiveDirs::VTEX_DIR);
+        assert_eq!(textures.installed.unwrap(), install.join("data/baked_vtex"));
+        assert_eq!(
+            textures.writable.unwrap(),
+            cache.canonicalize()?.join("baked_vtex")
+        );
         assert_eq!(dirs.installed.unwrap(), install.join("data/baked_dags"));
         assert_eq!(
             dirs.writable.unwrap(),
@@ -340,6 +369,11 @@ fn portable_closure_rejects_missing_modified_or_extra_payload_and_isolates_cache
         assert!(crate::archive_dirs("sandbox", &args, None).is_err());
         let args = Args::read(["--no-cache".into()].into_iter())?;
         let dirs = crate::archive_dirs("sandbox", &args, Some(&install))?;
+        assert!(
+            dirs.sibling(engine_assets::ArchiveDirs::VTEX_DIR)
+                .writable
+                .is_none()
+        );
         assert!(dirs.writable.is_none());
         assert_eq!(fs::read(dirs.installed.unwrap().join("x.ndag"))?, b"cooked");
     }

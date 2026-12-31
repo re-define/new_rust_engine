@@ -4,7 +4,7 @@ use crate::packages::{self, StudioScene};
 use crate::preview_worker::PreviewWorker;
 use anyhow::{Context, Result};
 use engine_runtime::EngineRuntime;
-use engine_runtime::assets::AssetRegistry;
+use engine_runtime::assets::{ArchiveDirs, AssetRegistry};
 use engine_runtime::inventory::build_scene_asset_inventory;
 use engine_runtime::scene::{
     ProjectAssetBindings, SceneAssetEntry, SceneAssetKind, SceneClock, SceneRegistry,
@@ -68,7 +68,7 @@ impl StudioSession {
         assets: Arc<AssetRegistry>,
     ) -> Result<Self> {
         let registry = packages::catalog()?;
-        let preview = PreviewWorker::spawn(assets, assets_root.join("baked_dag"))?;
+        let preview = PreviewWorker::spawn(assets, assets_root.join(ArchiveDirs::DEV_DAG_DIR))?;
         let initial_manifest = canonical_path(active_scene.manifest_path());
         Ok(Self {
             registry,

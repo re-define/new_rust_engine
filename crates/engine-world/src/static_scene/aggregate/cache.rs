@@ -27,9 +27,12 @@ pub struct ReductionCache {
     pub write_errors: usize,
 }
 impl ReductionCache {
+    /// Relative to the writable DAG cache. Checked before starting worker threads.
+    pub const DIRECTORY: &str = "hlod";
+
     pub fn new(path: &Path) -> Self {
         Self {
-            directory: Some(path.join("hlod")),
+            directory: Some(path.join(Self::DIRECTORY)),
             ..Self::default()
         }
     }

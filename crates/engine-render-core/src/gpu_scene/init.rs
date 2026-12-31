@@ -154,10 +154,10 @@ impl GpuSceneCache {
             transient_plan,
             ray_backend,
         } = init;
-        let pipeline_cache_dir = dag_dirs
-            .writable
-            .as_ref()
-            .and_then(|d| d.parent().map(|p| p.join("pipeline_cache")));
+        let pipeline_cache_dir = dag_dirs.writable.as_ref().and_then(|d| {
+            d.parent()
+                .map(|p| p.join(engine_assets::ArchiveDirs::PIPELINE_CACHE_DIR))
+        });
         let pipeline_registry = crate::PipelineRegistry::new(
             Arc::clone(&device),
             bindless.pipeline_layout,
@@ -174,7 +174,7 @@ impl GpuSceneCache {
         // No frame can reference this viewport until the rest of the scene
         // is ready. Return its descriptors even if a later allocation fails.
         let prepare_world = || -> Result<_> {
-            let vtex_dirs = dag_dirs.sibling("baked_vtex");
+            let vtex_dirs = dag_dirs.sibling(engine_assets::ArchiveDirs::VTEX_DIR);
             let vt = VirtualTextureSystem::new(
                 Arc::clone(&device),
                 Arc::clone(&bindless),

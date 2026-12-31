@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use engine_render_api::reconstruction::ReconstructionFactory;
+use engine_runtime::assets::ArchiveDirs;
 use engine_runtime::scene::{SceneClock, ScenePackage, SceneRegistry};
 use engine_runtime::{EngineConfig, EngineRuntime};
 use std::path::{Path, PathBuf};
@@ -69,7 +70,7 @@ impl StudioRun {
             validation: self.validation.clone(),
             width,
             height,
-            dag_dirs: engine_runtime::assets::ArchiveDirs::cache(assets.join("baked_dag")),
+            dag_dirs: ArchiveDirs::cache(assets.join(ArchiveDirs::DEV_DAG_DIR)),
             ..Default::default()
         };
         let (mut engine, clock) =

@@ -1,6 +1,7 @@
 use crate::packages::StudioScene;
 use anyhow::Result;
 use engine_harness::mib;
+use engine_runtime::assets::ArchiveDirs;
 use std::path::Path;
 use std::time::Instant;
 
@@ -10,8 +11,8 @@ use std::time::Instant;
 /// `engine_baker::OfflineBaker`, and persists `.ndag`/`.vtex` caches.
 pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Result<()> {
     let t_all = Instant::now();
-    let baked_dir = assets_root.join("baked_dag");
-    let vtex_dir = assets_root.join("baked_vtex");
+    let baked_dir = assets_root.join(ArchiveDirs::DEV_DAG_DIR);
+    let vtex_dir = assets_root.join(ArchiveDirs::VTEX_DIR);
     let mut baker = engine_baker::OfflineBaker::new(baked_dir.clone(), vtex_dir.clone())?;
     println!(
         "=== NewRustEngine Offline Unified SGGX DAG + Compressed SVT (.vtex) Baker (Pure CPU) ==="

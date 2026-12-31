@@ -1,4 +1,5 @@
 use super::*;
+use engine_runtime::assets::ArchiveDirs;
 use engine_runtime::{EngineRuntime, scene::CelestialFrame};
 use engine_world::static_scene::StaticScene;
 use std::collections::BTreeSet;
@@ -173,7 +174,7 @@ fn cook_and_load_afterlight(
     let assets = packages::assets();
     let source = packages::afterlight()?;
     let expected = {
-        let (ctx, _) = source.build_cpu(&assets, 0, Some(assets.join("baked_dag")))?;
+        let (ctx, _) = source.build_cpu(&assets, 0, Some(assets.join(ArchiveDirs::DEV_DAG_DIR)))?;
         let info = *ctx.world.resource::<scene_afterlight::Inventory>().unwrap();
         // The 128 m district contains 374 source cells including geometry-only tiles.
         assert_eq!(ctx.world.config().chunk_size_m, 128.);

@@ -76,7 +76,7 @@ RGBA8 图像沿用解码器交出的缓冲，Alpha 小于 250 的像素会参与
 
 ### 公共接口契约
 
-[ArchiveDirs](../../crates/engine-assets/src/cache.rs) 为每种格式配置两类目录。几何和纹理使用相同的顺序。先读取 `installed` 中匹配内容键的归档，再查 `writable`。未找到时按当前设备和几何策略生成。只能向 `writable` 发布。两者都为空时直接在内存构建。已安装文件的长度和哈希由[独立宿主](engine-player.md)在载入前核对，索引校验失败不可通过缓存掩盖。
+[ArchiveDirs](../../crates/engine-assets/src/cache.rs) 定义开发用 `baked_dag`、纹理兄弟目录 `baked_vtex` 和只写入用户侧的 `pipeline_cache` 名称。独立包沿用[发布格式](../../crates/engine-player/src/package.rs)的 `baked_dags`。先读取 `installed` 中匹配内容键的归档，再查 `writable`。未找到时按当前设备和几何策略生成。只能向 `writable` 发布。两者都为空时直接在内存构建。已安装文件的长度和哈希由[独立宿主](engine-player.md)在载入前核对，索引校验失败不可通过缓存掩盖。
 
 - **`AssetRegistry` 双层游标协议**　写入通过 `insert_named` / `insert_with_id` 发布不可变 `Arc<T>` 并以 `Ordering::Release` 递增 `revision: AtomicU64`。消费者持值类型 `AssetCursor` 调用 `poll_changes_of::<T>(&mut cursor)` 读取类型隔离环形日志（默认容量 `16,384`），避免大批量网格导入冲刷材质或骨骼窗口。收到 `TypedAssetDelta::Overflowed` 时须执行全量回退同步。
 - **资产预览与只读隔离**　`render_mesh_preview` 通过 `AssetRegistry::mesh_snapshot` 原子取得网格与恢复记录。CPU 顶点/索引已释放时按 `(AssetId, dag_hash)` 缓存或从 `.ndag` `RootPage` 重建三角面，无可用几何时在 `PreviewOutput.stats_lines` 说明原因。`PreviewCamera` 的操作仅影响预览视图，不接收 `World` 或实体变换写权限（工程引用与既有 `placements` 由[engine-sim](engine-sim.md)管理）。

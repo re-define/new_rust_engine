@@ -184,7 +184,10 @@ impl GameManifest {
                     .unwrap()
                     .to_ascii_lowercase()
                     .as_str(),
-                "game.json" | "assets" | "baked_dags" | "baked_vtex"
+                "game.json"
+                    | "assets"
+                    | crate::package::DAG_DIR
+                    | engine_assets::ArchiveDirs::VTEX_DIR
             ),
             "entry collides with reserved data directory"
         );
