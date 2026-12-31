@@ -101,7 +101,7 @@ pub(super) fn collect_voxel_ray_fallback_pages(
                 tail.get(..(hdr.cluster_count as usize).checked_mul(size_of::<GpuMeshlet>())?)
             })
             .context("invalid voxel meshlet range")?;
-        for chunk in meshlets.chunks_exact(size_of::<GpuMeshlet>()) {
+        for chunk in meshlets.as_chunks::<{ size_of::<GpuMeshlet>() }>().0 {
             let m: GpuMeshlet = bytemuck::pod_read_unaligned(chunk);
             if (m.flags & MESHLET_FLAG_VOXEL_BRICKS) == 0 {
                 continue;
