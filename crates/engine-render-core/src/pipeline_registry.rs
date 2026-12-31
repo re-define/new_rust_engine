@@ -11,7 +11,7 @@ use engine_jobs::WorkerPool;
 use engine_rhi::{PipelineHandle, PipelineLayoutHandle};
 use engine_rhi_vulkan::{DeferredDeletionQueue, VulkanDevice, pipelines::PipelinePool};
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -163,7 +163,6 @@ impl PipelineRegistry {
 }
 
 type RetireHook = Box<dyn FnOnce(u64) + Send + Sync>;
-type MakeRetire<T> = Box<dyn FnOnce(Arc<T>) -> RetireHook>;
 
 struct FeatureEntry {
     value: Arc<dyn Any + Send + Sync>,
@@ -186,23 +185,18 @@ impl FeatureStorage {
         &self,
         init: impl FnOnce() -> Result<T>,
     ) -> Result<Arc<T>> {
-        self.get_or_init_inner(false, init, None)
+        self.get_or_init_inner(false, init, None::<fn(&T, u64)>)
     }
 
     /// Get or lazily initialize a persistent feature resource with a timeline-aware retire hook
     /// invoked immediately before the resource is pushed onto `DeferredDeletionQueue` (e.g. bindless slots).
+    /// If another initializer won the race, the unpublished candidate is retired at timeline zero.
     pub fn get_or_init_with_retire<T: Send + Sync + 'static>(
         &self,
         init: impl FnOnce() -> Result<T>,
         on_retire: impl FnOnce(&T, u64) + Send + Sync + 'static,
     ) -> Result<Arc<T>> {
-        self.get_or_init_inner(
-            false,
-            init,
-            Some(Box::new(|val: Arc<T>| {
-                Box::new(move |retire_tl: u64| on_retire(&val, retire_tl)) as RetireHook
-            })),
-        )
+        self.get_or_init_inner(false, init, Some(on_retire))
     }
 
     /// Get or lazily initialize an extent-dependent feature resource.
@@ -211,35 +205,48 @@ impl FeatureStorage {
         &self,
         init: impl FnOnce() -> Result<T>,
     ) -> Result<Arc<T>> {
-        self.get_or_init_inner(true, init, None)
+        self.get_or_init_inner(true, init, None::<fn(&T, u64)>)
     }
 
     fn get_or_init_inner<T: Send + Sync + 'static>(
         &self,
         extent_dependent: bool,
         init: impl FnOnce() -> Result<T>,
-        make_retire: Option<MakeRetire<T>>,
+        retire: Option<impl FnOnce(&T, u64) + Send + Sync + 'static>,
     ) -> Result<Arc<T>> {
-        let key = TypeId::of::<T>();
-        if let Some(existing) = self.entries.lock().unwrap().get(&key) {
-            return Ok(Arc::clone(&existing.value)
-                .downcast::<T>()
-                .expect("FeatureStorage type invariant"));
+        if let Some(existing) = self.get::<T>() {
+            return Ok(existing);
         }
-        // Construct outside the lock so nested feature lookups or parallel compilations never deadlock.
-        let created = Arc::new(init()?);
+        // Compile outside the lock: initialization can look up another feature.
+        let candidate = init()?;
         let mut map = self.entries.lock().unwrap();
-        let entry = map.entry(key).or_insert_with(|| {
-            let on_retire = make_retire.map(|f| f(Arc::clone(&created)));
-            FeatureEntry {
-                value: Arc::clone(&created) as Arc<dyn Any + Send + Sync>,
-                extent_dependent,
-                on_retire,
+        match map.entry(TypeId::of::<T>()) {
+            Entry::Occupied(entry) => {
+                let winner = Arc::clone(&entry.get().value);
+                drop(map);
+                // The candidate never reached a GPU packet. Release its slots
+                // without waiting for another submission or locking out siblings.
+                if let Some(cleanup) = retire {
+                    cleanup(&candidate, 0);
+                }
+                Ok(winner
+                    .downcast::<T>()
+                    .expect("FeatureStorage type invariant"))
             }
-        });
-        Ok(Arc::clone(&entry.value)
-            .downcast::<T>()
-            .expect("FeatureStorage type invariant"))
+            Entry::Vacant(entry) => {
+                let created = Arc::new(candidate);
+                let on_retire = retire.map(|cleanup| {
+                    let value = Arc::clone(&created);
+                    Box::new(move |timeline| cleanup(&value, timeline)) as RetireHook
+                });
+                entry.insert(FeatureEntry {
+                    value: created.clone(),
+                    extent_dependent,
+                    on_retire,
+                });
+                Ok(created)
+            }
+        }
     }
 
     /// Look up an already-initialized feature resource without allocating it.
@@ -306,6 +313,43 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    #[test]
+    fn racing_feature_initializers_retire_only_the_unpublished_candidate_immediately() -> Result<()>
+    {
+        let storage = Arc::new(FeatureStorage::default());
+        let gate = std::sync::Barrier::new(2);
+        let retired = Arc::new(Mutex::new(Vec::new()));
+        let build = |value: u32| {
+            let records = Arc::clone(&retired);
+            let owner = Arc::downgrade(&storage);
+            storage.get_or_init_with_retire(
+                || {
+                    gate.wait();
+                    Ok(value)
+                },
+                move |candidate, timeline| {
+                    // A hook may look up another feature. Never invoke it under the map lock.
+                    assert!(owner.upgrade().unwrap().entries.try_lock().is_ok());
+                    records.lock().unwrap().push((*candidate, timeline));
+                },
+            )
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| build(2));
+            (build(1), other.join().unwrap())
+        });
+        let winner = first?;
+        assert!(Arc::ptr_eq(&winner, &second?));
+        let loser = 3 - *winner;
+        assert_eq!(*retired.lock().unwrap(), [(loser, 0)]);
+        let deletions = DeferredDeletionQueue::default();
+        storage.retire_all(&deletions, 11);
+        assert_eq!(*retired.lock().unwrap(), [(loser, 0), (*winner, 11)]);
+        assert_eq!(deletions.collect(10), 0);
+        assert_eq!(deletions.collect(11), 1);
+        Ok(())
     }
 
     #[test]
