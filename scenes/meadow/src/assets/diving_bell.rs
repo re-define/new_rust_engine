@@ -46,7 +46,14 @@ fn porthole_frame() -> PortholeFrame {
 }
 
 fn append_hull_lathe_and_ribs(acc: &mut MeshAcc, prof: &[(f32, f32)]) {
-    let segs = 40u32;
+    // Keep the final 2π sample distinct from zero. The two sides of the UV
+    // seam have different coordinates and the original float bits are baked.
+    const SEGS: usize = 40;
+    let meridians: [_; SEGS + 1] = std::array::from_fn(|s| {
+        let u = s as f32 / SEGS as f32;
+        let a = u * TAU;
+        (u, a, a.cos(), a.sin())
+    });
 
     // Lathe hull (with irregular rusted breach opening on upper-left flank `ang ~ 125..220 deg`)
     for ring in 0..prof.len() - 1 {
@@ -60,22 +67,20 @@ fn append_hull_lathe_and_ribs(acc: &mut MeshAcc, prof: &[(f32, f32)]) {
         let nr = dy / slope_len;
         let ny = -dr / slope_len;
 
-        for s in 0..segs {
-            let u0 = s as f32 / segs as f32;
-            let u1 = (s + 1) as f32 / segs as f32;
-            let a0 = u0 * TAU;
-            let a1 = u1 * TAU;
+        for s in 0..SEGS {
+            let (u0, a0, cos0, sin0) = meridians[s];
+            let (u1, a1, cos1, sin1) = meridians[s + 1];
             let am = 0.5 * (a0 + a1);
             // Carve the iconic jagged upper-left breach where the overgrown tree erupts!
             if y0 >= 3.55 && y1 <= 5.65 && am > 2.25 && am < 3.65 {
                 continue;
             }
-            let p00 = Vec3::new(a0.cos() * r0, y0, a0.sin() * r0);
-            let p10 = Vec3::new(a1.cos() * r0, y0, a1.sin() * r0);
-            let p01 = Vec3::new(a0.cos() * r1, y1, a0.sin() * r1);
-            let p11 = Vec3::new(a1.cos() * r1, y1, a1.sin() * r1);
-            let n0 = Vec3::new(a0.cos() * nr, ny, a0.sin() * nr);
-            let n1 = Vec3::new(a1.cos() * nr, ny, a1.sin() * nr);
+            let p00 = Vec3::new(cos0 * r0, y0, sin0 * r0);
+            let p10 = Vec3::new(cos1 * r0, y0, sin1 * r0);
+            let p01 = Vec3::new(cos0 * r1, y1, sin0 * r1);
+            let p11 = Vec3::new(cos1 * r1, y1, sin1 * r1);
+            let n0 = Vec3::new(cos0 * nr, ny, sin0 * nr);
+            let n1 = Vec3::new(cos1 * nr, ny, sin1 * nr);
             acc.push_tri(
                 [p00, p01, p10],
                 [n0, n0, n1],
@@ -91,7 +96,7 @@ fn append_hull_lathe_and_ribs(acc: &mut MeshAcc, prof: &[(f32, f32)]) {
 
     // Heavy riveted reinforcement ribs wrapping the lower & mid hull
     for &(rib_r, rib_y, rib_h) in &[(3.22, 0.58, 0.16), (2.78, 1.85, 0.14), (2.58, 3.40, 0.18)] {
-        acc.push_xz_ring(rib_y, rib_r + 0.08, rib_h * 0.45, [segs, 6]);
+        acc.push_xz_ring(rib_y, rib_r + 0.08, rib_h * 0.45, [SEGS as u32, 6]);
     }
 }
 
@@ -281,4 +286,38 @@ pub(crate) fn build_buried_hatch_mesh() -> MeshAsset {
     );
     acc.push_xz_ring(0.28, 2.08, 0.14, [24, 6]);
     acc.finish("Meadow_BuriedHatch")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authored_hull_preserves_the_uv_seam_and_triangle_order() {
+        let mesh = build_diving_bell_hull_mesh();
+        let profile = diving_bell_profile();
+        // The bottom strip runs all the way around the bell, including both UV endpoints.
+        for segment in 0..40 {
+            let u0 = segment as f32 / 40.0;
+            let u1 = (segment + 1) as f32 / 40.0;
+            let corners = [(u0, 0), (u0, 1), (u1, 0), (u1, 0), (u0, 1), (u1, 1)];
+            for (corner, (u, row)) in corners.into_iter().enumerate() {
+                let index = 6 * segment + corner;
+                let (r, y) = profile[row];
+                let angle = u * TAU;
+                let position = [angle.cos() * r, y, angle.sin() * r];
+                assert_eq!(mesh.indices[index] as usize, index);
+                assert_eq!(
+                    mesh.positions[index].map(f32::to_bits),
+                    position.map(f32::to_bits)
+                );
+                assert_eq!(
+                    mesh.uvs[index],
+                    [u, row as f32 / (profile.len() - 1) as f32]
+                );
+                let normal = Vec3::from_array(mesh.normals[index]);
+                assert!(normal.dot(Vec3::new(angle.cos(), 0.0, angle.sin())) > 0.9);
+            }
+        }
+    }
 }

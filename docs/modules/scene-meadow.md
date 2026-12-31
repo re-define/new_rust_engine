@@ -19,7 +19,7 @@
 `scene-meadow`（`scenes/meadow/scene.json`）在 18 秒循环中演绎**盛夏 $\to$ 金秋 $\to$ 寒冬**三季流转，集中驱动风格化渲染、运行时虚拟纹理（RVT）与 Nanite 曲面细分三条管线：
 
 1. **起伏丘陵、RVT 与 3D 立体雪印**　$64\times 64$ 地形基底含 8,192 个三角形；`SurfaceAndHeight` RVT 卷覆盖 $256\text{ m}\times 256\text{ m}$、虚拟分辨率 $8192^2$（每纹素 3.125 cm）。泥土步道作为 `ColorDecal` 静态印记烘焙至干地底层；入冬后角色每奔跑 $0.48\text{ m}$ 写入 `GpuRvtStamp::snow_footprint`，由 `ClusterTessRast` 与 `TessPatchSplit` 细分为约 2 px 微三角形形成凹坑与隆起雪堤，Niagara 同步发射踏雪烟尘。
-2. **球面法线传递叶簇与三级渐进落叶**　交叉叶簇从外包树冠球体解析传递光滑法线并配合九瓣扇形 SDF Alpha Cutout 纹理；入秋至入冬分 `30% / 35% / 35%` 三批渐进凋落直至显露覆雪枯枝。
+2. **球面法线传递叶簇与三级渐进落叶**　交叉叶簇从树冠外包球体解析传递光滑法线，配合九瓣 SDF 纹理裁剪轮廓。各树冠按局部序号每十簇分配 3 簇内层、3 簇中层、4 簇外层，入秋后由外至内依次凋落。
 3. **风格化材质与零实体散布最佳实践**
    - 岩石采用 4D 无缝位移曲面细分，后处理叠加高饱和明暗交界线（`M_PP_SaturatedPenumbra`）；
    - 641 株草丛压缩至单个 `FastGeoPage` 并挂载至 Data Layer `MEADOW_GRASS_LAYER = DataLayerId(1)`（`"MeadowGrass"`），CPU 零逐帧草丛变换更新；
@@ -28,7 +28,9 @@
 
 ### 计算方法与适用条件
 
-#### 树冠外包球面法线传递（`src/assets/foliage.rs`）
+#### 程序化几何与叶簇纹理
+
+[潜水钟外壳](../../scenes/meadow/src/assets/diving_bell.rs)的各层共用 41 个经线采样。UV 接缝两端分别求值，保留原始位置、法线、三角形顺序和贴图坐标。[叶簇纹理](../../scenes/meadow/src/textures.rs)在遍历像素前一次求出九瓣各自的旋转正弦和余弦。椭圆半径仍按原式相除，距离相同则先声明的花瓣决定着色，避免改变纹理指纹。
 
 为消除交叉植物面片的几何折痕，叶簇顶点 $\mathbf{p}_i$ 的法线由树冠外包球心 $\mathbf{c}_{\text{dome}}$ 向上偏置解析导出：
 $$\mathbf{n}_i = \operatorname{normalize}\!\left(\frac{\mathbf{p}_i - \mathbf{c}_{\text{dome}}}{\max\!\big(\|\mathbf{p}_i - \mathbf{c}_{\text{dome}}\|,\ 0.05\big)} + (0,\ 0.22,\ 0)\right)$$
@@ -38,13 +40,14 @@ $$\mathbf{n}_i = \operatorname{normalize}\!\left(\frac{\mathbf{p}_i - \mathbf{c}
 - **三季平滑权重**（$t \in [0, 18)\text{ s}$）：
   $$w_{\text{aut}} = \operatorname{smoothstep}(5.4,\ 6.8,\ t), \qquad w_{\text{win}} = \operatorname{smoothstep}(11.2,\ 12.6,\ t)$$
   `GpuStylizedParams` 驱动天空、云层与半影；物理大气仅在装配时初始化一次（夜间地平线辉光强度为 0），避免逐帧变更大气版本号导致显示与间接光历史重置。夏花粉、秋落叶、冬飞雪分别由 Niagara 发射器生成；原生 TAA 在同抖动位置对齐照明与材质，明暗交界着色纳入时域积累。
-- **夏秋线性调色与入冬覆雪**　`palette.rs` 在装配期以夏季主色、副色与步道色构成列矩阵 $S$，秋季主色、副色与同一步道色构成列矩阵 $A$，将 $A S^{-1}$ 三行写入 `GpuWorldSurfaceParams` 并逐帧更新 `palette_weight = w_aut`（满遮罩下将地色平滑映射至秋色并保持步道色不变，草叶同步继承）。树冠与灌木仅在权重变化时写入少量 `TintComponent`（基色中性灰 $255/300$，8 位每级 $1/300$ 精确表示两位小数夏秋端点）。入冬将 `coat_altitude.z` 设为 $w_{\text{win}}^2$ 使初期积雪平缓浮现，五枚固定步道贴花在积雪下淡出，循环回盛夏时两项权重归零。
+- **夏秋线性调色与入冬覆雪**　[调色器](../../scenes/meadow/src/season/palette.rs)以夏季主色、副色与步道色构成列矩阵 $S$，秋季主色、副色与同一步道色构成列矩阵 $A$，装配时将 $A S^{-1}$ 三行写入 `GpuWorldSurfaceParams`。满遮罩下地色平滑映射至秋色，步道色保持不变，草叶同步继承。积雪覆盖率 `coat_altitude.z` 为 $w_{\text{win}}^2$，五枚固定步道贴花在积雪下淡出，回到盛夏时两项权重归零。
+- **变更通知与提取**　仅在 `palette_weight` 或积雪覆盖率变化时借用可写地表资源，一帧合并发布一次变更。仅调色权重变化时重写树冠与灌木的 `TintComponent`，中性基色 $255/300$ 让每个 8 位色阶代表 $1/300$ 线性亮度。稳定帧仍由 [EnvironmentConfigExtractor](../../crates/engine-sim/src/extractor.rs) 读取现值填充渲染配置。
 - **零重烘分页预算**　Meadow RVT 含 $16^2 = 256$ 物理页（常规每帧烘焙上限 16 页，脏页积压时 32 页）。通过每帧 `GpuWorldSurfaceParams` 统一驱动地表/草叶/岩石接触带调色与积雪，无需重烘页池或重置时域历史。脚印、踩踏与印记清理仍按世界空间脏区增量刷新。
 - **GPU 草丛风浪**　草丛经 `engine_sim::authoring::skin_foliage_mesh` 绑定 12 骨植物骨架，`FastGeoInstance` 携带 `EntityTags::WIND_ANIMATED`，由共享 32 变体风场调色板在 GPU 蒙皮摆动（零 WPO、精确运动矢量）。
 - **GPU RVT 踩踏倒伏**　夏秋两季角色每移动 $0.32\text{ m}$ 写入 `GpuRvtStamp::grass_trample`（复用 `HeightSculpt`，`disp_delta = 0`，仅降低 `HeightDisp.z` cavity AO，强度 $0.62$、半径 $0.95\text{ m}$）。草材质启用 `RVT_SAMPLE_HEIGHT | VERTEX_PALETTE` 且非 `RVT_WRITER`，顶点阶段 `rvtSampleFoliageTrample` 读取踩踏量 $\tau = \operatorname{saturate}(1.45(1 - \text{ao}))$ 与 AO 四邻差分梯度方向 $\hat{\mathbf{g}}$，按叶片高度 $v = \text{uv}.y$ 令 $b = \tau v$：
   $$y' = y\,(1 - 0.72\,b), \qquad \mathbf{p}' = \mathbf{p} + 0.28\,b\,\mathbf{M}^{-1}(\hat g_x, 0, \hat g_z)$$
   `shaders/geometry/cluster_mesh.slang`、`shaders/geometry/cluster_soft_rast.slang`、`shaders/geometry/geometry_vis.slang` 与 `shaders/material/material_resolve.slang` 共用同一公式（`applyClusterRvtFoliageTrample` / `rvtSampleFoliageTrample`，前后帧同偏移），全场景所有道具、角色与 641 株草丛统一运行在 Cluster DAG 下保持可见性与材质重建一致。夏秋踩踏与冬季雪印切换时清空动态图章。
-- **冬季草地 O(1) 卸载**　$w_{\text{win}} > 0.65$ 时 `MEADOW_GRASS_LAYER` 切至 `DataLayerState::Loaded` 卸载 FastGeo 页，否则保持 `Activated`。
+- **冬季草地切换**　$w_{\text{win}} > 0.65$ 时 `MEADOW_GRASS_LAYER` 切至 `DataLayerState::Loaded`，从世界摘下该页并保留图层内容。回到 `Activated` 时重新挂载同一页。
 
 #### 季节系统更新契约
 
@@ -80,6 +83,8 @@ scenes/meadow/
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p scene-meadow`。
+
+CPU 回归检查潜水钟底层接缝两端的顶点与绕序、逐像素比较叶簇纹理，还会沿盛夏、秋色、积雪和回环调用实际的环境提取器。若稳定帧仍产生地表变更，先查可变借用，再比对世界变更序号与提取后的权重。
 
 同一路径跨季节往返检查边界、色彩和雪印位置。用 `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu` 验证远景切换和资产预览窗口，保留路线及季节时间。
 

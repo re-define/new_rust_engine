@@ -8,8 +8,8 @@ mod weather_vfx;
 use crate::{lerp3, terrain::terrain_height};
 use engine_render_api::{GpuRvtStamp, GpuStylizedParams, RvtVolumeId, RvtWorld};
 use engine_sim::authoring::{
-    DataLayerId, DataLayerState, EntityId, GpuWorldSurfaceParams, VfxBurstEvent, VfxSystemId,
-    VfxWorld, World, smoothstep_range as smoothstep,
+    DataLayerId, DataLayerState, EntityId, VfxBurstEvent, VfxSystemId, VfxWorld, World,
+    smoothstep_range as smoothstep,
 };
 use glam::{DVec3, Quat, Vec2, Vec3};
 use std::sync::{Arc, OnceLock};
@@ -234,13 +234,7 @@ impl SeasonController {
             world.insert_resource(stylized);
         }
 
-        let surface = world
-            .resource_mut::<GpuWorldSurfaceParams>()
-            .expect("Meadow installs its world surface before the season controller");
-        // Ease the first bright film in linear light without shifting either endpoint.
-        surface.coat_altitude[2] = winter_w * winter_w;
-        if surface.palette_weight != autumn_w {
-            surface.palette_weight = autumn_w;
+        if palette::update_surface(world, autumn_w, winter_w) {
             self.scene.tint_leaves(world, autumn_w);
         }
     }

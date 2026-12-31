@@ -237,33 +237,31 @@ pub fn build_chainlink_fence_texture() -> TextureAsset {
     })
 }
 
-/// Painterly scalloped multi-leaf foliage cluster SDF cutout texture (256×256 RGBA8)
-/// directly mirroring UE5 `MI_TreeB_Leaf`'s `SDF Mask` (`Edge Threshold ~0.48`)!
-/// RGB carries soft painterly inner-cluster tonal variation (`0.68..1.0`) so `MaterialAsset::base_color`
-/// drives smooth Summer -> Autumn hues while Alpha carves fluffy organic leaf rosettes!
-pub fn build_leaf_cluster_alpha_texture() -> TextureAsset {
-    // 9 overlapping painterly foliage petals arranged as a lush scalloped Ghibli bush cluster
-    const PETALS: &[(f32, f32, f32, f32, f32)] = &[
-        (0.00, 0.02, 0.42, 0.38, 0.0),
-        (-0.34, 0.16, 0.34, 0.28, 0.4),
-        (0.35, 0.14, 0.34, 0.28, -0.4),
-        (-0.24, -0.28, 0.32, 0.26, -0.5),
-        (0.28, -0.26, 0.33, 0.26, 0.5),
-        (0.02, 0.38, 0.31, 0.25, 0.1),
-        (-0.44, -0.10, 0.26, 0.22, 0.2),
-        (0.45, -0.06, 0.27, 0.22, -0.2),
-        (-0.04, -0.40, 0.28, 0.22, 0.0),
-    ];
+// Center, ellipse radii, angle. Order breaks ties and drives the petal shading.
+const LEAF_PETALS: [(f32, f32, f32, f32, f32); 9] = [
+    (0.00, 0.02, 0.42, 0.38, 0.0),
+    (-0.34, 0.16, 0.34, 0.28, 0.4),
+    (0.35, 0.14, 0.34, 0.28, -0.4),
+    (-0.24, -0.28, 0.32, 0.26, -0.5),
+    (0.28, -0.26, 0.33, 0.26, 0.5),
+    (0.02, 0.38, 0.31, 0.25, 0.1),
+    (-0.44, -0.10, 0.26, 0.22, 0.2),
+    (0.45, -0.06, 0.27, 0.22, -0.2),
+    (-0.04, -0.40, 0.28, 0.22, 0.0),
+];
 
+/// Leaf-cluster cutout shared by the canopy and bushes. Preserve the original
+/// divisions by each radius so the generated texture keeps its bake fingerprint.
+pub fn build_leaf_cluster_alpha_texture() -> TextureAsset {
+    let petals = LEAF_PETALS.map(|(cx, cy, rx, ry, angle)| (cx, cy, rx, ry, angle.sin_cos()));
     build_rgba8_texture("Meadow_LeafCluster_SDF", 256, true, |u, v| {
         let px = u * 2.0 - 1.0;
         let py = v * 2.0 - 1.0;
         let mut sdf = -1.0_f32;
         let mut best_petal = 0usize;
-        for (pi, &(cx, cy, rx, ry, ang)) in PETALS.iter().enumerate() {
+        for (pi, &(cx, cy, rx, ry, (s, c))) in petals.iter().enumerate() {
             let dx = px - cx;
             let dy = py - cy;
-            let (s, c) = ang.sin_cos();
             let lx = (dx * c - dy * s) / rx;
             let ly = (dx * s + dy * c) / ry;
             let d = 1.0 - (lx * lx + ly * ly).sqrt();
@@ -272,18 +270,22 @@ pub fn build_leaf_cluster_alpha_texture() -> TextureAsset {
                 best_petal = pi;
             }
         }
-        // Organic hand-painted brush scallop along petal silhouettes
-        let brush = fbm(px * 4.5 + 3.2, py * 4.5 + 7.8) - 0.5;
-        let val = sdf + brush * 0.22;
-        let alpha = ((val + 0.08) / 0.16).clamp(0.0, 1.0);
-        // Soft painterly petal tonal variation (outer sunlit petals brighter, core slightly deeper)
-        let radial_hi = (0.72 + 0.28 * ((px * px + py * py).sqrt().min(1.0))).clamp(0.70, 1.0);
-        let petal_var = 0.86 + 0.14 * ((best_petal as f32 * 1.618).fract());
-        let top_lit = (0.85 + 0.18 * (-py * 0.5 + 0.5)).clamp(0.74, 1.0);
-        let shade = (radial_hi * petal_var * top_lit + brush * 0.10).clamp(0.55, 1.0);
-        let q = to_u8(shade);
-        [q, q, q, to_u8(alpha)]
+        shade_leaf(px, py, sdf, best_petal)
     })
+}
+
+fn shade_leaf(px: f32, py: f32, sdf: f32, best_petal: usize) -> [u8; 4] {
+    // Organic hand-painted brush scallop along petal silhouettes
+    let brush = fbm(px * 4.5 + 3.2, py * 4.5 + 7.8) - 0.5;
+    let val = sdf + brush * 0.22;
+    let alpha = ((val + 0.08) / 0.16).clamp(0.0, 1.0);
+    // Soft painterly petal tonal variation (outer sunlit petals brighter, core slightly deeper)
+    let radial_hi = (0.72 + 0.28 * ((px * px + py * py).sqrt().min(1.0))).clamp(0.70, 1.0);
+    let petal_var = 0.86 + 0.14 * ((best_petal as f32 * 1.618).fract());
+    let top_lit = (0.85 + 0.18 * (-py * 0.5 + 0.5)).clamp(0.74, 1.0);
+    let shade = (radial_hi * petal_var * top_lit + brush * 0.10).clamp(0.55, 1.0);
+    let q = to_u8(shade);
+    [q, q, q, to_u8(alpha)]
 }
 
 /// Seamless tileable linear 256×256 stylized boulder heightmap (`srgb: false`) for UE6 Nanite
@@ -300,4 +302,33 @@ pub fn build_rock_displacement_texture() -> TextureAsset {
         let q = to_u8(0.5 + (raw - 0.5) * pole_fade);
         [q, q, q, 255]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaf_texture_matches_direct_ellipse_sampling_at_every_texel() {
+        let texture = build_leaf_cluster_alpha_texture();
+        assert_eq!((texture.width, texture.height), (256, 256));
+        let (texels, remainder) = texture.rgba8.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert_eq!(texels.len(), 256 * 256);
+        for (i, texel) in texels.iter().enumerate() {
+            let x = (i % 256) as f32 / 128.0 - 1.0;
+            let y = (i / 256) as f32 / 128.0 - 1.0;
+            let mut best = (0, -1.0_f32);
+            for (index, &(cx, cy, rx, ry, angle)) in LEAF_PETALS.iter().enumerate() {
+                let (sin, cos) = angle.sin_cos();
+                let u = ((x - cx) * cos - (y - cy) * sin) / rx;
+                let v = ((x - cx) * sin + (y - cy) * cos) / ry;
+                let distance = 1.0 - (u * u + v * v).sqrt();
+                if distance > best.1 {
+                    best = (index, distance);
+                }
+            }
+            assert_eq!(*texel, shade_leaf(x, y, best.1, best.0), "texel {i}");
+        }
+    }
 }

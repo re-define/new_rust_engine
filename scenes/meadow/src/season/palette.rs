@@ -33,6 +33,25 @@ pub(crate) fn summer_surface() -> GpuWorldSurfaceParams {
     }
 }
 
+/// Returns whether the dry palette changed and the leaf tints need updating.
+pub(super) fn update_surface(world: &mut World, autumn_w: f32, winter_w: f32) -> bool {
+    let current = world
+        .resource::<GpuWorldSurfaceParams>()
+        .expect("Meadow installs its world surface before the season controller");
+    let tint_changed = current.palette_weight != autumn_w;
+    // Ease the first bright film in linear light without shifting either endpoint.
+    let coat = winter_w * winter_w;
+    if tint_changed || current.coat_altitude[2] != coat {
+        // The mutable borrow emits a structural event, even without a write.
+        let surface = world
+            .resource_mut::<GpuWorldSurfaceParams>()
+            .expect("surface was just read");
+        surface.coat_altitude[2] = coat;
+        surface.palette_weight = autumn_w;
+    }
+    tint_changed
+}
+
 // A UNORM8 tint step represents 1/300 linear light with this neutral base.
 // The authored leaf colors use hundredths, so both endpoints are exact.
 const LEAF_SCALE: f32 = 255.0 / 300.0;
