@@ -1,15 +1,17 @@
 //! Camera-centred HiGen layers. The high-density grass never occupies source cells.
-use super::{CELL, HALF, Part, radial, surfaces, terrain, trees::spray};
-use crate::{
-    assets::{self, MeshAcc},
-    det_rand,
+use super::{
+    CELL, Finish, HALF, Part, Plant,
+    botany::{Blade, lance},
+    radial,
+    shoot::Shoot,
+    surfaces, terrain,
 };
+use crate::{assets, det_rand};
 use engine_sim::{
     HiGenAssetSpec, HiGenRuntime, HiGenSurface,
     authoring::{
         AssetId, AssetRegistry, BiomeEvaluationOptions, BiomeLayerRule, EntityTags as T,
-        HiGenConfig, HiGenTier, MaterialAsset, MaterialFlags, MeshAsset, ShadingModel,
-        skin_foliage_mesh,
+        HiGenConfig, HiGenTier, MaterialAsset, MaterialFlags, ShadingModel,
     },
     scene::SceneBuilder,
 };
@@ -35,76 +37,85 @@ impl HiGenSurface for ForestFloor {
     }
 }
 
-fn grass() -> MeshAsset {
-    let mut acc = MeshAcc::default();
+fn grass() -> Plant {
+    let mut plant = Plant::default();
     let mut seed = 112;
-    for _ in 0..34 {
-        let d = radial(TAU * det_rand(&mut seed));
+    for _ in 0..44 {
+        let dir = radial(TAU * det_rand(&mut seed));
         let r = 0.37 * det_rand(&mut seed).sqrt();
-        let start = d * r;
-        let height = 0.14 + det_rand(&mut seed) * 0.23 - 0.2 * r;
-        let end = start + Vec3::Y * height + d * (0.05 + 0.48 * r);
-        let across = d.cross(Vec3::Y) * (0.007 + det_rand(&mut seed) * 0.011);
-        let n = (Vec3::Y + d * 0.34).normalize();
-        let mid = start.lerp(end, 0.55) + Vec3::Y * 0.044 - d * 0.048;
-        let l = mid - across * 0.6;
-        let r = mid + across * 0.6;
-        let root = [0.40, 0.0];
-        let blade = [0.87, 0.62];
-        acc.push_tri(
-            [start - across, start + across, r],
-            [n; 3],
-            [root, root, blade],
-        );
-        acc.push_tri([start - across, r, l], [n; 3], [root, blade, blade]);
-        acc.push_tri([l, r, end], [n; 3], [blade, blade, [1., 1.]]);
+        let height = 0.17 + det_rand(&mut seed) * 0.25 - 0.2 * r;
+        let blade = Blade {
+            base: dir * r - Vec3::Y * 0.012,
+            span: Vec3::Y * height + dir * (0.05 + 0.48 * r),
+            half: dir.cross(Vec3::Y) * (0.006 + det_rand(&mut seed) * 0.008),
+            bend: 0.026 + 0.034 * det_rand(&mut seed),
+            fold: 0.38,
+            twist: (det_rand(&mut seed) - 0.5) * 1.7,
+        };
+        for (m, steps) in [(&mut plant.full, 9), (&mut plant.reduced, 2)] {
+            blade.grow(
+                m,
+                steps,
+                |t| (1. - t).powf(0.61),
+                |x, t| [0.33 + 0.65 * t - x.abs() * 0.07, t],
+            );
+        }
     }
-    acc.finish("Woodland grasses")
+    plant
 }
 
-fn fern() -> MeshAsset {
-    let mut acc = MeshAcc::default();
+fn fern() -> Plant {
+    let mut plant = Plant::default();
     let mut seed = 491;
-    for i in 0..9 {
+    for i in 0..12 {
         let dir = radial(2.4 * i as f32);
         let side = dir.cross(Vec3::Y);
         let h = 0.44 + det_rand(&mut seed) * 0.32;
         let len = 0.26 + 0.39 * det_rand(&mut seed);
-        let stem = |t: f32| dir * len * t.powi(2) + Vec3::Y * h * t * (1.86 - 1.23 * t);
-        for j in 0..12 {
-            let t = j as f32 / 12.;
-            let a = stem(t);
-            let b = stem(t + 1. / 12.);
-            let n = side.cross(b - a).normalize();
-            let uv = [0.44 + t * 0.46, t];
-            let dx = side * (0.007 - t * 0.005);
-            let dy = side * (0.007 - (t + 1. / 12.) * 0.005);
-            acc.push_tri([a - dx, a + dx, b - dy], [n; 3], [uv; 3]);
-            acc.push_tri([b - dy, a + dx, b + dy], [n; 3], [uv; 3]);
-            if j < 2 {
-                continue;
+        let spine = |t: f32| dir * len * t.powi(2) + Vec3::Y * h * t * (1.86 - 1.23 * t);
+        for (m, steps, sides) in [(&mut plant.full, 30, 6), (&mut plant.reduced, 5, 3)] {
+            let path: Vec<_> = (0..=steps)
+                .map(|k| {
+                    let t = k as f32 / steps as f32;
+                    (spine(t), 0.0052 - 0.0045 * t)
+                })
+                .collect();
+            let start = m.pos.len();
+            m.bough(&path, sides, false);
+            for uv in &mut m.uvs[start..] {
+                *uv = [0.66, 0.48];
             }
-            let length = (0.034 + 0.112 * (t * 3.25).sin()) * (0.77 + 0.28 * det_rand(&mut seed));
-            for s in [-1., 1.] {
-                let base = a.lerp(b, 0.33 + s * 0.26);
-                let forward = (b - a).normalize();
-                let tip = base + (side * s + forward * 0.51) * length - Vec3::Y * (0.09 * length);
-                let rib = base.lerp(tip, 0.54) + n * (0.12 * length);
-                let edge = (forward - side * (0.22 * s)) * (0.13 * length);
-                let l = rib - edge;
-                let r = rib + edge;
-                let bent = (n + side * (s * 0.38)).normalize();
-                let middle = [0.75 + 0.16 * t, t];
-                acc.push_tri([base, l, r], [n; 3], [uv, middle, middle]);
-                acc.push_tri([r, l, tip], [n, n, bent], [middle, middle, [0.97, t]]);
+        }
+        for j in 0..16 {
+            for sign in [-1., 1.] {
+                let t = 0.14 + (j as f32 + 0.4 + sign * 0.25) * 0.85 / 16.;
+                let forward = (spine(t + 0.01) - spine(t - 0.01)).normalize();
+                let len = (0.012 + 0.125 * (t * 3.13).sin()) * (0.77 + 0.28 * det_rand(&mut seed));
+                let blade = Blade {
+                    base: spine(t),
+                    span: (side * sign + forward * (0.31 + 0.54 * t)) * len
+                        - Vec3::Y * (0.13 * len),
+                    half: (forward - side * sign * 0.42) * (0.15 * len),
+                    bend: -sign * 0.11 * len,
+                    fold: 0.28,
+                    twist: sign * (0.08 + t * 0.6),
+                };
+                for (m, steps) in [(&mut plant.full, 12), (&mut plant.reduced, 2)] {
+                    blade.grow(
+                        m,
+                        steps,
+                        |v| lance(v) * (0.93 + 0.17 * (6. * TAU * v).cos()),
+                        |x, v| [0.54 + 0.23 * t + 0.20 * v - 0.11 * x.abs(), v],
+                    );
+                }
             }
         }
     }
-    acc.finish("Sword fern")
+    plant
 }
 
-fn bramble() -> MeshAsset {
-    let mut acc = MeshAcc::default();
+fn bramble(shoot: &Shoot) -> Plant {
+    let mut acc = Plant::default();
     let mut seed = 761;
     for i in 0..13 {
         let d = radial(2.4 * i as f32);
@@ -112,17 +123,16 @@ fn bramble() -> MeshAsset {
         let h = 1.08 - len * 0.60 + 0.39 * det_rand(&mut seed);
         let stem = d * len + Vec3::Y * h;
         let across = d.cross(Vec3::Y);
-        spray(&mut acc, Vec3::ZERO, stem, across * 0.36, 0.07);
+        let root = shoot.attach(&mut acc, Vec3::ZERO, stem, across * 0.36, 0.07);
         for s in [-1., 1.] {
             let head = (d + across * s * 0.86).normalize();
-            let root = stem * 0.5 + across.cross(stem).normalize() * 0.07;
             let tip = head * (0.38 + det_rand(&mut seed) * 0.28)
                 + Vec3::Y * (0.24 + 0.36 * det_rand(&mut seed));
             let side = head.cross(Vec3::Y) + Vec3::Y * (s * 0.4);
-            spray(&mut acc, root, tip, side * 0.34, 0.12);
+            shoot.attach(&mut acc, root, tip, side * 0.34, 0.12);
         }
     }
-    acc.finish("Woodland bramble")
+    acc
 }
 
 fn greens(
@@ -169,7 +179,7 @@ fn layer(
     }
 }
 
-pub(super) fn install(builder: &mut SceneBuilder, leaves: surfaces::PlantMaps) {
+pub(super) fn install(builder: &mut SceneBuilder, leaves: &Shoot) {
     let assets = builder.assets();
     let grass_mat = greens(
         &assets,
@@ -185,10 +195,7 @@ pub(super) fn install(builder: &mut SceneBuilder, leaves: surfaces::PlantMaps) {
         [0.035, 0.14, 0.047],
         [0.25, 0.54, 0.14],
     );
-    let shrub_mat = surfaces::register(
-        &assets,
-        surfaces::foliage("bramble", [0.18, 0.25, 0.059], leaves),
-    );
+    let shrub_mat = leaves.finish(&assets, "bramble", [0.18, 0.25, 0.059]);
     let rock_mat = surfaces::opaque(&assets, "stone", surfaces::stone());
     let blooms = assets.insert_named("forest/tex/blooms", surfaces::flowers());
     let flower_mat = surfaces::register(
@@ -208,40 +215,50 @@ pub(super) fn install(builder: &mut SceneBuilder, leaves: surfaces::PlantMaps) {
 
     let mut catalog = HashMap::new();
     let plant = T::WIND_ANIMATED | T::CAST_SHADOW;
-    for (id, name, mut mesh, mat, sink, align, flags) in [
-        (
-            1,
-            "grass",
-            grass(),
-            grass_mat,
-            0.042,
-            0.98,
-            T::WIND_ANIMATED,
-        ),
-        (2, "fern", fern(), fern_mat, 0.052, 0.76, plant),
-        (3, "blooms", wildflowers(), flower_mat, 0.032, 0.7, plant),
-        (4, "bramble", bramble(), shrub_mat, 0.14, 0.34, plant),
-        (
-            5,
-            "stone",
-            assets::build_stylized_boulder_mesh(729),
-            rock_mat,
-            0.19,
-            0.60,
-            T::CAST_SHADOW,
-        ),
+    let grass = grass().register(
+        &assets,
+        "grass",
+        Finish::solid(grass_mat),
+        [0.42, 0.6],
+        0.013,
+        false,
+    );
+    let fern = fern().register(
+        &assets,
+        "fern",
+        Finish::solid(fern_mat),
+        [0.70, 0.7],
+        0.018,
+        false,
+    );
+    let blooms = wildflowers().register(
+        &assets,
+        "blooms",
+        Finish::solid(flower_mat),
+        [0.66, 0.4],
+        0.017,
+        false,
+    );
+    let shrub = bramble(leaves).register(&assets, "bramble", shrub_mat, [1.18, 1.22], 0.021, false);
+    let stone = Part::new(
+        &assets,
+        "stone",
+        assets::build_stylized_boulder_mesh(729),
+        rock_mat,
+    );
+    for (id, part, sink, align, flags) in [
+        (1, grass, 0.042, 0.98, T::WIND_ANIMATED),
+        (2, fern, 0.052, 0.76, plant),
+        (3, blooms, 0.032, 0.7, plant),
+        (4, shrub, 0.14, 0.34, plant),
+        (5, stone, 0.19, 0.60, T::CAST_SHADOW),
     ] {
-        if flags.contains(T::WIND_ANIMATED) {
-            skin_foliage_mesh(&mut mesh);
-        }
-        let bounds_radius = mesh.bounds_radius;
-        let part = Part::new(&assets, name, mesh, mat);
         catalog.insert(
             id,
             HiGenAssetSpec {
                 mesh: part.mesh,
                 material: part.material,
-                bounds_radius,
+                bounds_radius: part.radius,
                 tags: T::VISIBLE | T::CLUSTER_LOD | flags,
                 max_draw_distance_m: if id <= 3 { 34. } else { 69. },
                 sink_y: sink,
@@ -292,59 +309,81 @@ pub(super) fn install(builder: &mut SceneBuilder, leaves: surfaces::PlantMaps) {
 
 // Four swatches share one material, keeping stems attached to their blossoms
 // through every HiGen load, unload and slope adjustment.
-fn wildflowers() -> MeshAsset {
+fn wildflowers() -> Plant {
     let mut seed = 3721;
-    let mut acc = MeshAcc::default();
+    let mut plant = Plant::default();
     for i in 0..8 {
         let dir = radial(2.4 * i as f32);
         let base = dir * (0.06 + 0.25 * det_rand(&mut seed));
         let spike = i % 3 == 0;
         let h = (if spike { 0.48 } else { 0.29 }) + 0.18 * det_rand(&mut seed);
         let head = base + Vec3::Y * h + dir * 0.072;
-        let first = acc.uvs.len();
-        acc.push_cylinder(base, head, 0.006, 0.003, 3);
-        acc.uvs[first..].fill([0.125, 0.5]);
-        if spike {
-            for j in 0..21 {
-                let t = j as f32 / 21.;
-                let p = head.lerp(base, 0.20 * t / h);
-                let d = radial(2.4 * j as f32);
-                let tip = p + (d + Vec3::Y * 0.65) * (0.024 + 0.023 * t);
-                let side = d.cross(Vec3::Y) * 0.021;
-                acc.push_tri(
-                    [p, tip - side, tip + side],
-                    [(Vec3::Y + d).normalize(); 3],
-                    [[0.875, 0.5]; 3],
-                );
+        for (acc, sides) in [(&mut plant.full, 9), (&mut plant.reduced, 3)] {
+            let start = acc.uvs.len();
+            acc.push_cylinder(base, head, 0.0038, 0.0017, sides);
+            acc.uvs[start..].fill([0.125, 0.5]);
+        }
+        for k in 0..6 {
+            let d = radial(2.4 * k as f32 + i as f32);
+            let blade = Blade {
+                base: base.lerp(head, 0.14 + k as f32 * 0.084),
+                span: d * 0.085 + Vec3::Y * 0.061,
+                half: d.cross(Vec3::Y) * 0.013,
+                bend: -0.012,
+                fold: 0.3,
+                twist: 0.26,
+            };
+            blade.grow(&mut plant.full, 6, lance, |_, _| [0.125, 0.5]);
+        }
+        let count = if spike { 34 } else { 14 };
+        for j in 0..count {
+            let t = j as f32 / count as f32;
+            let d = radial(if spike { j as f32 * 2.4 } else { t * TAU });
+            let (root, delta, color) = if spike {
+                (
+                    base.lerp(head, 0.66 + 0.34 * t),
+                    d * (0.036 - t * 0.020) + Vec3::Y * 0.019,
+                    0.875,
+                )
+            } else {
+                (
+                    head,
+                    d * (0.042 + det_rand(&mut seed) * 0.014)
+                        + Vec3::Y * (0.006 * (t * TAU * 4.).cos()),
+                    0.375,
+                )
+            };
+            let petal = Blade {
+                base: root,
+                span: delta,
+                half: d.cross(Vec3::Y) * 0.011,
+                bend: -0.009,
+                fold: -0.30,
+                twist: 0.28,
+            };
+            petal.grow(
+                &mut plant.full,
+                6,
+                |v| lance(v) * (0.49 + v),
+                |_, _| [color, 0.5],
+            );
+            if !spike || j % 2 == 0 {
+                petal.grow(&mut plant.reduced, 2, lance, |_, _| [color, 0.5]);
             }
-        } else {
-            let n = (Vec3::Y + dir * 0.56).normalize();
-            let axis = dir.cross(n).normalize();
-            for j in 0..7 {
-                let d = glam::Quat::from_axis_angle(n, j as f32 * TAU / 7.) * axis;
-                let side = d.cross(n) * 0.016;
-                let p = head + d * 0.019;
-                let tip = head + d * 0.062 + n * 0.014;
-                acc.push_tri(
-                    [head + n * 0.011, p + side, p - side],
-                    [n; 3],
+        }
+        if !spike {
+            for j in 0..18 {
+                let d = radial(TAU * j as f32 / 18.);
+                let end = head + Vec3::Y * 0.012;
+                let side = d.cross(Vec3::Y) * 0.003;
+                let rim = head + d * 0.014;
+                plant.full.push_tri(
+                    [end, rim + side, rim - side],
+                    [Vec3::Y; 3],
                     [[0.625, 0.5]; 3],
                 );
-                let rim = tip - d * 0.013;
-                let curl = (n - d * 0.30).normalize();
-                acc.push_tri(
-                    [p - side, p + side, rim + side],
-                    [n, n, curl],
-                    [[0.375, 0.5]; 3],
-                );
-                acc.push_tri(
-                    [p - side, rim + side, rim - side],
-                    [n, curl, curl],
-                    [[0.375, 0.5]; 3],
-                );
-                acc.push_tri([rim - side, rim + side, tip], [curl; 3], [[0.375, 0.5]; 3]);
             }
         }
     }
-    acc.finish("Daisies and lupines")
+    plant
 }

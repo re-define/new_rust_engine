@@ -1,4 +1,6 @@
 //! Daylight mixed woodland streamed as compact, deterministic 128 m cells.
+mod botany;
+mod shoot;
 mod surfaces;
 mod terrain;
 #[cfg(test)]
@@ -6,13 +8,14 @@ mod tests;
 mod trees;
 mod undergrowth;
 
-use crate::det_rand;
+use crate::{assets::MeshAcc, det_rand};
 use anyhow::{Result, ensure};
 use engine_render_api::GpuAtmosphereParams;
 use engine_sim::{
     authoring::{
-        AssetId, AssetRegistry, ChunkBlueprint, EntitySpawnDesc, EntityTags as T, FastGeoInstance,
-        FastGeoPage, FastGeoTransformMode, LightComponent, LightKind, MeshAsset,
+        AssetHandle, AssetId, AssetRegistry, ChunkBlueprint, EntitySpawnDesc, EntityTags as T,
+        FastGeoInstance, FastGeoPage, FastGeoTransformMode, LightComponent, LightKind,
+        MaterialAsset, MeshAsset, MeshDetail, MeshFlags, skin_foliage_mesh_in_bounds,
     },
     scene::{CelestialFrame, SceneBuilder, SceneClock},
 };
@@ -27,11 +30,84 @@ const TREES: usize = 750;
 struct Part {
     mesh: AssetId,
     material: AssetId,
+    radius: f32,
+}
+
+/// Authored once. Each stroke also emits a reduced surface for distance
+/// and shadow queries. Both representations use one root and one wind frame.
+#[derive(Default)]
+struct Plant {
+    full: MeshAcc,
+    reduced: MeshAcc,
+}
+
+#[derive(Clone, Copy)]
+struct Finish {
+    full: AssetId,
+    reduced: AssetId,
+}
+
+impl Finish {
+    fn solid(id: AssetId) -> Self {
+        Self {
+            full: id,
+            reduced: id,
+        }
+    }
+}
+
+impl Plant {
+    fn register(
+        self,
+        assets: &AssetRegistry,
+        name: &str,
+        material: Finish,
+        envelope: [f32; 2],
+        feature_m: f32,
+        canopy: bool,
+    ) -> Part {
+        let [height, radius] = envelope;
+        let mut full = self.full.finish(name);
+        let mut reduced = self.reduced.finish(&format!("{name} projection"));
+        let center = Vec3::from_array(full.bounds_center);
+        let bound = full
+            .bounds_radius
+            .max(center.distance(Vec3::from_array(reduced.bounds_center)) + reduced.bounds_radius);
+        for mesh in [&mut full, &mut reduced] {
+            mesh.bounds_center = center.to_array();
+            mesh.bounds_radius = bound;
+            skin_foliage_mesh_in_bounds(mesh, 0., height, radius);
+        }
+        if canopy {
+            for (mesh, id) in [(&mut reduced, material.reduced), (&mut full, material.full)] {
+                mesh.flags |= MeshFlags::ALLOW_VOXEL_FALLBACK;
+                let surface = assets
+                    .get(AssetHandle::<MaterialAsset>::new(id))
+                    .expect("registered canopy surface");
+                mesh.bind_bake_surface(&surface, assets);
+            }
+        }
+        let mesh = assets
+            .insert_named(&format!("forest/mesh/{name}/geometry"), full)
+            .id;
+        let part = Part::new(assets, name, reduced, material.reduced);
+        assets.insert_with_id(
+            part.mesh,
+            MeshDetail {
+                mesh,
+                material: material.full,
+                height_m: height,
+                feature_m,
+            },
+        );
+        part
+    }
 }
 
 impl Part {
     fn new(assets: &AssetRegistry, name: &str, mesh: MeshAsset, material: AssetId) -> Self {
         Self {
+            radius: mesh.bounds_radius,
             mesh: assets.insert_named(&format!("forest/mesh/{name}"), mesh).id,
             material,
         }
@@ -159,9 +235,9 @@ pub(super) fn build(builder: &mut SceneBuilder, _: &Path, _: usize) -> Result<Sc
     );
     environment(builder)?;
     let assets = builder.assets();
-    let leaves = surfaces::spray(&assets, surfaces::Foliage::Oak);
-    undergrowth::install(builder, leaves);
-    let trees = trees::library(&assets, leaves);
+    let leaves = shoot::Shoot::new(&assets, shoot::Kind::Oak);
+    undergrowth::install(builder, &leaves);
+    let trees = trees::library(&assets, &leaves);
     let soil = surfaces::opaque(&assets, "duff", surfaces::duff());
     let mut total = 0;
     for z in -HALF..HALF {

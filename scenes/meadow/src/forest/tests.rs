@@ -1,7 +1,67 @@
 use super::*;
-use engine_sim::{authoring::AssetHandle, scene::SceneRegistry};
+use engine_sim::{authoring::FOLIAGE_BONE_COUNT, scene::SceneRegistry};
 use glam::DVec3;
 use std::collections::HashMap;
+
+fn check_binding(mesh: &MeshAsset) {
+    botany::assert_geometry(mesh);
+    assert!(mesh.has_skin_stream(), "{}", mesh.name);
+    let mut moving = false;
+    for ((p, joints), weights) in mesh.positions.iter().zip(&mesh.joints).zip(&mesh.weights) {
+        assert!(joints.iter().all(|&j| usize::from(j) < FOLIAGE_BONE_COUNT));
+        assert!((weights.iter().sum::<f32>() - 1.).abs() < 1e-5);
+        let anchored = joints.iter().zip(weights).all(|(&j, &w)| j == 0 || w == 0.);
+        assert!(p[1] > 0. || anchored, "sliding root on {}", mesh.name);
+        moving |= !anchored;
+    }
+    assert!(moving, "unbound branches on {}", mesh.name);
+}
+
+fn check_plant_library(assets: &AssetRegistry) {
+    let details = assets.iter::<MeshDetail>();
+    assert_eq!(
+        details.len(),
+        12,
+        "four trees with two parts and four ground covers"
+    );
+    for (base, detail) in details {
+        let reduced = assets.get(AssetHandle::<MeshAsset>::new(base.id)).unwrap();
+        let full = assets
+            .get(AssetHandle::<MeshAsset>::new(detail.mesh))
+            .unwrap();
+        check_binding(&full);
+        check_binding(&reduced);
+        assert_eq!(reduced.bounds_center, full.bounds_center);
+        assert_eq!(reduced.bounds_radius, full.bounds_radius);
+        assert!(full.indices.len() > reduced.indices.len());
+        if let Some(species) = full.name.strip_suffix("-crown") {
+            for mesh in [&full, &reduced] {
+                assert!(mesh.flags.contains(MeshFlags::ALLOW_VOXEL_FALLBACK));
+                assert!(mesh.bake_surface.is_some());
+            }
+            let mat = assets
+                .get(AssetHandle::<MaterialAsset>::new(detail.material))
+                .unwrap();
+            assert_eq!(mat.alpha_cutoff, 0.);
+            let id = AssetId::from_path(&format!("forest/mat/{species}-spray"));
+            let shadow = assets.get(AssetHandle::<MaterialAsset>::new(id)).unwrap();
+            let tex = assets.get(shadow.albedo_tex.unwrap()).unwrap();
+            let covered = tex
+                .rgba8
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] > 0)
+                .count();
+            let total = (tex.width * tex.height) as usize;
+            // Guard against an edge-on projection and an opaque rectangular card.
+            assert!(
+                (total / 12..total * 3 / 4).contains(&covered),
+                "{species}: {covered}/{total}"
+            );
+        }
+    }
+}
 
 #[test]
 fn forest_population_and_streaming_round_trip() -> Result<()> {
@@ -13,6 +73,7 @@ fn forest_population_and_streaming_round_trip() -> Result<()> {
     assert_eq!(clock.cycle_seconds, 0.);
     assert!((clock.sky)(clock.hour as f32).true_sun_dir.y > 0.);
 
+    check_plant_library(&ctx.assets);
     let world = &mut ctx.world;
     let mut meshes = std::collections::HashSet::new();
     let cells = world.blueprints().len();
@@ -39,21 +100,11 @@ fn forest_population_and_streaming_round_trip() -> Result<()> {
                 "{key}"
             );
             if meshes.insert(cluster.mesh) {
-                let mesh = ctx
-                    .assets
-                    .get(AssetHandle::<MeshAsset>::new(cluster.mesh))
-                    .unwrap();
-                assert!(mesh.has_skin_stream(), "{key}");
-                let mut moving = false;
-                for ((p, joints), weights) in
-                    mesh.positions.iter().zip(&mesh.joints).zip(&mesh.weights)
-                {
-                    assert!((weights.iter().sum::<f32>() - 1.).abs() < 1e-5);
-                    let anchored = joints.iter().zip(weights).all(|(&j, &w)| j == 0 || w == 0.);
-                    assert!(p[1] > 0. || anchored, "sliding root on {key}");
-                    moving |= !anchored;
-                }
-                assert!(moving, "unbound branches on {key}");
+                assert!(
+                    ctx.assets
+                        .get(AssetHandle::<MeshDetail>::new(cluster.mesh))
+                        .is_some()
+                );
             }
             let species = AssetId::from_path(species);
             cluster.transforms.for_each_world(|_, root, rot, scale, _| {
