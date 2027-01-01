@@ -399,7 +399,11 @@ pub(crate) fn apply_cloud_coverage(render_config: &mut RenderConfig, cov: f32) {
 }
 
 fn apply_static_feedback(world: &mut World, metrics: &RenderThreadMetrics) {
-    if let Some(index) = world.representation_index_mut() {
+    if world
+        .resource::<engine_world::static_scene::StaticScene>()
+        .is_some_and(|scene| scene.accepts_feedback(&metrics.static_directory))
+        && let Some(index) = world.representation_index_mut()
+    {
         index.apply_resident_page_deltas(
             &metrics.resident_static_entered,
             &metrics.resident_static_exited,

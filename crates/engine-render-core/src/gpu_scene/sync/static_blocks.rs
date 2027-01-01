@@ -4,8 +4,9 @@ use super::{HlodResidency, StaticBindings, SyncAccum, SyncContext, draw_flags};
 use crate::gpu_scene::*;
 
 impl HlodResidency {
-    fn begin(&mut self, reset: bool) {
-        if reset {
+    fn begin(&mut self, frame: &engine_assets::StaticFrame, reset: bool) {
+        if reset || !self.directory.matches(&frame.directory) {
+            self.directory = frame.directory_stamp();
             self.previous.clear();
             self.current.clear();
         } else {
@@ -118,7 +119,9 @@ impl GpuSceneCache {
         };
         let wind = frame.valid_wind(snapshot.scene.skin_matrices.len());
 
-        self.world.hlod_residency.begin(snapshot.time.frame_id <= 1);
+        self.world
+            .hlod_residency
+            .begin(frame, snapshot.time.frame_id <= 1);
         let mut bindings = StaticBindings {
             frame,
             assets,
@@ -302,6 +305,20 @@ fn hlod_residency_matches_ordered_sets_across_word_boundaries_and_reloads() {
     let mut pages = HlodResidency::default();
     let (mut entered, mut exited) = (Vec::new(), Vec::new());
     let mut old = BTreeSet::new();
+    // Installing a new catalog during continuous playback must re-announce
+    // the same numeric page ID, even without a frame counter reset.
+    let mut directory = engine_assets::StaticFrame::default();
+    for frame in 2..=3 {
+        directory.directory = Vec::new().into();
+        pages.begin(&directory, frame <= 1);
+        assert!(
+            !pages.mark(64),
+            "stale directory residency at frame {frame}"
+        );
+        pages.finish(&mut entered, &mut exited);
+        assert_eq!(entered, [64]);
+        assert!(exited.is_empty());
+    }
     for (reset, ids) in [
         (true, &[128, 63, 0, 64, 63][..]),
         (false, &[64, 127, 63, 64, 4096][..]),
@@ -310,7 +327,7 @@ fn hlod_residency_matches_ordered_sets_across_word_boundaries_and_reloads() {
         (false, &[][..]),
         (false, &[4096][..]),
     ] {
-        pages.begin(reset);
+        pages.begin(&directory, reset);
         if reset {
             old.clear();
         }

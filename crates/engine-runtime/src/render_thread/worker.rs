@@ -341,6 +341,7 @@ impl RenderWorker {
                 width: gpu_scene.viewport.targets.display_extent().width,
                 height: gpu_scene.viewport.targets.display_extent().height,
                 skeletal_foliage_entities: gpu_scene.world.active_skeletal_foliage_count,
+                static_directory: snapshot.scene.static_frame.directory_stamp(),
                 resident_static_entered: gpu_scene.world.resident_static_entered.clone(),
                 resident_static_exited: gpu_scene.world.resident_static_exited.clone(),
             },

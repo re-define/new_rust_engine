@@ -41,6 +41,10 @@ pub struct StaticScene {
     archive: Option<archive::Archive>,
 }
 impl StaticScene {
+    pub fn accepts_feedback(&self, stamp: &engine_assets::StaticDirectoryStamp) -> bool {
+        stamp.matches(&self.pages)
+    }
+
     pub fn pages(&self) -> &[Arc<StaticPage>] {
         &self.pages
     }

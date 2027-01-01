@@ -210,6 +210,19 @@ pub struct RepresentationStats {
     pub warmup_held: u32,
 }
 
+/// Page numbers are local to one immutable directory. A weak token prevents
+/// allocator address reuse without keeping old geometry or mesh leases alive.
+#[derive(Clone, Debug, Default)]
+pub struct StaticDirectoryStamp(Option<std::sync::Weak<[Arc<StaticPage>]>>);
+
+impl StaticDirectoryStamp {
+    pub fn matches(&self, directory: &Arc<[Arc<StaticPage>]>) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|old| std::ptr::eq(old.as_ptr(), Arc::as_ptr(directory)))
+    }
+}
+
 /// Immutable per-frame static & HLOD page selection crossing Game Thread -> Render Thread.
 #[derive(Default, Clone)]
 pub struct StaticFrame {
@@ -238,6 +251,10 @@ pub struct StaticFrame {
 }
 
 impl StaticFrame {
+    pub fn directory_stamp(&self) -> StaticDirectoryStamp {
+        StaticDirectoryStamp(Some(Arc::downgrade(&self.directory)))
+    }
+
     pub fn valid_wind(&self, uploaded: usize) -> Option<(u32, u32)> {
         let palette = (crate::FOLIAGE_WIND_VARIANTS * crate::FOLIAGE_BONE_COUNT) as u32;
         self.wind.filter(|&(a, b)| {

@@ -33,6 +33,7 @@ pub struct RenderThreadMetrics {
     /// Incremental GPU-resident static/HLOD page IDs that entered or exited residency this frame,
     /// driving the UE 5.10 5-frame bidirectional HLOD warmup gate without cloning full page lists.
     pub resident_static_entered: Vec<u32>,
+    pub static_directory: engine_assets::StaticDirectoryStamp,
     pub resident_static_exited: Vec<u32>,
 }
 

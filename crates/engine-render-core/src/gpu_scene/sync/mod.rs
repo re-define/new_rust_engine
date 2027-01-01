@@ -10,6 +10,7 @@ use super::*;
 /// HLOD IDs only. FastGeo uses its own page namespace and does not gate warmup.
 #[derive(Default)]
 pub(super) struct HlodResidency {
+    directory: engine_assets::StaticDirectoryStamp,
     previous: Vec<u64>,
     current: Vec<u64>,
 }
