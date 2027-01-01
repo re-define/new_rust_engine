@@ -36,6 +36,7 @@ impl<T: Component> Column for Vec<T> {
 
 pub(super) struct Packed {
     pub data: Box<dyn Column>,
+    pub disabled: enabled::DisabledRows,
     pub ticks: Vec<ComponentTicks>,
     pub last: u64,
     /// High-water tick at which any row on this page was added (`ComponentTicks::added`).
@@ -48,6 +49,7 @@ impl Packed {
     pub(super) fn new(data: Box<dyn Column>, capacity: usize) -> Self {
         Self {
             data,
+            disabled: Default::default(),
             ticks: Vec::with_capacity(capacity),
             last: 0,
             last_added: 0,
@@ -57,6 +59,7 @@ impl Packed {
     }
     pub(super) fn reset(&mut self) {
         self.data.clear_rows();
+        self.disabled = Default::default();
         self.ticks.clear();
         self.last = 0;
         self.last_added = 0;
@@ -77,16 +80,40 @@ impl Packed {
         self.since = tick - 1;
         self.dirty = RowMask::all();
     }
-    pub(super) fn mark(&mut self, row: usize, tick: u64) {
+    fn prepare_dirty(&mut self, tick: u64) {
         if tick.saturating_sub(self.since) > 512 {
             self.dirty = RowMask::default();
             self.since = tick - 1;
         }
+    }
+    pub(super) fn mark(&mut self, row: usize, tick: u64) {
+        self.prepare_dirty(tick);
         self.dirty.set(row, true);
         self.last = self.last.max(tick);
     }
+    fn tracked_values_mut<T: Component>(&mut self, tick: u64) -> impl Iterator<Item = &mut T> {
+        self.prepare_dirty(tick);
+        let Self {
+            data,
+            ticks,
+            last,
+            dirty,
+            ..
+        } = self;
+        values_mut::<T>(&mut **data)
+            .iter_mut()
+            .zip(ticks)
+            .enumerate()
+            .map(move |(row, (value, stamp))| {
+                dirty.set(row, true);
+                stamp.changed = tick;
+                *last = tick;
+                value
+            })
+    }
     pub(super) fn remove(&mut self, row: usize) -> ComponentTicks {
         let old = self.ticks.swap_remove(row);
+        self.disabled.swap_remove(row, self.ticks.len());
         if let Some(t) = self.ticks.get(row) {
             self.dirty.set(row, t.changed > self.since);
         }
@@ -94,6 +121,15 @@ impl Packed {
     }
     pub(super) fn changed(&self, since: u64) -> impl Iterator<Item = usize> {
         self.dirty.indices(self.ticks.len(), since < self.since)
+    }
+    pub(super) fn mark_range_changed(&mut self, rows: std::ops::Range<usize>, tick: u64) {
+        if rows.start == 0 && rows.end == self.ticks.len() {
+            return self.write_all(tick);
+        }
+        for row in rows {
+            self.ticks[row].changed = tick;
+            self.mark(row, tick);
+        }
     }
     pub fn write_active(&mut self, tick: u64, active: &RowMask) {
         if active.full(self.ticks.len()) {
@@ -284,6 +320,7 @@ pub(crate) struct Components {
     pub(super) spawn_tables: [usize; 128],
     signatures: HashMap<Vec<TypeId>, usize>,
     edges: HashMap<(usize, TypeId), usize>,
+    pub(super) bundle_targets: HashMap<(usize, TypeId), bundle::BundleTarget>,
     index: HashMap<TypeId, Vec<usize>>,
     plans: QueryPlans,
     pub(super) selection: Vec<super::select::Row>,
@@ -296,6 +333,7 @@ impl Default for Components {
             spawn_tables: [0; 128],
             signatures: HashMap::from([(vec![], 0)]),
             edges: HashMap::new(),
+            bundle_targets: HashMap::new(),
             index: HashMap::new(),
             plans: RwLock::default(),
             selection: Vec::new(),
@@ -406,6 +444,9 @@ impl Components {
                 for (key, col) in a.pages[page].cols.iter_mut() {
                     if let Some(dst) = b.pages[dst_page].cols.get_mut(key) {
                         col.data.transfer(row, &mut *dst.data);
+                        if col.disabled.contains(row) {
+                            dst.disabled.set(new, true);
+                        }
                         let ticks = col.remove(row);
                         dst.mark(new, ticks.changed);
                         dst.last_added = dst.last_added.max(ticks.added);
@@ -420,9 +461,8 @@ impl Components {
             target.table = u16::try_from(to).expect("archetype count fits in u16");
             target.page = dst_page as u32;
             target.table_row = new as u16;
-            let page = &mut b.pages[dst_page];
-            page.ids.push(id);
-            page.active.set(new, loc.activity());
+            b.pages[dst_page].ids.push(id);
+            b.set_activity(dst_page, new, loc.activity());
         }
         (dst_page, new)
     }
@@ -472,9 +512,11 @@ impl Components {
             return;
         }
         if loc.table != 0 {
-            self.tables[loc.table as usize].pages[loc.page as usize]
-                .active
-                .set(loc.table_row as usize, activity);
+            self.tables[loc.table as usize].set_activity(
+                loc.page as usize,
+                loc.table_row as usize,
+                activity,
+            );
         }
     }
     pub(crate) fn retire_cell(&mut self, cell: IVec3, registry: &mut EntityRegistry) {

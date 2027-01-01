@@ -1,294 +1,371 @@
-//! Per-page disjoint `PageView` assembly and row-level tick / sparse filtering.
+//! Resolve this region's pages into disjoint work units. A callback can see only
+//! contiguous runs in which its table and sparse columns have identical entity order.
+use super::{NodeSlice, PageStorage, RegionStorage};
+use crate::{
+    SimulationDomain,
+    ecs::{
+        Commands, SystemContext,
+        archetype::{Packed, PageContentionMask},
+        pages::{MAX_ROWS, RowMask},
+        schedule::{
+            Kernel, PageView,
+            binding::{Columns, Driver, Predicate, QueryPlan, TableBinding},
+            query::{Read, Resource, Slot, Slots, Write},
+        },
+        sparse::TypeErasedSparse,
+    },
+};
+use engine_core::EntityId;
+use std::{any::TypeId, borrow::Cow, ops::Range};
 
-use super::{NodeSlice, PageStorage, RegionStorage, SyncPtr};
-use crate::ecs::{archetype::Packed, pages::RowMask, resources::ResourceSlot, schedule::PageView};
-use std::any::TypeId;
-
-/// Reusable table-backed `Changed`/`Added` filter lists and per-page scratch buffers.
-struct TableTickFilters {
-    changed: Vec<TypeId>,
-    added: Vec<TypeId>,
-    changed_ptrs: Vec<SyncPtr<Packed>>,
-    added_ptrs: Vec<SyncPtr<Packed>>,
-}
-
-impl TableTickFilters {
-    fn from_slice(slice: &NodeSlice<'_>) -> Self {
-        let changed: Vec<TypeId> = slice
-            .access
-            .changed
-            .iter()
-            .copied()
-            .filter(|ty| !slice.sparse.changed.contains(ty))
-            .collect();
-        let added: Vec<TypeId> = slice
-            .access
-            .added
-            .iter()
-            .copied()
-            .filter(|ty| !slice.sparse.added.contains(ty))
-            .collect();
-        let changed_cap = changed.len();
-        let added_cap = added.len();
-        Self {
-            changed,
-            added,
-            changed_ptrs: Vec::with_capacity(changed_cap),
-            added_ptrs: Vec::with_capacity(added_cap),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.changed.is_empty() && self.added.is_empty()
+/// A callback can panic. Always release the contention slot, once per physical
+/// page even if an alternating mask causes hundreds of short runs.
+struct Visit<'a>(&'a PageContentionMask, usize);
+impl Drop for Visit<'_> {
+    fn drop(&mut self) {
+        self.0.leave(self.1)
     }
 }
 
-/// Narrow `mask` in place to rows `0..len` satisfying `pred`.
-fn retain_rows(mask: &mut RowMask, len: usize, mut pred: impl FnMut(usize) -> bool) {
-    for row in 0..len {
-        if mask.has(row) && !pred(row) {
-            mask.set(row, false);
-        }
-    }
+pub(super) struct Batch<'a> {
+    pub ids: Cow<'a, [EntityId]>,
+    page: Option<&'a PageStorage<'a>>,
+    columns: &'a Columns,
+    mask: RowMask,
 }
 
-/// O(1) whole-system early-out if any required sparse filter set is missing or untouched.
-fn sparse_filters_match_world(storage: &RegionStorage<'_>, slice: &NodeSlice<'_>) -> bool {
-    let since = slice.last_run_tick;
-    slice
-        .sparse
-        .with
-        .iter()
-        .all(|ty| storage.sparse.get(ty).is_some_and(|s| s.len_erased() > 0))
-        && slice.sparse.changed.iter().all(|ty| {
-            storage
-                .sparse
-                .get(ty)
-                .is_some_and(|s| s.last_tick_erased() > since)
-        })
-        && slice.sparse.added.iter().all(|ty| {
-            storage
-                .sparse
-                .get(ty)
-                .is_some_and(|s| s.last_added_tick_erased() > since)
-        })
-}
-
-unsafe fn collect_tick_columns(
-    page: &PageStorage<'_>,
-    types: &[TypeId],
+pub(super) struct Run<'a> {
+    storage: &'a RegionStorage<'a>,
+    plan: &'a QueryPlan,
+    kernel: &'a Kernel,
+    slot: usize,
+    ctx: SystemContext,
+    tick: u64,
     since: u64,
-    added: bool,
-    out: &mut Vec<SyncPtr<Packed>>,
-) -> bool {
-    out.clear();
-    for &ty in types {
-        let Some(ptr) = page
-            .cols
+    resources: Vec<(TypeId, &'a Resource)>,
+    resource_writes: &'a [TypeId],
+    sparse_reads: Vec<(TypeId, &'a dyn TypeErasedSparse)>,
+}
+
+impl<'a> Run<'a> {
+    /// # Safety
+    /// The schedule must exclude conflicting access for the lifetime of this run.
+    pub(super) unsafe fn new(
+        storage: &'a RegionStorage<'a>,
+        slice: &NodeSlice<'a>,
+        tick: u64,
+        ctx: SystemContext,
+    ) -> Self {
+        let resources = slice
+            .access
+            .res_reads
             .iter()
-            .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-            .filter(|ptr| {
-                let col = unsafe { &*ptr.0 };
-                (if added { col.last_added } else { col.last }) > since
+            .map(|key| {
+                let slot = unsafe { &*storage.resources[key].0 };
+                (*key, &*slot.value)
             })
-        else {
-            return false;
-        };
-        out.push(ptr);
-    }
-    true
-}
-
-/// Evaluate table tick filters (`Changed`/`Added`) and sparse filters (`With`/`Without`/`Changed`/`Added`)
-/// for a single page. Returns `None` when the page can be skipped completely.
-unsafe fn build_page_filter_mask(
-    storage: &RegionStorage<'_>,
-    page: &PageStorage<'_>,
-    slice: &NodeSlice<'_>,
-    table_filters: &mut TableTickFilters,
-) -> Option<RowMask> {
-    let since = slice.last_run_tick;
-    if !unsafe {
-        collect_tick_columns(
-            page,
-            &table_filters.changed,
-            since,
-            false,
-            &mut table_filters.changed_ptrs,
-        )
-    } || !unsafe {
-        collect_tick_columns(
-            page,
-            &table_filters.added,
-            since,
-            true,
-            &mut table_filters.added_ptrs,
-        )
-    } {
-        return None;
-    }
-
-    let len = page.ids.len();
-    let mut mask = if let Some(d) = slice.domain {
-        *page.active.get(d)
-    } else {
-        RowMask::all()
-    };
-    mask.truncate(len);
-
-    for &ptr in &table_filters.changed_ptrs {
-        let ticks = unsafe { &(*ptr.0).ticks };
-        retain_rows(&mut mask, len, |row| ticks[row].changed > since);
-    }
-    for &ptr in &table_filters.added_ptrs {
-        let ticks = unsafe { &(*ptr.0).ticks };
-        retain_rows(&mut mask, len, |row| ticks[row].added > since);
-    }
-    for &ty in &slice.sparse.with {
-        let &set = storage.sparse.get(&ty)?;
-        retain_rows(&mut mask, len, |row| set.contains_erased(page.ids[row]));
-    }
-    for &ty in &slice.sparse.without {
-        if let Some(&set) = storage.sparse.get(&ty) {
-            retain_rows(&mut mask, len, |row| !set.contains_erased(page.ids[row]));
+            .collect();
+        let sparse_reads = slice
+            .binding
+            .sparse_reads
+            .iter()
+            .filter_map(|key| {
+                let ptr = storage.sparse.get(key)?;
+                Some((*key, unsafe { &*ptr.0 }))
+            })
+            .collect();
+        Self {
+            storage,
+            plan: slice.binding,
+            kernel: slice.kernel,
+            slot: slice.slot_index,
+            ctx,
+            tick,
+            since: slice.last_run_tick,
+            resources,
+            resource_writes: &slice.access.res_writes,
+            sparse_reads,
         }
     }
-    for &ty in &slice.sparse.changed {
-        let &set = storage.sparse.get(&ty)?;
-        retain_rows(&mut mask, len, |row| {
-            set.ticks_of_erased(page.ids[row])
-                .is_some_and(|t| t.changed > since)
-        });
-    }
-    for &ty in &slice.sparse.added {
-        let &set = storage.sparse.get(&ty)?;
-        retain_rows(&mut mask, len, |row| {
-            set.ticks_of_erased(page.ids[row])
-                .is_some_and(|t| t.added > since)
-        });
-    }
-    mask.any().then_some(mask)
-}
 
-unsafe fn collect_table_views<'a>(
-    storage: &'a RegionStorage<'_>,
-    slice: &NodeSlice<'_>,
-    tick: u64,
-    batches: &mut Vec<PageView<'a>>,
-) {
-    if !sparse_filters_match_world(storage, slice) {
-        return;
+    // Predicate reads happen before any mutable borrow of this node. The DAG
+    // protects these lookups even when only with/without mentions the type.
+    fn pool(&self, key: TypeId) -> Option<&dyn TypeErasedSparse> {
+        self.storage.sparse.get(&key).map(|p| unsafe { &*p.0 })
     }
-    let access = slice.access;
-    let mut table_filters = TableTickFilters::from_slice(slice);
-    let needs_row_filter = !table_filters.is_empty() || !slice.sparse.is_empty();
 
-    for page in &storage.pages {
-        if slice.tables.binary_search(&page.arch_idx).is_err() {
-            continue;
-        }
-        if let Some(d) = slice.domain
-            && !page.active.get(d).any()
-        {
-            continue;
-        }
-        let filter_mask = if needs_row_filter {
-            let Some(mask) =
-                (unsafe { build_page_filter_mask(storage, page, slice, &mut table_filters) })
-            else {
-                continue;
+    fn matches_sparse(&self, id: EntityId) -> bool {
+        self.plan.sparse.iter().all(|&(key, ref filter)| {
+            let Some(pool) = self.pool(key) else {
+                return false;
             };
-            Some(mask)
-        } else {
-            None
-        };
+            let Some(row) = pool.dense_row(id) else {
+                return false;
+            };
+            let ticks = pool.ids_and_ticks_erased().1[row];
+            (!filter.enabled || pool.enabled_at(row))
+                && (!filter.changed || ticks.changed > self.since)
+                && (!filter.added || ticks.added > self.since)
+        }) && !self
+            .plan
+            .excluded_sparse
+            .iter()
+            .any(|&key| self.pool(key).is_some_and(|s| s.contains_erased(id)))
+    }
 
-        let mut view = PageView {
-            ids: page.ids,
-            active: slice.domain.map(|d| page.active.get(d)),
-            filter_mask,
-            contention: Some(page.contention),
-            fragments: Some(page.fragments),
-            last_run_tick: slice.last_run_tick,
-            ..Default::default()
-        };
-        for &(ty, ptr) in &page.cols {
-            if access.writes.contains(&ty) {
-                let col: &'a mut Packed = unsafe { &mut *ptr.0 };
-                if let Some(ref fm) = filter_mask {
-                    col.write_active(tick, fm);
-                } else if let Some(domain) = slice.domain {
-                    col.write_active(tick, page.active.get(domain));
-                } else {
-                    col.write_all(tick);
-                }
-                view.ticks.push((ty, col.ticks.as_slice()));
-                view.writes.push((ty, &mut *col.data));
-            } else if access.reads.contains(&ty) {
-                let col: &'a Packed = unsafe { &*ptr.0 };
-                view.ticks.push((ty, col.ticks.as_slice()));
-                view.reads.push((ty, &*col.data));
+    fn matches_registry(&self, id: EntityId, domain: Option<SimulationDomain>) -> bool {
+        self.storage.registry.location(id).is_some_and(|loc| {
+            domain.is_none_or(|d| loc.activity().contains(d))
+                && !self
+                    .plan
+                    .excluded_tables
+                    .get(loc.table as usize)
+                    .copied()
+                    .unwrap_or(false)
+        }) && self.matches_sparse(id)
+    }
+
+    fn dense_mask(
+        &self,
+        page: &PageStorage<'_>,
+        table: &TableBinding,
+        domain: Option<SimulationDomain>,
+    ) -> Option<RowMask> {
+        let len = page.ids.len();
+        let mut mask = domain.map_or_else(RowMask::all, |d| *page.active.get(d));
+        if !mask.any() {
+            return None;
+        }
+        mask.truncate(len);
+        let cols = &self.storage.cols[page.cols.clone()];
+        for (slot, filter) in &table.filters {
+            // SAFETY: slots are compiled from this immutable signature and their
+            // read/write access participates in the node's dependency set.
+            let col = unsafe { &*cols[slot.0].0 };
+            if !filter.apply(&mut mask, col, self.since) {
+                return None;
             }
         }
-        batches.push(view);
-    }
-}
-
-/// Stamp mutable resource ticks and bind read-only resources and sparse sets across all batches.
-/// Mutable singleton resources (`res_writes`) cannot be aliased across multiple batches
-/// simultaneously, so they are bound per batch during serial execution.
-unsafe fn bind_singletons<'a>(
-    storage: &'a RegionStorage<'_>,
-    slice: &NodeSlice<'_>,
-    tick: u64,
-    batches: &mut [PageView<'a>],
-) {
-    let access = slice.access;
-    for &ty in &access.res_writes {
-        if let Some(&ptr) = storage.resources.get(&ty) {
-            let slot: &mut ResourceSlot = unsafe { &mut *ptr.0 };
-            slot.ticks.changed = tick;
-        }
-    }
-    for &ty in &access.res_reads {
-        if let Some(&ptr) = storage.resources.get(&ty) {
-            let slot: &'a ResourceSlot = unsafe { &*ptr.0 };
-            for batch in batches.iter_mut() {
-                batch.res_reads.push((ty, &*slot.value));
-            }
-        }
-    }
-    for &ty in access
-        .sparse_reads
-        .iter()
-        .chain(&slice.sparse.changed)
-        .chain(&slice.sparse.added)
-    {
-        if let Some(&s) = storage.sparse.get(&ty) {
-            for batch in batches.iter_mut() {
-                if !batch.sparse_reads.iter().any(|&(k, _)| k == ty) {
-                    batch.sparse_reads.push((ty, s));
+        if !self.plan.sparse.is_empty() || !self.plan.excluded_sparse.is_empty() {
+            for i in mask.indices(len, false) {
+                if !self.matches_sparse(page.ids[i]) {
+                    mask.set(i, false)
                 }
             }
         }
+        mask.any().then_some(mask)
     }
-}
 
-/// Collect matching `PageView`s and bind read-only resources/sparse sets for `slice`.
-pub(super) unsafe fn build_page_views<'a>(
-    storage: &'a RegionStorage<'_>,
-    slice: &NodeSlice<'_>,
-    tick: u64,
-) -> Vec<PageView<'a>> {
-    let mut batches: Vec<PageView<'a>> = Vec::new();
-    if slice.access.is_singleton_only() {
-        batches.push(PageView {
-            last_run_tick: slice.last_run_tick,
-            ..Default::default()
+    /// # Safety
+    /// Complete filtering before dispatch and do not dispatch the same batch twice.
+    pub(super) unsafe fn batches(&self, domain: Option<SimulationDomain>) -> Vec<Batch<'_>> {
+        let mut batches = Vec::new();
+        // Reject empty pools and unchanged sparse filters before scanning table pages.
+        let mut smallest: Option<&[EntityId]> = None;
+        for (key, filter) in &self.plan.sparse {
+            let Some(pool) = self.pool(*key) else {
+                return batches;
+            };
+            if pool.len_erased() == 0
+                || (filter.changed && pool.last_tick_erased() <= self.since)
+                || (filter.added && pool.last_added_tick_erased() <= self.since)
+            {
+                return batches;
+            }
+            if smallest.is_none_or(|s| pool.len_erased() < s.len()) {
+                smallest = Some(pool.ids_and_ticks_erased().0);
+            }
+        }
+        match self.plan.driver {
+            Driver::Singleton => batches.push(Batch {
+                ids: Cow::Borrowed(&[]),
+                page: None,
+                columns: &self.plan.tableless,
+                mask: RowMask::default(),
+            }),
+            Driver::Tables => {
+                for table in &self.plan.tables {
+                    for page in &self.storage.pages[self.storage.tables[table.table].clone()] {
+                        if let Some(mask) = self.dense_mask(page, table, domain) {
+                            batches.push(Batch {
+                                ids: Cow::Borrowed(page.ids),
+                                page: Some(page),
+                                columns: &table.columns,
+                                mask,
+                            });
+                        }
+                    }
+                }
+            }
+            Driver::Sparse => {
+                for ids in smallest
+                    .expect("sparse driver needs a required pool")
+                    .chunks(MAX_ROWS)
+                {
+                    let mut mask = RowMask::default();
+                    for (i, &id) in ids.iter().enumerate() {
+                        if self.matches_registry(id, domain) {
+                            mask.set(i, true)
+                        }
+                    }
+                    if mask.any() {
+                        // A mutable pool borrow cannot overlap references into its ID vector.
+                        let ids = if self.plan.writes_sparse {
+                            Cow::Owned(ids.to_vec())
+                        } else {
+                            Cow::Borrowed(ids)
+                        };
+                        batches.push(Batch {
+                            ids,
+                            page: None,
+                            columns: &self.plan.tableless,
+                            mask,
+                        });
+                    }
+                }
+            }
+            Driver::Registry => {
+                // A negative-only predicate must include entities with no table or sparse row.
+                let mut ids = Vec::new();
+                for (i, loc) in self.storage.registry.slots().iter().enumerate() {
+                    if !loc.is_alive() {
+                        continue;
+                    }
+                    let id = EntityId::new(i as u32, loc.generation);
+                    if self.matches_registry(id, domain) {
+                        ids.push(id)
+                    }
+                    if ids.len() == MAX_ROWS {
+                        batches.push(Batch {
+                            ids: Cow::Owned(std::mem::take(&mut ids)),
+                            page: None,
+                            columns: &self.plan.tableless,
+                            mask: RowMask::all(),
+                        });
+                    }
+                }
+                if !ids.is_empty() {
+                    batches.push(Batch {
+                        ids: Cow::Owned(ids),
+                        page: None,
+                        columns: &self.plan.tableless,
+                        mask: RowMask::all(),
+                    });
+                }
+            }
+        }
+        batches
+    }
+
+    /// # Safety
+    /// Dispatch each table batch on one worker only. Sparse and resource writers
+    /// run serially so each mutable reborrow ends before the next callback.
+    pub(super) unsafe fn dispatch(&self, batch: &Batch<'_>, commands: &mut Commands) {
+        let _visit = batch.page.map(|p| {
+            p.contention.enter(self.slot);
+            Visit(p.contention, self.slot)
         });
-    } else {
-        unsafe { collect_table_views(storage, slice, tick, &mut batches) };
+        let len = batch.ids.len();
+        if self.plan.sparse_values.is_empty() && batch.mask.full(len) {
+            unsafe { self.invoke(batch, 0..len, commands) };
+            return;
+        }
+        let mut indices = batch.mask.indices(len, false).peekable();
+        while let Some(start) = indices.next() {
+            let mut end = start + 1;
+            while indices.peek() == Some(&end)
+                && self.plan.sparse_values.iter().all(|&key| {
+                    let pool = self.pool(key).unwrap();
+                    pool.dense_row(batch.ids[end - 1]).unwrap() + 1
+                        == pool.dense_row(batch.ids[end]).unwrap()
+                })
+            {
+                indices.next();
+                end += 1;
+            }
+            unsafe { self.invoke(batch, start..end, commands) };
+        }
     }
-    unsafe { bind_singletons(storage, slice, tick, &mut batches) };
-    batches
+
+    unsafe fn invoke(&self, batch: &Batch<'_>, rows: Range<usize>, commands: &mut Commands) {
+        let ids = &batch.ids[rows.clone()];
+        let cols = batch
+            .page
+            .map_or(&[][..], |p| &self.storage.cols[p.cols.clone()]);
+        let reads = Slots::collect(batch.columns.reads.iter().map(|c| {
+            let (source, rows) = match c.slot {
+                Some(slot) => (Read::Table(unsafe { &*cols[slot.0].0 }), rows.clone()),
+                None => {
+                    let s = self.pool(c.key).unwrap();
+                    let first = s.dense_row(ids[0]).unwrap();
+                    (Read::Sparse(s), first..first + ids.len())
+                }
+            };
+            Slot {
+                key: c.key,
+                rows,
+                source,
+            }
+        }));
+        let writes = Slots::collect(batch.columns.writes.iter().map(|c| {
+            // SAFETY: Access::prepare rejects duplicate/aliased writes. The input
+            // has no shared borrow into a mutable pool and dispatch is serial for it.
+            let (source, rows) = match c.slot {
+                Some(slot) => {
+                    let ptr = cols[slot.0];
+                    (Write::Table(unsafe { &mut *ptr.0 }), rows.clone())
+                }
+                None => {
+                    let ptr = self.storage.sparse[&c.key];
+                    let s = unsafe { &mut *ptr.0 };
+                    let first = s.dense_row(ids[0]).unwrap();
+                    (Write::Sparse(s), first..first + ids.len())
+                }
+            };
+            Slot {
+                key: c.key,
+                rows,
+                source,
+            }
+        }));
+        let res_writes = self
+            .resource_writes
+            .iter()
+            .map(|key| {
+                let ptr = self.storage.resources[key];
+                (*key, unsafe { &mut *ptr.0 })
+            })
+            .collect();
+        let view = PageView {
+            ids,
+            contention: batch.page.map(|p| p.contention),
+            fragments: batch.page.map(|p| p.fragments),
+            last_run_tick: self.since,
+            tick: self.tick,
+            reads,
+            writes,
+            res_reads: &self.resources,
+            res_writes,
+            sparse_reads: &self.sparse_reads,
+        };
+        (self.kernel)(view, self.ctx, commands);
+    }
+}
+
+impl Predicate {
+    fn apply(&self, mask: &mut RowMask, col: &Packed, since: u64) -> bool {
+        if (self.changed && col.last <= since) || (self.added && col.last_added <= since) {
+            return false;
+        }
+        for row in mask.indices(col.ticks.len(), false) {
+            let t = col.ticks[row];
+            if (self.enabled && col.disabled.contains(row))
+                || (self.changed && t.changed <= since)
+                || (self.added && t.added <= since)
+            {
+                mask.set(row, false);
+            }
+        }
+        mask.any()
+    }
 }

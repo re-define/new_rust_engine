@@ -5,6 +5,32 @@
 use super::archetype::{ColumnSpec, Table, spec};
 use super::*;
 
+/// Stable for this world's lifetime. The tuple type determines the order of
+/// these slots even when the target signature has a different sort order.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BundleTarget {
+    table: usize,
+    slots: [usize; 6],
+}
+
+impl Components {
+    fn bundle_target<B: 'static>(&mut self, from: usize, spec: &[ColumnSpec]) -> BundleTarget {
+        let key = (from, TypeId::of::<B>());
+        if let Some(binding) = self.bundle_targets.get(&key) {
+            return *binding;
+        }
+        let table = self.target(from, spec, None);
+        let layout = &self.tables[table].layout;
+        let mut slots = [0; 6];
+        for (i, col) in spec.iter().enumerate() {
+            slots[i] = layout.binary_search_by_key(&col.0, |c| c.0).unwrap();
+        }
+        let binding = BundleTarget { table, slots };
+        self.bundle_targets.insert(key, binding);
+        binding
+    }
+}
+
 pub trait Bundle: Sized {
     fn insert(world: &mut World, entries: impl IntoIterator<Item = (EntityId, Self)>) -> usize;
 }
@@ -33,8 +59,8 @@ macro_rules! bundle {
                     world.end_structural_scope();
                     return count;
                 }
-                world.apply_bundles(entries,&[$(spec::<$t>()),+],|bundle,table,row,tick|{
-                    $(table.cols.get_mut(TypeId::of::<$t>()).unwrap().put(row,bundle.$i,tick);)+
+                world.apply_bundles(entries,&[$(spec::<$t>()),+],|bundle,table,slots,row,tick|{
+                    $(table.cols.data[slots[$i]].put(row,bundle.$i,tick);)+
                 })
             }
         }
@@ -46,6 +72,24 @@ bundle!(A 0,B 1,C 2);
 bundle!(A 0,B 1,C 2,D 3);
 bundle!(A 0,B 1,C 2,D 3,E 4);
 bundle!(A 0,B 1,C 2,D 3,E 4,F 5);
+
+impl Commands {
+    /// An explicit FIFO batch. Do not coalesce independent commands across an
+    /// observer, hook or entity generation boundary.
+    pub fn insert_bundle_batch<B: Bundle + Send + Sync + 'static>(
+        &mut self,
+        entries: Vec<(EntityId, B)>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        self.push_raw(entries, |entries, world| {
+            world.insert_bundle_batch(entries);
+            Ok(())
+        });
+    }
+}
+
 impl World {
     pub fn insert_batch<T: Component>(
         &mut self,
@@ -62,11 +106,11 @@ impl World {
     ) -> usize {
         B::insert(self, entries)
     }
-    fn apply_bundles<B>(
+    fn apply_bundles<B: 'static>(
         &mut self,
         entries: impl IntoIterator<Item = (EntityId, B)>,
         spec: &[ColumnSpec],
-        store: impl Fn(B, &mut Table, usize, u64),
+        store: impl Fn(B, &mut Table, &[usize], usize, u64),
     ) -> usize {
         assert!(
             spec.iter()
@@ -74,7 +118,8 @@ impl World {
                 .all(|(i, a)| spec[..i].iter().all(|b| a.0 != b.0)),
             "duplicate component type in bundle"
         );
-        let mut plans = HashMap::new();
+        let mut source = usize::MAX;
+        let mut target = BundleTarget::default();
         let c = &mut self.components;
         let mut count = 0;
         let tick = c.changes.advance();
@@ -86,11 +131,18 @@ impl World {
                 continue;
             };
             let from = loc.table as usize;
-            let to = *plans
-                .entry(from)
-                .or_insert_with(|| c.target(from, spec, None));
-            let (page, row) = c.relocate(&mut self.registry, id, to);
-            store(bundle, &mut c.tables[to].pages[page], row, tick);
+            if from != source {
+                source = from;
+                target = c.bundle_target::<B>(from, spec);
+            }
+            let (page, row) = c.relocate(&mut self.registry, id, target.table);
+            store(
+                bundle,
+                &mut c.tables[target.table].pages[page],
+                &target.slots,
+                row,
+                tick,
+            );
             count += 1;
         }
         count

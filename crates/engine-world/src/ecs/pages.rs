@@ -33,7 +33,7 @@ impl ActivityMasks {
 }
 
 const PAGE_BYTES: usize = 32 * 1024;
-const MAX_ROWS: usize = 512;
+pub(super) const MAX_ROWS: usize = 512;
 const KEEP_EMPTY: usize = 8;
 #[derive(Clone, Copy, Default)]
 pub(super) struct RowMask([u64; MAX_ROWS / 64]);
@@ -119,11 +119,65 @@ struct Owner {
     space: Vec<usize>,
 }
 
+/// Two bits per stable page slot. Iteration order is identical to scanning the
+/// page vector, including after a streamed cell leaves holes and reuses slots.
+#[derive(Default)]
+struct PageDirectory(Vec<[u64; 2]>);
+
+impl PageDirectory {
+    fn insert(&mut self, page: usize) {
+        let word = page / 64;
+        if word >= self.0.len() {
+            self.0.resize(word + 1, [0; 2]);
+        }
+        self.0[word][0] |= 1 << (page % 64);
+    }
+
+    fn active(&mut self, page: usize, active: bool) {
+        let word = &mut self.0[page / 64][1];
+        let bit = 1 << (page % 64);
+        if active {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+    }
+
+    fn remove(&mut self, page: usize) {
+        let keep = !(1 << (page % 64));
+        for bits in &mut self.0[page / 64] {
+            *bits &= keep;
+        }
+    }
+
+    fn truncate(&mut self, slots: usize) {
+        self.0.truncate(slots.div_ceil(64));
+        if self.0.capacity() > 4 * self.0.len().max(8) {
+            self.0.shrink_to(8);
+        }
+    }
+
+    fn indices(&self, active: bool) -> impl Iterator<Item = usize> {
+        self.0.iter().enumerate().flat_map(move |(i, bits)| {
+            let mut word = bits[usize::from(active)];
+            std::iter::from_fn(move || {
+                if word == 0 {
+                    return None;
+                }
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                Some(64 * i + bit)
+            })
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Archetype {
     pub layout: Vec<ColumnSpec>,
     keys: Arc<[TypeId]>,
     pub pages: Vec<Table>,
+    directory: PageDirectory,
     pub entered: u64,
     capacity: usize,
     cells: HashMap<IVec3, Owner>,
@@ -161,10 +215,30 @@ impl Archetype {
         !self.runtime.pages.is_empty()
     }
     pub fn live_pages(&self) -> impl Iterator<Item = &Table> {
-        self.pages.iter().filter(|p| !p.ids.is_empty())
+        self.directory.indices(false).map(|i| &self.pages[i])
     }
-    pub fn live_pages_mut(&mut self) -> impl Iterator<Item = &mut Table> {
-        self.pages.iter_mut().filter(|p| !p.ids.is_empty())
+    pub fn active_pages(&self) -> impl Iterator<Item = &Table> {
+        self.directory.indices(true).map(|i| &self.pages[i])
+    }
+    pub fn live_pages_mut(&mut self, active: bool) -> impl Iterator<Item = &mut Table> {
+        let mut pages = self.pages.iter_mut();
+        let mut offset = 0;
+        self.directory.indices(active).map(move |i| {
+            let page = pages.nth(i - offset).unwrap();
+            offset = i + 1;
+            page
+        })
+    }
+    pub fn set_activity(&mut self, page: usize, row: usize, activity: crate::SystemActivity) {
+        let masks = &mut self.pages[page].active;
+        let was_active = masks.get(crate::SimulationDomain::Any).has(row);
+        masks.set(row, activity);
+        if was_active != activity.any() {
+            self.directory.active(
+                page,
+                activity.any() || masks.get(crate::SimulationDomain::Any).any(),
+            );
+        }
     }
     fn take_page(&mut self, cell: Option<IVec3>, full: bool) -> Table {
         let reserve = if full { self.capacity } else { 0 };
@@ -204,6 +278,7 @@ impl Archetype {
             self.pages.len() - 1
         };
         owner.pages.push(index);
+        self.directory.insert(index);
         if open {
             owner.space.push(index);
         }
@@ -264,6 +339,8 @@ impl Archetype {
         };
         let full = page.ids.len() == self.capacity;
         page.remove_id(loc.table_row as usize, registry);
+        self.directory
+            .active(id, page.active.get(crate::SimulationDomain::Any).any());
         if page.ids.is_empty() {
             if !full {
                 owner.space.retain(|&i| i != id);
@@ -294,6 +371,7 @@ impl Archetype {
         self.cache.push(page);
     }
     fn recycle(&mut self, index: usize) {
+        self.directory.remove(index);
         let page = std::mem::take(&mut self.pages[index]);
         self.cache_empty(page);
         self.free.push(index);
@@ -302,6 +380,7 @@ impl Archetype {
         if self.free.len() == self.pages.len() {
             self.free.clear();
             self.pages.clear();
+            self.directory.truncate(0);
             if self.pages.capacity() > KEEP_EMPTY * 4 {
                 self.pages.shrink_to(KEEP_EMPTY);
                 self.free.shrink_to(KEEP_EMPTY);
@@ -337,6 +416,7 @@ impl Archetype {
                 .map_or(0, |i| i + 1);
             if end <= self.pages.len() / 2 {
                 self.pages.truncate(end);
+                self.directory.truncate(end);
                 self.pages.shrink_to(end.max(KEEP_EMPTY));
                 self.free.retain(|&i| i < end);
                 self.free.shrink_to(end.max(KEEP_EMPTY));

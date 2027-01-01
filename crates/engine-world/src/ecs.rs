@@ -14,6 +14,7 @@ impl<T: Send + Sync + 'static> Component for T {}
 mod archetype;
 mod bundle;
 mod changes;
+mod enabled;
 mod events;
 mod messages;
 mod metadata;

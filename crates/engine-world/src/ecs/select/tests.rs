@@ -116,6 +116,26 @@ fn select_mut_with_ref_preserves_reader_ticks_across_storage_and_recycling() -> 
         let next = world.spawn(Default::default())?;
         assert_eq!(stale.index, next.index);
         world.insert_bundle(next, (800u32, 810i64));
+        // Check cached readers across a signature change, a removed value, a
+        // recycled handle, distant pages, repeated IDs and an invalid sentinel.
+        world.insert_component(ids[0], false);
+        {
+            let mut reader = world.column_reader::<i64>();
+            for id in [
+                ids[0],
+                ids[1],
+                ids[2],
+                next,
+                stale,
+                ids[642],
+                ids[15],
+                ids[16],
+                ids[0],
+                EntityId::INVALID,
+            ] {
+                assert_eq!(reader(id), world.component::<i64>(id), "{a:?}/{b:?}");
+            }
+        }
         let before = world.change_tick();
         let read_ticks = world.component_ticks::<i64>(next);
         assert!(
@@ -161,35 +181,6 @@ fn select_mut_with_ref_preserves_reader_ticks_across_storage_and_recycling() -> 
                 .changes
                 .was_written_after(TypeId::of::<i64>(), before)
         );
-    }
-    Ok(())
-}
-
-#[test]
-fn sparse_reader_invalidates_on_page_signature_and_generation() -> anyhow::Result<()> {
-    let mut world = World::new(Default::default(), 2)?;
-    let ids = world.spawn_batch((0..700).map(|i| (EntitySpawnDesc::default(), (i,))))?;
-    let stale = ids[6];
-    world.despawn(stale);
-    let replacement = world.spawn(Default::default())?;
-    assert_eq!(replacement.index, stale.index);
-    world.insert_component(replacement, 99i32);
-    world.insert_component(ids[0], false);
-    world.remove_component::<i32>(ids[2]);
-    let mut read = world.column_reader::<i32>();
-    for id in [
-        ids[0],
-        ids[1],
-        ids[2],
-        replacement,
-        stale,
-        ids[642],
-        ids[15],
-        ids[16],
-        ids[0],
-        EntityId::INVALID,
-    ] {
-        assert_eq!(read(id), world.component::<i32>(id));
     }
     Ok(())
 }

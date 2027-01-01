@@ -194,6 +194,7 @@ impl ComponentMeta {
 /// Maintains compact fast-path sets so ordinary unregistered components incur near-zero overhead.
 #[derive(Default)]
 pub struct ComponentRegistry {
+    pub(super) storage_epoch: u64,
     by_type: HashMap<TypeId, ComponentMeta>,
     sparse_types: HashSet<TypeId>,
     required_types: HashSet<TypeId>,
@@ -265,7 +266,11 @@ impl ComponentRegistry {
     pub(crate) fn set_storage<T: Component>(&mut self, policy: StoragePolicy) {
         let ty = TypeId::of::<T>();
         let meta = self.ensure_entry::<T>();
+        if meta.storage == policy {
+            return;
+        }
         meta.storage = policy;
+        self.storage_epoch += 1;
         match policy {
             StoragePolicy::Sparse => {
                 self.sparse_types.insert(ty);

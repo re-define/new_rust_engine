@@ -70,7 +70,10 @@ impl World {
         domain: crate::SimulationDomain,
     ) -> impl Iterator<Item = (EntityId, &T)> {
         let table_iter = self
-            .matching_pages(TypeId::of::<T>())
+            .components
+            .matching(TypeId::of::<T>())
+            .iter()
+            .flat_map(|&i| self.components.tables[i].active_pages())
             .flat_map(move |page| {
                 let values = page.get::<T>().unwrap();
                 page.active
@@ -277,16 +280,28 @@ impl World {
     pub fn query_mut<T: Component>(&mut self) -> impl Iterator<Item = (EntityId, &mut T)> {
         let tick = self.components.changes.advance();
         self.components.changes.write(TypeId::of::<T>());
+        let sparse = self
+            .sparse
+            .set_mut::<T>()
+            .into_iter()
+            .flat_map(move |s| s.tracked_iter_mut(tick));
         self.components
             .tables
             .iter_mut()
-            .flat_map(Archetype::live_pages_mut)
+            .flat_map(|a| a.live_pages_mut(false))
             .filter_map(move |t| {
                 let col = t.cols.get_mut(TypeId::of::<T>())?;
-                col.write_all(tick);
-                Some(t.ids.iter().copied().zip(values_mut(&mut *col.data)))
+                Some(t.ids.iter().copied().zip(col.tracked_values_mut(tick)))
             })
             .flatten()
+            .chain(sparse)
+    }
+
+    fn sparse_candidates(&self, keys: &[TypeId]) -> &[EntityId] {
+        keys.iter()
+            .filter_map(|key| self.sparse.sets.get(key))
+            .min_by_key(|set| set.len_erased())
+            .map_or(&[], |set| set.ids_and_ticks_erased().0)
     }
 
     fn match_tables<'a>(&'a self, keys: &[TypeId]) -> impl Iterator<Item = &'a Table> + use<'a> {
@@ -295,7 +310,12 @@ impl World {
     }
 
     pub fn query2<A: Component, B: Component>(&self) -> impl Iterator<Item = (EntityId, &A, &B)> {
-        self.match_tables(&[TypeId::of::<A>(), TypeId::of::<B>()])
+        let keys = [TypeId::of::<A>(), TypeId::of::<B>()];
+        let sparse = self
+            .sparse_candidates(&keys)
+            .iter()
+            .filter_map(|&id| Some((id, self.component::<A>(id)?, self.component::<B>(id)?)));
+        self.match_tables(&keys)
             .filter_map(|t| {
                 let (a, b) = (t.get::<A>()?, t.get::<B>()?);
                 Some(
@@ -308,12 +328,22 @@ impl World {
                 )
             })
             .flatten()
+            .chain(sparse)
     }
 
     pub fn query3<A: Component, B: Component, C: Component>(
         &self,
     ) -> impl Iterator<Item = (EntityId, &A, &B, &C)> {
-        self.match_tables(&[TypeId::of::<A>(), TypeId::of::<B>(), TypeId::of::<C>()])
+        let keys = [TypeId::of::<A>(), TypeId::of::<B>(), TypeId::of::<C>()];
+        let sparse = self.sparse_candidates(&keys).iter().filter_map(|&id| {
+            Some((
+                id,
+                self.component::<A>(id)?,
+                self.component::<B>(id)?,
+                self.component::<C>(id)?,
+            ))
+        });
+        self.match_tables(&keys)
             .filter_map(|t| {
                 let (a, b, c) = (t.get::<A>()?, t.get::<B>()?, t.get::<C>()?);
                 Some(
@@ -324,6 +354,7 @@ impl World {
                 )
             })
             .flatten()
+            .chain(sparse)
     }
 
     pub fn for_each_mut_with<A: Component, B: Component>(
@@ -331,13 +362,26 @@ impl World {
         mut visit: impl FnMut(EntityId, &mut A, &B),
     ) {
         assert_ne!(TypeId::of::<A>(), TypeId::of::<B>());
+        let keys = [TypeId::of::<A>(), TypeId::of::<B>()];
+        if keys.iter().any(|&key| self.meta.is_sparse(key)) {
+            let ids = self.sparse_candidates(&keys).to_vec();
+            let values = self
+                .select_mut_with_ref::<A, B>(&ids)
+                .expect("sparse pool IDs are unique and component types are distinct");
+            for (id, row) in ids.into_iter().zip(values) {
+                if let Some((a, b)) = row {
+                    visit(id, a, b)
+                }
+            }
+            return;
+        }
         let tick = self.components.changes.advance();
         self.components.changes.write(TypeId::of::<A>());
         for t in self
             .components
             .tables
             .iter_mut()
-            .flat_map(Archetype::live_pages_mut)
+            .flat_map(|a| a.live_pages_mut(false))
         {
             let Some([a, b]) = t.cols.pair_mut::<A, B>() else {
                 continue;

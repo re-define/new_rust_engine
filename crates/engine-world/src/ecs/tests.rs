@@ -35,7 +35,11 @@ fn bundle_locations_and_change_cursors_survive_moves() -> anyhow::Result<()> {
     w.insert_component(a, true);
     assert_eq!(w.location(b).unwrap().archetype_row().unwrap().2, 0);
     assert_eq!(w.query_changed::<i32>(tick).count(), 0);
-    w.insert_bundle_batch([(b, (7i32, 4u16)), (b, (12i32, 8u16))]);
+    let mut batch = Commands::default();
+    batch.insert_bundle_batch(vec![(b, (7i32, 4u16)), (b, (12i32, 8u16))]);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(w.component::<u16>(b), None);
+    batch.apply(&mut w)?;
     assert_eq!(w.query_added::<i32>(tick).count(), 0);
     assert_eq!(w.query_added::<u16>(tick).count(), 1);
     assert_eq!(
@@ -48,6 +52,10 @@ fn bundle_locations_and_change_cursors_survive_moves() -> anyhow::Result<()> {
     assert_eq!(new.index, a.index);
     assert!(w.location(new).unwrap().archetype_row().is_none());
     assert!(!w.insert_bundle(a, (1, 2u16)));
+    batch.insert_bundle_batch(vec![(a, (0i32, 1u16)), (b, (12i32, 9u16))]);
+    batch.apply(&mut w)?;
+    assert_eq!(w.component::<u16>(new), None);
+    assert_eq!(w.component::<u16>(b), Some(&9));
     assert_eq!(w.remove_component::<i32>(b), Some(12));
     assert_eq!(
         w.removed_since::<i32>(tick).unwrap().collect::<Vec<_>>(),

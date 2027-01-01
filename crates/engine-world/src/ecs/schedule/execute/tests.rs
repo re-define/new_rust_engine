@@ -1,8 +1,9 @@
+use super::super::QueryBuilder;
 use super::*;
 use crate::EntitySpawnDesc;
 use engine_core::time::{EngineClock, FrameInput};
 use glam::DVec3;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic::AtomicBool};
 
 fn warmup_ctx() -> SystemContext {
     let mut clock = EngineClock::default();
@@ -11,6 +12,74 @@ fn warmup_ctx() -> SystemContext {
         step_id: None,
         simulation_origin: DVec3::ZERO,
     }
+}
+
+#[test]
+fn page_contract_writes_only_matching_active_rows_and_stamps_borrowed_columns() -> anyhow::Result<()>
+{
+    let mut w = World::new(Default::default(), 2)?;
+    w.register_component::<bool>()
+        .storage(crate::StoragePolicy::Sparse);
+    let mut ids = Vec::new();
+    for i in 0..6 {
+        let e = w.spawn(EntitySpawnDesc::default())?;
+        w.insert_component(e, 10_u32);
+        w.insert_component(e, 20_u64);
+        w.set_entity_sim_active(e, i != 2);
+        if i != 4 {
+            w.insert_component(e, true);
+        }
+        ids.push(e);
+    }
+    let mut schedule = Schedule::default();
+    let node = schedule.add_page_query(
+        QueryBuilder::new()
+            .write::<u32>()
+            .write::<u64>()
+            .with::<bool>(),
+        |mut page, _, _| {
+            page.write::<u32>().fill(30);
+        },
+    );
+    schedule.set_active_only(node, true);
+    let before = w.change_tick();
+    schedule.run(&mut w, warmup_ctx())?;
+    for (i, &id) in ids.iter().enumerate() {
+        let value = if matches!(i, 2 | 4) { 10 } else { 30 };
+        assert_eq!(w.component::<u32>(id), Some(&value));
+    }
+    assert_eq!(w.query_changed::<u32>(before).count(), 4);
+    assert_eq!(w.query_changed::<u64>(before).count(), 0);
+    Ok(())
+}
+
+#[test]
+fn page_contract_sparse_driver_joins_tableless_entities_and_mixed_columns() -> anyhow::Result<()> {
+    let mut w = World::new(Default::default(), 2)?;
+    w.register_component::<u32>()
+        .storage(crate::StoragePolicy::Sparse);
+    let a = w.spawn(EntitySpawnDesc::default())?;
+    let b = w.spawn(EntitySpawnDesc::default())?;
+    let c = w.spawn(EntitySpawnDesc::default())?;
+    w.insert_component(a, 10_u32);
+    w.insert_component(b, 20_u32);
+    w.insert_component(b, 2_u16);
+    w.insert_component(c, 3_u16);
+    let mut schedule = Schedule::default();
+    let write = schedule.add_write::<u32>(|_, v, _, _| *v += 1);
+    schedule.set_active_only(write, false);
+    schedule.run(&mut w, warmup_ctx())?;
+    assert_eq!(w.component::<u32>(a), Some(&11));
+    assert_eq!(w.component::<u32>(b), Some(&21));
+    let mixed = schedule.add_with::<u16, u32>(|_, v, s, _, _| *v += *s as u16);
+    schedule.set_active_only(mixed, false);
+    let before = w.change_tick();
+    schedule.run(&mut w, warmup_ctx())?;
+    assert_eq!(w.component::<u16>(b), Some(&24));
+    assert_eq!(w.component::<u16>(c), Some(&3));
+    assert_eq!(w.query_changed::<u16>(before).count(), 1);
+    assert_eq!(w.query_changed::<u32>(before).count(), 2);
+    Ok(())
 }
 
 /// Proves that `Schedule::run_phase` executes wave-free via `ScopedJobGraph`:
@@ -90,7 +159,6 @@ fn system_sets_order_independent_plugins_without_sharing_ids() -> anyhow::Result
 #[test]
 fn over_64_systems_do_not_alias_contention_bits_and_added_changed_filter_exact_rows()
 -> anyhow::Result<()> {
-    use super::super::QueryBuilder;
     use std::sync::atomic::AtomicUsize;
 
     #[derive(Clone, Copy, Debug)]
@@ -171,7 +239,6 @@ fn over_64_systems_do_not_alias_contention_bits_and_added_changed_filter_exact_r
 
 #[test]
 fn query_builder_supports_sparse_with_without_changed_and_added_filters() -> anyhow::Result<()> {
-    use super::super::QueryBuilder;
     use std::sync::atomic::AtomicUsize;
 
     #[derive(Clone, Copy, Debug)]
@@ -263,5 +330,128 @@ fn query_builder_supports_sparse_with_without_changed_and_added_filters() -> any
     assert_eq!(without_hits.swap(0, Ordering::Relaxed), 0);
     assert_eq!(changed_hits.swap(0, Ordering::Relaxed), 1);
     assert_eq!(added_hits.swap(0, Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+#[should_panic(expected = "sparse_read cannot alias a writable component")]
+fn sparse_whole_pool_reader_cannot_alias_a_view_writer() {
+    Schedule::default().add_page_query(
+        QueryBuilder::new().sparse_read::<u64>().write::<u64>(),
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn page_contract_rebinds_layout_world_and_storage_and_excludes_tableless_rows() -> anyhow::Result<()>
+{
+    use std::sync::Mutex;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut schedule = Schedule::default();
+    let list = Arc::clone(&seen);
+    let node = schedule.add_page_query(
+        QueryBuilder::new().changed::<u32>().without::<u16>(),
+        move |page, _, _| {
+            let mut list = list.lock().unwrap();
+            assert_eq!(page.changed_indices::<u32>().count(), page.ids().len());
+            list.extend(page.read::<u32>().iter().copied());
+        },
+    );
+    schedule.set_active_only(node, false);
+    for policy in [crate::StoragePolicy::Table, crate::StoragePolicy::Sparse] {
+        let mut w = World::new(Default::default(), 2)?;
+        schedule.run(&mut w, warmup_ctx())?;
+        w.register_component::<u32>().storage(policy);
+        let a = w.spawn(Default::default())?;
+        let b = w.spawn(Default::default())?;
+        let empty = w.spawn(Default::default())?;
+        w.insert_component(a, 10_u32);
+        w.insert_bundle(b, (20_u32, 1_u16));
+        schedule.run(&mut w, warmup_ctx())?;
+        schedule.run(&mut w, warmup_ctx())?;
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), [10]);
+        w.insert_component(a, true);
+        w.insert_component(a, 12_u32);
+        schedule.run(&mut w, warmup_ctx())?;
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), [12]);
+
+        let mut negative = Schedule::default();
+        let list = Arc::clone(&seen);
+        let node = negative.add_page_query(
+            QueryBuilder::new().without::<u16>().without::<u32>(),
+            move |page, _, _| {
+                list.lock()
+                    .unwrap()
+                    .extend(page.ids().iter().map(|e| e.index))
+            },
+        );
+        negative.set_active_only(node, false);
+        negative.run(&mut w, warmup_ctx())?;
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), [empty.index]);
+        let mut replacement = World::new(Default::default(), 2)?;
+        let fresh = replacement.spawn(Default::default())?;
+        replacement.insert_component(fresh, 7u32);
+        schedule.run(&mut replacement, warmup_ctx())?;
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), [7]);
+    }
+    Ok(())
+}
+
+#[test]
+fn page_contract_sparse_scatter_and_dense_pair_keep_exact_indices_in_parallel() -> anyhow::Result<()>
+{
+    let mut w = World::new(Default::default(), 4)?;
+    w.register_component::<i64>()
+        .storage(crate::StoragePolicy::Sparse);
+    let ids = w.spawn_batch((0..1100u32).map(|i| (Default::default(), (i, 0i32))))?;
+    // Dense and sparse rows have inverse order. Adjacent table IDs cannot
+    // be exposed as one contiguous sparse slice, even when a page is full.
+    for (i, &id) in ids.iter().enumerate().rev() {
+        w.set_entity_sim_active(id, i % 3 != 0);
+        if i % 5 != 0 {
+            w.insert_component(id, i as i64);
+        }
+    }
+    let mut sched = Schedule::default();
+    let a = sched.add_page_query(
+        QueryBuilder::new()
+            .read::<u32>()
+            .write::<i64>()
+            .write::<i32>(),
+        |mut p, _, _| {
+            let (src, s, d) = p.read_and_write2::<u32, i64, i32>();
+            for ((&key, x), y) in src.iter().zip(s).zip(d) {
+                assert_eq!(i64::from(key), *x);
+                *x += 1;
+                *y = key as i32 + 1;
+            }
+        },
+    );
+    sched.set_active_only(a, true);
+    let b = sched.add_page_query(
+        QueryBuilder::new()
+            .read::<u32>()
+            .sparse_read::<i64>()
+            .with::<i64>(),
+        |p, _, _| {
+            let pool = p.sparse::<i64>().unwrap();
+            for (&id, &v) in p.ids().iter().zip(p.read::<u32>()) {
+                assert_eq!(pool.get(id), Some(&(i64::from(v) + 1)));
+            }
+        },
+    );
+    sched.set_active_only(b, true);
+    assert_eq!(sched.stage_count(), 2);
+    let pool = WorkerPool::new("sparse-scatter-test", 4);
+    let before = w.change_tick();
+    sched.run_parallel(&mut w, warmup_ctx(), &pool)?;
+    let expected = ids
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 3 != 0 && i % 5 != 0)
+        .count();
+    assert_eq!(w.query_changed::<i64>(before).count(), expected);
+    assert_eq!(w.query_changed::<i32>(before).count(), expected);
+    assert_eq!(w.query_changed::<u32>(before).count(), 0);
     Ok(())
 }

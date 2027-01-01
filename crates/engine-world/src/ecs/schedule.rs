@@ -3,6 +3,7 @@
 //! concurrently across worker threads with per-page atomic `PageContentionMask` tracking.
 //! Whole-world callbacks form exclusive barriers within their phase.
 
+mod binding;
 mod execute;
 mod query;
 
@@ -10,7 +11,7 @@ pub use query::{Access, PageView, QueryBuilder};
 
 use super::*;
 use engine_core::system_graph::{AccessHistory, Dependencies, GraphNode, GraphSnapshot};
-use query::{AccessDomain, for_rows};
+use query::AccessDomain;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,6 +123,7 @@ struct Node {
     callback: Callback,
     commands: Commands,
     last_run_tick: u64,
+    binding: Option<Box<binding::QueryPlan>>,
 }
 
 #[derive(Clone, Copy)]
@@ -208,6 +210,7 @@ impl Schedule {
             callback,
             commands: Commands::default(),
             last_run_tick: 0,
+            binding: None,
         });
         id
     }
@@ -258,8 +261,11 @@ impl Schedule {
         }
     }
 
-    pub fn has_phase(&self, phase: Phase) -> bool {
-        self.nodes.iter().any(|n| n.phase == phase)
+    /// Resolve all dispatch barriers before running the first world job. The
+    /// compiled regions already account for system registration and phase moves.
+    pub fn active_phases(&self) -> anyhow::Result<[bool; Phase::ALL.len()]> {
+        let plan = Self::plan(&self.plan, &self.nodes, &self.set_edges)?;
+        Ok(std::array::from_fn(|i| !plan.regions[i].is_empty()))
     }
 
     // Orient explicit `after` and `SystemSet` edges first, then orient data hazards
@@ -407,7 +413,6 @@ impl Schedule {
                         };
                         target.push(match domain {
                             AccessDomain::Resource => format!("Resource<{ty}>"),
-                            AccessDomain::Sparse => format!("Sparse<{ty}>"),
                             AccessDomain::Component => ty.to_owned(),
                         });
                     }
@@ -458,8 +463,8 @@ impl Schedule {
         self.register(Callback::Exclusive(Box::new(system)))
     }
 
-    fn typed(&mut self, access: Access, kernel: Kernel) -> SystemId {
-        access.validate();
+    fn typed(&mut self, mut access: Access, kernel: Kernel) -> SystemId {
+        access.prepare();
         self.register(Callback::Typed(Box::new(access), kernel))
     }
 
@@ -483,9 +488,10 @@ impl Schedule {
             QueryBuilder::new().write::<A>(),
             move |mut page, ctx, cmd| {
                 let ids = page.ids;
-                let active = page.active;
                 let a = page.write::<A>();
-                for_rows(ids, active, |i, id| f(id, &mut a[i], ctx, cmd));
+                for (&id, v) in ids.iter().zip(a) {
+                    f(id, v, ctx, cmd)
+                }
             },
         )
     }
@@ -496,7 +502,9 @@ impl Schedule {
     ) -> SystemId {
         self.add_page_query(QueryBuilder::new().read::<A>(), move |page, ctx, cmd| {
             let a = page.read::<A>();
-            for_rows(page.ids, page.active, |i, id| f(id, &a[i], ctx, cmd));
+            for (&id, v) in page.ids.iter().zip(a) {
+                f(id, v, ctx, cmd)
+            }
         })
     }
 
@@ -509,9 +517,10 @@ impl Schedule {
             QueryBuilder::new().write::<A>().read::<B>(),
             move |mut page, ctx, cmd| {
                 let ids = page.ids;
-                let active = page.active;
                 let (b, a) = page.read_and_write::<B, A>();
-                for_rows(ids, active, |i, id| f(id, &mut a[i], &b[i], ctx, cmd));
+                for ((&id, x), y) in ids.iter().zip(a).zip(b) {
+                    f(id, x, y, ctx, cmd)
+                }
             },
         )
     }
@@ -530,11 +539,10 @@ impl Schedule {
             QueryBuilder::new().write::<W>().read::<R1>().read::<R2>(),
             move |mut page, ctx, cmd| {
                 let ids = page.ids;
-                let active = page.active;
                 let (r1, r2, w) = page.read2_and_write::<R1, R2, W>();
-                for_rows(ids, active, |i, id| {
+                for (i, &id) in ids.iter().enumerate() {
                     f(id, &mut w[i], &r1[i], &r2[i], ctx, cmd)
-                });
+                }
             },
         )
     }
@@ -547,10 +555,11 @@ impl Schedule {
             QueryBuilder::new().write::<A>().resource::<R>(),
             move |mut page, ctx, cmd| {
                 let ids = page.ids;
-                let active = page.active;
                 let r = page.resource::<R>();
                 let a = page.write::<A>();
-                for_rows(ids, active, |i, id| f(id, &mut a[i], r, ctx, cmd));
+                for (&id, v) in ids.iter().zip(a) {
+                    f(id, v, r, ctx, cmd)
+                }
             },
         )
     }

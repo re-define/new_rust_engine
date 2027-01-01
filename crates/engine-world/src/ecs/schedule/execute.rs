@@ -2,11 +2,13 @@
 
 mod views;
 
-use super::{Access, Callback, Kernel, Node, PageView, Phase, Plan, Region, Schedule, WaveCost};
+use super::{
+    Access, Callback, Kernel, Node, Phase, Plan, Region, Schedule, WaveCost, binding::QueryPlan,
+};
 use crate::{
     World,
     ecs::{
-        Commands, ComponentRegistry, SystemContext,
+        Commands, SystemContext,
         archetype::{Packed, PageContentionMask},
         pages::ActivityMasks,
         resources::ResourceSlot,
@@ -15,71 +17,39 @@ use crate::{
 };
 use engine_core::EntityId;
 use engine_jobs::{JobNodeId, JobPriority, WorkerPool};
+use std::ops::Range;
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[repr(transparent)]
-struct SyncPtr<T>(*mut T);
-impl<T> Clone for SyncPtr<T> {
+struct SyncPtr<T: ?Sized>(*mut T);
+impl<T: ?Sized> Clone for SyncPtr<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T> Copy for SyncPtr<T> {}
-unsafe impl<T: Send> Send for SyncPtr<T> {}
-unsafe impl<T: Sync> Sync for SyncPtr<T> {}
+impl<T: ?Sized> Copy for SyncPtr<T> {}
+unsafe impl<T: ?Sized + Send> Send for SyncPtr<T> {}
+unsafe impl<T: ?Sized + Sync> Sync for SyncPtr<T> {}
 
 struct PageStorage<'a> {
-    arch_idx: usize,
     ids: &'a [EntityId],
     active: &'a ActivityMasks,
     contention: &'a PageContentionMask,
     fragments: &'a HashMap<TypeId, Box<dyn Any + Send + Sync>>,
-    cols: Vec<(TypeId, SyncPtr<Packed>)>,
+    cols: Range<usize>,
 }
 
 struct RegionStorage<'a> {
+    registry: &'a crate::world::EntityRegistry,
+    tables: Vec<Range<usize>>,
     pages: Vec<PageStorage<'a>>,
+    cols: Vec<SyncPtr<Packed>>,
     resources: HashMap<TypeId, SyncPtr<ResourceSlot>>,
-    sparse: HashMap<TypeId, &'a dyn TypeErasedSparse>,
-}
-
-struct SparseFilters {
-    with: Vec<TypeId>,
-    without: Vec<TypeId>,
-    changed: Vec<TypeId>,
-    added: Vec<TypeId>,
-}
-
-impl SparseFilters {
-    fn from_access(access: &Access, meta: &ComponentRegistry) -> Self {
-        let pick = |types: &[TypeId]| -> Vec<TypeId> {
-            types
-                .iter()
-                .copied()
-                .filter(|&ty| meta.is_sparse(ty))
-                .collect()
-        };
-        Self {
-            with: pick(&access.with),
-            without: pick(&access.without),
-            changed: pick(&access.changed),
-            added: pick(&access.added),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.with.is_empty()
-            && self.without.is_empty()
-            && self.changed.is_empty()
-            && self.added.is_empty()
-    }
+    sparse: HashMap<TypeId, SyncPtr<dyn TypeErasedSparse>>,
 }
 
 struct NodeSlice<'a> {
@@ -89,8 +59,7 @@ struct NodeSlice<'a> {
     slot_index: usize,
     access: &'a Access,
     kernel: &'a Kernel,
-    tables: Arc<[usize]>,
-    sparse: SparseFilters,
+    binding: &'a QueryPlan,
     domain: Option<crate::SimulationDomain>,
     last_run_tick: u64,
     commands: &'a mut Commands,
@@ -193,21 +162,28 @@ fn validate_region_resources(dag_nodes: &[usize], nodes: &[Node], w: &World) -> 
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PageSelection {
+    Skip,
+    Active,
+    All,
+}
+
 fn prepare_node_slices<'a>(
     dag_nodes: &[usize],
     levels: &[usize],
     nodes: &'a mut [Node],
     w: &mut World,
-) -> (HashMap<usize, usize>, Vec<NodeSlice<'a>>, Vec<bool>) {
-    let mut node_pos = HashMap::with_capacity(dag_nodes.len());
+) -> (Vec<Option<usize>>, Vec<NodeSlice<'a>>, Vec<PageSelection>) {
+    let mut node_pos = vec![None; nodes.len()];
     for (pos, &idx) in dag_nodes.iter().enumerate() {
-        node_pos.insert(idx, pos);
+        node_pos[idx] = Some(pos);
     }
     let mut node_slots: Vec<Option<NodeSlice<'a>>> = (0..dag_nodes.len()).map(|_| None).collect();
-    let mut touched_archs = vec![false; w.components.tables.len()];
+    let mut touched_archs = vec![PageSelection::Skip; w.components.tables.len()];
 
     for (i, n) in nodes.iter_mut().enumerate() {
-        let Some(&pos) = node_pos.get(&i) else {
+        let Some(pos) = node_pos[i] else {
             continue;
         };
         let Callback::Typed(access, kernel) = &n.callback else {
@@ -216,12 +192,29 @@ fn prepare_node_slices<'a>(
         for &key in &access.writes {
             w.components.changes.write(key);
         }
-        let tables = access.tables(&w.components, &w.meta);
-        for &arch_idx in tables.iter() {
-            touched_archs[arch_idx] = true;
-        }
-        let sparse = SparseFilters::from_access(access, &w.meta);
         let domain = n.domain();
+        if n.binding
+            .as_ref()
+            .is_none_or(|b| b.world_id != w.world_id() || b.storage_epoch != w.meta.storage_epoch)
+        {
+            if n.binding
+                .as_ref()
+                .is_some_and(|b| b.world_id != w.world_id())
+            {
+                n.last_run_tick = 0;
+            }
+            n.binding = Some(Box::new(QueryPlan::new(w, access)));
+        }
+        let binding = n.binding.as_mut().unwrap();
+        binding.refresh(w, access);
+        let selection = if domain.is_some() {
+            PageSelection::Active
+        } else {
+            PageSelection::All
+        };
+        for table in &binding.tables {
+            touched_archs[table.table] = touched_archs[table.table].max(selection);
+        }
         let last_run_tick = n.last_run_tick;
         let name = n.name.unwrap_or("ecs_system");
         node_slots[pos] = Some(NodeSlice {
@@ -231,8 +224,7 @@ fn prepare_node_slices<'a>(
             slot_index: pos,
             access,
             kernel,
-            tables,
-            sparse,
+            binding,
             domain,
             last_run_tick,
             commands: &mut n.commands,
@@ -246,40 +238,55 @@ fn prepare_node_slices<'a>(
     (node_pos, slices, touched_archs)
 }
 
-fn snapshot_region_storage<'a>(w: &'a mut World, touched_archs: &[bool]) -> RegionStorage<'a> {
+fn snapshot_region_storage<'a>(
+    w: &'a mut World,
+    touched_archs: &[PageSelection],
+) -> RegionStorage<'a> {
     // Snapshot raw disjoint pointers to component columns and resources BEFORE entering
     // concurrent execution so concurrent nodes never alias `&mut Vec` / `&mut HashMap` containers.
     let mut pages = Vec::new();
+    let mut tables = vec![0..0; touched_archs.len()];
+    let mut cols = Vec::new();
     for (arch_idx, archetype) in w.components.tables.iter_mut().enumerate() {
-        if !touched_archs[arch_idx] {
+        if touched_archs[arch_idx] == PageSelection::Skip {
             continue;
         }
-        for table in archetype.live_pages_mut() {
-            let cols = table
-                .cols
-                .iter_mut()
-                .map(|(ty, col)| (ty, SyncPtr(col as *mut Packed)))
-                .collect();
+        let start = pages.len();
+        for table in archetype.live_pages_mut(touched_archs[arch_idx] == PageSelection::Active) {
+            let first = cols.len();
+            cols.extend(
+                table
+                    .cols
+                    .data
+                    .iter_mut()
+                    .map(|col| SyncPtr(col as *mut Packed)),
+            );
             pages.push(PageStorage {
-                arch_idx,
                 ids: &table.ids,
                 active: &table.active,
                 contention: &table.contention_mask,
                 fragments: &table.fragments,
-                cols,
+                cols: first..cols.len(),
             });
         }
+        tables[arch_idx] = start..pages.len();
     }
-    let resources: HashMap<TypeId, SyncPtr<ResourceSlot>> = w
+    let resources = w
         .resources
         .iter_mut()
-        .map(|(&ty, slot)| (ty, SyncPtr(slot as *mut ResourceSlot)))
+        .map(|(&key, slot)| (key, SyncPtr(slot as *mut ResourceSlot)))
         .collect();
-    let sparse: HashMap<TypeId, &dyn TypeErasedSparse> =
-        w.sparse.sets.iter().map(|(&ty, s)| (ty, &**s)).collect();
-
+    let sparse = w
+        .sparse
+        .sets
+        .iter_mut()
+        .map(|(&key, set)| (key, SyncPtr(&mut **set as *mut dyn TypeErasedSparse)))
+        .collect();
     RegionStorage {
+        registry: &w.registry,
+        tables,
         pages,
+        cols,
         resources,
         sparse,
     }
@@ -341,7 +348,7 @@ fn run_typed_region(
                     .dependencies
                     .predecessors(slice.node_idx)
                     .iter()
-                    .filter_map(|pred| node_pos.get(pred).map(|&p| dag_ids[p]))
+                    .filter_map(|&pred| node_pos[pred].map(|p| dag_ids[p]))
                     .collect();
                 let node_tick = base_tick + (slice.level - min_level) as u64;
                 let id = dag.add_after(slice.name, JobPriority::Normal, &dep_ids, move |_| {
@@ -409,24 +416,6 @@ unsafe fn execute_timed_node(
     time_slot.store(u64::from(ms.to_bits()), Ordering::Relaxed);
 }
 
-#[inline]
-fn run_page(
-    page: PageView<'_>,
-    slot_index: usize,
-    kernel: &Kernel,
-    ctx: SystemContext,
-    commands: &mut Commands,
-) {
-    let mask = page.contention;
-    if let Some(m) = mask {
-        m.enter(slot_index);
-    }
-    kernel(page, ctx, commands);
-    if let Some(m) = mask {
-        m.leave(slot_index);
-    }
-}
-
 /// # Safety
 /// Caller must ensure no concurrently running node reads or writes any `TypeId` written by
 /// `slice.access`, nor writes any `TypeId` read by `slice.access`.
@@ -437,16 +426,16 @@ unsafe fn execute_node_disjoint(
     ctx: SystemContext,
     pool: Option<&WorkerPool>,
 ) {
-    let batches = unsafe { views::build_page_views(storage, &slice, tick) };
+    // SAFETY: node dependencies fence all column and singleton accesses. Filtering
+    // finishes before the first writer borrows a sparse pool.
+    let run = unsafe { views::Run::new(storage, &slice, tick, ctx) };
+    let batches = unsafe { run.batches(slice.domain) };
     let count = batches.len();
-    let total_rows: usize = batches.iter().map(|b| b.ids.len()).sum();
-    let kernel = slice.kernel;
-    let slot_index = slice.slot_index;
-
     if let Some(pool) = pool
         && slice.access.res_writes.is_empty()
+        && !slice.binding.writes_sparse
         && count > 1
-        && total_rows >= 256
+        && batches.iter().map(|b| b.ids.len()).sum::<usize>() >= 256
     {
         let mut work: Vec<_> = batches
             .into_iter()
@@ -455,7 +444,9 @@ unsafe fn execute_node_disjoint(
         let grain = count.div_ceil(pool.total_slots() * 4).max(1);
         pool.count_chunks_mut_with_priority(JobPriority::Normal, &mut work, grain, |tasks| {
             for (batch, commands) in tasks {
-                run_page(std::mem::take(batch), slot_index, kernel, ctx, commands);
+                // SAFETY: each table page occurs in exactly one batch. Sparse sets and
+                // resources can only be read concurrently in this branch.
+                unsafe { run.dispatch(batch, commands) };
             }
             0
         });
@@ -463,14 +454,9 @@ unsafe fn execute_node_disjoint(
             slice.commands.append(&mut cmd);
         }
     } else {
-        for mut batch in batches {
-            for &ty in &slice.access.res_writes {
-                if let Some(&ptr) = storage.resources.get(&ty) {
-                    let slot: &mut ResourceSlot = unsafe { &mut *ptr.0 };
-                    batch.res_writes.push((ty, &mut *slot.value));
-                }
-            }
-            run_page(batch, slot_index, kernel, ctx, slice.commands);
+        for batch in batches {
+            // SAFETY: one callback at a time, including sparse and resource writers.
+            unsafe { run.dispatch(&batch, slice.commands) };
         }
     }
 }

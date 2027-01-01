@@ -109,3 +109,38 @@ fn peak_cell_does_not_leave_a_directory_of_empty_pages() -> anyhow::Result<()> {
     assert!(world.component::<MeshComponent>(old).is_none());
     Ok(())
 }
+
+#[test]
+fn world_join_contract_includes_sparse_rows_and_only_stamps_yielded_values() -> anyhow::Result<()> {
+    use StoragePolicy::{Sparse, Table};
+    for (a, b) in [
+        (Table, Table),
+        (Table, Sparse),
+        (Sparse, Table),
+        (Sparse, Sparse),
+    ] {
+        let mut w = World::new(Default::default(), 2)?;
+        w.register_component::<u32>().storage(a);
+        w.register_component::<i64>().storage(b);
+        let ids =
+            w.spawn_batch((0..10u32).map(|i| (Default::default(), (i, i as i64 + 1, true))))?;
+        w.remove_component::<i64>(ids[2]);
+        w.remove_component::<bool>(ids[1]);
+        assert_eq!(w.query2::<u32, i64>().count(), 9, "{a:?}/{b:?}");
+        assert_eq!(w.query3::<u32, i64, bool>().count(), 8, "{a:?}/{b:?}");
+        let before = w.change_tick();
+        w.for_each_mut_with::<u32, i64>(|_, x, y| *x += *y as u32);
+        assert_eq!(w.query_changed::<u32>(before).count(), 9, "{a:?}/{b:?}");
+        assert!(!w.any_changed::<i64>(before));
+        assert_eq!(w.component::<u32>(ids[2]), Some(&2));
+        assert_eq!(w.component::<u32>(ids[7]), Some(&15));
+        let before = w.change_tick();
+        let (id, value) = w.query_mut::<u32>().next().unwrap();
+        *value = 44;
+        assert_eq!(
+            w.query_changed::<u32>(before).collect::<Vec<_>>(),
+            [(id, &44)]
+        );
+    }
+    Ok(())
+}

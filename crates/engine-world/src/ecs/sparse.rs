@@ -93,6 +93,7 @@ impl<T: Copy + Eq> PagedSlots<T> {
 /// through a two-level paged sparse directory with generational validation and `ComponentTicks`.
 pub struct SparseSet<T: Component> {
     sparse: PagedSlots<u32>,
+    pub(super) disabled: super::enabled::DisabledRows,
     ids: Vec<EntityId>,
     values: Vec<T>,
     ticks: Vec<ComponentTicks>,
@@ -104,6 +105,7 @@ impl<T: Component> Default for SparseSet<T> {
     fn default() -> Self {
         Self {
             sparse: PagedSlots::default(),
+            disabled: Default::default(),
             ids: Vec::new(),
             values: Vec::new(),
             ticks: Vec::new(),
@@ -196,6 +198,7 @@ impl<T: Component> SparseSet<T> {
             }
             // Stale generation left behind if an entity was recycled without cleanup.
             self.ids[dense] = id;
+            self.disabled.set(dense, false);
             self.values[dense] = value;
             self.ticks[dense] = ComponentTicks {
                 added: tick,
@@ -223,6 +226,7 @@ impl<T: Component> SparseSet<T> {
         self.ids.swap_remove(dense);
         let removed = self.values.swap_remove(dense);
         self.ticks.swap_remove(dense);
+        self.disabled.swap_remove(dense, self.ticks.len());
         if let Some(&moved) = self.ids.get(dense) {
             self.sparse
                 .set(moved.index as usize, dense as u32, EMPTY_SLOT);
@@ -252,8 +256,12 @@ impl<T: Component> SparseSet<T> {
 
     #[inline]
     pub fn mark_all_changed(&mut self, tick: u64) {
+        self.mark_range_changed(0..self.ticks.len(), tick);
+    }
+
+    pub(super) fn mark_range_changed(&mut self, rows: std::ops::Range<usize>, tick: u64) {
         self.last = self.last.max(tick);
-        for t in &mut self.ticks {
+        for t in &mut self.ticks[rows] {
             t.changed = tick;
         }
     }
@@ -304,11 +312,29 @@ impl<T: Component> SparseSet<T> {
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (EntityId, &mut T)> {
         self.ids.iter().copied().zip(&mut self.values)
     }
+
+    pub(super) fn tracked_iter_mut(
+        &mut self,
+        tick: u64,
+    ) -> impl Iterator<Item = (EntityId, &mut T)> {
+        let last = &mut self.last;
+        self.ids
+            .iter()
+            .copied()
+            .zip(&mut self.values)
+            .zip(&mut self.ticks)
+            .map(move |(pair, stamp)| {
+                stamp.changed = tick;
+                *last = tick;
+                pair
+            })
+    }
 }
 
 pub(crate) trait TypeErasedSparse: Any + Send + Sync {
+    fn dense_row(&self, id: EntityId) -> Option<usize>;
+    fn enabled_at(&self, row: usize) -> bool;
     fn contains_erased(&self, id: EntityId) -> bool;
-    fn ticks_of_erased(&self, id: EntityId) -> Option<ComponentTicks>;
     fn last_tick_erased(&self) -> u64;
     fn last_added_tick_erased(&self) -> u64;
     fn remove_erased(&mut self, id: EntityId) -> bool;
@@ -319,11 +345,14 @@ pub(crate) trait TypeErasedSparse: Any + Send + Sync {
 }
 
 impl<T: Component> TypeErasedSparse for SparseSet<T> {
+    fn dense_row(&self, id: EntityId) -> Option<usize> {
+        self.dense_index(id)
+    }
+    fn enabled_at(&self, row: usize) -> bool {
+        !self.disabled.contains(row)
+    }
     fn contains_erased(&self, id: EntityId) -> bool {
         self.contains(id)
-    }
-    fn ticks_of_erased(&self, id: EntityId) -> Option<ComponentTicks> {
-        self.ticks_of(id)
     }
     fn last_tick_erased(&self) -> u64 {
         self.last_tick()
