@@ -1,6 +1,8 @@
 //! Pose cadence, worker-local scratch and publication of display-space skin matrices.
+mod batch;
 mod demand;
 mod skinning;
+pub use batch::evaluate_pose_jobs;
 pub use skinning::bake_skin_matrices_bound;
 use skinning::{display_pose, forward_kinematics, local_matrix, skin_palette};
 
@@ -9,7 +11,6 @@ use crate::motion_bank::lod::JointPlan;
 use crate::{AnimState, PoseStage, SkeletonBankBinding, program::EvaluationVm};
 use engine_assets::SkeletonAsset;
 use engine_core::motion::RootMotionDelta;
-use engine_jobs::WorkerPool;
 use glam::Mat4;
 use std::{cell::RefCell, sync::Arc};
 
@@ -190,6 +191,7 @@ pub struct PoseJob<'a> {
 }
 
 struct PoseWorker {
+    pending: batch::Pending,
     model: Vec<Mat4>,
     blended: CompactPose,
     vm: EvaluationVm,
@@ -197,6 +199,7 @@ struct PoseWorker {
 
 thread_local! {
     static WORKER: RefCell<PoseWorker> = RefCell::new(PoseWorker {
+        pending: batch::Pending::default(),
         model: Vec::new(),
         blended: CompactPose::identity(0),
         vm: EvaluationVm::default(),
@@ -211,85 +214,7 @@ pub(super) fn evaluate(
     WORKER.with_borrow_mut(|worker| worker.vm.evaluate(stack, ctx, inst))
 }
 
-/// Run disjoint pose jobs with reusable scratch per worker. Pose interpolation is
-/// in joint space before forward kinematics so rotations remain orthonormal.
-/// Returns only graph evaluations performed by this call. Fixed-step graphs
-/// already performed their work in the movement pass, even if not displayed.
-pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize {
-    let grain = jobs.len().div_ceil(pool.total_slots() * 2).max(4);
-    pool.count_chunks_mut_with_priority(engine_jobs::JobPriority::Normal, jobs, grain, |batch| {
-        WORKER.with_borrow_mut(|worker| batch.iter_mut().map(|job| worker.run(job)).sum())
-    })
-}
-
 impl PoseJob<'_> {
-    /// Evaluate every actor's graph, then group steady locomotion by the
-    /// displayed half-frame. A follower skips only FK and palette baking.
-    /// `publish` runs in input order before palettes change and receives the
-    /// earlier leader index for each follower, or `None` for private solves.
-    pub fn evaluate_crowd(
-        pool: &WorkerPool,
-        jobs: &mut [Self],
-        mut publish: impl FnMut(usize, &Self, Option<usize>),
-    ) -> usize {
-        if jobs.len() < 2 {
-            if let Some(job) = jobs.first() {
-                publish(0, job, None);
-            }
-            return evaluate_pose_jobs(pool, jobs);
-        }
-        let grain = jobs.len().div_ceil(pool.total_slots() * 2).max(4);
-        let priority = engine_jobs::JobPriority::Normal;
-        let evaluations = pool.count_chunks_mut_with_priority(priority, jobs, grain, |batch| {
-            WORKER.with_borrow_mut(|worker| batch.iter_mut().map(|job| worker.advance(job)).sum())
-        });
-        let mut leaders = std::collections::HashMap::new();
-        let mut solves = Vec::with_capacity(jobs.len());
-        let mut aliases = Vec::new();
-        for (index, job) in jobs.iter_mut().enumerate() {
-            let leader = job.shared_phase().and_then(|phase| {
-                // Binding identity is local to this batch. Hash order never
-                // determines a winner or escapes into the snapshot.
-                let key = (
-                    Arc::as_ptr(&job.binding.set_binding),
-                    std::ptr::from_ref(job.skeleton),
-                    std::ptr::from_ref(job.ctx.bank),
-                    job.instance.cadence.plan.as_ref().map(Arc::as_ptr),
-                    phase,
-                    job.instance.mirrored,
-                );
-                let first = *leaders.entry(key).or_insert(index);
-                (first != index).then_some(first)
-            });
-            publish(index, job, leader);
-            if let Some(first) = leader {
-                aliases.push((index, first));
-            } else {
-                solves.push(job);
-            }
-        }
-        pool.count_chunks_mut_with_priority(priority, &mut solves, grain, |batch| {
-            WORKER.with_borrow_mut(|worker| {
-                for job in batch {
-                    worker.solve(job);
-                }
-            });
-            0
-        });
-        for (index, first) in aliases {
-            let (prior, tail) = jobs.split_at_mut(index);
-            let source = &*prior[first].instance;
-            let dst = &mut *tail[0].instance;
-            // A pause, a new socket or a leader despawn can happen before
-            // another solve. Preserve the displayed pose and its exact LOD
-            // without replacing the follower's own interpolation endpoints.
-            dst.palette.clone_from(&source.palette);
-            dst.solved_joints = 0;
-            dst.contacts = Default::default();
-        }
-        evaluations
-    }
-
     fn shared_phase(&self) -> Option<(usize, usize)> {
         let actor = &*self.instance;
         let bank = self.ctx.bank;

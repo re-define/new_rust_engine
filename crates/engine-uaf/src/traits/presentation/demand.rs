@@ -22,6 +22,23 @@ impl PoseCadence {
     }
 }
 
+impl<'a> PoseJob<'a> {
+    // An estimate for scheduling. History, rebinds and simulation can still
+    // promote the actor independently before the VM runs.
+    pub(super) fn requested_plan(&self) -> Option<&'a Arc<JointPlan>> {
+        if self.force_full_skeleton {
+            None
+        } else if self.bone_lod > 0 {
+            self.binding
+                .distant_lod
+                .as_ref()
+                .or(self.binding.lod.as_ref())
+        } else {
+            self.binding.lod.as_ref()
+        }
+    }
+}
+
 impl PoseWorker {
     fn restore(&mut self, bank: &MotionBank, inst: &mut UafInstance) {
         if !self.vm.restore_pose_endpoints(bank, inst) {
@@ -35,20 +52,14 @@ impl PoseWorker {
         &mut self,
         task: &mut PoseJob<'a>,
     ) -> Option<&'a Arc<JointPlan>> {
+        let plan = task.requested_plan();
         let inst = &mut *task.instance;
         let bank = task.ctx.bank;
         let binding = task.binding;
         inst.check_pose_generation(bank);
-        let plan = if task.force_full_skeleton
-            || inst.history.scope() == crate::HistoryScope::Full
-            || inst.cadence.full_on_resume
-        {
-            None
-        } else if task.bone_lod > 0 {
-            binding.distant_lod.as_ref().or(binding.lod.as_ref())
-        } else {
-            binding.lod.as_ref()
-        };
+        let plan = plan.filter(|_| {
+            inst.history.scope() != crate::HistoryScope::Full && !inst.cadence.full_on_resume
+        });
         // Switching authority can precede the first admitted simulation step.
         // A zero-step display must also be able to use both endpoints in full.
         let vm_plan = if inst.simulation().is_some()

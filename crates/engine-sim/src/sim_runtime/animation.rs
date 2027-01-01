@@ -351,9 +351,6 @@ impl SimRuntime {
                 jobs.push(job);
             }
         }
-        if anim.rigs.entries.len() > 1 {
-            jobs.sort_unstable_by_key(|job| job.skeleton as *const SkeletonAsset);
-        }
         self.evaluated_poses = anim.fixed_evaluations
             + evaluate_pose_jobs(&self.workers, &mut jobs)
             + crowd::evaluate(
@@ -364,8 +361,8 @@ impl SimRuntime {
                 &mut anim.publication,
                 &mut skin_matrices,
             );
-        // Worker order is by rig for locality. Make the public event order independent
-        // of allocation addresses, worker count, and ECS row migration.
+        // Worker-local grouping keeps jobs in caller order. Publish events by
+        // entity so even ECS row migration cannot change the visible order.
         for job in jobs.into_iter().chain(distant) {
             let actor = job.instance;
             anim.publication.stats.solved_joints += actor.solved_joints;
