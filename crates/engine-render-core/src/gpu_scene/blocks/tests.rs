@@ -49,7 +49,10 @@ fn prepare(
                 index: i as u32,
                 generation: 1,
             }),
-            blocks.iter().map(|b| b.page.rows.len()).sum(),
+            blocks
+                .iter()
+                .map(|b| b.page.rows.len() + b.detail.as_ref().map_or(0, |d| d.rows.len()))
+                .sum(),
         )
         .unwrap();
     let mut stats = StaticBlockStats::default();
@@ -99,6 +102,11 @@ fn prepare(
             }
         }
     }
+    for slot in cache.blocks.detail_ranges.iter().cloned().flatten() {
+        assert!(slot >= cache.dyn_high_water && slot >= cache.blocks.static_low_water());
+        assert!(!std::mem::replace(&mut seen[slot], true));
+        dag.push(slot as u32);
+    }
     let mut actual = cache.dag.finish().to_vec();
     actual.sort_unstable();
     dag.sort_unstable();
@@ -115,6 +123,77 @@ fn prepare(
         assert_eq!(p.inst, cache.previous[s]);
     }
     stats
+}
+
+#[test]
+fn detail_cut_shares_wind_keeps_one_caster_and_releases_coverage_on_exit() {
+    let page = make_page(FAST_GEO_PAGE_BIT, 3);
+    let mut cache = instances::Instances::with_capacity(9);
+    let binding = Binding {
+        mesh: 1,
+        dag: true,
+        wind: Some((13, 49)),
+        flags: INST_FLAG_CAST_SHADOW_NEAR,
+        ..Default::default()
+    };
+    for (prefix, selection) in [
+        (0, vec![]),
+        (0, vec![(1, 51)]),
+        (0, vec![(1, 128), (2, 79)]),
+        (5, vec![(0, 128)]),
+        (6, vec![]),
+    ] {
+        let b = Block {
+            page: &page,
+            binding,
+            resolved: None,
+            detail: (!selection.is_empty()).then(|| {
+                Box::new(DetailRows {
+                    binding: Binding {
+                        mesh: 2,
+                        flags: 0,
+                        ..binding
+                    },
+                    rows: selection.clone(),
+                })
+            }),
+        };
+        prepare(&mut cache, &[b], prefix, 4., false);
+        let owner = &cache.blocks.current[0];
+        let base: Vec<_> = owner
+            .ranges
+            .iter()
+            .cloned()
+            .flatten()
+            .map(|i| cache.previous[i])
+            .collect();
+        let near: Vec<_> = cache
+            .blocks
+            .detail_ranges
+            .iter()
+            .cloned()
+            .flatten()
+            .map(|i| cache.previous[i])
+            .collect();
+        assert_eq!(near.len(), selection.len());
+        for (i, original) in base.iter().enumerate() {
+            assert_ne!(original.flags_and_skin & INST_FLAG_CAST_SHADOW_NEAR, 0);
+            let mask = original.flags_and_skin >> 24;
+            let Some(pos) = selection.iter().position(|&(j, _)| i == j) else {
+                assert_eq!(mask, 0);
+                continue;
+            };
+            let close = near[pos];
+            assert_eq!(close.flags_and_skin & INST_FLAG_CAST_SHADOW_NEAR, 0);
+            assert_eq!(close.model_row0, original.model_row0);
+            assert_eq!(close.skin_offset, original.skin_offset);
+            assert_eq!(close.prev_skin_offset, original.prev_skin_offset);
+            assert_eq!(mask, u32::from(selection[pos].1));
+            let other = close.flags_and_skin >> 24;
+            let covers = |m: u32, k: u32| m == 0 || (k < m & 127) == (m & 128 != 0);
+            assert!((0..128).all(|rank| covers(mask, rank) != covers(other, rank)));
+        }
+    }
 }
 
 #[test]
@@ -140,6 +219,7 @@ fn block_slots_survive_rollback_reorder_prefix_growth_and_mixed_mesh_rebinding()
                     page: p,
                     binding,
                     resolved: None,
+                    detail: None,
                 });
             }
         }
@@ -183,6 +263,7 @@ fn entering_and_replaced_pages_invalidate_only_one_frame_and_keep_wind_history()
             page: &page,
             binding,
             resolved: None,
+            detail: None,
         }];
         prepare(&mut cache, &blocks, 1, 0., false);
         let slot = cache.blocks.current[cache.blocks.lookup[17] as usize].ranges[0].start;
@@ -223,11 +304,13 @@ fn fast_geo_pages_share_persistent_blocks_without_colliding_with_hlod_ids() {
             page: &hlod_page,
             binding,
             resolved: None,
+            detail: None,
         },
         Block {
             page: &fg_page,
             binding,
             resolved: None,
+            detail: None,
         },
     ];
     let first = prepare(&mut cache, &blocks, 2, 0., false);
@@ -248,6 +331,7 @@ fn dynamic_claim_of_retiring_static_slot_keeps_live_instance() -> Result<()> {
         page: &old,
         binding: Binding::default(),
         resolved: None,
+        detail: None,
     };
     prepare(&mut cache, &[block], 0, 0., false);
     assert_eq!(cache.blocks.static_low_water(), 2);
@@ -283,6 +367,7 @@ fn static_growth_reclaims_fragmented_dynamic_tail_at_exact_capacity() -> Result<
         page: &page,
         binding: Binding::default(),
         resolved: None,
+        detail: None,
     };
     sync(
         &mut cache,
@@ -324,6 +409,7 @@ fn mixed_churn_preserves_live_rows_history_and_scatter_at_capacity() -> Result<(
                     ..Default::default()
                 },
                 resolved: None,
+                detail: None,
             })
             .collect::<Vec<_>>();
         let static_rows = blocks.iter().map(|b| b.page.rows.len()).sum::<usize>();

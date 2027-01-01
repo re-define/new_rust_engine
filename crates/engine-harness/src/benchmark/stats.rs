@@ -84,7 +84,7 @@ pub(super) struct RenderAccum {
     pub(super) sum_soft_tri_cl: u64,
     pub(super) sum_bvh_hiz_culled: u64,
     pub(super) sum_instances: u64,
-    pub(super) blocks: [u64; 11],
+    pub(super) blocks: [u64; 12],
     pub(super) wind: [u64; 3],
     pub(super) ray_dyn_sum: u64,
     pub(super) ray_dyn_peak: u32,
@@ -289,6 +289,7 @@ impl RenderAccum {
                 b.switches,
                 b.transition_rows,
                 b.skipped_transitions,
+                b.detail_rows,
             ],
         );
         self.peak_traditional = self.peak_traditional.max(

@@ -1,6 +1,7 @@
 //! Per-frame GPU instance synchronization, dirty-patch scatter, and spatial index updates.
 
 mod batches;
+mod detail;
 mod finalize;
 mod static_blocks;
 

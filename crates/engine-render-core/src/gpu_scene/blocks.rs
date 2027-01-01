@@ -46,6 +46,13 @@ pub(super) struct Block<'a> {
     pub page: &'a Arc<StaticPage>,
     pub binding: Binding,
     pub resolved: Option<CachedResolve>,
+    pub detail: Option<Box<DetailRows>>,
+}
+
+/// Sorted source indices with primary-view coverage in 1..=128.
+pub(super) struct DetailRows {
+    pub binding: Binding,
+    pub rows: Vec<(usize, u8)>,
 }
 
 #[derive(Default)]
@@ -110,6 +117,7 @@ impl GpuSceneCache {
                 page,
                 binding,
                 resolved: None,
+                detail: None,
             });
         }
         if !trial.fits() {
@@ -136,6 +144,7 @@ struct Resident {
     cached: Option<CachedResolve>,
     ranges: Vec<Range<usize>>,
     clear_motion_flag: bool,
+    had_detail: bool,
     source: u32,
 }
 
@@ -147,6 +156,8 @@ pub(super) struct Blocks {
     // (`page.id & FAST_GEO_PAGE_BIT != 0`).
     fast_geo_lookup: Vec<u32>,
     current: Vec<Resident>,
+    /// A changing close-up cut must not move the original static allocations.
+    detail_ranges: Vec<Range<usize>>,
     /// Upper capacity boundary of the persistent instance buffer (`GpuSceneCache::MAX_INSTANCES`).
     capacity: usize,
     /// Bottom boundary of the top-down static region (`[static_low_water .. capacity)`).
@@ -168,6 +179,7 @@ impl Blocks {
             lookup: Vec::new(),
             fast_geo_lookup: Vec::new(),
             current: Vec::new(),
+            detail_ranges: Vec::new(),
             capacity,
             static_low_water: capacity,
             free_ranges: Vec::new(),
@@ -345,7 +357,9 @@ impl Blocks {
     ) {
         // 1. Bind incoming pages to existing or new `Resident` entries.
         let check_collision = self.static_low_water < dyn_high_water;
+        let mut detail_count = 0;
         for (source, b) in blocks.iter().enumerate() {
+            detail_count += b.detail.as_ref().map_or(0, |d| d.rows.len());
             let page = b.page;
             let current_len = self.current.len() as u32;
             let slot = self.slot_mut(page.id);
@@ -357,6 +371,7 @@ impl Blocks {
                     cached: b.resolved,
                     ranges: Vec::new(),
                     clear_motion_flag: false,
+                    had_detail: false,
                     source: ABSENT,
                 });
                 current_len as usize
@@ -419,8 +434,24 @@ impl Blocks {
             }
         }
 
-        // 3. Coalesce freed holes and trim `static_low_water` upward before new allocations.
+        let resize = self.detail_ranges.iter().map(Range::len).sum::<usize>() != detail_count
+            || (check_collision && self.detail_ranges.iter().any(|r| r.start < dyn_high_water));
+        if resize {
+            Self::release_ranges(
+                &mut self.free_ranges,
+                &mut self.free_dirty,
+                &mut self.detail_ranges,
+                previous,
+                patches,
+                patch_tracker,
+            );
+        }
         self.coalesce_and_trim_free();
+        if resize {
+            let mut allocated = std::mem::take(&mut self.detail_ranges);
+            self.allocate_top_down(detail_count, dyn_high_water, &mut allocated);
+            self.detail_ranges = allocated;
+        }
     }
 }
 
@@ -462,7 +493,13 @@ pub(super) fn sync(
         let invalid = resident.previous.map_or(!binding.paired, |old| {
             old.revision != binding.revision || old.material != binding.material
         });
-        if !moved && !force && resident.previous == Some(binding) {
+        let had_detail = std::mem::replace(&mut resident.had_detail, b.detail.is_some());
+        if !moved
+            && !force
+            && !had_detail
+            && b.detail.is_none()
+            && resident.previous == Some(binding)
+        {
             if binding.dag {
                 for run in &resident.ranges {
                     cache.dag.reuse(run.clone());
@@ -489,13 +526,18 @@ pub(super) fn sync(
             continue;
         }
         let delta = page.origin - origin;
+        let mut selected = b.detail.iter().flat_map(|d| &d.rows).peekable();
         for (row, (source_row, dst)) in page
             .rows
             .iter()
             .zip(resident.ranges.iter().cloned().flatten())
             .enumerate()
         {
-            let inst = draw(page, source_row, row as u32, delta, binding, invalid);
+            let mut inst = draw(page, source_row, row as u32, delta, binding, invalid);
+            if let Some(&(_, rank)) = selected.next_if(|&&(i, _)| i == row) {
+                // 128 rejects every primary pixel. The source still casts shadows.
+                inst.flags_and_skin |= u32::from(rank) << 24;
+            }
             if binding.dag {
                 cache.dag.add(dst as u32, &inst);
             }
@@ -510,6 +552,33 @@ pub(super) fn sync(
         resident.previous = Some(binding);
         resident.clear_motion_flag = invalid;
     }
+    let mut slots = states.detail_ranges.iter().cloned().flatten();
+    for b in blocks {
+        let Some(detail) = &b.detail else { continue };
+        let delta = b.page.origin - origin;
+        for (&(i, rank), dst) in detail.rows.iter().zip(&mut slots) {
+            let mut inst = draw(
+                b.page,
+                &b.page.rows[i],
+                i as u32,
+                delta,
+                detail.binding,
+                false,
+            );
+            if rank < 128 {
+                inst.flags_and_skin |= (128 | u32::from(rank)) << 24;
+            }
+            cache.dag.add(dst as u32, &inst);
+            if force || cache.previous[dst] != inst {
+                cache.previous[dst] = inst;
+                cache
+                    .patch_tracker
+                    .push(&mut cache.patches, dst as u32, inst);
+                stats.patched_rows += 1;
+            }
+        }
+    }
+    debug_assert!(slots.next().is_none());
 }
 
 fn draw(

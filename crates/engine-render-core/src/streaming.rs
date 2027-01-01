@@ -37,8 +37,10 @@ pub struct DagTraversalStats {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StaticBlockStats {
     pub fallback_pages: u32,
-    /// Additional rows used only for complementary camera coverage.
+    /// Temporary HLOD overlap. Capture waits for this transition to complete.
     pub transition_rows: u32,
+    /// Distance-dependent detail rows can stay present at a stationary view.
+    pub detail_rows: u32,
     pub skipped_transitions: u32,
     pub pages: u32,
     pub rows: u32,

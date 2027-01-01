@@ -62,6 +62,7 @@
 - `IoTicket<(CellRows, u64)>` 携带已解码区块的实际逻辑载荷字节，已就绪项在提交或撤销前持续占用队列预算。空间计数涵盖动态独占区块，未加载蓝图数取自 `StreamIndex`；滞留期未结束时静止视角仍推进滞留计时。
 - `AgentRoster::ids` 按稳定注册顺序只读共享，仅在结构调整时替换。`ScenePackage::link_asset` 只建立引用，`unlink_asset` 保护已被场景实例使用的资产。
 - FastGeo 的平铺与装配体列按完整代次句柄访问。同批相邻两行的槽号允许不连续。页退役后回收逻辑槽，已提交帧仍持有独立的不可变列。常规簇的静态页号与上述槽位独立。
+- FastGeo 可按原网格 ID 注册 [`MeshDetail`](../crates/engine-assets/src/static_page.rs)，指向同一局部坐标、保守包围球和骨骼布局的近景网格及材质。注册关系只在运行时读取，区块协议不变。主视图在双方 DAG 可用且行预算足够时加入互补覆盖，原页始终独占光追和阴影投射。没有注册近景的页面沿用原路径。
 - `World::install_representations` 校验当前静态目录页数。选择参数热切后，重新同步 CPU 冷热位并清除旧需求标记。同目录沿用 GPU 增量反馈，换目录时不继承。索引内的帧序号不能跨安装复用，失败时保留原索引。
 - `static.rpack` 的聚合网格由 [归档缓存](modules/engine-world.md)按不同网格 ID 计费。场景、预热、可逆交接、在途帧分别持有 [网格租约](modules/engine-assets.md)。释放一个场景不能删掉另一个场景仍持有的网格或后来的热替换。CPU 代理的安装和逐出只改冷热位，GPU 页驻留与时间线退役分别处理。
 - `AssetRegistry::mesh_snapshot` 在同锁下读取版本与网格，`release_mesh_cpu_geometry` 校验预期实例，仅允许回收可从匹配磁盘归档重建的静态几何。

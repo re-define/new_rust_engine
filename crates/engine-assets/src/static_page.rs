@@ -83,6 +83,23 @@ impl Default for ClusterGeometryComponent {
     }
 }
 
+/// Optional primary-view geometry registered under the source FastGeo mesh ID.
+/// Both meshes share one local frame, joint palette and conservative bounds.
+/// The source remains the canonical caster and ray mesh at every distance.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshDetail {
+    pub mesh: AssetId,
+    pub material: AssetId,
+    /// Size of the smallest feature to resolve, in local metres.
+    pub feature_m: f32,
+    /// Local +Y extent of the selection segment. Parts use the same value.
+    pub height_m: f32,
+}
+
+impl crate::Asset for MeshDetail {
+    const TYPE_NAME: &'static str = "MeshDetail";
+}
+
 /// High bit set on `StaticPage::id` for zero-entity `FastGeoStaticCluster` pages so they
 /// share the persistent GPU `Blocks` slot allocator and parallel `RayScene` static emitter
 /// without colliding with `StaticScene` HLOD page directory indices.

@@ -119,6 +119,7 @@ fn push_static_block<'a>(
         page,
         binding,
         resolved: resolved.cached,
+        detail: None,
     });
 }
 
@@ -178,6 +179,7 @@ impl GpuSceneCache {
         self.process_prewarm_and_residency_diff(ctx, &mut bindings, &mut stats)?;
 
         // 2. Bind zero-entity `FastGeoStaticCluster` pages directly into the persistent `Blocks` pool.
+        let fast_begin = blocks.len();
         for page in &frame.fast_geo_pages {
             let Some(resolved) = self.resolve_static_page(page, &mut bindings)? else {
                 continue;
@@ -185,6 +187,7 @@ impl GpuSceneCache {
             push_static_block(page, resolved, wind, acc, &mut stats, &mut blocks);
         }
 
+        let fast_end = blocks.len();
         // 3. Stage HLOD tree-cut overlap and boundary transitions.
         let prepared_len = self.world.sync_entities.len();
         for masks in [&frame.overlap, &frame.boundary].into_iter().flatten() {
@@ -207,6 +210,13 @@ impl GpuSceneCache {
             }
         }
 
+        self.bind_details(
+            ctx,
+            &mut bindings,
+            &mut blocks[fast_begin..fast_end],
+            acc,
+            &mut stats,
+        )?;
         Ok((blocks, stats))
     }
 

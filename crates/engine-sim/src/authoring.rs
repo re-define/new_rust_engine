@@ -1,10 +1,10 @@
 //! Types available to CPU scene builders. Keep this list explicit so a scene
 //! cannot depend on the executors or the full internals of storage and assets.
 pub use engine_assets::{
-    AssemblyPartPlacement, AssetRegistry, ColliderShape, GpuWorldSurfaceParams, MaterialAsset,
-    MaterialFlags, MaterialGraph, MeshAsset, MeshCpuRetention, MeshFlags, NaniteAssemblyAsset,
-    NaniteAssemblyPart, OpticalLayers, ShadingModel, SkeletonAsset, TextureAsset,
-    bake_coverage_pair, foliage::skin_foliage_mesh, gltf_loader::load_image_texture,
+    AssemblyPartPlacement, AssetRegistry, ColliderShape, FOLIAGE_BONE_COUNT, GpuWorldSurfaceParams,
+    MaterialAsset, MaterialFlags, MaterialGraph, MeshAsset, MeshCpuRetention, MeshDetail,
+    MeshFlags, NaniteAssemblyAsset, NaniteAssemblyPart, OpticalLayers, ShadingModel, SkeletonAsset,
+    TextureAsset, bake_coverage_pair, foliage::skin_foliage_mesh, gltf_loader::load_image_texture,
     load_gltf_scene, skin_foliage_mesh_in_bounds,
 };
 pub use engine_audio::{AudioEvent, AudioTicket, AudioTimeline};

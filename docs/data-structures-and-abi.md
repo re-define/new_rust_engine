@@ -92,6 +92,8 @@ v4 的 `FastGeoCollider` 只保存世界位置、旋转、缩放、形状、碰�
 
 `static.rpack` 仍为 v5。CPU 缓存按 `AssetId` 保存可重读的 `Chunk { offset, len, crc }`，反向页号表、网格租约、闲置队列和预算统计只存在于运行时。`StreamingConfig` 新增可选的 JSON 字段 `hlod_cache_bytes` 与 `hlod_cache_idle_frames`，默认值见[世界分区](modules/engine-world.md)。
 
+FastGeo 近景复用 `GpuDrawInstance.flags_and_skin` 的高 8 位覆盖掩码。0 表示全覆盖，1 到 127 与设置最高位的同值行互补。原行取 128 时主视图跳过该行，投影仍由原行负责，近景行取 0。实例布局和磁盘页格式不变。
+
 ### 2.2 [.ndag 虚拟几何与体素](../crates/engine-assets/src/dag_paging/archive.rs)
 
 - **物理段结构**：`[NdagHeader (80 B, magic = "NDAG", version = 13)]` $\to$ `[Metadata + Root Pages 连续启动段（64 B BvhNodes | 32 B PagedGroups | PageStreamingStates | u32 Dependencies | 64 KiB RootPage_0..R-1，整体受 header_crc32 保护）]` $\to$ `[128 KiB StreamingPage_0..S-1（各自带独立 page_crc32）]`。
