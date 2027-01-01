@@ -13,7 +13,7 @@ struct GpuShadingBinMeta {
 // High 32 bits: asuint(reverse_z_depth) -> single InterlockedMax = Depth + Vis!
 // Low  32 bits: vis_id:
 //   kind 0b00: DAG Cluster Meshlet Triangle (pass:1, slot:22 [bit21 = SW micro-tri!], tri:7)
-//   kind 0b01: 4×4×4 Voxel Brick Cell HW/SW (pass:1, soft:1, job:19, b:3, bit:6)
+//   kind 0b01: Voxel hit (pass:1, soft:1, HW job:21 + occupied cell:7 or SW brick:22 + bit:6)
 //   kind 0b10: Traditional wide primitive  (pass:1, visible slot:13, prim:16)
 //   kind 0b11: Traditional direct hit      (GPUScene instance:17, prim:13)
 static const uint VIS_KIND_DAG_TRI    = 0u;
@@ -33,13 +33,12 @@ uint packVisDagTri(uint pass_bit, uint cluster_slot, uint tri_idx) {
          | (tri_idx & 0x7Fu);
 }
 
-uint packVisBrick(uint pass_bit, uint is_soft, uint job_slot, uint b_idx, uint cell_bit) {
+uint packVisBrick(uint pass_bit, uint is_soft, uint job_slot, uint cell) {
     return (VIS_KIND_BRICK << 30u)
          | ((pass_bit & 1u) << 29u)
          | ((is_soft & 1u) << 28u)
-         | ((job_slot & 0x7FFFFu) << 9u)
-         | ((b_idx & 7u) << 6u)
-         | (cell_bit & 63u);
+         | (job_slot << (is_soft != 0u ? 6u : 7u))
+         | cell;
 }
 
 uint packVisTradTri(uint pass_bit, uint trad_vis_slot, uint inst_idx, uint prim_id) {

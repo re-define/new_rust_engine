@@ -220,26 +220,17 @@ pub(super) fn install(builder: &mut SceneBuilder, leaves: &Shoot) {
         "grass",
         Finish::solid(grass_mat),
         [0.42, 0.6],
-        0.013,
         false,
     );
-    let fern = fern().register(
-        &assets,
-        "fern",
-        Finish::solid(fern_mat),
-        [0.70, 0.7],
-        0.018,
-        false,
-    );
+    let fern = fern().register(&assets, "fern", Finish::solid(fern_mat), [0.70, 0.7], false);
     let blooms = wildflowers().register(
         &assets,
         "blooms",
         Finish::solid(flower_mat),
         [0.66, 0.4],
-        0.017,
         false,
     );
-    let shrub = bramble(leaves).register(&assets, "bramble", shrub_mat, [1.18, 1.22], 0.021, false);
+    let shrub = bramble(leaves).register(&assets, "bramble", shrub_mat, [1.18, 1.22], false);
     let stone = Part::new(
         &assets,
         "stone",

@@ -309,6 +309,30 @@ fn fast_geo_refreshes_only_dependencies_including_late_parts_and_overflow() -> a
     }
     let trimmed = cache.extract(&world, &assets, test_input(8));
     assert_eq!(trimmed.scene.instance_count(), 1);
+
+    // A ray companion can arrive after the page. Preserve the old snapshot
+    // and the single raster row, including when the ray mesh is republished.
+    let original = &trimmed.scene.static_frame.fast_geo_pages[0];
+    let foliage = engine_assets::FoliageGeometry {
+        ray_mesh: part,
+        ray_material: AssetId(77),
+        canopy_height_m: 19,
+    };
+    assets.insert_with_id(cube.id, foliage);
+    let bound = cache.extract(&world, &assets, test_input(9));
+    let page = &bound.scene.static_frame.fast_geo_pages[0];
+    assert_eq!(
+        (page.id, page.mesh, page.rows.len()),
+        (original.id, cube.id, 1)
+    );
+    assert_eq!(original.ray_mesh(), cube.id);
+    assert_eq!(page.ray_mesh(), part);
+    assert_eq!(page.ray_material(), foliage.ray_material);
+    assets.insert_with_id(part, primitives::unit_cube());
+    let updated = cache.extract(&world, &assets, test_input(10));
+    let refreshed = &updated.scene.static_frame.fast_geo_pages[0];
+    assert!(!Arc::ptr_eq(page, refreshed));
+    assert_eq!(refreshed.foliage, Some(foliage));
     Ok(())
 }
 

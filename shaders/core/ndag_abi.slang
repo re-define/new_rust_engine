@@ -36,20 +36,47 @@ uint4 loadVisTriangle(GpuVisFrameDesc vf, uint id) {
     return unpackTriangleJob(((uint2*)jobs)[raw & (VIS_DAG_SOFT_BIT - 1u)]);
 }
 
-// Decode `(inst_idx, meshlet_idx, brick_local_idx, part_slot)` from a `VIS_KIND_BRICK` vis_id.
+// A hardware job identifies its first brick. Its 7-bit ordinal addresses
+// contiguous occupied cells, independent of empty positions in a 4^3 brick.
+uint hardwareBrickSpan(GpuMeshlet m) {
+    return meshletTriangleCount(m) <= 128u ? 8u : 2u;
+}
+
+uint occupiedRank(uint lo, uint hi, uint bit) {
+    uint prior = (1u << (bit & 31u)) - 1u;
+    return bit < 32u ? countbits(reversebits(hi) & prior)
+                     : countbits(reversebits(lo) & prior) + countbits(hi);
+}
+
+uint brickJobSlot(uint id) {
+    return (id & 0x0fffffffu) >> (((id >> 28u) & 1u) != 0u ? 6u : 7u);
+}
+
 uint4 loadVisBrick(GpuVisFrameDesc vf, uint id) {
     bool first = (id & (1u << 29u)) == 0u;
+    uint slot = brickJobSlot(id);
     if ((id & (1u << 28u)) != 0u) {
-        uint soft_idx = (id >> 6u) & 0x3FFFFFu;
-        return first ? ((uint4*)vf.soft_brick_p1_bda)[soft_idx]
-                     : ((uint4*)vf.soft_brick_p2_bda)[soft_idx];
+        return first ? ((uint4*)vf.soft_brick_p1_bda)[slot]
+                     : ((uint4*)vf.soft_brick_p2_bda)[slot];
     }
-    uint job_slot = (id >> 9u) & 0x7FFFFu;
-    uint b_idx = (id >> 6u) & 7u;
-    uint4 job = first ? ((uint4*)vf.vis_brick_p1_bda)[job_slot]
-                      : ((uint4*)vf.vis_brick_p2_bda)[job_slot];
-    job.z += b_idx;
-    return job;
+    return first ? ((uint4*)vf.vis_brick_p1_bda)[slot]
+                 : ((uint4*)vf.vis_brick_p2_bda)[slot];
+}
+
+// Resolve the same cell and joint used by the rasterizer. A dense group
+// with more than 128 cells splits into pairs of at most 2 * 64 cells.
+uint locateBrickCell(GpuVoxelBrick* bricks, GpuMeshlet m, uint id, inout uint brick) {
+    GpuVoxelBrick first = bricks[brick];
+    if ((id & (1u << 28u)) != 0u) {
+        return first.cell_offset + occupiedRank(first.rev_occ_lo, first.rev_occ_hi, id & 63u);
+    }
+    uint target = first.cell_offset + (id & 127u);
+    uint end = min(brick + hardwareBrickSpan(m), meshletVertexCount(m));
+    [unroll] for (uint step = 4u; step != 0u; step >>= 1u) {
+        uint next = min(brick + step, end - 1u);
+        if (bricks[next].cell_offset <= target) brick = next;
+    }
+    return target;
 }
 
 // Shared UE 5.7+ `ReverseBrickBits` 4x4x4 sparse voxel brick DDA (`brick_frag` & `brick_soft_rast`).
@@ -166,11 +193,8 @@ void fetchPagedCluster(
 // Only compare brick references from the same pass and rasterizer.
 // The order of the transient scatter queue can change even with a fixed camera.
 bool preferBrickHit(GpuCamera cam, uint4* jobs, uint candidate, uint incumbent) {
-    bool soft = (candidate & (1u << 28u)) != 0u;
-    uint ca = (candidate >> 6u) & 0x3FFFFFu;
-    uint cb = (incumbent >> 6u) & 0x3FFFFFu;
-    uint4 a = jobs[soft ? ca : (ca >> 3u)];
-    uint4 b = jobs[soft ? cb : (cb >> 3u)];
+    uint4 a = jobs[brickJobSlot(candidate)];
+    uint4 b = jobs[brickJobSlot(incumbent)];
     if (a.x != b.x) return a.x > b.x;
     if (a.w != b.w) return a.w > b.w;
     if (a.y != b.y) {
@@ -181,10 +205,9 @@ bool preferBrickHit(GpuCamera cam, uint4* jobs, uint candidate, uint incumbent) 
         }
         return geomPageLocalCluster(a.y) > geomPageLocalCluster(b.y);
     }
-    uint brickA = a.z + (soft ? 0u : (ca & 7u));
-    uint brickB = b.z + (soft ? 0u : (cb & 7u));
-    if (brickA != brickB) return brickA > brickB;
-    return (candidate & 63u) > (incumbent & 63u);
+    if (a.z != b.z) return a.z > b.z;
+    uint mask = (candidate & (1u << 28u)) != 0u ? 63u : 127u;
+    return (candidate & mask) > (incumbent & mask);
 }
 
 // Raster invocations compete for a single packed key. Only the racing

@@ -98,10 +98,10 @@ impl Shoot {
     }
 
     pub(super) fn finish(&self, assets: &AssetRegistry, name: &str, color: [f32; 3]) -> Finish {
-        let mut blade = surfaces::foliage(&format!("{name}-blade"), color, self.full);
+        let mut blade = surfaces::foliage(name, color, self.full);
         blade.alpha_cutoff = 0.;
         blade.roughness = 0.69;
-        let proxy = surfaces::foliage(name, color, self.projection);
+        let proxy = surfaces::foliage(&format!("{name}-rays"), color, self.projection);
         Finish {
             full: surfaces::register(assets, blade),
             reduced: surfaces::register(assets, proxy),

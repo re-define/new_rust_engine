@@ -36,6 +36,7 @@ pub struct RenderWorld {
     dirty: HashSet<BlockId>,
     discontinuities: HashSet<EntityId>,
     mesh_cursor: engine_assets::AssetCursor,
+    foliage_cursor: engine_assets::AssetCursor,
     assembly_cursor: engine_assets::AssetCursor,
     foliage_offsets: (Option<u32>, Option<u32>),
     stats: RenderPageStats,

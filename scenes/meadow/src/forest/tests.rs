@@ -18,33 +18,35 @@ fn check_binding(mesh: &MeshAsset) {
 }
 
 fn check_plant_library(assets: &AssetRegistry) {
-    let details = assets.iter::<MeshDetail>();
+    let bindings = assets.iter::<FoliageGeometry>();
     assert_eq!(
-        details.len(),
+        bindings.len(),
         12,
         "four trees with two parts and four ground covers"
     );
-    for (base, detail) in details {
-        let reduced = assets.get(AssetHandle::<MeshAsset>::new(base.id)).unwrap();
-        let full = assets
-            .get(AssetHandle::<MeshAsset>::new(detail.mesh))
+    for (base, binding) in bindings {
+        let full = assets.get(AssetHandle::<MeshAsset>::new(base.id)).unwrap();
+        let reduced = assets
+            .get(AssetHandle::<MeshAsset>::new(binding.ray_mesh))
             .unwrap();
         check_binding(&full);
         check_binding(&reduced);
         assert_eq!(reduced.bounds_center, full.bounds_center);
         assert_eq!(reduced.bounds_radius, full.bounds_radius);
         assert!(full.indices.len() > reduced.indices.len());
+        assert_eq!(binding.canopy_height_m != 0, full.name.ends_with("-crown"));
         if let Some(species) = full.name.strip_suffix("-crown") {
+            assert!(full.indices.len() / 3 > 400_000, "{species}");
             for mesh in [&full, &reduced] {
                 assert!(mesh.flags.contains(MeshFlags::ALLOW_VOXEL_FALLBACK));
                 assert!(mesh.bake_surface.is_some());
             }
-            let mat = assets
-                .get(AssetHandle::<MaterialAsset>::new(detail.material))
-                .unwrap();
-            assert_eq!(mat.alpha_cutoff, 0.);
             let id = AssetId::from_path(&format!("forest/mat/{species}-spray"));
-            let shadow = assets.get(AssetHandle::<MaterialAsset>::new(id)).unwrap();
+            let mat = assets.get(AssetHandle::<MaterialAsset>::new(id)).unwrap();
+            assert_eq!(mat.alpha_cutoff, 0.);
+            let shadow = assets
+                .get(AssetHandle::<MaterialAsset>::new(binding.ray_material))
+                .unwrap();
             let tex = assets.get(shadow.albedo_tex.unwrap()).unwrap();
             let covered = tex
                 .rgba8
@@ -102,7 +104,7 @@ fn forest_population_and_streaming_round_trip() -> Result<()> {
             if meshes.insert(cluster.mesh) {
                 assert!(
                     ctx.assets
-                        .get(AssetHandle::<MeshDetail>::new(cluster.mesh))
+                        .get(AssetHandle::<FoliageGeometry>::new(cluster.mesh))
                         .is_some()
                 );
             }

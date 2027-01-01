@@ -10,7 +10,7 @@ struct BrickMeshPush {
     uint64_t visible_bricks_bda; // Front-to-Back sorted uint4[]: (inst_idx, meshlet_idx, brick_base, assembly_slot)
     uint64_t vis64_bda;          // uint64_t[width * height] canonical VisBuffer64!
     uint64_t cluster_args_bda;
-    uint count_word_idx;         // 35 = pass1, 39 = pass2
+    uint count_word_idx;         // Accepted scatter jobs, excluding overflow demand.
     uint pass_bit;               // 0 = pass1, 1 = pass2
 };
 
@@ -59,7 +59,7 @@ void ms_main(
         fetchPagedCluster(cam, job.y, page_bda, hdr, m);
         uint m_vcnt = meshletVertexCount(m);
         uint rem = (m_vcnt > job.z) ? (m_vcnt - job.z) : 0u;
-        bricks = min(rem, 8u);
+        bricks = min(rem, hardwareBrickSpan(m));
     }
 
     SetMeshOutputCounts(bricks * 4u, bricks * 2u);
@@ -78,7 +78,8 @@ void ms_main(
     // Deduplicate brick transforms, 8-corner AABB projection, and `buildBrickScreenRays` (`invert3x3`)
     // onto `lane == 0` (1 lane per brick instead of 4x/2x redundant work!), broadcasting only quad bounds.
     if (lane == 0u) {
-        GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + job.z + b_idx];
+        GpuVoxelBrick* batch = (GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)) + meshletVertexOffset(m) + job.z;
+        GpuVoxelBrick br = batch[b_idx];
 
         float4x4 model;
         float4x4 grid_to_world = brickGridToWorld(cam, inst, pc.skin_mats_bda, job.w, br, model);
@@ -151,7 +152,7 @@ void ms_main(
                 br.rev_occ_lo,
                 br.rev_occ_hi,
                 (b_packed & 0xFFFFu) | (hlodMask(inst) << 16u),
-                packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u)
+                packVisBrick(pc.pass_bit, 0u, slot, br.cell_offset - batch[0].cell_offset)
             );
             po.depth_row = clip[2];
             po.w_row = clip[3];

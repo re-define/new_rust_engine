@@ -265,15 +265,11 @@ engine_render_core::assert_push_abi!(ShadowCullPush =>
 impl ShadowCullPush {
     /// Both validation passes compare job counts against the exact limits used by
     /// their producer. The check kernel never dereferences either output list.
-    fn for_stage(stage: Vsm, limit: u32, has_voxels: bool) -> Self {
+    fn for_stage(stage: Vsm, limit: u32, brick_capacity: u32) -> Self {
         Self {
             retry: u32::from(matches!(stage, Vsm::Retry | Vsm::CheckRetry)),
             max_shadow_clusters: limit.min(GpuSceneCache::MAX_SHADOW_CLUSTERS as u32),
-            max_shadow_brick_jobs: if has_voxels {
-                limit.min(GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u32)
-            } else {
-                0
-            },
+            max_shadow_brick_jobs: limit.min(brick_capacity),
             ..Self::zeroed()
         }
     }
@@ -289,7 +285,7 @@ impl ShadowCullPush {
             ..Self::for_stage(
                 stage,
                 env.config.page_budgets.shadow_job_limit,
-                scene.has_voxel_bricks(),
+                scene.hardware_brick_jobs() as u32,
             )
         }
     }
@@ -380,7 +376,7 @@ pub(super) fn cull(
         (rdg.track_buffer(fb.geom_page_used_bits_buf.handle), Update),
     ]);
     if scene.has_voxel_bricks() {
-        let capacity = GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u64;
+        let capacity = scene.hardware_brick_jobs() as u64;
         let near = env.transient_buffer_typed(rdg, buf::VSM_NEAR_BRICKS, capacity)?;
         let far = env.transient_buffer_typed(rdg, buf::VSM_FAR_BRICKS, capacity)?;
         cull.shadow_near_bricks_bda = near.address;
@@ -449,17 +445,17 @@ mod tests {
     #[test]
     fn check_passes_validate_voxel_jobs_even_without_binding_output_lists() {
         for (producer, check) in [(Vsm::Cull, Vsm::Check), (Vsm::Retry, Vsm::CheckRetry)] {
-            for limit in [17, u32::MAX] {
-                let emit = ShadowCullPush::for_stage(producer, limit, true);
-                let validate = ShadowCullPush::for_stage(check, limit, true);
-                assert!(validate.max_shadow_brick_jobs > 0);
+            for (limit, capacity) in [(17, 1 << 19), (u32::MAX, 1 << 21)] {
+                let emit = ShadowCullPush::for_stage(producer, limit, capacity);
+                let validate = ShadowCullPush::for_stage(check, limit, capacity);
+                assert_eq!(validate.max_shadow_brick_jobs, limit.min(capacity));
                 assert_eq!(validate.max_shadow_brick_jobs, emit.max_shadow_brick_jobs);
                 assert_eq!(validate.max_shadow_clusters, emit.max_shadow_clusters);
                 assert_eq!(validate.retry, emit.retry);
                 assert_eq!(validate.shadow_near_bricks_bda, 0);
                 assert_eq!(validate.shadow_far_bricks_bda, 0);
             }
-            let without_bricks = ShadowCullPush::for_stage(check, 17, false);
+            let without_bricks = ShadowCullPush::for_stage(check, 17, 0);
             assert_eq!(without_bricks.max_shadow_brick_jobs, 0);
             assert_eq!(without_bricks.max_shadow_clusters, 17);
         }

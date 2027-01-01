@@ -264,14 +264,14 @@ impl Geometry<'_> {
                 phase.choose("BrickDepthScatterHW_Pass1", "BrickDepthScatterHW_Pass2"),
                 self.transient(
                     buf::VIS_BRICK_VIS_UNSORTED,
-                    GpuSceneCache::MAX_BRICK_JOBS as u64,
+                    self.scene.hardware_brick_jobs() as u64,
                 )?,
                 lists.bricks,
                 phase.choose(
                     cluster_args::HW_BRICK_SCATTER_P1,
                     cluster_args::HW_BRICK_SCATTER_P2,
                 ),
-                GpuSceneCache::MAX_BRICK_JOBS,
+                self.scene.hardware_brick_jobs(),
             )
         } else {
             (

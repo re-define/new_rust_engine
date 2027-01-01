@@ -115,6 +115,7 @@ fn compile_static_cluster(
     cluster: &FastGeoStaticCluster,
     mesh_id: AssetId,
     mesh: &MeshAsset,
+    foliage: Option<engine_assets::FoliageGeometry>,
     chunk_origin: DVec3,
     alloc_page_id: impl FnOnce() -> u32,
 ) -> Option<Arc<StaticPage>> {
@@ -167,6 +168,7 @@ fn compile_static_cluster(
         origin,
         mesh: mesh_id,
         material: cluster.material,
+        foliage,
         tint: pack_unorm8x4(cluster.tint),
         policy,
         wind: wind && has_joints,
@@ -374,8 +376,20 @@ impl ExtractionCache {
                     let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(mesh_id)) else {
                         continue;
                     };
-                    if let Some(sp) =
-                        compile_static_cluster(cluster, mesh_id, &mesh, chunk_origin, || {
+                    let foliage = assets
+                        .get(AssetHandle::<engine_assets::FoliageGeometry>::new(mesh_id))
+                        .as_deref()
+                        .copied();
+                    if let Some(f) = foliage {
+                        sources.dependencies.insert(Source::Mesh(f.ray_mesh));
+                    }
+                    if let Some(sp) = compile_static_cluster(
+                        cluster,
+                        mesh_id,
+                        &mesh,
+                        foliage,
+                        chunk_origin,
+                        || {
                             if recycle_cursor < recycled_ids.len() {
                                 let id = recycled_ids[recycle_cursor];
                                 recycle_cursor += 1;
@@ -383,8 +397,8 @@ impl ExtractionCache {
                             } else {
                                 self.fast_geo_page_ids.alloc()
                             }
-                        })
-                    {
+                        },
+                    ) {
                         page_static_ids.push(sp.id);
                         page_static_rows += sp.rows.len();
                         page_static_pages.push((sp, cluster.max_draw_distance_m));

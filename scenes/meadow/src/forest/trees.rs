@@ -94,24 +94,9 @@ pub(super) fn library(assets: &AssetRegistry, oak: &Shoot) -> [Tree; 4] {
 
         let leaf = shoot.finish(assets, &format!("{name}-spray"), color);
         let bark = Finish::solid(if species == Birch { silver } else { bark });
-        let feature = 0.025;
         Tree {
-            wood: wood.register(
-                assets,
-                &format!("{name}-wood"),
-                bark,
-                [h, 3.6],
-                feature,
-                false,
-            ),
-            crown: crown.register(
-                assets,
-                &format!("{name}-crown"),
-                leaf,
-                [h, 3.6],
-                feature,
-                true,
-            ),
+            wood: wood.register(assets, &format!("{name}-wood"), bark, [h, 3.6], false),
+            crown: crown.register(assets, &format!("{name}-crown"), leaf, [h, 3.6], true),
         }
     })
 }

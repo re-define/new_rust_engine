@@ -14,6 +14,7 @@ fn wind_page(
 ) -> Arc<StaticPage> {
     let cube = engine_assets::primitives::unit_cube();
     Arc::new(StaticPage {
+        foliage: None,
         id,
         origin,
         mesh,
@@ -317,6 +318,15 @@ fn wind_updates_tree_parts_at_all_heights_and_restores_ground_cover_on_exit() ->
             &[3., 22., 120.],
         );
         let p = Arc::get_mut(&mut page).unwrap();
+        if mesh == crown {
+            // The primary crown never appears in the BLAS or wind-pose tables.
+            p.mesh = AssetId(14);
+            p.foliage = Some(engine_assets::FoliageGeometry {
+                ray_mesh: crown,
+                ray_material: p.material,
+                canopy_height_m: 25,
+            });
+        }
         p.center.y += f64::from(y);
         p.radius += radius;
         for row in &mut p.rows {

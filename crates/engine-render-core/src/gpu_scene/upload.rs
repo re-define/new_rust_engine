@@ -135,13 +135,11 @@ impl GpuSceneCache {
             .chain(&frame.prewarm)
             .chain(&frame.fast_geo_pages)
         {
-            let key = mesh_key(
-                page.mesh,
-                page.policy,
-                self.shared.device.supports_mesh_shader,
-            );
-            if !self.world.meshes.contains_key(&key) && seen.insert(key) {
-                keys.push(key);
+            for id in std::iter::once(page.mesh).chain(page.foliage.map(|f| f.ray_mesh)) {
+                let key = mesh_key(id, page.policy, self.shared.device.supports_mesh_shader);
+                if !self.world.meshes.contains_key(&key) && seen.insert(key) {
+                    keys.push(key);
+                }
             }
         }
         if keys.len() < 2 {

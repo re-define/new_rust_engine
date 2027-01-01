@@ -110,6 +110,22 @@ pub(super) fn check_vsm_retries_on(
     assert!(!stats.shadow_retried);
     assert_eq!(stats.shadow_jobs_dropped, [0; 4]);
     assert!(stats.vsm_cache_hits > 0 && stats.shadow_far_clusters > 0);
+    // Change the actual allocation, not only the dispatch limit. Feedback
+    // must reach both capacities after the in-flight frames retire.
+    let original = engine.render_config.page_budgets.hardware_brick_jobs;
+    assert_eq!(capacity[0], original);
+    for jobs in [1 << 21, original] {
+        engine.render_config.page_budgets.hardware_brick_jobs = jobs;
+        for _ in 0..8 {
+            stats = engine
+                .step_frame(cam.clone(), FrameInput::WARMUP, true, None, cel.phase)?
+                .metrics
+                .gpu_stream;
+        }
+        assert_eq!(stats.shadow_job_limits, [jobs, capacity[1]]);
+        assert_eq!(stats.shadow_jobs_dropped, [0; 4]);
+        assert!(!stats.shadow_retried);
+    }
     Ok(())
 }
 

@@ -34,6 +34,8 @@ pub struct PageBudgets {
     pub texture_uploads: u32,
     pub runtime_texture_uploads: u32,
     pub shadow_updates: u32,
+    /// Per-pass hardware voxel raster jobs. Only scenes with voxel data allocate the lists.
+    pub hardware_brick_jobs: u32,
     /// Optional lower per-queue workgroup cap for constrained workloads and stress tests.
     pub shadow_job_limit: u32,
 }
@@ -47,6 +49,7 @@ impl Default for PageBudgets {
             texture_uploads: 64,
             runtime_texture_uploads: 8,
             shadow_updates: 160,
+            hardware_brick_jobs: 1 << 19,
             shadow_job_limit: u32::MAX,
         }
     }

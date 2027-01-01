@@ -99,7 +99,6 @@ fn print_scene_and_bins(
         _,
         transition,
         _,
-        detail,
     ] = per_frame(r.blocks, n);
     let [poses, triangles, plants] = per_frame(r.wind, n);
     println!(
@@ -113,7 +112,7 @@ fn print_scene_and_bins(
         r.ray_dyn_dropped,
     );
     println!(
-        "Static blocks   : {pages:.1} pages/f | {rows:.0} rows/f (indexed {indexed:.0}, detail {detail:.1}) | HLOD {aggregates:.1}/f saved {saved:.0} rows/f | warm {warm:.1}/f | reused {reused:.0}/f patched {patches:.1}/f | {} switches | crossfade {transition:.1} extra rows/f, {} skipped frames",
+        "Static blocks   : {pages:.1} pages/f | {rows:.0} rows/f (indexed {indexed:.0}) | HLOD {aggregates:.1}/f saved {saved:.0} rows/f | warm {warm:.1}/f | reused {reused:.0}/f patched {patches:.1}/f | {} switches | crossfade {transition:.1} extra rows/f, {} skipped frames",
         r.blocks[8], r.blocks[10]
     );
     println!(

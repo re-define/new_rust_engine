@@ -162,10 +162,25 @@ impl GpuSceneCache {
         self.world.surfaces.has_tessellation()
     }
 
-    /// Lazily allocate the persistent visibility brick output queues (~136 MiB) on first voxel
-    /// asset registration so non-voxel scenes pay zero brick queue VRAM.
-    pub(crate) fn ensure_brick_output_buffers(&mut self, retire_tl: u64) -> Result<()> {
-        if !self.has_voxel_bricks() || self.slots.frame_bufs[0].brick_outputs_allocated {
+    /// The scatter and culling passes must use the exact capacity of the live allocation.
+    pub fn hardware_brick_jobs(&self) -> usize {
+        let fb = &self.slots.frame_bufs[0];
+        if !self.has_voxel_bricks() || !fb.brick_outputs_allocated {
+            return 0;
+        }
+        fb.brick_vis_pass1_buf.size as usize / size_of::<[u32; 4]>()
+    }
+
+    pub(crate) fn ensure_brick_output_buffers(
+        &mut self,
+        retire_tl: u64,
+        requested: u32,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            (1..=Self::MAX_BRICK_JOBS).contains(&(requested as usize)),
+            "invalid hardware brick capacity {requested}"
+        );
+        if !self.has_voxel_bricks() || self.hardware_brick_jobs() == requested as usize {
             return Ok(());
         }
         frame_buffers::DynamicFrameBuffers::allocate_brick_outputs(
@@ -173,6 +188,7 @@ impl GpuSceneCache {
             &self.shared.deletions,
             retire_tl,
             &mut self.slots.frame_bufs,
+            requested,
         )
     }
 }

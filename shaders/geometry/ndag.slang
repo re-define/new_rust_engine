@@ -13,6 +13,7 @@ struct DagPart {
     float4x4 lod;        // shared by both sides of the same cut
     float scale;
     float lodScale;
+    float cameraDetail;
     float inflate;
     uint material;
     uint meshFlags;
@@ -39,6 +40,25 @@ float materialEnvelope(GpuCamera cam, uint material, float scale) {
     return offset.x + scale * offset.y;
 }
 
+// Dense, disconnected foliage has a high projected cost. Use a single
+// continuous error factor for all nodes, groups and clusters of the instance.
+// Distance to the local stem keeps the crown detailed when viewed from above.
+float canopyDetail(GpuCamera cam, GpuDrawInstance inst, float4x4 model) {
+    uint height = (inst.flags_and_skin >> INST_CANOPY_HEIGHT_SHIFT) & 255u;
+    if (height == 0u) return 1.0;
+    float3 root = float3(model[0][3],model[1][3],model[2][3]);
+    float3 up = float3(model[0][1],model[1][1],model[2][1]);
+    float invScale2 = rcp(max(dot(up,up),1e-12));
+    float t = clamp(-dot(root,up)*invScale2,0.0,float(height));
+    float distance = length(root + up*t)*sqrt(invScale2);
+    // At long focal lengths a small set of trees fills the image. Retain
+    // detail as the vertical footprint narrows below one metre per metre.
+    float h = float(cam.screen_and_counts.y);
+    float footprint = saturate(h / max(cameraFocalPixels(cam),1.0));
+    float coarse = max(1.0, footprint * max(11.0, 12.5*h/1080.0));
+    return rcp(lerp(1.0, coarse, smoothstep(10.0,60.0,distance)));
+}
+
 bool openPart(GpuCamera cam, GpuDrawInstance inst, uint64_t skins, uint part,
               bool simple, out DagPart d) {
     GpuMeshTableEntry mesh;
@@ -56,6 +76,7 @@ bool openPart(GpuCamera cam, GpuDrawInstance inst, uint64_t skins, uint part,
     d.asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
     d.scale = extentScale(d.model);
     d.lodScale = part == ASSEMBLY_PART_NONE ? d.scale : extentScale(d.lod);
+    d.cameraDetail = canopyDetail(cam,inst,d.lod);
     d.inflate = materialEnvelope(cam,d.material,d.scale);
     return d.asset.bvh_node_count > 0u;
 }
@@ -92,7 +113,8 @@ void openClusterPart(GpuCamera cam, GpuDrawInstance inst, uint64_t skins, uint p
         d.scale = extentScale(d.model);
         d.lodScale = extentScale(d.lod);
     }
-    d.inflate = materialEnvelope(cam, d.material, d.scale);
+    d.cameraDetail = canopyDetail(cam,inst,d.lod);
+    d.inflate = materialEnvelope(cam,d.material,d.scale);
 }
 
 void previousPart(GpuCamera cam, inout GpuDrawInstance inst, uint64_t skins,
@@ -144,7 +166,7 @@ float2 projectedEdgeScales(GpuCamera cam, float3 center, float radius) {
 float2 cameraScale(GpuCamera cam, DagPart d, float4 sphere) {
     float3 center = mul(d.lod,float4(sphere.xyz,1.0)).xyz;
     float2 distances = projectedEdgeScales(cam,center,sphere.w*d.lodScale);
-    return d.lodScale*cameraFocalPixels(cam) / max(distances,1e-6);
+    return d.cameraDetail*d.lodScale*cameraFocalPixels(cam) / max(distances,1e-6);
 }
 
 float cameraError(GpuCamera cam, DagPart d, float4 sphere, float error) {

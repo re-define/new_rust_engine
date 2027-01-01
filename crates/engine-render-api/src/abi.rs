@@ -182,8 +182,9 @@ pub struct GpuDrawInstance {
     pub prev_model_and_group: u32,
     pub skin_offset: u32,
     pub prev_skin_offset: u32,
-    /// Low 16 bits hold instance flags (including `INST_FLAG_MOTION_INVALID` at bit 7),
-    /// bits 16..24 hold `skin_count`, bits 24..32 hold HLOD `coverage`.
+    /// Low byte holds flags including `INST_FLAG_MOTION_INVALID` at bit 7.
+    /// Bits 8..16 hold optional canopy height in local metres, 16..24 hold
+    /// `skin_count`, and 24..32 hold HLOD `coverage`.
     pub flags_and_skin: u32,
     /// Low 16 bits: `assembly_transform_offset`, High 16 bits: `assembly_transform_count`.
     pub assembly_slice: u32,

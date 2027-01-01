@@ -83,21 +83,19 @@ impl Default for ClusterGeometryComponent {
     }
 }
 
-/// Optional primary-view geometry registered under the source FastGeo mesh ID.
-/// Both meshes share one local frame, joint palette and conservative bounds.
-/// The source remains the canonical caster and ray mesh at every distance.
-#[derive(Clone, Copy, Debug)]
-pub struct MeshDetail {
-    pub mesh: AssetId,
-    pub material: AssetId,
-    /// Size of the smallest feature to resolve, in local metres.
-    pub feature_m: f32,
-    /// Local +Y extent of the selection segment. Parts use the same value.
-    pub height_m: f32,
+/// Optional companion registered under a FastGeo foliage mesh ID.
+/// Rasterization and VSM use the original mesh at all distances. Ray queries
+/// use a projection with the same local frame, joint palette and bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoliageGeometry {
+    pub ray_mesh: AssetId,
+    pub ray_material: AssetId,
+    /// Local +Y length of a dense canopy in metres. Zero uses ordinary error control.
+    pub canopy_height_m: u8,
 }
 
-impl crate::Asset for MeshDetail {
-    const TYPE_NAME: &'static str = "MeshDetail";
+impl crate::Asset for FoliageGeometry {
+    const TYPE_NAME: &'static str = "FoliageGeometry";
 }
 
 /// High bit set on `StaticPage::id` for zero-entity `FastGeoStaticCluster` pages so they
@@ -158,6 +156,9 @@ pub struct StaticPage {
     pub origin: DVec3,
     pub mesh: AssetId,
     pub material: AssetId,
+    /// Resolved at FastGeo mount. Cooked static directories do not contain FastGeo pages.
+    #[serde(skip)]
+    pub foliage: Option<FoliageGeometry>,
     pub tint: u32,
     pub policy: ClusterGeometryComponent,
     pub wind: bool,
@@ -174,6 +175,14 @@ pub struct StaticPage {
 }
 
 impl StaticPage {
+    pub fn ray_mesh(&self) -> AssetId {
+        self.foliage.map_or(self.mesh, |f| f.ray_mesh)
+    }
+
+    pub fn ray_material(&self) -> AssetId {
+        self.foliage.map_or(self.material, |f| f.ray_material)
+    }
+
     /// Leaves represented by this page in its immutable static directory.
     /// An original covers itself, an aggregate covers each source once.
     pub fn source_ids(&self) -> &[u32] {

@@ -25,7 +25,7 @@ impl RayScene {
         blas_builds: &mut Vec<AccelerationBuild>,
     ) -> Result<()> {
         for page in blocks.pages.iter().chain(&blocks.fast_geo_pages) {
-            let id = page.mesh;
+            let id = page.ray_mesh();
             let idx = l1_slot::<12>(id);
             let entry = self.touch_l1[idx];
             if entry.0 != prep_epoch || entry.1 != id {
@@ -35,7 +35,7 @@ impl RayScene {
                     let mesh = assets.get(AssetHandle::<MeshAsset>::new(id));
                     let mat = self.static_emit_cache.lookup_material(
                         prep_epoch,
-                        page.material,
+                        page.ray_material(),
                         input.materials,
                     );
                     let _ = self.khr_pool.ensure_static_or_ndag(

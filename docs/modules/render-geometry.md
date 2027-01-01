@@ -43,6 +43,8 @@ $$A = \cos\alpha \cdot |c_n|, \quad B = \sqrt{(1 - \cos^2\alpha)(1 - c_n^2)}, \q
 据此扩张子补丁 AABB 执行 5 平面视锥与双遍 Hi-Z 遮挡剔除（Pass 1 用 `prev_model` 重投影并将被遮挡补丁暂存至 `OccludedPatches` 供 Pass 2 恢复），直至三边对称细分因子 $\max(\text{tf}) \le 14$ 送入 `[64, 1, 1]` `TessPatchRasterize` 求值 PN 曲面、RVT 高度图与纹理位移并执行 24.8 定点光栅化。
 
 #### 64 桶体素排序与反转掩码 3D DDA（`shaders/geometry/brick_soft_rast.slang`）
+- [硬件砖块任务](../../shaders/core/ndag_abi.slang)记录首砖。簇内至多 128 个已占单元时每组最多处理 8 砖，更密的簇每组最多处理 2 砖，保证单元序号能放入 7 位。材质解析与体素视图都从任务首砖的连续单元偏移还原实际命中的砖及其骨骼。深度相同时按稳定的实例、部件、簇和单元顺序判定。
+- `PageBudgets.hardware_brick_jobs` 指定每遍硬件任务上限。首次遇到体素时分配两条常驻结果队列。容量变化时按完成时间线退役旧队列，重新规划临时排序空间。光栅化读取排序阶段接受的任务数，溢出统计保留总需求。
 - 对数深度桶 $b = \operatorname{clamp}\!\left(\left\lfloor \frac{\log_2(\operatorname{clamp}(z, 2, 2500)) - 1}{\log_2(2500) - 1}\times 64 \right\rfloor, 0, 63\right)$ 实现从前向后派发。
 - 12 步 Amanatides-Woo DDA 利用烘焙时预先 `reverse_bits()` 的 64 位砖块占据字，以单条移位符号判定 `int64_t(rev64 << (x + 4*y + 16*z)) < 0` 测试体素命中，并通过 SGGX 微片卷积修正等效粗糙度。
   $$\alpha_{\text{eff}}^2 = \frac{\alpha_g^2 + \alpha_g\alpha_m + \alpha_m^2}{1 + \alpha_g\alpha_m + \alpha_g^2\alpha_m^2}$$

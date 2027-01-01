@@ -92,7 +92,7 @@ v4 的 `FastGeoCollider` 只保存世界位置、旋转、缩放、形状、碰�
 
 `static.rpack` 仍为 v5。CPU 缓存按 `AssetId` 保存可重读的 `Chunk { offset, len, crc }`，反向页号表、网格租约、闲置队列和预算统计只存在于运行时。`StreamingConfig` 新增可选的 JSON 字段 `hlod_cache_bytes` 与 `hlod_cache_idle_frames`，默认值见[世界分区](modules/engine-world.md)。
 
-FastGeo 近景复用 `GpuDrawInstance.flags_and_skin` 的高 8 位覆盖掩码。0 表示全覆盖，1 到 127 与设置最高位的同值行互补。原行取 128 时主视图跳过该行，投影仍由原行负责，近景行取 0。实例布局和磁盘页格式不变。
+FastGeo 通过 `GpuDrawInstance.flags_and_skin` 的第 8 到 15 位传递树冠沿局部 Y 轴的高度，单位为米。0 表示常规投影误差。第 16 到 23 位仍为骨骼数量，最高 8 位仍归 HLOD 过渡。光追绑定只随运行时快照发布，实例大小和磁盘页格式不变。
 
 ### 2.2 [.ndag 虚拟几何与体素](../crates/engine-assets/src/dag_paging/archive.rs)
 
@@ -116,7 +116,7 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 | `vis_id >> 30` | 几何类型 | 低 30 位精确位域划分 |
 | :---: | :--- | :--- |
 | `0b00` | Nanite DAG / 曲面细分三角形 | `bit 29`: Pass（`0`=Main, `1`=Recovery）；`bits 28..7`: 22-bit 集群槽（`bit 21` 标记软光栅/细分微三角形）；`bits 6..0`: 7-bit 基底三角形号（`0..127`） |
-| `0b01` | SGGX `4×4×4` 稀疏体素砖块 | `bit 29`: Pass；`bit 28`: Soft 标志；`bits 27..9`: 19-bit 砖块任务槽；`bits 8..6`: 3-bit 页内子砖号；`bits 5..0`: 6-bit 体素格号（`0..63`） |
+| `0b01` | SGGX `4×4×4` 稀疏体素砖块 | 第 29 位选择主遍或复测，第 28 位选择软硬件。硬件用第 7 到 27 位存任务槽，低 7 位存任务内已占单元的序号。软件用第 6 到 27 位存砖块槽，低 6 位存砖内格号。 |
 | `0b10` | 传统间接剔除网格 | `bit 29`: Pass；`bits 28..16`: 13-bit 可见槽；`bits 15..0`: 16-bit 图元号 |
 | `0b11` | 直接传统网格 | `bits 29..13`: 17-bit 实例号；`bits 12..0`: 13-bit 图元号 |
 

@@ -240,7 +240,7 @@ impl PersistentRayPool {
     ) -> Option<u32> {
         self.wind_rows.clear();
         for page in blocks.pages.iter().chain(&blocks.fast_geo_pages) {
-            on_page_mesh(page.mesh);
+            on_page_mesh(page.ray_mesh());
             let Some((base, previous)) = bases else {
                 continue;
             };
@@ -277,7 +277,7 @@ impl PersistentRayPool {
                 if let Some(range) = range {
                     let offset = (variant * FOLIAGE_BONE_COUNT) as u32;
                     requests.observe(
-                        page.mesh,
+                        page.ray_mesh(),
                         base + offset,
                         previous + offset,
                         FOLIAGE_BONE_COUNT as u32,
@@ -327,7 +327,7 @@ impl PersistentRayPool {
                     && Arc::ptr_eq(&res.page, page)
                     && (!recheck
                         || res.material
-                            == cache.lookup_material(prep_epoch, page.material, materials))
+                            == cache.lookup_material(prep_epoch, page.ray_material(), materials))
                 {
                     res.seen_epoch = epoch;
                     rows += page.rows.len();
@@ -336,7 +336,7 @@ impl PersistentRayPool {
             }
             // A recycled page ID does not keep the previous generation alive. An invalidated
             // or replaced page without a new BLAS must participate in the departure sweep.
-            let Some(blas) = cache.lookup_blas(prep_epoch, page.mesh, bottom) else {
+            let Some(blas) = cache.lookup_blas(prep_epoch, page.ray_mesh(), bottom) else {
                 continue;
             };
             rows += page.rows.len();
@@ -363,7 +363,7 @@ impl PersistentRayPool {
 
         let mut topology_changed = force || !pending.is_empty();
         for (page, blas) in pending.drain(..) {
-            let material = cache.lookup_material(prep_epoch, page.material, materials);
+            let material = cache.lookup_material(prep_epoch, page.ray_material(), materials);
             self.install_page(page, blas, material);
         }
         self.pending_pages = pending;
@@ -508,7 +508,9 @@ impl PersistentRayPool {
                     let row = &page.rows[i];
                     let phase = row.wind_offset as usize / FOLIAGE_BONE_COUNT;
                     let Some(pose) = *poses[phase].get_or_insert_with(|| {
-                        wind_map.get(&(page.mesh, base + row.wind_offset)).copied()
+                        wind_map
+                            .get(&(page.ray_mesh(), base + row.wind_offset))
+                            .copied()
                     }) else {
                         continue;
                     };

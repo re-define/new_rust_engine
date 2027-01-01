@@ -80,8 +80,8 @@ pub const DAG_CELL_WIDTH: u32 = 32;
 pub const DAG_ROW_GROUPS: u32 = 32_768;
 /// VisBuffer64 reserves 21 bits per triangle queue (pass and HW/SW are separate).
 pub const DAG_TRI_LIMIT: u32 = 1 << 21;
-/// packVisBrick reserves 19 bits for a job before its 3 brick and 6 cell bits.
-pub const DAG_BRICK_LIMIT: u32 = 1 << 19;
+/// Hardware hits identify a job and one of up to 128 occupied cells.
+pub const DAG_BRICK_LIMIT: u32 = 1 << 21;
 pub const DAG_FANOUT: u32 = layout_word(dag_limits::MAX_BVH_FANOUT);
 pub const DAG_MAX_VERTICES: u32 = layout_word(dag_limits::MAX_MESHLET_VERTS);
 pub const DAG_MAX_TRIANGLES: u32 = layout_word(dag_limits::MAX_MESHLET_TRIS);
@@ -359,6 +359,7 @@ pub mod instance_flags {
         INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
         INST_FLAG_VSM_STATIC_SKIN: u32 = 1 << 6;
         INST_FLAG_MOTION_INVALID: u32 = 1 << 7;
+        INST_CANOPY_HEIGHT_SHIFT: u32 = 8;
         PREV_MODEL_NONE: u32 = 0xFFFF;
     }
 }

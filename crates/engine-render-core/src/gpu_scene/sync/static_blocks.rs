@@ -88,7 +88,9 @@ fn push_static_block<'a>(
     let n = page.rows.len() as u32;
     stats.pages += 1;
     stats.rows += n;
-    let flags = draw_flags(page.cast_shadow, page.far_shadow, page.wind);
+    let flags = draw_flags(page.cast_shadow, page.far_shadow, page.wind)
+        | (u32::from(page.foliage.map_or(0, |f| f.canopy_height_m))
+            << crate::layout::instance_flags::INST_CANOPY_HEIGHT_SHIFT);
     if resolved.mesh.dag.is_some() {
         acc.dag_inst_cnt += n;
         acc.max_bvh_depth = acc.max_bvh_depth.max(resolved.mesh.bvh_depth);
@@ -119,7 +121,6 @@ fn push_static_block<'a>(
         page,
         binding,
         resolved: resolved.cached,
-        detail: None,
     });
 }
 
@@ -179,15 +180,24 @@ impl GpuSceneCache {
         self.process_prewarm_and_residency_diff(ctx, &mut bindings, &mut stats)?;
 
         // 2. Bind zero-entity `FastGeoStaticCluster` pages directly into the persistent `Blocks` pool.
-        let fast_begin = blocks.len();
         for page in &frame.fast_geo_pages {
             let Some(resolved) = self.resolve_static_page(page, &mut bindings)? else {
                 continue;
             };
+            if let Some(f) = page.foliage {
+                // Retain the ray resources without creating a second draw or shadow caster.
+                anyhow::ensure!(
+                    self.resolve_mesh_l1(f.ray_mesh, page.policy, &mut bindings)?
+                        .is_some(),
+                    "missing foliage ray mesh {:?} for {:?}",
+                    f.ray_mesh,
+                    page.mesh
+                );
+                self.resolve_base_material_l1(f.ray_material, assets)?;
+            }
             push_static_block(page, resolved, wind, acc, &mut stats, &mut blocks);
         }
 
-        let fast_end = blocks.len();
         // 3. Stage HLOD tree-cut overlap and boundary transitions.
         let prepared_len = self.world.sync_entities.len();
         for masks in [&frame.overlap, &frame.boundary].into_iter().flatten() {
@@ -210,13 +220,6 @@ impl GpuSceneCache {
             }
         }
 
-        self.bind_details(
-            ctx,
-            &mut bindings,
-            &mut blocks[fast_begin..fast_end],
-            acc,
-            &mut stats,
-        )?;
         Ok((blocks, stats))
     }
 

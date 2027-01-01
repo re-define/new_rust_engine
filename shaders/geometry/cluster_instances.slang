@@ -56,9 +56,6 @@ float4 evalHistoricalBounds(GpuCamera cam, GpuDrawInstance inst, uint part, DagP
 }
 
 void seed<let HIERARCHY : bool>(GpuCamera cam, GpuDrawInstance inst, uint idx, uint part) {
-    // A fully covered source is still a caster. No primary pixel can pass
-    // its rank test, so avoid traversing its entire DAG a second time.
-    if (hlodMask(inst) == 128u) return;
     uint* args = (uint*)pc.cluster_args_bda;
     DagPart d;
     if (!openPart(cam,inst,pc.skin_mats_bda,part,simpleInstance(inst,part),d)) return;

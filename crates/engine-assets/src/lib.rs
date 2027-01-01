@@ -63,9 +63,9 @@ pub use registry::{
 };
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use static_page::{
-    ClusterGeometryComponent, FAST_GEO_PAGE_BIT, GeometryMode, MeshDetail, RepresentationStats,
-    StaticDirectoryStamp, StaticFrame, StaticOverlap, StaticPage, StaticRow, mat4_to_rows3,
-    max_scale, pack_unorm8x4,
+    ClusterGeometryComponent, FAST_GEO_PAGE_BIT, FoliageGeometry, GeometryMode,
+    RepresentationStats, StaticDirectoryStamp, StaticFrame, StaticOverlap, StaticPage, StaticRow,
+    mat4_to_rows3, max_scale, pack_unorm8x4,
 };
 pub use types::{
     ColliderShape, GpuSkinVertex, GpuVertex, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags,

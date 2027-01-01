@@ -236,7 +236,7 @@ uint prepareBrickTile(
                     bp.bounds_packed = b_packed;
                     bp.rev_occ_lo    = br.rev_occ_lo;
                     bp.rev_occ_hi    = br.rev_occ_hi;
-                    bp.vis_base      = packVisBrick(pc.pass_bit, 1u, idx >> 3u, idx & 7u, 0u);
+                    bp.vis_base      = packVisBrick(pc.pass_bit, 1u, idx, 0u);
                     bp.depth_row     = clip[2];
                     bp.w_row         = clip[3];
                     sBrick[lane]     = bp;

@@ -168,6 +168,18 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         GpuGeomPageHeader hdr;
         GpuMeshlet m;
         fetchPagedCluster(cam, job.y, pageBda, hdr, m);
+        if (isSoft == 0u) {
+            GpuVoxelBrick* bricks = (GpuVoxelBrick*)(pageBda + uint64_t(hdr.bricks_off)) + meshletVertexOffset(m);
+            uint cell = locateBrickCell(bricks, m, vis_id, brickInCluster);
+            GpuVoxelBrick brick = bricks[brickInCluster];
+            uint rank = cell - brick.cell_offset;
+            uint low = countbits(brick.rev_occ_hi);
+            uint mask = reversebits(rank < low ? brick.rev_occ_hi : brick.rev_occ_lo);
+            uint offset = rank < low ? 0u : 32u;
+            if (rank >= low) rank -= low;
+            for (uint j = 0; j < rank; ++j) mask &= mask - 1u;
+            cellBit = offset + firstbitlow(mask);
+        }
         uint localCluster = geomPageLocalCluster(job.y);
         uint clusterSeed = (job.x * 19349663u) ^ (job.w * 83492791u)
                          ^ (hdr.resource_page_idx * 2654435761u) ^ (localCluster * 2246822519u);
@@ -182,8 +194,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         } else if (pc.mode == DEBUG_VIEW_VOXELS) {
             float brickMod = 0.88 + 0.20 * (float(mixBits(brickSeed) & 255u) / 255.0);
             float3 base = (isSoft != 0u)
-                ? float3(1.00, 0.56, 0.08) // SW 4x4x4 Voxel Brick (<= 6.5 px)
-                : float3(1.00, 0.16, 0.72); // HW 4x4x4 Voxel Brick (> 6.5 px)
+                ? float3(1.00, 0.56, 0.08) // SW 4x4x4 Voxel Brick
+                : float3(1.00, 0.16, 0.72); // HW 4x4x4 Voxel Brick
             color = saturate(base * brickMod * checker);
         } else {
             // DEBUG_VIEW_VISBUF: per-voxel-cell hash

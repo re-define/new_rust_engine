@@ -317,8 +317,6 @@ impl GpuSceneCache {
     pub const TRIANGLE_QUEUE_BYTES: usize =
         crate::layout::DAG_TRI_LIMIT as usize * Self::TRIANGLE_JOB_BYTES;
     pub const MAX_BRICK_JOBS: usize = crate::layout::DAG_BRICK_LIMIT as usize;
-    /// Queue entries per cascade, in mesh workgroups (not individual bricks).
-    pub const MAX_SHADOW_BRICK_JOBS: usize = 524_288;
     /// Total indexed visibility draw slot capacity (`MAX_INSTANCES + WIDE_SLOTS`) for VSM shadow lists.
     pub const INDEXED_DRAW_SLOT_BYTES: u64 =
         ((Self::MAX_INSTANCES + batches::WIDE_SLOTS) * std::mem::size_of::<u32>()) as u64;

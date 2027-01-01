@@ -13,7 +13,7 @@
 
 一帧开始时处理上一轮回执并准备静态页和动态实例。渲染系统经黑板共享图内资源，提交后记录本次引用的完成值。拓扑、配置、视口或资产变更需要失效相应历史，旧槽等待时间线退役。
 
-[近景选择](../../crates/engine-render-core/src/gpu_scene/sync/detail.rs)按相机到实例局部纵轴线段的距离计算投影尺寸。从 1 像素到 4/3 像素，原页与近景行共享 128 级互补覆盖。`StaticBlockStats.detail_rows` 独立于临时 HLOD 过渡行。离开近景后，[静态槽池](../../crates/engine-render-core/src/gpu_scene/blocks.rs)清除原行掩码并回收多余槽位。
+[FastGeo 绑定](../../crates/engine-render-core/src/gpu_scene/sync/static_blocks.rs)为每一行保留一个主视图绘制槽。已注册植物的光追几何和材质在同一帧参与上传与驻留。相机移动只影响 [DAG 遍历](../../shaders/geometry/ndag.slang)选择的几何细节，光追与虚拟阴影贴图共用该行的根变换和风骨骼。
 
 [槽回读](../../crates/engine-render-core/src/gpu_scene/feedback.rs)在完成值到达后一起检查统计、簇参数、SVT 与几何请求、几何使用位图。映射或长度失败返回缓冲名和所属帧号，保留上一份完整快照。尚未提交的槽清空所有观测，返回空帧号，不能把前一次的请求当成本帧结果。
 

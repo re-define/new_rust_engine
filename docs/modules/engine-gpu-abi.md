@@ -41,7 +41,7 @@ Rust 分配器、命令录制器和 Slang 生成器从这里取同一组容量�
 
 ## 修改与扩展
 
-修改 `VIS_DIRECT_PRIM_BITS` 或 `VIS_INDEXED_PRIM_BITS` 时，检查[实例分批和宽槽容量](../../crates/engine-render-core/src/gpu_scene/batches.rs)与编码、解码两端。直接图元位数不能大于宽索引图元位数，实例和分段号合计不能超过 32 位。体素砖的任务槽另用 19 位，受 `DAG_BRICK_LIMIT` 限制。
+修改 `VIS_DIRECT_PRIM_BITS` 或 `VIS_INDEXED_PRIM_BITS` 时，检查[实例分批和宽槽容量](../../crates/engine-render-core/src/gpu_scene/batches.rs)与编码、解码两端。直接图元位数不能大于宽索引图元位数，实例和分段号合计不能超过 32 位。硬件体素任务槽用 21 位，上限为 `DAG_BRICK_LIMIT`。任务内的已占单元按页中存储顺序编号，占 7 位。软件体素槽用 22 位，砖内格号占 6 位。
 
 修改网格簇上限时，从 [compute_paged_dag_hash](../../crates/engine-assets/src/dag_paging/archive.rs) 追到分页校验、GPU 分配和着色器读写。顶点数和三角形数上限已进入归档缓存键。若更改 BVH 分支规则或磁盘含义，仍需评估格式版本、缓存键和旧归档的拒绝或迁移策略。生成头只由构建脚本写入。
 

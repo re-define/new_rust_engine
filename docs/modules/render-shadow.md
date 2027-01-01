@@ -34,6 +34,7 @@
 - **帧常量**　[系统声明](../../crates/render-shadow/src/schedule.rs)以 `View` 与 `ShadowView` 区分相机和级联帧。失效、标记、遍历、剔除、根簇重试与遮罩解析读取 `camera_buf` 与 `vsm_frame_buf`。页分配仅读后者，纯清零、队列检查与页合并均不读这两项。存在绘制时近景光栅读取两项，远景仅读相机（`VsmRaster::frame == 0`）。`VsmAllocate` 完整覆盖 320 项映射与 30 个掩码字，初始化仅清持久标签。
 - **物理页分配**　[分配器](../../shaders/shadow/vsm_allocate.slang)用一个工作组并行核对旧标签与投影物签名，先按从粗到细的顺序在 10 个位图字中选择请求，再按虚拟页编号升序分配未保留的物理槽并填写脏页列表。干净命中不消耗重绘预算，动态层更新不影响静态命中计数。所有旧标签读完后才更新标签，每个映射只写一次。
 - **间接地址**　`VsmInvalidateDynamicPass`、实例播种、各层 BVH、簇剔除和根簇重试均经 `GpuSceneCache::cluster_tables` 登记 `mesh_table_buf` 和 `assembly_transforms_buf` 的计算读取。`IndexedShadowCull` 只需其中的网格表。近远景光栅有绘制时声明网格表的图形读取，有簇绘制时再读装配表。两条光栅路径均登记蒙皮矩阵。`ShadowCull` 还读取 `WantedPages`。
+- 每个视域的硬件体素队列容量与主视图的 `PageBudgets.hardware_brick_jobs` 一致。`shadow_job_limit` 可进一步限制提交量。分配、生产、校验、重试和光栅化都按实际容量寻址。
 - **瞬态队列**　节点、候选、可见索引及三角形与砖块任务经 `transient_buffer_typed` 申请，只有生存期互斥时才可共用物理内存。[遍历](../../crates/render-shadow/src/culling.rs)先校验深度。单层 BVH 只读播种队列 A，省去 B 的 524,288 个 16 字节槽位。多层在 A、B 之间交替，最后一层没有输出队列。8 MiB 是单层少申请的逻辑容量，实际物理堆用量还取决于别名和复用。
 - **批次与顺序**　[索引光栅](../../crates/render-shadow/src/raster.rs)按近、远投影标志分别筛选批次。连续区间直接借用原切片，间断时只复制匹配项。保留原始 `batch_idx` 和 `base_instance`，以便复用间接参数与可见索引。近景每实例最多覆盖五层，远景每实例一项。
 - **无序 64-bit 静态签名与波前聚合**　`vsm_invalidate` 与 `vsm_mark` 采用波前聚合原子并带 Clipmap 中心与远景视锥守卫，对落入虚拟页的静态实例计算可交换 `(Add, Xor)` 几何与 Alpha Cutout 版本哈希。相机滚动时命中的静态页复用上切片（`y + 0`），移动角色仅标记下切片（`y + 2048`）重绘并在 `VsmMerge` 中取 `max(static_depth, dynamic_depth)` 合成。`brick_shadow_mesh` 以解析正交 `svp`、`invert3x3(model)` 与 `lane == 0` LDS 广播执行每砖初始化。

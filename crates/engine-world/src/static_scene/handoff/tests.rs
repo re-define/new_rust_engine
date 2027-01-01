@@ -18,6 +18,7 @@ fn directory() -> Vec<Arc<StaticPage>> {
     .enumerate()
     .map(|(i, sources)| {
         Arc::new(StaticPage {
+            foliage: None,
             id: i as u32,
             origin: DVec3::ZERO,
             mesh: engine_core::AssetId(1),

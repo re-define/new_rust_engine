@@ -319,7 +319,8 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
         }
     }
 
-    uint hw_wg = hw_brick ? ((brick_count + 7u) / 8u) : 0u;
+    uint span = hardwareBrickSpan(m);
+    uint hw_wg = hw_brick ? ((brick_count + span - 1u) / span) : 0u;
     uint hw_wg_total = WaveActiveSum(hw_wg);
     if (hw_wg_total > 0u) {
         uint brick_args_base = (pass_mode == 0u) ? CARGS_HW_BRICK_PASS1 : CARGS_HW_BRICK_PASS2;
@@ -346,7 +347,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
             uint4* brick_out = (uint4*)pc.out_vis_brick_bda;
             uint emitted_wg = min(hw_wg, pc.max_vis_brick - min(bslot, pc.max_vis_brick));
             for (uint g = 0u; g < emitted_wg; ++g) {
-                brick_out[bslot + g] = uint4(inst_idx, meshlet_idx, (g * 8u) | (depth_bucket << 24u), part_slot);
+                brick_out[bslot + g] = uint4(inst_idx, meshlet_idx, (g * span) | (depth_bucket << 24u), part_slot);
             }
             if (emitted_wg > 0u) {
                 for (;;) {

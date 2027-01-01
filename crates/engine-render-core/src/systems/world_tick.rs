@@ -80,7 +80,10 @@ impl RenderSystemGraph {
                 InstanceSync => {
                     let scene = &mut *frame.gpu_scene;
                     scene.sync_instances(slot, snapshot, assets, workers)?;
-                    scene.ensure_brick_output_buffers(current)?;
+                    scene.ensure_brick_output_buffers(
+                        current,
+                        config.page_budgets.hardware_brick_jobs,
+                    )?;
                     let mut requested = crate::RenderRequests {
                         config,
                         scene,

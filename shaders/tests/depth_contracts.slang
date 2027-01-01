@@ -9,6 +9,37 @@ void pageScoreContracts(uint* r) {
            visiblePageScore(0.0, 1.0, 64.0) == 0.0;
 }
 
+// Reuse the depth fixture after its final read. Cross the old 19-bit limit,
+// both occupancy words, a nonzero batch base and the last cell of a dense pair.
+void brickVisibilityContracts(uint* r, uint64_t scratch) {
+    GpuVoxelBrick* bricks = (GpuVoxelBrick*)scratch;
+    GpuMeshlet m = (GpuMeshlet)0;
+    m.vertex_off_and_cnt = 16u << 16u;
+    m.tri_off_and_cnt = 128u << 16u;
+    for (uint i = 0; i < 16; ++i) {
+        bricks[i].cell_offset = 23u + i*8u;
+        bricks[i].rev_occ_hi = 0xf0000000u;
+        bricks[i].rev_occ_lo = 0x0000000fu;
+    }
+    uint b = 8u;
+    uint hw = packVisBrick(1u, 0u, 1u << 19u, 63u);
+    uint cell = locateBrickCell(bricks, m, hw, b);
+    uint sw = packVisBrick(1u, 1u, (1u << 22u)-1u, 63u);
+    uint sb = 15u;
+    r[0] = hardwareBrickSpan(m) == 8u && brickJobSlot(hw) == (1u << 19u) &&
+        brickJobSlot(sw) == (1u << 22u)-1u && (hw >> 28u) == 6u && (sw >> 28u) == 7u &&
+        b == 15u && cell == 150u && locateBrickCell(bricks, m, sw, sb) == cell && sb == b;
+    m.tri_off_and_cnt = 192u << 16u;
+    bricks[0].cell_offset = 23u;
+    bricks[1].cell_offset = 87u;
+    uint last = packVisBrick(0u, 0u, DAG_BRICK_LIMIT-1u, 127u);
+    b = 0u;
+    cell = locateBrickCell(bricks, m, last, b);
+    r[1] = hardwareBrickSpan(m) == 2u && last == 0x4fffffffu &&
+        brickJobSlot(last) == DAG_BRICK_LIMIT-1u && b == 1u && cell == 150u &&
+        occupiedRank(0xffffffffu, 0xffffffffu, 63u) == 63u;
+}
+
 // A reverse-Z camera aimed at a foreground edge on a 16 by 8 grid.
 // The trace starts in pixel (1,4) at z=2 m, then moves right, 4 px/m.
 void depthContracts(uint* r,uint64_t scratch) {

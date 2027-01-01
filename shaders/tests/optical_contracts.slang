@@ -761,6 +761,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     float4 hitInside = float4(corner * (63.0 / 16.0), 0.1, 4.0);
     r[286] = all(displayMotion(pixelCenter, outward, hitOutside) == float3(-corner * (3.0 / 128.0), 4.0));
     r[287] = all(displayMotion(pixelCenter, -outward, hitInside) == 0);
+    brickVisibilityContracts(r + 288, pc.output + 2304);
     r[384]=svtTileKey(0,0,0,0);
     r[385]=svtTileKey(18,0,32,0);
     r[386]=svtTileKey(124,1,0,63);

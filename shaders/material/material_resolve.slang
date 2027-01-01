@@ -182,7 +182,7 @@ void resolveVoxelBrick(
     float4x4 inst_prev_model,
     uint meshlet_idx,
     uint brick_local_idx,
-    uint brick_cell_bit,
+    uint vis_id,
     uint part_slot,
     float3 world_pos,
     inout ResolvedGeometry g
@@ -191,14 +191,10 @@ void resolveVoxelBrick(
     GpuGeomPageHeader hdr;
     GpuMeshlet m;
     fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
-    GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + brick_local_idx];
-
-    uint occ_lo = reversebits(br.rev_occ_hi);
-    uint occ_hi = reversebits(br.rev_occ_lo);
-    uint word = (brick_cell_bit < 32u) ? occ_lo : occ_hi;
-    uint flag = 1u << (brick_cell_bit & 31u);
-    uint rank = countbits(word & (flag - 1u)) + ((brick_cell_bit >= 32u) ? countbits(occ_lo) : 0u);
-    GpuVoxelCell vc = ((GpuVoxelCell*)(page_bda + uint64_t(hdr.cells_off)))[br.cell_offset + rank];
+    GpuVoxelBrick* bricks = (GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)) + meshletVertexOffset(m);
+    uint cell = locateBrickCell(bricks, m, vis_id, brick_local_idx);
+    GpuVoxelBrick br = bricks[brick_local_idx];
+    GpuVoxelCell vc = ((GpuVoxelCell*)(page_bda + uint64_t(hdr.cells_off)))[cell];
 
     uint br_joint = brickJointIdx(br);
     float4x4 curr_model = (part_slot == ASSEMBLY_PART_NONE)
@@ -428,7 +424,6 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
     uint meshlet_idx = 0u;
     uint tri_idx = 0u;
     uint brick_local_idx = 0u;
-    uint brick_cell_bit = 0u;
     uint part_slot = ASSEMBLY_PART_NONE;
 
     if (kind == VIS_KIND_DAG_TRI) {
@@ -438,7 +433,6 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         meshlet_idx = job.y;
         part_slot = job.w;
     } else if (kind == VIS_KIND_BRICK) {
-        brick_cell_bit = vis_id & 63u;
         uint4 job = loadVisBrick(vf, vis_id);
         inst_idx = job.x;
         meshlet_idx = job.y;
@@ -477,7 +471,7 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
     if (is_voxel_brick) {
         resolveVoxelBrick(
             cam, vf, inst, inst_model, inst_prev_model,
-            meshlet_idx, brick_local_idx, brick_cell_bit, part_slot, world_pos, g
+            meshlet_idx, brick_local_idx, vis_id, part_slot, world_pos, g
         );
     } else {
         resolveTriangleSurface<BIN>(

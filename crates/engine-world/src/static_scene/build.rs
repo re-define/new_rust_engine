@@ -271,6 +271,7 @@ impl Catalog {
         let id = self.pages.len() as u32;
         let count = rows.len() as u32;
         self.pages.push(Arc::new(StaticPage {
+            foliage: None,
             id,
             origin,
             mesh: f.mesh,

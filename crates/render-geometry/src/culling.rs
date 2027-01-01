@@ -242,7 +242,7 @@ impl Geometry<'_> {
             Some((
                 self.transient(
                     buf::VIS_BRICK_VIS_UNSORTED,
-                    GpuSceneCache::MAX_BRICK_JOBS as u64,
+                    self.scene.hardware_brick_jobs() as u64,
                 )?,
                 self.transient(
                     buf::VIS_BRICK_SOFT_UNSORTED,
@@ -259,7 +259,7 @@ impl Geometry<'_> {
                     hv.address,
                     sw.address,
                     fb.brick_depth_buckets_buf.device_address,
-                    GpuSceneCache::MAX_BRICK_JOBS as u32,
+                    self.scene.hardware_brick_jobs() as u32,
                     GpuSceneCache::MAX_SOFT_BRICKS as u32,
                 ),
                 None => (0, 0, 0, 0, 0),

@@ -192,7 +192,12 @@ impl Geometry<'_> {
                 visible_bricks_bda: lists.bricks.device_address,
                 vis64_bda: scene.viewport.targets.vis64_buf.device_address,
                 cluster_args_bda: fb.cluster_args_buf.device_address,
-                count_word_idx: lists.hw_brick_word + 3,
+                // The scatter counter only includes accepted jobs. The draw counter
+                // retains demand beyond capacity for overflow diagnostics.
+                count_word_idx: phase.choose(
+                    cluster_args::HW_BRICK_SCATTER_P1,
+                    cluster_args::HW_BRICK_SCATTER_P2,
+                ) + 3,
                 pass_bit: phase.bit(),
             };
             rec.bind_graphics_pipeline(brick_pipes.brick_mesh);

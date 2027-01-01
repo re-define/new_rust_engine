@@ -260,7 +260,7 @@ impl RasterTarget {
             let b = env.transient_buffer_typed(
                 rdg,
                 self.bricks_key,
-                GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u64,
+                scene.hardware_brick_jobs() as u64,
             )?;
             buffer_accesses.push((b.id, RdgBufferUsage::GraphicsStorageRead));
             Some(b)
@@ -293,7 +293,7 @@ impl RasterTarget {
                     shadow_bricks_bda: bricks.address,
                     cluster_args_bda,
                     count_word_idx: self.brick_word + 3,
-                    capacity: GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u32,
+                    capacity: scene.hardware_brick_jobs() as u32,
                     _pad: 0,
                     shadow_res: extent.width,
                 },

@@ -14,8 +14,8 @@ use engine_render_api::GpuAtmosphereParams;
 use engine_sim::{
     authoring::{
         AssetHandle, AssetId, AssetRegistry, ChunkBlueprint, EntitySpawnDesc, EntityTags as T,
-        FastGeoInstance, FastGeoPage, FastGeoTransformMode, LightComponent, LightKind,
-        MaterialAsset, MeshAsset, MeshDetail, MeshFlags, skin_foliage_mesh_in_bounds,
+        FastGeoInstance, FastGeoPage, FastGeoTransformMode, FoliageGeometry, LightComponent,
+        LightKind, MaterialAsset, MeshAsset, MeshFlags, skin_foliage_mesh_in_bounds,
     },
     scene::{CelestialFrame, SceneBuilder, SceneClock},
 };
@@ -33,8 +33,8 @@ struct Part {
     radius: f32,
 }
 
-/// Authored once. Each stroke also emits a reduced surface for distance
-/// and shadow queries. Both representations use one root and one wind frame.
+/// Authored once. Each stroke also emits a surface for ray queries.
+/// Both representations use one root and one wind frame.
 #[derive(Default)]
 struct Plant {
     full: MeshAcc,
@@ -63,7 +63,6 @@ impl Plant {
         name: &str,
         material: Finish,
         envelope: [f32; 2],
-        feature_m: f32,
         canopy: bool,
     ) -> Part {
         let [height, radius] = envelope;
@@ -87,17 +86,16 @@ impl Plant {
                 mesh.bind_bake_surface(&surface, assets);
             }
         }
-        let mesh = assets
-            .insert_named(&format!("forest/mesh/{name}/geometry"), full)
+        let ray_mesh = assets
+            .insert_named(&format!("forest/mesh/{name}/rays"), reduced)
             .id;
-        let part = Part::new(assets, name, reduced, material.reduced);
+        let part = Part::new(assets, name, full, material.full);
         assets.insert_with_id(
             part.mesh,
-            MeshDetail {
-                mesh,
-                material: material.full,
-                height_m: height,
-                feature_m,
+            FoliageGeometry {
+                ray_mesh,
+                ray_material: material.reduced,
+                canopy_height_m: if canopy { height.round() as u8 } else { 0 },
             },
         );
         part
@@ -143,6 +141,7 @@ fn daylight(hour: f32) -> CelestialFrame {
 
 fn environment(builder: &mut SceneBuilder) -> Result<()> {
     let config = builder.render_config();
+    config.page_budgets.hardware_brick_jobs = 1 << 21;
     config.atmosphere = GpuAtmosphereParams {
         aerial_and_airglow: [0.63, 0.84, 0.98, 0.44],
         horizon_haze: [30., 196., 51., 0.],

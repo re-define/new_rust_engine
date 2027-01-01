@@ -137,7 +137,7 @@ fn rendered(rt: &RenderThreadMetrics) -> Value {
         "root_capacity":g.geom_root_pages_capacity,
         "vt":g.virtual_textures_registered,"tiles":g.svt_tiles_resident,"tile_capacity":g.svt_tiles_capacity,
         "tile_requests":g.svt_feedback_requests, "tile_uploads":g.svt_tiles_uploaded_this_frame,
-        "fallback":blocks.fallback_pages,"transition_rows":blocks.transition_rows,"detail_rows":blocks.detail_rows,"skipped":blocks.skipped_transitions,
+        "fallback":blocks.fallback_pages,"transition_rows":blocks.transition_rows,"skipped":blocks.skipped_transitions,
         "switches":blocks.switches,"aggregated":blocks.aggregated_pages,"pages":blocks.pages,
         "probes_failed":[g.geom_feedback_probe_failures,g.svt_feedback_probe_failures]
     });

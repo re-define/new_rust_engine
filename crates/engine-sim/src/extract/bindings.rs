@@ -121,18 +121,20 @@ impl RenderWorld {
         let mesh_delta = assets.poll_changes_of::<MeshAsset>(&mut self.mesh_cursor);
         let asm_delta =
             assets.poll_changes_of::<engine_assets::NaniteAssemblyAsset>(&mut self.assembly_cursor);
-        // One journal poll serves ECS bounds and the FastGeo dependency index.
-        // None denotes overflow of either typed journal.
-        let updates =
-            mesh_delta
-                .as_slice()
-                .zip(asm_delta.as_slice())
-                .map(|(meshes, assemblies)| {
-                    let mut sources = HashSet::with_capacity(meshes.len() + assemblies.len());
-                    sources.extend(meshes.iter().copied().map(Source::Mesh));
-                    sources.extend(assemblies.iter().copied().map(Source::Assembly));
-                    sources
-                });
+        // Companions share the primary mesh key in the FastGeo dependency index.
+        let foliage_delta =
+            assets.poll_changes_of::<engine_assets::FoliageGeometry>(&mut self.foliage_cursor);
+        // None denotes overflow of any typed journal.
+        let updates = mesh_delta
+            .as_slice()
+            .zip(asm_delta.as_slice())
+            .zip(foliage_delta.as_slice())
+            .map(|((meshes, assemblies), foliage)| {
+                let mut sources = HashSet::with_capacity(meshes.len() + assemblies.len());
+                sources.extend(meshes.iter().chain(foliage).copied().map(Source::Mesh));
+                sources.extend(assemblies.iter().copied().map(Source::Assembly));
+                sources
+            });
         // A single list drives both gap detection and projection. Adding a binding
         // can no longer leave its removal journal out of the rebuild decision.
         macro_rules! bindings {

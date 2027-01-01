@@ -191,13 +191,14 @@ impl DynamicFrameBuffers {
         )
     }
 
-    /// Lazily promote the shared voxel-brick visibility output queues from the 64 B dummy sentinel
-    /// to full capacity once the scene actually registers a voxel-brick NDAG asset.
+    /// Publish complete queue sets together. Resizing the hardware queues
+    /// leaves the two fixed-capacity software queues resident.
     pub(crate) fn allocate_brick_outputs(
         device: &Arc<VulkanDevice>,
         deletions: &DeferredDeletionQueue,
         retire_tl: u64,
         slots: &mut [Self; MAX_FRAMES_IN_FLIGHT],
+        hardware_jobs: u32,
     ) -> Result<()> {
         let alloc = |name: &str, size: u64| -> Result<Arc<GpuBuffer>> {
             Ok(Arc::new(GpuBuffer::new(
@@ -209,28 +210,27 @@ impl DynamicFrameBuffers {
                 MemoryLocation::GpuOnly,
             )?))
         };
-        let hw_p1 = alloc(
-            "BrickVisP1_Shared",
-            (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
-        )?;
-        let hw_p2 = alloc(
-            "BrickVisP2_Shared",
-            (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
-        )?;
-        let sw_p1 = alloc(
-            "BrickSoftP1_Shared",
-            (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
-        )?;
-        let sw_p2 = alloc(
-            "BrickSoftP2_Shared",
-            (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
-        )?;
+        let hw_p1 = alloc("BrickVisP1_Shared", u64::from(hardware_jobs) * 16)?;
+        let hw_p2 = alloc("BrickVisP2_Shared", u64::from(hardware_jobs) * 16)?;
+        let sw = if slots[0].brick_outputs_allocated {
+            None
+        } else {
+            let size = GpuSceneCache::UNSORTED_SOFT_BRICKS_BYTES as u64;
+            Some((
+                alloc("BrickSoftP1_Shared", size)?,
+                alloc("BrickSoftP2_Shared", size)?,
+            ))
+        };
         for fb in slots.iter_mut() {
             let old = (
                 std::mem::replace(&mut fb.brick_vis_pass1_buf, Arc::clone(&hw_p1)),
                 std::mem::replace(&mut fb.brick_vis_pass2_buf, Arc::clone(&hw_p2)),
-                std::mem::replace(&mut fb.brick_soft_pass1_buf, Arc::clone(&sw_p1)),
-                std::mem::replace(&mut fb.brick_soft_pass2_buf, Arc::clone(&sw_p2)),
+                sw.as_ref().map(|(p1, p2)| {
+                    (
+                        std::mem::replace(&mut fb.brick_soft_pass1_buf, Arc::clone(p1)),
+                        std::mem::replace(&mut fb.brick_soft_pass2_buf, Arc::clone(p2)),
+                    )
+                }),
             );
             deletions.push(retire_tl, old);
             fb.brick_outputs_allocated = true;
