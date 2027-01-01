@@ -98,14 +98,14 @@ impl Clip {
         let b = &self.frames[(i + 1).min(self.frames.len() - 1)];
         let w = f.fract();
         pose.hip = a.hip.lerp(b.hip, w);
-        let n = pose
-            .rotations
-            .len()
-            .min(a.rotations.len())
-            .min(b.rotations.len());
-        demand.for_each_mut(&mut pose.rotations[..n], |i, out| {
-            *out = a.rotations[i].slerp(b.rotations[i], w);
-        });
+        crate::traits::sample_rotations(
+            &a.rotations,
+            &b.rotations,
+            w,
+            None,
+            &mut pose.rotations,
+            demand,
+        );
     }
 }
 

@@ -48,10 +48,8 @@ fn mirrored_sampling_swaps_pairs_and_reflects_the_interpolated_pose_once() {
     );
 }
 
-#[test]
-fn sparse_modifiers_preserve_inactive_joints_and_always_adjust_hips() {
-    let bank = motion_bank();
-    let mut ctx = UafEvalContext {
+fn grounded_context(bank: &MotionBank) -> UafEvalContext<'_> {
+    UafEvalContext {
         dt: 1. / 60.,
         world_pos: DVec3::ZERO,
         world_rot: Quat::IDENTITY,
@@ -60,12 +58,18 @@ fn sparse_modifiers_preserve_inactive_joints_and_always_adjust_hips() {
         warp_targets: &[],
         physics: PhysicsAnimFeedback {
             grounded: true,
-            ground_height_offset: 0.003,
             ..Default::default()
         },
-        bank: &bank,
+        bank,
         leg_bone_lengths: [[0.42, 0.42]; 2],
-    };
+    }
+}
+
+#[test]
+fn sparse_modifiers_preserve_inactive_joints_and_always_adjust_hips() {
+    let bank = motion_bank();
+    let mut ctx = grounded_context(&bank);
+    ctx.physics.ground_height_offset = 0.003;
     let n = bank.bone_names.len();
     let mut dense = UafInstance::new(EntityId::new(1, 1), n, 0.2, true);
     let demand = crate::BoneDemand::sparse(&[0, 1, 2, 5, 6, 13, 14]);
@@ -84,12 +88,18 @@ fn sparse_modifiers_preserve_inactive_joints_and_always_adjust_hips() {
 
     ctx.physics.ground_height_offset = 0.12;
     dense.graph.hit_weight = 0.7;
+    let inertia = InertializationTrait::default();
+    dense.bind_inertialization(true);
+    dense
+        .current_pose
+        .rotations
+        .fill(Quat::from_rotation_x(0.2));
+    dense.prev_pose.rotations.fill(Quat::from_rotation_y(0.1));
+    dense.current_pose.hip += Vec3::Z * 0.1;
+    inertia.cut(&bank, &mut dense, 1);
+    assert!(inertia.advance(0.05, &mut dense));
+    dense.current_pose = CompactPose::identity(n);
     dense.clip_time_s = 0.3;
-    dense.hermite_elapsed_s = 0.05;
-    dense.hermite_duration_s = 0.2;
-    dense.hermite_hip_x0 = Vec3::Z * 0.1;
-    dense.hermite_rot_x0.fill(Vec3::X * 0.2);
-    dense.hermite_rot_v0.fill(Vec3::Y * 0.1);
     let mut sparse = dense.clone();
     let sentinel = Quat::from_rotation_y(-0.7);
     for (i, q) in sparse.current_pose.rotations.iter_mut().enumerate() {
@@ -97,10 +107,11 @@ fn sparse_modifiers_preserve_inactive_joints_and_always_adjust_hips() {
             *q = sentinel;
         }
     }
-    let inertia = InertializationTrait::default();
     inertia.apply(&mut dense, Default::default());
     inertia.apply(&mut sparse, demand);
     let before = dense.current_pose.clone();
+    assert_ne!(before.rotations[1], Quat::IDENTITY);
+    assert_ne!(before.hip.z, 0.);
     for (actor, requested) in [(&mut dense, Default::default()), (&mut sparse, demand)] {
         let (offset, bend) = FootIkTrait::adjustments(&ctx, actor);
         actor.current_pose.hip += offset;
@@ -131,6 +142,76 @@ fn sparse_modifiers_preserve_inactive_joints_and_always_adjust_hips() {
         };
         assert_eq!(actual, expected, "bone {i}");
     }
+}
+
+#[test]
+fn inertial_cuts_reuse_unique_offsets_and_preserve_a_live_checkpoint() {
+    use super::inertialization::{Offsets, Residual};
+    use std::sync::Arc;
+
+    #[track_caller]
+    fn capture(actor: &UafInstance) -> &Arc<[Residual]> {
+        let Offsets::Captured(offsets) = &actor.hermite else {
+            panic!("missing inertial capture")
+        };
+        offsets
+    }
+
+    let mut bank = motion_bank();
+    let stack = TraitStack::default();
+    let mut actor = UafInstance::new_layer(EntityId::new(6, 1), 0., false);
+    actor.desired_clip_range = bank.sample_range_by_prefix("walk");
+    stack.tick(&grounded_context(&bank), &mut actor);
+    assert!(matches!(actor.hermite, Offsets::Ready));
+    let clip = bank.sample_range_by_prefix("run").unwrap();
+    let source = actor.current_pose.clone();
+    let inertia = &stack.inertialization;
+    inertia.cut(&bank, &mut actor, clip.start);
+    let mut checkpoint = actor.clone();
+    let held = capture(&checkpoint);
+    assert!(Arc::ptr_eq(held, capture(&actor)));
+    assert_eq!(held.len(), bank.bone_names.len() + 1);
+    inertia.cut(&bank, &mut actor, clip.start + 1);
+    let replacement = capture(&actor);
+    assert!(!Arc::ptr_eq(held, replacement));
+    let storage = replacement.as_ptr();
+    inertia.cut(&bank, &mut actor, clip.start + 2);
+    let reused = capture(&actor);
+    assert_eq!(storage, reused.as_ptr());
+    assert!(actor.can_restore(&checkpoint));
+    sample_pose(
+        &bank,
+        clip.start,
+        clip.start,
+        0.,
+        false,
+        &mut checkpoint.current_pose,
+        Default::default(),
+    );
+    inertia.apply(&mut checkpoint, Default::default());
+    assert!(source.hip.abs_diff_eq(checkpoint.current_pose.hip, 1e-6));
+    for (q, expected) in checkpoint
+        .current_pose
+        .rotations
+        .iter()
+        .zip(&source.rotations)
+    {
+        assert!(q.dot(*expected).abs() > 1. - 1e-6);
+    }
+    let retired = Arc::downgrade(reused);
+    bank.set_evaluation_graph(
+        br#"{"root":"stride","nodes":[{"id":"stride","op":"motion_match"}]}"#,
+    )
+    .unwrap();
+    stack.tick(&grounded_context(&bank), &mut actor);
+    assert!(retired.upgrade().is_none());
+    assert!(!actor.can_restore(&checkpoint));
+    let next = clip.start + 8;
+    inertia.cut(&bank, &mut actor, next);
+    assert_eq!(actor.current_sample, next);
+    assert!(actor.reselect_history.contains(&next));
+    assert!(matches!(actor.hermite, Offsets::Disabled));
+    assert!(!inertia.advance(0., &mut actor));
 }
 
 #[test]
@@ -169,21 +250,10 @@ fn uaf_motion_matching_cubic_hermite_skew_warp_and_ik_on_generated_bank() {
     let mut inst = UafInstance::new(EntityId::new(1, 1), bank.bone_names.len(), 0.0, true);
     let target = WarpTarget::new("VaultApex", DVec3::new(0.0, 1.2, 2.0), Quat::IDENTITY);
 
-    let ctx = UafEvalContext {
-        dt: 1.0 / 30.0,
-        world_pos: DVec3::ZERO,
-        world_rot: Quat::IDENTITY,
-        mesh_to_world: Quat::IDENTITY,
-        trajectory: TrajectoryPrediction::default(),
-        warp_targets: &[target],
-        physics: PhysicsAnimFeedback {
-            grounded: true,
-            ground_height_offset: 0.05,
-            ..Default::default()
-        },
-        bank: &bank,
-        leg_bone_lengths: [[0.42, 0.42]; 2],
-    };
+    let mut ctx = grounded_context(&bank);
+    ctx.dt = 1. / 30.;
+    ctx.warp_targets = std::slice::from_ref(&target);
+    ctx.physics.ground_height_offset = 0.05;
     let rm = stack.tick(&ctx, &mut inst);
     assert!(rm.translation.y > 0.0);
     assert!(rm.translation.z > 0.0);
@@ -193,6 +263,8 @@ fn uaf_motion_matching_cubic_hermite_skew_warp_and_ik_on_generated_bank() {
 fn uaf_walk_and_run_cycles_advance_continuously_with_alternating_leg_motion() {
     let bank = motion_bank();
     let stack = TraitStack::default();
+    let mut ctx = grounded_context(&bank);
+    ctx.dt = 1. / 30.;
 
     for style in [
         "run",
@@ -220,20 +292,6 @@ fn uaf_walk_and_run_cycles_advance_continuously_with_alternating_leg_motion() {
             let mut lknee_max = 0.0f32;
 
             for tick in 0..240 {
-                let ctx = UafEvalContext {
-                    dt: 1.0 / 30.0,
-                    world_pos: DVec3::ZERO,
-                    world_rot: Quat::IDENTITY,
-                    mesh_to_world: Quat::IDENTITY,
-                    trajectory: TrajectoryPrediction::default(),
-                    warp_targets: &[],
-                    physics: PhysicsAnimFeedback {
-                        grounded: true,
-                        ..Default::default()
-                    },
-                    bank: &bank,
-                    leg_bone_lengths: [[0.42, 0.42]; 2],
-                };
                 stack.tick(&ctx, &mut inst);
                 recent_window.push(inst.current_sample);
                 if tick >= 120 {

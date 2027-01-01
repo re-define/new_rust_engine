@@ -468,6 +468,7 @@ impl EvaluationGraph {
         inst.program.graph_id = self.id;
         inst.program.pose_published = false;
         inst.program.deferred = None;
+        inst.bind_inertialization(self.has_inertialization);
         inst.history.clear();
         let count = ctx.bank.bone_names.len();
         // An equal channel count does not guarantee matching indices. Never
@@ -476,9 +477,6 @@ impl EvaluationGraph {
             inst.current_pose = CompactPose::identity(count);
             inst.prev_pose = inst.current_pose.clone();
             inst.graph = Default::default();
-            inst.hermite_rot_x0.resize(count, glam::Vec3::ZERO);
-            inst.hermite_rot_v0.resize(count, glam::Vec3::ZERO);
-            inst.hermite_elapsed_s = 1.;
         }
         if inst.current_sample >= ctx.bank.poses.len() {
             inst.current_sample = 0;

@@ -1,5 +1,8 @@
 //! Motion matching, locomotion clip advancement, and pose sampling.
 
+mod rotations;
+pub(crate) use rotations::sample_rotations;
+
 use super::{CompactPose, InertializationTrait, MotionBank, UafEvalContext, UafInstance};
 use engine_core::motion::RootMotionDelta;
 use glam::Vec3;
@@ -450,16 +453,15 @@ pub(crate) fn sample_pose(
 ) {
     let pa = &bank.poses[a];
     let pb = &bank.poses[b];
-    let ra = bank.pose_rotations(a);
-    let rb = bank.pose_rotations(b);
     // Swap left/right sources during sampling. Reflection across the YZ
     // plane negates hip X and the Y/Z components of each quaternion.
     pose.hip = crate::MirrorBoneTable::mirror_hip(pa.hip.lerp(pb.hip, t), mirrored);
-    demand.for_each_mut(&mut pose.rotations, |i, dst| {
-        let src = bank.mirror_table.source_bone(i, mirrored);
-        let (Some(a), Some(b)) = (ra.get(src), rb.get(src)) else {
-            return;
-        };
-        *dst = crate::MirrorBoneTable::mirror_rotation(a.slerp(*b, t), mirrored);
-    });
+    sample_rotations(
+        bank.pose_rotations(a),
+        bank.pose_rotations(b),
+        t,
+        mirrored.then_some(&bank.mirror_table),
+        &mut pose.rotations,
+        demand,
+    );
 }

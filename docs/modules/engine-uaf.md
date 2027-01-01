@@ -167,6 +167,8 @@
 
 #### 骨骼 LOD 与按需执行
 
+[片段与动作库采样](../../crates/engine-uaf/src/traits/matching/rotations.rs)共用插值内核。SSE2 下按需求每四关节并行计算最短弧球面插值，含镜像来源和稀疏下标。尾部与其他后端走单关节 `glam::Quat::slerp`。升级 glam 时复核后端公式和逐位对照，不变更资产或姿态布局。
+
 1. [绑定](../../crates/engine-uaf/src/motion_bank/lod.rs)分别对网格骨架和动作库补齐父链。动作库按原下标保留求值通道，含姿态搜索的关节、位置参考链和镜像来源。[宿主](engine-sim.md)按姿态来源实体收集权重，`required_joint_mask` 给出补齐依赖后的集合。同一需求沿用原计划，同一绑定可用 `reuse_distant_lod` 共享等价远景计划。用 `set_required_joints(skeleton, 0..count)` 恢复完整网格需求并重建远景计划。
 2. [展示任务](../../crates/engine-uaf/src/traits/presentation/demand.rs)在 VM 前确定计划。固定步、完整历史和显式全骨请求保留完整旋转。时钟、根运动和通知在 Update 推进，裁掉采样不会撤销它们。
 3. [节点需求](../../crates/engine-uaf/src/program/vm/planner.rs)从活动指令的输出反推。局部混合的右支只采样有权重的通道，其他通道取左支。网格空间混合补齐父链。共享节点先合并所有读取者的需求。髋位移与类型化属性独立于旋转，曲线历史按需保留，平移和缩放随属性包处理。工作线程只缓存最近一份计划，匹配绑定和指令依赖，不缓存角色值。
@@ -220,6 +222,8 @@
   超过当前最优代价 $S_{\text{best}} + 10^{-4}$ 时无损剪枝整棵子树。
 
 #### 三次 Hermite 惯性化、指数 Dead Blending 与运动扭曲
+
+[残差](../../crates/engine-uaf/src/traits/inertialization.rs)由角色私有管理。含惯性化节点的图在首次切换采样时捕获完整端点，后续复用容量。检查点共享旧残差，新的切换按写时复制隔离。换图清除，计时仍由 `hermite_elapsed_s` 与 `hermite_duration_s` 表示。外部代码无需分配或写入四个旧的 `hermite_rot_*`、`hermite_hip_*` 数组和向量。
 - **三次 Hermite 残差核**（$u = \operatorname{clamp}(t/d, 0, 1)$）：
   $$w_0(u) = 2u^3 - 3u^2 + 1, \qquad w_1(u) = (u^3 - 2u^2 + u)\,d, \qquad \boldsymbol{\delta}(t) = \mathbf{x}_0 w_0(u) + \mathbf{v}_0 w_1(u)$$
 - **指数衰减 Dead Blending**　双帧捕获复合源速度 $\mathbf{v}_{\text{src}}$ 后立即剪枝旧分支，按时间常数 $\tau \in [0.015, 0.20]\text{ s}$ 外推冻结源：

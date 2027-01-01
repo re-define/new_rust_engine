@@ -16,10 +16,10 @@ use engine_core::motion::{RootMotionDelta, TrajectoryPrediction};
 use glam::{DVec3, Mat4, Quat, Vec3};
 
 pub use inertialization::InertializationTrait;
-pub(crate) use matching::sample_pose;
 pub use matching::{
     ContinuingPoseBiasCurve, MotionDecision, MotionMatchingTrait, SearchOutcome, SelectionReason,
 };
+pub(crate) use matching::{sample_pose, sample_rotations};
 pub use modifiers::FootIkTrait;
 pub(crate) use modifiers::UpperBodyOverlayTrait;
 use presentation::PoseCadence;
@@ -149,10 +149,7 @@ pub struct UafInstance {
     pub(crate) current_pose: CompactPose,
     pub(crate) prev_pose: CompactPose,
     pub prev_dt: f32,
-    pub hermite_rot_x0: Vec<Vec3>,
-    pub hermite_rot_v0: Vec<Vec3>,
-    pub hermite_hip_x0: Vec3,
-    pub hermite_hip_v0: Vec3,
+    hermite: inertialization::Offsets,
     pub hermite_elapsed_s: f32,
     pub hermite_duration_s: f32,
     /// Penalize recently selected samples to avoid oscillation between clips.
@@ -210,10 +207,7 @@ impl UafInstance {
             current_pose: CompactPose::identity(bone_count),
             prev_pose: CompactPose::identity(bone_count),
             prev_dt: 1.0 / 60.0,
-            hermite_rot_x0: vec![Vec3::ZERO; bone_count],
-            hermite_rot_v0: vec![Vec3::ZERO; bone_count],
-            hermite_hip_x0: Vec3::ZERO,
-            hermite_hip_v0: Vec3::ZERO,
+            hermite: Default::default(),
             hermite_elapsed_s: 1.0,
             hermite_duration_s: 0.,
             reselect_history: [usize::MAX; 8],
@@ -234,9 +228,7 @@ impl UafInstance {
         }
     }
 
-    /// Lightweight sub-layer instance for dynamic `BlendStack` entries: skips eager
-    /// `prev_pose`, `hermite_rot_x0/v0`, `palette`, and `PoseHistory` heap allocations
-    /// (they remain empty unless the sub-layer graph explicitly triggers inertialization).
+    /// A dynamic layer allocates local poses when its own graph binds the bank.
     pub(crate) fn new_layer(entity: EntityId, phase_offset: f32, upper_body_overlay: bool) -> Self {
         Self::new(entity, 0, phase_offset, upper_body_overlay)
     }
