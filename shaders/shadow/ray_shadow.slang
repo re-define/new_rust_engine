@@ -18,8 +18,8 @@ float sunVisibility(GpuCamera cam, uint2 px) {
     if (cam.primary_shadow_light_idx >= cam.screen_and_counts.z) return 1.0;
     float3 n;
     float rough, alpha;
-    bool foliage;
-    if (!unpackGbufNormal(gTextures[pc.normal].Load(int3(px, 0)), n, rough, foliage, alpha)) return 1.0;
+    bool sggx;
+    if (!unpackGbufNormal(gTextures[pc.normal].Load(int3(px, 0)), n, rough, sggx, alpha)) return 1.0;
     float3 albedo;
     uint shading;
     float metallic;
@@ -43,7 +43,11 @@ float sunVisibility(GpuCamera cam, uint2 px) {
     float radius = cam.shadow_direction_radius.w;
     uint seed = mixBits(px.x + size.x * px.y) ^ cam.screen_and_counts.w;
     float3 dir = normalize(sun + radius * sampleDisk(sun, seed));
-    float3 ray_orig = offsetSurface(p, n, dir);
+    // A two-sided leaf can have a smoothed shading normal almost tangent to
+    // its actual triangle. Offset along the outgoing ray so wind or solar
+    // sampling cannot flip the origin to the other side of the leaf.
+    bool leaf = shading == SHADING_FOLIAGE && !sggx;
+    float3 ray_orig = offsetSurface(p, leaf ? dir : n, dir);
     if (front && displacement && hasMaterial) smat = surfaceMaterial(cam, surfaceKey(cam, px));
     if (displacement && hasMaterial && (smat.extra_slots.w & MAT_FLAG_TESSELLATE_DISPLACE) != 0u) {
         float disp_bias = clamp(smat.displacement.x + smat.displacement.y, 0.0, 0.35);

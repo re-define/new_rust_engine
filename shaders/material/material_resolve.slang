@@ -150,12 +150,10 @@ float4 surfaceMotion(GpuCamera cam, GpuDrawInstance inst, float2 ndc, float3 pre
     uint key = inst.motion_key ^ (placement * 0x85ebca6bu) ^ (material * 0xc2b2ae35u);
     key = (key ^ (key >> 16)) * 0x7feb352du;
     float tag = float(((key ^ (key >> 15)) & 2047u) + 1u);
-    float4 p = mul(cam.prev_view_proj, float4(previous,1));
-    if (instMotionInvalid(inst) || (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0
-        || p.w <= 1e-5 || p.w > 65504 || any(!isfinite(p)) || any(abs(p.xy)>p.w))
+    if (instMotionInvalid(inst) || (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0)
         return float4(0,0,0,tag);
-    float2 delta = (ndc + cam.jitter_and_flags.xy - p.xy/p.w)*0.5;
-    return float4(delta,p.w,tag);
+    float4 p = mul(cam.prev_view_proj, float4(previous,1));
+    return float4(displayMotion(ndc, cam.jitter_and_flags.xy, p), tag);
 }
 
 struct ResolvedGeometry {

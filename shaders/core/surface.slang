@@ -17,6 +17,17 @@ float3 unitOr(float3 v, float3 fallback) {
     return len2 > 1e-14 ? v * rsqrt(len2) : fallback;
 }
 
+// Motion is relative to the display pixel center. Test the previous center
+// in those coordinates too, or jitter invalidates the last row/column of
+// swaying leaves. Histories with projection jitter check their own taps.
+float3 displayMotion(float2 ndc, float2 jitter, float4 previousClip) {
+    float w = previousClip.w;
+    float2 previousCenter = previousClip.xy - jitter * w;
+    if (w <= 1e-5 || w > 65504 || any(!isfinite(previousClip)) || any(abs(previousCenter) > w))
+        return 0;
+    return float3((ndc + jitter - previousClip.xy / w) * 0.5, w);
+}
+
 SurfaceData baseSurface(GpuMaterial m, uint slot, float4 tint) {
     SurfaceData s = (SurfaceData)0;
     s.shading = uint(m.pbr_params.w);

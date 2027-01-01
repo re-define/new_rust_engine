@@ -27,6 +27,7 @@
 - [材质解析](../../crates/render-material/src/lib.rs)与计数阶段复用 `track_visibility_lists`。首次执行解析时，`ShadeBindings` 在当前视口的帧黑板中缓存 RDG 资源号，包括驻留材质程序、蒙皮和历史模型、天气、页表、图集、像素列表与反馈。后续分箱复用这些编号，各自登记完整访问，逐次从当前黑板取得输出图。重绑视口目标时会创建[新黑板](../../crates/engine-render-core/src/systems/record.rs)，编号不跨图使用。
 - 七个分箱以 `ComputeStorageOverlap` 写入互斥的颜色、法线和运动矢量像素集，`surface_buf` 与 SVT 请求反馈登记为 `ComputeAtomicOverlap`。每个间接槽占四个 32 位字，前三个为派发维度，第四个为像素数。RDG 从 `DispatchSize::Indirect` 登记间接读取。缓存的访问列表不包含固定分箱偏移。
 - [表面求值](../../shaders/material/material_eval.slang)使用带手性符号的 Schüler 余切空间法线和 16 寄存器 SSA 材质程序。已命中地形 RVT 时跳过重复的 `MAT_FLAG_BASE_SCALE` 和程序求值。蒙皮由 `skinVertexDual` 重建前后帧位置，SGGX 砖块通过装配标记区分已绑定骨骼的部件。
+- [显示运动](../../shaders/core/surface.slang)用 `motion.xy` 记录去抖后的当前 UV 减去上一帧 UV。判断出屏时先从前帧投影位置扣除当前采样抖动，使边缘像素与显示重投影使用同一中心。中心出屏、深度不可表示或历史失效时写入 `motion.z = 0`。保留抖动的阴影、反射和间接光历史仍独立检查采样范围。
 
 ### 计算方法与适用条件
 

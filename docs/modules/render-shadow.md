@@ -26,6 +26,7 @@
 
 #### `RayShadow` 太阳圆盘抖动与位移表面防自遮挡偏置（`shaders/shadow/ray_shadow.slang`）
 - `MegaGeometryRayShadows` 以 `ComputeStorageRead` 读取 `camera_buf`，从 `GpuCamera` 获取主光向量、光源角半径与帧号。按像素索引和帧号生成哈希种子，调用 [sampleDisk](../../shaders/sampling/sequence.slang) 以 $\varphi=2\pi u_x,\ \rho=\sqrt{u_y}$ 均匀采样圆盘，构造 $\mathbf{d}=\operatorname{normalize}(\mathbf{L}_\odot+r_\odot\mathbf{u}_{\rm disk})$（直接光 BRDF 仍按圆盘中心求值）。背光表面仅在植被、Toon、次表面散射或薄层透射时发射，发光表面跳过。
+- 叶片三角形用指向太阳圆盘采样点的方向偏移射线起点。这样即使风动画或叶片法线贴图使着色法线越过掠射角，起点也不会因法线翻转而跳到叶片背后。SGGX 体素和其他材质仍按法线偏移。
 - 位移曲面在可见性缓冲中已细分而 TLAS 可能仍为基底网格。对带 `MAT_FLAG_TESSELLATE_DISPLACE` 的材质，先运行 `offsetSurface`，再沿法线增加 `clamp(displacement.x + displacement.y, 0, 0.35)` m 起点偏移以抑制代理几何自遮挡。
 
 #### VSM 静态/动态双切片缓存、图契约与溢出自愈（`shaders/shadow/vsm_*.slang`、`shaders/shadow/cluster_shadow_cull.slang`）

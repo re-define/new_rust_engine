@@ -752,6 +752,15 @@ void main(uint3 thread:SV_DispatchThreadID) {
         r[285] = clipped.valid && abs(clipped.sMin - (-0.7)) < 1e-4 && abs(clipped.sMax - 2.0) < 1e-4
             && unclipped.valid && abs(unclipped.sMin - (-2.0)) < 1e-4 && !dead.valid;
     }
+    // At a 16x16 viewport corner the jittered hit can leave the viewport
+    // while the displayed center is still inside, and vice versa.
+    float2 corner = float2(-1, 1);
+    float2 pixelCenter = corner * (15.0 / 16.0);
+    float2 outward = corner / 32.0;
+    float4 hitOutside = float4(corner * (65.0 / 16.0), 0.1, 4.0);
+    float4 hitInside = float4(corner * (63.0 / 16.0), 0.1, 4.0);
+    r[286] = all(displayMotion(pixelCenter, outward, hitOutside) == float3(-corner * (3.0 / 128.0), 4.0));
+    r[287] = all(displayMotion(pixelCenter, -outward, hitInside) == 0);
     r[384]=svtTileKey(0,0,0,0);
     r[385]=svtTileKey(18,0,32,0);
     r[386]=svtTileKey(124,1,0,63);

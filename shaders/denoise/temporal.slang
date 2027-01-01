@@ -31,14 +31,35 @@ uint2 guide(Receiver s,uint age) {
 uint indexOf(GpuCamera cam,uint2 px) {
     return px.x+px.y*cam.screen_and_counts.x;
 }
-bool previousSample(GpuCamera cam,uint2 px,Receiver s,bool prevValid,out uint4 record) {
-    record=0;
-    if(s.motion.z<=0 || !prevValid) return false;
+// Reproject the two moments together. Rounding a swaying leaf to a single
+// previous pixel lets an edge alternate between a valid and an unrelated hit.
+bool previousShadow(GpuCamera cam,uint2 px,Receiver s,out float2 moments,out uint age) {
+    moments=0;
+    age=0;
+    if (s.motion.z<=0 || !validPixels(cam,pc.previous,1)) return false;
     HistoryPlane plane=previousPlane(cam,s.motion,float2(px),s.n,s.lighting);
-    int2 tap=int2(round(plane.pixel));
-    if(any(tap<0)||any(tap>=int2(cam.screen_and_counts.xy)))return false;
-    record=((uint4*)pc.previous)[indexOf(cam,uint2(tap))];
-    return compatible(plane,record.zw,tap)>0.6;
+    if (!canReproject(cam,plane)) return false;
+    int2 base=int2(floor(plane.pixel));
+    float2 f=frac(plane.pixel);
+    float weight=0;
+    float frames=0;
+    [unroll] for (uint k=0;k<4;k++) {
+        int2 offset=int2(k&1u,k>>1u);
+        int2 tap=base+offset;
+        if (any(tap>=int2(cam.screen_and_counts.xy))) continue;
+        float2 axes=lerp(1.0-f,f,float2(offset));
+        float w=axes.x*axes.y;
+        if (w<=0) continue;
+        uint4 record=((uint4*)pc.previous)[indexOf(cam,uint2(tap))];
+        if (compatible(plane,record.zw,tap)<=0.6) continue;
+        moments+=asfloat(record.xy)*w;
+        frames+=float(record.z>>27)*w;
+        weight+=w;
+    }
+    if (weight<0.25) return false;
+    moments/=weight;
+    age=max(1u,uint(round(frames)));
+    return true;
 }
 // 10x10 LDS tile of (viewDepth, shadowR) for `cs_shadow` 5-tap plus neighborhood (cuts vis64 + shadow loads 3.2x!).
 groupshared float2 sShadowTile[100];
@@ -76,12 +97,12 @@ void cs_shadow(uint3 id:SV_DispatchThreadID, uint3 gid:SV_GroupID, uint3 gtid:SV
     if(centerTap.x>0.0 && receiverShadow(px,centerTap.x,s)) {
         // Local emitters cannot invalidate primary shadow visibility.
         s.lighting=mixBits(cam.skyRevision^cam.surfaceEpoch)>>18;
-        bool prevValid=validPixels(cam,pc.previous,1);
         float v=centerTap.y;
         float m2=v*v;
         uint age=1;
-        uint4 old;
-        if(previousSample(cam,px,s,prevValid,old)) {
+        float2 old;
+        uint oldAge;
+        if(previousShadow(cam,px,s,old,oldAge)) {
             float lo=v,hi=v;
             float depthTol=max(0.08,0.06*s.depth);
             const int nbOff[4]={-1, 1, 10, -10};
@@ -90,8 +111,8 @@ void cs_shadow(uint3 id:SV_DispatchThreadID, uint3 gid:SV_GroupID, uint3 gtid:SV
                 if(nb.x<=0.0 || abs(nb.x-s.depth)>depthTol)continue;
                 lo=min(lo,nb.y); hi=max(hi,nb.y);
             }
-            float rawMean=asfloat(old.x);
-            float variance=max(0.0,asfloat(old.y)-rawMean*rawMean);
+            float rawMean=old.x;
+            float variance=max(0.0,old.y-rawMean*rawMean);
             // Follow newly exposed umbrae immediately. Accumulate stochastic
             // visibility only within the current penumbra support.
             float radius=0.025+0.11*sqrt(variance);
@@ -99,7 +120,7 @@ void cs_shadow(uint3 id:SV_DispatchThreadID, uint3 gid:SV_GroupID, uint3 gtid:SV
             float2 mvPx=s.motion.xy*float2(cam.screen_and_counts.xy);
             bool moving=dot(mvPx,mvPx)>4.0;
             bool clipped=abs(mean-rawMean)>0.05;
-            age=min((old.z>>27)+1,(moving || clipped)?4u:10u);
+            age=min(oldAge+1,(moving || clipped)?4u:10u);
             v=saturate(lerp(mean,v,1.0/age));
             // Resynchronize clamped second moment so lit->shadow transitions don't inflate variance 5x!
             float clampedM2=variance+mean*mean;
