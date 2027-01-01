@@ -39,8 +39,21 @@ fn ready_jobs_move_to_the_first_legal_wave_without_crossing_a_fence() -> Result<
 fn named_systems_have_hard_boundaries_and_one_feedback_edge() -> Result<()> {
     let mut graph = WorldSystemGraph::default();
     let mut schedule = Schedule::default();
+    let empty = graph.frame_batches(&schedule)?;
+    assert!(
+        empty
+            .iter()
+            .flatten()
+            .all(|&i| graph.node_builtin(i).is_some())
+    );
+    assert!(Arc::ptr_eq(&empty, &graph.frame_batches(&schedule)?));
     let a = schedule.add_write::<u32>(|_, _, _, _| {});
     let b = schedule.add_read::<u32>(|_, _, _, _| {});
+    let active = graph.frame_batches(&schedule)?;
+    assert_eq!(active.len(), empty.len() + 1);
+    schedule.set_phase(a, Phase::FixedSimulation);
+    assert_eq!(graph.frame_batches(&schedule)?.len(), empty.len() + 2);
+    schedule.set_phase(a, Phase::PreSimulation);
     schedule.set_name(a, "intent");
     schedule.set_name(b, "read intent");
     graph.add(
@@ -50,6 +63,7 @@ fn named_systems_have_hard_boundaries_and_one_feedback_edge() -> Result<()> {
             .reads(&["Queries"]),
         |_, _, _| {},
     );
+    assert_eq!(graph.frame_batches(&schedule)?.len(), active.len() + 1);
     let view = graph.describe(&schedule)?;
     let level = |name: &str| view.nodes.iter().find(|n| n.name == name).unwrap().level;
     assert!(level("SceneQuery") < level("sense"));

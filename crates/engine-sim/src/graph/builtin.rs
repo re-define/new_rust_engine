@@ -338,6 +338,11 @@ impl Default for WorldSystemGraph {
             S::new(wsys::ExtractSnapshot::NAME)
                 .after(&[wsys::RenderExtraction::NAME])
                 .reads(&[
+                    wprod::Residency::NAME,
+                    wprod::LightComponent::NAME,
+                    wprod::MeshComponent::NAME,
+                    wprod::AssemblyComponent::NAME,
+                    wprod::SkinComponent::NAME,
                     wprod::SkinPalette::NAME,
                     wprod::Display::NAME,
                     wprod::SpatialIndex::NAME,
@@ -356,6 +361,7 @@ impl Default for WorldSystemGraph {
             graph,
             costs: Vec::new(),
             batches: OnceLock::new(),
+            dispatch: None,
         };
         // Anchor live `EvaluateAnimation` (`PrePhysics`) and `AnimationPostPhysics` (`PostPhysics`)
         // directly from `UafModule::default_character()`'s compiled TickGroup & event dependencies!

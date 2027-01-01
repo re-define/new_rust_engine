@@ -88,7 +88,7 @@ impl<'a> Frame<'a> {
 
 impl SimRuntime {
     fn run_world(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let batches = self.world_graph.batches()?.clone();
+        let batches = self.world_graph.frame_batches(&self.systems)?;
         let trace = self.workers.trace.clone();
         let tr = trace.frame(frame.ctx.time.frame_id);
         let mut start = Instant::now();

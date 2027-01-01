@@ -81,9 +81,15 @@ impl Node {
     }
 }
 
+struct FrameDispatch {
+    phases: [bool; Phase::ALL.len()],
+    batches: Arc<Vec<Vec<usize>>>,
+}
+
 pub struct WorldSystemGraph {
     graph: SystemGraph<Node>,
     costs: Vec<WaveCost>,
+    dispatch: Option<FrameDispatch>,
     batches: OnceLock<Arc<Vec<Vec<usize>>>>,
 }
 
@@ -98,6 +104,7 @@ impl WorldSystemGraph {
         f: impl FnMut(&World, SystemContext, &mut Commands) + Send + Sync + 'static,
     ) {
         self.batches.take();
+        self.dispatch = None;
         self.costs.clear();
         self.graph.constrain(wsys::PhysicsReceive::NAME, spec.name);
         self.graph.constrain(spec.name, wsys::ExtractSnapshot::NAME);
@@ -165,6 +172,7 @@ impl WorldSystemGraph {
             self.graph.constrain(from, to);
         }
         self.batches.take();
+        self.dispatch = None;
         self.costs.clear();
         Ok(())
     }
@@ -219,6 +227,32 @@ impl WorldSystemGraph {
             }
             Arc::new(runs)
         }))
+    }
+
+    /// Keep the full ordering for UAF and diagnostics. Empty ECS phases have
+    /// no commands to commit, but remain boundaries between adjacent waves.
+    pub(crate) fn frame_batches(&mut self, systems: &Schedule) -> Result<Arc<Vec<Vec<usize>>>> {
+        let phases = systems.active_phases()?;
+        if let Some(plan) = &self.dispatch
+            && plan.phases == phases
+        {
+            return Ok(Arc::clone(&plan.batches));
+        }
+        let batches = Arc::new(
+            self.batches()?
+                .iter()
+                .filter(|run| {
+                    !matches!(self.graph.tasks()[run[0]].task,
+                Task::Components(phase) if !phases[phase as usize])
+                })
+                .cloned()
+                .collect(),
+        );
+        self.dispatch = Some(FrameDispatch {
+            phases,
+            batches: Arc::clone(&batches),
+        });
+        Ok(batches)
     }
 
     pub fn run_shared(
@@ -421,29 +455,21 @@ impl WorldSystemGraph {
         match &mut node.task {
             Task::Engine(_) => unreachable!("host must dispatch BuiltinStep directly"),
             Task::Components(Phase::FixedSimulation) => {
-                if systems.has_phase(Phase::FixedSimulation) {
-                    for step_id in ctx.time.steps.ids() {
-                        let _step = tr.step(step_id).span("World", "FixedSimulation");
-                        systems.run_phase(
-                            Phase::FixedSimulation,
-                            world,
-                            SystemContext {
-                                step_id: Some(step_id),
-                                ..ctx
-                            },
-                            workers,
-                        )?;
-                    }
+                for step_id in ctx.time.steps.ids() {
+                    let _step = tr.step(step_id).span("World", "FixedSimulation");
+                    systems.run_phase(
+                        Phase::FixedSimulation,
+                        world,
+                        SystemContext {
+                            step_id: Some(step_id),
+                            ..ctx
+                        },
+                        workers,
+                    )?;
                 }
                 Ok(())
             }
-            Task::Components(phase) => {
-                if systems.has_phase(*phase) {
-                    systems.run_phase(*phase, world, ctx, workers)
-                } else {
-                    Ok(())
-                }
-            }
+            Task::Components(phase) => systems.run_phase(*phase, world, ctx, workers),
             Task::Scene(job) => {
                 job.record(world, ctx);
                 job.commands.apply(world)
