@@ -1,6 +1,6 @@
 //! Update resolves all active child edges once. Evaluate traverses exactly that
 //! snapshot even if the game changes parameters before a worker picks it up.
-use super::{Branch, GraphInputs, Layer, Mask, Signals, branch::Route};
+use super::{Branch, EvaluationGraph, GraphInputs, Layer, Mask, Op, Signals, branch::Route};
 use std::ops::Range;
 
 /// The common small graph uses only the inline word. Large graphs allocate
@@ -73,14 +73,35 @@ pub(super) struct Edge {
     pub rotation_space: crate::BlendRotationSpace,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Path {
+    #[default]
+    Live,
+    Shared,
+    Reweighted,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Walk {
+    // Latched by Update: parameter writes before Evaluate affect the next walk.
+    pub path: Path,
     pub weights: Vec<f32>,
-    spans: Vec<Range<usize>>,
-    edges: Vec<Edge>,
+    pub spans: Vec<Range<usize>>,
+    pub edges: Vec<Edge>,
 }
 impl Walk {
+    pub fn snapshot<'a>(&'a self, graph: &'a EvaluationGraph) -> &'a Self {
+        if self.path == Path::Shared
+            && let Some(template) = &graph.template
+        {
+            &template.walk
+        } else {
+            self
+        }
+    }
+
     pub fn reset(&mut self, count: usize, root: usize) {
+        self.path = Path::Live;
         self.weights.clear();
         self.weights.resize(count, 0.);
         self.weights[root] = 1.;
@@ -95,6 +116,9 @@ impl Walk {
     }
     pub fn finish(&mut self, id: usize, independent: bool) {
         self.spans[id].end = self.edges.len();
+        self.propagate(id, independent);
+    }
+    pub fn propagate(&mut self, id: usize, independent: bool) {
         let mut remaining = self.weights[id];
         for edge in self.edges[self.spans[id].clone()].iter().rev() {
             let previous = &mut self.weights[edge.child];
@@ -127,13 +151,31 @@ impl Walk {
             });
         }
     }
-    pub fn layers(
-        &mut self,
-        base: usize,
-        layers: &[Layer],
-        signals: &Signals,
-        inputs: &GraphInputs,
-    ) {
+    /// Both the compiler and the live walk use these edge semantics.
+    pub fn resolve(&mut self, op: Op, layers: &[Layer], signals: &Signals, inputs: &GraphInputs) {
+        match op {
+            Op::MotionMatch | Op::Previous | Op::Reference | Op::Sequence(_) => {}
+            Op::Mover(_) if signals.motion.is_some() => {}
+            Op::Traversal(_) if signals.traversal.is_some() => {}
+            Op::InteractionAlign(i, _)
+            | Op::OffsetRootBone(i, _)
+            | Op::Steering(i, _)
+            | Op::StrafeWarping(i, _)
+            | Op::InjectionSite(i, _)
+            | Op::Modify(i, _)
+            | Op::Mover(i)
+            | Op::Traversal(i)
+            | Op::Decorate(i) => self.push(i),
+            Op::Blend {
+                base, start, end, ..
+            } => self.layers(base, &layers[start..end], signals, inputs),
+            Op::Operation(_) | Op::PoseHistory(..) | Op::Branch(_) => {
+                unreachable!("requires a live update")
+            }
+        }
+    }
+
+    fn layers(&mut self, base: usize, layers: &[Layer], signals: &Signals, inputs: &GraphInputs) {
         // A fully covering layer discards all earlier edges, even for clocks
         // and notifications. Partial bone masks retain the previous pose.
         let start = self.edges.len();
@@ -141,7 +183,7 @@ impl Walk {
         for l in layers {
             let alpha = signals.weight(l.weight, inputs);
             if alpha > 0. {
-                if !l.additive && l.mask == Mask::FullBody && alpha >= 1. {
+                if l.covers_base(alpha) {
                     self.edges.truncate(start);
                 }
                 self.edges.push(Edge {

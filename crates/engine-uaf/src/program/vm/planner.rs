@@ -276,7 +276,13 @@ impl Planner {
                     need = Need::default();
                 }
                 Access::Cache(slot) => {
-                    let readers = self.readers.get(slot).copied().unwrap_or_default();
+                    // Reaching the producer closes this slot's live interval.
+                    // Earlier stores can share the slot but not its consumers.
+                    let readers = self
+                        .readers
+                        .get_mut(slot)
+                        .map(std::mem::take)
+                        .unwrap_or_default();
                     need = self.union(out, readers);
                     run = !readers.empty();
                     rotations = readers.rotations;

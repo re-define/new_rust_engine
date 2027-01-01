@@ -125,13 +125,12 @@ impl<'a> GraphBuilder<'a> {
         let mut inputs = vec![self.link_child(index, node_id, &fallback)?];
         let handles = self.handles;
         let edges = &mut self.edges[index];
-        let parents = &mut self.parents;
         let driver = Driver::Chooser(slot::Chooser::compile(
             rows,
             config,
             self.env.clips,
             &mut self.layout,
-            |name| link_edge(handles, edges, parents, node_id, name),
+            |name| link_edge(handles, edges, node_id, name),
             &mut inputs,
         )?);
         self.branches.push(Branch { inputs, driver });
@@ -181,7 +180,6 @@ impl<'a> GraphBuilder<'a> {
     ) -> Result<Op> {
         let handles = self.handles;
         let edges = &mut self.edges[index];
-        let parents = &mut self.parents;
         self.branches.push(
             machine::Machine::compile(
                 node_id,
@@ -190,7 +188,7 @@ impl<'a> GraphBuilder<'a> {
                 transitions,
                 &mut self.layout,
                 self.env.registry,
-                |name| link_edge(handles, edges, parents, node_id, name),
+                |name| link_edge(handles, edges, node_id, name),
             )
             .with_context(|| format!("state machine {node_id}"))?,
         );

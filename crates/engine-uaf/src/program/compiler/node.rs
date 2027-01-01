@@ -11,7 +11,6 @@ use std::{collections::HashMap, sync::Arc};
 pub(super) fn link_edge(
     handles: &HashMap<String, usize>,
     edges: &mut Vec<usize>,
-    parents: &mut [usize],
     parent_id: &str,
     name: &str,
 ) -> Result<usize> {
@@ -19,7 +18,6 @@ pub(super) fn link_edge(
         .get(name)
         .with_context(|| format!("{parent_id} references missing input {name}"))?;
     edges.push(id);
-    parents[id] += 1;
     Ok(id)
 }
 
@@ -30,7 +28,6 @@ pub(super) struct GraphBuilder<'a> {
     mask_ids: &'a HashMap<String, Option<Mask>>,
     pub nodes: Vec<Node>,
     pub edges: Vec<Vec<usize>>,
-    pub parents: Vec<usize>,
     pub layers: Vec<Layer>,
     pub stacks: Vec<dynamic::Stack>,
     pub sequences: Vec<timeline::Sequence>,
@@ -42,7 +39,6 @@ pub(super) struct GraphBuilder<'a> {
     pub matching: Vec<usize>,
     pub feet: Option<usize>,
     pub slots: usize,
-    pub has_inertialization: bool,
     pub footsteps: Option<(usize, [Arc<str>; 2])>,
     pub history_nodes: Vec<PoseHistoryNode>,
     pub align_nodes: Vec<InteractionAlignNode>,
@@ -68,7 +64,6 @@ impl<'a> GraphBuilder<'a> {
             mask_ids,
             nodes: Vec::with_capacity(n),
             edges: vec![Vec::new(); n],
-            parents: vec![0; n],
             layers: Vec::new(),
             stacks: Vec::new(),
             sequences: Vec::new(),
@@ -80,7 +75,6 @@ impl<'a> GraphBuilder<'a> {
             matching: Vec::new(),
             feet: None,
             slots: 0,
-            has_inertialization: false,
             footsteps: None,
             history_nodes: Vec::new(),
             align_nodes: Vec::new(),
@@ -108,13 +102,7 @@ impl<'a> GraphBuilder<'a> {
         parent_id: &str,
         name: &str,
     ) -> Result<usize> {
-        link_edge(
-            self.handles,
-            &mut self.edges[parent_idx],
-            &mut self.parents,
-            parent_id,
-            name,
-        )
+        link_edge(self.handles, &mut self.edges[parent_idx], parent_id, name)
     }
 
     pub(super) fn compile_layer(
@@ -201,13 +189,10 @@ impl<'a> GraphBuilder<'a> {
             }
             Previous => Op::Previous,
             Reference => Op::Reference,
-            Inertialize { input } => {
-                self.has_inertialization = true;
-                Op::Modify(
-                    self.link_child(index, &node_id, &input)?,
-                    Modifier::Inertialize,
-                )
-            }
+            Inertialize { input } => Op::Modify(
+                self.link_child(index, &node_id, &input)?,
+                Modifier::Inertialize,
+            ),
             FootIk { input } => {
                 ensure!(self.feet.is_none(), "use one shared foot_ik node per actor");
                 self.feet = Some(index);

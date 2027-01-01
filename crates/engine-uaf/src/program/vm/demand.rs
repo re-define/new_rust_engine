@@ -163,6 +163,7 @@ impl EvaluationVm {
         if recipe.tasks.is_empty() {
             return;
         }
+        self.begin_poses(bank.graph.evaluation(), bank.bone_names.len());
         // Only exchange the rotation buffer. Curves, hip and pose history
         // stay exactly as published, even across clock-only frames.
         let mut pose = CompactPose::identity(0);

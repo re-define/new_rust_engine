@@ -99,10 +99,13 @@ impl EvaluationGraph {
 
         let order = topological_order_and_caches(
             root,
-            &builder.edges,
-            &builder.parents,
+            &mut builder.edges,
+            &mut builder.layers,
             &mut builder.nodes,
         )?;
+        let has_inertialization = order
+            .iter()
+            .any(|&id| matches!(builder.nodes[id].op, Op::Modify(_, Modifier::Inertialize)));
         let groups = timeline::compile(&mut builder.sequences)?;
         let history_minimum = compute_history_minimum(
             description.history,
@@ -110,8 +113,9 @@ impl EvaluationGraph {
             &builder.bindings,
             &builder.operations,
         );
-        Ok(Self {
+        let mut graph = Self {
             id: graph_id,
+            template: None,
             schema: builder.schema,
             operations: builder.operations,
             nodes: builder.nodes,
@@ -130,7 +134,7 @@ impl EvaluationGraph {
             matching: builder.matching,
             slots: builder.slots,
             feet: builder.feet,
-            has_inertialization: builder.has_inertialization,
+            has_inertialization,
             footsteps: builder.footsteps,
             history_nodes: builder.history_nodes,
             align_nodes: builder.align_nodes,
@@ -140,7 +144,9 @@ impl EvaluationGraph {
             injection_sites: builder.injection_sites,
             history: description.history.unwrap_or_default(),
             history_minimum,
-        })
+        };
+        graph.template = vm::Template::compile(&graph);
+        Ok(graph)
     }
 }
 
@@ -223,8 +229,8 @@ fn compile_masks(
 
 fn topological_order_and_caches(
     root: usize,
-    edges: &[Vec<usize>],
-    parents: &[usize],
+    edges: &mut [Vec<usize>],
+    layers: &mut Vec<Layer>,
     nodes: &mut [Node],
 ) -> Result<Vec<usize>> {
     let n = nodes.len();
@@ -248,15 +254,73 @@ fn topological_order_and_caches(
         }
     }
     order.reverse();
-    let mut next_cache = 0;
-    for (i, node) in nodes.iter_mut().enumerate() {
+    for (i, node) in nodes.iter().enumerate() {
         ensure!(state[i] == 2, "unreachable pose node {}", node.name);
-        if parents[i] > 1 {
-            node.cache = Some(next_cache);
+    }
+    // Validate the authored graph first: even a muted input must resolve
+    // and cannot hide a cycle. Preserve node IDs for diagnostics and ports.
+    fold_layers(nodes, edges, layers);
+    let mut parents = vec![0usize; n];
+    let mut next_cache = 0;
+    order.retain(|&id| {
+        if id != root && parents[id] == 0 {
+            return false;
+        }
+        if parents[id] > 1 {
+            nodes[id].cache = Some(next_cache);
             next_cache += 1;
         }
-    }
+        for &child in &edges[id] {
+            parents[child] += 1;
+        }
+        true
+    });
     Ok(order)
+}
+
+/// Exactly the same occlusion rule as the live layer walk. Masks, additive
+/// layers and the dynamic part of a stack cannot replace their base.
+fn fold_layers(nodes: &mut [Node], edges: &mut [Vec<usize>], layers: &mut Vec<Layer>) {
+    let mut source = std::mem::take(layers).into_iter();
+    for (node, children) in nodes.iter_mut().zip(edges) {
+        let Op::Blend {
+            mut base,
+            start,
+            end,
+            dynamic,
+        } = node.op
+        else {
+            continue;
+        };
+        let first = layers.len();
+        for layer in source.by_ref().take(end - start) {
+            if let Weight::Fixed(alpha) = layer.weight {
+                if alpha == 0. {
+                    continue;
+                }
+                if layer.covers_base(alpha) {
+                    layers.truncate(first);
+                    base = layer.input;
+                    continue;
+                }
+            }
+            layers.push(layer);
+        }
+        children.clear();
+        children.push(base);
+        children.extend(layers[first..].iter().map(|layer| layer.input));
+        node.op = if first == layers.len() && dynamic.is_none() {
+            Op::Decorate(base)
+        } else {
+            Op::Blend {
+                base,
+                start: first,
+                end: layers.len(),
+                dynamic,
+            }
+        };
+    }
+    debug_assert!(source.next().is_none());
 }
 
 fn compute_history_minimum(

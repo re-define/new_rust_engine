@@ -289,7 +289,7 @@ impl EvaluationGraph {
     ) -> impl Iterator<Item = (&'a str, f32)> {
         self.nodes
             .iter()
-            .zip(&actor.program.walk.weights)
+            .zip(&actor.program.walk.snapshot(self).weights)
             .filter_map(move |(node, &w)| {
                 (actor.program.graph_id == self.id && w > 0.).then_some((node.name.as_ref(), w))
             })

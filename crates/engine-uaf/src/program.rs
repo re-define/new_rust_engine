@@ -83,6 +83,12 @@ struct Layer {
     mask: Mask,
     rotation_space: crate::BlendRotationSpace,
 }
+impl Layer {
+    fn covers_base(&self, alpha: f32) -> bool {
+        !self.additive && self.mask == Mask::FullBody && alpha >= 1.
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Modifier {
     Inertialize,
@@ -141,6 +147,7 @@ struct Node {
 /// Shared by every actor using this bank. The topological order is parent first.
 pub struct EvaluationGraph {
     id: u64,
+    template: Option<vm::Template>,
     nodes: Vec<Node>,
     root: usize,
     order: Vec<usize>,

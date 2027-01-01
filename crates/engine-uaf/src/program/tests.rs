@@ -1,3 +1,4 @@
+mod compiled;
 mod demand;
 mod dynamic;
 mod interfaces;

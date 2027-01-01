@@ -159,6 +159,14 @@
 
 独立选择表和 JSON `chooser` 都通过 `in_angle_sector` 将运动角归一化到 `(-180°, 180°]` 再判断扇区。边界包含在扇区内，`[135°, -135°]` 可覆盖正后方。`ChooserTable::evaluate_first` 在最高优先级的匹配行中选取最早声明的一行，可跳过后续不可能胜出的行。`evaluate_ranked` 则按优先级、权重依次降序排列，两者都相同时保留声明顺序。
 
+#### 执行计划与缓存寿命
+
+[编译器](../../crates/engine-uaf/src/program/compiler.rs)先验证整张图的引用、可达性和环路，再折叠零权重层和被全权重非加法全身层遮蔽的输入。保留节点 ID 用于诊断，按有效边统计共享节点。被淘汰的分支不推进片段时钟，也不产生通知。
+
+[执行模板](../../crates/engine-uaf/src/program/vm/template.rs)归图代次所有。默认路径共享权重、相关节点和指令。只改变混合比例且各层启用与覆盖关系不变时，角色只更新自己的权重及贡献，不重建指令。层启停、全身覆盖切换、攀越或 Mover 覆盖会按需恢复实时遍历。可达的状态分支、装饰器、历史节点和自定义算子保留实时更新。两条路径共用[指令生成与绑定](../../crates/engine-uaf/src/program/vm/lower.rs)，采样游标和修正量按帧绑定。
+
+[工作线程姿态池](../../crates/engine-uaf/src/program/vm/pool.rs)从两端提供连续操作数栈和缓存。模板从最后一次读取反向分配物理槽，生存期不重叠的结果可以复用，反向需求在对应写入处结清。换图释放旧通道布局。每 256 次求值检查一次近期峰值，回收超出余量的槽、旋转缓冲和闲置子虚拟机。稀疏姿态按两个端点各自冻结的任务补算。
+
 #### 固定步动作与展示采样
 
 `MotionBank` 实现 `engine_core::motion::MotionProgram`，`AnimationGraph` 实现同一模块的 `TraversalMotion`。Mover 持有播放游标，按固定步请求根运动提案，并将采纳后的游标交给展示层。编译动作时，`Actions::compile` 把片段名解析为帧区间，播放器只保留区间、播放速率、混合策略和朝向控制。`MotionProgram::step` 与 `EvaluationGraph::motion_pose` 共用 `player_at` 校验图标识、动作索引和帧游标，最后一帧仍可采样。固定步只计算根位移和可选的偏航变化，无需提前求出整套骨骼姿态。
@@ -223,7 +231,7 @@
 
 #### 三次 Hermite 惯性化、指数 Dead Blending 与运动扭曲
 
-[残差](../../crates/engine-uaf/src/traits/inertialization.rs)由角色私有管理。含惯性化节点的图在首次切换采样时捕获完整端点，后续复用容量。检查点共享旧残差，新的切换按写时复制隔离。换图清除，计时仍由 `hermite_elapsed_s` 与 `hermite_duration_s` 表示。外部代码无需分配或写入四个旧的 `hermite_rot_*`、`hermite_hip_*` 数组和向量。
+[残差](../../crates/engine-uaf/src/traits/inertialization.rs)由角色私有管理。含惯性化节点的图在首次切换采样时捕获完整端点，后续复用容量。检查点共享旧残差，新的切换按写时复制隔离。换图清除，计时仍由 `hermite_elapsed_s` 与 `hermite_duration_s` 表示。原来的 `hermite_rot_x0`、`hermite_rot_v0`、`hermite_hip_x0` 和 `hermite_hip_v0` 不再是公开字段。
 - **三次 Hermite 残差核**（$u = \operatorname{clamp}(t/d, 0, 1)$）：
   $$w_0(u) = 2u^3 - 3u^2 + 1, \qquad w_1(u) = (u^3 - 2u^2 + u)\,d, \qquad \boldsymbol{\delta}(t) = \mathbf{x}_0 w_0(u) + \mathbf{v}_0 w_1(u)$$
 - **指数衰减 Dead Blending**　双帧捕获复合源速度 $\mathbf{v}_{\text{src}}$ 后立即剪枝旧分支，按时间常数 $\tau \in [0.015, 0.20]\text{ s}$ 外推冻结源：
@@ -248,11 +256,12 @@
 新增动作先选复用子图或动作槽，声明输入、输出骨骼、标记与根运动策略，再接入选择条件和过渡。改步频或远距离降频时同时核对轨迹时间、姿态间隔及接地偏移。
 
 [动作库与搜索](../../crates/engine-uaf/src/motion_bank.rs)、[图编译与 VM](../../crates/engine-uaf/src/program.rs)、[特质](../../crates/engine-uaf/src/traits.rs)和[扭曲](../../crates/engine-uaf/src/warping.rs)分别负责候选选择、执行顺序、混合与对齐。上面的 JSON 示例按小节标题由单测装载，修改示例或标题时同步验证正例和非法变体。
+
 ## 验证与排障
 
 在 Studio 用 [`anim.inspect`](engine-runtime.md) 对比角色的更新、求值和模块发布进度。
 
-在仓库根目录运行 `cargo test --locked -p engine-uaf`。
+在仓库根目录运行 `cargo test --locked -p engine-uaf`。改编译或调度时重点核对[实时路径对照与缓存复用](../../crates/engine-uaf/src/program/tests/compiled.rs)、[姿态池回收](../../crates/engine-uaf/src/program/vm/pool/tests.rs)、[混合骨架批次](../../crates/engine-uaf/src/traits/presentation/batch/tests.rs)和[逐位插值](../../crates/engine-uaf/src/rotations/tests.rs)。
 
 修改历史采样时，用[环形历史测试](../../crates/engine-uaf/src/history/tests.rs)检查跨帧物理修订、脚速和插值，再用[固定步动画图](../../crates/engine-uaf/src/program/tests/simulation.rs)观察曲线随采样更新和槽位复用。
 

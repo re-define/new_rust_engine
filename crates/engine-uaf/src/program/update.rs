@@ -27,6 +27,24 @@ impl EvaluationGraph {
         }
         inst.last_update.newly_relevant.clear(count);
         inst.last_update.deactivated.clear(count);
+        let was_live = inst.program.walk.path == walk::Path::Live;
+        if let Some(template) = &self.template
+            && template.prepare(self, &signals, &inst.program.inputs, &mut inst.program.walk)
+        {
+            if was_live {
+                let stats = &mut inst.last_update;
+                for &id in &self.order {
+                    let old = stats.active.contains(id);
+                    let active = template.active.contains(id);
+                    if old != active {
+                        stats.newly_relevant.set(id, active);
+                        stats.deactivated.set(id, old);
+                    }
+                }
+                stats.active.clone_from(&template.active);
+            }
+            return;
+        }
         inst.program.walk.reset(count, self.root);
         if !self.operations.is_empty() {
             inst.program.clocks.controls.clear();
@@ -75,7 +93,6 @@ impl EvaluationGraph {
                     .update(indices.clone(), &info, registry::Stage::Pre);
             }
             match self.nodes[id].op {
-                Op::MotionMatch | Op::Previous | Op::Reference | Op::Sequence(_) => {}
                 Op::Operation(i) => {
                     let op = &self.operations[i];
                     op.sync(self, &info, &mut inst.program.clocks);
@@ -100,24 +117,10 @@ impl EvaluationGraph {
                     }
                     inst.program.walk.push(i);
                 }
-                Op::InteractionAlign(i, _)
-                | Op::OffsetRootBone(i, _)
-                | Op::Steering(i, _)
-                | Op::StrafeWarping(i, _)
-                | Op::InjectionSite(i, _) => inst.program.walk.push(i),
-                Op::Mover(_) if signals.motion.is_some() => {}
-                Op::Traversal(_) if signals.traversal.is_some() => {}
-                Op::Modify(i, _) | Op::Mover(i) | Op::Traversal(i) | Op::Decorate(i) => {
-                    inst.program.walk.push(i)
-                }
-                Op::Blend {
-                    base, start, end, ..
-                } => inst.program.walk.layers(
-                    base,
-                    &self.layers[start..end],
-                    &signals,
-                    &inst.program.inputs,
-                ),
+                op => inst
+                    .program
+                    .walk
+                    .resolve(op, &self.layers, &signals, &inst.program.inputs),
             }
             inst.program
                 .walk
@@ -175,7 +178,7 @@ impl EvaluationGraph {
     }
 
     fn post_update(&self, ctx: &UafEvalContext, inst: &mut UafInstance) {
-        let weights = &inst.program.walk.weights;
+        let weights = &inst.program.walk.snapshot(self).weights;
         if self.bindings.is_empty() && self.operations.is_empty() {
             return;
         }
@@ -359,7 +362,7 @@ impl EvaluationGraph {
         inst.program.signals = signals;
         inst.program.clocks.update(
             self,
-            &inst.program.walk.weights,
+            &inst.program.walk.snapshot(self).weights,
             ctx.dt.max(0.) as f64 * ctx.bank.fps as f64,
         );
         let mut endpoint = false;
@@ -466,6 +469,7 @@ impl EvaluationGraph {
         inst.program.routes = self.branches.iter().map(Branch::instantiate).collect();
         let replacing = inst.program.graph_id != 0;
         inst.program.graph_id = self.id;
+        inst.program.walk = walk::Walk::default();
         inst.program.pose_published = false;
         inst.program.deferred = None;
         inst.bind_inertialization(self.has_inertialization);
