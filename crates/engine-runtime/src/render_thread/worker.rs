@@ -183,12 +183,17 @@ impl RenderWorker {
                     let res = self
                         .apply_pending_changes(&config)
                         .and_then(|()| self.execute_frame(&snapshot, &config, readback_rgba));
+                    let has_feedback = res.is_ok();
                     // All CPU reads have ended. The RHI packet owns its upload data.
                     if reply
                         .send(res.map(|out| (out, snapshot.into_buffers())))
                         .is_err()
                     {
                         break;
+                    }
+                    // A synchronous wait or readback can still fail after packet acceptance.
+                    if has_feedback {
+                        self.gpu_scene.world.static_feedback_delivered();
                     }
                 }
             }

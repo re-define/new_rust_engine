@@ -5,33 +5,41 @@ use crate::gpu_scene::*;
 
 impl HlodResidency {
     fn begin(&mut self, frame: &engine_assets::StaticFrame, reset: bool) {
-        if reset || !self.directory.matches(&frame.directory) {
-            self.directory = frame.directory_stamp();
-            self.previous.clear();
-            self.current.clear();
-        } else {
-            self.current.fill(0);
+        // Replace any undelivered attempt, including a failed directory switch.
+        self.reset = reset || !self.directory.matches(&frame.directory);
+        self.pending_directory = Some(frame.directory_stamp());
+        self.current.clear();
+        if !self.reset {
+            // Include trailing words so pages removed from the cut produce exits.
+            self.current.resize(self.previous.len(), 0);
         }
     }
 
-    /// Return last frame's residency even if both the cut and prewarm refer to the same page.
+    fn previous_word(&self, i: usize) -> u64 {
+        if self.reset {
+            0
+        } else {
+            self.previous.get(i).copied().unwrap_or(0)
+        }
+    }
+
+    /// Both the cut and prewarm look up the same delivered residency.
     fn mark(&mut self, id: u32) -> bool {
         let i = (id / 64) as usize;
         let mask = 1u64 << (id % 64);
         if i >= self.current.len() {
-            self.previous.resize(i + 1, 0);
             self.current.resize(i + 1, 0);
         }
         self.current[i] |= mask;
-        self.previous[i] & mask != 0
+        self.previous_word(i) & mask != 0
     }
 
-    fn finish(&mut self, entered: &mut Vec<u32>, exited: &mut Vec<u32>) {
+    fn finish(&self, entered: &mut Vec<u32>, exited: &mut Vec<u32>) {
         entered.clear();
         exited.clear();
         // Visit only changes, in ascending ID order for both delta streams.
-        for (i, (&old, &new)) in self.previous.iter().zip(&self.current).enumerate() {
-            let mut changed = old ^ new;
+        for (i, &new) in self.current.iter().enumerate() {
+            let mut changed = self.previous_word(i) ^ new;
             while changed != 0 {
                 let bit = changed.trailing_zeros();
                 let id = i as u32 * 64 + bit;
@@ -43,7 +51,21 @@ impl HlodResidency {
                 changed &= changed - 1;
             }
         }
-        std::mem::swap(&mut self.previous, &mut self.current);
+    }
+
+    fn delivered(&mut self) {
+        if let Some(directory) = self.pending_directory.take() {
+            self.directory = directory;
+            std::mem::swap(&mut self.previous, &mut self.current);
+        }
+    }
+}
+
+impl GpuWorldScene {
+    /// Advance the world-wide HLOD baseline once the frame reply reaches the game thread's
+    /// channel. Recording an additional viewport or submitting its packet does not advance it.
+    pub fn static_feedback_delivered(&mut self) {
+        self.hlod_residency.delivered();
     }
 }
 
@@ -300,6 +322,46 @@ impl GpuSceneCache {
 }
 
 #[test]
+fn hlod_residency_retries_from_the_last_delivered_cut() {
+    let directory = engine_assets::StaticFrame::default();
+    let mut pages = HlodResidency::default();
+    let (mut entered, mut exited) = (Vec::new(), Vec::new());
+    pages.begin(&directory, false);
+    pages.mark(1);
+    pages.finish(&mut entered, &mut exited);
+    assert_eq!(entered, [1]);
+    pages.delivered();
+
+    // Recording or submission fails after binding. No reply reaches the game thread.
+    pages.begin(&directory, false);
+    pages.mark(65);
+    pages.finish(&mut entered, &mut exited);
+
+    // A retry still owes both deltas relative to the delivered page 1.
+    pages.begin(&directory, false);
+    assert!(!pages.mark(65));
+    pages.finish(&mut entered, &mut exited);
+    assert_eq!(entered, [65]);
+    assert_eq!(exited, [1]);
+    pages.delivered();
+
+    // A failed switch must not erase the old directory's baseline or leak exits into the new one.
+    let replacement = engine_assets::StaticFrame {
+        directory: Vec::new().into(),
+        ..Default::default()
+    };
+    pages.begin(&replacement, false);
+    assert!(!pages.mark(65));
+    pages.finish(&mut entered, &mut exited);
+    assert_eq!(entered, [65]);
+    assert!(exited.is_empty());
+    pages.begin(&directory, false);
+    assert!(pages.mark(65));
+    pages.finish(&mut entered, &mut exited);
+    assert!(entered.is_empty() && exited.is_empty());
+}
+
+#[test]
 fn hlod_residency_matches_ordered_sets_across_word_boundaries_and_reloads() {
     use std::collections::BTreeSet;
     let mut pages = HlodResidency::default();
@@ -318,6 +380,7 @@ fn hlod_residency_matches_ordered_sets_across_word_boundaries_and_reloads() {
         pages.finish(&mut entered, &mut exited);
         assert_eq!(entered, [64]);
         assert!(exited.is_empty());
+        pages.delivered();
     }
     for (reset, ids) in [
         (true, &[128, 63, 0, 64, 63][..]),
@@ -338,6 +401,7 @@ fn hlod_residency_matches_ordered_sets_across_word_boundaries_and_reloads() {
         pages.finish(&mut entered, &mut exited);
         assert!(entered.iter().eq(new.difference(&old)));
         assert!(exited.iter().eq(old.difference(&new)));
+        pages.delivered();
         old = new;
     }
 }

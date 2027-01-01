@@ -35,7 +35,7 @@ Studio 从当帧流送统计发布动态休眠与重建计数，入口为 `ecs.s
 2. **组合式 `EngineRuntime` 与活体交换链热切换**
    - 全部纯 CPU 仿真、物理回传、Mover/UAF 握手与快照提取委托给内嵌 `pub sim: engine_sim::SimRuntime`（实现 `Deref<Target = SimRuntime>` 与 `SceneHost` 转发）；
    - 编辑器交互状态（选中实体、区块检视目标、`scene_project` 资产清单、昼夜覆写、视口尺寸、环境控制与帧时间线历史）独立收纳于 `pub studio: StudioState`；
-   - 静态页号只在同一目录内有效。渲染线程按快照目录重置 HLOD 驻留差分，回执携带目录弱引用。游戏线程丢弃旧目录的回执，同目录重建选择索引时继续接收差分。弱引用不持有页和网格。
+   - 静态页号只在同一目录内有效。渲染线程按快照目录重置 HLOD 驻留差分，回执携带目录弱引用。游戏线程丢弃旧目录的回执，同目录重建选择索引时继续接收差分。弱引用不持有页和网格。渲染线程在帧回执成功发送后提交驻留基线。录制、提交、等待或回读失败时，重试仍与上次成功投递的集合做差。
    - `EngineRuntime` 负责 Vulkan 设备/交换链、`RenderThread` 异步派发、HLOD GPU 驻留差集反馈闭环与遥测发布（含 `SelectedEntityAssets`），并通过 `into_prepared_surface` + `RenderThread::into_swapchain` 在排空销毁旧场景显存后原样交回活体 `VulkanDevice` / `VulkanSwapchain` / `Reconstruction` 以支持场景热切换。
 3. **全生命周期插件与 UI 命令总线（`EnginePlugin` / `PluginApp` / `UiCommandRegistry`）**　`EnginePlugin` 提供渲染线程前置钩子 `build_render(&mut RenderSystemGraph)`（经 `EngineConfig::with_plugin` 在瞬态生命周期打包前注册自定义 `RenderSystem` 与 `declare_transient_image`）及游戏线程钩子 `build(&mut PluginApp)`（注册 ECS 系统、`WorldSystemGraph` 节点、`WorldExtractor` 与 `TypeId` 开放 `UiCommand` 处理器）。
 
