@@ -60,8 +60,8 @@ enum Samples {
     /// Sparse subset of concrete skeleton joints requested via `PoseHistoryConfig::collected_bones`
     /// (sorted, deduplicated, and always unioned with `foot_joints` so `foot_features()` works).
     Subset {
-        joints: Vec<usize>,
-        frames: Vec<Mat4>,
+        joints: Box<[usize]>,
+        frames: Box<[Mat4]>,
     },
     Full(Vec<Mat4>),
 }
@@ -69,9 +69,11 @@ enum Samples {
 #[derive(Clone, Debug, Default)]
 pub struct PoseHistory {
     samples: Samples,
+    /// Bank requests in authored order, before sorting and adding feet.
+    /// Distinguishes a remap even if the set of sampled joints stays equal.
+    mapped_bones: Box<[Option<usize>]>,
     requested: HistoryScope,
     config: PoseHistoryConfig,
-    capacity: usize,
     joints: usize,
     len: usize,
     latest: usize,
@@ -92,11 +94,7 @@ impl PoseHistory {
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        if self.capacity == 0 {
-            Self::CAPACITY
-        } else {
-            self.capacity
-        }
+        self.config.pose_count
     }
 
     pub fn config(&self) -> &PoseHistoryConfig {
@@ -117,32 +115,41 @@ impl PoseHistory {
         } else {
             0.0
         };
-        let new_cap = config.pose_count;
-        let cap_changed = self.capacity != new_cap;
+        let cap_changed = self.capacity() != config.pose_count;
+        if !cap_changed && self.config.collected_curves != config.collected_curves {
+            // Keep accepted slots and explicitly supplied, unrelated curves.
+            // Retired VM channels must not leak into the next sample.
+            self.pending_curves.retain(|(name, _)| {
+                !self.config.collected_curves.contains(name)
+                    || config.collected_curves.contains(name)
+            });
+        }
         self.config = config;
         if cap_changed {
-            self.capacity = new_cap;
             self.clear();
             self.resize_buffers();
-        } else if !self.config.collected_curves.is_empty() && self.curves.len() != self.capacity() {
-            self.curves.resize_with(self.capacity(), Vec::new);
         }
     }
 
     fn resize_buffers(&mut self) {
         if matches!(self.samples, Samples::Disabled) {
+            self.times = Vec::new();
+            self.mounts = Vec::new();
+            self.curves = Vec::new();
+            self.pending_curves = Vec::new();
             return;
         }
         let cap = self.capacity();
         self.times.resize(cap, 0.0);
         self.mounts.resize(cap, Quat::IDENTITY);
-        if !self.config.collected_curves.is_empty() {
-            self.curves.resize_with(cap, Vec::new);
-        }
+        // commit_curves binds the ring only when a value actually arrives.
+        self.curves.truncate(cap);
         match &mut self.samples {
             Samples::Disabled => {}
             Samples::Feet(frames) => frames.resize(cap, [Vec3::ZERO; 3]),
-            Samples::Subset { joints, frames } => frames.resize(joints.len() * cap, Mat4::IDENTITY),
+            Samples::Subset { joints, frames } => {
+                *frames = vec![Mat4::IDENTITY; joints.len() * cap].into_boxed_slice();
+            }
             Samples::Full(frames) => frames.resize(self.joints * cap, Mat4::IDENTITY),
         }
     }
@@ -208,7 +215,7 @@ impl PoseHistory {
     /// Concrete skeleton joint indices tracked when sparse `collected_bones` mode is active.
     pub fn collected_subset_joints(&self) -> Option<&[usize]> {
         match &self.samples {
-            Samples::Subset { joints, .. } => Some(joints.as_slice()),
+            Samples::Subset { joints, .. } => Some(joints),
             _ => None,
         }
     }
@@ -414,9 +421,6 @@ impl PoseHistory {
         binding: &SkeletonBankBinding,
         count: usize,
     ) {
-        if self.capacity == 0 {
-            self.capacity = self.config.pose_count.max(Self::CAPACITY);
-        }
         let mut scope = required.max(self.requested);
         let feet = match (binding.hip_joint_idx, binding.ankles_left_right) {
             (Some(hip), [Some(left), Some(right)])
@@ -429,34 +433,39 @@ impl PoseHistory {
         if scope == HistoryScope::Feet && feet.is_none() {
             scope = HistoryScope::Disabled;
         }
-        let desired_subset = self.resolve_subset_joints(scope, feet, binding, count);
-        let layout_matches = match (&self.samples, &desired_subset, scope) {
-            (Samples::Disabled, _, HistoryScope::Disabled) => true,
-            (Samples::Feet(_), _, HistoryScope::Feet) => true,
-            (Samples::Subset { joints, .. }, Some(want), HistoryScope::Full) => joints == want,
-            (Samples::Full(_), None, HistoryScope::Full) => true,
-            _ => false,
+        let selected = if scope == HistoryScope::Full && self.requested != HistoryScope::Full {
+            self.config.collected_bones.as_slice()
+        } else {
+            &[]
         };
+        let mapped = selected.iter().map(|&bone| {
+            if binding.joint_to_bank_bone.is_empty() {
+                return (bone < count).then_some(bone);
+            }
+            let id = u16::try_from(bone).ok()?;
+            binding
+                .joint_to_bank_bone
+                .iter()
+                .take(count)
+                .position(|&i| i == Some(id))
+        });
         if self.joints == count
             && self.stage == stage
             && self.foot_joints == feet
-            && layout_matches
-            && (scope == HistoryScope::Disabled || self.times.len() == self.capacity())
+            && self.scope() == scope
+            && self.mapped_bones.iter().copied().eq(mapped.clone())
         {
             return;
         }
+        self.mapped_bones = mapped.collect();
         self.clear();
         self.stage = stage;
         self.foot_joints = feet;
         self.joints = count;
-        self.samples = match (scope, desired_subset) {
-            (HistoryScope::Disabled, _) => Samples::Disabled,
-            (HistoryScope::Feet, _) => Samples::Feet(Vec::new()),
-            (HistoryScope::Full, Some(joints)) => Samples::Subset {
-                joints,
-                frames: Vec::new(),
-            },
-            (HistoryScope::Full, None) => Samples::Full(Vec::new()),
+        self.samples = match scope {
+            HistoryScope::Disabled => Samples::Disabled,
+            HistoryScope::Feet => Samples::Feet(Vec::new()),
+            HistoryScope::Full => self.model_samples(),
         };
         self.resize_buffers();
     }
@@ -464,39 +473,25 @@ impl PoseHistory {
     /// When `collected_bones` is explicitly configured and no external caller forced full
     /// skeleton snapshots (`self.requested != Full`), collect only the requested concrete
     /// joints (plus `foot_joints` if available so `foot_features()` stays exact).
-    fn resolve_subset_joints(
-        &self,
-        scope: HistoryScope,
-        feet: Option<[usize; 3]>,
-        binding: &SkeletonBankBinding,
-        count: usize,
-    ) -> Option<Vec<usize>> {
-        if scope != HistoryScope::Full
-            || self.requested == HistoryScope::Full
-            || self.config.collected_bones.is_empty()
-        {
-            return None;
+    fn model_samples(&self) -> Samples {
+        if self.mapped_bones.is_empty() {
+            return Samples::Full(Vec::new());
         }
-        let mut subset = Vec::with_capacity(self.config.collected_bones.len() + 3);
-        for &bank_idx in &self.config.collected_bones {
-            if let Some(j) = binding
-                .joint_to_bank_bone
-                .iter()
-                .position(|&opt| opt == Some(bank_idx as u16))
-            {
-                if j < count {
-                    subset.push(j);
-                }
-            } else if binding.joint_to_bank_bone.is_empty() && bank_idx < count {
-                subset.push(bank_idx);
-            }
-        }
-        if let Some(f) = feet {
+        let mut subset = Vec::with_capacity(self.mapped_bones.len() + 3);
+        subset.extend(self.mapped_bones.iter().flatten().copied());
+        if let Some(f) = self.foot_joints {
             subset.extend(f);
         }
         subset.sort_unstable();
         subset.dedup();
-        (!subset.is_empty() && subset.len() < count).then_some(subset)
+        if subset.is_empty() || subset.len() == self.joints {
+            Samples::Full(Vec::new())
+        } else {
+            Samples::Subset {
+                joints: subset.into_boxed_slice(),
+                frames: Box::default(),
+            }
+        }
     }
 
     pub(crate) fn record(&mut self, dt: f32, mount: Quat, model: &[Mat4]) {

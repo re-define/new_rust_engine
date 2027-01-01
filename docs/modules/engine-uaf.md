@@ -13,11 +13,11 @@
 
 ### 姿态历史的采样与发布
 
-[`PoseHistory`](../../crates/engine-uaf/src/history.rs) 在图更新前按读者需求选择停用、脚部或完整历史。初次停用时不分配时间戳和挂载旋转数组。阶段、关节布局或容量变化时清空旧记录。固定步角色在 [Mover 接受位移后](../../crates/engine-uaf/src/program/simulation.rs) 写历史，展示插值不会重复推进。
+[`PoseHistory`](../../crates/engine-uaf/src/history.rs) 在图更新前按读者需求选择停用、脚部或完整历史。停用时归还采样、时间戳、挂载旋转和曲线缓冲。稳定子集复用已解析的关节映射，阶段、关节映射或容量变化时清空旧记录。固定步角色在 [Mover 接受位移后](../../crates/engine-uaf/src/program/simulation.rs) 写历史，展示插值不会重复推进。
 
 远景角色可能省略脚踝求解。[`PoseAssembly`](../../crates/engine-uaf/src/traits/presentation.rs) 在需要脚部历史时，按 [`JointPlan`](../../crates/engine-uaf/src/motion_bank/lod.rs) 找到最近保留祖先，用该祖先的蒙皮变换和脚踝绑定姿态重建位置。这与画面上继承的变换一致，也避免读取工作线程上一个角色的临时姿态。
 
-[`CapturePoseHistory`](../../crates/engine-uaf/src/program/vm/eval.rs) 先暂存浮点通道。正向运动学求值后，`record` 仅在采样到期时将通道与姿态写入同一槽，稳定通道复用原有名称。外部显式调用 `record_curves` 仍可修订最新槽。非固定步角色选择 `Published` 时，[物理融合](../../crates/engine-sim/src/sim_runtime/animation/post.rs) 仅能修订同一时间戳的槽。采样间隔内查询关节和曲线，以最近样本的实际年龄作为插值起点。脚部速度的分母为相邻两个样本的时间差。
+[`CapturePoseHistory`](../../crates/engine-uaf/src/program/vm/eval.rs) 先暂存浮点通道。正向运动学求值后，`record` 仅在采样到期时将通道与姿态写入同一槽，首次提交有效曲线时分配槽，稳定通道复用原有名称。撤销采集时丢弃对应待写值，保留已采样历史和无关手工通道。外部显式调用 `record_curves` 仍可修订最新槽。非固定步角色选择 `Published` 时，[物理融合](../../crates/engine-sim/src/sim_runtime/animation/post.rs) 仅能修订同一时间戳的槽。采样间隔内查询关节和曲线，以最近样本的实际年龄作为插值起点。脚部速度的分母为相邻两个样本的时间差。
 
 ### 图重载和打断
 

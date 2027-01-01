@@ -74,12 +74,63 @@ fn compact_positions_match_full_skeleton_and_follow_request_changes() {
     assert!(compact.is_empty());
     compact.record(0.1, Quat::IDENTITY, &[Mat4::IDENTITY; 5]);
     assert!(compact.frame(0).is_some());
+    compact.record_curves([("speed".into(), 2.)]);
+    assert_eq!(compact.curve_value("speed", 0.), Some(2.));
     compact.request(HistoryScope::Disabled);
     binding.ankles_left_right[1] = None;
     compact.prepare(PoseStage::PostIk, HistoryScope::Feet, &binding, 5);
     compact.record(0.1, Quat::IDENTITY, &[Mat4::IDENTITY; 5]);
     assert!(compact.is_empty());
     assert_eq!(compact.scope(), HistoryScope::Disabled);
+    assert_eq!(compact.times.capacity(), 0);
+    assert_eq!(compact.mounts.capacity(), 0);
+    assert_eq!(compact.curves.capacity(), 0);
+    assert_eq!(compact.pending_curves.capacity(), 0);
+    binding.ankles_left_right[1] = Some(4);
+    compact.prepare(PoseStage::PostIk, HistoryScope::Feet, &binding, 5);
+    compact.record(0.1, Quat::IDENTITY, &[Mat4::IDENTITY; 5]);
+    assert_eq!(compact.len(), 1);
+    assert_eq!(compact.curve_value("speed", 0.), None);
+    assert!(compact.foot_features(false).is_none());
+    compact.record_curves([("speed".into(), 3.)]);
+    assert_eq!(compact.curve_value("speed", 0.), Some(3.));
+}
+
+#[test]
+fn configuring_curves_does_not_allocate_a_ring_until_a_value_is_recorded() {
+    let binding = test_binding();
+    let mut h = PoseHistory::default();
+    h.prepare(PoseStage::PostIk, HistoryScope::Disabled, &binding, 3);
+    h.configure(PoseHistoryConfig {
+        collected_curves: vec!["speed".into()],
+        ..Default::default()
+    });
+    assert_eq!(h.curves.capacity(), 0);
+    h.prepare(PoseStage::PostIk, HistoryScope::Full, &binding, 3);
+    h.record(0.1, Quat::IDENTITY, &[Mat4::IDENTITY; 3]);
+    assert_eq!(h.curves.capacity(), 0);
+    h.stage_curves([("speed", 1.)]);
+    h.record(0.1, Quat::IDENTITY, &[Mat4::IDENTITY; 3]);
+    assert_eq!(h.curve_value("speed", 0.), Some(1.));
+
+    // A graph branch can retire its capture without changing pose capacity.
+    // Preserve accepted samples but never repeat the retired VM staging slot.
+    h.configure(PoseHistoryConfig::default());
+    assert_eq!(h.curve_value("speed", 0.), Some(1.));
+    h.record(0.1, Quat::IDENTITY, &[Mat4::IDENTITY; 3]);
+    assert_eq!(h.curve_value("speed", 0.), None);
+    h.record_curves([("manual".into(), 2.)]);
+    h.configure(PoseHistoryConfig {
+        root_bone_recovery_time_s: 0.2,
+        collected_curves: vec!["turn".into()],
+        ..Default::default()
+    });
+    h.record(0.1, Quat::IDENTITY, &[Mat4::IDENTITY; 3]);
+    assert_eq!(h.curve_value("manual", 0.), Some(2.));
+    h.prepare(PoseStage::PostIk, HistoryScope::Feet, &binding, 3);
+    assert_eq!(h.curve_value("manual", 0.), None);
+    h.record(0.1, Quat::IDENTITY, &[Mat4::IDENTITY; 3]);
+    assert_eq!(h.curve_value("manual", 0.), None);
 }
 
 #[test]
@@ -217,6 +268,30 @@ fn configurable_capacity_sampling_curves_sparse_bones_and_root_recovery() {
     assert_eq!(h.joint_position(0, 0.0), Some(Vec3::new(0.0, 1.0, 0.0)));
     assert_eq!(h.joint_position(3, 0.0), Some(Vec3::new(6.0, 1.0, 0.0)));
     assert_eq!(h.joint_position(2, 0.0), None);
+
+    // Reuse the warm layout, including its history, on stable frames.
+    let mapping = h.mapped_bones.as_ptr();
+    h.prepare(PoseStage::PostIk, HistoryScope::Full, &binding, 5);
+    assert_eq!(h.mapped_bones.as_ptr(), mapping);
+    assert_eq!(h.len(), 1);
+    // Swapping two selected channels keeps the sorted joint set identical.
+    binding.joint_to_bank_bone.swap(0, 3);
+    h.prepare(PoseStage::PostIk, HistoryScope::Full, &binding, 5);
+    assert_eq!(h.collected_subset_joints(), Some(&[0, 3][..]));
+    assert!(h.is_empty());
+    h.record(0.05, Quat::IDENTITY, &model);
+    binding.joint_to_bank_bone.swap(0, 1);
+    h.prepare(PoseStage::PostIk, HistoryScope::Full, &binding, 5);
+    assert_eq!(h.collected_subset_joints(), Some(&[1, 3][..]));
+    assert!(h.is_empty());
+    h.request(HistoryScope::Full);
+    h.prepare(PoseStage::PostIk, HistoryScope::Full, &binding, 5);
+    h.record(0.05, Quat::IDENTITY, &model);
+    assert_eq!(h.frame(0).unwrap().1, &model);
+    h.request(HistoryScope::Disabled);
+    h.prepare(PoseStage::PostIk, HistoryScope::Full, &binding, 5);
+    assert_eq!(h.collected_subset_joints(), Some(&[1, 3][..]));
+    assert!(h.is_empty());
 
     h.inject_root_offset(Vec3::new(0.4, 0.0, 0.0), Quat::from_rotation_y(0.5));
     let (off_mid, rot_mid) = h.tick_root_recovery(0.1);
