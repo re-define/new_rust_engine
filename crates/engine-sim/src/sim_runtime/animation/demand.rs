@@ -88,10 +88,7 @@ pub(super) struct RigConsumers {
 // Collect each mesh once, independent of the actor count and bone numbering.
 // Treat incomplete or non-normalizable vertex data conservatively.
 fn influences(mesh: &MeshAsset) -> Option<Box<[usize]>> {
-    if mesh.joints.is_empty()
-        || mesh.joints.len() != mesh.positions.len()
-        || mesh.weights.len() != mesh.positions.len()
-    {
+    if !mesh.has_skin_stream() {
         return None;
     }
     let mut used = Vec::new();

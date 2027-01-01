@@ -371,9 +371,7 @@ impl GpuSceneCache {
         mesh: &MeshAsset,
         backface_cullable: bool,
     ) -> Result<MeshDrawInfo> {
-        let has_skin =
-            mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len();
-        let skin_buf = if has_skin {
+        let skin_buf = if mesh.has_skin_stream() {
             let mut skin_verts = Vec::with_capacity(mesh.positions.len());
             for i in 0..mesh.positions.len() {
                 skin_verts.push(pack_skin_vertex(mesh.joints[i], mesh.weights[i]));

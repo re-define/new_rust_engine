@@ -26,7 +26,7 @@ RGBA8 图像沿用解码器交出的缓冲，Alpha 小于 250 的像素会参与
 ### 几何与表面约定
 
 - [网格标记](../../crates/engine-assets/src/types/mesh.rs)决定 DAG、体素回退、水体和 HLOD 分类。`UV_BAKED_VERTEX_ATTRS` 会占用 UV 存储 AO 和表面类别。RVT 顶视图需要基础缓冲时保留 `RETAIN_BASE_BUFFERS`。
-- `RELEASE_CPU_AFTER_UPLOAD` 是允许释放的策略，`CPU_GEOMETRY_RELEASED` 才表示已释放。保留内容键、剔除认证和预览恢复路径，尤其要区分静态和蒙皮网格。
+- 仿真、几何分页、GPU 上传和光追通过 `MeshAsset::has_skin_stream()` 判断非空网格是否逐顶点提供关节和权重。权重值和骨骼索引由消费端校验。蒙皮网格保留 CPU 几何。静态网格的 `RELEASE_CPU_AFTER_UPLOAD` 表示允许释放，`CPU_GEOMETRY_RELEASED` 表示已释放，仍保留内容键、剔除认证和预览恢复路径。
 - [材质](../../crates/engine-assets/src/types/material.rs)纹理槽统一用 `texture_slots()` 枚举。`max_world_offset` 与 `max_local_displacement` 分别用世界米和网格单位，`displacement_center` 指中性高度，`tessellation_dice_rate` 是微三角形目标边长（像素）。改细分时同时校验剔除范围、覆盖率与材质解析。
   - `MaterialKey { base, parameters, textures }` 按稳定 `AssetId` 共享底层资产并写时复制覆写；实例 `tint` 独立传递而不派生新 GPU 材质。
 

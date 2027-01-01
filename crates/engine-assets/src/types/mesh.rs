@@ -82,7 +82,9 @@ impl Asset for MeshAsset {
 }
 
 impl MeshAsset {
-    pub(crate) fn has_skin_stream(&self) -> bool {
+    /// Every vertex has a joint and weight record. This checks the stream
+    /// lengths only. Consumers still validate weight values and palette indices.
+    pub fn has_skin_stream(&self) -> bool {
         !self.joints.is_empty()
             && self.joints.len() == self.positions.len()
             && self.weights.len() == self.positions.len()

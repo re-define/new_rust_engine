@@ -101,10 +101,7 @@ fn build_khr_surface_data_slices(
 pub(super) fn skin_mesh_positions(mesh: &MeshAsset, palette: &[Mat4], out: &mut Vec<[f32; 3]>) {
     out.clear();
     out.reserve(mesh.positions.len());
-    if palette.is_empty()
-        || mesh.joints.len() != mesh.positions.len()
-        || mesh.weights.len() != mesh.positions.len()
-    {
+    if palette.is_empty() || !mesh.has_skin_stream() {
         out.extend_from_slice(&mesh.positions);
         return;
     }
