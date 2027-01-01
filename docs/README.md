@@ -66,4 +66,4 @@
 | 5 | [`game-skyway`](modules/game-skyway.md) | 跨区平台跳跃的玩法库 |
 | 5 | [`player-skyway`](modules/player-skyway.md) | Skyway Relay 可执行入口 |
 | 5 | [`scene-afterlight`](modules/scene-afterlight.md) | 港城主场景、交通与战斗变体 |
-| 5 | [`scene-meadow`](modules/scene-meadow.md) | 草甸季节变化、地形与足迹 |
+| 5 | [`scene-meadow`](modules/scene-meadow.md) | 草甸季节变化、地形与白昼森林 |

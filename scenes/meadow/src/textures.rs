@@ -37,7 +37,7 @@ fn value_noise(x: f32, y: f32) -> f32 {
 }
 
 /// Periodic value noise seamlessly tileable across `[0, period)` in both axes.
-fn periodic_noise(x: f32, y: f32, period: i32) -> f32 {
+pub(super) fn periodic_noise(x: f32, y: f32, period: i32) -> f32 {
     sample_noise(x, y, |ix, iy| {
         hash2(ix.rem_euclid(period), iy.rem_euclid(period))
     })
@@ -61,7 +61,7 @@ fn to_u8(v: f32) -> u8 {
 }
 
 #[inline]
-fn rgb_opaque(col: [f32; 3], scale: f32) -> [u8; 4] {
+pub(super) fn rgb_opaque(col: [f32; 3], scale: f32) -> [u8; 4] {
     [
         to_u8(col[0] * scale),
         to_u8(col[1] * scale),
@@ -70,7 +70,7 @@ fn rgb_opaque(col: [f32; 3], scale: f32) -> [u8; 4] {
     ]
 }
 
-fn build_rgba8_texture(
+pub(super) fn build_rgba8_texture(
     name: &str,
     size: u32,
     srgb: bool,

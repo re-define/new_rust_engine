@@ -39,18 +39,16 @@ fn source_replacement_precedes_render_tile_extraction() -> Result<()> {
         }],
         ..Default::default()
     };
-    let mut batch = CellBatch::default();
+    let mut batch = CellBatch::new(&[ExternalChunk {
+        coord: [1, 0, -1],
+        file: "empty.json".into(),
+        info: None,
+    }]);
+    assert!(!batch.needs(glam::IVec3::new(1, 0, -1)));
+    assert!(batch.needs(glam::IVec3::new(1, 1, -1)));
     batch.add([cell(1, 20.), cell(2, 36.)]);
     batch.add([cell(2, 40.)]);
-    batch.install(
-        &mut w,
-        &assets,
-        &[ExternalChunk {
-            coord: [1, 0, -1],
-            file: "empty.json".into(),
-            info: None,
-        }],
-    )?;
+    batch.install(&mut w, &assets)?;
     let pages = w.resource::<StaticScene>().unwrap().pages();
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0].rows.len(), 1);
@@ -120,11 +118,14 @@ fn manifest_validates_chunk_coords_and_rejects_invalid_specs() -> Result<()> {
 #[test]
 fn build_cpu_and_cook_cells_run_without_vulkan() -> Result<()> {
     let mut r = SceneRegistry::default();
-    let build: Build<usize> = |b, _, npcs| {
+    let build: Build<(usize, bool)> = |b, _, npcs| {
         let mesh = b
             .assets()
             .insert_named("cpu_cube", engine_assets::primitives::unit_cube())
             .id;
+        if !b.needs_source_cell(glam::IVec3::ZERO) {
+            return Ok((npcs, false));
+        }
         b.publish_cells([ChunkBlueprint {
             coord: glam::IVec3::ZERO,
             content_bounds: Some([DVec3::ZERO, DVec3::new(680., 12., 20.)]),
@@ -136,7 +137,7 @@ fn build_cpu_and_cook_cells_run_without_vulkan() -> Result<()> {
             }],
             ..Default::default()
         }]);
-        Ok(npcs)
+        Ok((npcs, true))
     };
     r.register("cpu_demo", build, |eye| eye)?;
     let spec = serde_json::json!({
@@ -170,8 +171,9 @@ fn build_cpu_and_cook_cells_run_without_vulkan() -> Result<()> {
         .unwrap()
         .push(serde_json::json!({"id":"echo","file":"audio/bell.wav"}));
     let pkg = r.parse(&spec.to_string(), &tmp.path().join("scene.json"))?;
-    let (ctx, count) = pkg.build_cpu(Path::new("."), 3, None)?;
+    let (ctx, (count, generated)) = pkg.build_cpu(Path::new("."), 3, None)?;
     assert_eq!(count, 3);
+    assert!(generated);
     assert_eq!(ctx.world.blueprints().len(), 1);
     assert!(ctx.assets.type_revision::<engine_assets::MeshAsset>() >= 1);
 
@@ -186,7 +188,8 @@ fn build_cpu_and_cook_cells_run_without_vulkan() -> Result<()> {
     );
     std::fs::remove_file(tmp.path().join("audio/bell.wav"))?;
     assert_eq!(std::fs::read(dir.join("audio/bell.wav"))?, b"copy verbatim");
-    let (mut loaded, _) = cooked.build_cpu(tmp.path(), 3, None)?;
+    let (mut loaded, (_, generated)) = cooked.build_cpu(tmp.path(), 3, None)?;
+    assert!(!generated);
     let timeline = loaded
         .world
         .resource_mut::<engine_audio::AudioTimeline>()

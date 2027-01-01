@@ -1,11 +1,12 @@
-//! Stylized Diving Bell Meadow (`--scene meadow`):
-//! Faithful Rust + Vulkan + Slang recreation of the UE5 stylized full-pipeline workflow
+//! Daylight mixed woodland (`--scene forest`) and seasonal Diving Bell Meadow (`--scene meadow`).
+//! The meadow recreates the UE5 stylized full-pipeline workflow in Rust, Vulkan and Slang
 //! (`BV1FHCczFEpZ`): painterly soft-cel shading, Saturated Penumbra post-process,
 //! Ramp-shaded towering Ghibli cumulus clouds, unified-normal leaf canopies with 3-stage
 //! seasonal shedding, world-space grass color patches, real-time character grass flattening
 //! & winter snow footprints, and GPU Niagara seasonal weather VFX.
 
 mod assets;
+mod forest;
 mod higen;
 mod landmarks;
 mod materials;
@@ -32,7 +33,8 @@ use std::{path::Path, sync::Arc};
 use terrain::build_meadow_terrain_mesh;
 
 pub fn register(registry: &mut SceneRegistry<SceneClock>) -> Result<()> {
-    registry.register("meadow", build, |eye| eye)
+    registry.register("meadow", build, |eye| eye)?;
+    registry.register("forest", forest::build, |eye| eye)
 }
 
 #[inline]

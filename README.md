@@ -30,6 +30,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Game export failed' }
 cargo run --release --locked -p citadel-studio -- --scene afterlight
 ```
 
+用 `cargo run --release --locked -p citadel-studio -- --scene forest` 打开[白昼森林](docs/modules/scene-meadow.md#白昼森林)。镜头沿林间小径升至树冠上方，再回到林下。全图共 30 万棵树。按 WASD 接管相机，E 上升、Q 下降，按 F 恢复巡游。
+
 启动后应看到 Vulkan 画面和底部控制台。`meadow` 用于观察植被和地形，`afterlight-combat` 展示战斗变体，`showcase` 用于浏览资产引用。也可传入场景目录或清单路径。`--ui-tab assets` 打开资产面板，`--hud` 开启内置叠加。
 
 ### 使用控制台

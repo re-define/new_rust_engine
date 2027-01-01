@@ -66,7 +66,7 @@
 
 - **[灯光提取](../../crates/engine-sim/src/extract/lights.rs)**　`query_activated_spatial` 筛选驻留页。每个灯光通过一次空间查询读取位置、旋转与标签，展示姿态存在时再覆盖位置与旋转。
 - **构建闭包与宿主分工**　构建函数签名为 `fn(&mut SceneBuilder<'_>, &Path, usize) -> Result<S>`（构建器、资产根目录、NPC 数量）。`ScenePackage::build_cpu` 使用 `CpuSceneContext`，不启动物理或渲染线程，也不执行提取器；`SimRuntime` 支持无头仿真与帧提取；`engine_runtime::load_scene` 使用 `EngineRuntime`。
-- **区块发布与烘焙**　`SceneBuilder::needs_source_cells` 指示是否需生成原始区块。`publish_cells` 按 `(z, x, y)` 合并多次提交（同坐标保留末次，显式 `chunks` 文件优先于程序化来源），存在 `render_blocks` 时直接安装静态目录。`ScenePackage::cook_cells` 将 `ChunkBlueprint::write_binary` 返回的目录信息存入 `chunks[].info`（使跨区块几何在冷加载前参与范围查询），并在所有区块写完后再写出 `scene.json`。
+- **区块发布与烘焙**　`SceneBuilder::needs_source_cells` 指示是否需要源区块目录。逐块生成时可用 `needs_source_cell(coord)` 跳过清单中已有文件的坐标，仍须注册对应资产。`publish_cells` 按 `(z, x, y)` 合并多次提交（同坐标保留末次，显式 `chunks` 文件优先于程序化来源），存在 `render_blocks` 时直接安装静态目录。`ScenePackage::cook_cells` 将 `ChunkBlueprint::write_binary` 返回的目录信息存入 `chunks[].info`（使跨区块几何在冷加载前参与范围查询），并在所有区块写完后再写出 `scene.json`。
 - **资产引用与只读导入**　`ScenePackage::link_asset` 仅在解析成功后发布引用（重复路径复用 ID，重名文件独立分配 ID）。`unlink_asset` 拒绝解除仍被实例引用的资产以保护 `placements`。导入与预览不生成场景实例。普通文件经 `persist_noclobber` 发布，外部 glTF 在独立暂存目录解析并复制相对依赖，非法路径、越界符号链接或无效 JSON 会中止导入并清理暂存目录。
 - **FastGeo 热更新与列槽**　`RenderWorld::prepare` 同帧只轮询一次网格和装配体日志。`ExtractionCache` 将可见源和装配体子网格反向关联到页，包含暂缺的资产。卸载或替换先解除旧关联，变更记录溢出时全量重校。部件包围球和骨骼信息使用普通实体的几何计算，风场偏移变化只影响有风动骨骼的列。普通静态簇仍走独立的静态页。
 - **平铺与装配体槽位**　按实际输出行数分配。先按长度找单个可用段，再按起点拼接空洞，最后才延长尾部。输出的代际句柄列同时记录回收顺序。资源热更保持相同行序时复用句柄，离开后重挂分配新代次。归还只合并左右邻居并收缩尾部。`fast_geo_slot_stats` 返回活行、空闲、最大空洞、当前尾部、峰值和当帧合并次数。

@@ -1,0 +1,94 @@
+use super::*;
+use engine_sim::{authoring::AssetHandle, scene::SceneRegistry};
+use glam::DVec3;
+use std::collections::HashMap;
+
+#[test]
+fn forest_population_and_streaming_round_trip() -> Result<()> {
+    let mut registry = SceneRegistry::default();
+    crate::register(&mut registry)?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let scene = registry.open(root.join("../forest"))?;
+    let (mut ctx, clock) = scene.build_cpu(&root.join("../../assets"), 0, None)?;
+    assert_eq!(clock.cycle_seconds, 0.);
+    assert!((clock.sky)(clock.hour as f32).true_sun_dir.y > 0.);
+
+    let world = &mut ctx.world;
+    let mut meshes = std::collections::HashSet::new();
+    let cells = world.blueprints().len();
+    assert_eq!(cells, 400);
+    assert_eq!(cells * TREES, 300_000);
+    for (&coord, source) in world.blueprints() {
+        let page = source.blueprint(coord)?.fast_geo.expect("forest cell");
+        page.validate()?;
+        assert_eq!(page.coord, coord);
+        assert!(page.instances.is_empty());
+        let mut stems = HashMap::new();
+        let mut crowns = HashMap::new();
+        for cluster in &page.clusters {
+            let key = ctx.assets.record::<MeshAsset>(cluster.mesh).unwrap().key;
+            let (species, parts) = if let Some(name) = key.strip_suffix("-wood") {
+                (name, &mut stems)
+            } else if let Some(name) = key.strip_suffix("-crown") {
+                (name, &mut crowns)
+            } else {
+                continue;
+            };
+            assert!(
+                cluster.tags.contains(T::WIND_ANIMATED | T::CAST_SHADOW),
+                "{key}"
+            );
+            if meshes.insert(cluster.mesh) {
+                let mesh = ctx
+                    .assets
+                    .get(AssetHandle::<MeshAsset>::new(cluster.mesh))
+                    .unwrap();
+                assert!(mesh.has_skin_stream(), "{key}");
+                let mut moving = false;
+                for ((p, joints), weights) in
+                    mesh.positions.iter().zip(&mesh.joints).zip(&mesh.weights)
+                {
+                    assert!((weights.iter().sum::<f32>() - 1.).abs() < 1e-5);
+                    let anchored = joints.iter().zip(weights).all(|(&j, &w)| j == 0 || w == 0.);
+                    assert!(p[1] > 0. || anchored, "sliding root on {key}");
+                    moving |= !anchored;
+                }
+                assert!(moving, "unbound branches on {key}");
+            }
+            let species = AssetId::from_path(species);
+            cluster.transforms.for_each_world(|_, root, rot, scale, _| {
+                let p = root.as_vec3();
+                assert_eq!(world.chunk_coord_for_pos(root), coord);
+                assert!(!in_clearing(p.x, p.z));
+                assert!((p.y - terrain::ground(p.x, p.z).y).abs() < 0.0005);
+                let location = [p.x.to_bits(), p.z.to_bits()];
+                let pose = (species, p.y, rot, scale);
+                assert!(
+                    parts.insert(location, pose).is_none(),
+                    "overlapping roots in {coord:?}"
+                );
+            });
+        }
+        assert_eq!(stems.len(), TREES);
+        assert_eq!(stems, crowns);
+    }
+    assert_eq!(meshes.len(), 8);
+
+    let (start, _) = scene.sample_camera(0.);
+    let here = world.chunk_coord_for_pos(start);
+    let stats = world.update_streaming(start)?;
+    assert!(stats.fast_geo_pages > 0 && (stats.fast_geo_pages as usize) < cells);
+    let first = world.fast_geo_page(here, 0).unwrap().clone();
+    let away = DVec3::new(940., 30., -770.);
+    world.update_streaming(away)?;
+    assert!(world.fast_geo_page(here, 0).is_none());
+    assert!(
+        world
+            .fast_geo_page(world.chunk_coord_for_pos(away), 0)
+            .is_some()
+    );
+    world.update_streaming(start)?;
+    let restored = world.fast_geo_page(here, 0).unwrap();
+    assert!(Arc::ptr_eq(&first, restored));
+    Ok(())
+}

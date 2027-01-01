@@ -379,7 +379,7 @@ impl<S> ScenePackage<S> {
                 .manifest
                 .render_blocks
                 .is_none()
-                .then(CellBatch::default),
+                .then(|| CellBatch::new(&self.manifest.chunks)),
         };
         let state = {
             let _scope = trace.map(|t| t.startup().span("Startup", "SceneBuilder"));
@@ -391,7 +391,7 @@ impl<S> ScenePackage<S> {
         if let Some(cells) = cells {
             let _scope = trace.map(|t| t.startup().span("Startup", "BuildRenderCatalog"));
             cells
-                .install(host.world(), &asset_reg, &self.manifest.chunks)
+                .install(host.world(), &asset_reg)
                 .with_context(|| format!("publishing cells for {}", self.label()))?;
         }
         if let Some(file) = &self.manifest.render_blocks {

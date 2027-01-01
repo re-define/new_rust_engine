@@ -1,17 +1,29 @@
-# `scene-meadow` — 草甸季节变化、地形与足迹
+# `scene-meadow` — 草甸季节变化、地形与白昼森林
 
 - **Crate 路径**　[`scenes/meadow`](../../scenes/meadow/Cargo.toml)
 - **实现入口**　[lib.rs](../../scenes/meadow/src/lib.rs) · [terrain.rs](../../scenes/meadow/src/terrain.rs) · [higen.rs](../../scenes/meadow/src/higen.rs) · [materials.rs](../../scenes/meadow/src/materials.rs)
 
 ## 职责与边界
 
-草甸包负责地形、季节参数、植被分布和场景交互。通用散布算法、虚拟纹理、细分与 GPU 调度由引擎处理。
+同一注册入口提供 `meadow` 和 `forest`。场景包负责地形、季节参数、植被分布和场景交互。通用散布算法、虚拟纹理、细分与 GPU 调度由引擎处理。
 
 构建类型从 `engine_sim::authoring` 导入，渲染参数与 RVT 印记通过 `engine_render_api` 交给渲染端。
 
 ## 数据流与生命周期
 
 载入时建立地形与共享材质，运行时按游戏时间改变季节并随视野更新生成区域。路径与足迹影响材质及几何表现。区域清退时移除旧的生成内容，重访应可重建。
+
+### 白昼森林
+
+[场景清单](../../scenes/forest/scene.json)定义 54 秒巡游和分区范围。[构建器](../../scenes/meadow/src/forest/mod.rs)固定白天光照，在边长 2.56 公里的林区布置 20 × 20 个区块。每块边长 128 米，从抖动网格中排除步道和两片空地后选取 750 个树根。全图共 300,000 棵树，开场只激活附近区块。
+
+[云杉、冷杉、白桦和橡树](../../scenes/meadow/src/forest/trees.rs)的树干和树冠共享落点、旋转和缩放。树根、树干和分叉用连续截面建模，小枝沿主枝展开。针叶、白桦和橡树分别生成[轮廓与切线空间法线](../../scenes/meadow/src/forest/surfaces.rs)，叶簇弯曲并沿中脉折起。远景树冠可转为体素，烘焙沿用近景的叶片裁剪材质。
+
+同一棵树的两份网格用相同的高度和半径绑定 12 根骨骼。两份 FastGeo 实例都带 `WIND_ANIMATED`，提取时按根部世界坐标选择同一风相位。最低 6% 保持锚定，树干上部、粗枝和树冠随风运动。[光追](engine-render-core.md#数据流与生命周期)和[虚拟阴影图](render-shadow.md#数据流与生命周期)都让驻留高树按同一骨骼投影。相机后退经过 14 到 22 米的地被衰减区时，树干和树冠保持完整风幅。树木与地形一起进入每块的 FastGeo 主页面。
+
+[地被](../../scenes/meadow/src/forest/undergrowth.rs)由 HiGen 随视点生成和回收。草、蕨类、灌木和花穗也绑定风骨骼，石块保持静止。地被与树根共用[地形三角形](../../scenes/meadow/src/forest/terrain.rs)的高度。实例统计还包括地形、草、蕨类、灌木、野花和苔石。
+
+显式区块通过 `SceneBuilder::needs_source_cell` 跳过同坐标的种植，仍注册网格和材质。调整种植种子、地形、树种布局或实例标签后应重新烘焙。旧区块中的树干缺少风标记，需从源码场景执行 `--scene forest --cook-cells <新目录>`，仅更新网格无法替换原有区块标签。巡游和自由飞行使用观察相机，林地未配置角色碰撞。
 
 ### 场景构建与季节控制
 
@@ -65,6 +77,7 @@ scenes/meadow/
 ├── scene.json       # 18 秒三季循环镜头与流送/仿真配置清单
 └── src/
     ├── lib.rs       # 注册入口、环境与物理地面、RvtWorld、地形及季节系统安装
+    ├── forest/      # 白昼森林的地形、混交林、树冠纹理、林下植被和流送回归
     ├── landmarks.rs # 潜水钟与树冠、晾衣绳、标牌、篱笆、岩石、灌木和冬季道具装配
     ├── materials.rs # 全部程序化贴图注册与 18 套风格化/RVT/细分材质构建 (MeadowMaterials)
     ├── higen.rs     # 零实体 FastGeoPage 草地 Data Layer、野花散布与远景丘陵 PCG HiGenRuntime 装配
@@ -82,6 +95,8 @@ scenes/meadow/
 ## 验证与排障
 
 在仓库根目录运行 `cargo test --locked -p scene-meadow`。换季改动另跑 `cargo test --release --locked -p engine-gpu-tests --test gpu_suite meadow_ground_follows_seasons_and_returns_to_summer -- --ignored --test-threads=1 --nocapture`。该[真机回归](engine-gpu-tests.md)按游戏秒跨越完整季节周期。画质门禁中的三个作者机位仅按相机进度切换。
+
+[森林回归](../../scenes/meadow/src/forest/tests.rs)逐块检查树根唯一性、落地高度、树干与树冠的姿态和风标记、根部锚定、权重和卸载重访。用 `cargo run --release --locked -p citadel-studio -- --scene forest --shots target/tmp/forest-shots --at 0 --at 0.41 --at 0.91 --validate-resources` 核对小径、山脊树海和林下阴影。用 `--scene forest --flicker-audit <目录> --validate-resources` 对照林下、空地与树顶，比较冻结时钟、持续抖动和正常风动画下的亮度反转。远景出现空洞时，先比对相机位置、激活半径和烘焙清单中的区块坐标。
 
 CPU 回归检查潜水钟底层接缝两端的顶点与绕序、逐像素比较叶簇纹理，还会沿盛夏、秋色、积雪和回环调用实际的环境提取器。若稳定帧仍产生地表变更，先查可变借用，再比对世界变更序号与提取后的权重。
 
