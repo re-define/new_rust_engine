@@ -23,6 +23,17 @@ pub use engine_render_api::snapshot::{
     SnapshotBuffers,
 };
 
+/// A raised mesh center indicates a tall plant anchored by its root.
+/// Using the culling radius alone would also classify wide ground cover
+/// and horizontal branches as trees. Both shadow backends use this rule.
+pub(crate) fn tall_wind(center_above_root: f32) -> bool {
+    center_above_root >= FAR_SHADOW_MIN_RADIUS_M * 0.5
+}
+
+pub(crate) fn wind_center_height(item: RenderItem<'_>) -> f32 {
+    (item.bounds().center.y - item.transform().position.y) as f32
+}
+
 // Single-source-of-truth compile-time size_of! + offset_of! verification against
 // engine-shader-build/src/structs.rs (the exact same schema that emits engine_structs.slang).
 include!(concat!(env!("OUT_DIR"), "/engine_struct_checks.rs"));

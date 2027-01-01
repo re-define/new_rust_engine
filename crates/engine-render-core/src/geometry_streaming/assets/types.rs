@@ -31,6 +31,7 @@ pub(crate) struct DagAssetRayInfo {
     pub(crate) root_uploaded: bool,
     pub(crate) root_clusters: u32,
     pub(crate) resident_clusters: u32,
+    pub(crate) fine_skin_clusters: u32,
     pub(crate) multi_tier: bool,
     pub(crate) has_skin_stream: bool,
 }
@@ -49,6 +50,7 @@ pub(in crate::geometry_streaming) struct RegisteredDagAsset {
     pub(in crate::geometry_streaming) root_pages_uploaded: u32,
     pub(in crate::geometry_streaming) root_clusters: u32,
     pub(in crate::geometry_streaming) resident_clusters: u32,
+    pub(in crate::geometry_streaming) fine_skin_clusters: u32,
     pub(in crate::geometry_streaming) num_streaming_pages: u32,
     pub(in crate::geometry_streaming) has_voxel_bricks: bool,
     pub(in crate::geometry_streaming) has_skin_stream: bool,

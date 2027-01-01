@@ -169,7 +169,12 @@ fn entering_and_replaced_pages_invalidate_only_one_frame_and_keep_wind_history()
     let mut cache = instances::Instances::with_capacity(256);
     let mut page = make_page(17, 3);
     for _ in 0..2 {
+        let rows = &mut Arc::get_mut(&mut page).unwrap().rows;
+        // A tall tree shares the same persistent block as cached ground cover.
+        rows[1].bounds[1] = 8.;
+        rows[1].bounds[3] = 9.;
         let binding = Binding {
+            flags: INST_FLAG_CAST_SHADOW_NEAR | INST_FLAG_VSM_STATIC_SKIN,
             dag: true,
             wind: Some((2, 400)),
             ..Default::default()
@@ -186,6 +191,11 @@ fn entering_and_replaced_pages_invalidate_only_one_frame_and_keep_wind_history()
         assert_eq!(inst.skin_offset, 2 + FOLIAGE_BONE_COUNT as u32);
         assert_eq!(inst.prev_skin_offset, 400 + FOLIAGE_BONE_COUNT as u32);
         assert_eq!(inst.flags_and_skin >> 16, FOLIAGE_BONE_COUNT as u32);
+        assert_ne!(inst.flags_and_skin & INST_FLAG_VSM_STATIC_SKIN, 0);
+        let tree = &cache.previous[slot + 1];
+        assert_eq!(tree.flags_and_skin & INST_FLAG_VSM_STATIC_SKIN, 0);
+        assert_ne!(tree.flags_and_skin & INST_FLAG_CAST_SHADOW_NEAR, 0);
+        assert_eq!(tree.skin_offset, inst.skin_offset);
         prepare(&mut cache, &blocks, 1, 0., false);
         assert!(!cache.previous[slot].motion_invalid());
         let stable = prepare(&mut cache, &blocks, 1, 0., false);

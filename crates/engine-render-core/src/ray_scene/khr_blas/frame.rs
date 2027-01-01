@@ -12,7 +12,6 @@ use engine_rhi_vulkan::{
     MAX_FRAMES_IN_FLIGHT, VulkanDevice,
     mega::{AccelerationBuild, BuildResources},
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 
 impl RayScene {
@@ -69,19 +68,18 @@ impl RayScene {
         let frame_slot = input.frame_slot;
         let before_static = self.khr_pool.static_count();
         let mut blas_builds = Vec::new();
-        self.emit_khr_instances(d, snapshot, assets, &mut input, &mut blas_builds)?;
+        let wind = self.emit_khr_instances(d, snapshot, assets, &mut input, &mut blas_builds)?;
         self.slots[frame_slot].resources = BuildResources::default();
 
         let blocks = &snapshot.scene.static_frame;
         self.prepare_static_khr_pages(d, blocks, assets, &mut input, prep_epoch, &mut blas_builds)?;
 
-        let empty_wind = HashMap::new();
-        let (static_topology_changed, _) = self.persistent.sync_static_pages(
+        let (static_topology_changed, wind_hits) = self.persistent.sync_static_pages(
             StaticSyncInput {
                 blocks,
                 bottom: &self.khr_pool.static_blas_map,
-                wind_map: &empty_wind,
-                wind_base: None,
+                wind_map: &wind.poses,
+                wind_base: wind.base,
                 materials: input.materials,
                 surface_edits: input.surface_edits,
                 surface_pool_edits: input.surface_pool_edits,
@@ -90,6 +88,7 @@ impl RayScene {
             &mut self.static_emit_cache,
         )?;
 
+        self.wind_stats[2] += wind_hits;
         for build in blas_builds {
             rdg.add_system(
                 "RaySceneBuildKhrBLAS",

@@ -1,7 +1,7 @@
 //! Unified GPU-Driven Skinned & Wind MegaGeometry Pool (`deformed_mega`).
 //!
 //! Replaces legacy bone-part explosions with ONE `.ndag`-native MegaGeometry deformation pipeline:
-//! - Deduplicates active characters (including `UAFMass` crowd aliases) and near-field wind plants
+//! - Deduplicates active characters (including `UAFMass` crowd aliases) and wind plants
 //!   by `(runtime_asset_id, skin_offset, skin_count, clod_tier)`.
 //! - Emits 1 TLAS instance per actor, skins directly from `.ndag` pages in VRAM, instantiates
 //!   hardware CLAS from `ClasPagePool` templates, and builds deformed Cluster-BLASes in one batch.
@@ -13,25 +13,21 @@ pub(crate) use record::{DeformRecordInput, DeformedMegaPool, DeformedRecordOutpu
 
 use crate::geometry_streaming::GeometryStreamingSystem;
 use bytemuck::{Pod, Zeroable};
-use engine_core::AssetId;
 use engine_gpu_abi::{DAG_MAX_TRIANGLES, DAG_MAX_VERTICES};
 use engine_rhi::PipelineHandle;
 use engine_rhi_vulkan::mega::{ClusterBuildLimits, ClusterOp, ClusterOpMode};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Bit-62 tag in `PersistentRayPool::src_tlas[slot].blas` indicating an indirect deformed pose
 /// resolved on GPU by `cs_compact_tlas` from `deform_blas_table[pose_slot]`.
 pub(crate) const DEFORM_BLAS_TAG_BIT: u64 = 1u64 << 62;
 
-pub(crate) const WIND_INNER_M: f32 = 14.0;
-pub(crate) const WIND_OUTER_M: f32 = 22.0;
-const MAX_WIND_POSES: usize = 16;
-const MAX_WIND_CLUSTER_BUDGET: u32 = 8_192;
-
 pub(crate) const SKIN_NEAR_DIST_M: f32 = 45.0;
 pub(crate) const SKIN_MAX_DIST_M: f32 = 140.0;
 
 pub(super) const MAX_DEFORMED_POSES: usize = 1_024;
+// Characters have priority. Wind also has to fit the remaining geometry budget.
+pub(super) const MAX_WIND_POSES: usize = MAX_DEFORMED_POSES / 2;
 pub(super) const MAX_DEFORMED_CLUSTERS: usize = 24_576;
 pub(super) const MAX_DEFORMED_VERTS: usize = 1_048_576;
 pub(super) const DEFORMED_VERTEX_BYTES: u64 = 32;
@@ -126,102 +122,6 @@ pub(super) struct DeformPublishPush {
 }
 crate::assert_push_abi!(DeformPublishPush => crate::shaders::DEFORM_PUBLISH_COMP_PUSH_BYTES);
 
-#[inline]
-pub(crate) fn wind_strength(depth: f32) -> f32 {
-    let u = ((WIND_OUTER_M - depth) / (WIND_OUTER_M - WIND_INNER_M)).clamp(0.0, 1.0);
-    u * u * (3.0 - 2.0 * u)
-}
-
-/// Collects near-field wind pose observations and selects top `<= MAX_WIND_POSES` phase groups
-/// with hysteresis so plants sharing a wind phase move coherently without thrashing.
-#[derive(Default)]
-pub(crate) struct WindRequests {
-    entries: HashMap<(AssetId, u32), (f32, u32, u32)>,
-}
-
-impl WindRequests {
-    /// Return whether this instance may use the pose. Other, more distant
-    /// instances can share the same phase without qualifying for deformation.
-    pub(crate) fn observe(
-        &mut self,
-        id: AssetId,
-        offset: u32,
-        previous: u32,
-        count: u32,
-        distance_sq: f32,
-    ) -> bool {
-        if distance_sq >= WIND_OUTER_M * WIND_OUTER_M {
-            return false;
-        }
-        debug_assert!(count > 0 && offset != u32::MAX && distance_sq.is_finite());
-        let distance = distance_sq.sqrt();
-        let e = self
-            .entries
-            .entry((id, offset))
-            .or_insert((distance, count, previous));
-        e.0 = e.0.min(distance);
-        true
-    }
-
-    /// Select up to `MAX_WIND_POSES` wind poses within cluster budget.
-    pub(crate) fn select(
-        self,
-        asset_dag_id: &HashMap<AssetId, u32>,
-        geom: &GeometryStreamingSystem,
-        history: &mut HashSet<(AssetId, u32)>,
-    ) -> Vec<(AssetId, u32, u32, u32, u32, f32)> {
-        let mut groups = BTreeMap::<u32, Vec<(AssetId, u32, u32, u32, f32, u32)>>::new();
-        for ((id, off), (depth, count, prev)) in self.entries {
-            let Some(&aid) = asset_dag_id.get(&id) else {
-                continue;
-            };
-            let Some(info) = geom.asset_ray_info(aid) else {
-                continue;
-            };
-            if !info.has_skin_stream || !info.root_uploaded {
-                continue;
-            }
-            groups.entry(off).or_default().push((
-                id,
-                aid,
-                prev,
-                count,
-                depth,
-                info.resident_clusters,
-            ));
-        }
-        let mut ordered: Vec<_> = groups
-            .into_iter()
-            .map(|(off, items)| {
-                let d = items.iter().map(|r| r.4).fold(WIND_OUTER_M, f32::min);
-                let prio = if items.iter().any(|r| history.contains(&(r.0, off))) {
-                    d - 2.0
-                } else {
-                    d
-                };
-                (prio, off, d, items)
-            })
-            .collect();
-        ordered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        history.clear();
-        let mut chosen = Vec::new();
-        let mut cluster_budget = MAX_WIND_CLUSTER_BUDGET;
-        for (_, off, depth, items) in ordered {
-            let cost: u32 = items.iter().map(|r| r.5).sum();
-            if cost > cluster_budget || chosen.len() + items.len() > MAX_WIND_POSES {
-                continue;
-            }
-            cluster_budget -= cost;
-            let s = wind_strength(depth);
-            for (id, aid, prev, count, _, _) in items {
-                history.insert((id, off));
-                chosen.push((id, aid, off, prev, count, s));
-            }
-        }
-        chosen
-    }
-}
-
 pub(super) fn inst_cluster_limits(clusters: u32, verts: u32) -> ClusterBuildLimits {
     ClusterBuildLimits::triangle_clusters(
         ClusterOp::InstantiateTriangleCluster,
@@ -262,7 +162,7 @@ pub(crate) struct DeformedFramePlan {
     pub(crate) wind_est_tris: u32,
 }
 
-/// Single skinned actor or near-field wind pose request for [`DeformedFramePlan::request_pose`].
+/// Single skinned actor or wind pose request for [`DeformedFramePlan::request_pose`].
 pub(crate) struct PoseRequest {
     pub aid: u32,
     pub skin_offset: u32,
@@ -274,8 +174,13 @@ pub(crate) struct PoseRequest {
 }
 
 impl DeformedFramePlan {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(super) fn wind_capacity(&self) -> (usize, usize) {
+        let slots = (MAX_DEFORMED_POSES - self.jobs.len()).min(MAX_WIND_POSES);
+        let by_vertices = (MAX_DEFORMED_VERTS - self.est_verts) / DAG_MAX_VERTICES as usize;
+        (
+            slots,
+            by_vertices.min(MAX_DEFORMED_CLUSTERS - self.est_clusters),
+        )
     }
 
     /// Deduplicate & enqueue a pose, returning its `pose_slot` (or `None` if budget reached or asset not ready).
@@ -301,7 +206,9 @@ impl DeformedFramePlan {
             return None;
         }
         let root_only = req.clod_tier > 0 && !info.min_voxel_error.is_finite();
-        let est_c = if root_only {
+        let est_c = if req.is_wind && req.clod_tier == 0 {
+            info.fine_skin_clusters.max(1) as usize
+        } else if root_only {
             info.root_clusters.max(1) as usize
         } else {
             info.resident_clusters.max(1) as usize

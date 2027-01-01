@@ -436,7 +436,7 @@ impl PersistentRayPool {
                     for slot in r.clone() {
                         let s = slot as u32;
                         if self.slot_stamp[slot - RAY_DYN_RESERVED] == epoch
-                            || self.wind_hidden_static.contains_key(&s)
+                            || self.wind_hidden_static.contains(s)
                         {
                             continue;
                         }

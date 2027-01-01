@@ -124,7 +124,7 @@ GT、RT、RHI 提交和帧槽等待取普通轮报告均值的中位数，异步
 ### 路径覆盖与限制
 
 - `e64378bc` 的 `pwsh -NoProfile -File scripts/check.ps1 -Suite All -Dlss` 通过，含光学、默认和 DLSS 设备轮、工作台与资产面板、区块压力及独立游戏。DLSS 复跑了默认设备用例，不能累加。
-- [日间遮挡](../crates/engine-gpu-tests/tests/gpu_suite/optics/daylight.rs)验证树冠和路缘的局部变化及恢复。[反射](../crates/engine-gpu-tests/tests/gpu_suite/optics.rs)区分屏外光源和纯屏幕路径。纯 KHR 植被使用静态 BLAS，不能据此断言风动反射已经覆盖。
+- [日间遮挡](../crates/engine-gpu-tests/tests/gpu_suite/optics/daylight.rs)验证树冠和路缘的局部变化及恢复。[反射](../crates/engine-gpu-tests/tests/gpu_suite/optics.rs)区分屏外光源和纯屏幕路径。该轮纯 KHR 植被使用静态 BLAS。当前[风动反射用例](../crates/engine-gpu-tests/tests/gpu_suite/optics/reflections.rs)在 26 m 处对照水平枝条和竖直树梢，分别验证地被静止与高树风动。
 - [城区往返](../crates/engine-gpu-tests/tests/gpu_suite/continuity.rs)按局部跳变像素检查 HLOD。短巡游的 `winter_hero` 是机位名。季节与卸载回归由[独立测试](../crates/engine-gpu-tests/tests/gpu_suite/optics/seasons.rs)以 24 Hz 推进 19 秒。
 
 ## ECS 与分区历史对照（2026-12-31）

@@ -115,7 +115,7 @@
 4. 设备共享的管线放在 `shared.features`，曝光等历史归视口。持久状态替换和提交槽重用都受完成时间线约束，禁止把上一帧黑板句柄当作本帧历史。
 
 #### 光追场景与回退
-  - `PersistentRayPool` 与 `fetchRayTriangle` 三模协议将静态 `.ndag` 网格（含小网格、体素树与远景 HLOD 代理，`DAG_BLAS_TAG_BIT`）和蒙皮角色/22 m 内风动植被（`DEFORM_BLAS_TAG_BIT`，每角色 1 个 TLAS 实例）统一绑定至驻留 `.ndag` 物理页，并在命中端回写 `markGeomPageUsed` 驱动流式反馈。
+  - `PersistentRayPool` 与 `fetchRayTriangle` 三模协议将静态 `.ndag` 网格（含小网格、体素树与远景 HLOD 代理，`DAG_BLAS_TAG_BIT`）和蒙皮角色、[驻留高树和近场地被的风动实例](modules/engine-render-core.md#数据流与生命周期)（`DEFORM_BLAS_TAG_BIT`，每角色 1 个 TLAS 实例）统一绑定至驻留 `.ndag` 物理页，并在命中端回写 `markGeomPageUsed` 驱动流式反馈。
   - `PersistentRayPool` 对静态页与动态区分别维护独立槽位预算（容量见[数据结构与 ABI](data-structures-and-abi.md)）。静态同步先按有 BLAS 的活动页预检容量，确认后才退役和复用槽位；溢出时保留上一批常驻映射，可用合法输入重试。
   - 顶层默认启用原地 PTLAS（依赖 `engine-rhi-vulkan/src/rhi_thread/submit.rs` 帧首 `graphics_timeline` 等待确保无数据竞争），并由初始化时的 `RenderOptions::ray_backend`（`--ray-backend auto|khr-tlas|khr`）选择回退路径；运行时变更后端会在上传前返回错误，`ray_wind` 与风场开关支持帧边界热切并恢复被覆盖槽位的原 BLAS。
   - `StandardKhr` 路径经 `KhrBlas::build_static` 构建静态网格；动态网格由 `engine-render-core` 持有只读 `KhrBlasIndices`，按不透明标志创建 `KhrBlasTemplate`，同一模板多姿态经 `KhrBlas::build_dynamic(&template, positions)` 共享索引与临时缓冲并独占顶点/BLAS 存储。每条 Vulkan 命令仅构建一个 BLAS，相邻构建通过加速结构屏障或跨队列信号量排序；仅当前次读取该姿态的 GPU 提交已完成且拓扑、顶点数和不透明标志不变时才允许 `refit(positions)`。

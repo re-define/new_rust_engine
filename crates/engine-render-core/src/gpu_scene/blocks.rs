@@ -536,7 +536,11 @@ fn draw(
     };
     let revision = b.revision.wrapping_mul(0x85eb_ca6b);
     let key = page.id.wrapping_mul(0x9e37_79b9) ^ index ^ revision ^ 0xa076_1d65;
-    let flags = b.flags | if invalid { INST_FLAG_MOTION_INVALID } else { 0 };
+    let mut flags = b.flags | if invalid { INST_FLAG_MOTION_INVALID } else { 0 };
+    if count != 0 && crate::snapshot::tall_wind(row.bounds[1] - row.model[1][3]) {
+        // The geometry is persistent, but the shadow must use this frame's pose.
+        flags &= !INST_FLAG_VSM_STATIC_SKIN;
+    }
     GpuDrawInstance {
         model_row0: model[0],
         model_row1: model[1],

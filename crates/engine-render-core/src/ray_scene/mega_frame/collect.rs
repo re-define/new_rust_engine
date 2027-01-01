@@ -1,16 +1,17 @@
-//! MegaGeometry per-frame instance, assembly, skinned actor, and near-field wind collector.
+//! MegaGeometry per-frame instance, assembly, skinned actor, and wind collector.
 
 use super::{CachedRaySharedPage, CollectedMegaFrame, SkinnedDraw};
 use crate::ray_scene::assembly::{
     AssemblyCache, AssemblyExpandCtx, previous_model, previous_skin_offset,
 };
 use crate::ray_scene::dag_blas::DagBlasPool;
-use crate::ray_scene::deformed_mega::{SKIN_MAX_DIST_M, SKIN_NEAR_DIST_M, WindRequests};
+use crate::ray_scene::deformed_mega::{SKIN_MAX_DIST_M, SKIN_NEAR_DIST_M};
 use crate::ray_scene::static_emit::{StaticEmitCache, l1_slot};
 use crate::ray_scene::surfaces::{Blas, Surface};
+use crate::ray_scene::wind::WindRange;
 use crate::ray_scene::{RayMaterial, RayScene, is_valid_affine, transform};
 use crate::{RenderItem, RenderSnapshot, snapshot::pack_unorm8x4};
-use engine_assets::{AssetRegistry, GeometryMode, MaterialKey};
+use engine_assets::{AssetRegistry, MaterialKey};
 use engine_core::AssetId;
 use engine_render_api::snapshot::RenderBatchRef;
 use glam::Mat4;
@@ -38,9 +39,9 @@ struct TouchState<'a> {
     touch_l1: &'a mut [(u64, AssetId)],
     touched: &'a mut HashMap<AssetId, u64>,
     bottom: &'a mut HashMap<AssetId, Blas>,
-    missing_khr: &'a mut BTreeSet<AssetId>,
-    active_aids: &'a mut Vec<u32>,
-    active_aids_seen: &'a mut HashSet<u32>,
+    missing_khr: BTreeSet<AssetId>,
+    active_aids: Vec<u32>,
+    active_aids_seen: HashSet<u32>,
 }
 
 impl TouchState<'_> {
@@ -112,21 +113,13 @@ struct ItemCollectEnv<'a> {
     asset_dag_id: &'a HashMap<AssetId, u32>,
 }
 
-struct ItemCollectOut {
-    wind_requests: WindRequests,
-    wind_rows: Vec<(AssetId, u32, Mat4, Mat4, Surface)>,
-    skinned_draws: Vec<SkinnedDraw>,
-    static_placements: Vec<(AssetId, Mat4, Surface)>,
-    placements: Vec<(AssetId, Mat4, Mat4, Surface)>,
-}
-
 fn collect_skinned_item(
     item: RenderItem<'_>,
     model: Mat4,
     env: &ItemCollectEnv<'_>,
     touch: &mut TouchState<'_>,
     resolver: &mut SurfaceResolver<'_>,
-    out: &mut ItemCollectOut,
+    out: &mut CollectedMegaFrame,
 ) {
     let id = item.geometry().mesh.id;
     if !id.is_valid() {
@@ -168,7 +161,7 @@ fn collect_batch_item(
     touch: &mut TouchState<'_>,
     resolver: &mut SurfaceResolver<'_>,
     batch: &mut BatchAccum,
-    out: &mut ItemCollectOut,
+    out: &mut CollectedMegaFrame,
 ) {
     let origin = env.asm_ctx.origin;
     let model = item.model_at(origin);
@@ -220,32 +213,30 @@ fn collect_batch_item(
     if item.geometry().wind || item.dynamic() || skin.count > 0 {
         batch.can_cache = false;
     }
-    // Wind range gates deformation only. Far plants and indexed meshes
+    // Wind range gates deformation only. Distant ground cover and indexed meshes
     // still contribute their ordinary BLAS to reflections and shadows.
     if env.use_wind
-        && item.geometry().wind
-        && item.geometry().policy.mode != GeometryMode::Traditional
+        && let Some(range) = WindRange::for_item(
+            item,
+            model.w_axis.truncate() - env.cam_in_origin,
+            env.asm_ctx.uploaded,
+        )
     {
-        let d2 = (model.w_axis.truncate() - env.cam_in_origin).length_squared();
-        if skin.count > 0
-            && skin.offset.saturating_add(skin.count) as usize <= env.asm_ctx.uploaded
-            && out.wind_requests.observe(
-                id,
-                skin.offset,
-                previous_skin_offset(item, env.asm_ctx.uploaded),
-                skin.count,
-                d2,
-            )
-        {
-            out.wind_rows.push((
-                id,
-                skin.offset,
-                model,
-                previous_model(item, origin, model),
-                surface,
-            ));
-            return;
-        }
+        out.wind_requests.observe(
+            id,
+            skin.offset,
+            previous_skin_offset(item, env.asm_ctx.uploaded),
+            skin.count,
+            range,
+        );
+        out.wind_rows.push((
+            id,
+            skin.offset,
+            model,
+            previous_model(item, origin, model),
+            surface,
+        ));
+        return;
     }
     if item.dynamic() {
         out.placements
@@ -341,17 +332,7 @@ impl RayScene {
             asset_dag_id,
             materials,
         } = input;
-        let mut missing_khr: BTreeSet<AssetId> = BTreeSet::new();
-        let mut active_aids: Vec<u32> = Vec::new();
-        let mut active_aids_seen: HashSet<u32> = HashSet::new();
-        let mut cached_static_pages = Vec::new();
-        let mut out = ItemCollectOut {
-            wind_requests: WindRequests::default(),
-            wind_rows: Vec::new(),
-            skinned_draws: Vec::new(),
-            static_placements: Vec::new(),
-            placements: Vec::new(),
-        };
+        let mut out = CollectedMegaFrame::default();
 
         let matrices = &snapshot.scene.skin_matrices;
         let uploaded = matrices.len().min(crate::GpuSceneCache::MAX_SKIN_MATRICES);
@@ -382,9 +363,9 @@ impl RayScene {
             touch_l1: &mut self.touch_l1,
             touched: &mut self.touched,
             bottom: &mut self.bottom,
-            missing_khr: &mut missing_khr,
-            active_aids: &mut active_aids,
-            active_aids_seen: &mut active_aids_seen,
+            missing_khr: BTreeSet::new(),
+            active_aids: Vec::new(),
+            active_aids_seen: HashSet::new(),
         };
 
         // Periodically prune expired shared ray pages so dropped cells free cache memory.
@@ -402,7 +383,7 @@ impl RayScene {
                         arc_cols,
                         (origin, surface_pool_edits, prep_epoch),
                         &mut touch_state,
-                        &mut cached_static_pages,
+                        &mut out.cached_static_pages,
                     ) {
                         continue;
                     }
@@ -432,14 +413,14 @@ impl RayScene {
                     arc_cols,
                     accum,
                     (origin, surface_pool_edits, prep_epoch),
-                    &mut cached_static_pages,
+                    &mut out.cached_static_pages,
                     &mut out.static_placements,
                 );
             }
         }
 
         let blocks = &snapshot.scene.static_frame;
-        let wind_base = self.persistent.collect_static_wind_and_touch(
+        out.wind_base = self.persistent.collect_static_wind(
             blocks,
             blocks.valid_wind(uploaded).filter(|_| use_wind),
             snapshot.camera.world_pos,
@@ -450,16 +431,8 @@ impl RayScene {
             touch_state.touch(page.mesh);
         }
 
-        CollectedMegaFrame {
-            missing_khr,
-            active_aids,
-            wind_requests: out.wind_requests,
-            wind_rows: out.wind_rows,
-            skinned_draws: out.skinned_draws,
-            cached_static_pages,
-            static_placements: out.static_placements,
-            placements: out.placements,
-            wind_base,
-        }
+        out.missing_khr = touch_state.missing_khr;
+        out.active_aids = touch_state.active_aids;
+        out
     }
 }

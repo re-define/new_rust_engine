@@ -2,7 +2,7 @@
 //!
 //! All static meshes (including small props, voxel trees, and HLOD proxies) share `.ndag`
 //! Per-Page CLAS + GPU-driven 3-tier CLOD Cluster-BLAS (`DagBlasPool`), while all skinned
-//! characters (including `UAFMass` aliased crowds) and near-field wind foliage share ONE unified
+//! characters (including `UAFMass` aliased crowds) and wind foliage share ONE unified
 //! `.ndag` GPU deformation pipeline (`DeformedMegaPool`) with 1 TLAS instance per actor.
 
 mod assembly;
@@ -15,6 +15,7 @@ mod static_emit;
 mod surfaces;
 #[cfg(test)]
 mod tests;
+mod wind;
 
 pub(crate) use dag_blas::BlasPipelines;
 pub(crate) use deformed_mega::DeformPipelines;

@@ -351,18 +351,34 @@ fn check_leaf_reflection(backend: engine_render_core::RayAccelBackend) -> Result
     let restored = measure(&mut e, RayWind::Near, 0., poses)?;
     println!("Wind {backend:?}: {rest:?} => {moved:?}, static {fixed:?}, restored {restored:?}");
     if backend == RayAccelBackend::StandardKhr {
-        // Standard KHR builds plant BLASes from the original triangle stream.
+        // Standard KHR retains the static mesh for low horizontal foliage.
         assert!(rest.distance(moved) < 1.);
     } else {
         assert!(rest.distance(moved) > 2.);
     }
     assert!(rest.distance(fixed) < 1. && rest.distance(restored) < 1.);
-    // Beyond the deformation cutoff the emitter must remain in the TLAS at rest.
+    // A horizontal branch beyond the ground-cover cutoff stays at rest,
+    // even with a large culling radius.
     let far = eye - DVec3::Z * 26.;
     e.world
         .set_world_transform(row, far, glam::Quat::IDENTITY, None);
     let distant = measure(&mut e, RayWind::Near, 3., 0)?;
     assert!(rest.distance(distant) < 1.);
+
+    // Stand the same branch upright, with its tip at eye height. Backing
+    // away beyond 22 m must not detach the reflected tip from its skeleton.
+    e.world.set_world_transform(
+        row,
+        far - DVec3::Y * 8.,
+        glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+        None,
+    );
+    let upright = measure(&mut e, RayWind::Near, 0., 1)?;
+    let swaying = measure(&mut e, RayWind::Near, 3., 1)?;
+    let still = measure(&mut e, RayWind::Static, 3., 0)?;
+    println!("Distant upright wind {backend:?}: {upright:?} => {swaying:?}, static {still:?}");
+    assert!(upright.distance(still) < 1.);
+    assert!(upright.distance(swaying) > 1.);
 
     // Switching this same asset to explicit indexed geometry must bypass the
     // resident DAG pose, even while the underlying mesh is still eligible.

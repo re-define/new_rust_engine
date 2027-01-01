@@ -6,10 +6,11 @@ mod submit;
 use super::dag_blas::DagBlasSyncInput;
 use super::deformed_mega::{
     DeformPipelines, DeformRecordInput, DeformedFramePlan, DeformedMegaPool, DeformedRecordOutput,
-    PoseRequest, WindRequests,
+    PoseRequest,
 };
 use super::persistent::StaticSyncInput;
 use super::surfaces::{Blas, Surface};
+use super::wind::{WindMap, WindRequests};
 use super::{RayInput, RayPageTables, RayScene};
 use crate::geometry_streaming::{ClasSyncInput, GeometryStreamingSystem};
 use crate::{GpuCommand, GpuSystemGraph, RdgQueue, RenderSnapshot};
@@ -48,6 +49,7 @@ pub(super) struct SkinnedDraw {
     pub(super) surface: Surface,
 }
 
+#[derive(Default)]
 pub(super) struct CollectedMegaFrame {
     pub(super) missing_khr: BTreeSet<AssetId>,
     pub(super) active_aids: Vec<u32>,
@@ -75,7 +77,7 @@ struct PreparedDeformedPoses {
     deform_out: Option<DeformedRecordOutput>,
     pose_headers_base_bda: Option<u64>,
     skinned_pose_slots: Vec<Option<u32>>,
-    wind_map: HashMap<(AssetId, u32), Blas>,
+    wind_map: WindMap,
 }
 
 impl RayScene {
@@ -120,29 +122,9 @@ impl RayScene {
         input: DeformPlanInput<'_>,
     ) -> Result<PreparedDeformedPoses> {
         skinned_draws.sort_unstable_by(|a, b| a.dist_sq.total_cmp(&b.dist_sq));
-        let mut deform_plan = DeformedFramePlan::new();
-        let chosen_wind = wind_requests.select(
-            input.asset_dag_id,
-            input.geom_streaming,
-            &mut self.selected_wind,
-        );
-        let mut wind_pose_keys: Vec<(AssetId, u32, u32)> = Vec::with_capacity(chosen_wind.len());
-        for (id, aid, skin_offset, prev_skin_offset, skin_count, strength) in chosen_wind {
-            if let Some(pslot) = deform_plan.request_pose(
-                input.geom_streaming,
-                PoseRequest {
-                    aid,
-                    skin_offset,
-                    prev_skin_offset,
-                    skin_count,
-                    strength,
-                    clod_tier: 0,
-                    is_wind: true,
-                },
-            ) {
-                wind_pose_keys.push((id, skin_offset, pslot));
-            }
-        }
+        let mut deform_plan = DeformedFramePlan::default();
+        // Reserve character poses first. A dense wind phase must fit as a
+        // whole in the remaining capacity, including the vertex estimate.
         let mut skinned_pose_slots: Vec<Option<u32>> = Vec::with_capacity(skinned_draws.len());
         for draw in skinned_draws.iter() {
             let pslot = deform_plan.request_pose(
@@ -158,6 +140,33 @@ impl RayScene {
                 },
             );
             skinned_pose_slots.push(pslot);
+        }
+        let chosen_wind = wind_requests.select(
+            &mut self.selected_wind,
+            deform_plan.wind_capacity(),
+            |id, _| {
+                let aid = *input.asset_dag_id.get(&id)?;
+                let info = input.geom_streaming.asset_ray_info(aid)?;
+                (info.has_skin_stream && info.root_uploaded && info.fine_skin_clusters > 0)
+                    .then_some((aid, info.fine_skin_clusters as usize))
+            },
+        );
+        let mut wind_pose_keys = Vec::with_capacity(chosen_wind.len());
+        for pose in chosen_wind {
+            if let Some(pslot) = deform_plan.request_pose(
+                input.geom_streaming,
+                PoseRequest {
+                    aid: pose.asset,
+                    skin_offset: pose.offset,
+                    prev_skin_offset: pose.previous,
+                    skin_count: pose.count,
+                    strength: pose.range.strength(),
+                    clod_tier: 0,
+                    is_wind: true,
+                },
+            ) {
+                wind_pose_keys.push((pose.id, pose.offset, pslot));
+            }
         }
         self.wind_stats[0] = deform_plan.wind_poses;
         self.wind_stats[1] = deform_plan.wind_est_tris;
@@ -182,8 +191,7 @@ impl RayScene {
                 pipes: input.deform_pipes,
             },
         )?;
-        let mut wind_map: HashMap<(AssetId, u32), Blas> =
-            HashMap::with_capacity(wind_pose_keys.len());
+        let mut wind_map: WindMap = HashMap::with_capacity(wind_pose_keys.len());
         if let Some(base_bda) = pose_headers_base_bda {
             for (id, off, pslot) in wind_pose_keys {
                 wind_map.insert(
@@ -372,7 +380,7 @@ impl RayScene {
         let missing_khr = std::mem::take(&mut collected.missing_khr);
         self.build_missing_non_dag_khr_blas(d, rdg, assets, missing_khr)?;
 
-        // 4. Plan & record unified GPU deformed poses (near-field wind + skinned actors).
+        // 4. Plan & record unified GPU deformed poses (wind + skinned actors).
         let wind_requests = std::mem::take(&mut collected.wind_requests);
         let deformed = self.plan_and_record_deformed_poses(
             d,

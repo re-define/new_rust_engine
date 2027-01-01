@@ -7,8 +7,8 @@
 //! - `[0 .. RAY_DYN_RESERVED)` (`0 .. 65_536`): dynamic rigid, articulated, skinned, and
 //!   dynamic wind entities written per frame via compact staging patches.
 //! - `[RAY_DYN_RESERVED .. static_high_water)`: persistent static/FastGeo ray slots
-//!   allocated per `StaticPage` with free-range reuse. Steady frames emit ZERO
-//!   static transforms and ZERO static `RayPatch`es (only ~100 near-field wind overrides).
+//!   allocated per `StaticPage` with free-range reuse. Wind updates only dirty
+//!   these slots when the corresponding dynamic placement enters or leaves.
 //!
 //! On the GPU, `cs_patch_slots` + `cs_clear_slots` update persistent `GpuOnly` VRAM in place,
 //! and `cs_compact_tlas` deterministically packs `[0..dyn_count)` + `[RAY_DYN_RESERVED..static_high_water)`
@@ -226,10 +226,10 @@ pub(super) struct PersistentRayPool {
     static_high_water: usize,
     sync_epoch: u64,
     static_counts: StaticPageCounts,
-    /// Static slots currently suppressed (`blas == 0`) because their near-field wind pose is
+    /// Static slots currently suppressed (`blas == 0`) because their wind pose is
     /// emitted into `PTLAS_PARTITION_GLOBAL` (0..dyn_count). Steady-state wind touches ZERO static
     /// partitions; only entry (clear once) and exit (restore once) touch the static slot.
-    wind_hidden_static: std::collections::HashMap<u32, (u64, RayPatch)>,
+    wind_hidden_static: static_sync::HiddenWind,
     /// Overflow fallback restores only if `dyn_count >= RAY_DYN_RESERVED`.
     wind_fallback_restores: Vec<RayPatch>,
     prev_dyn_count: usize,
@@ -291,7 +291,7 @@ impl Default for PersistentRayPool {
             static_high_water: RAY_DYN_RESERVED,
             sync_epoch: 0,
             static_counts: StaticPageCounts::default(),
-            wind_hidden_static: std::collections::HashMap::new(),
+            wind_hidden_static: static_sync::HiddenWind::default(),
             wind_fallback_restores: Vec::new(),
             prev_dyn_count: 0,
             prev_dyn_blas_hash: 0,

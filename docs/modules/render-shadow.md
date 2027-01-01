@@ -37,6 +37,7 @@
 - **瞬态队列**　节点、候选、可见索引及三角形与砖块任务经 `transient_buffer_typed` 申请，只有生存期互斥时才可共用物理内存。[遍历](../../crates/render-shadow/src/culling.rs)先校验深度。单层 BVH 只读播种队列 A，省去 B 的 524,288 个 16 字节槽位。多层在 A、B 之间交替，最后一层没有输出队列。8 MiB 是单层少申请的逻辑容量，实际物理堆用量还取决于别名和复用。
 - **批次与顺序**　[索引光栅](../../crates/render-shadow/src/raster.rs)按近、远投影标志分别筛选批次。连续区间直接借用原切片，间断时只复制匹配项。保留原始 `batch_idx` 和 `base_instance`，以便复用间接参数与可见索引。近景每实例最多覆盖五层，远景每实例一项。
 - **无序 64-bit 静态签名与波前聚合**　`vsm_invalidate` 与 `vsm_mark` 采用波前聚合原子并带 Clipmap 中心与远景视锥守卫，对落入虚拟页的静态实例计算可交换 `(Add, Xor)` 几何与 Alpha Cutout 版本哈希。相机滚动时命中的静态页复用上切片（`y + 0`），移动角色仅标记下切片（`y + 2048`）重绘并在 `VsmMerge` 中取 `max(static_depth, dynamic_depth)` 合成。`brick_shadow_mesh` 以解析正交 `svp`、`invert3x3(model)` 与 `lane == 0` LDS 广播执行每砖初始化。
+- **高树的动态投影**　[静态页](../../crates/engine-render-core/src/gpu_scene/blocks.rs)和[渲染列](../../crates/engine-render-core/src/gpu_scene/sync/batches.rs)使用同一高度判据。风动网格的包围球中心高于根部至少 2.5 m 时，不写入 `INST_FLAG_VSM_STATIC_SKIN`。其蒙皮投影每帧更新动态切片。静止地形和低矮地被保留原有缓存策略。
 - **物理深度页写入**　仅对有驻留脏页的像素执行覆盖测试或砖块求交。三角形与砖块统一以 `InterlockedMax` 提交反向深度键，光栅阶段不存在与原子写并发的普通深度读取。
 - **队列溢出恢复**　`ShadowCheck` 与 `ShadowCheckRetry` 使用生成时的三角形和砖块容量上限，无体素时砖块上限为 0。剔除阶段只分配连续任务槽，[检查阶段](../../shaders/shadow/cluster_shadow_cull.slang)按最终任务数及网格行宽一次性发布四组绘制参数，无需每个任务争用网格原子计数。两次检查均不申请任务列表。首次溢出时 `cs_check` 作废受影响的间接参数，触发 `CARGS_SHADOW_RETRY` 用常驻根簇重剔除，保留未溢出的另一组队列。重试仍溢出时丢弃受影响绘制，记录溢出并使失败的近景映射失效。
 

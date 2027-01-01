@@ -114,6 +114,7 @@ impl GeometryStreamingSystem {
         asset.resident_clusters = asset
             .resident_clusters
             .saturating_sub(asset.page_states[page as usize].cluster_count);
+        asset.fine_skin_clusters -= old.flags.fine_skin_clusters;
         asset.on_stream_page_evicted(page);
         for parent in asset.parent_slots(page).flatten() {
             let resident = self.resident_stream[parent as usize].as_mut().unwrap();
@@ -268,6 +269,7 @@ impl GeometryStreamingSystem {
         let lod_level = asset.page_states[page as usize].lod_level;
         let cluster_count = asset.page_states[page as usize].cluster_count;
         asset.resident_clusters = asset.resident_clusters.saturating_add(cluster_count);
+        asset.fine_skin_clusters += flags.fine_skin_clusters;
         asset.on_stream_page_installed(page);
         self.resident_stream[slot as usize] = Some(ResidentStreamingPage {
             runtime_asset_id: ready.runtime_asset_id,

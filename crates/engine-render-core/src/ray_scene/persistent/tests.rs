@@ -1,5 +1,5 @@
 use super::*;
-use crate::ray_scene::{deformed_mega::WindRequests, static_emit::StaticEmitCache};
+use crate::ray_scene::{static_emit::StaticEmitCache, wind::WindRequests};
 use anyhow::Result;
 use engine_assets::{FAST_GEO_PAGE_BIT, GeometryMode, StaticFrame, StaticRow};
 use engine_core::AssetId;
@@ -72,6 +72,7 @@ fn fast_geo_id_reuse_removes_stale_blas_until_replacement_is_ready() -> Result<(
     )]);
     let mut frame = StaticFrame {
         fast_geo_pages: vec![page(old)],
+        wind: Some((0, 0)),
         ..Default::default()
     };
     let mut sync = |pool: &mut PersistentRayPool,
@@ -81,9 +82,10 @@ fn fast_geo_id_reuse_removes_stale_blas_until_replacement_is_ready() -> Result<(
      -> Result<(bool, u32)> {
         let base = pool.collect_static_wind(
             frame,
-            Some((0, 0)),
+            frame.wind,
             DVec3::ZERO,
             &mut WindRequests::default(),
+            |_| {},
         );
         pool.begin_frame(DVec3::ZERO);
         let changes = pool.sync_static_pages(
@@ -109,10 +111,12 @@ fn fast_geo_id_reuse_removes_stale_blas_until_replacement_is_ready() -> Result<(
     assert_eq!(pool.patches[0].inst.id_and_mask & 0x00ff_ffff, 0);
     assert_eq!(pool.patches[0].inst.blas, 0xb0);
     assert_eq!(pool.clear_slots, [RAY_DYN_RESERVED as u32]);
+    assert!(pool.wind_hidden_static.contains(RAY_DYN_RESERVED as u32));
     frame.fast_geo_pages[0] = page(new);
     assert_eq!(sync(&mut pool, &frame, &bottom, 2)?, (true, 0));
     assert!(pool.residents.is_empty() && pool.patches.is_empty());
     assert_eq!(pool.clear_slots, [RAY_DYN_RESERVED as u32]);
+    assert!(!pool.wind_hidden_static.contains(RAY_DYN_RESERVED as u32));
     bottom.insert(
         new,
         Blas {
@@ -134,13 +138,23 @@ fn fast_geo_id_reuse_removes_stale_blas_until_replacement_is_ready() -> Result<(
         GeometryMode::Auto,
         &[0.],
     );
+    bottom.get_mut(&old).unwrap().address = 0xd0;
     assert_eq!(sync(&mut pool, &frame, &bottom, 5)?, (true, 1));
     assert_eq!(pool.clear_slots, [RAY_DYN_RESERVED as u32]);
     assert_eq!(pool.patches.len(), 1);
     assert_eq!(pool.patches[0].inst.blas, 0xb0);
+    // A recycled slot restores the current binding once, never the retired 0xa0.
+    frame.wind = None;
+    assert_eq!(sync(&mut pool, &frame, &bottom, 6)?, (false, 0));
+    assert_eq!(pool.patches.len(), 1);
+    assert_eq!(pool.patches[0].inst.blas, 0xd0);
+    assert_eq!(sync(&mut pool, &frame, &bottom, 7)?, (false, 0));
+    assert!(pool.patches.is_empty());
+    frame.wind = Some((0, 0));
+    assert_eq!(sync(&mut pool, &frame, &bottom, 8)?, (false, 1));
     pool.invalidate_all();
     bottom.clear();
-    assert_eq!(sync(&mut pool, &frame, &bottom, 6)?, (true, 0));
+    assert_eq!(sync(&mut pool, &frame, &bottom, 9)?, (true, 0));
     assert_eq!(pool.clear_slots, [RAY_DYN_RESERVED as u32]);
     Ok(())
 }
@@ -269,54 +283,67 @@ fn recycled_material_rebinds_only_the_affected_static_ray_page() -> Result<()> {
 }
 
 #[test]
-fn shared_wind_pose_only_patches_near_cluster_rows_and_restores_departures() -> Result<()> {
-    let origin = DVec3::new(1_000_000_000.125, 0., 0.);
-    let mesh = AssetId(11);
-    // All rows share one wind phase. Slot 2 lies exactly on the outer boundary,
-    // slot 5 is indexed, and slots 6 and 7 belong to the FastGeo ID space.
-    let frame = StaticFrame {
+fn wind_updates_tree_parts_at_all_heights_and_restores_ground_cover_on_exit() -> Result<()> {
+    let origin = DVec3::new(1_000_000_000.125, 42., -2_000_000_000.);
+    let [grass, wood, crown] = [AssetId(11), AssetId(12), AssetId(13)];
+    // All rows share a phase. Slot 2 is at the cutoff and slot 5 uses indexed geometry.
+    let mut frame = StaticFrame {
         pages: vec![
             wind_page(
                 0,
-                mesh,
+                grass,
                 origin,
                 GeometryMode::Auto,
                 &[30., 2., 22., 4., -36.],
             ),
-            wind_page(1, mesh, origin, GeometryMode::Traditional, &[0.]),
+            wind_page(1, grass, origin, GeometryMode::Traditional, &[0.]),
         ],
         fast_geo_pages: vec![wind_page(
             FAST_GEO_PAGE_BIT,
-            mesh,
+            grass,
             origin,
             GeometryMode::ClusterLod,
             &[0., 32.],
         )],
         ..Default::default()
     };
+    // Slots 8..11 and 11..14 are paired stems and crowns at the same roots.
+    for (id, mesh, y, radius) in [(1, wood, 12., 12.), (2, crown, 19., 6.)] {
+        let mut page = wind_page(
+            FAST_GEO_PAGE_BIT | id,
+            mesh,
+            origin,
+            GeometryMode::ClusterLod,
+            &[3., 22., 120.],
+        );
+        let p = Arc::get_mut(&mut page).unwrap();
+        p.center.y += f64::from(y);
+        p.radius += radius;
+        for row in &mut p.rows {
+            row.bounds[1] = y;
+            row.bounds[3] = radius;
+        }
+        frame.fast_geo_pages.push(page);
+    }
     let mut pool = PersistentRayPool::default();
     let mut cache = StaticEmitCache::default();
-    let bottom = HashMap::from([(
-        mesh,
-        Blas {
-            address: 10,
-            data: 20,
-        },
-    )]);
-    let poses = HashMap::from([(
-        (mesh, 3),
-        Blas {
-            address: 11,
-            data: 21,
-        },
-    )]);
-    type SyncSnapshot = (Vec<(usize, u64)>, Vec<usize>, Vec<u64>);
-    let mut sync = |epoch, x, enabled: bool| -> Result<SyncSnapshot> {
+    let blas = |address| Blas {
+        address,
+        data: address + 10,
+    };
+    let bottom = HashMap::from([(grass, blas(10)), (wood, blas(12)), (crown, blas(14))]);
+    let poses = HashMap::from([
+        ((grass, 3), blas(11)),
+        ((wood, 3), blas(13)),
+        ((crown, 3), blas(15)),
+    ]);
+    let mut sync = |epoch, x, height, enabled: bool, expected: &[u64]| -> Result<_> {
         let base = pool.collect_static_wind(
             &frame,
             enabled.then_some((3, 5)),
-            origin + DVec3::X * x,
+            origin + DVec3::new(x, height, 0.),
             &mut WindRequests::default(),
+            |_| {},
         );
         pool.begin_frame(origin);
         let changes = pool.sync_static_pages(
@@ -333,8 +360,8 @@ fn shared_wind_pose_only_patches_near_cluster_rows_and_restores_departures() -> 
             &mut cache,
         )?;
         pool.sync_static_partition_tracking();
-        assert_eq!(changes, (epoch == 1, if enabled { 3 } else { 0 }));
-        assert_eq!(pool.static_high_water, RAY_DYN_RESERVED + 8);
+        assert_eq!(changes, (epoch == 1, expected.len() as u32));
+        assert_eq!(pool.static_high_water, RAY_DYN_RESERVED + 14);
         let mut static_patches = Vec::new();
         let mut dyn_poses = Vec::new();
         for p in &pool.patches {
@@ -346,6 +373,8 @@ fn shared_wind_pose_only_patches_near_cluster_rows_and_restores_departures() -> 
                 dyn_poses.push(p.inst.blas);
             }
         }
+        dyn_poses.sort_unstable();
+        assert_eq!(dyn_poses, expected);
         static_patches.sort_unstable();
         let mut clears = pool
             .clear_slots
@@ -353,35 +382,43 @@ fn shared_wind_pose_only_patches_near_cluster_rows_and_restores_departures() -> 
             .map(|&s| s as usize - RAY_DYN_RESERVED)
             .collect::<Vec<_>>();
         clears.sort_unstable();
-        Ok((static_patches, clears, dyn_poses))
+        Ok((static_patches, clears))
     };
-    // Frame 1: slots 1, 3, 6 enter wind -> emitted dynamically (`11`), static slots cleared once.
+    let all = &[11, 11, 11, 13, 13, 13, 15, 15, 15];
+    let trees = &all[3..];
     assert_eq!(
-        sync(1, 0., true)?,
+        sync(1, 0., 0., true, all)?,
         (
             vec![(0, 10), (2, 10), (4, 10), (5, 10), (7, 10)],
-            vec![1, 3, 6],
-            vec![11, 11, 11],
+            vec![1, 3, 6, 8, 9, 10, 11, 12, 13],
         )
     );
-    // Frame 2: camera moves -> 1, 3, 6 exit wind (restored once); 0, 2, 7 enter (cleared once).
+    let leaving = vec![(1, 10), (3, 10), (6, 10)];
+    let entering = vec![0, 2, 7];
+    assert_eq!(sync(2, 32., 0., true, all)?, (leaving, entering.clone()));
+    assert_eq!(sync(3, 32., 0., true, all)?, (vec![], vec![]));
+    // Flying up releases only the grass slots. Paired tree parts keep swaying.
     assert_eq!(
-        sync(2, 32., true)?,
-        (
-            vec![(1, 10), (3, 10), (6, 10)],
-            vec![0, 2, 7],
-            vec![11, 11, 11],
-        )
+        sync(4, 32., 24., true, trees)?,
+        (vec![(0, 10), (2, 10), (7, 10)], vec![])
     );
-    // Frame 3 (steady wind): ZERO static patches and ZERO static clears!
-    assert_eq!(sync(3, 32., true)?, (vec![], vec![], vec![11, 11, 11]));
-    // Frame 4 (wind disabled): 0, 2, 7 restored once.
-    assert_eq!(
-        sync(4, 32., false)?,
-        (vec![(0, 10), (2, 10), (7, 10)], vec![], vec![])
-    );
-    // Frame 5 (steady static): completely idle.
-    assert_eq!(sync(5, 32., false)?, (vec![], vec![], vec![]));
+    assert_eq!(sync(5, 32., 48., true, trees)?, (vec![], vec![]));
+    assert_eq!(sync(6, 32., 175., true, trees)?, (vec![], vec![]));
+    assert_eq!(sync(7, 32., 0., true, all)?, (vec![], entering));
+    // Disabling wind restores every original binding exactly once.
+    let restored = vec![
+        (0, 10),
+        (2, 10),
+        (7, 10),
+        (8, 12),
+        (9, 12),
+        (10, 12),
+        (11, 14),
+        (12, 14),
+        (13, 14),
+    ];
+    assert_eq!(sync(8, 32., 0., false, &[])?, (restored, vec![]));
+    assert_eq!(sync(9, 32., 0., false, &[])?, (vec![], vec![]));
     Ok(())
 }
 

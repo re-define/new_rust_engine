@@ -1,18 +1,19 @@
 //! Persistent static & FastGeo ray page synchronization (`sync_static_pages`), slot-range
-//! free-list management, and near-field static wind BLAS overrides.
+//! free-list management, and static wind BLAS overrides.
 
 use super::{
-    ABSENT, MAX_RAY_INSTANCES, PersistentRayPool, RAY_DYN_RESERVED, RAY_STATIC_CAPACITY,
+    ABSENT, MAX_RAY_INSTANCES, PersistentRayPool, RAY_DYN_RESERVED, RAY_STATIC_CAPACITY, RayPatch,
     RayResidentPage,
 };
 use crate::ray_scene::RayMaterial;
 use crate::ray_scene::dag_blas::DagBlasPool;
-use crate::ray_scene::deformed_mega::{WIND_OUTER_M, WindRequests};
 use crate::ray_scene::static_emit::StaticEmitCache;
 use crate::ray_scene::surfaces::{Blas, Surface};
+use crate::ray_scene::wind::{WindMap, WindRange, WindRequests};
 use anyhow::{Result, ensure};
 use engine_assets::{
-    FAST_GEO_PAGE_BIT, FOLIAGE_BONE_COUNT, GeometryMode, MaterialKey, StaticFrame, StaticPage,
+    FAST_GEO_PAGE_BIT, FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, GeometryMode, MaterialKey,
+    StaticFrame, StaticPage,
 };
 use engine_core::AssetId;
 use glam::{DVec3, Vec3};
@@ -20,11 +21,80 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+/// Sparse set of suppressed static slots. The slot number is already dense
+/// and bounded. Keep one original patch per active override and walk only
+/// those entries when restoring departures, even after a camera cut.
+#[derive(Default)]
+pub(super) struct HiddenWind {
+    indices: Vec<u32>,
+    saved: Vec<(u64, RayPatch)>,
+}
+
+impl HiddenWind {
+    fn slot(patch: &RayPatch) -> usize {
+        (patch.inst.id_and_mask & 0x00ff_ffff) as usize - RAY_DYN_RESERVED
+    }
+
+    pub(super) fn contains(&self, slot: u32) -> bool {
+        self.indices
+            .get(slot as usize - RAY_DYN_RESERVED)
+            .is_some_and(|&i| i != ABSENT)
+    }
+
+    /// Returns true on entry, when the static slot still needs clearing.
+    fn suppress(&mut self, patch: RayPatch, epoch: u64) -> bool {
+        let slot = Self::slot(&patch);
+        debug_assert!(slot < RAY_STATIC_CAPACITY);
+        if slot >= self.indices.len() {
+            self.indices.resize(slot + 1, ABSENT);
+        }
+        let i = &mut self.indices[slot];
+        if *i != ABSENT {
+            self.saved[*i as usize].0 = epoch;
+            return false;
+        }
+        *i = self.saved.len() as u32;
+        self.saved.push((epoch, patch));
+        true
+    }
+
+    fn remove(&mut self, slot: u32) -> Option<RayPatch> {
+        let index = self.indices.get_mut(slot as usize - RAY_DYN_RESERVED)?;
+        if *index == ABSENT {
+            return None;
+        }
+        let i = std::mem::replace(index, ABSENT) as usize;
+        let (_, patch) = self.saved.swap_remove(i);
+        if let Some((_, moved)) = self.saved.get(i) {
+            self.indices[Self::slot(moved)] = i as u32;
+        }
+        Some(patch)
+    }
+
+    fn clear(&mut self) {
+        self.saved.clear();
+        self.indices.clear();
+    }
+
+    fn restore_expired(&mut self, epoch: u64, mut restore: impl FnMut(RayPatch)) {
+        let mut i = 0;
+        while i < self.saved.len() {
+            let (seen, patch) = &self.saved[i];
+            if *seen == epoch {
+                i += 1;
+            } else {
+                let slot = patch.inst.id_and_mask & 0x00ff_ffff;
+                restore(self.remove(slot).expect("active wind slot"));
+            }
+        }
+    }
+}
+
 /// Frame inputs for [`PersistentRayPool::sync_static_pages`].
 pub(in crate::ray_scene) struct StaticSyncInput<'a> {
     pub blocks: &'a StaticFrame,
     pub bottom: &'a HashMap<AssetId, Blas>,
-    pub wind_map: &'a HashMap<(AssetId, u32), Blas>,
+    pub wind_map: &'a WindMap,
     pub wind_base: Option<u32>,
     pub materials: &'a dyn Fn(MaterialKey) -> RayMaterial,
     pub surface_edits: u32,
@@ -61,7 +131,7 @@ impl PersistentRayPool {
         for range in ranges {
             for slot in range.clone() {
                 let s = slot as u32;
-                self.wind_hidden_static.remove(&s);
+                self.wind_hidden_static.remove(s);
                 self.push_static_clear(s);
             }
             self.free_ranges.push(range);
@@ -160,7 +230,7 @@ impl PersistentRayPool {
     /// instance of a mesh that happens to share one of the wind phases.
     /// Also invokes `on_page_mesh` once per static/FastGeo page so callers can fuse
     /// mesh touching into the same walk.
-    pub(in crate::ray_scene) fn collect_static_wind_and_touch(
+    pub(in crate::ray_scene) fn collect_static_wind(
         &mut self,
         blocks: &StaticFrame,
         bases: Option<(u32, u32)>,
@@ -177,40 +247,46 @@ impl PersistentRayPool {
             if !page.wind || page.policy.mode == GeometryMode::Traditional {
                 continue;
             }
-            let limit = f64::from(page.radius + WIND_OUTER_M);
-            if (page.center - camera).length_squared() >= limit * limit {
-                continue;
-            }
+            // A page can contain a whole forest cell, but has only one mesh
+            // and a fixed number of palettes. Hash each occupied phase once.
+            let mut ranges: [Option<WindRange>; FOLIAGE_WIND_VARIANTS] =
+                [None; FOLIAGE_WIND_VARIANTS];
             let delta = (page.origin - camera).as_vec3();
             for (i, row) in page.rows.iter().enumerate() {
-                if row.wind_offset == u32::MAX {
+                let offset = row.wind_offset as usize;
+                if offset >= FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT
+                    || !offset.is_multiple_of(FOLIAGE_BONE_COUNT)
+                {
                     continue;
                 }
                 let [x, y, z] = row.model;
-                let pos = Vec3::new(x[3], y[3], z[3]) + delta;
-                if requests.observe(
-                    page.mesh,
-                    base + row.wind_offset,
-                    previous + row.wind_offset,
-                    FOLIAGE_BONE_COUNT as u32,
-                    pos.length_squared(),
-                ) {
+                let pivot = Vec3::new(x[3], y[3], z[3]) + delta;
+                if let Some(range) =
+                    WindRange::for_instance(pivot, row.bounds[1] - y[3], row.bounds[3])
+                {
+                    let phase = &mut ranges[offset / FOLIAGE_BONE_COUNT];
+                    if let Some(old) = phase {
+                        old.merge(range);
+                    } else {
+                        *phase = Some(range);
+                    }
                     self.wind_rows.push((page.id, i));
+                }
+            }
+            for (variant, range) in ranges.into_iter().enumerate() {
+                if let Some(range) = range {
+                    let offset = (variant * FOLIAGE_BONE_COUNT) as u32;
+                    requests.observe(
+                        page.mesh,
+                        base + offset,
+                        previous + offset,
+                        FOLIAGE_BONE_COUNT as u32,
+                        range,
+                    );
                 }
             }
         }
         bases.and_then(|(base, _)| (!self.wind_rows.is_empty()).then_some(base))
-    }
-
-    #[cfg(test)]
-    pub(in crate::ray_scene) fn collect_static_wind(
-        &mut self,
-        blocks: &StaticFrame,
-        bases: Option<(u32, u32)>,
-        camera: DVec3,
-        requests: &mut WindRequests,
-    ) -> Option<u32> {
-        self.collect_static_wind_and_touch(blocks, bases, camera, requests, |_| {})
     }
 
     /// Incrementally synchronize static/FastGeo ray pages into persistent GPU slots.
@@ -340,7 +416,7 @@ impl PersistentRayPool {
             replacement.ranges = std::mem::take(&mut old.ranges);
             for r in &replacement.ranges {
                 for s in r.clone() {
-                    self.wind_hidden_static.remove(&(s as u32));
+                    self.wind_hidden_static.remove(s as u32);
                 }
             }
         }
@@ -405,11 +481,7 @@ impl PersistentRayPool {
         }
     }
 
-    fn patch_wind(
-        &mut self,
-        wind_base: Option<u32>,
-        wind_map: &HashMap<(AssetId, u32), Blas>,
-    ) -> u32 {
+    fn patch_wind(&mut self, wind_base: Option<u32>, wind_map: &WindMap) -> u32 {
         let epoch = self.sync_epoch;
         let mut wind_hits = 0u32;
         if let Some(base) = wind_base.filter(|_| !wind_map.is_empty()) {
@@ -430,10 +502,14 @@ impl PersistentRayPool {
                 // ranges once, skipping ineligible rows within the same page.
                 let mut slots = ranges.iter().cloned().flatten();
                 let mut next_row = 0;
+                let mut poses = [None; FOLIAGE_WIND_VARIANTS];
                 for &(_, i) in page_rows {
                     let page = &self.residents[idx].page;
                     let row = &page.rows[i];
-                    let Some(&pose) = wind_map.get(&(page.mesh, base + row.wind_offset)) else {
+                    let phase = row.wind_offset as usize / FOLIAGE_BONE_COUNT;
+                    let Some(pose) = *poses[phase].get_or_insert_with(|| {
+                        wind_map.get(&(page.mesh, base + row.wind_offset)).copied()
+                    }) else {
                         continue;
                     };
                     let static_slot = slots
@@ -447,7 +523,7 @@ impl PersistentRayPool {
                     wind_hits += 1;
                     if self.dyn_count < RAY_DYN_RESERVED {
                         // Emit the wind pose into `PTLAS_PARTITION_GLOBAL` (`0..dyn_count`) so
-                        // steady-state near-field wind NEVER dirties dense 128m static partitions.
+                        // steady-state wind does not dirty dense 128m static partitions.
                         self.emit_dynamic_pretransposed(
                             orig_patch.inst.transform,
                             pose,
@@ -457,18 +533,12 @@ impl PersistentRayPool {
                                 casts,
                             },
                         );
-                        if let Some((seen, _)) = self.wind_hidden_static.get_mut(&static_slot) {
-                            // Static slot is already cleared (`blas == 0`) from an earlier frame.
-                            *seen = epoch;
-                        } else {
-                            // Wind entry: clear static slot once and remember original static patch.
+                        if self.wind_hidden_static.suppress(orig_patch, epoch) {
                             self.push_static_clear(static_slot);
-                            self.wind_hidden_static
-                                .insert(static_slot, (epoch, orig_patch));
                         }
                     } else {
                         // Dynamic global partition full: fall back to in-place static slot override.
-                        if let Some((_, saved)) = self.wind_hidden_static.remove(&static_slot) {
+                        if let Some(saved) = self.wind_hidden_static.remove(static_slot) {
                             orig_patch = saved;
                         }
                         self.wind_fallback_restores.push(orig_patch);
@@ -482,19 +552,9 @@ impl PersistentRayPool {
             self.wind_rows = rows;
         }
 
-        // Wind exit: restore static slots that left near-field wind once.
-        let mut restores = Vec::new();
-        self.wind_hidden_static.retain(|_, (seen, orig_patch)| {
-            if *seen == epoch {
-                true
-            } else {
-                restores.push(*orig_patch);
-                false
-            }
-        });
-        for orig_patch in restores {
-            self.push_static_patch(orig_patch);
-        }
+        let mut hidden = std::mem::take(&mut self.wind_hidden_static);
+        hidden.restore_expired(epoch, |patch| self.push_static_patch(patch));
+        self.wind_hidden_static = hidden;
         wind_hits
     }
 }

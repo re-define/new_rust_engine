@@ -20,6 +20,10 @@ const RESIDENT: usize = offset_of!(GpuPagedClusterGroup, resident_page_cluster);
 pub(super) struct PageFlags {
     offset: u32,
     words: Vec<u32>,
+    // Upper bound for cs_deform_select at error zero. A positive-error
+    // triangle contributes only while its finer streaming page is absent.
+    pub(super) fine_skin_clusters: u32,
+    leaf_only: Box<[bool]>,
 }
 
 impl PageFlags {
@@ -61,6 +65,12 @@ impl PageFlags {
         let stride = size_of::<GpuMeshlet>();
         let count = (hdr.cluster_count as usize).min(payload.len().saturating_sub(start) / stride);
         let mut flags = Vec::with_capacity(count);
+        let mut fine_skin_clusters = 0;
+        let mut leaf_only = if hdr.skin_verts_off != 0 && hdr.vertices_off != 0 {
+            vec![false; count].into_boxed_slice()
+        } else {
+            Box::default()
+        };
         for c in 0..count {
             let off = start + c * stride;
             let m = bytemuck::pod_read_unaligned::<GpuMeshlet>(&payload[off..off + stride]);
@@ -70,17 +80,32 @@ impl PageFlags {
                 word = (word & !JOINT_BITS) | Self::brick_joint_bits(payload, &hdr, &m);
                 let dst = off + FLAGS;
                 payload[dst..dst + 4].copy_from_slice(&word.to_le_bytes());
+            } else if let Some(toggle) = leaf_only.get_mut(c) {
+                *toggle = m.cluster_error > 0.0;
+                fine_skin_clusters +=
+                    u32::from(!*toggle || word & MESHLET_FLAG_STREAMING_LEAF != 0);
             }
             flags.push(word);
         }
         Self {
             offset: hdr.meshlets_off,
             words: flags,
+            fine_skin_clusters,
+            leaf_only,
         }
     }
 
     fn set_leaf(&mut self, local: usize, leaf: bool) -> Option<(usize, u32)> {
         let word = self.words.get_mut(local)?;
+        if self.leaf_only.get(local) == Some(&true)
+            && (*word & MESHLET_FLAG_STREAMING_LEAF != 0) != leaf
+        {
+            if leaf {
+                self.fine_skin_clusters += 1;
+            } else {
+                self.fine_skin_clusters -= 1;
+            }
+        }
         if leaf {
             *word |= MESHLET_FLAG_STREAMING_LEAF;
         } else {
@@ -250,9 +275,12 @@ impl PageWrites {
                     };
                     (Slot::Stream(i), &mut p.flags)
                 };
+                let before = flags.fine_skin_clusters;
                 if let Some((offset, word)) =
                     flags.set_leaf(parent.parent_local_cluster as usize, !installing)
                 {
+                    asset.fine_skin_clusters =
+                        asset.fine_skin_clusters - before + flags.fine_skin_clusters;
                     self.patch_flag(slot, offset, word);
                 }
             }
@@ -323,8 +351,8 @@ mod tests {
             ..Default::default()
         };
         let meshes = [
-            mesh(0, 4),
             mesh(2, 3),
+            mesh(0, 4),
             mesh(5, 2),
             mesh(6, 2),
             GpuMeshlet {
@@ -341,17 +369,24 @@ mod tests {
         let mut data = bytemuck::bytes_of(&header).to_vec();
         data.extend_from_slice(bytemuck::cast_slice(&meshes));
         data.extend_from_slice(bytemuck::cast_slice(&bricks));
-        let PageFlags {
-            offset,
-            words: flags,
-        } = PageFlags::prepare(&mut data, 91);
+        let mut flags = PageFlags::prepare(&mut data, 91);
         let expected = original | (((1 << 11) | (1 << 8) | 1) << DAG_BRICK_JOINT_SHIFT);
-        assert_eq!(flags, [expected, original, original, original, 0xffff_0000]);
-        let hdr: GpuGeomPageHeader = bytemuck::pod_read_unaligned(&data[..offset as usize]);
+        assert_eq!(
+            flags.words,
+            [original, expected, original, original, 0xffff_0000]
+        );
+        let hdr: GpuGeomPageHeader = bytemuck::pod_read_unaligned(&data[..flags.offset as usize]);
         assert_eq!(hdr.runtime_asset_id, 91);
-        let first = offset as usize + FLAGS;
-        assert_eq!(&data[first..first + 4], &expected.to_le_bytes());
-        assert_eq!(PageFlags::prepare(&mut data, 19).words, flags);
+        let offset = header.meshlets_off as usize + size_of::<GpuMeshlet>() + FLAGS;
+        assert_eq!(&data[offset..offset + 4], &expected.to_le_bytes());
+        // Installing and evicting children must preserve the baked joint mask.
+        assert_eq!(
+            flags.set_leaf(1, false),
+            Some((offset, expected & !MESHLET_FLAG_STREAMING_LEAF))
+        );
+        assert_eq!(flags.set_leaf(1, true), Some((offset, expected)));
+        assert_eq!(flags.set_leaf(meshes.len(), true), None);
+        assert_eq!(PageFlags::prepare(&mut data, 19).words, flags.words);
     }
 
     #[test]
@@ -400,18 +435,38 @@ mod tests {
     }
 
     #[test]
-    fn replacing_only_the_leaf_bit_preserves_joint_and_child_fields() {
-        let original = (0xa15b << 16) | MESHLET_FLAG_VOXEL_BRICKS | (1 << DAG_BRICK_JOINT_SHIFT);
-        let mut flags = PageFlags {
-            offset: 80,
-            words: vec![0, original],
+    fn finest_skin_bound_tracks_only_triangle_parents_that_change_cut() {
+        let header = GpuGeomPageHeader {
+            cluster_count: 4,
+            meshlets_off: size_of::<GpuGeomPageHeader>() as u32,
+            vertices_off: 320,
+            skin_verts_off: 416,
+            ..Default::default()
         };
-        let offset = 80 + size_of::<GpuMeshlet>() + FLAGS;
-        assert_eq!(
-            flags.set_leaf(1, true),
-            Some((offset, original | MESHLET_FLAG_STREAMING_LEAF))
-        );
-        assert_eq!(flags.set_leaf(1, false), Some((offset, original)));
-        assert_eq!(flags.set_leaf(2, true), None);
+        let mut payload = bytemuck::bytes_of(&header).to_vec();
+        for (error, flags) in [
+            (0., MESHLET_FLAG_STREAMING_LEAF),
+            (0.1, MESHLET_FLAG_STREAMING_LEAF),
+            (0.1, 0),
+            (0., MESHLET_FLAG_VOXEL_BRICKS),
+        ] {
+            payload.extend_from_slice(bytemuck::bytes_of(&GpuMeshlet {
+                flags,
+                cluster_error: error,
+                vertex_off_and_cnt: GpuMeshlet::pack_vertex_off_and_cnt(0, 3, 0),
+                ..Default::default()
+            }));
+        }
+        payload.resize(448, 0);
+        let mut flags = PageFlags::prepare(&mut payload, 7);
+        assert_eq!(flags.fine_skin_clusters, 2);
+        for i in [0, 1, 1, 3] {
+            flags.set_leaf(i, false).unwrap();
+        }
+        assert_eq!(flags.fine_skin_clusters, 1);
+        for i in [2, 2, 1, 0, 3] {
+            flags.set_leaf(i, true).unwrap();
+        }
+        assert_eq!(flags.fine_skin_clusters, 3);
     }
 }

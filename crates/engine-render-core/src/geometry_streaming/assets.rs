@@ -117,6 +117,7 @@ impl GeometryStreamingSystem {
             root_uploaded: asset.root_pages_uploaded >= asset.num_root_pages,
             root_clusters: asset.root_clusters.max(1),
             resident_clusters: asset.resident_clusters.max(1),
+            fine_skin_clusters: asset.fine_skin_clusters,
             multi_tier: asset.multi_tier,
             has_skin_stream: asset.has_skin_stream,
         })
@@ -342,6 +343,12 @@ impl GeometryStreamingSystem {
             self.ready_stream_pages.push(ready);
         }
         let root_clusters: u32 = meta.page_states[..nr].iter().map(|s| s.cluster_count).sum();
+        // Shared roots have no streaming children or mutable leaf bits.
+        let fine_skin_clusters = if roots.first().is_some_and(|r| r.shared_bin.is_some()) {
+            root_clusters
+        } else {
+            roots.iter().map(|r| r.flags.fine_skin_clusters).sum()
+        };
         let bounds_radius = meta
             .bvh_nodes
             .first()
@@ -414,6 +421,7 @@ impl GeometryStreamingSystem {
             root_pages_uploaded: 0,
             root_clusters,
             resident_clusters: root_clusters,
+            fine_skin_clusters,
             num_streaming_pages: meta.num_streaming_pages,
             has_voxel_bricks,
             has_skin_stream: meta.has_skin_stream,

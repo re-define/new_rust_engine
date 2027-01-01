@@ -1,7 +1,5 @@
 use super::dag_blas::{DAG_BLAS_TAG_BIT, DagBlasPool};
-use super::deformed_mega::{
-    DEFORM_BLAS_TAG_BIT, DeformedMegaPool, WIND_INNER_M, WIND_OUTER_M, wind_strength,
-};
+use super::deformed_mega::{DEFORM_BLAS_TAG_BIT, DeformedMegaPool};
 use super::static_emit::static_row_transform;
 use super::*;
 
@@ -36,7 +34,7 @@ fn ray_page_tables_read_the_packet_that_contains_both_bank_arrays() {
 }
 
 #[test]
-fn indirect_blas_tags_and_wind_strength_are_disjoint_and_monotonic() {
+fn indirect_blas_tags_are_disjoint_and_pose_headers_have_fixed_stride() {
     let static_tag = DagBlasPool::encode_indirect_blas(42);
     let deform_tag = DeformedMegaPool::encode_indirect_blas(42);
     assert_ne!(static_tag & DAG_BLAS_TAG_BIT, 0);
@@ -47,13 +45,6 @@ fn indirect_blas_tags_and_wind_strength_are_disjoint_and_monotonic() {
         DeformedMegaPool::pose_header_bda(0x1000, 3),
         0x1000 + 3 * 32
     );
-
-    assert_eq!(wind_strength(0.0), 1.0);
-    assert_eq!(wind_strength(WIND_INNER_M), 1.0);
-    assert_eq!(wind_strength(WIND_OUTER_M), 0.0);
-    assert_eq!(wind_strength(WIND_OUTER_M + 5.0), 0.0);
-    let mid = wind_strength(0.5 * (WIND_INNER_M + WIND_OUTER_M));
-    assert!((mid - 0.5).abs() < 1e-6);
 }
 
 #[test]

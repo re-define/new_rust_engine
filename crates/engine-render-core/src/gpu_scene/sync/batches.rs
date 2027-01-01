@@ -40,6 +40,18 @@ struct DrawMotion {
     motion_invalid: bool,
 }
 
+fn item_draw_flags(item: crate::RenderItem<'_>) -> u32 {
+    let geometry = item.geometry();
+    let static_wind = geometry.wind
+        && !item.dynamic()
+        && !crate::snapshot::tall_wind(crate::snapshot::wind_center_height(item));
+    draw_flags(
+        geometry.cast_shadow,
+        item.bounds().radius >= FAR_SHADOW_MIN_RADIUS_M,
+        static_wind,
+    ) | (u32::from(geometry.coverage) << 24)
+}
+
 fn build_draw_instance(
     ctx: &SyncContext,
     item: &crate::RenderItem<'_>,
@@ -259,11 +271,7 @@ impl GpuSceneCache {
             let item = arc_cols.item(row_idx);
             let geometry = item.geometry();
             c_foliage += u32::from(geometry.wind);
-            let flags = draw_flags(
-                geometry.cast_shadow,
-                item.bounds().radius >= FAR_SHADOW_MIN_RADIUS_M,
-                geometry.wind,
-            ) | (u32::from(geometry.coverage) << 24);
+            let flags = item_draw_flags(item);
             let sk = *item.skin();
             let (skin_off, prev_skin_off, skin_cnt) =
                 resolve_skin_slice(&sk, ctx.uploaded_skin_count);
@@ -463,13 +471,8 @@ impl GpuSceneCache {
     ) -> Result<()> {
         for row_idx in range {
             let item = cols.item(row_idx);
-            let geometry = item.geometry();
-            acc.skeletal_foliage_cnt += u32::from(geometry.wind);
-            let flags = draw_flags(
-                geometry.cast_shadow,
-                item.bounds().radius >= FAR_SHADOW_MIN_RADIUS_M,
-                geometry.wind && !item.dynamic(),
-            ) | (u32::from(geometry.coverage) << 24);
+            acc.skeletal_foliage_cnt += u32::from(item.geometry().wind);
+            let flags = item_draw_flags(item);
 
             let Some(resolved) =
                 self.resolve_item_draw(ctx, &item, flags, assets, &mut acc.indexed, run_cache)?
