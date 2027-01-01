@@ -279,7 +279,12 @@ impl SimRuntime {
             .view_coverage
             .map_or(cfg.chunk_size_m, |c| c.prediction_limit_m);
         let lead = if continuous {
-            (delta * f64::from(cfg.lookahead_s / dt.max(0.001))).clamp_length_max(f64::from(limit))
+            let horizon = if self.synchronous_streaming {
+                cfg.lookahead_s
+            } else {
+                self.world.streaming_lookahead_s()
+            };
+            (delta * f64::from(horizon / dt.max(0.001))).clamp_length_max(f64::from(limit))
         } else {
             DVec3::ZERO
         };

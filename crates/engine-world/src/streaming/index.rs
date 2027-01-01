@@ -45,16 +45,21 @@ impl StreamPlan {
         weighted_sources: &'a [StreamingSource],
     ) -> impl Iterator<Item = (IVec3, i32)> + 'a {
         let cfg = &self.cfg;
-        let sources = self.sources;
         let size = f64::from(cfg.chunk_size_m);
         let radius = move |rad_m: f32| (f64::from(rad_m) / size).ceil() as i32;
 
         let r = radius(self.search_radius());
-        let windows = [
-            (cfg.chunk_coord(sources.view), r),
-            (cfg.chunk_coord(sources.predicted), r),
-            (cfg.chunk_coord(sources.authority), r),
-        ];
+        let windows = self.anchors().flat_map(move |sources| {
+            let windows = [
+                (cfg.chunk_coord(sources.view), r),
+                (cfg.chunk_coord(sources.predicted), r),
+                (cfg.chunk_coord(sources.authority), r),
+            ];
+            windows
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(i, entry)| (!windows[..i].contains(&entry)).then_some(entry))
+        });
         let extra_windows = extra
             .iter()
             .map(move |&origin| (cfg.chunk_coord(origin), r))
@@ -69,11 +74,7 @@ impl StreamPlan {
                 };
                 (cfg.chunk_coord(s.position), radius(rad_m))
             }));
-        let distinct = windows
-            .into_iter()
-            .enumerate()
-            .filter_map(move |(i, entry)| (!windows[..i].contains(&entry)).then_some(entry));
-        distinct.chain(extra_windows)
+        windows.chain(extra_windows)
     }
 }
 
@@ -212,7 +213,6 @@ impl StreamIndex {
         weighted_sources: &[StreamingSource],
     ) {
         let cfg = &plan.cfg;
-        let sources = plan.sources;
         self.candidates.clear();
         self.candidates.extend(self.resident.iter().copied());
         for (c, rad) in plan.search_windows(extra, weighted_sources) {
@@ -229,11 +229,13 @@ impl StreamIndex {
         }
         if !self.lh_grid.is_empty() {
             let search_r = f64::from(plan.search_radius());
-            let anchors = [sources.view, sources.predicted, sources.authority];
-            let distinct = anchors
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &pos)| (!anchors[..i].contains(&pos)).then_some(pos));
+            let distinct = plan.anchors().flat_map(|sources| {
+                let anchors = [sources.view, sources.predicted, sources.authority];
+                anchors
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(move |(i, pos)| (!anchors[..i].contains(&pos)).then_some(pos))
+            });
             for anchor in distinct.chain(extra.iter().copied()) {
                 collect_lh_candidates(
                     &self.lh_grid,

@@ -1,7 +1,7 @@
 //! Three-state cell residency demand evaluation, velocity/look-vector sorting priority,
 //! and weighted `StreamingSource` anchor merging for `StreamPlan`.
 
-use super::{StreamPlan, box_directional_align, ground};
+use super::{CameraDemand, StreamPlan, box_directional_align, ground};
 use crate::streaming::{ChunkResidency, StreamingSource};
 use glam::{DVec2, DVec3, IVec3};
 
@@ -114,19 +114,12 @@ impl StreamPlan {
             )
         };
 
-        let eval_anchor = |eye: DVec3, use_view: bool| -> Demand {
+        let eval_anchor = |eye: DVec3, camera: Option<&CameraDemand>| -> Demand {
             let (delta, xz_dist_sq, distance_sq) = box_distance_sq(center, half, y_span, eye);
-            let gain = if use_view {
-                self.view.gain(delta, half, xz_dist_sq)
-            } else {
-                0.0
-            };
-            let detail_extra = if use_view {
-                cfg.view_coverage
-                    .map_or(0.0, |c| f64::from(c.detail_ahead_m) * gain)
-            } else {
-                0.0
-            };
+            let gain = camera.map_or(0., |v| v.view.gain(delta, half, xz_dist_sq));
+            let detail_extra = cfg
+                .view_coverage
+                .map_or(0.0, |c| f64::from(c.detail_ahead_m) * gain);
             let activate_r = radius(Activated, cfg.loading_range_m) + detail_extra;
             let load_r = radius(Loaded, cfg.preload_radius_m()) + detail_extra;
             let state = if distance_sq <= activate_r * activate_r {
@@ -138,11 +131,7 @@ impl StreamPlan {
             };
             let sort_priority = self.velocity_angle_priority(
                 ground(eye),
-                if use_view {
-                    self.motion_axis
-                } else {
-                    DVec2::ZERO
-                },
+                camera.map_or(DVec2::ZERO, |v| v.motion_axis),
                 center,
                 half,
                 load_r.max(1.0),
@@ -156,33 +145,30 @@ impl StreamPlan {
             }
         };
 
-        let mut best = eval_anchor(self.sources.view, true);
-        if self.sources.predicted != self.sources.view {
-            let ahead = eval_anchor(self.sources.predicted, true);
-            if ahead.state > best.state
-                || (ahead.state == best.state && ahead.sort_priority < best.sort_priority)
-            {
-                best.state = best.state.max(ahead.state);
-                best.distance_sq = best.distance_sq.min(ahead.distance_sq);
-                best.gain = best.gain.max(ahead.gain);
-                best.source_weight = best.source_weight.max(ahead.source_weight);
-                best.sort_priority = best.sort_priority.min(ahead.sort_priority);
-            }
-        }
-        let mut merge_origin = |origin: DVec3| {
-            let other = eval_anchor(origin, false);
+        let mut best = eval_anchor(self.primary.sources.view, Some(&self.primary));
+        let mut merge = |other: Demand| {
             if other.state > best.state {
                 best = other;
             } else if other.state == best.state {
                 best.distance_sq = best.distance_sq.min(other.distance_sq);
                 best.sort_priority = best.sort_priority.min(other.sort_priority);
+                best.gain = best.gain.max(other.gain);
             }
         };
-        if self.sources.authority != self.sources.view {
-            merge_origin(self.sources.authority);
+        for camera in &self.secondary {
+            merge(eval_anchor(camera.sources.view, Some(camera)));
+        }
+        for camera in self.cameras() {
+            let sources = camera.sources;
+            if sources.predicted != sources.view {
+                merge(eval_anchor(sources.predicted, Some(camera)));
+            }
+            if sources.authority != sources.view {
+                merge(eval_anchor(sources.authority, None));
+            }
         }
         for &origin in extra {
-            merge_origin(origin);
+            merge(eval_anchor(origin, None));
         }
         best
     }

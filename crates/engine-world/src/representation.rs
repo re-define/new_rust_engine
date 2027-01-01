@@ -327,7 +327,6 @@ impl RepresentationIndex {
             output: &mut self.selection,
             frame: self.frame,
             plan,
-            projection: plan.focal_px() / f64::from(self.config.max_error_px),
             dt,
             has_active_retention: false,
             has_unready_detail_cell,

@@ -71,21 +71,21 @@ impl Roots {
                 visitor.visit(id);
             }
         } else {
-            let bounds = visitor.plan.render_bounds(visitor.config.prewarm_m);
-            self.query(0, bounds, visitor);
+            self.query(0, visitor);
         }
     }
     fn query<F: Fn(glam::DVec3, glam::DVec3) -> bool>(
         &mut self,
         index: usize,
-        bounds: (DVec2, DVec2),
         visitor: &mut Visitor<'_, F>,
     ) -> bool {
         let g = &self.groups[index];
         // Keep descending into outgoing subtrees while their individual
         // retention timers are running. A synchronous cut drops that history.
         if (!g.active || visitor.dt.is_none())
-            && (g.max.cmplt(bounds.0).any() || g.min.cmpgt(bounds.1).any())
+            && !visitor
+                .plan
+                .overlaps_render_bounds(g.min, g.max, visitor.config.prewarm_m)
         {
             self.groups[index].active = false;
             return false;
@@ -99,8 +99,8 @@ impl Roots {
             live
         } else {
             let right = g.right;
-            let left_active = self.query(index + 1, bounds, visitor);
-            let right_active = self.query(right, bounds, visitor);
+            let left_active = self.query(index + 1, visitor);
+            let right_active = self.query(right, visitor);
             left_active || right_active
         };
         self.groups[index].active = active;

@@ -48,6 +48,7 @@ fn promoted_runtime_delta_keeps_its_original_slot_across_sync_and_staged_reloads
         4
     );
     let id = w.query::<crate::NameComponent>().next().unwrap().0;
+    let key = w.persistent_id(id).unwrap();
     let pos = DVec3::X * (f64::from(w.config.chunk_size_m) + 20.);
     w.set_world_transform(id, pos, Quat::IDENTITY, None);
     assert_eq!(w.migrate_dirty()?, 1);
@@ -65,7 +66,21 @@ fn promoted_runtime_delta_keeps_its_original_slot_across_sync_and_staged_reloads
         assert_eq!(w.query::<crate::NameComponent>().count(), 1);
         assert_eq!(w.world_position(id), Some(pos));
         assert_eq!(w.persisted_custom_state(id), Some([17].as_slice()));
+        assert_eq!(
+            w.resolve_persistent_id(key),
+            crate::EntityResolution::Resident(id)
+        );
     }
+    w.despawn(id);
+    w.unload_chunk(IVec3::ZERO);
+    w.persistence_mut().clear_chunk(IVec3::ZERO);
+    w.persistence_mut()
+        .add_runtime_entity(IVec3::ZERO, EntitySpawnDesc::default(), vec![18]);
+    w.stream_sync(near)?;
+    assert_eq!(
+        w.resolve_persistent_id(key),
+        crate::EntityResolution::Missing
+    );
     Ok(())
 }
 
@@ -258,6 +273,14 @@ fn loaded_to_activated_is_zero_io_toggle_preserving_entities_and_components() ->
     let block = w.location(id).unwrap().block_id;
     assert!(!w.is_entity_activated(id));
     w.insert_component(id, 7_u32);
+    // A late physics/animation update can still carry a valid handle after
+    // demotion. A preload must stay inert until it is activated again.
+    let active_tags = EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE;
+    w.set_entity_sim_active(id, true);
+    w.set_tags(id, w.get_row(id).unwrap().tags | active_tags);
+    assert_eq!(w.query_active::<u32>().count(), 0);
+    assert!(!w.get_row(id).unwrap().tags.intersects(active_tags));
+    assert!(w.peek_messages(&phys_cursor).next().is_none());
 
     // Toggle Loaded -> Activated -> Loaded 3 times: zero entities committed, same EntityId & BlockId!
     for _ in 0..3 {
@@ -352,6 +375,67 @@ fn promoted_shared_actor_does_not_hide_detail_slot_with_the_same_index() -> Resu
     w.despawn(id);
     w.update_streaming(DVec3::Z * 4000.)?;
     assert_eq!(w.update_streaming(DVec3::ZERO)?.committed_entities, 2);
+    Ok(())
+}
+
+#[test]
+fn oversized_layers_toggle_and_retire_individually_without_splitting_visibility() -> Result<()> {
+    let mut w = World::new(
+        StreamingConfig {
+            max_spawns_per_frame: 2,
+            ..Default::default()
+        },
+        2,
+    )?;
+    for x in [-1, 0] {
+        let coord = IVec3::X * x;
+        w.register_chunk_blueprint(ChunkBlueprint {
+            coord,
+            detail_entities: vec![
+                EntitySpawnDesc {
+                    world_position: w.chunk_origin(coord) + DVec3::ONE,
+                    name: "entity".into(),
+                    ..Default::default()
+                };
+                5
+            ],
+            ..Default::default()
+        });
+    }
+    let near = StreamSources::camera(DVec3::ZERO);
+    let warm = StreamSources::camera(DVec3::Z * 440.);
+    let far = StreamSources::camera(DVec3::Z * 2000.);
+    let loaded = w.stream_sync(warm)?;
+    assert_eq!((loaded.published_entities, loaded.loaded_chunks), (10, 2));
+    for remaining in [1, 0] {
+        let s = w.stream_frame(near)?;
+        assert_eq!((s.toggled_entities, s.deferred_transitions), (5, remaining));
+        assert_eq!(
+            w.query_activated::<crate::NameComponent>().count(),
+            (10 - remaining * 5) as usize
+        );
+    }
+    let ids = w
+        .query::<crate::NameComponent>()
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    let exiting = w.stream_frame(far)?;
+    assert_eq!(
+        (exiting.loaded_chunks, exiting.deferred_transitions),
+        (1, 2)
+    );
+    assert_eq!(w.stream_frame(near)?.toggled_entities, 5);
+    assert!(ids.iter().all(|&id| w.is_entity_activated(id)));
+    let mut retired = 0;
+    for _ in 0..4 {
+        let s = w.stream_frame(far)?;
+        assert_eq!(s.retired_entities + s.toggled_entities, 5);
+        retired += s.retired_entities;
+        assert_eq!(s.total_entities, 10 - retired);
+        assert_eq!(s.deferred_transitions, 2 - retired / 5);
+    }
+    assert_eq!(retired, 10);
+    assert_eq!(w.arena().used_blocks_count(), 0);
     Ok(())
 }
 

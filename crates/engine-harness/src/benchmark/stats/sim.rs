@@ -181,6 +181,9 @@ impl CpuSimAccum {
 pub(in super::super) struct StreamAccum {
     pub(in super::super) peak_rows: u32,
     pub(in super::super) staged: u64,
+    pub(in super::super) peak_layer_ms: [f32; 4],
+    pub(in super::super) peak_layer_rows: [u32; 3],
+    pub(in super::super) blocking_flushes: u64,
     pub(in super::super) peak_reads: u32,
     pub(in super::super) peak_pending_read_bytes: u64,
     pub(in super::super) peak_ready_bytes: u64,
@@ -220,6 +223,22 @@ impl StreamAccum {
         self.peak_blocks = self.peak_blocks.max(used_blocks);
         self.peak_rows = self.peak_rows.max(stream.committed_entities);
         self.staged += u64::from(stream.staged_entities);
+        for (peak, ms) in self.peak_layer_ms.iter_mut().zip([
+            stream.stage_ms,
+            stream.publish_ms,
+            stream.toggle_ms,
+            stream.retire_ms,
+        ]) {
+            *peak = peak.max(ms);
+        }
+        for (peak, rows) in self.peak_layer_rows.iter_mut().zip([
+            stream.published_entities,
+            stream.toggled_entities,
+            stream.retired_entities,
+        ]) {
+            *peak = (*peak).max(rows);
+        }
+        self.blocking_flushes += u64::from(stream.blocking_flushes);
         self.peak_reads = self.peak_reads.max(stream.pending_reads);
         self.peak_pending_read_bytes = self.peak_pending_read_bytes.max(stream.pending_read_bytes);
         self.peak_ready_bytes = self.peak_ready_bytes.max(stream.ready_bytes);
@@ -241,6 +260,9 @@ mod tests {
     fn stream_peaks_use_independent_measured_frames_even_after_drain() {
         let mut totals = StreamAccum::new();
         let mut frame = StreamingStats {
+            stage_ms: 0.75,
+            published_entities: 77,
+            blocking_flushes: 1,
             pending_reads: 4,
             pending_read_bytes: 40_000,
             ready_bytes: 200,
@@ -249,6 +271,11 @@ mod tests {
             ..Default::default()
         };
         totals.record(&frame, 9);
+        frame.stage_ms = 0.;
+        frame.published_entities = 0;
+        frame.retired_entities = 13;
+        frame.retire_ms = 1.25;
+        frame.blocking_flushes = 0;
         frame.pending_reads = 1;
         frame.pending_read_bytes = 600;
         frame.ready_bytes = 19_000;
@@ -258,6 +285,9 @@ mod tests {
         frame.pending_read_bytes = 0;
         frame.ready_bytes = 0;
         totals.record(&frame, 5);
+        assert_eq!(totals.peak_layer_ms, [0.75, 0., 0., 1.25]);
+        assert_eq!(totals.peak_layer_rows, [77, 0, 13]);
+        assert_eq!(totals.blocking_flushes, 1);
         assert_eq!(totals.peak_pending_read_bytes, 40_000);
         assert_eq!(totals.peak_ready_bytes, 19_000);
         assert_eq!(totals.activated_cells, (3, 7));

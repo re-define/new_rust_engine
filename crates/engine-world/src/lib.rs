@@ -62,6 +62,7 @@ pub use streaming::{
     StreamingConfig, StreamingSource, StreamingStats, SystemActivity, ViewCoverage,
 };
 pub use world::{
-    BoneSocketAttachment, EntityLocation, EntitySpawnDesc, KeepResident, MigrationRequest,
-    SimulationOrigins, SpatialChunk, SpatialSample, StreamingSources, World,
+    BoneSocketAttachment, EntityLocation, EntityRef, EntityResolution, EntitySpawnDesc,
+    KeepResident, MigrationRequest, PersistentEntityId, SimulationOrigins, SpatialChunk,
+    SpatialSample, StreamingSources, World,
 };

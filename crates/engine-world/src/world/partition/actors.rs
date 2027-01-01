@@ -18,26 +18,23 @@ impl World {
     pub(super) fn migrate_for_stream(
         &mut self,
         plan: &StreamPlan,
-        transient: &[crate::StreamingSource],
         stats: &mut StreamingStats,
         budgeted: bool,
     ) -> Result<u32> {
         self.begin_structural_scope();
         let result = self.migrate_with_recovery(&mut |w, req| {
             let c = req.to_chunk;
-            let requested = |sources| {
-                plan.demand_with_sources(
+            let requested = plan
+                .demand_with_sources(
                     c,
                     None,
                     ChunkResidency::Activated,
                     w.simulation_origins(),
-                    sources,
+                    w.streaming_sources(),
                 )
                 .state
-                    != ChunkResidency::Unloaded
-            };
-            if requested(w.streaming_sources())
-                || (!transient.is_empty() && requested(transient))
+                != ChunkResidency::Unloaded;
+            if requested
                 || !w
                     .spatial_sample(req.entity)
                     .is_some_and(|s| Self::streamable_tags(s.tags))

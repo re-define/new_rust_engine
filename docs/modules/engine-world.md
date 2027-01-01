@@ -55,11 +55,19 @@
 
 `world.persistence()` 给出已经保存的差分和休眠记录。游戏需要在活跃区保存进度时使用 `world.snapshot_persistence()?.to_bytes()?`，它还会收集可休眠的活动行。加载时先初始化相同资源与组件规则，再调用 `world.load_persistence(WorldPersistenceStore::from_bytes(&bytes)?)?`，随后加载区块。已有动态行或冲突源层会使动态存档安装失败。磁盘保存时机和落盘位置由游戏决定。显式 `despawn`、`unload_chunk` 和替换蓝图与自动远离有不同语义。永久销毁蓝图行使用 `record_authored_destroyed`。
 
+#### 跨区软引用
+
+[身份解析](../../crates/engine-world/src/world/identity.rs)适用于同一项目存档及其匹配的蓝图目录。对来自蓝图或存档槽的实体，`World::persistent_id` 取原区、层、槽与代次，晋升和跨区不改身份。直接生成的可流送动态实体默认不分配键。项目可以用 `bind_actor_identity(entity, namespace, object)` 绑定存档内唯一的键，重绑同一键幂等，其他活跃或休眠对象占用时返回错误。永久删除后，项目应避免把旧引用持有的键分给新对象。
+
+长期引用用 `EntityRef::from(key)` 构建，`resolve(&world)` 先复核世界和活实体代次。未命中时查晋升表、休眠索引或原区的对应层。返回 `Resident(id)` 时仍需核对 `is_entity_activated`。其余状态为休眠及目的地、原区未发布、永久销毁或无匹配身份。软引用不会触发读盘、阻止休眠或取代关系约束。存档只写身份，运行时句柄不落盘。
+
+[差分存档](../../crates/engine-world/src/persistence.rs)写版本 2，兼容读取版本 1 和旧单表，旧数据的代次从零开始。重装同坐标蓝图会推进该区的原始层和存档运行时层代次，清空含运行时槽的差分只推进后者。代次随存档保存，`clear_chunk` 与 `clear_all` 清理内容时保留代次，防止同槽复用使旧引用复活。活动来源冲突时安装失败。直接绑定的键保存在休眠记录的保留组件 `world.actor-identity.v1` 中，加载时重建反向索引。
+
 `ecs.stats` 输出休眠总数、本帧存入与恢复数、本次扫描因依赖保留的数量。最后一项随本次扫描更新。用[往返、静止视图与满池测试](../../crates/engine-world/src/world/partition/actors/tests.rs)复现。
 
 #### 查询与回收
 
-`query_activated_batches<T>` 仅返回表列的连续实体与值切片，在单次只读遍历中复用相邻同坐标页的驻留判定。需要兼容稀疏组件时使用 `query_activated<T>`。构建阶段按内置签名把列写入私有页，发布才赋变更刻度和位置索引。取消与卸载都会释放组件值，每种签名最多缓存 8 个清空的载荷页，单行页不缓存。`PageStats.page_slots` 包含保留稳定行址的目录空洞。稀疏叶最后一个槽清空即释放，目录收回空尾。详见[实测与限制](../validation.md)。
+`query_activated_batches<T>` 仅返回表列的连续实体与值切片，在单次只读遍历中复用相邻同坐标页的驻留判定。需要兼容稀疏组件时使用 `query_activated<T>`，还需变换和边界时使用 `query_activated_spatial<T>`，按实际空间块复用区块原点。构建阶段按内置签名把列写入私有页，预填位置但不开放句柄，发布才赋变更刻度并允许按代次查询。取消与卸载都会释放组件值，每种签名最多缓存 8 个清空的载荷页，单行页不缓存。`PageStats.page_slots` 包含保留稳定行址的目录空洞。稀疏叶最后一个槽清空即释放，目录收回空尾。详见[实测与限制](../validation.md)。
 
 ECS 存储策略、关系、钩子与多消费者消息的跨模块协议总览见[接口契约](../contracts-and-interfaces.md)；本模块关键运行不变量如下：
 
@@ -84,12 +92,17 @@ ECS 存储策略、关系、钩子与多消费者消息的跨模块协议总览�
 `cargo run --release -p engine-world --example partition_bench -- 100000 4 wcell linked` 将十万实体挂至同一常驻父级后逐块回收并校验子链，与同参数 `mesh` 对照 `retirement_ms` 与 `slowest_cell_ms` 可分离密集关系的退场成本。
 
 - **异步读队列与载荷计量（`StreamQueue`）**　`World::register_chunk_file(coord, file, info)` 接收可选 `CellFileInfo`。异步队列仅服务冷来源，上限 32 项、预留 512 MiB（单项超限拒绝异步调度），文件按 `max(file_bytes, decoded_bytes)` 预留（无 `chunks[].info` 时回退文件长度）。每轮先重置在途和已就绪项的需求标记，即使上轮部分入队后失败也不会挤占本轮名额。入队前按总预留和数量优先取消本轮未申请且优先级更低的任务。I/O 工作线程解码后通过 `IoTicket<(CellRows, u64)>` 回传实际逻辑载荷字节（内存蓝图仅计复制行与名称，共享几何不重复计费），游戏线程分别在 `pending_read_bytes` 和 `ready_bytes` 记账。已进入 `Build` 的原始载荷继续计入 `ready_bytes` 与新请求准入预算，发布或取消才释放。32 项限制针对待取的异步队列，另有至多一个分帧构建。无精确元数据时，解码后修正估算，超出单项上限返回错误。分配器余量、临时缓冲和目标列页另计。
-- **帧提交与同步刷新**　每帧依次收集候选、调整优先级并按预算提交（多层世界按内容包围盒算距离）。`Build::step` 将新实体留在未发布块与页内，每 32 个源行检查一次时间，达到 `max_spawns_per_frame` 或 `commit_budget_ms` 后转入后续帧，`Build::publish` 一次性完成句柄发布、页挂接与通知。同步刷新复用在途请求与部分构建结果，碰撞阻塞加载会越过普通帧预算。
+- **帧提交与同步刷新**　每帧依次收集候选、调整优先级并按预算提交（多层世界按内容包围盒算距离）。`Build::step` 在隐藏块、列页和未存活的位置项中准备数据。发布和取消共用块内的实体列。每 32 个源行检查一次时间，达到 `max_spawns_per_frame` 或 `commit_budget_ms` 后转入后续帧。即使已经准备完全部行，时间不足时也可延后整层发布。`Build::publish` 一次性完成句柄发布、页挂接与通知。同步刷新复用在途请求与部分构建结果，碰撞阻塞加载会越过普通帧预算。
+- **大层退役**　普通预算帧将整层发布、开关与回收的总行数另计，以 `max_spawns_per_frame` 为软上限。每轮允许首个超大层完整提交，单次钩子和整层发布仍可能超时。超大活跃层远离时先降到 `Loaded`，后续帧复核需求才回收。回头可复用同一批句柄。迟到的激活写入不能让预载层参与模拟。直接生成和已晋升的运行时行不受原区开关影响。满池、需要立即为新层腾出空间的压力路径和显式卸载直接回收。
 - **稳定视角早退与计数语义**　跳过候选重算需同时满足连续预算帧、无延迟转换、无在途/待提交请求、无暂存构建、无保留倒计时与无待推进 HLOD 交接。进入重算即清除旧视角缓存，本轮正常返回前才记录新视角。若传送途中已卸载原区、新区读取失败，返回原区时会重新申请缺失的内容。`StreamIndex::visit` 归并 `retention_active`，仅当计时器抬高需求驻留等级时继续推进。`SpatialStore` 增量维护 `activated` 与 `loaded`（含纯运行时区块），`StreamIndex::unloaded` 为蓝图总数减已驻留蓝图数，三项之和未必等于蓝图总数。
 
 ### 视角、切换与预热
 
 [视野规划](../../crates/engine-world/src/streaming/view.rs)在接近俯视或仰视时逐渐收缩朝向影响，结合速度和视角预测调整加载优先级。变焦、反向移动、附加来源与滞留到期都可能让静止位置需要重新计算。
+
+`stream_multi_view` 逐视口接收位置、权威点、预测点和镜头。合并驻留需求时取最高状态，碰撞保护检查各权威点。[HLOD 根节点](../../crates/engine-world/src/representation/roots.rs)按各视口的范围剔除，两个远距视口间的空白区域无需扫描。共享切面须满足各自的投影误差，预热取最大投影尺寸。
+
+[预测提前量](../../crates/engine-world/src/world/partition/timing.rs)只采样成功异步发布到 `Activated` 的冷层，使用最近 32 个连续视图帧内的请求时间计算延迟，最多保留 32 个样本。至少 4 个样本时取 P95，下限为 `lookahead_s`，上限为其两倍，距离仍受相机预测上限约束。零值关闭预测。切镜、帧号跳变、同步加载和连续两秒没有新样本会清空历史。阻塞刷新和单纯预载不入样。
 
 [选择器](../../crates/engine-world/src/representation/visitor.rs)同时检查距离与投影像素误差。细化前核对目标区域是否已激活，以及选择的几何能否覆盖原切面。GPU 未就绪时短暂保留旧侧并预热新侧，超时策略由 `warmup_frames` 指定。镜头切换与视角变化也要重算待退场的子树。
 
@@ -116,8 +129,10 @@ ECS 存储策略、关系、钩子与多消费者消息的跨模块协议总览�
 
 重复取消、重载、边缘抖动与满池跨区，核对旧代次失效、关系保留、已发布行数、空闲块和缓存页上限。运行 `cargo run --release --locked -p engine-world --example migration_bench`，并用 [分区基准](../validation.md) 分开量收敛、提交 P95、卸载与查询。
 
-[灯光提取](../../crates/engine-sim/src/extract/lights.rs)和[物理激活](../../crates/engine-sim/src/simulation/bodies/activity.rs)调用 `query_activated<T>`。稠密组件可以按整页跳过未激活区块，稀疏组件仍需逐行过滤。基准先核对实体与顺序，再比较 `page_us` 与 `row_us`。FastGeo 不计入 ECS 行。
+[灯光提取](../../crates/engine-sim/src/extract/lights.rs)使用 `query_activated_spatial<T>` 联合读取空间数据，[物理激活](../../crates/engine-sim/src/simulation/bodies/activity.rs)调用 `query_activated<T>`。稠密组件可以按整页跳过未激活区块，稀疏组件仍需逐行过滤。基准先核对实体与顺序，再比较 `page_us` 与 `row_us`。FastGeo 不计入 ECS 行。
 
 `pending_read_bytes` 积压时查 I/O 和解码。`ready_bytes`、`pending_builds` 或 `deferred_transitions` 上升时看提交预算、钩子与整区发布。另查 `blocking_flushes`，单次加载收敛不代表重复进入时的等待上界。
+
+`StreamingStats` 分别报告隐藏构建、发布、开关、回收的 `stage_ms`、`publish_ms`、`toggle_ms`、`retire_ms`。对照 `staged_entities`、`published_entities`、`toggled_entities`、`retired_entities` 定位峰值。分帧构建行和最终发布行可能属于同一实体，不能累加成独立实体总数。
 
 参阅 [engine-core](engine-core.md) · [engine-jobs](engine-jobs.md) · [engine-render-core](engine-render-core.md)。

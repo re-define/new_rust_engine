@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ChunkBlueprint, EntitySpawnDesc, StreamSources, World};
+use crate::{ChunkBlueprint, EntityRef, EntityResolution, EntitySpawnDesc, StreamSources, World};
 
 #[test]
 fn promoted_authored_state_cannot_target_a_replaced_blueprint() -> Result<()> {
@@ -16,18 +16,44 @@ fn promoted_authored_state_cannot_target_a_replaced_blueprint() -> Result<()> {
     w.update_streaming(DVec3::ZERO)?;
     let id = w.query::<crate::NameComponent>().next().unwrap().0;
     let key = w.authored_slot_key(id).unwrap();
+    let mut reference = EntityRef::from(w.persistent_id(id).unwrap());
+    assert_eq!(reference.resolve(&w), EntityResolution::Resident(id));
     let pos = DVec3::X * (f64::from(w.config().chunk_size_m) + 30.);
     w.set_world_transform(id, pos, Quat::IDENTITY, None);
     assert_eq!(w.migrate_dirty()?, 1);
     assert_eq!(w.authored_cell(id), None);
     assert_eq!(w.authored_slot_key(id), Some(key));
+    assert_eq!(reference.resolve(&w), EntityResolution::Resident(id));
     assert!(w.record_authored_state(id, vec![12]));
     assert_eq!(w.persisted_custom_state(id), Some([12].as_slice()));
-    w.register_chunk_blueprint(bp);
+    w.register_chunk_blueprint(bp.clone());
     assert!(w.is_alive(id));
     assert_eq!(w.authored_slot_key(id), None);
+    w.update_streaming(DVec3::ZERO)?;
+    assert_eq!(reference.resolve(&w), EntityResolution::Missing);
     assert!(!w.record_authored_destroyed(id));
     assert!(!w.persistence().is_destroyed(key.0, key.1));
+    let replacement = w
+        .query::<crate::NameComponent>()
+        .find(|(other, _)| *other != id)
+        .unwrap()
+        .0;
+    let replacement_key = w.persistent_id(replacement).unwrap();
+    let mut fresh = World::new(Default::default(), 1)?;
+    fresh.load_persistence(WorldPersistenceStore::from_bytes(
+        &w.persistence().to_bytes()?,
+    )?)?;
+    fresh.register_chunk_blueprint(bp);
+    assert_eq!(
+        fresh.resolve_persistent_id(replacement_key),
+        EntityResolution::Unloaded
+    );
+    fresh.update_streaming(DVec3::ZERO)?;
+    assert_eq!(reference.resolve(&fresh), EntityResolution::Missing);
+    assert!(matches!(
+        fresh.resolve_persistent_id(replacement_key),
+        EntityResolution::Resident(_)
+    ));
     Ok(())
 }
 
@@ -329,6 +355,10 @@ fn distant_promotions_suppress_only_their_source_slots_and_follow_the_last_desti
         .filter_map(|(id, n)| (n.0 != "stays").then_some(id))
         .collect::<Vec<_>>();
     assert_eq!(ids.len(), 3);
+    let bindings = ids
+        .iter()
+        .map(|&id| (w.persistent_id(id).unwrap(), w.name(id).unwrap().to_owned()))
+        .collect::<Vec<_>>();
     let pos = DVec3::X * 1800. + DVec3::ONE;
     for &id in &ids {
         w.set_tags(id, w.get_row(id).unwrap().tags | EntityTags::MOVABLE);
@@ -351,6 +381,12 @@ fn distant_promotions_suppress_only_their_source_slots_and_follow_the_last_desti
         assert_eq!(world.update_streaming(DVec3::ZERO)?.total_entities, 1);
         assert_eq!(world.query::<NameComponent>().next().unwrap().1.0, "stays");
         assert_eq!(world.update_streaming(pos)?.total_entities, 3);
+        for (key, name) in &bindings {
+            let EntityResolution::Resident(id) = world.resolve_persistent_id(*key) else {
+                panic!("failed to restore {name}");
+            };
+            assert_eq!(world.name(id), Some(name.as_str()));
+        }
         let actors: Vec<_> = world.query::<NameComponent>().map(|(id, _)| id).collect();
         for id in actors {
             let bytes = if world.name(id) == Some("loot") {
@@ -370,7 +406,12 @@ fn distant_promotions_suppress_only_their_source_slots_and_follow_the_last_desti
             .find(|(_, n)| n.0 == "shared")
             .unwrap()
             .0;
+        let key = world.persistent_id(target).unwrap();
         assert!(world.record_authored_destroyed(target));
+        assert_eq!(
+            world.resolve_persistent_id(key),
+            EntityResolution::Destroyed
+        );
         assert_eq!(world.update_streaming(DVec3::ZERO)?.total_entities, 1);
         assert_eq!(world.update_streaming(-pos)?.total_entities, 2);
     }
@@ -384,6 +425,17 @@ fn legacy_overlay_and_new_optional_tags_round_trip_but_bad_versions_and_truncati
     let mut original = WorldPersistenceStore::default();
     original.add_runtime_entity(coord, EntitySpawnDesc::default(), vec![7, 3]);
     let legacy = postcard::to_stdvec(&original.chunks)?;
+    let mut v1 = WorldPersistenceStore::MAGIC.to_vec();
+    v1.push(1);
+    v1.extend(postcard::to_stdvec(&(&original.chunks, &original.dormant))?);
+    assert_eq!(
+        WorldPersistenceStore::from_bytes(&v1)?
+            .chunk_delta(coord)
+            .unwrap()
+            .runtime_entities[0]
+            .custom_state,
+        [7, 3]
+    );
     let mut loaded = WorldPersistenceStore::from_bytes(&legacy)?;
     assert_eq!(
         loaded.chunk_delta(coord).unwrap().runtime_entities[0].custom_state,

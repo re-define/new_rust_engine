@@ -246,6 +246,12 @@ fn print_world(engine: &engine_runtime::EngineRuntime, cpu: &mut CpuSimAccum, fr
         cpu.stream.staged,
         cpu.stream.building_frames
     );
+    let [stage, publish, toggle, retire] = cpu.stream.peak_layer_ms;
+    let [published, toggled, retired] = cpu.stream.peak_layer_rows;
+    println!(
+        "World layer peaks stage_ms={stage:.3} publish_ms={publish:.3} toggle_ms={toggle:.3} retire_ms={retire:.3} published_rows={published} toggled_rows={toggled} retired_rows={retired} blocking_flushes={}",
+        cpu.stream.blocking_flushes
+    );
     println!(
         "World cell IO   peak_pending_read_bytes={} peak_ready_bytes={}",
         cpu.stream.peak_pending_read_bytes, cpu.stream.peak_ready_bytes

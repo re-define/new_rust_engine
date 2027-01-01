@@ -54,19 +54,7 @@ impl World {
         let Some(&(primary_src, primary_view)) = views.first() else {
             return Ok(self.last_streaming_stats);
         };
-        let extra_views: Vec<crate::StreamingSource> = views
-            .iter()
-            .skip(1)
-            .map(|&(src, _)| crate::StreamingSource {
-                position: src.view,
-                forward: (src.predicted - src.view).normalize_or_zero(),
-                priority: 16,
-                radius_override_m: 0.0,
-                sector_half_angle_rad: std::f32::consts::PI,
-                target_state: ChunkResidency::Activated,
-            })
-            .collect();
-        self.stream(primary_src, budget_frame, primary_view, dt, &extra_views)
+        self.stream(primary_src, budget_frame, primary_view, dt, &views[1..])
     }
 
     pub(super) fn publish_rows(
@@ -76,6 +64,8 @@ impl World {
         stats: &mut StreamingStats,
     ) -> Result<()> {
         let Transition { coord, desired, .. } = change;
+        let start = std::time::Instant::now();
+        let before = stats.committed_entities;
         let fast_geo = rows.fast_geo.take();
         let snapshot = self.persistence.snapshot_delta(coord);
         let delta = snapshot.as_deref();
@@ -93,6 +83,8 @@ impl World {
         if desired == ChunkResidency::Activated {
             self.notify_residency(coord, true);
         }
+        stats.publish_ms += start.elapsed().as_secs_f32() * 1000.;
+        stats.published_entities += stats.committed_entities - before;
         Ok(())
     }
 
@@ -144,12 +136,13 @@ impl World {
         budget_frame: Option<u64>,
         view: StreamView,
         dt: Option<f32>,
-        transient_sources: &[crate::StreamingSource],
+        secondary: &[(StreamSources, StreamView)],
     ) -> Result<StreamingStats> {
         anyhow::ensure!(
             dt.is_none_or(|s| s.is_finite() && s >= 0.),
             "invalid view delta"
         );
+        self.partition.ready_history.begin(budget_frame, dt);
         if let Some(frame) = budget_frame {
             self.partition.stream_queue.frame = frame;
         }
@@ -165,9 +158,9 @@ impl World {
             .resource_ticks::<StreamingSources>()
             .map_or(0, |t| t.changed);
         let cfg = self.config;
-        let plan = cfg.plan(sources, view);
-        stats.migrations_this_frame =
-            self.migrate_for_stream(&plan, transient_sources, &mut stats, budgeted)?;
+        let mut plan = cfg.plan(sources, view);
+        plan.extend_views(secondary);
+        stats.migrations_this_frame = self.migrate_for_stream(&plan, &mut stats, budgeted)?;
         stats.hlod_horizon_m = plan.hlod_horizon();
 
         let rep_version = self
@@ -183,7 +176,6 @@ impl World {
         let pose_hash = plan.quantized_hash(
             self.simulation_origins(),
             self.streaming_sources(),
-            transient_sources,
             hash_epoch,
         );
         let hlod_needs_tick = self
@@ -213,7 +205,6 @@ impl World {
         let mut active_sources = std::mem::take(&mut self.partition.frame_sources);
         active_sources.clear();
         active_sources.extend_from_slice(self.streaming_sources());
-        active_sources.extend_from_slice(transient_sources);
         let active_origins = self
             .resources
             .resource::<SimulationOrigins>()
@@ -229,7 +220,7 @@ impl World {
         self.prepare_transitions(&mut changes, budgeted)?;
         self.apply_transitions(&changes, budgeted, &mut stats)?;
         if budgeted && stats.deferred_transitions > 0 {
-            self.check_slow_streaming(cfg, sources, &active_sources, &changes, &mut stats)?;
+            self.check_slow_streaming(cfg, &plan, &active_sources, &changes, &mut stats)?;
         }
         self.partition.frame_sources = active_sources;
         self.resolve_hlod_representations(cfg, &plan, dt);
@@ -323,6 +314,14 @@ impl World {
         let cfg = self.config;
         let start = std::time::Instant::now();
         let mut committed = 0;
+        let free = self.spatial.arena.free_blocks_count() as usize;
+        let can_defer_retirement = budgeted
+            && free > 0
+            && !((free < cfg.max_transitions_per_frame
+                || cfg.slow_streaming.block_on_collision_miss)
+                && changes
+                    .iter()
+                    .any(|c| c.current == Unloaded && c.desired != Unloaded));
         stats.deferred_transitions = changes.len() as u32 + u32::from(stats.deferred_migrations);
         for &change in changes {
             let Transition {
@@ -350,13 +349,44 @@ impl World {
                 continue;
             };
             if desired == Unloaded {
+                if can_defer_retirement
+                    && !self.allows_layer(stats, self.authored_rows(coord) as usize)
+                {
+                    continue;
+                }
                 if !self.archive_cell(coord, true, stats, budgeted.then_some(start))? {
                     continue;
                 }
+                let rows = self.authored_rows(coord);
+                if can_defer_retirement
+                    && current == Activated
+                    && rows as usize > cfg.max_spawns_per_frame
+                {
+                    // Withdraw the entire layer first. Re-evaluate demand next
+                    // frame so a turn back can reuse its untouched handles.
+                    self.toggle_layer(
+                        Transition {
+                            desired: Loaded,
+                            ..change
+                        },
+                        rows,
+                        stats,
+                    );
+                    self.partition.stream_index.set(index, Loaded);
+                    committed += 1;
+                    continue;
+                }
+                let retire = std::time::Instant::now();
+                stats.retired_entities += rows;
                 self.retire_blocks(coord, Retire::Authored);
+                stats.retire_ms += retire.elapsed().as_secs_f32() * 1000.;
                 stats.chunks_unloaded_this_frame += 1;
             } else if change.toggle() {
-                self.toggle_residency(coord, desired);
+                let count = self.authored_rows(coord);
+                if budgeted && !self.allows_layer(stats, count as usize) {
+                    continue;
+                }
+                self.toggle_layer(change, count, stats);
             } else {
                 if !self.needs_payload(change) {
                     let rt_count = self.spawn_count(coord, CellCounts::default());
@@ -385,6 +415,13 @@ impl World {
         Ok(())
     }
 
+    fn toggle_layer(&mut self, change: Transition, count: u32, stats: &mut StreamingStats) {
+        let start = std::time::Instant::now();
+        self.toggle_residency(change.coord, change.desired);
+        stats.toggled_entities += count;
+        stats.toggle_ms += start.elapsed().as_secs_f32() * 1000.;
+    }
+
     // An empty authored layer may still own a large persisted population.
     fn needs_payload(&self, change: Transition) -> bool {
         change.needs_rows(&self.partition.blueprints[&change.coord])
@@ -397,7 +434,7 @@ impl World {
     fn check_slow_streaming(
         &mut self,
         cfg: StreamingConfig,
-        sources: StreamSources,
+        plan: &crate::streaming::StreamPlan,
         active_sources: &[crate::StreamingSource],
         changes: &[Transition],
         stats: &mut StreamingStats,
@@ -425,7 +462,10 @@ impl World {
                 }
                 delta.length()
             };
-            let mut dist = distance(sources.authority);
+            let mut dist = plan
+                .anchors()
+                .map(|source| distance(source.authority))
+                .fold(f64::INFINITY, f64::min);
             for &src in active_sources {
                 if src.target_state == Activated && src.priority <= 64 {
                     dist = dist.min(distance(src.position));
@@ -435,7 +475,7 @@ impl World {
                 stats.slow_streaming_state = crate::SlowStreamingState::Blocking;
                 if cfg.slow_streaming.block_on_collision_miss {
                     if change.toggle() {
-                        self.toggle_residency(change.coord, Activated);
+                        self.toggle_layer(change, self.authored_rows(change.coord), stats);
                     } else {
                         self.commit_layer(change, stats, None)?;
                         stats.chunks_loaded_this_frame += 1;

@@ -158,6 +158,9 @@ impl World {
                 self.activity.active_foliage_count.saturating_sub(1);
         }
         let location = self.registry.locations[id.index as usize];
+        if !location.is_authored() {
+            self.identities.release(id);
+        }
         if location.is_persistent() {
             self.spatial.persistent_positions.remove(&id);
         }
@@ -204,22 +207,54 @@ impl World {
 
     #[inline]
     pub fn spatial_sample(&self, id: EntityId) -> Option<SpatialSample> {
-        let loc = self.registry.location(id)?;
-        let bytes = self.spatial.arena.block_bytes(loc.block_id);
-        let row = loc.row_index as usize;
-        let transform = block_soa::transforms(bytes)[row];
-        let position = if loc.is_persistent() {
-            *self.spatial.persistent_positions.get(&id)?
-        } else {
-            self.chunk_origin(loc.chunk_coord()) + transform.pos().as_dvec3()
-        };
-        Some(SpatialSample {
-            position,
-            rotation: transform.rot(),
-            radius: block_soa::bounds(bytes)[row][3],
-            tags: block_soa::tags(bytes)[row],
-            activity: loc.activity(),
+        self.spatial_reader()(id)
+    }
+
+    /// Join the activated ECS stream with the current spatial rows. A page of
+    /// promoted actors may span many cells, so cache by actual block, never by
+    /// component owner. The world borrow freezes block reuse for this iterator.
+    pub fn query_activated_spatial<T: crate::Component>(
+        &self,
+    ) -> impl Iterator<Item = (EntityId, &T, SpatialSample)> {
+        let mut sample = self.spatial_reader();
+        self.query_activated::<T>().map(move |(id, value)| {
+            (
+                id,
+                value,
+                sample(id).expect("activated entity has no spatial row"),
+            )
         })
+    }
+
+    #[inline]
+    fn spatial_reader(&self) -> impl FnMut(EntityId) -> Option<SpatialSample> + '_ {
+        let mut last = None;
+        move |id| {
+            let loc = self.registry.location(id)?;
+            let (bytes, origin) = match last {
+                Some((block, bytes, origin)) if block == loc.block_id => (bytes, origin),
+                _ => {
+                    let bytes = self.spatial.arena.block_bytes(loc.block_id);
+                    let origin = self.chunk_origin(loc.chunk_coord());
+                    last = Some((loc.block_id, bytes, origin));
+                    (bytes, origin)
+                }
+            };
+            let row = loc.row_index as usize;
+            let transform = block_soa::transforms(bytes)[row];
+            let position = if loc.is_persistent() {
+                *self.spatial.persistent_positions.get(&id)?
+            } else {
+                origin + transform.pos().as_dvec3()
+            };
+            Some(SpatialSample {
+                position,
+                rotation: transform.rot(),
+                radius: block_soa::bounds(bytes)[row][3],
+                tags: block_soa::tags(bytes)[row],
+                activity: loc.activity(),
+            })
+        }
     }
 
     pub fn get_row(&self, id: EntityId) -> Option<EntityRowData> {
@@ -274,6 +309,11 @@ impl World {
         let Some(&loc) = self.registry.location(id) else {
             return;
         };
+        // Loaded authored layers retain their live handles. Do not let a
+        // delayed solver response reactivate them before the next handoff.
+        if activity.any() && !self.location_activated(&loc) {
+            return;
+        }
         let prev_activity = loc.activity();
         let prev =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
@@ -377,11 +417,15 @@ impl World {
     /// Simulation and spatial bits. Render flags in scene descriptions become
     /// VisibilityComponent, ShadowComponent and ClusterGeometryComponent at spawn.
     pub fn set_tags(&mut self, id: EntityId, tags: EntityTags) {
-        let tags =
+        let mut tags =
             tags.without(EntityTags::VISIBLE | EntityTags::CAST_SHADOW | EntityTags::CLUSTER_LOD);
         let Some(&loc) = self.registry.location(id) else {
             return;
         };
+        let activity = EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE;
+        if tags.intersects(activity) && !self.location_activated(&loc) {
+            tags.remove(activity);
+        }
         let cols = block_soa::tags_mut(self.spatial.arena.block_bytes_mut(loc.block_id));
         let prev = cols[loc.row_index as usize];
         if is_foliage_entity(prev) != is_foliage_entity(tags) {

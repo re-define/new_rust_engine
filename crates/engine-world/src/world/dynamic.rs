@@ -2,7 +2,7 @@
 //! belong to their owner. Only registered, self-contained data may cross a
 //! despawn/respawn boundary.
 use super::*;
-use crate::persistence::{ActorState, DormantActor};
+use crate::persistence::{ActorState, ArchivedActor};
 use anyhow::{Context, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use std::any::TypeId;
@@ -103,7 +103,7 @@ impl World {
             return Ok(());
         }
         ensure!(
-            !self.dynamic_components.by_name.contains_key(name),
+            name != DirectKey::CODEC && !self.dynamic_components.by_name.contains_key(name),
             "duplicate saved component name {name}"
         );
         self.dynamic_components.add::<T>(name);
@@ -172,7 +172,7 @@ impl World {
 
     /// None means a live owner, link, or non-serializable component pins this row.
     /// Encode and check everything before retiring the entity or changing its slot.
-    pub(super) fn archive_actor(&self, id: EntityId) -> Result<Option<DormantActor>> {
+    pub(super) fn archive_actor(&self, id: EntityId) -> Result<Option<ArchivedActor>> {
         let loc = self.location(id).context("stale dynamic entity")?;
         if self.hierarchy.parent(id).is_some()
             || self.hierarchy.has_children(id)
@@ -236,27 +236,14 @@ impl World {
         if required != base_count {
             return Ok(None);
         }
-        components.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let origin = if loc.is_authored() {
-            Some(PromotedActor {
-                source: loc.chunk_coord(),
-                slot: (
-                    Layer::from_source(loc.source_layer()),
-                    loc.source_row() as usize,
-                ),
-            })
-        } else {
-            self.component::<PromotedActor>(id)
-                .copied()
-                .filter(|_| self.source_coord(id, loc).is_some())
-        };
-        DormantActor::pack(
-            origin,
-            &ActorState {
+        ArchivedActor::pack(
+            self.entity_source(id, loc),
+            ActorState {
                 desc,
                 tags,
                 components,
             },
+            self.identities.key(id),
         )
         .map(Some)
     }
@@ -268,7 +255,14 @@ impl World {
             .last(coord)
             .context("missing saved actor")?;
         let origin = row.origin;
-        let state = row.state()?;
+        let mut state = row.state()?;
+        let identity = state.take_identity()?;
+        if let Some(name) = identity {
+            ensure!(
+                !self.identities.contains(name),
+                "actor identity already live {name:?}"
+            );
+        }
         let install = self.dynamic_components.decode(&state)?;
         let tags = state.desc.tags;
         // Check the destination before claiming a slot. Slight overhang is
@@ -278,7 +272,10 @@ impl World {
         // A solver must opt back in under the new handle. A stale PHYSICS_ACTIVE
         // bit would otherwise hide the activation edge from BodyBindings.
         self.set_entity_activity(id, SystemActivity::NONE);
-        self.persistence.dormant.pop(coord);
+        self.persistence.dormant.pop(coord, identity);
+        if let Some(name) = identity {
+            self.identities.attach(name, id);
+        }
         if let Some(actor) = origin {
             self.registry.locations[id.index as usize]
                 .set_source(actor.slot.1 as u32, actor.slot.0 as u8);

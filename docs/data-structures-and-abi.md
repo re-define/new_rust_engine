@@ -71,7 +71,7 @@ Offset 65344  [ Tail Padding        (   192 B) — 对齐补齐至 65,536 B     
 
 ### 世界存档
 
-[世界差分](../crates/engine-world/src/persistence.rs)用字节 `80 00 4E 52 45 57` 加版本 `01` 标识，接 postcard 编码的区块差分和[休眠目录](../crates/engine-world/src/persistence/dormant.rs)。原有无头单映射仍可读取。未知版本、截断、尾随数据、非法来源和重复占用的源槽会被拒绝。可选标签显式写入 Option 判别位。空间目录按 `(z, x, y)` 记录目的区，行存可选来源和紧凑载荷，省略活动句柄和反向索引。加载后重建反向索引。原有 `.wcell` 与 GPU 布局不变。`EntityLocation.flags` 的第 3 位标记写过变换的蓝图动态行，复用槽位或晋升时清除。
+[世界差分](../crates/engine-world/src/persistence.rs)用字节 `80 00 4E 52 45 57` 加版本 `02` 标识，接 postcard 编码的区块差分、[休眠目录](../crates/engine-world/src/persistence/dormant.rs)和源槽代次表。版本 `01` 和原有无头单映射仍可读取，缺失的代次表按空表恢复。直接生成的对象可在组件包内写入 `world.actor-identity.v1`，记录两个 `u64`（项目命名空间和对象号）。[持久身份](modules/engine-world.md)不保存运行时句柄。未知版本、截断、尾随数据、非法来源和重复占用的源槽会被拒绝。可选标签显式写入 Option 判别位。空间目录按 `(z, x, y)` 记录目的区，行存可选来源和紧凑载荷，省略活动句柄和反向索引。加载后重建反向索引。原有 `.wcell` 与 GPU 布局不变。`EntityLocation.flags` 的第 3 位标记写过变换的蓝图动态行，复用槽位或晋升时清除。
 
 ### 场景清单中的音频
 

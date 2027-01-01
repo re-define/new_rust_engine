@@ -131,12 +131,12 @@ fn quantized_hash_ignores_sub_threshold_jitter_and_detects_real_motion() {
         lens(DVec3::X),
     );
     assert_eq!(
-        p0.quantized_hash(&[], &[], &[], 1),
-        p1.quantized_hash(&[], &[], &[], 1)
+        p0.quantized_hash(&[], &[], 1),
+        p1.quantized_hash(&[], &[], 1)
     );
     assert_ne!(
-        p0.quantized_hash(&[], &[], &[], 1),
-        p2.quantized_hash(&[], &[], &[], 1)
+        p0.quantized_hash(&[], &[], 1),
+        p2.quantized_hash(&[], &[], 1)
     );
 
     let sector_east = StreamingSource {
@@ -156,17 +156,23 @@ fn quantized_hash_ignores_sub_threshold_jitter_and_detects_real_motion() {
         ..sector_east
     };
     assert_ne!(
-        p0.quantized_hash(&[], &[sector_east], &[], 1),
-        p0.quantized_hash(&[], &[sector_north], &[], 1),
+        p0.quantized_hash(&[], &[sector_east], 1),
+        p0.quantized_hash(&[], &[sector_north], 1),
         "rotating a sector streaming source in place must invalidate quantized_hash"
     );
     assert_ne!(
-        p0.quantized_hash(&[], &[sector_east], &[], 1),
-        p0.quantized_hash(&[], &[sector_wide], &[], 1),
+        p0.quantized_hash(&[], &[sector_east], 1),
+        p0.quantized_hash(&[], &[sector_wide], 1),
         "changing sector_half_angle_rad must invalidate quantized_hash"
     );
-    assert_eq!(
-        p0.quantized_hash(&[], &[sector_east], &[sector_north], 1),
-        p0.quantized_hash(&[], &[sector_east, sector_north], &[], 1),
+    let mut split = p0;
+    let mut turned = p1;
+    let other = StreamSources::camera(DVec3::X * 500.);
+    split.extend_views(&[(other, lens(DVec3::X))]);
+    turned.extend_views(&[(other, lens(-DVec3::X))]);
+    assert_ne!(
+        split.quantized_hash(&[], &[sector_east, sector_north], 1),
+        turned.quantized_hash(&[], &[sector_east, sector_north], 1),
+        "turning only a secondary view must re-evaluate detail and HLOD",
     );
 }

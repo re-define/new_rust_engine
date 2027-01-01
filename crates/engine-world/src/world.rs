@@ -39,7 +39,7 @@ impl Layer {
 }
 
 /// Stable across swap-removal in an authored block, for the lifetime of this source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PromotedActor {
     pub(crate) source: IVec3,
     pub(crate) slot: (Layer, usize),
@@ -51,6 +51,9 @@ mod dynamic;
 mod entity_ops;
 pub use dynamic::KeepResident;
 mod hierarchy;
+mod identity;
+pub(crate) use identity::DirectKey;
+pub use identity::{EntityRef, EntityResolution, PersistentEntityId};
 mod inspect;
 mod partition;
 pub(crate) mod registry;
@@ -187,6 +190,7 @@ pub struct World {
     pub(crate) config: StreamingConfig,
     spatial: spatial::SpatialStore,
     partition: WorldPartition,
+    identities: identity::Identities,
     dynamic_components: dynamic::ComponentCodecs,
     pub(crate) registry: EntityRegistry,
     pub(crate) hierarchy: SceneGraph,
@@ -225,6 +229,7 @@ impl World {
             data_layers: Default::default(),
             spatial: spatial::SpatialStore::new(arena_mib)?,
             partition,
+            identities: Default::default(),
             dynamic_components: Default::default(),
             registry: EntityRegistry::default(),
             hierarchy: Default::default(),
@@ -375,6 +380,14 @@ impl World {
     /// actors instead of materializing duplicate handles alongside the save.
     pub fn load_persistence(&mut self, store: crate::WorldPersistenceStore) -> Result<()> {
         store.dormant.validate_sources(&store)?;
+        self.identities.validate(&store)?;
+        for c in self.persistence.changed_sources(&store) {
+            anyhow::ensure!(
+                self.chunk_residency(c) == ChunkResidency::Unloaded
+                    && !self.partition.promoted.contains_key(&c),
+                "cannot change generation of a resident source {c:?}"
+            );
+        }
         if store.dormant_count() != 0 {
             for (&coord, chunk) in &self.spatial.chunks {
                 anyhow::ensure!(
@@ -407,12 +420,13 @@ impl World {
     /// Return the stable authored chunk coordinate and slot key for a streamed entity.
     pub fn authored_slot_key(&self, id: EntityId) -> Option<(IVec3, crate::AuthoredSlotKey)> {
         let loc = self.registry.location(id)?;
-        let layer = crate::AuthoredLayerKind::from_u8(loc.source_layer())?;
+        let origin = self.entity_source(id, loc)?;
+        let layer = crate::AuthoredLayerKind::from_u8(origin.slot.0 as u8)?;
         Some((
-            self.source_coord(id, loc)?,
+            origin.source,
             crate::AuthoredSlotKey {
                 layer,
-                index: loc.source_row(),
+                index: origin.slot.1 as u32,
             },
         ))
     }
@@ -479,37 +493,40 @@ impl World {
 
     // Promotion detaches live pages from the streaming cell. Save data still
     // belongs to the immutable source slot, even after later migrations.
-    fn source_coord(&self, id: EntityId, loc: &EntityLocation) -> Option<IVec3> {
+    fn entity_source(&self, id: EntityId, loc: &EntityLocation) -> Option<PromotedActor> {
         if loc.is_authored() {
-            Some(loc.chunk_coord())
+            Some(PromotedActor {
+                source: loc.chunk_coord(),
+                slot: (
+                    Layer::from_source(loc.source_layer()),
+                    loc.source_row() as usize,
+                ),
+            })
         } else {
             let actor = self.component::<PromotedActor>(id)?;
             // Replacing the source blueprint invalidates its prior slot identities.
             let slots = self.partition.promoted.get(&actor.source)?;
-            (slots.get(&actor.slot) == Some(&id)).then_some(actor.source)
+            (slots.get(&actor.slot) == Some(&id)).then_some(*actor)
         }
     }
 
     /// Retrieve persisted custom gameplay state bytes for an authored or persisted runtime entity.
     pub fn persisted_custom_state(&self, id: EntityId) -> Option<&[u8]> {
-        if let Some((coord, key)) = self.authored_slot_key(id) {
-            return Some(
-                self.persistence
-                    .mutated_state(coord, key)?
+        let origin = self.entity_source(id, self.location(id)?)?;
+        let delta = self.persistence.chunk_delta(origin.source)?;
+        Some(
+            if let Some(layer) = crate::AuthoredLayerKind::from_u8(origin.slot.0 as u8) {
+                &delta
+                    .mutated_slots
+                    .get(&crate::AuthoredSlotKey {
+                        layer,
+                        index: origin.slot.1 as u32,
+                    })?
                     .custom_state
-                    .as_slice(),
-            );
-        }
-        let loc = self.registry.location(id)?;
-        if loc.source_layer() == Layer::Runtime as u8 {
-            return self
-                .persistence
-                .chunk_delta(self.source_coord(id, loc)?)?
-                .runtime_entities
-                .get(loc.source_row() as usize)
-                .map(|r| r.custom_state.as_slice());
-        }
-        None
+            } else {
+                &delta.runtime_entities.get(origin.slot.1)?.custom_state
+            },
+        )
     }
 
     pub fn name(&self, id: EntityId) -> Option<&str> {
@@ -529,9 +546,13 @@ impl World {
     /// Entities in staged `Loaded` cells return `false` and remain hidden from rendering and simulation.
     #[inline]
     pub fn is_entity_activated(&self, id: EntityId) -> bool {
-        let Some(loc) = self.registry.location(id) else {
-            return false;
-        };
+        self.registry
+            .location(id)
+            .is_some_and(|loc| self.location_activated(loc))
+    }
+
+    #[inline]
+    fn location_activated(&self, loc: &EntityLocation) -> bool {
         if loc.is_persistent() || !loc.is_authored() {
             return true;
         }

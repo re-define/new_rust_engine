@@ -128,6 +128,14 @@ fn sparse_forest_visits_local_roots_and_retires_previous_view_after_a_turn() -> 
     index.resolve(&start, None);
     assert_eq!(index.selection.visible, [count]);
     assert!(index.selection.stats.visited <= 32);
+    let mut split = start;
+    split.extend_views(&[(
+        StreamSources::camera(DVec3::X * 500_000.),
+        StreamView::default(),
+    )]);
+    index.resolve(&split, None);
+    assert_eq!(index.selection.visible, [count, count + 10_000]);
+    assert!(index.selection.stats.visited <= 64);
     Ok(())
 }
 

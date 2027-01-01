@@ -19,7 +19,6 @@ pub(super) struct Visitor<'a, F> {
     pub(super) output: &'a mut RepresentationSelection,
     pub(super) frame: u64,
     pub(super) plan: &'a StreamPlan,
-    pub(super) projection: f64,
     pub(super) dt: Option<f32>,
     pub(super) has_active_retention: bool,
     pub(super) has_unready_detail_cell: F,
@@ -27,11 +26,16 @@ pub(super) struct Visitor<'a, F> {
 
 impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
     fn prewarm_sizing(&self, n: &RepresentationNode) -> (f32, f32) {
-        let eye = self.plan.eye();
-        let dist = eye.distance(eye.clamp(n.min, n.max)).max(1.0);
         let radius = (n.max - n.min).length() * 0.5;
-        let screen_size =
-            ((2.0 * radius.max(1.0) / dist) * self.plan.focal_px()).clamp(1.0, 2048.0) as f32;
+        let screen_size = self
+            .plan
+            .projections()
+            .map(|(eye, focal)| {
+                let dist = eye.distance(eye.clamp(n.min, n.max)).max(1.0);
+                (2.0 * radius.max(1.0) / dist) * focal
+            })
+            .fold(1., f64::max)
+            .min(2048.) as f32;
         // UE 5.10 HLOD warmup formula: ScreenPixels = ScreenSize * 2.0, VTRequestedPixels = min(ScreenPixels * 2.0, 2048).
         let screen_pixels = (screen_size * 2.0).min(2048.0);
         let vt_requested_pixels = (screen_pixels * 2.0).min(2048.0);
@@ -110,12 +114,19 @@ impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
     }
 
     fn distance_and_cutoff(&self, n: &RepresentationNode) -> (f64, f64) {
-        let eye = self.plan.eye();
-        let dist = eye.distance(eye.clamp(n.min, n.max));
         let cfg = self.config;
-        let cutoff = (f64::from(cfg.aggregate_m) * f64::from(1u32 << n.level))
-            .max(f64::from(n.error_m) * self.projection);
-        (dist, cutoff)
+        let base = f64::from(cfg.aggregate_m) * f64::from(1u32 << n.level);
+        // One cut must satisfy every eye. Keep each projection paired with
+        // its own distance so a distant telephoto cannot magnify a close eye.
+        self.plan
+            .projections()
+            .map(|(eye, focal)| {
+                let dist = eye.distance(eye.clamp(n.min, n.max));
+                let cutoff = base.max(f64::from(n.error_m) * (focal / f64::from(cfg.max_error_px)));
+                (dist, cutoff)
+            })
+            .min_by(|a, b| (a.0 - a.1).total_cmp(&(b.0 - b.1)))
+            .expect("a stream plan has a primary view")
     }
 
     // Only warm the part of the next cut within the guard band. A sparse
@@ -250,7 +261,11 @@ impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
         let desired_merged = if visible {
             dist >= threshold
         } else {
-            was_merged && dist >= f64::from(n.error_m) * self.projection
+            was_merged
+                && self.plan.projections().all(|(eye, focal)| {
+                    eye.distance(eye.clamp(n.min, n.max))
+                        >= f64::from(n.error_m) * (focal / f64::from(cfg.max_error_px))
+                })
         };
         let (merged, held_for_warmup) = self.apply_warmup_gate(id, was, was_merged, desired_merged);
         let history = &mut self.history[id as usize];

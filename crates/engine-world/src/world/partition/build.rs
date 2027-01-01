@@ -18,7 +18,7 @@ pub(super) struct Build {
     // Only the part that must reuse an existing layer's blocks needs a temporary arena.
     extra: Option<WorldMemoryArena>,
     extra_blocks: Vec<BlockId>,
-    ids: Vec<(EntityId, u32, u8)>,
+    staged: usize,
     components: crate::ecs::StagedColumns,
     foliage: u32,
     fast_geo: Option<std::sync::Arc<crate::FastGeoPage>>,
@@ -31,6 +31,14 @@ fn allocate(arena: &mut WorldMemoryArena) -> BlockId {
 }
 
 impl Build {
+    pub(super) fn requested_frame(&self) -> u64 {
+        self.receipt.frame
+    }
+
+    pub(super) fn row_count(&self) -> usize {
+        self.count.total()
+    }
+
     pub fn new(
         w: &mut World,
         change: Transition,
@@ -67,7 +75,7 @@ impl Build {
             blocks,
             extra,
             extra_blocks,
-            ids: Vec::with_capacity(count.total()),
+            staged: 0,
             components: Default::default(),
             foliage: 0,
             fast_geo,
@@ -90,8 +98,19 @@ impl Build {
         self.receipt
             .finish("CellDiscard", w.partition.stream_queue.frame);
         self.components.cancel(&mut w.components);
-        for (id, _, _) in self.ids {
-            w.registry.cancel_reserved(id);
+        // Every reservation belongs to one unpublished block, including
+        // spill blocks. Neither cancellation nor publication needs a second
+        // per-entity list of handles and source slots.
+        let mut release = |arena: &WorldMemoryArena, blocks: &[BlockId]| {
+            for &block in blocks {
+                for &id in block_soa::ids(arena.block_bytes(block)) {
+                    w.registry.cancel_reserved(id);
+                }
+            }
+        };
+        release(&w.spatial.arena, &self.blocks);
+        if let Some(extra) = &self.extra {
+            release(extra, &self.extra_blocks);
         }
         w.spatial.arena.free_blocks(&self.blocks);
     }
@@ -122,8 +141,18 @@ impl Build {
                 desc.tags.insert(EntityTags::LIGHT);
             }
             let id = w.registry.reserve();
-            let (page, _) = self.count.location(self.ids.len());
+            let (page, row) = self.count.location(self.staged);
+            // Fill inert locations inside the per-frame budget. A generation
+            // lookup still fails until the whole layer is installed.
+            let loc = &mut w.registry.locations[id.index as usize];
+            loc.set_authored(true);
+            loc.set_activity(SystemActivity::NONE);
+            loc.set_persistent(false);
+            loc.set_chunk_coord(self.change.coord);
+            loc.row_index = row as u16;
+            loc.set_source(slot.1 as u32, slot.0 as u8);
             let bytes = if page < self.blocks.len() {
+                loc.block_id = self.blocks[page];
                 w.spatial.arena.block_bytes_mut(self.blocks[page])
             } else {
                 self.extra
@@ -132,14 +161,14 @@ impl Build {
                     .block_bytes_mut(self.extra_blocks[page - self.blocks.len()])
             };
             block_soa::push_row(bytes, World::make_row(id, &desc, origin)).expect("reserved row");
-            self.ids.push((id, slot.1 as u32, slot.0 as u8));
+            self.staged += 1;
             self.components
                 .push(&mut w.components, self.change.coord, id, &mut desc);
             self.foliage += u32::from(is_foliage_entity(desc.tags));
             stats.committed_entities += 1;
             stats.staged_entities += 1;
         }
-        debug_assert_eq!(self.count.total(), self.ids.len());
+        debug_assert_eq!(self.count.total(), self.staged);
         w.has_room(self.change.coord, self.extra_blocks.len())
     }
 
@@ -149,6 +178,7 @@ impl Build {
         let fast_geo = self.fast_geo.take();
         let slot = w.begin_cell_publish(coord, desired, fast_geo);
         let arena = &mut w.spatial.arena;
+        let direct = self.blocks.len();
         if let Some(extra) = self.extra {
             for source in self.extra_blocks {
                 let dest = allocate(arena);
@@ -165,19 +195,14 @@ impl Build {
             if page >= self.count.detail.div_ceil(BLOCK_ENTITY_CAPACITY) {
                 header.archetype_id = SHARED;
             }
-        }
-        for (i, (id, source_row, source_layer)) in self.ids.into_iter().enumerate() {
-            let loc = &mut w.registry.locations[id.index as usize];
-            debug_assert!(!loc.is_alive() && loc.generation == id.generation);
-            loc.set_alive(true);
-            loc.set_authored(true);
-            loc.set_activity(SystemActivity::NONE);
-            loc.set_persistent(false);
-            loc.set_chunk_coord(coord);
-            let (page, row) = self.count.location(i);
-            loc.block_id = self.blocks[page];
-            loc.row_index = row as u16;
-            loc.set_source(source_row, source_layer);
+            for &id in block_soa::ids(arena.block_bytes(block)) {
+                let loc = &mut w.registry.locations[id.index as usize];
+                debug_assert!(!loc.is_alive() && loc.generation == id.generation);
+                if page >= direct {
+                    loc.block_id = block;
+                }
+                loc.set_alive(true);
+            }
         }
         w.spatial
             .chunks

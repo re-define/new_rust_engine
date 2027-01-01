@@ -155,9 +155,16 @@ struct Health(u32);
 
 #[test]
 fn registered_state_and_gameplay_tags_survive_save_restore_and_missing_codec_retry() -> Result<()> {
+    use crate::{EntityRef, EntityResolution::*};
     let far = DVec3::X * 4000.;
     let mut w = World::new(Default::default(), 1)?;
     let id = w.spawn(mobile(far, "unit"))?;
+    assert_eq!(w.persistent_id(id), None);
+    let identity = w.bind_actor_identity(id, 3, 19)?;
+    assert_eq!(w.bind_actor_identity(id, 3, 19)?, identity);
+    assert!(w.bind_actor_identity(id, 3, 20).is_err());
+    let mut reference = EntityRef::from(identity);
+    assert_eq!(reference.resolve(&w), Resident(id));
     w.add_gameplay_tag(id, "Quest.Gate.Key");
     w.insert_component(id, Health(17));
     w.insert_sparse(id, 99u64);
@@ -175,6 +182,14 @@ fn registered_state_and_gameplay_tags_survive_save_restore_and_missing_codec_ret
     assert_eq!(w.component::<Health>(id), Some(&Health(17)));
     let stats = w.update_streaming(DVec3::ZERO)?;
     assert_eq!(stats.archived_this_frame, 1);
+    let dest = w.chunk_coord_for_pos(far);
+    let recycled = w.spawn(mobile(DVec3::ZERO, "recycled"))?;
+    assert_eq!(recycled.index, id.index);
+    assert_ne!(recycled.generation, id.generation);
+    assert!(w.bind_actor_identity(recycled, 3, 19).is_err());
+    assert_eq!(reference.resolve(&w), Dormant(dest));
+    w.persistence_mut().clear_chunk(dest);
+    assert_eq!(reference.resolve(&w), Missing);
     assert_eq!(w.sparse_entry_count(), 0);
     let mut world = World::new(Default::default(), 1)?;
     let other = world.spawn(EntitySpawnDesc {
@@ -190,17 +205,23 @@ fn registered_state_and_gameplay_tags_survive_save_restore_and_missing_codec_ret
     assert!(world.update_streaming(far).is_err());
     assert_eq!(world.arena().used_blocks_count(), blocks);
     assert_eq!(world.persistence().dormant_count(), 1);
+    assert_eq!(reference.resolve(&world), Dormant(dest));
     world
         .register_component::<u64>()
         .storage(crate::StoragePolicy::Sparse);
     world.register_streamed_component::<u64>("test.counter.v1")?;
     assert_eq!(world.update_streaming(far)?.restored_this_frame, 1);
     let (restored, state) = world.query::<Health>().next().unwrap();
+    assert_eq!(reference.resolve(&world), Resident(restored));
+    let saved = postcard::to_stdvec(&reference)?;
+    let mut decoded: EntityRef = postcard::from_bytes(&saved)?;
+    assert_eq!(decoded.resolve(&world), Resident(restored));
     assert_eq!(state, &Health(17));
     assert!(world.has_gameplay_tag(restored, "Quest.Gate"));
     assert!(!world.has_gameplay_tag(restored, "Other"));
     assert_eq!(world.sparse::<u64>(restored), Some(&99));
     world.despawn(restored);
+    assert_eq!(decoded.resolve(&world), Missing);
     world.update_streaming(DVec3::ZERO)?;
     assert_eq!(world.update_streaming(far)?.total_entities, 1);
     Ok(())

@@ -381,6 +381,15 @@ pub struct StreamingStats {
     pub chunks_unloaded_this_frame: u32,
     pub deferred_transitions: u32,
     pub committed_entities: u32,
+    /// Whole authored layers made live, toggled or retired by this call.
+    /// The totals are separate from staged rows and runtime sleep/wake.
+    pub published_entities: u32,
+    pub toggled_entities: u32,
+    pub retired_entities: u32,
+    pub stage_ms: f32,
+    pub publish_ms: f32,
+    pub toggle_ms: f32,
+    pub retire_ms: f32,
     pub prepared_chunks: u32,
     pub staged_entities: u32,
     pub pending_builds: u32,
@@ -493,6 +502,10 @@ fn validate_shared(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
 }
 
 fn validate_rows(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
+    ensure!(
+        rows.len() <= crate::world::registry::SOURCE_ROW_MASK as usize + 1,
+        "too many source slots in {coord:?}"
+    );
     ensure!(
         rows.is_empty() || crate::EntityLocation::supports_chunk(coord),
         "entity chunk outside 16-bit range: {coord:?}"

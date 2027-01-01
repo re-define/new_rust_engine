@@ -14,7 +14,7 @@
 mod dormant;
 use crate::EntitySpawnDesc;
 use anyhow::Result;
-pub(crate) use dormant::{ActorState, DormantActor};
+pub(crate) use dormant::{ActorState, ArchivedActor};
 use engine_core::EntityTags;
 use glam::{DVec3, IVec3, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
@@ -84,6 +84,10 @@ impl ChunkDelta {
     /// acquires spatial rows. A save must not change a row's lifetime.
     pub(crate) fn validate_for_streaming(&self, coord: IVec3) -> Result<()> {
         anyhow::ensure!(
+            self.runtime_entities.len() <= crate::world::registry::SOURCE_ROW_MASK as usize + 1,
+            "too many saved runtime slots in {coord:?}"
+        );
+        anyhow::ensure!(
             self.runtime_entities.is_empty() || crate::EntityLocation::supports_chunk(coord),
             "saved entity chunk outside 16-bit range: {coord:?}"
         );
@@ -122,9 +126,46 @@ pub struct WorldPersistenceStore {
     // the wrapped ChunkDelta, so existing save files have the same wire format.
     chunks: HashMap<IVec3, Arc<ChunkDelta>>,
     pub(crate) dormant: dormant::DormantActors,
+    // Independent authored and runtime generations. Clearing the saved
+    // runtime overlay must not retarget references to unrelated blueprint rows.
+    revisions: HashMap<IVec3, [u64; 2]>,
 }
 
 impl WorldPersistenceStore {
+    pub(crate) fn source_revision(&self, from: crate::world::PromotedActor) -> Option<u64> {
+        let runtime = from.slot.0 == crate::world::Layer::Runtime;
+        if runtime {
+            self.chunk_delta(from.source)?
+                .runtime_entities
+                .get(from.slot.1)?;
+        }
+        let rev = self
+            .revisions
+            .get(&from.source)
+            .map_or(0, |r| r[usize::from(runtime)]);
+        // Saturated generations are permanently retired.
+        (rev != u64::MAX).then_some(rev)
+    }
+
+    pub(crate) fn replace_source(&mut self, coord: IVec3) {
+        for rev in self.revisions.entry(coord).or_default() {
+            *rev = rev.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn changed_sources<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> impl Iterator<Item = IVec3> + 'a {
+        self.revisions
+            .keys()
+            .chain(other.revisions.keys())
+            .copied()
+            .filter(|c| self.revisions.get(c) != other.revisions.get(c))
+    }
+
+    /// No remaining gameplay deltas or actors. Identity generations survive
+    /// a clear and still accompany the next save.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty() && self.dormant.is_empty()
@@ -226,17 +267,27 @@ impl WorldPersistenceStore {
 
     pub fn clear_chunk(&mut self, coord: IVec3) {
         self.dormant.clear_chunk(coord);
-        self.chunks.remove(&coord);
+        if let Some(delta) = self.chunks.remove(&coord)
+            && !delta.runtime_entities.is_empty()
+        {
+            let rev = &mut self.revisions.entry(coord).or_default()[1];
+            *rev = rev.saturating_add(1);
+        }
     }
 
     pub fn clear_all(&mut self) {
         self.dormant = Default::default();
-        self.chunks.clear();
+        for (coord, delta) in self.chunks.drain() {
+            if !delta.runtime_entities.is_empty() {
+                let rev = &mut self.revisions.entry(coord).or_default()[1];
+                *rev = rev.saturating_add(1);
+            }
+        }
     }
 
     // A noncanonical zero varint cannot prefix a postcard map emitted by the legacy writer.
     const MAGIC: &'static [u8] = b"\x80\0NREW";
-    const VERSION: u8 = 1;
+    const VERSION: u8 = 2;
 
     /// Serialize an overlay, including sleeping actors. Use World::snapshot_persistence
     /// first when a save must also capture runtime actors that are currently awake.
@@ -250,10 +301,23 @@ impl WorldPersistenceStore {
     /// Accept the original single-map format as well as versioned actor archives.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let (store, rest) = if let Some(data) = bytes.strip_prefix(Self::MAGIC) {
-            let Some((&Self::VERSION, payload)) = data.split_first() else {
-                anyhow::bail!("missing or unsupported persistence save version");
-            };
-            postcard::take_from_bytes::<Self>(payload)?
+            match data.split_first() {
+                Some((&Self::VERSION, payload)) => postcard::take_from_bytes::<Self>(payload)?,
+                Some((&1, payload)) => {
+                    let ((chunks, dormant), rest) = postcard::take_from_bytes(payload)?;
+                    let store = Self {
+                        chunks,
+                        dormant,
+                        ..Self::default()
+                    };
+                    anyhow::ensure!(
+                        !store.dormant.has_named_actors(),
+                        "reserved actor identity key in v1 save"
+                    );
+                    (store, rest)
+                }
+                _ => anyhow::bail!("missing or unsupported persistence save version"),
+            }
         } else {
             let (chunks, rest) = postcard::take_from_bytes(bytes)?;
             (

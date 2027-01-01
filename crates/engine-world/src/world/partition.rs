@@ -8,6 +8,7 @@ use super::*;
 mod actors;
 mod build;
 mod stream;
+mod timing;
 use crate::streaming::{CellCounts, CellRows, Transition};
 
 type LayerRows = std::iter::Enumerate<std::vec::IntoIter<EntitySpawnDesc>>;
@@ -88,6 +89,7 @@ pub(super) struct WorldPartition {
     pub(super) promoted: HashMap<IVec3, HashMap<(Layer, usize), EntityId>>,
     stream_index: crate::streaming::StreamIndex,
     stream_queue: StreamQueue,
+    ready_history: timing::ReadyHistory,
     changes: Vec<Transition>,
     actors: actors::ActorStreaming,
     frame_sources: Vec<crate::StreamingSource>,
@@ -315,6 +317,7 @@ impl World {
         if self.partition.blueprints.insert(coord, source).is_none() {
             self.partition.stream_index.add(coord, bounds);
         } else {
+            self.persistence.replace_source(coord);
             self.partition.promoted.remove(&coord);
             self.persistence.dormant.detach_source(coord);
             self.partition.stream_index.reset(coord);
@@ -461,6 +464,31 @@ impl World {
         blocks <= self.spatial.arena.free_blocks_count() as usize + reclaim
     }
 
+    fn authored_rows(&self, coord: IVec3) -> u32 {
+        self.spatial.chunks.get(&coord).map_or(0, |chunk| {
+            chunk
+                .blocks
+                .iter()
+                .filter_map(|&block| {
+                    let header = self.spatial.arena.header(block);
+                    matches!(header.archetype_id, AUTHORED | SHARED)
+                        .then_some(u32::from(header.count))
+                })
+                .sum()
+        })
+    }
+
+    /// Atomic layer work has a separate soft cap from hidden preparation.
+    /// Always admit one oversized layer, so even a one-row budget converges.
+    fn allows_layer(&self, stats: &StreamingStats, rows: usize) -> bool {
+        let charged = stats.published_entities as usize
+            + stats.retired_entities as usize
+            + stats.toggled_entities as usize;
+        rows == 0
+            || charged == 0
+            || rows <= self.config.max_spawns_per_frame.saturating_sub(charged)
+    }
+
     fn cancel_build(&mut self, coord: IVec3) {
         if self
             .partition
@@ -526,6 +554,7 @@ impl World {
         budget: Option<std::time::Instant>,
     ) -> Result<bool> {
         let Transition { coord, .. } = change;
+        let stage = std::time::Instant::now();
         let staging = self
             .partition
             .building
@@ -560,7 +589,8 @@ impl World {
             if !self.has_room(coord, count.blocks())
                 || large && self.partition.building.is_some()
                 || !large
-                    && stats.committed_entities as usize + len > self.config.max_spawns_per_frame
+                    && (stats.committed_entities as usize + len > self.config.max_spawns_per_frame
+                        || !self.allows_layer(stats, len))
             {
                 return Ok(false);
             }
@@ -572,6 +602,9 @@ impl World {
             if !large {
                 self.publish_rows(change, rows, stats)?;
                 receipt.finish("CellPublished", self.partition.stream_queue.frame);
+                if change.desired == ChunkResidency::Activated {
+                    self.partition.ready_history.published(receipt.frame);
+                }
                 return Ok(true);
             }
             self.partition.building = Some(build::Build::new(
@@ -585,7 +618,16 @@ impl World {
         }
         let mut building = self.partition.building.take().unwrap();
         building.change.desired = change.desired;
-        if !building.step(self, stats, budget) {
+        let before = stats.staged_entities;
+        let ready = building.step(self, stats, budget);
+        stats.stage_ms += stage.elapsed().as_secs_f32() * 1000.;
+        if !ready
+            || budget.is_some_and(|start| {
+                !self.allows_layer(stats, building.row_count())
+                    || (stats.staged_entities != before
+                        && start.elapsed().as_secs_f32() * 1000. >= self.config.commit_budget_ms)
+            })
+        {
             if budget.is_none() {
                 building.cancel(self);
                 anyhow::bail!("no space to publish chunk {coord:?}");
@@ -593,7 +635,15 @@ impl World {
             self.partition.building = Some(building);
             return Ok(false);
         }
+        let requested = building.requested_frame();
+        let count = building.row_count();
+        let start = std::time::Instant::now();
         building.publish(self);
+        stats.publish_ms += start.elapsed().as_secs_f32() * 1000.;
+        stats.published_entities += count as u32;
+        if budget.is_some() && change.desired == ChunkResidency::Activated {
+            self.partition.ready_history.published(requested);
+        }
         Ok(true)
     }
 }

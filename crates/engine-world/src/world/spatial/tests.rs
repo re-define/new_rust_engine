@@ -53,6 +53,21 @@ fn repeated_crossings_pack_runtime_rows_without_changing_component_pages() -> Re
             assert_eq!(w.location(id).unwrap().archetype_row(), addr);
             assert_eq!(w.sparse::<usize>(id), Some(&n));
         }
+        // The component page stays put while its rows acquire different
+        // spatial origins. Both storage paths must follow the actual block.
+        let mut seen = 0;
+        for (id, &slot, sample) in w.query_activated_spatial::<usize>() {
+            assert_eq!(actors[slot].0, id);
+            assert_eq!(sample.position, w.world_position(id).unwrap());
+            seen += 1;
+        }
+        assert_eq!(seen, actors.len());
+        assert_eq!(
+            w.query_activated_spatial::<crate::MeshComponent>()
+                .filter(|(id, _, sample)| w.world_position(*id) == Some(sample.position))
+                .count(),
+            actors.len()
+        );
         w.advance_message_epoch();
     }
     Ok(())

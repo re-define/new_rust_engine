@@ -1,6 +1,64 @@
 use super::*;
 
 #[test]
+fn every_view_keeps_authority_prediction_and_lens_demand() -> Result<()> {
+    let config = StreamingConfig {
+        loading_range_m: 64.,
+        preload_margin_m: 0.,
+        ring_hysteresis_m: 0.,
+        view_coverage: Some(ViewCoverage {
+            detail_ahead_m: 128.,
+            hlod_ahead_m: 128.,
+            prediction_limit_m: 256.,
+            retention_s: 0.,
+        }),
+        ..Default::default()
+    };
+    let mut world = crate::World::new(config, 2)?;
+    let center = |i| config.chunk_origin(IVec3::X * i) + DVec3::new(64., 0., 64.);
+    for i in [0, 10, 12, 20, 30] {
+        world.register_chunk_blueprint(ChunkBlueprint {
+            coord: IVec3::X * i,
+            ..Default::default()
+        });
+    }
+    let a = (StreamSources::camera(center(0)), StreamView::default());
+    let b = (
+        StreamSources {
+            view: center(10),
+            predicted: center(20),
+            authority: center(30),
+        },
+        StreamView::new(DVec3::X, 1., 1.),
+    );
+    for views in [[a, b], [b, a]] {
+        let stats = world.stream_multi_view(&views, None, None)?;
+        assert_eq!(stats.activated_chunks, 5);
+        world.stream_sync(StreamSources::camera(center(-80)))?;
+    }
+    // The secondary player's physical authority may be far from both views.
+    // Strict collision policy must see it even before the IO ticket is ready.
+    world.set_slow_streaming_policy(SlowStreamingPolicy::strict())?;
+    world.register_chunk_blueprint(ChunkBlueprint {
+        coord: IVec3::X * 30,
+        detail_entities: vec![EntitySpawnDesc {
+            world_position: center(30),
+            tags: engine_core::EntityTags::STATIC_COLLIDER
+                | engine_core::EntityTags::PHYSICS_CAPABLE,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let s = world.stream_multi_view(&[a, b], Some(1), None)?;
+    assert_eq!((s.blocking_flushes, s.published_entities), (1, 1));
+    assert_eq!(
+        world.chunk_residency(IVec3::X * 30),
+        ChunkResidency::Activated
+    );
+    Ok(())
+}
+
+#[test]
 fn altitude_expands_only_hlod_horizon_not_cell_residency() -> Result<()> {
     let mut cfg = StreamingConfig {
         chunk_size_m: 128.0,

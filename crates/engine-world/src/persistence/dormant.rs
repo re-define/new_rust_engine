@@ -1,7 +1,7 @@
 //! Cold actor storage is indexed by current Z/X/Y for demand, and by immutable
 //! source slot for suppression. Neither index contains a live EntityId.
 use super::*;
-use crate::world::{Layer, PromotedActor};
+use crate::world::{DirectKey, Layer, PromotedActor};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -23,6 +23,30 @@ pub(crate) struct ActorState {
     pub components: Vec<(String, Vec<u8>)>,
 }
 
+impl ActorState {
+    // Keep the versioned name inside the component packet. Strip it before
+    // decoding project-owned components.
+    pub fn take_identity(&mut self) -> Result<Option<DirectKey>> {
+        let Ok(index) = self
+            .components
+            .binary_search_by(|c| c.0.as_str().cmp(DirectKey::CODEC))
+        else {
+            return Ok(None);
+        };
+        let (_, payload) = self.components.remove(index);
+        let (key, rest) = postcard::take_from_bytes::<DirectKey>(&payload)
+            .context("decoding a persistent actor identity")?;
+        ensure!(rest.is_empty(), "trailing bytes in actor identity");
+        Ok(Some(key))
+    }
+}
+
+/// Transient admission data. The cold index allocates only for named actors.
+pub(crate) struct ArchivedActor {
+    row: DormantActor,
+    identity: Option<DirectKey>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct DormantActor {
     pub origin: Option<PromotedActor>,
@@ -30,16 +54,31 @@ pub(crate) struct DormantActor {
     payload: Box<[u8]>,
 }
 
-impl DormantActor {
-    pub fn pack(origin: Option<PromotedActor>, state: &ActorState) -> Result<Self> {
+impl ArchivedActor {
+    pub fn pack(
+        origin: Option<PromotedActor>,
+        mut state: ActorState,
+        identity: Option<DirectKey>,
+    ) -> Result<Self> {
         ensure!(
             state.desc.valid_for_streaming(),
             "invalid dynamic actor snapshot"
         );
-        let payload = postcard::to_stdvec(state)?.into_boxed_slice();
-        Ok(Self { origin, payload })
+        if let Some(name) = identity {
+            state
+                .components
+                .push((DirectKey::CODEC.to_owned(), postcard::to_stdvec(&name)?));
+        }
+        state.components.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let payload = postcard::to_stdvec(&state)?.into_boxed_slice();
+        Ok(Self {
+            row: DormantActor { origin, payload },
+            identity,
+        })
     }
+}
 
+impl DormantActor {
     pub fn state(&self) -> Result<ActorState> {
         let (s, rest) = postcard::take_from_bytes::<ActorState>(&self.payload)
             .context("decoding a dormant actor")?;
@@ -72,6 +111,8 @@ pub(crate) struct DormantActors {
     #[serde(skip)]
     sources: HashMap<IVec3, HashMap<(Layer, usize), IVec3>>,
     #[serde(skip)]
+    named: HashMap<DirectKey, IVec3>,
+    #[serde(skip)]
     len: usize,
 }
 
@@ -85,8 +126,11 @@ impl<'de> Deserialize<'de> for DormantActors {
                 return Err(Error::custom("invalid dormant actor cell"));
             }
             for row in rows {
-                row.state().map_err(Error::custom)?;
-                actors.push(c, row).map_err(Error::custom)?;
+                let mut state = row.state().map_err(Error::custom)?;
+                let identity = state.take_identity().map_err(Error::custom)?;
+                actors
+                    .push(c, ArchivedActor { row, identity })
+                    .map_err(Error::custom)?;
             }
         }
         Ok(actors)
@@ -143,7 +187,27 @@ impl DormantActors {
         self.sources.get(&c)
     }
 
-    pub fn push(&mut self, c: IVec3, row: DormantActor) -> Result<()> {
+    pub fn destination(&self, name: DirectKey) -> Option<IVec3> {
+        self.named.get(&name).copied()
+    }
+
+    pub(super) fn has_named_actors(&self) -> bool {
+        !self.named.is_empty()
+    }
+
+    pub fn push(&mut self, c: IVec3, actor: ArchivedActor) -> Result<()> {
+        let ArchivedActor { row, identity } = actor;
+        if let Some(name) = identity {
+            ensure!(
+                row.origin.is_none(),
+                "saved actor has both direct and source identities"
+            );
+            ensure!(
+                !self.named.contains_key(&name),
+                "duplicate saved actor identity {name:?}"
+            );
+            self.named.insert(name, c);
+        }
         if let Some(from) = row.origin {
             ensure!(
                 crate::EntityLocation::supports_chunk(from.source)
@@ -168,7 +232,7 @@ impl DormantActors {
 
     // Consume after a successful spawn. An unavailable block or codec leaves
     // both the snapshot and the source suppression intact for a future retry.
-    pub fn pop(&mut self, c: IVec3) {
+    pub fn pop(&mut self, c: IVec3, identity: Option<DirectKey>) {
         let rows = self.cells.get_mut(&key(c)).expect("restoring saved row");
         let row = rows.pop().expect("non-empty saved cell");
         if rows.is_empty() {
@@ -176,6 +240,10 @@ impl DormantActors {
         }
         if let Some(from) = row.origin {
             self.unmap(from);
+        }
+        if let Some(key) = identity {
+            let dest = self.named.remove(&key);
+            debug_assert_eq!(dest, Some(c));
         }
         self.len -= 1;
     }
@@ -224,6 +292,7 @@ impl DormantActors {
 
     pub fn clear_chunk(&mut self, c: IVec3) {
         if let Some(rows) = self.cells.remove(&key(c)) {
+            self.named.retain(|_, coord| *coord != c);
             self.len -= rows.len();
             for from in rows.into_iter().filter_map(|r| r.origin) {
                 self.unmap(from);
