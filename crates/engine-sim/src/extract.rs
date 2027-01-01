@@ -28,8 +28,7 @@ use geometry::{BoundsPool, Source};
 /// their own strong references and never need to replay an earlier delta.
 #[derive(Default)]
 pub struct RenderWorld {
-    source: u64,
-    tick: u64,
+    cursor: engine_world::DeltaCursor,
     blocks: HashMap<BlockId, StaticBlock>,
     bindings: Vec<Binding>,
     bounds: BoundsPool,
@@ -152,8 +151,11 @@ pub struct SnapshotInput<'a> {
 
 impl ExtractionCache {
     fn reset_history_if_needed(&mut self, world: &World, time: engine_core::time::FrameTime) {
-        let switched =
-            self.render_world.source != 0 && self.render_world.source != world.world_id();
+        let switched = self
+            .render_world
+            .cursor
+            .source()
+            .is_some_and(|id| id != world.world_id());
         if time.resets_history()
             || switched
             || self

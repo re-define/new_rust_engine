@@ -108,7 +108,7 @@ pub struct BodyBindings {
     proxy_scan_tick: u64,
     // None means a scene-authored body recipe currently owns this entity.
     live: HashMap<EntityId, Option<AssetId>>,
-    tick: u64,
+    proxy_cursor: engine_world::DeltaCursor,
     replaced: HashSet<EntityId>,
     links: HashMap<EntityId, engine_physics::JointLink>,
     live_links_by_parent: HashMap<EntityId, Vec<EntityId>>,
@@ -136,29 +136,27 @@ impl BodyBindings {
         world: &mut World,
         assets: &AssetRegistry,
     ) -> Option<HashSet<AssetId>> {
-        let missed_events = world.messages_missed(&self.physics_activity_cursor);
+        let window = self
+            .proxy_cursor
+            .poll(world)
+            .messages(&self.physics_activity_cursor)
+            .watch::<PhysicsProxyComponent>();
         self.dirty.extend(
             world
                 .read_messages(&mut self.physics_activity_cursor)
                 .map(|ev| ev.entity),
         );
-        if missed_events {
+        let start = self.dirty.len();
+        if window.rebuild() && self.proxy_cursor.source().is_some() {
             self.dirty.extend(self.live.keys().copied());
             self.dirty.extend(self.waiting.iter().copied());
             self.dirty.extend(self.tracked.iter().copied());
         }
-        let start = self.dirty.len();
-        let delta = world.delta::<PhysicsProxyComponent>(self.tick);
-        if !delta.apply(|id, _| self.dirty.push(id)) {
-            self.dirty.extend(delta.changed().map(|(id, _)| id));
-            self.dirty.extend(
-                self.live
-                    .iter()
-                    .filter_map(|(&id, key)| key.is_some().then_some(id)),
-            );
-            self.dirty.extend(self.waiting.iter().copied());
-        }
-        self.tick = world.change_tick();
+        let exact = window
+            .delta::<PhysicsProxyComponent>()
+            .apply(|id, _| self.dirty.push(id));
+        debug_assert!(exact, "removals checked before collecting the proxy delta");
+        self.proxy_cursor = window.commit();
         let asset_delta = assets.poll_changes_of::<PhysicsProxyAsset>(&mut self.asset_cursor);
         let changed = asset_delta
             .as_slice()

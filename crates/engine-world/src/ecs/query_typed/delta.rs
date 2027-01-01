@@ -8,6 +8,91 @@ use crate::{
 use engine_core::EntityId;
 use std::{any::TypeId, marker::PhantomData};
 
+/// Per-consumer checkpoint. Keep the old cursor if processing a window fails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeltaCursor {
+    source: u64,
+    tick: u64,
+}
+
+/// A single immutable cut across all watched journals and message channels.
+/// A gap in any input switches the entire projection to a full live scan.
+#[must_use]
+pub struct DeltaWindow<'w> {
+    world: &'w World,
+    since: u64,
+    rebuild: bool,
+}
+
+impl DeltaCursor {
+    pub fn source(self) -> Option<u64> {
+        (self.source != 0).then_some(self.source)
+    }
+
+    pub fn poll(self, world: &World) -> DeltaWindow<'_> {
+        DeltaWindow {
+            world,
+            since: self.tick,
+            rebuild: self.source != world.world_id() || self.tick > world.change_tick(),
+        }
+    }
+}
+
+impl<'w> DeltaWindow<'w> {
+    pub fn watch<T: Component>(mut self) -> Self {
+        self.rebuild = self.rebuild || self.world.removed_since::<T>(self.since).is_none();
+        self
+    }
+
+    pub fn messages<M: Component>(mut self, cursor: &crate::MessageCursor<M>) -> Self {
+        self.rebuild |= self.world.messages_missed(cursor);
+        self
+    }
+
+    pub fn rebuild(&self) -> bool {
+        self.rebuild
+    }
+
+    pub fn since(&self) -> u64 {
+        if self.rebuild { 0 } else { self.since }
+    }
+
+    pub fn delta<T: Component>(&self) -> ComponentDelta<'w, T> {
+        self.world.delta(self.since())
+    }
+
+    /// Install this value only after all derived data has been updated.
+    #[must_use]
+    pub fn commit(self) -> DeltaCursor {
+        DeltaCursor {
+            source: self.world.world_id(),
+            tick: self.world.change_tick(),
+        }
+    }
+}
+
+#[test]
+fn delta_window_retries_gaps_and_distinguishes_equal_ticks_in_two_worlds() -> anyhow::Result<()> {
+    let mut world = World::new(Default::default(), 1)?;
+    let other = World::new(Default::default(), 1)?;
+    let first = DeltaCursor::default().poll(&world);
+    assert!(first.rebuild());
+    let cursor = first.commit();
+    assert!(cursor.poll(&other).rebuild());
+    assert!(!cursor.poll(&world).rebuild());
+    let changes = &mut world.components.changes;
+    let tick = changes.advance();
+    let rows: Vec<_> = (0..5000).map(|i| EntityId::new(i, 1)).collect();
+    changes.remove_batch(TypeId::of::<u32>(), &rows, tick);
+    assert!(!cursor.poll(&world).watch::<u64>().rebuild());
+    for _ in 0..2 {
+        assert!(cursor.poll(&world).watch::<u64>().watch::<u32>().rebuild());
+    }
+    let next = cursor.poll(&world).watch::<u32>().commit();
+    assert!(!next.poll(&world).watch::<u32>().rebuild());
+    Ok(())
+}
+
 /// Typed result of querying `Removed<T>` since a tick cursor.
 pub enum RemovedEvents<'a> {
     /// Exact sequence of entities whose `T` was removed after `since`.

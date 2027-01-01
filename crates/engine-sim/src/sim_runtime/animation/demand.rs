@@ -77,8 +77,7 @@ fn share_distant(
 
 #[derive(Default)]
 pub(super) struct RigConsumers {
-    source: u64,
-    tick: u64,
+    cursor: engine_world::DeltaCursor,
     // Includes frozen owners still waiting for an unavailable skeleton.
     pub(super) tracked: HashSet<AssetId>,
     meshes: HashMap<AssetId, Option<Box<[usize]>>>,
@@ -144,26 +143,24 @@ impl RigConsumers {
         }
     }
     fn needs_refresh(&self, world: &World) -> bool {
-        let tick = self.tick;
+        let window = self.cursor.poll(world);
         let actor_part = |id| {
             world.component::<AgentActivity>(id).is_some()
                 || world.component::<SkinComponent>(id).is_some()
         };
         self.dirty
-            || self.source != world.world_id()
-            || world.delta::<AgentActivity>(tick).has_added_or_removed()
-            || world
-                .delta::<SkeletonComponent>(tick)
+            || window.rebuild()
+            || window.delta::<AgentActivity>().has_added_or_removed()
+            || window
+                .delta::<SkeletonComponent>()
                 .has_any_matching(actor_part)
-            || world.delta::<SkinComponent>(tick).has_any()
-            || world
-                .delta::<MeshComponent>(tick)
+            || window.delta::<SkinComponent>().has_any()
+            || window.delta::<MeshComponent>().has_any_matching(actor_part)
+            || window
+                .delta::<AssemblyComponent>()
                 .has_any_matching(actor_part)
-            || world
-                .delta::<AssemblyComponent>(tick)
-                .has_any_matching(actor_part)
-            || world.delta::<BoneSocketAttachment>(tick).has_any()
-            || world.delta::<crate::BoneCollider>(tick).has_any()
+            || window.delta::<BoneSocketAttachment>().has_any()
+            || window.delta::<crate::BoneCollider>().has_any()
     }
 }
 
@@ -181,17 +178,16 @@ impl RigCache {
             self.consumers = RigConsumers::default();
             return Ok(());
         }
+        let checkpoint = self.consumers.cursor.poll(world).commit();
         if !self.consumers.needs_refresh(world) {
-            self.consumers.tick = world.change_tick();
+            self.consumers.cursor = checkpoint;
             return Ok(());
         }
         // Move forward only entries still referenced by this roster. An error
         // leaves a dirty cache, so the next tick cannot use a partial rebuild.
         let mut old = std::mem::take(&mut self.consumers);
-        self.consumers.source = world.world_id();
-        self.consumers.tick = world.change_tick();
         self.consumers.dirty = true;
-        if old.source != self.consumers.source {
+        if old.cursor.source() != checkpoint.source() {
             old = RigConsumers::default();
         }
         let exact = exact_sources(world);
@@ -268,6 +264,7 @@ impl RigCache {
         if self.entries.capacity() > self.entries.len().saturating_mul(4).max(64) {
             self.entries.shrink_to_fit();
         }
+        self.consumers.cursor = checkpoint;
         self.consumers.dirty = false;
         Ok(())
     }

@@ -31,8 +31,7 @@ pub struct AgentCounts {
 
 #[derive(Default)]
 pub struct AgentSets {
-    world_id: u64,
-    tick: u64,
+    cursor: engine_world::DeltaCursor,
     size: usize,
     origins: Vec<DVec3>,
     // Only sleeping actors need a wakeup index. Moving actors are always candidates.
@@ -135,7 +134,7 @@ impl AgentSets {
             cold: self.cold.len(),
             ..counts
         };
-        self.tick = w.change_tick();
+        self.cursor = self.cursor.poll(w).commit();
     }
 
     /// A project may teleport a sleeper in PreSimulation through PreMovement,
@@ -143,11 +142,12 @@ impl AgentSets {
     /// activation cursor: it must still notice a moved sleeper next frame.
     pub(crate) fn collect_late_teleports(&mut self, w: &World, roster: &[EntityId]) {
         let selected = self.sync_only.len();
-        if self.work.len() + selected == self.size || self.tick == w.change_tick() {
+        let since = self.cursor.poll(w).since();
+        if self.work.len() + selected == self.size || since == w.change_tick() {
             return;
         }
         let mut activity = w.column_reader::<AgentActivity>();
-        for (id, mover) in w.delta::<MoverComponent>(self.tick).changed() {
+        for (id, mover) in w.delta::<MoverComponent>(since).changed() {
             if mover.has_pending_teleport()
                 && let Some(a) = activity(id)
                 && a.slot < self.size
@@ -166,24 +166,26 @@ impl AgentSets {
 
     fn collect_candidates(&mut self, w: &mut World) -> (AgentRoster, bool) {
         let mut roster = AgentRoster::snapshot(w);
-        let missed_messages = w.messages_missed(&self.residency_cursor)
-            || w.messages_missed(&self.physics_activity_cursor);
-
-        let rebuild = self.world_id != w.world_id()
+        let window = self
+            .cursor
+            .poll(w)
+            .messages(&self.residency_cursor)
+            .messages(&self.physics_activity_cursor)
+            .watch::<AgentPolicy>();
+        let since = window.since();
+        let rebuild = window.rebuild()
             || self.size != roster.ids().len()
-            || missed_messages
-            || w.delta::<AgentActivity>(self.tick).has_added_or_removed()
-            || w.delta::<MoverComponent>(self.tick).has_added_or_removed()
-            || w.delta::<AgentController>(self.tick).has_added_or_removed()
-            || w.delta::<UafInstance>(self.tick).has_added()
-            || w.delta::<AgentPolicy>(self.tick).is_overflowed();
+            || window.delta::<AgentActivity>().has_added_or_removed()
+            || window.delta::<MoverComponent>().has_added_or_removed()
+            || window.delta::<AgentController>().has_added_or_removed()
+            || window.delta::<UafInstance>().has_added();
         self.thinking.clear();
         self.candidates.clear();
         self.changed.clear();
         // When `register_runtime_ecs_metadata` is active, `AgentPart` cascades automatically
         // on owner despawn; skip scanning in production and only sweep unregistered test worlds.
         if !w.is_component_registered::<AgentPart>()
-            && (rebuild || w.delta::<AgentPart>(self.tick).has_any())
+            && (rebuild || w.delta::<AgentPart>(since).has_any())
         {
             let retired: Vec<_> = w
                 .query::<AgentPart>()
@@ -217,13 +219,12 @@ impl AgentSets {
                 w.insert_resource(roster.clone());
             }
             let npcs = roster.ids();
-            let same_world = self.world_id == w.world_id();
+            let same_world = self.cursor.source() == Some(w.world_id());
             if !same_world {
                 self.lone_background = None;
             }
             self.lod_buckets
                 .retain_entities(|id| same_world && w.component::<AgentActivity>(id).is_some());
-            self.world_id = w.world_id();
             self.size = npcs.len();
             self.cells.clear();
             self.cells.resize(self.size, None);
@@ -244,7 +245,7 @@ impl AgentSets {
             // all viewers stand still. Recheck only changed sleeping rows.
             if has_inactive {
                 let mut activity = w.column_reader::<AgentActivity>();
-                for (id, mover) in w.delta::<MoverComponent>(self.tick).changed() {
+                for (id, mover) in w.delta::<MoverComponent>(since).changed() {
                     if let Some(a) = activity(id)
                         && !a.systems.any()
                         && (mover.has_pending_teleport()
@@ -255,7 +256,7 @@ impl AgentSets {
                     }
                 }
             }
-            w.delta::<AgentPolicy>(self.tick).apply(|id, _| {
+            w.delta::<AgentPolicy>(since).apply(|id, _| {
                 if let Some(a) = w.component::<AgentActivity>(id) {
                     self.candidates.push(a.slot);
                 }
@@ -278,7 +279,7 @@ impl AgentSets {
 
     fn collect_wakeups(&mut self, w: &World, origin: DVec3, sim_cfg: &SimulationActivationConfig) {
         let cfg = w.config();
-        if w.is_resource_changed::<SimulationActivationConfig>(self.tick)
+        if w.is_resource_changed::<SimulationActivationConfig>(self.cursor.poll(w).since())
             || self.origins.first() != Some(&origin)
             || self.origins[1..] != *w.simulation_origins()
         {

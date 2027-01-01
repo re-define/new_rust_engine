@@ -39,8 +39,8 @@ pub use metadata::{
 pub use pages::PageStats;
 pub use presentation::*;
 pub use query_typed::{
-    Added, Changed, ComponentDelta, QueryPage, RemovedEvents, With, Without, WorldFetch,
-    WorldFilter,
+    Added, Changed, ComponentDelta, DeltaCursor, DeltaWindow, QueryPage, RemovedEvents, With,
+    Without, WorldFetch, WorldFilter,
 };
 pub use relationship::{
     BoneSocketChildren, ChildOf, Children, ForeignRelationshipSpec, InverseLinkList, Relationship,

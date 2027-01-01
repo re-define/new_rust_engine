@@ -3,7 +3,7 @@
 
 mod delta;
 pub(crate) use delta::sparse_changed_iter;
-pub use delta::{ComponentDelta, RemovedEvents};
+pub use delta::{ComponentDelta, DeltaCursor, DeltaWindow, RemovedEvents};
 
 use super::{Component, ComponentTicks, archetype::Table};
 use crate::World;

@@ -68,6 +68,7 @@ impl RenderWorld {
         &mut self,
         world: &World,
         assets: &AssetRegistry,
+        since: u64,
         cut: bool,
         set: impl Fn(&mut Binding, Option<T>) -> bool,
     ) {
@@ -95,7 +96,7 @@ impl RenderWorld {
                 b.bounds = this.bounds.rebind(b.bounds, source, assets);
             }
             if changed
-                && this.tick != 0
+                && since != 0
                 && let Some(loc) = world.location(id)
             {
                 this.dirty.insert(loc.block_id);
@@ -105,7 +106,7 @@ impl RenderWorld {
             }
         };
         world
-            .delta::<T>(self.tick)
+            .delta::<T>(since)
             .apply(|id, next| update(self, id, next.copied()));
     }
     pub(super) fn prepare(
@@ -117,7 +118,6 @@ impl RenderWorld {
         self.stats = Default::default();
         self.dirty.clear();
         self.discontinuities.clear();
-        let switched = self.source != world.world_id();
         let mesh_delta = assets.poll_changes_of::<MeshAsset>(&mut self.mesh_cursor);
         let asm_delta =
             assets.poll_changes_of::<engine_assets::NaniteAssemblyAsset>(&mut self.assembly_cursor);
@@ -133,23 +133,38 @@ impl RenderWorld {
                     sources.extend(assemblies.iter().copied().map(Source::Assembly));
                     sources
                 });
-        macro_rules! overflowed { ($($ty:ty),*) => { $(world.delta::<$ty>(self.tick).is_overflowed())||* }; }
-        let rebuild = switched
-            || overflowed!(
-                MeshComponent,
-                AssemblyComponent,
-                MaterialComponent,
-                MaterialInstanceComponent,
-                TextureOverrideComponent,
-                VisibilityComponent,
-                DrawDistance,
-                ShadowComponent,
-                TintComponent,
-                ClusterGeometryComponent,
-                SkinComponent,
-                BoneSocketAttachment,
-                SkeletonComponent
-            );
+        // A single list drives both gap detection and projection. Adding a binding
+        // can no longer leave its removal journal out of the rebuild decision.
+        macro_rules! bindings {
+            ($visit:ident) => {{
+                $visit!(MeshComponent, true, mesh, |x| x.0);
+                $visit!(AssemblyComponent, true, assembly, |x| x.0);
+                $visit!(MaterialComponent, true, material.base, |x| x.0);
+                $visit!(MaterialInstanceComponent, true, material.parameters, |x| x
+                    .0);
+                $visit!(TextureOverrideComponent, true, material.textures, |x| x.0);
+                $visit!(VisibilityComponent, true, visible, |x| x.0);
+                $visit!(DrawDistance, false, distance, Some);
+                $visit!(ShadowComponent, false, cast, |x| x.cast);
+                $visit!(TintComponent, false, tint, |x| x.0);
+                $visit!(ClusterGeometryComponent, true, geometry, |x| x);
+                $visit!(SkinComponent, true, pose_source, |x| Some(x.pose_source));
+                $visit!(SkeletonComponent, true, skeleton, |x| x.0);
+                $visit!(BoneSocketAttachment, true, socket, |x| Some((
+                    x.parent,
+                    x.bone_index
+                )));
+            }};
+        }
+        let mut window = self.cursor.poll(world);
+        macro_rules! watch {
+            ($ty:ty, $($rest:tt)*) => {
+                window = window.watch::<$ty>()
+            };
+        }
+        bindings!(watch);
+        let rebuild = window.rebuild();
+        let since = window.since();
         if rebuild || updates.is_none() || self.foliage_offsets != offsets {
             self.stats.retired = self.blocks.len();
             self.blocks.clear();
@@ -161,7 +176,7 @@ impl RenderWorld {
         self.bounds.begin_frame(
             assets,
             updates.as_ref(),
-            rebuild && self.source != 0,
+            rebuild && self.cursor.source().is_some(),
             |source| {
                 if let Some(blocks) = self.dependents.get(&source) {
                     self.dirty.extend(blocks);
@@ -170,39 +185,22 @@ impl RenderWorld {
         );
         self.foliage_offsets = offsets;
         if rebuild {
-            self.source = world.world_id();
-            self.tick = 0;
             self.bindings.clear();
         }
-        if self.tick == world.change_tick() {
+        if since == world.change_tick() {
+            self.cursor = window.commit();
             return updates;
         }
         macro_rules! field {
             ($ty:ty,$cut:expr,$($field:ident).+,$value:expr) => {
-                self.project::<$ty>(world,assets,$cut,|b,next|{
+                self.project::<$ty>(world,assets,since,$cut,|b,next|{
                     let value=next.map($value).unwrap_or_else(|| Binding::default().$($field).+);
                     std::mem::replace(&mut b.$($field).+,value)!=value
                 });
             };
         }
-        field!(MeshComponent, true, mesh, |x| x.0);
-        field!(AssemblyComponent, true, assembly, |x| x.0);
-        field!(MaterialComponent, true, material.base, |x| x.0);
-        field!(MaterialInstanceComponent, true, material.parameters, |x| x
-            .0);
-        field!(TextureOverrideComponent, true, material.textures, |x| x.0);
-        field!(VisibilityComponent, true, visible, |x| x.0);
-        field!(DrawDistance, false, distance, Some);
-        field!(ShadowComponent, false, cast, |x| x.cast);
-        field!(TintComponent, false, tint, |x| x.0);
-        field!(ClusterGeometryComponent, true, geometry, |x| x);
-        field!(SkinComponent, true, pose_source, |x| Some(x.pose_source));
-        field!(SkeletonComponent, true, skeleton, |x| x.0);
-        field!(BoneSocketAttachment, true, socket, |x| Some((
-            x.parent,
-            x.bone_index
-        )));
-        self.tick = world.change_tick();
+        bindings!(field);
+        self.cursor = window.commit();
         updates
     }
 }

@@ -6,15 +6,15 @@ pub mod ecs;
 pub use ecs::{
     Access, Added, AssemblyComponent, BoneSocketChildren, Bundle, Changed, ChildOf, Children,
     ClusterGeometryComponent, Commands, Component, ComponentDelta, ComponentHookFn, ComponentMeta,
-    ComponentRegistration, ComponentRegistry, ComponentTicks, DrawDistance,
-    ForeignRelationshipSpec, GeometryMode, HookContext, HookKind, HookQueue, InverseLinkList,
-    KinematicPoseEvent, MaterialComponent, MaterialInstanceComponent, MeshComponent,
-    MessageChannel, MessageCursor, NameComponent, ObserverId, OnAdd, OnInsert, OnRemove, OnReplace,
-    PageStats, PageView, Phase, PhysicsActivityEvent, PhysicsProxyComponent, QueryBuilder,
-    Relationship, RelationshipTarget, RemovedEvents, ResMut, ResidencyEvent, Schedule,
-    ShadowComponent, SkeletonComponent, SkinChildren, SkinComponent, SparseSet, StoragePolicy,
-    StructuralEvent, SystemContext, SystemId, SystemSet, TextureOverrideComponent, TintComponent,
-    VisibilityComponent, WaveCost, With, Without, WorldFetch, WorldFilter,
+    ComponentRegistration, ComponentRegistry, ComponentTicks, DeltaCursor, DeltaWindow,
+    DrawDistance, ForeignRelationshipSpec, GeometryMode, HookContext, HookKind, HookQueue,
+    InverseLinkList, KinematicPoseEvent, MaterialComponent, MaterialInstanceComponent,
+    MeshComponent, MessageChannel, MessageCursor, NameComponent, ObserverId, OnAdd, OnInsert,
+    OnRemove, OnReplace, PageStats, PageView, Phase, PhysicsActivityEvent, PhysicsProxyComponent,
+    QueryBuilder, Relationship, RelationshipTarget, RemovedEvents, ResMut, ResidencyEvent,
+    Schedule, ShadowComponent, SkeletonComponent, SkinChildren, SkinComponent, SparseSet,
+    StoragePolicy, StructuralEvent, SystemContext, SystemId, SystemSet, TextureOverrideComponent,
+    TintComponent, VisibilityComponent, WaveCost, With, Without, WorldFetch, WorldFilter,
 };
 pub mod data_layers;
 pub use data_layers::{

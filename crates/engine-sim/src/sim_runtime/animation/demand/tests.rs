@@ -32,8 +32,7 @@ fn multi_part_weights_sockets_and_physical_consumers_use_the_pose_source() -> Re
     world.insert_component(part, SkinComponent { pose_source: owner });
     let socket = world.spawn(EntitySpawnDesc::default())?;
     let mut cache = RigConsumers {
-        source: world.world_id(),
-        tick: world.change_tick(),
+        cursor: engine_world::DeltaCursor::default().poll(&world).commit(),
         ..Default::default()
     };
     let required = |cache: &mut RigConsumers, world: &World, id| {
@@ -60,14 +59,14 @@ fn multi_part_weights_sockets_and_physical_consumers_use_the_pose_source() -> Re
     assert_eq!(exact_sources(&world), HashSet::from([owner]));
     assert_eq!(required(&mut cache, &world, owner), None);
     assert_eq!(required(&mut cache, &world, sibling), Some(vec![5]));
-    cache.tick = world.change_tick();
+    cache.cursor = cache.cursor.poll(&world).commit();
     assets.insert_with_id(coat.id, mesh(8));
     cache.invalidate_mesh(coat.id);
     assert!(cache.needs_refresh(&world));
     world.remove_component::<BoneSocketAttachment>(socket);
     assert_eq!(required(&mut cache, &world, owner), Some(vec![5, 8]));
     cache.dirty = false;
-    cache.tick = world.change_tick();
+    cache.cursor = cache.cursor.poll(&world).commit();
     world.insert_component(
         socket,
         crate::BoneCollider {
@@ -81,7 +80,7 @@ fn multi_part_weights_sockets_and_physical_consumers_use_the_pose_source() -> Re
     assert!(cache.needs_refresh(&world));
     assert_eq!(required(&mut cache, &world, sibling), None);
     assert_eq!(required(&mut cache, &world, owner), Some(vec![5, 8]));
-    cache.tick = world.change_tick();
+    cache.cursor = cache.cursor.poll(&world).commit();
     world.remove_component::<crate::BoneCollider>(socket);
     world.despawn(part);
     assert!(cache.needs_refresh(&world));
