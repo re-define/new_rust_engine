@@ -53,7 +53,7 @@ pub use dynamic::KeepResident;
 mod hierarchy;
 mod identity;
 pub(crate) use identity::DirectKey;
-pub use identity::{EntityRef, EntityResolution, PersistentEntityId};
+pub use identity::{EntityRef, EntityResolution, PersistenceEditor, PersistentEntityId};
 mod inspect;
 mod partition;
 pub(crate) mod registry;
@@ -372,15 +372,33 @@ impl World {
     pub fn persistence(&self) -> &crate::WorldPersistenceStore {
         &self.persistence
     }
-    pub fn persistence_mut(&mut self) -> &mut crate::WorldPersistenceStore {
-        self.partition.bump_structural_epoch();
-        &mut self.persistence
-    }
     /// Install saved deltas before loading the scene. Reject overlapping live
     /// actors instead of materializing duplicate handles alongside the save.
     pub fn load_persistence(&mut self, store: crate::WorldPersistenceStore) -> Result<()> {
         store.dormant.validate_sources(&store)?;
         self.identities.validate(&store)?;
+        // An unrelated save can reuse the same revision and row number.
+        // Only a shared, unchanged delta is interchangeable while owners live.
+        for c in self.persistence.runtime_sources() {
+            let unchanged = self
+                .persistence
+                .chunk_delta(c)
+                .zip(store.chunk_delta(c))
+                .is_some_and(|(old, new)| std::ptr::eq(old, new));
+            if !unchanged {
+                self.ensure_runtime_slots_free(c)?;
+            }
+        }
+        for (coord, destroyed) in store.destroyed_sources() {
+            self.ensure_slots_free(coord, |layer, index| {
+                crate::AuthoredLayerKind::from_u8(layer as u8).is_some_and(|layer| {
+                    destroyed.contains(&crate::AuthoredSlotKey {
+                        layer,
+                        index: index as u32,
+                    })
+                })
+            })?;
+        }
         for c in self.persistence.changed_sources(&store) {
             anyhow::ensure!(
                 self.chunk_residency(c) == ChunkResidency::Unloaded

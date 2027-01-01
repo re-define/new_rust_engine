@@ -313,6 +313,10 @@ impl World {
     fn register_source(&mut self, coord: IVec3, source: ChunkSource) {
         self.cancel_build(coord);
         self.partition.stream_queue.cancel(coord);
+        // Removal hooks inspect the outgoing generation. Their deferred
+        // commands run only after the replacement and its indices agree.
+        self.begin_structural_scope();
+        self.retire_blocks(coord, Retire::Authored);
         let bounds = source.content_bounds();
         if self.partition.blueprints.insert(coord, source).is_none() {
             self.partition.stream_index.add(coord, bounds);
@@ -323,8 +327,8 @@ impl World {
             self.partition.stream_index.reset(coord);
             self.partition.stream_index.update_bounds(coord, bounds);
         }
-        self.retire_blocks(coord, Retire::Authored);
         self.partition.bump_structural_epoch();
+        self.end_structural_scope();
     }
 
     pub fn blueprints(&self) -> &HashMap<IVec3, ChunkSource> {

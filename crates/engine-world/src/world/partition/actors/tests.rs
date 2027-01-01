@@ -188,7 +188,7 @@ fn registered_state_and_gameplay_tags_survive_save_restore_and_missing_codec_ret
     assert_ne!(recycled.generation, id.generation);
     assert!(w.bind_actor_identity(recycled, 3, 19).is_err());
     assert_eq!(reference.resolve(&w), Dormant(dest));
-    w.persistence_mut().clear_chunk(dest);
+    w.persistence_mut().clear_chunk(dest)?;
     assert_eq!(reference.resolve(&w), Missing);
     assert_eq!(w.sparse_entry_count(), 0);
     let mut world = World::new(Default::default(), 1)?;

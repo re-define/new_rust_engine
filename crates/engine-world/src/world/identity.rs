@@ -117,7 +117,119 @@ impl Identities {
     }
 }
 
+/// Edits the installed overlay without exposing an unchecked store replacement.
+/// Use [`World::load_persistence`] to replace the complete save.
+pub struct PersistenceEditor<'w>(&'w mut World);
+
+impl std::ops::Deref for PersistenceEditor<'_> {
+    type Target = crate::WorldPersistenceStore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.persistence
+    }
+}
+
+impl PersistenceEditor<'_> {
+    /// Use [`World::record_authored_destroyed`] to destroy a live entity.
+    pub fn mark_destroyed(&mut self, coord: IVec3, slot: crate::AuthoredSlotKey) -> Result<()> {
+        self.0.ensure_slots_free(coord, |layer, index| {
+            layer as u8 == slot.layer as u8 && index == slot.index as usize
+        })?;
+        self.0.persistence.mark_destroyed(coord, slot);
+        Ok(())
+    }
+
+    pub fn record_mutation(
+        &mut self,
+        coord: IVec3,
+        slot: crate::AuthoredSlotKey,
+        state: crate::PersistedEntityState,
+    ) {
+        self.0.persistence.record_mutation(coord, slot, state);
+    }
+
+    pub fn add_runtime_entity(
+        &mut self,
+        coord: IVec3,
+        desc: EntitySpawnDesc,
+        custom_state: Vec<u8>,
+    ) {
+        self.0
+            .persistence
+            .add_runtime_entity(coord, desc, custom_state);
+    }
+
+    /// A saved slot cannot be reassigned while a published or promoted row owns it.
+    pub fn clear_chunk(&mut self, coord: IVec3) -> Result<()> {
+        if self
+            .0
+            .persistence
+            .chunk_delta(coord)
+            .is_some_and(|d| !d.runtime_entities.is_empty())
+        {
+            self.0.ensure_runtime_slots_free(coord)?;
+        }
+        self.0.persistence.clear_chunk(coord);
+        Ok(())
+    }
+
+    /// Validate all sources before dropping even one delta or dormant actor.
+    pub fn clear_all(&mut self) -> Result<()> {
+        for coord in self.0.persistence.runtime_sources() {
+            self.0.ensure_runtime_slots_free(coord)?;
+        }
+        self.0.persistence.clear_all();
+        Ok(())
+    }
+}
+
 impl World {
+    pub fn persistence_mut(&mut self) -> PersistenceEditor<'_> {
+        self.partition.bump_structural_epoch();
+        PersistenceEditor(self)
+    }
+
+    pub(super) fn ensure_runtime_slots_free(&self, coord: IVec3) -> Result<()> {
+        self.ensure_slots_free(coord, |layer, _| layer == Layer::Runtime)
+    }
+
+    /// At most one scan per affected layer set, even for a save containing many tombstones.
+    pub(super) fn ensure_slots_free(
+        &self,
+        coord: IVec3,
+        conflicts: impl Fn(Layer, usize) -> bool,
+    ) -> Result<()> {
+        let promoted = self
+            .partition
+            .promoted
+            .get(&coord)
+            .into_iter()
+            .flat_map(|slots| slots.keys().copied());
+        let arena = &self.spatial.arena;
+        let published = self
+            .spatial
+            .chunks
+            .get(&coord)
+            .into_iter()
+            .flat_map(|chunk| &chunk.blocks)
+            .filter(|&&bid| matches!(arena.header(bid).archetype_id, AUTHORED | SHARED))
+            .flat_map(|&bid| block_soa::ids(arena.block_bytes(bid)))
+            .map(|id| {
+                let loc = &self.registry.locations[id.index as usize];
+                (
+                    Layer::from_source(loc.source_layer()),
+                    loc.source_row() as usize,
+                )
+            });
+        if let Some((layer, index)) = promoted
+            .chain(published)
+            .find(|&(layer, index)| conflicts(layer, index))
+        {
+            anyhow::bail!("saved slot {coord:?} {layer:?}[{index}] still has a live owner");
+        }
+        Ok(())
+    }
+
     /// Opt a direct spatial actor into soft references. The project supplies
     /// a stable key unique within its save. This does not pin the actor.
     pub fn bind_actor_identity(
@@ -128,13 +240,16 @@ impl World {
     ) -> Result<PersistentEntityId> {
         let key = DirectKey { namespace, object };
         let id = PersistentEntityId(Identity::Direct(key));
-        if let Some(previous) = self.persistent_id(entity) {
-            ensure!(
-                previous == id,
-                "entity {entity:?} already has another identity"
-            );
+        if self.identities.key(entity) == Some(key) {
             return Ok(id);
         }
+        ensure!(
+            self.identities.key(entity).is_none()
+                && self
+                    .location(entity)
+                    .is_some_and(|loc| self.entity_source(entity, loc).is_none()),
+            "entity {entity:?} is missing or already has a source identity"
+        );
         ensure!(
             self.spatial_sample(entity)
                 .is_some_and(|s| Self::streamable_tags(s.tags)),

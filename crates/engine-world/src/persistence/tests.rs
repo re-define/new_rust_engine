@@ -26,6 +26,12 @@ fn promoted_authored_state_cannot_target_a_replaced_blueprint() -> Result<()> {
     assert_eq!(reference.resolve(&w), EntityResolution::Resident(id));
     assert!(w.record_authored_state(id, vec![12]));
     assert_eq!(w.persisted_custom_state(id), Some([12].as_slice()));
+    let mut replacement_save = w.persistence().clone();
+    replacement_save.mark_destroyed(key.0, key.1);
+    assert!(w.load_persistence(replacement_save).is_err());
+    assert!(w.persistence_mut().mark_destroyed(key.0, key.1).is_err());
+    assert_eq!(w.persisted_custom_state(id), Some([12].as_slice()));
+    WorldPersistenceStore::from_bytes(&w.snapshot_persistence()?.to_bytes()?)?;
     w.register_chunk_blueprint(bp.clone());
     assert!(w.is_alive(id));
     assert_eq!(w.authored_slot_key(id), None);
@@ -43,7 +49,7 @@ fn promoted_authored_state_cannot_target_a_replaced_blueprint() -> Result<()> {
     fresh.load_persistence(WorldPersistenceStore::from_bytes(
         &w.persistence().to_bytes()?,
     )?)?;
-    fresh.register_chunk_blueprint(bp);
+    fresh.register_chunk_blueprint(bp.clone());
     assert_eq!(
         fresh.resolve_persistent_id(replacement_key),
         EntityResolution::Unloaded
@@ -54,6 +60,73 @@ fn promoted_authored_state_cannot_target_a_replaced_blueprint() -> Result<()> {
         fresh.resolve_persistent_id(replacement_key),
         EntityResolution::Resident(_)
     ));
+    fresh
+        .register_component::<crate::NameComponent>()
+        .on_remove(move |w, ctx, queue| {
+            let old = w.persistent_id(ctx.entity).unwrap();
+            assert_eq!(old, replacement_key);
+            queue.enqueue(move |world| {
+                assert_eq!(world.resolve_persistent_id(old), EntityResolution::Missing);
+                world.insert_resource(old);
+            });
+        });
+    fresh.register_chunk_blueprint(bp);
+    assert_eq!(
+        fresh.resource::<crate::PersistentEntityId>(),
+        Some(&replacement_key)
+    );
+    fresh.update_streaming(DVec3::ZERO)?;
+    assert_eq!(
+        fresh.resolve_persistent_id(replacement_key),
+        EntityResolution::Missing
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_overlay_retains_its_identity_until_all_live_owners_retire() -> Result<()> {
+    let coord = IVec3::ZERO;
+    let mut w = World::new(Default::default(), 2)?;
+    w.register_chunk_blueprint(ChunkBlueprint::default());
+    let actor = EntitySpawnDesc {
+        name: "runtime".into(),
+        tags: EntityTags::SPATIALLY_LOADED | EntityTags::MOVABLE,
+        ..Default::default()
+    };
+    w.persistence_mut()
+        .add_runtime_entity(coord, actor.clone(), vec![1]);
+    w.update_streaming(DVec3::ZERO)?;
+    let id = w.query::<crate::NameComponent>().next().unwrap().0;
+    let key = w.persistent_id(id).unwrap();
+    let mut other = WorldPersistenceStore::default();
+    other.add_runtime_entity(coord, actor.clone(), vec![2]);
+    assert!(w.load_persistence(other).is_err());
+    assert!(w.persistence_mut().clear_chunk(coord).is_err());
+    assert!(w.bind_actor_identity(id, 3, 19).is_err());
+    assert_eq!(w.persisted_custom_state(id), Some([1].as_slice()));
+    w.set_world_transform(
+        id,
+        DVec3::X * (f64::from(w.config().chunk_size_m) + 30.),
+        Quat::IDENTITY,
+        None,
+    );
+    assert_eq!(w.migrate_dirty()?, 1);
+    w.unload_chunk(coord);
+    w.persistence_mut()
+        .add_runtime_entity(IVec3::Z, actor.clone(), vec![4]);
+    assert!(w.persistence_mut().clear_all().is_err());
+    assert!(w.persistence().chunk_delta(IVec3::Z).is_some());
+    assert_eq!(w.persistent_id(id), Some(key));
+    let saved = WorldPersistenceStore::from_bytes(&w.snapshot_persistence()?.to_bytes()?)?;
+    assert_eq!(saved.dormant_count(), 1);
+    w.despawn(id);
+    w.persistence_mut().clear_chunk(coord)?;
+    w.persistence_mut()
+        .add_runtime_entity(coord, actor.clone(), vec![3]);
+    w.update_streaming(DVec3::ZERO)?;
+    assert_eq!(w.resolve_persistent_id(key), EntityResolution::Missing);
+    let direct = w.spawn(actor)?;
+    w.bind_actor_identity(direct, 3, 19)?;
     Ok(())
 }
 

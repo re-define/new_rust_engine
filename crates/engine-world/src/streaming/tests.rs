@@ -574,7 +574,7 @@ fn a_bad_saved_row_never_leaves_a_partial_cell_or_a_persistent_orphan() -> Resul
             assert!(error.to_string().contains("saved"), "{error:#}");
             assert_eq!(world.arena().used_blocks_count(), 0);
             assert_eq!(world.chunk_residency(coord), ChunkResidency::Unloaded);
-            world.persistence_mut().clear_chunk(coord);
+            world.persistence_mut().clear_chunk(coord)?;
             let s = world.stream_sync(near)?;
             assert_eq!(
                 (s.total_entities, s.pending_builds, s.ready_bytes),

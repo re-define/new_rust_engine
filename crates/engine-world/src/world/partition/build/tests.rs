@@ -73,7 +73,7 @@ fn promoted_runtime_delta_keeps_its_original_slot_across_sync_and_staged_reloads
     }
     w.despawn(id);
     w.unload_chunk(IVec3::ZERO);
-    w.persistence_mut().clear_chunk(IVec3::ZERO);
+    w.persistence_mut().clear_chunk(IVec3::ZERO)?;
     w.persistence_mut()
         .add_runtime_entity(IVec3::ZERO, EntitySpawnDesc::default(), vec![18]);
     w.stream_sync(near)?;
@@ -108,7 +108,7 @@ fn changing_saved_slots_restarts_only_the_affected_staged_cell() -> Result<()> {
             .into(),
         ..Default::default()
     });
-    w.persistence_mut().mark_destroyed(coord, key(2));
+    w.persistence_mut().mark_destroyed(coord, key(2))?;
     wait(&mut w, near, |s| s.staged_entities == 1)?;
 
     // A is staged. The new save also has two live rows, but now they are B and C.
@@ -161,7 +161,7 @@ fn changing_saved_slots_restarts_only_the_affected_staged_cell() -> Result<()> {
     assert!(err.to_string().contains("invalid saved transform or tags"));
     assert_eq!(w.arena().used_blocks_count(), 0);
     assert_eq!(w.query::<crate::NameComponent>().count(), 0);
-    w.persistence_mut().clear_chunk(coord);
+    w.persistence_mut().clear_chunk(coord)?;
     assert_eq!(w.stream_sync(near)?.total_entities, 3);
     Ok(())
 }

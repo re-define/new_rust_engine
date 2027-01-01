@@ -153,6 +153,20 @@ impl WorldPersistenceStore {
         }
     }
 
+    pub(crate) fn runtime_sources(&self) -> impl Iterator<Item = IVec3> + '_ {
+        self.chunks
+            .iter()
+            .filter_map(|(&coord, delta)| (!delta.runtime_entities.is_empty()).then_some(coord))
+    }
+
+    pub(crate) fn destroyed_sources(
+        &self,
+    ) -> impl Iterator<Item = (IVec3, &HashSet<AuthoredSlotKey>)> {
+        self.chunks.iter().filter_map(|(&coord, delta)| {
+            (!delta.destroyed_slots.is_empty()).then_some((coord, &delta.destroyed_slots))
+        })
+    }
+
     pub(crate) fn changed_sources<'a>(
         &'a self,
         other: &'a Self,
@@ -292,6 +306,7 @@ impl WorldPersistenceStore {
     /// Serialize an overlay, including sleeping actors. Use World::snapshot_persistence
     /// first when a save must also capture runtime actors that are currently awake.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.dormant.validate_sources(self)?;
         let mut bytes = Self::MAGIC.to_vec();
         bytes.push(Self::VERSION);
         bytes.extend(postcard::to_stdvec(self)?);

@@ -55,13 +55,15 @@
 
 `world.persistence()` 给出已经保存的差分和休眠记录。游戏需要在活跃区保存进度时使用 `world.snapshot_persistence()?.to_bytes()?`，它还会收集可休眠的活动行。加载时先初始化相同资源与组件规则，再调用 `world.load_persistence(WorldPersistenceStore::from_bytes(&bytes)?)?`，随后加载区块。已有动态行或冲突源层会使动态存档安装失败。磁盘保存时机和落盘位置由游戏决定。显式 `despawn`、`unload_chunk` 和替换蓝图与自动远离有不同语义。永久销毁蓝图行使用 `record_authored_destroyed`。
 
+`world.persistence_mut()` 返回受世界约束的 `PersistenceEditor`。追加运行时行或记录变更沿用原方法，`mark_destroyed`、`clear_chunk` 和 `clear_all` 需要用 `?` 处理冲突。销毁活跃蓝图行用 `record_authored_destroyed(id)`。清空运行时槽前要让该层的驻留行和已跨区的晋升行退役。全量清空会先核对所有相关区，再统一修改。要替换完整存档请走 `load_persistence`，它会先检查新存档中的销毁标记和运行时槽是否与现存实体冲突。独立的 `WorldPersistenceStore` 可以在安装前离线编辑。
+
 #### 跨区软引用
 
 [身份解析](../../crates/engine-world/src/world/identity.rs)适用于同一项目存档及其匹配的蓝图目录。对来自蓝图或存档槽的实体，`World::persistent_id` 取原区、层、槽与代次，晋升和跨区不改身份。直接生成的可流送动态实体默认不分配键。项目可以用 `bind_actor_identity(entity, namespace, object)` 绑定存档内唯一的键，重绑同一键幂等，其他活跃或休眠对象占用时返回错误。永久删除后，项目应避免把旧引用持有的键分给新对象。
 
 长期引用用 `EntityRef::from(key)` 构建，`resolve(&world)` 先复核世界和活实体代次。未命中时查晋升表、休眠索引或原区的对应层。返回 `Resident(id)` 时仍需核对 `is_entity_activated`。其余状态为休眠及目的地、原区未发布、永久销毁或无匹配身份。软引用不会触发读盘、阻止休眠或取代关系约束。存档只写身份，运行时句柄不落盘。
 
-[差分存档](../../crates/engine-world/src/persistence.rs)写版本 2，兼容读取版本 1 和旧单表，旧数据的代次从零开始。重装同坐标蓝图会推进该区的原始层和存档运行时层代次，清空含运行时槽的差分只推进后者。代次随存档保存，`clear_chunk` 与 `clear_all` 清理内容时保留代次，防止同槽复用使旧引用复活。活动来源冲突时安装失败。直接绑定的键保存在休眠记录的保留组件 `world.actor-identity.v1` 中，加载时重建反向索引。
+[差分存档](../../crates/engine-world/src/persistence.rs)写版本 2，兼容读取版本 1 和旧单表，旧数据的代次从零开始。重装同坐标蓝图会推进该区的原始层和存档运行时层代次，清空含运行时槽的差分只推进后者。删除钩子读取旧代次，延迟命令等新来源和索引安装后再运行。代次随存档保存，`clear_chunk` 与 `clear_all` 清理内容时保留代次，防止同槽复用使旧引用复活。活动来源冲突时安装失败。直接绑定的键保存在休眠记录的保留组件 `world.actor-identity.v1` 中，加载时重建反向索引。
 
 `ecs.stats` 输出休眠总数、本帧存入与恢复数、本次扫描因依赖保留的数量。最后一项随本次扫描更新。用[往返、静止视图与满池测试](../../crates/engine-world/src/world/partition/actors/tests.rs)复现。
 
