@@ -33,6 +33,8 @@ function Invoke-ContractChecks {
 }
 
 function Invoke-StreamingChecks {
+    Invoke-CargoCheck 'query' @('run', '--locked', '--release', '-p', 'engine-world', '--example', 'query_bench', '--', '100000', '240')
+    Invoke-CargoCheck 'projection' @('run', '--locked', '--release', '-p', 'engine-sim', '--example', 'projection_bench', '--', 'lights')
     foreach ($profile in 'mesh', 'linked') {
         Invoke-CargoCheck "partition-$profile" @('run', '--locked', '--release', '-p', 'engine-world', '--example', 'partition_bench', '--', '100000', '4', 'wcell', $profile)
     }

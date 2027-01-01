@@ -33,7 +33,7 @@ git rev-parse --git-path hooks/pre-push
 | --- | --- |
 | `Contracts` | 解析 PowerShell 文件，检查架构、文档与仓库规则。单独执行时追加 UAF、音频场景烘焙及 HUD 和仿真文档测试。无需创建 GPU 设备 |
 | `Workspace`（默认） | 格式、所有目标 Clippy 零警告、三组契约、无界面 Studio、原生输入与内存音频、全工作区测试。工作区覆盖上述示例，全套用 `--test-threads=1` 串行，避免底层 Vulkan 设备测试互相争用 |
-| `Streaming` | Release 下分别对 10 万行 mesh 和 linked 区块运行 `partition_bench`，再对集中、交错和独立区块对三条路线各运行 240 轮 `migration_bench`。校验顺序、容量与句柄，耗时只记录，不以单次波动判退化 |
+| `Streaming` | Release 下先用 `query_bench` 核对 10 万行的三种活跃分布，再用 `projection_bench lights` 在持有旧快照时交替修改与复用共享页。对 10 万行 mesh 和 linked 区块运行 `partition_bench`，对集中、交错和独立区块对各运行 240 轮 `migration_bench`。校验写入范围、旧帧内容、页数、顺序、容量与句柄，耗时只记录，不以单次波动判退化 |
 | `Gpu` | 串行运行光学与 GPU 测试、Release 宿主、双场景队列与画质门禁、日间 VSM、真实季节循环、两项 GPUI 窗口验收 |
 | `Game` | [临时发布脚本](../games/skyway/check-export.ps1)新建仓库外的 Windows x64 Release 目录，校验原包、缺文件、等长改写与恢复。关闭标准输出管道核对四帧窗口退役与报告。隔离搜索路径，分开执行两条路线的资源校验和抓图，覆盖冷缓存、热缓存、禁写缓存。报告保留在仓库，结束时清理本轮临时包 |
 | `All` | 按顺序执行 `Workspace`、`Streaming`、`Gpu` 和 `Game`。推送前钩子在本地执行全套，检测到 `NGX_SDK_ROOT` 或 `target/ngx-sdk` 时追加 `-Dlss` 的特性检查及 GPU 测试 |
