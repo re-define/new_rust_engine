@@ -74,11 +74,28 @@ impl<'w> DeltaWindow<'w> {
 #[test]
 fn delta_window_retries_gaps_and_distinguishes_equal_ticks_in_two_worlds() -> anyhow::Result<()> {
     let mut world = World::new(Default::default(), 1)?;
-    let other = World::new(Default::default(), 1)?;
-    let first = DeltaCursor::default().poll(&world);
+    let mut other = World::new(Default::default(), 1)?;
+    let mut messages = crate::MessageCursor::<u32>::new();
+    world.send_message(1u32);
+    let first = DeltaCursor::default().poll(&world).messages(&messages);
     assert!(first.rebuild());
+    assert_eq!(world.read_messages(&mut messages).count(), 1);
     let cursor = first.commit();
-    assert!(cursor.poll(&other).rebuild());
+    // Rebind before the new world has this channel. Its first unread message
+    // can expire even though the old world's cursor already reached sequence 1.
+    let rebound = cursor.poll(&other).messages(&messages);
+    assert!(rebound.rebuild());
+    assert_eq!(other.read_messages(&mut messages).count(), 0);
+    let rebound = rebound.commit();
+    other.send_message(2u32);
+    assert!(!rebound.poll(&other).messages(&messages).rebuild());
+    for _ in 0..3 {
+        other.advance_message_epoch();
+    }
+    assert!(rebound.poll(&other).messages(&messages).rebuild());
+    assert_eq!(other.read_messages(&mut messages).count(), 0);
+    assert!(!rebound.poll(&other).messages(&messages).rebuild());
+
     assert!(!cursor.poll(&world).rebuild());
     let changes = &mut world.components.changes;
     let tick = changes.advance();

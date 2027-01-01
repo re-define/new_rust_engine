@@ -57,7 +57,7 @@
 - **跨区传送**　[移动提交](../../crates/engine-sim/src/sim_runtime/movement.rs)在零步、暂停或目的地尚未就绪时也同步角色和子部件，清除旧插值与运动历史。物理启用时查询和解算使用同一胶囊中心及形状，禁用时不复活碰撞体。已有姿态冻结时保留调色板，清除 UAF 历史、脚部世界锁点和接触权重。[骨骼碰撞体](../../crates/engine-sim/src/physical.rs)随脚底位移平移，保留各自朝向。恢复动画时，上一帧异步解算的动力学反馈按传送后的角色原点转回局部空间。
 - **后台调度**　LOD 输入按槽序合并全速与后台队列，休眠角色跳过采样。暂停保留错峰标志。唯一后台角色每累计 `0.25 s` 更新一次，计时随世界、实体代次和后台成员变化而重置。多人按 250 桶错峰调度。`AgentCounts.active` 从唤醒队列扣除降频姿态，`reduced`、`background` 与 `dormant` 分列统计。
 - **FastGeo 物理绑定**　`FastGeoBindings` 按最终挂载状态生成查询和解算共用的更新包。每次绑定使用单调递增的句柄段，替换时整体退役。碰撞代理未到齐的区块会阻止移动查询，相关资产到达或热更后重建，卸载立即取消等待。只在消息断档和切换世界时全量核对。
-- **[物理激活](../../crates/engine-sim/src/simulation/bodies/activity.rs)**　`BodyBindings::refresh_activity` 消费驻留事件与代理增量，在预加载时撤销跟踪，重入时按实体代次去重。漏读事件后从激活页重建候选。激活距离由 `SpatialSample`、碰撞半径和大型静态地面的 `PhysicsShape::xz_bounding_radius` 确定。直接生成的实体可能已启用物理域但仅带 `PHYSICS_CAPABLE`，批末同时核对域位与 `PHYSICS_ACTIVE`，保留 Mover 所需的静态支撑。
+- **[物理激活](../../crates/engine-sim/src/simulation/bodies/activity.rs)**　`BodyBindings::refresh_activity` 消费驻留事件与代理增量，在预加载时撤销跟踪，重入时按实体代次去重。漏读事件后从激活页重建候选。复用 `BodyBindings` 时，切换世界会重扫候选并退役旧关节与刚体，即使新旧实体号和代理资产相同也重新绑定。宿主切换场景前仍需排空旧物理回执。激活距离由 `SpatialSample`、碰撞半径和大型静态地面的 `PhysicsShape::xz_bounding_radius` 确定。直接生成的实体可能已启用物理域但仅带 `PHYSICS_CAPABLE`，批末同时核对域位与 `PHYSICS_ACTIVE`，保留 Mover 所需的静态支撑。
 - **平台位置与碰撞**　`BodyBindings::sync_kinematic_poses` 在角色扫掠前提交静态和运动学物体的最终姿态。若 `KinematicPoseEvent` 超过消息保留期，按已绑定实体恢复查询与解算的共同目标，跳过动态刚体、角色胶囊和骨骼。表面冲量随当前物理绑定退役。
 
 #### `SceneHost` 装配、区块烘焙与资产盘点
@@ -74,7 +74,7 @@
 
 #### `WaveCost` 自适应并行门控（`src/graph.rs`）
 
-[世界系统图](../../crates/engine-sim/src/graph.rs)在注册 UAF 事件前先解析所有外部世界系统依赖。缺失目标时保留原批次和回调，补齐目标后可同名重试。已编译批次按节点序号排序，并行分发时按序跳过不属于本批的任务，省去每波临时引用数组和全图扫描。
+[世界系统图](../../crates/engine-sim/src/graph.rs)在注册 UAF 事件前先解析所有外部世界系统依赖。缺失目标时保留原批次和回调，补齐目标后可同名重试。阶段清空后，调度图将其标记为跳过并清零旧耗时。已编译批次按节点序号排序，并行分发时按序跳过不属于本批的任务，省去每波临时引用数组和全图扫描。
 
 对同一拓扑波前内的多个场景系统，复用 `engine_world::WaveCost` 在线跟踪单任务耗时 $t_i$ 与实测墙钟耗时 $t_{\text{wall}}$：
 $$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}\right), \quad \text{gain} = \max\!\left(0,\ \sum_i t_i - \text{span}\right), \quad \text{overhead} = \max(0,\ t_{\text{wall}} - \text{span})$$

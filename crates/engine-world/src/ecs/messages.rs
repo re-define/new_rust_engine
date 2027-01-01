@@ -172,8 +172,13 @@ impl<M: Component> MessageChannel<M> {
     }
 
     pub fn missed(&self, world_id: u64, cursor: &MessageCursor<M>) -> bool {
-        (cursor.world_id == world_id && cursor.next_seq < self.dropped_before)
-            || (cursor.world_id == 0 && self.dropped_before > 0)
+        // Reading a world before its channel exists can leave a previous
+        // world's cursor in place. Sequence numbers are local to each world.
+        if cursor.world_id == world_id {
+            cursor.next_seq < self.dropped_before
+        } else {
+            self.dropped_before > 0
+        }
     }
 
     pub fn clear(&mut self) {

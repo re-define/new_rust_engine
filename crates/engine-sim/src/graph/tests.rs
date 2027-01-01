@@ -52,8 +52,20 @@ fn named_systems_have_hard_boundaries_and_one_feedback_edge() -> Result<()> {
     let active = graph.frame_batches(&schedule)?;
     assert_eq!(active.len(), empty.len() + 1);
     schedule.set_phase(a, Phase::FixedSimulation);
-    assert_eq!(graph.frame_batches(&schedule)?.len(), empty.len() + 2);
+    let fixed = graph.frame_batches(&schedule)?;
+    assert_eq!(fixed.len(), empty.len() + 2);
+    let fixed_index = fixed
+        .iter()
+        .flatten()
+        .copied()
+        .find(|&i| graph.node_name(i) == "FixedSimulation")
+        .unwrap();
+    graph.record_node_elapsed(fixed_index, 7.25, &mut FrameTimings::default());
     schedule.set_phase(a, Phase::PreSimulation);
+    assert_eq!(graph.frame_batches(&schedule)?.len(), active.len());
+    let skipped = &graph.describe(&schedule)?.nodes[fixed_index];
+    assert!(skipped.skipped);
+    assert_eq!(skipped.detail, "0.0000 ms");
     schedule.set_name(a, "intent");
     schedule.set_name(b, "read intent");
     graph.add(

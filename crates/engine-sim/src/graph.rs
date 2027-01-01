@@ -238,16 +238,18 @@ impl WorldSystemGraph {
         {
             return Ok(Arc::clone(&plan.batches));
         }
-        let batches = Arc::new(
-            self.batches()?
-                .iter()
-                .filter(|run| {
-                    !matches!(self.graph.tasks()[run[0]].task,
-                Task::Components(phase) if !phases[phase as usize])
-                })
-                .cloned()
-                .collect(),
-        );
+        let plan = Arc::clone(self.batches()?);
+        let mut batches = Vec::with_capacity(plan.len());
+        for run in plan.iter() {
+            let node = self.graph.task_mut(run[0]);
+            if matches!(node.task, Task::Components(phase) if !phases[phase as usize]) {
+                // No dispatch will overwrite the last active frame's measurement.
+                node.elapsed = 0.;
+            } else {
+                batches.push(run.clone());
+            }
+        }
+        let batches = Arc::new(batches);
         self.dispatch = Some(FrameDispatch {
             phases,
             batches: Arc::clone(&batches),

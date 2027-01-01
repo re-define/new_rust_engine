@@ -65,7 +65,15 @@ impl BodyBindings {
     ) {
         // Coalesce all transitions of the same handle before changing membership.
         // A cell can leave and re-enter before the physics tick consumes the events.
-        let missed = world.messages_missed(&self.residency_cursor);
+        let scan = self
+            .activity_cursor
+            .poll(world)
+            .messages(&self.residency_cursor);
+        if self.activity_cursor.source() != Some(world.world_id()) {
+            self.tracked.clear();
+            self.tracked_set.clear();
+            self.residency_cursor.reset();
+        }
         let mut cursor = self.residency_cursor;
         for ev in world.read_messages(&mut cursor) {
             if ev.activated {
@@ -75,7 +83,7 @@ impl BodyBindings {
             }
         }
         self.residency_cursor = cursor;
-        if missed {
+        if scan.rebuild() {
             for (id, _) in world.query_activated::<PhysicsProxyComponent>() {
                 self.track_candidate(world, id);
             }
@@ -83,14 +91,11 @@ impl BodyBindings {
                 self.track_candidate(world, id);
             }
         } else {
-            for (id, _) in world
-                .delta::<PhysicsProxyComponent>(self.proxy_scan_tick)
-                .changed()
-            {
+            for (id, _) in scan.delta::<PhysicsProxyComponent>().changed() {
                 self.track_candidate(world, id);
             }
         }
-        self.proxy_scan_tick = world.change_tick();
+        self.activity_cursor = scan.commit();
         let extras = world.simulation_origins();
         self.tracked.retain(|&id| {
             if !world.is_entity_activated(id) || is_agent_or_bone(world, id) {

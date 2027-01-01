@@ -176,6 +176,20 @@ fn independent_rigid_body_resumes_with_both_velocities() -> anyhow::Result<()> {
     let resumed = step(0., &Default::default());
     assert_eq!(resumed.spawn_bodies[0].linear_velocity, Vec3::Z * 2.);
     assert_eq!(resumed.spawn_bodies[0].angular_velocity, Vec3::X);
+
+    let mut next = World::new(Default::default(), 2)?;
+    assert_eq!(next.spawn(Default::default())?, id);
+    let proxy = next.spawn(Default::default())?;
+    next.insert_component(
+        proxy,
+        PhysicsProxyComponent(AssetId::from_path("new.proxy")),
+    );
+    bindings.refresh_activity(&mut next, DVec3::ZERO, &phys_cfg);
+    assert_eq!(bindings.tracked, [proxy]);
+    let mut input = PhysicsInputBuffer::default();
+    bindings.sync(&mut next, &assets, &prev, &mut input);
+    assert_eq!(input.remove_bodies, [id]);
+    assert_eq!(bindings.waiting, HashSet::from([proxy]));
     Ok(())
 }
 
@@ -330,6 +344,51 @@ fn swapping_a_live_proxy_rebinds_its_joint_and_preserves_motion() -> anyhow::Res
     w.insert_component(child, PhysicsProxyComponent(ball));
     let unchanged = step(&mut w, &previous);
     assert!(unchanged.spawn_bodies.is_empty() && unchanged.remove_bodies.is_empty());
+
+    // A missing journal only requires reconciliation. The active binding is unchanged.
+    for _ in 0..4097 {
+        w.remove_component::<PhysicsProxyComponent>(child);
+        w.insert_component(child, PhysicsProxyComponent(ball));
+    }
+    let reconciled = step(&mut w, &previous);
+    assert!(reconciled.spawn_bodies.is_empty() && reconciled.remove_bodies.is_empty());
+    assert!(reconciled.joints.is_empty() && reconciled.remove_joints.is_empty());
+
+    // Two independent worlds can assign identical handles and proxy assets.
+    // The new body must start at its own pose without the old solver velocity.
+    w = World::new(Default::default(), 2)?;
+    let origin = DVec3::X * 16.;
+    assert_eq!(
+        parent,
+        w.spawn(EntitySpawnDesc {
+            physics_proxy: fixed,
+            world_position: origin,
+            ..Default::default()
+        })?
+    );
+    assert_eq!(
+        child,
+        w.spawn(EntitySpawnDesc {
+            tags: EntityTags::DYNAMIC_BODY,
+            world_position: origin + DVec3::Y,
+            ..Default::default()
+        })?
+    );
+    w.insert_bundle(child, (PhysicsProxyComponent(ball), link));
+    let switched = step(&mut w, &previous);
+    assert_eq!(switched.remove_bodies, [parent, child]);
+    assert_eq!(switched.remove_joints, [child]);
+    assert_eq!(switched.joints, [(child, link)]);
+    assert_eq!(switched.spawn_bodies.len(), 2);
+    let spawned = switched
+        .spawn_bodies
+        .iter()
+        .find(|b| b.entity == child)
+        .unwrap();
+    assert_eq!(spawned.position, origin + DVec3::Y);
+    assert_eq!(spawned.linear_velocity, Vec3::ZERO);
+    assert_eq!(spawned.angular_velocity, Vec3::ZERO);
+
     assets.insert_with_id(ball, proxy(3.));
     let reloaded = step(&mut w, &previous);
     assert_eq!(reloaded.remove_joints, [child]);

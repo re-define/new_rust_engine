@@ -39,7 +39,7 @@
 - **争用追踪、行级过滤与对称查询**：每个 32 KiB 页维护 256-bit + 原子活跃计数的 `PageContentionMask`（超过 64 个系统无槽位别名）；`QueryBuilder::{with, without, changed, added}`、`World::column_reader` 以及 `World::{select_mut, select_pair_mut, select_pair_with_mut}` 对 `Table` 与 `Sparse` 透明对称；`Commands` 基于 16 B 对齐线性字节带（`TapeChunk([MaybeUninit<u8>; 16])`）实现标准对齐命令零 `Box` 分配与跨帧容量复用。
 - **传递 `requires`**：注册 `meta.require::<R>(Default::default)` 后，插入源组件时经带环路保护的 DFS 自动补齐缺失依赖组件（不覆盖实体上已存在的实例）。
 
-每个派生缓存保留独立的 `DeltaCursor`。用 `poll(world)` 取得同一只读窗口，先以 `watch::<T>()` 和 `messages(&cursor)` 声明输入。世界切换、删除日志断档或消息过期时，`rebuild()` 要求清除旧投影并从全部活行重建。消费成功后保存 `commit()` 返回的检查点，失败时继续使用原游标。消息仍由各自的 `MessageCursor` 读取。
+每个派生缓存保留独立的 `DeltaCursor`。用 `poll(world)` 取得同一只读窗口，先以 `watch::<T>()` 和 `messages(&cursor)` 声明输入。世界切换、删除日志断档或消息过期时，`rebuild()` 要求清除旧投影并从全部活行重建。消费成功后保存 `commit()` 返回的检查点，失败时继续使用原游标。消息仍由各自的 `MessageCursor` 读取。新世界尚未创建频道时，旧世界的消息序号不代表新频道已消费。后续新消息过期仍会触发重建。
 
 ### 1.2 只读延迟生命周期钩子（`HookQueue`）
 - 四类钩子（`OnAdd` / `OnInsert` / `OnReplace` / `OnRemove`）统一签名：

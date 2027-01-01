@@ -105,7 +105,7 @@ pub struct BodyBindings {
     pub(super) tracked: Vec<EntityId>,
     tracked_set: HashSet<EntityId>,
     activity_edits: Vec<(EntityId, Option<EntityTags>, Option<bool>)>,
-    proxy_scan_tick: u64,
+    activity_cursor: engine_world::DeltaCursor,
     // None means a scene-authored body recipe currently owns this entity.
     live: HashMap<EntityId, Option<AssetId>>,
     proxy_cursor: engine_world::DeltaCursor,
@@ -130,6 +130,27 @@ pub struct BodyBindings {
     fast_geo: fast_geo::FastGeoBindings,
 }
 impl BodyBindings {
+    /// Handles and solver samples are local to one world, even if the new
+    /// world reuses the same entity generation and proxy asset.
+    fn retire_world(&mut self, world: &World, input: &mut PhysicsInputBuffer) {
+        fn retire<T>(live: &mut HashMap<EntityId, T>, removed: &mut Vec<EntityId>) {
+            let start = removed.len();
+            removed.extend(live.drain().map(|(id, _)| id));
+            removed[start..].sort_unstable_by_key(|id| id.to_u64());
+        }
+        retire(&mut self.links, &mut input.remove_joints);
+        retire(&mut self.live, &mut input.remove_bodies);
+        self.live_links_by_parent.clear();
+        self.pending_links_by_parent.clear();
+        self.waiting.clear();
+        self.physics_activity_cursor.reset();
+        self.kinematic_pose_cursor.reset();
+        // Keep newly registered recipes in their original order. The proxy
+        // cursor rescans all current proxies, but recipes can exist without one.
+        self.dirty
+            .extend(world.query::<BodyRecipe>().map(|(id, _)| id));
+    }
+
     /// A journal gap or missed message epoch means all bound proxies need to be checked.
     fn collect_changes(
         &mut self,
@@ -147,7 +168,7 @@ impl BodyBindings {
                 .map(|ev| ev.entity),
         );
         let start = self.dirty.len();
-        if window.rebuild() && self.proxy_cursor.source().is_some() {
+        if window.rebuild() && self.proxy_cursor.source() == Some(world.world_id()) {
             self.dirty.extend(self.live.keys().copied());
             self.dirty.extend(self.waiting.iter().copied());
             self.dirty.extend(self.tracked.iter().copied());
@@ -182,6 +203,13 @@ impl BodyBindings {
         input: &mut PhysicsInputBuffer,
     ) {
         self.pending_cells.clear();
+        if self
+            .proxy_cursor
+            .source()
+            .is_some_and(|id| id != world.world_id())
+        {
+            self.retire_world(world, input);
+        }
         let changed_assets = self.collect_changes(world, assets);
         self.replaced.clear();
         self.body_events.clear();
