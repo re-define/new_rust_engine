@@ -3,8 +3,8 @@ use engine_assets::AssetRegistry;
 use engine_core::{BlockId, EntityId};
 use engine_render_api::abi::CameraSnapshot;
 use engine_render_api::snapshot::{
-    FrameColumn, RenderBatch, RenderColumns, RenderPageStats, RenderScene, RenderSnapshot,
-    SkinSlices, SnapshotBuffers, reuse_vec,
+    FrameColumn, RenderBatch, RenderColumns, RenderPageStats, RenderScene, RenderSnapshotBuilder,
+    SharedRenderPage, SkinSlices, SnapshotBuffers, reuse_vec,
 };
 use engine_world::World;
 use glam::{DVec3, Mat4, Vec3};
@@ -63,12 +63,10 @@ impl RenderWorld {
 #[derive(Default)]
 pub struct ExtractionCache {
     spare: SnapshotBuffers,
-    handoffs: engine_world::static_scene::handoff::Handoffs,
-    last_frame: Option<u64>,
+    history: ViewHistory,
+    other_views: HashMap<u64, ViewHistory>,
     current_models: FrameColumn<(DVec3, glam::Mat3)>,
-    previous_models: FrameColumn<(DVec3, glam::Mat3)>,
     affected: HashSet<BlockId>,
-    retained_lights: HashMap<EntityId, (u32, f32)>,
     light_directional: Vec<lights::DirectionalLightEntry>,
     light_local: Vec<lights::LocalLightEntry>,
     fast_geo_world: u64,
@@ -83,6 +81,14 @@ pub struct ExtractionCache {
     pub reused_items: usize,
     /// Interpolated visual poses never feed back into simulation or movement.
     pub display: FrameColumn<(DVec3, glam::Quat)>,
+}
+
+#[derive(Default)]
+struct ViewHistory {
+    source: Option<(u64, u64, u64)>,
+    handoffs: engine_world::static_scene::handoff::Handoffs,
+    previous_models: FrameColumn<(DVec3, glam::Mat3)>,
+    retained_lights: HashMap<EntityId, (u32, f32)>,
 }
 
 /// Conservative sphere test in the unjittered camera frame. A light or page
@@ -114,7 +120,10 @@ impl ViewFrustum {
 impl ExtractionCache {
     /// Forget both the projection history and interpolated transform on a discontinuity.
     pub fn invalidate_motion(&mut self, id: EntityId) {
-        self.previous_models.remove(&id);
+        self.history.previous_models.remove(&id);
+        for view in self.other_views.values_mut() {
+            view.previous_models.remove(&id);
+        }
         self.display.remove(&id);
     }
     /// Only retired snapshots can return populated storage. The producer must
@@ -131,7 +140,7 @@ struct StaticBlock {
     slot: u32,
     version: u64,
     used: bool,
-    items: Arc<RenderColumns>,
+    items: SharedRenderPage,
     assets: Vec<Source>,
 }
 
@@ -151,20 +160,16 @@ pub struct SnapshotInput<'a> {
 
 impl ExtractionCache {
     fn reset_history_if_needed(&mut self, world: &World, time: engine_core::time::FrameTime) {
-        let switched = self
-            .render_world
-            .cursor
-            .source()
-            .is_some_and(|id| id != world.world_id());
+        let source = (world.world_id(), time.history_epoch, time.frame_id);
+        let previous = self.history.source.replace(source);
         if time.resets_history()
-            || switched
-            || self
-                .last_frame
-                .is_some_and(|prev| time.frame_id != prev.wrapping_add(1))
+            || previous.is_some_and(|(world, epoch, frame)| {
+                (world, epoch, frame.wrapping_add(1)) != source
+            })
         {
-            self.previous_models.clear();
-            self.handoffs = Default::default();
-            self.retained_lights.clear();
+            self.history.previous_models.clear();
+            self.history.handoffs = Default::default();
+            self.history.retained_lights.clear();
         }
     }
 
@@ -203,7 +208,8 @@ impl ExtractionCache {
             }
         }
         if let Some(scene) = world.resource::<engine_world::static_scene::StaticScene>() {
-            self.handoffs
+            self.history
+                .handoffs
                 .advance(scene.pages(), &mut static_frame, time, |page| {
                     // Only budget visibility fades for potentially visible pages.
                     // A small pad covers raster jitter and wind displacement.
@@ -214,17 +220,72 @@ impl ExtractionCache {
                     )
                 });
         } else {
-            self.handoffs = Default::default();
+            self.history.handoffs = Default::default();
         }
         static_frame
     }
 
+    /// Construct the primary projection. Call `finish` before handing the frame to a consumer.
     pub fn extract(
         &mut self,
         world: &World,
         assets: &AssetRegistry,
         input: SnapshotInput<'_>,
-    ) -> RenderSnapshot {
+    ) -> RenderSnapshotBuilder {
+        self.other_views.clear();
+        self.project(world, assets, input, true)
+    }
+
+    /// Project a single immutable world cut in input order. View 0 is the
+    /// single-view path. Supply camera-relative packets for each view separately.
+    /// Omitting a view retires its temporal state, even if its ID is reused.
+    pub fn extract_views(
+        &mut self,
+        world: &World,
+        assets: &AssetRegistry,
+        views: Vec<(u64, SnapshotInput<'_>)>,
+    ) -> anyhow::Result<Vec<(u64, RenderSnapshotBuilder)>> {
+        let mut seen = HashSet::with_capacity(views.len());
+        for (id, input) in &views {
+            anyhow::ensure!(seen.insert(*id), "duplicate viewport {id}");
+            let primary = &views[0].1;
+            anyhow::ensure!(
+                input.time.frame_id == primary.time.frame_id
+                    && input.foliage_skin_base == primary.foliage_skin_base
+                    && input.prev_foliage_skin_base == primary.prev_foliage_skin_base
+                    && std::ptr::eq(input.entity_skin_slices, primary.entity_skin_slices)
+                    && std::ptr::eq(
+                        input.entity_prev_skin_slices,
+                        primary.entity_prev_skin_slices
+                    ),
+                "viewport {id} does not share the simulation frame and skin layout"
+            );
+        }
+        self.other_views.retain(|id, _| seen.contains(id));
+        if !seen.contains(&0) {
+            self.history = ViewHistory::default();
+        }
+        let mut output = Vec::with_capacity(views.len());
+        for (id, input) in views {
+            if id != 0 {
+                std::mem::swap(&mut self.history, self.other_views.entry(id).or_default());
+            }
+            let frame = self.project(world, assets, input, output.is_empty());
+            if id != 0 {
+                std::mem::swap(&mut self.history, self.other_views.get_mut(&id).unwrap());
+            }
+            output.push((id, frame));
+        }
+        Ok(output)
+    }
+
+    fn project(
+        &mut self,
+        world: &World,
+        assets: &AssetRegistry,
+        input: SnapshotInput<'_>,
+        first: bool,
+    ) -> RenderSnapshotBuilder {
         let SnapshotInput {
             time,
             camera,
@@ -238,13 +299,22 @@ impl ExtractionCache {
             extensions,
         } = input;
         self.reset_history_if_needed(world, time);
-        let changes =
-            self.render_world
-                .prepare(world, assets, (foliage_skin_base, prev_foliage_skin_base));
-        self.reused_items = 0;
-        self.collect_affected_blocks(world, entity_skin_slices);
+        let compiled = if first {
+            self.reused_items = 0;
+            self.collect_affected_blocks(world, entity_skin_slices);
+            let changes = self.render_world.prepare(
+                world,
+                assets,
+                (foliage_skin_base, prev_foliage_skin_base),
+            );
+            self.prepare_fast_geo_pages(world, assets, changes.as_ref())
+        } else {
+            // Reuse pages built by the first projection without clearing per-row
+            // discontinuities or replaying the asset journal for every viewport.
+            self.render_world.dirty.clear();
+            0
+        };
         let mut batches = reuse_vec(std::mem::take(&mut self.spare.batches), 0);
-        self.last_frame = Some(time.frame_id);
         self.current_models.clear();
         let mut items = std::mem::take(&mut self.spare.items)
             .reuse(entity_skin_slices.keys().len() + self.display.len());
@@ -259,12 +329,9 @@ impl ExtractionCache {
         self.extract_world_blocks(world, &block_ctx, &mut items, &mut batches);
         self.render_world.finish();
 
-        // Zero-entity FastGeoPage extraction fast path driven incrementally by `MessageCursor<FastGeoDelta>`:
-        // - Non-assembly `FastGeoStaticCluster`s compile ONCE per mount into immutable `Arc<StaticPage>`s
-        let fast_geo =
-            self.extract_fast_geo_pages(world, assets, &camera, changes.as_ref(), &mut batches);
+        let fast_geo = self.extract_fast_geo_pages(&camera, compiled, &mut batches);
 
-        std::mem::swap(&mut self.previous_models, &mut self.current_models);
+        std::mem::swap(&mut self.history.previous_models, &mut self.current_models);
         let instance_count = batches
             .iter()
             .map(|b| match b {
@@ -286,7 +353,7 @@ impl ExtractionCache {
             &mut light_history,
         );
         let static_frame = self.build_static_frame(world, &camera, &frustum, time, fast_geo);
-        RenderSnapshot {
+        RenderSnapshotBuilder {
             time,
             camera,
             prev_view_proj,

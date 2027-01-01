@@ -45,7 +45,7 @@ Studio 从当帧流送统计发布动态休眠与重建计数，入口为 `ecs.s
 
 [仿真图](../../crates/engine-sim/src/graph/builtin.rs)负责物理回收、分区流送、激活与固定步系统，再推进角色、动画和异步物理，最后处理晚期变换、迁移与提取。具体系统与并行门控见[仿真手册](engine-sim.md)和[架构](../architecture.md)。玩法放在项目注册的系统中。
 
-游戏线程在 [`EngineRuntime::step_frame`](../../crates/engine-runtime/src/runtime.rs) 取回已退役的 CPU 缓冲，不等待上一帧。仿真生成快照后追加诊断 HUD，按视图和面板状态生成本帧配置。派发新快照前，游戏线程取回任何在途的渲染结果。渲染线程结束对快照的读取后，`RenderSnapshot::into_buffers` 释放共享页引用并归还瞬态列。游戏线程核对指标帧号与 `SnapshotBuffers.skin_frame` 后才接纳回执。普通流水线通常在第 N 帧复用第 N−2 帧的 CPU 缓冲。
+游戏线程在 [`EngineRuntime::step_frame`](../../crates/engine-runtime/src/runtime.rs) 取回已退役的 CPU 缓冲，不等待上一帧。宿主在[快照封存](../render-snapshot.md)前追加诊断 HUD，按视图和面板状态生成本帧配置。派发新快照前，游戏线程取回任何在途的渲染结果。渲染线程结束对快照的读取后，`RenderSnapshot::into_buffers` 释放共享页引用并归还瞬态列。游戏线程核对指标帧号与 `SnapshotBuffers.skin_frame` 后才接纳回执。普通流水线通常在第 N 帧复用第 N−2 帧的 CPU 缓冲。
 
 [提交槽](../../crates/engine-runtime/src/render_thread/worker.rs)按 RHI 的提交次序轮转，同一游戏帧的多个视口可以占用不同槽。先等待选中槽的旧时间线，再录制。等待旧槽、录制或入队失败时保留原槽和等待值。同步与异步提交都在 [RHI 接收包](../../crates/engine-rhi-vulkan/src/rhi_thread.rs)后立即登记新时间线并推进序号。同步等待成功才将该槽等待值清零。接收后的等待、执行或回读错误都不撤销提交。排空成功只清空等待值，保留轮转位置。
 
@@ -63,8 +63,8 @@ Studio 从当帧流送统计发布动态休眠与重建计数，入口为 `ecs.s
 
 #### 诊断 HUD 与平滑帧间隔
 
-- 场景或插件通过 `SceneBuilder::add_extractor` / `PluginApp::add_extractor` 发布 `HudFrame`。`EngineRuntime::step_frame` 在提取完成后、派发前按 `StudioState.hud.visible` 追加诊断；`SetHud` 仅更新指定项，关闭诊断仍保留自定义图元。
-- `compose_hud` 取出已有 `Arc<HudFrame>` 并以 `Arc::make_mut` 追加，按 `reconstruction.output` 输出尺寸布局，非空帧放回 `SnapshotExtensions` 交由 [render-post](render-post.md) 在 `DebugViewPass` 后合成（覆盖交互呈现、离屏回读与录制）。
+- 场景或插件通过 `SceneBuilder::add_extractor` / `PluginApp::add_extractor` 发布 `HudFrame`。宿主在这些提取器完成后按 `StudioState.hud.visible` 追加诊断。`SetHud` 仅更新指定项，关闭诊断仍保留自定义图元。
+- `compose_hud` 通过 `SnapshotExtensions::merge::<HudFrame>()` 追加，按 `reconstruction.output` 输出尺寸布局。非空帧由 [render-post](render-post.md) 在 `DebugViewPass` 后合成，覆盖交互呈现、离屏回读与录制。
 - 存在 UI 桥或开启诊断时，`sample_wall_time` 以单调时钟记录帧间隔（初值 `16.6 ms`，钳位 `[0.5, 250] ms`，平滑系数 `0.15`，显示帧率 `1000 / smoothed_wall_ms`），暂停期间仍持续推进；实际 GPU 执行耗时由 GPU 剖析器单独提供。
 
 ## 修改与扩展

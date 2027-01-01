@@ -183,15 +183,14 @@ impl ExtractionCache {
         half: Vec3,
         out: &mut LightBuckets<'_>,
     ) {
-        for (id, light) in world.query_activated::<engine_world::LightComponent>() {
+        for (id, light, spatial) in world.query_activated_spatial::<engine_world::LightComponent>()
+        {
             let engine_world::SpatialSample {
                 position: pos,
                 rotation: rot,
                 tags,
                 ..
-            } = world
-                .spatial_sample(id)
-                .expect("live light has a spatial row");
+            } = spatial;
             let (world_pos, rotation) = self.display.get(&id).copied().unwrap_or((pos, rot));
             out.candidates += 1;
             let rel_pos = (world_pos - camera.world_pos).as_vec3();
@@ -224,7 +223,7 @@ impl ExtractionCache {
             } else {
                 // Reuse the membership lookup. Entity generation survives
                 // sorting and prevents a recycled index inheriting a light.
-                let previous = self.retained_lights.get(&id).copied();
+                let previous = self.history.retained_lights.get(&id).copied();
                 let keep = if previous.is_some() { 1.15 } else { 1. };
                 out.local.push((
                     id,
@@ -292,7 +291,7 @@ impl ExtractionCache {
         // Only membership uses importance. Stable output order preserves
         // temporal proposal indices when two lamps exchange rank.
         local.sort_unstable_by_key(|(id, ..)| id.to_u64());
-        self.retained_lights.clear();
+        self.history.retained_lights.clear();
         let mut primary_shadow_light_idx = u32::MAX;
         let count = directional.len() + local.len();
         let mut lights = reuse_vec(std::mem::take(&mut self.spare.lights), count);
@@ -316,7 +315,8 @@ impl ExtractionCache {
                 },
                 None => GpuLightHistory::ABSENT,
             });
-            self.retained_lights
+            self.history
+                .retained_lights
                 .insert(id, (lights.len() as u32, power));
             light_entities.push(id);
             lights.push(light);

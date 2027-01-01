@@ -1,7 +1,7 @@
 use super::*;
-use engine_render_api::{CameraSnapshot, RenderConfig, SnapshotExtensions};
+use engine_render_api::{CameraSnapshot, RenderConfig};
 use engine_sim::authoring::{EntitySpawnDesc, EntityTags, GpuWorldSurfaceParams};
-use engine_sim::{EnvironmentConfigExtractor, ExtractContext, WorldExtractor};
+use engine_sim::{EnvironmentConfigExtractor, extractor::PreparedFrame};
 
 #[test]
 fn stable_season_extracts_without_publishing_duplicate_surface_changes() -> anyhow::Result<()> {
@@ -35,15 +35,10 @@ fn stable_season_extracts_without_publishing_duplicate_surface_changes() -> anyh
         let tick = world.change_tick();
         let cursor = world.structural_event_seq();
         assert_eq!(palette::update_surface(&mut world, autumn, winter), retint);
-        let mut config = RenderConfig::default();
-        EnvironmentConfigExtractor.extract(
-            &mut world,
-            &mut ExtractContext {
-                dt: 1.0 / 60.0,
-                camera: &camera,
-                render_config: &mut config,
-                extensions: &mut SnapshotExtensions::new(),
-            },
+        let (config, _) = PreparedFrame::prepare(&mut world, 1.0 / 60.0, &camera).project(
+            &camera,
+            RenderConfig::default(),
+            &mut [Box::new(EnvironmentConfigExtractor)],
         )?;
         let surface = config.world_surface;
         assert_eq!(surface.palette_r, summer.palette_r);

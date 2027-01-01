@@ -1,5 +1,5 @@
 use super::*;
-use crate::asset::{EmitterSpawn, LightRendererSpec, SimSpace, SimTarget};
+use crate::asset::{EmitterSpawn, LightRendererSpec, SimSpace, SimTarget, SpriteRendererSpec};
 
 fn test_burst_and_light_system() -> VfxSystemAsset {
     VfxSystemAsset::new("TestBurstAndLight", 1.2)
@@ -69,12 +69,39 @@ fn vfx_world_spawns_bursts_ribbons_and_dynamic_lights() {
         lifetime_s: 0.15,
         seed: 42,
     });
-    let packet = world.tick_and_compile(1.0 / 60.0, DVec3::new(8.0, 2.0, -68.0));
+    let front = DVec3::new(0.0, 1.0, -5.0);
+    let back = DVec3::new(0.0, 1.0, 5.0);
+    world.advance_frame(1.0 / 60.0, front, &[back]);
+    let seed = world.rng_counter;
+    let packet = world.compile_frame(front);
     assert!(packet.reset_pool);
     assert!(!packet.emitters.is_empty());
     assert!(!packet.spawns.is_empty());
     assert!(!packet.dynamic_lights.is_empty());
     assert!(packet.ribbon_quads.len() >= 14); // 4 Catmull-Rom blade quads + 10 lightning quads
+    let other = world.compile_frame(back);
+    assert_eq!(world.rng_counter, seed);
+    assert_eq!(world.active_instance_count(), 1);
+    assert_eq!(other.time_s, packet.time_s);
+    assert_eq!(other.requested_particles, 24);
+    assert_eq!(
+        bytemuck::bytes_of(&other.spawns[0]),
+        bytemuck::bytes_of(&packet.spawns[0])
+    );
+    assert_eq!(other.emitters[0].origin_scale[2], -75.);
+    assert_eq!(other.ribbon_quads[0].p0_u0[2], -4.8);
+    assert_eq!(
+        other.ribbon_quads[0].p0_u0[3],
+        packet.ribbon_quads[0].p0_u0[3]
+    );
+    let lightning_side = |view: &VfxFramePacket| {
+        let segment = view.ribbon_quads[4];
+        Vec3::from_slice(&segment.p1_u1) - Vec3::from_slice(&segment.p0_u0)
+    };
+    assert!(lightning_side(&packet).dot(lightning_side(&other)) < 0.);
+    let next = world.tick_and_compile(1.0 / 60.0, front);
+    assert!(next.spawns.is_empty());
+    assert_eq!(world.active_instance_count(), 1);
 }
 
 #[test]
@@ -214,6 +241,7 @@ fn ground_plane_stays_aligned_with_emitter_at_large_camera_heights() {
         VfxEmitterAsset {
             forces: crate::asset::ForceModules {
                 ground_bounce_y: Some(height),
+                attractor_offset: Vec3::Y * 0.125,
                 ..Default::default()
             },
             ..Default::default()
@@ -223,11 +251,13 @@ fn ground_plane_stays_aligned_with_emitter_at_large_camera_heights() {
     world
         .spawn_system(id, origin, Quat::IDENTITY, 1.0, [1.0; 3])
         .unwrap();
+    world.advance_frame(0.01, DVec3::ZERO, &[origin]);
     for offset in [0.25, -0.5] {
-        let packet = world.tick_and_compile(0.01, origin + DVec3::Y * offset);
+        let packet = world.compile_frame(origin + DVec3::Y * offset);
         let emitter = &packet.emitters[0];
         assert_eq!(emitter.origin_scale[1], -offset as f32);
         assert_eq!(emitter.curl_ground[3], emitter.origin_scale[1]);
+        assert_eq!(emitter.attractor_pos_strength[1], 0.125 - offset as f32);
     }
 }
 

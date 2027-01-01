@@ -1,26 +1,71 @@
 //! Low-level GPU emitter, spawn-batch, and dynamic-light encoding helpers for VfxWorld.
 
-use super::types::EmitterTickContext;
+use super::{VfxWorld, types::EmitterTickContext};
 use crate::asset::{
     InitialVelocity, LightRendererSpec, ShapeLocation, SimSpace, SimTarget, SpriteRendererSpec,
-    VfxEmitterAsset,
+    VfxEmitterAsset, VfxRenderer,
 };
-use crate::gpu_types::{GpuVfxEmitterDesc, GpuVfxSpawnBatch, VfxDynamicLight};
+use crate::gpu_types::{GpuVfxEmitterDesc, GpuVfxSpawnBatch, VfxDynamicLight, VfxFramePacket};
 use glam::{DVec3, Quat, Vec3};
+
+impl VfxWorld {
+    /// Project the most recent advance without consuming any simulation state.
+    /// Every view uses the same persistent slots, spawn budget and random seeds.
+    pub fn compile_frame(&self, camera_world_pos: DVec3) -> VfxFramePacket {
+        let frame = &self.frame;
+        let mut packet = VfxFramePacket {
+            dt: frame.dt,
+            time_s: self.clock_s as f32,
+            max_particle_life_remaining_s: self.max_particle_life_remaining_s,
+            reset_pool: frame.reset_pool,
+            emitters: Vec::with_capacity(frame.sprites.len()),
+            requested_particles: frame.requested_particles,
+            spawns: Vec::with_capacity(frame.spawn_batches),
+            dynamic_lights: frame.lights.clone(),
+            ..Default::default()
+        };
+        for sprite in &frame.sprites {
+            let em = &sprite.asset.emitters[sprite.emitter_index];
+            let VfxRenderer::Sprite(spec) = em.renderer else {
+                unreachable!("only sprite renderers reserve GPU emitter slots")
+            };
+            packet.emitters.push(encode_emitter(
+                em,
+                spec,
+                sprite.slot,
+                sprite.origin,
+                &sprite.ctx,
+                camera_world_pos,
+            ));
+            if sprite.count > 0 {
+                packet.spawns.push(encode_spawn_batch(
+                    sprite.slot,
+                    sprite.count,
+                    em,
+                    sprite.seed,
+                    &sprite.ctx,
+                ));
+            }
+        }
+        self.emit_ribbons_and_lightning(camera_world_pos, &mut packet);
+        packet
+    }
+}
 
 #[inline]
 pub(super) fn world_offset(origin: DVec3, rotation: Quat, offset: Vec3, scale: f32) -> DVec3 {
     origin + (rotation * (offset * scale)).as_dvec3()
 }
 
-pub(super) fn encode_emitter(
+fn encode_emitter(
     em: &VfxEmitterAsset,
     sprite_spec: SpriteRendererSpec,
     emitter_slot: u16,
     world_origin: DVec3,
     ctx: &EmitterTickContext,
+    camera_world_pos: DVec3,
 ) -> GpuVfxEmitterDesc {
-    let rel_origin = (world_origin - ctx.camera_world_pos).as_vec3();
+    let rel_origin = (world_origin - camera_world_pos).as_vec3();
     let is_local = em.sim_space == SimSpace::Local;
     let is_stateless = em.sim_target == SimTarget::Stateless;
     let vortex_axis = if is_local {
@@ -37,7 +82,7 @@ pub(super) fn encode_emitter(
             em.forces.attractor_offset,
             ctx.scale,
         );
-        (world_attractor - ctx.camera_world_pos).as_vec3()
+        (world_attractor - camera_world_pos).as_vec3()
     };
     let flags_w = u32::from(em.forces.ground_bounce_y.is_some())
         | (u32::from(is_local) << 1)
@@ -56,9 +101,9 @@ pub(super) fn encode_emitter(
             em.forces.curl_strength,
             em.forces.curl_frequency,
             em.forces.curl_speed,
-            em.forces.ground_bounce_y.map_or(-10000.0, |gy| {
-                (f64::from(gy) - ctx.camera_world_pos.y) as f32
-            }),
+            em.forces
+                .ground_bounce_y
+                .map_or(-10000.0, |gy| (f64::from(gy) - camera_world_pos.y) as f32),
         ],
         vortex_axis_strength: [
             vortex_axis.x,
@@ -97,7 +142,7 @@ pub(super) fn encode_emitter(
     }
 }
 
-pub(super) fn encode_spawn_batch(
+fn encode_spawn_batch(
     emitter_slot: u16,
     count: u32,
     em: &VfxEmitterAsset,

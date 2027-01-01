@@ -186,7 +186,8 @@ impl ExtractionCache {
             let current = (world_pos, rotation_scale);
             let (previous_world_pos, previous_rotation_scale) = if is_dynamic_transform {
                 self.current_models.insert(row.id, current);
-                self.previous_models
+                self.history
+                    .previous_models
                     .get(&row.id)
                     .copied()
                     .unwrap_or_else(|| {
@@ -264,7 +265,7 @@ impl ExtractionCache {
         batches: &mut Vec<RenderBatch>,
     ) {
         let render = &mut self.render_world;
-        let page = Arc::new(items.freeze_tail(start));
+        let page = SharedRenderPage::new(items.freeze_tail(start));
         if !page.is_empty() {
             batches.push(RenderBatch::Shared(page.clone()));
         }

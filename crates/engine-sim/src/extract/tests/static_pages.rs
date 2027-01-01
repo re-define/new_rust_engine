@@ -1,6 +1,80 @@
 use super::*;
 
 #[test]
+fn snapshot_seal_rejects_malformed_projection_before_submission() -> anyhow::Result<()> {
+    let assets = AssetRegistry::new();
+    let mesh = assets.insert_named("transient", primitives::unit_cube());
+    let mut world = World::new(Default::default(), 1)?;
+    world.spawn(EntitySpawnDesc {
+        mesh: mesh.id,
+        tags: EntityTags::VISIBLE | EntityTags::MOVABLE,
+        ..Default::default()
+    })?;
+    let mut cache = ExtractionCache::default();
+    let mut build = || cache.extract(&world, &assets, test_input(7));
+    let frame = build().finish()?;
+    assert_eq!(frame.scene.transient.len(), 1);
+    let mut reject = |damage: fn(&mut RenderSnapshotBuilder), diagnostic: &str| {
+        let mut shot = build();
+        damage(&mut shot);
+        let Err(error) = shot.finish() else {
+            panic!("accepted {diagnostic}");
+        };
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("frame 7") && text.contains(diagnostic),
+            "{text}"
+        );
+    };
+    reject(|s| s.camera.fov_y_rad = f32::NAN, "invalid camera");
+    reject(|s| s.camera.exposure_ev = f32::INFINITY, "invalid camera");
+    reject(|s| s.camera.sun_toward_sky.x = f32::NAN, "invalid camera");
+    reject(|s| s.camera.width = 0, "invalid camera");
+    reject(|s| s.scene.transient.bounds.clear(), "column lengths");
+    reject(
+        |s| s.scene.batches.push(RenderBatch::Transient(0..1)),
+        "transient batch",
+    );
+    reject(|s| s.scene.batches.clear(), "uncovered transient");
+    reject(|s| s.scene.transient.skins[0].count = 2, "skin range");
+    reject(
+        |s| s.scene.static_frame.row_count = usize::MAX,
+        "static row count",
+    );
+    reject(
+        |s| s.scene.light_entities.push(EntityId::new(3, 1)),
+        "light columns",
+    );
+    reject(|s| s.scene.primary_shadow_light_idx = 0, "primary shadow");
+
+    // A reused immutable page must still fit the new frame's previous palette.
+    let mut valid = build();
+    let mut page = std::mem::take(&mut valid.scene.transient);
+    page.history.clear();
+    page.skins[0] = engine_render_api::RenderSkin {
+        offset: 0,
+        previous: 1,
+        count: 1,
+    };
+    valid.scene.batches[0] = RenderBatch::Shared(SharedRenderPage::new(page));
+    valid.scene.skin_matrices = vec![Mat4::IDENTITY; 2];
+    let mut short = build();
+    short.scene.transient = Default::default();
+    short.scene.batches.clone_from(&valid.scene.batches);
+    short.scene.skin_matrices.push(Mat4::IDENTITY);
+    assert!(short.finish().is_err());
+    let frame = valid.finish()?;
+    let lease = match frame.scene.batch_refs().next().unwrap() {
+        engine_render_api::RenderBatchRef::Shared(page) => Arc::downgrade(page),
+        _ => unreachable!(),
+    };
+    let retired = frame.into_buffers();
+    assert!(retired.batches.is_empty() && lease.upgrade().is_none());
+    assert!(retired.capacity_bytes() >= 2 * size_of::<Mat4>());
+    Ok(())
+}
+
+#[test]
 fn static_pages_outlive_unload_and_track_overrides_per_world() -> anyhow::Result<()> {
     let assets = AssetRegistry::new();
     let mesh = assets.insert_named("page", primitives::unit_cube());
@@ -114,7 +188,7 @@ fn cached_blocks_rebase_and_invalidate_on_transform_asset_and_slot_reuse() {
         );
         let result = (first.entity(), *first.transform(), *first.bounds());
         let ptr = frame.scene.skin_matrices.as_ptr();
-        let (source, skin) = cache.resume_frame(frame.into_buffers());
+        let (source, skin) = cache.resume_frame(frame.finish().unwrap().into_buffers());
         assert_eq!(source, Some(1));
         assert_eq!(skin, [Mat4::IDENTITY]);
         assert_eq!(ptr, skin.as_ptr());

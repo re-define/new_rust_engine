@@ -1,4 +1,8 @@
 use super::*;
+use engine_render_api::SnapshotExtensions;
+
+type ComposePackets<'a> =
+    dyn FnMut(&SimRuntime, &StreamingStats, &mut SnapshotExtensions) -> Result<()> + 'a;
 
 fn record_frame_trace(trace: &crate::Trace, frame: &Frame<'_>) {
     let tr = trace.frame(frame.ctx.time.frame_id);
@@ -50,6 +54,7 @@ pub(super) struct Frame<'a> {
     pub(super) use_scene_camera: bool,
     pub(super) recycled_buffers: SnapshotBuffers,
     pub(super) prepare_camera: &'a mut dyn FnMut(&mut CameraSnapshot, u64),
+    compose: Option<&'a mut ComposePackets<'a>>,
 }
 
 impl<'a> Frame<'a> {
@@ -82,6 +87,7 @@ impl<'a> Frame<'a> {
             use_scene_camera,
             recycled_buffers,
             prepare_camera,
+            compose: None,
         }
     }
 }
@@ -163,7 +169,20 @@ impl SimRuntime {
         camera: CameraSnapshot,
         input: FrameInput,
         opts: SimStepOptions,
+        prepare_camera: impl FnMut(&mut CameraSnapshot, u64),
+    ) -> Result<SimFrameOutcome> {
+        self.step_frame_composed(camera, input, opts, prepare_camera, |_, _, _| Ok(()))
+    }
+
+    /// The host contributes its overlay after project extractors and before
+    /// light selection and sealing. Message retention follows [`Self::step_frame`].
+    pub fn step_frame_composed(
+        &mut self,
+        camera: CameraSnapshot,
+        input: FrameInput,
+        opts: SimStepOptions,
         mut prepare_camera: impl FnMut(&mut CameraSnapshot, u64),
+        mut compose: impl FnMut(&Self, &StreamingStats, &mut SnapshotExtensions) -> Result<()>,
     ) -> Result<SimFrameOutcome> {
         let gt_start = Instant::now();
         self.validate_systems()?;
@@ -200,6 +219,7 @@ impl SimRuntime {
             opts.recycled_buffers,
             &mut prepare_camera,
         );
+        frame.compose = Some(&mut compose);
         self.run_world(&mut frame)?;
         if time.input.game_s() > 0.0
             && let Some(timeline) = self.world.resource::<engine_audio::AudioTimeline>()
@@ -347,17 +367,12 @@ impl SimRuntime {
                 .camera_cut = false;
             frame.ctx.time = self.clock.cut_camera_now();
         }
-        let mut extensions = engine_render_api::SnapshotExtensions::new();
-        {
-            let mut ext_ctx = crate::ExtractContext {
-                dt: frame.ctx.dt(),
-                camera: &camera,
-                render_config: &mut self.render_config,
-                extensions: &mut extensions,
-            };
-            for extractor in &mut self.extractors {
-                extractor.extract(&mut self.world, &mut ext_ctx)?;
-            }
+        let (config, mut extensions) =
+            crate::extractor::PreparedFrame::prepare(&mut self.world, frame.ctx.dt(), &camera)
+                .project(&camera, self.render_config, &mut self.extractors)?;
+        if let Some(compose) = frame.compose.take() {
+            compose(self, &frame.stream, &mut extensions)
+                .context("composing host frame packets")?;
         }
         let (foliage_skin_base, prev_foliage_skin_base) = frame.foliage;
         let entity_skin_slices = &self.animation.publication.current;
@@ -370,22 +385,26 @@ impl SimRuntime {
             let cam_delta = (camera.world_pos - self.prev_camera_world_pos).as_vec3();
             self.prev_view_proj * Mat4::from_translation(cam_delta)
         };
-        let snapshot = self.extraction_cache.extract(
-            &self.world,
-            &self.assets,
-            SnapshotInput {
-                time: frame.ctx.time,
-                camera,
-                prev_view_proj: prev_vp,
-                entity_skin_slices,
-                entity_prev_skin_slices,
-                foliage_skin_base,
-                prev_foliage_skin_base,
-                skin_matrices,
-                selected_entity: frame.selected_entity,
-                extensions,
-            },
-        );
+        let snapshot = self
+            .extraction_cache
+            .extract(
+                &self.world,
+                &self.assets,
+                SnapshotInput {
+                    time: frame.ctx.time,
+                    camera,
+                    prev_view_proj: prev_vp,
+                    entity_skin_slices,
+                    entity_prev_skin_slices,
+                    foliage_skin_base,
+                    prev_foliage_skin_base,
+                    skin_matrices,
+                    selected_entity: frame.selected_entity,
+                    extensions,
+                },
+            )
+            .finish()?;
+        self.render_config = config;
         self.prev_view_proj = cur_vp_unjittered;
         self.prev_camera_world_pos = snapshot.camera.world_pos;
         frame.snapshot = Some(snapshot);

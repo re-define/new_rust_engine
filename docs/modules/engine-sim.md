@@ -5,6 +5,8 @@
 
 ## 职责与边界
 
+[投影基准](../../crates/engine-sim/examples/projection_bench.rs)用 `cargo run --release --locked -p engine-sim --example projection_bench` 运行。每帧持有上一份快照，交替执行静止投影和单实体着色修改，检查旧快照内容与共享页数量。追加 `-- lights` 让每个实例携带一个视锥外点光源，测量[灯光收集](../../crates/engine-sim/src/extract/lights.rs)按实际空间块复用原点时的开销。跨区后即使表页保持不动也要重新检查实体位置。
+
 仿真组织世界、物理、移动、动画和提取。场景通过 `engine_sim::authoring` 描述内容。直接访问窗口、播放设备与 Vulkan 的操作由宿主处理。
 
 场景构建只读取 `engine-telemetry` 的 `catalog` 数据，窗口与遥测桥接留给宿主。
@@ -62,7 +64,7 @@
 
 [场景入口](../../crates/engine-sim/src/scene/mod.rs)的 `SCENE_MANIFEST` 供目录发现、烘焙和宿主共用。新建工程与加载共用 `Manifest::VERSION`，注册与模板共用项目构建器名。清单中的构建器仍由各应用显式注册，拒绝全空白或重复名字。Studio 的测试另从仓库场景目录枚举带 `builder` 的 JSON，防止界面悄悄漏掉损坏的变体。
 
-- **[灯光提取](../../crates/engine-sim/src/extract/lights.rs)**　`query_activated` 筛选驻留页。每个灯光通过一次空间查询读取位置、旋转与标签，展示姿态存在时再覆盖位置与旋转。
+- **[灯光提取](../../crates/engine-sim/src/extract/lights.rs)**　`query_activated_spatial` 筛选驻留页。每个灯光通过一次空间查询读取位置、旋转与标签，展示姿态存在时再覆盖位置与旋转。
 - **构建闭包与宿主分工**　构建函数签名为 `fn(&mut SceneBuilder<'_>, &Path, usize) -> Result<S>`（构建器、资产根目录、NPC 数量）。`ScenePackage::build_cpu` 使用 `CpuSceneContext`，不启动物理或渲染线程，也不执行提取器；`SimRuntime` 支持无头仿真与帧提取；`engine_runtime::load_scene` 使用 `EngineRuntime`。
 - **区块发布与烘焙**　`SceneBuilder::needs_source_cells` 指示是否需生成原始区块。`publish_cells` 按 `(z, x, y)` 合并多次提交（同坐标保留末次，显式 `chunks` 文件优先于程序化来源），存在 `render_blocks` 时直接安装静态目录。`ScenePackage::cook_cells` 将 `ChunkBlueprint::write_binary` 返回的目录信息存入 `chunks[].info`（使跨区块几何在冷加载前参与范围查询），并在所有区块写完后再写出 `scene.json`。
 - **资产引用与只读导入**　`ScenePackage::link_asset` 仅在解析成功后发布引用（重复路径复用 ID，重名文件独立分配 ID）。`unlink_asset` 拒绝解除仍被实例引用的资产以保护 `placements`。导入与预览不生成场景实例。普通文件经 `persist_noclobber` 发布，外部 glTF 在独立暂存目录解析并复制相对依赖，非法路径、越界符号链接或无效 JSON 会中止导入并清理暂存目录。
@@ -81,10 +83,10 @@ $$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}
 #### `HiGenRuntime`、流送视角预测与视口输入 / HUD
 
 - **[程序化散布](../../crates/engine-sim/src/higen.rs)**　`WorldStreaming` 将 `HiGenScheduler` 生成的视觉实例与碰撞代理一起挂为 `FastGeoPage`。世界持有页面，生成器按 `HiGenCellKey` 记录弱引用。离开清理半径或通过 `install_higen` 更换生成器时，仅卸下仍对应原发布对象的页。同键替换的新页保留，提前卸载的页可立即释放。离线装配与实时仿真使用同一交接逻辑。
-- **流送视角预测（`SimRuntime::stream_world`）**　在后期变换前采样相机，`StreamSources.authority` 取仿真原点，`view` 取相机位置。连续帧按位置差乘 $\text{lookahead\_s} / \max(\text{view\_dt}, 0.001)$ 计算预测偏移，并按 `prediction_limit_m` 或区块边长限幅。历史重置、视图时间不前进或单帧跨越 $\ge 1$ 个区块边长时关闭预测。同步与异步路径共享来源与视锥（`stream_sync_view` / `stream_frame_view`），随后推进静态归档与 HiGen。
+- **流送视角预测（`SimRuntime::stream_world`）**　在后期变换前采样相机，`StreamSources.authority` 取仿真原点，`view` 取相机位置。连续帧按位置差乘 $t / \max(\text{view\_dt}, 0.001)$ 计算预测偏移。同步路径的 $t$ 取配置的 `lookahead_s`，异步路径由[近期激活耗时](engine-world.md#视角切换与预热)调节。两条路径都按 `prediction_limit_m` 或区块边长限幅。历史重置、视图时间不前进或单帧跨越 $\ge 1$ 个区块边长时关闭预测。同步与异步路径共享来源与视锥（`stream_sync_view` / `stream_frame_view`），随后推进静态归档与 HiGen。
 - **视口输入**　经 `engine_sim::{InputEvent, input_keys}` 复用 [engine-input](engine-input.md) 纯数据契约。`CameraController::route_input` 在跟随模式且存在 `SceneControls` 时将操作交由场景，否则交由相机。`ToggleTour` 与 `Reset` 同时清空两边输入。合并键盘与摇杆时仅限幅最大长度以保留微调量，鼠标位移单次积分。`SceneControls::sample` 仅向被控实体输出 `PlayerInput`，暂停帧保留按下边缘直至继续，每帧清空拖动与滚轮增量。
 - **独立游戏动作**　[输入录像](../../crates/engine-sim/src/game/replay.rs)直接解码到单个有序队列，同帧事件保持文件顺序，漏读时保留下一项并报错。[GameInput](../../crates/engine-sim/src/game.rs) 每批更新一次，`reset` 只表示本批发生过复位。先清除上批传给 Mover 的边缘，再处理复位后的新事件。项目在 `PreMovement` 把动作名映射到 `PlayerInput.actions` 的独立槽位，`AgentBehavior` 原样送入 `MoverInputCmd.actions`。暂停是否丢弃待处理手势由项目决定，见[Skyway](game-skyway.md#移动与体力)。
-- **自定义 HUD 与文档测试**　场景经 `SceneBuilder::add_extractor` 注册 `WorldExtractor`，在 `extract` 中构造 `engine_sim::HudFrame` 并写入 `ExtractContext.extensions`（同类型占单一槽位，多生产者须先合并再发布）。内置诊断由 [engine-runtime](engine-runtime.md) 在仿真后追加，分块与绘制见 [engine-hud](engine-hud.md)。`cargo test --doc -p engine-sim` 直接编译并运行 [HUD 手册](engine-hud.md) 中的两个示例。
+- **自定义 HUD 与文档测试**　场景经 `SceneBuilder::add_extractor` 注册 `WorldExtractor`，在 `extract` 中只读访问世界，通过 `ctx.extensions.merge::<HudFrame>()` 追加图元。宿主在[封存快照](../render-snapshot.md)前追加内置诊断，分块与绘制见 [engine-hud](engine-hud.md)。`cargo test --doc -p engine-sim` 直接编译并运行 [HUD 手册](engine-hud.md) 中的两个示例。
 
 ## 修改与扩展
 

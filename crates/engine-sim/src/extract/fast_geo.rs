@@ -8,8 +8,8 @@
 mod alloc;
 pub(super) use alloc::{FastGeoPageIdAllocator, FastGeoSlotAllocator};
 
-use super::ExtractionCache;
 use super::geometry::{LocalBounds, Source};
+use super::{ExtractionCache, SharedRenderPage};
 use engine_assets::{
     AssetRegistry, ClusterGeometryComponent, MaterialKey, MeshAsset,
     foliage::{FOLIAGE_BONE_COUNT, foliage_wind_variant},
@@ -17,7 +17,7 @@ use engine_assets::{
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_render_api::{
     CameraSnapshot, FAR_SHADOW_MIN_RADIUS_M, RenderBatch, RenderBounds, RenderColumns,
-    RenderGeometry, RenderMotion, RenderSkin, RenderSurface, RenderTransform, pack_unorm8x4,
+    RenderGeometry, RenderSkin, RenderSurface, RenderTransform, pack_unorm8x4,
 };
 use engine_world::static_scene::{StaticPage, StaticRow};
 use engine_world::{FastGeoPage, FastGeoPageKey, FastGeoStaticCluster, World};
@@ -30,7 +30,7 @@ pub(super) struct FastGeoCacheEntry {
     static_page_ids: Vec<u32>,
     static_pages: Vec<(Arc<StaticPage>, f32)>,
     static_page_rows: usize,
-    columns: Arc<RenderColumns>,
+    columns: SharedRenderPage,
 }
 
 #[derive(Clone, Copy)]
@@ -54,7 +54,6 @@ impl FastGeoColumnWriter {
             cols.geometry.reserve(capacity);
             cols.surfaces.reserve(capacity);
             cols.transforms.reserve(capacity);
-            cols.history.reserve(capacity);
             cols.bounds.reserve(capacity);
             cols.skins.reserve(capacity);
         }
@@ -100,11 +99,6 @@ impl FastGeoColumnWriter {
         self.cols.geometry.push(spec.geom);
         self.cols.surfaces.push(spec.surface);
         self.cols.transforms.push(xf);
-        self.cols.history.push(RenderMotion {
-            previous: xf,
-            valid: true,
-            dynamic: false,
-        });
         self.cols.bounds.push(RenderBounds {
             center: bounds_center_world,
             radius: world_radius,
@@ -352,7 +346,7 @@ impl ExtractionCache {
                 .map(|c| c.len())
                 .sum::<usize>();
         let (old_columns, recycled_ids) = match self.unlink_fast_geo_entry(&key) {
-            Some(old) => (Some(old.columns), old.static_page_ids),
+            Some(old) => (Some(old.columns.into_columns()), old.static_page_ids),
             None => (None, Vec::new()),
         };
         let mut sources = PageSources::default();
@@ -454,20 +448,19 @@ impl ExtractionCache {
                 static_page_ids: page_static_ids,
                 static_pages: page_static_pages,
                 static_page_rows: page_static_rows,
-                columns: Arc::new(writer.cols),
+                columns: SharedRenderPage::new(writer.cols),
             },
         );
         compiled
     }
 
-    pub(super) fn extract_fast_geo_pages(
+    /// Consume mount events and asset edits once per simulation frame.
+    pub(super) fn prepare_fast_geo_pages(
         &mut self,
         world: &World,
         assets: &AssetRegistry,
-        camera: &CameraSnapshot,
         updates: Option<&HashSet<Source>>,
-        batches: &mut Vec<RenderBatch>,
-    ) -> (Vec<Arc<StaticPage>>, usize) {
+    ) -> usize {
         self.fast_geo_slots.begin_frame();
         let dirty_mounts = self.poll_dirty_fast_geo_mounts(world, updates);
 
@@ -475,7 +468,7 @@ impl ExtractionCache {
             if !self.fast_geo_cache.is_empty() {
                 self.reset_fast_geo_cache();
             }
-            return (Vec::new(), 0);
+            return 0;
         }
 
         let mut compiled = 0;
@@ -487,6 +480,15 @@ impl ExtractionCache {
             compiled += self.compile_fast_geo_page(world, assets, key, page);
         }
 
+        compiled
+    }
+
+    pub(super) fn extract_fast_geo_pages(
+        &mut self,
+        camera: &CameraSnapshot,
+        compiled: usize,
+        batches: &mut Vec<RenderBatch>,
+    ) -> (Vec<Arc<StaticPage>>, usize) {
         let mut fast_geo_static_pages = Vec::new();
         let mut fast_geo_static_rows = 0usize;
         let mut cached = 0;

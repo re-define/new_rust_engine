@@ -99,13 +99,12 @@ assert!(!batch.tiles.is_empty());
 
 运行 `citadel-studio --scene afterlight --hud` 即可在启动时显示帧统计和准星。交互窗口内输入 `hud ecs on`、`hud stream on` 开启其他读数，`hud off` 仅关闭内置诊断。无头抓帧和录屏也可显式开启 `--hud`。
 
-场景包可使用 `engine_sim::HudFrame`，由 `SceneBuilder::add_extractor` 注册提取器，无需额外的工作区依赖。插件可使用 `engine_runtime::HudFrame` 与 `PluginApp::add_extractor`。两者指向同一帧类型。若有多个提取器写入，按注册顺序取出旧包、追加图元、再放回，保留前一个生产者的内容。
+场景包可使用 `engine_sim::HudFrame`，由 `SceneBuilder::add_extractor` 注册提取器，无需额外的工作区依赖。插件可使用 `engine_runtime::HudFrame` 与 `PluginApp::add_extractor`。两者指向同一帧类型。多个提取器用 `merge::<HudFrame>()` 按注册顺序追加图元。仍被生产者或其他帧持有的共享列表会在写入前复制。
 
 下面的场景提取器示例从世界资源读取体力比例。场景构建函数调用 `install_stamina_hud(builder)` 一次，之后由游戏逻辑更新 `Stamina`。示例只依赖场景包已有的 `engine-sim` 和 `anyhow`。
 
 ```rust
 use engine_sim::{ExtractContext, HudFrame, SceneBuilder, WorldExtractor, authoring::World};
-use std::sync::Arc;
 
 struct Stamina(f32);
 struct StaminaHud;
@@ -115,14 +114,12 @@ impl WorldExtractor for StaminaHud {
         "StaminaHud"
     }
 
-    fn extract(&mut self, world: &mut World, ctx: &mut ExtractContext<'_>) -> anyhow::Result<()> {
+    fn extract(&mut self, world: &World, ctx: &mut ExtractContext<'_>) -> anyhow::Result<()> {
         let stamina = world.resource::<Stamina>().expect("Stamina installed with HUD");
-        let mut hud = ctx.extensions.remove::<HudFrame>().unwrap_or_default();
-        Arc::make_mut(&mut hud).bar(
+        ctx.extensions.merge::<HudFrame>().bar(
             [24, 248], [180, 8], stamina.0,
             [10, 19, 27, 212], [79, 231, 193, 255],
         );
-        ctx.extensions.insert_arc(hud);
         Ok(())
     }
 }

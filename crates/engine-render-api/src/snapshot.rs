@@ -4,10 +4,12 @@
 
 use crate::abi::{CameraSnapshot, GpuLight};
 use crate::extractor::SnapshotExtensions;
+use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use engine_assets::StaticFrame;
 use engine_core::{EntityId, time::FrameTime};
 use glam::Mat4;
+use std::ops::Deref;
 use std::sync::Arc;
 
 pub mod columns;
@@ -58,9 +60,8 @@ pub struct RenderPageStats {
     pub shared: usize,
 }
 
-/// Completely immutable, zero-entity-pointer RenderSnapshot handed from Game Thread -> Render Thread.
-#[derive(Clone)]
-pub struct RenderSnapshot {
+/// The producer owns these buffers until [`Self::finish`] validates and seals the frame.
+pub struct RenderSnapshotBuilder {
     pub time: FrameTime,
     pub camera: CameraSnapshot,
     pub prev_view_proj: Mat4,
@@ -68,6 +69,53 @@ pub struct RenderSnapshot {
     pub scene: RenderScene,
     /// Extensible typed immutable frame packets populated by registered `WorldExtractor`s.
     pub extensions: SnapshotExtensions,
+}
+
+/// A submitted frame grants read-only access, including to its extension table.
+/// The final consumer can return CPU storage by consuming the frame.
+///
+/// ```compile_fail
+/// fn rewrite(mut frame: engine_render_api::RenderSnapshot) {
+///     frame.extensions.clear();
+/// }
+/// ```
+pub struct RenderSnapshot(RenderSnapshotBuilder);
+
+impl Deref for RenderSnapshot {
+    type Target = RenderSnapshotBuilder;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl RenderSnapshotBuilder {
+    pub fn finish(self) -> Result<RenderSnapshot> {
+        let camera = &self.camera;
+        ensure!(
+            camera.world_pos.is_finite()
+                && camera.target.is_finite()
+                && camera.fov_y_rad > 0.
+                && camera.fov_y_rad < std::f32::consts::PI
+                && camera.aspect.is_finite()
+                && camera.near.is_finite()
+                && camera.width > 0
+                && camera.height > 0
+                && camera.hour_of_day.is_finite()
+                && camera.sun_toward_sky.is_finite()
+                && camera.moon_toward_sky.is_finite()
+                && camera.wind_strength.is_finite()
+                && camera.exposure_ev.is_finite()
+                && camera.jitter_ndc.iter().all(|v| v.is_finite())
+                && self.prev_view_proj.is_finite(),
+            "invalid camera or previous projection for frame {}",
+            self.time.frame_id
+        );
+        self.scene
+            .validate()
+            .with_context(|| format!("sealing frame {}", self.time.frame_id))?;
+        Ok(RenderSnapshot(self))
+    }
 }
 
 /// Render-facing data only. No ECS row addresses, archetype IDs or World references.
@@ -88,9 +136,55 @@ pub struct RenderScene {
     pub skin_matrices: Vec<Mat4>,
 }
 
+/// The skin bound is independent of the frame's palette length. Calculate it
+/// once when the page becomes immutable, then compare in O(1) per shared page.
+#[derive(Clone, Debug)]
+pub struct SharedRenderPage {
+    columns: Arc<RenderColumns>,
+    skin_end: u64,
+}
+
+fn skin_end(skins: &[RenderSkin]) -> u64 {
+    skins
+        .iter()
+        .filter(|skin| skin.count != 0)
+        .map(|skin| {
+            let previous = if skin.previous == u32::MAX {
+                skin.offset
+            } else {
+                skin.previous
+            };
+            u64::from(skin.offset.max(previous)) + u64::from(skin.count)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+impl SharedRenderPage {
+    pub fn new(columns: RenderColumns) -> Self {
+        Self {
+            skin_end: skin_end(&columns.skins),
+            columns: Arc::new(columns),
+        }
+    }
+
+    /// Recover the old allocation for a replacement after detaching the page.
+    pub fn into_columns(self) -> Arc<RenderColumns> {
+        self.columns
+    }
+}
+
+impl Deref for SharedRenderPage {
+    type Target = RenderColumns;
+
+    fn deref(&self) -> &Self::Target {
+        &self.columns
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum RenderBatch {
-    Shared(Arc<RenderColumns>),
+    Shared(SharedRenderPage),
     Transient(std::ops::Range<usize>),
 }
 
@@ -120,7 +214,7 @@ impl RenderScene {
 
     pub fn batch_refs(&self) -> impl Iterator<Item = RenderBatchRef<'_>> {
         self.batches.iter().map(|b| match b {
-            RenderBatch::Shared(p) => RenderBatchRef::Shared(p),
+            RenderBatch::Shared(p) => RenderBatchRef::Shared(&p.columns),
             RenderBatch::Transient(r) => RenderBatchRef::Transient(&self.transient, r.clone()),
         })
     }
@@ -139,6 +233,103 @@ impl RenderScene {
             range.map(move |i| columns.item(i))
         })
     }
+
+    fn validate(&self) -> Result<()> {
+        let lights = self.lights.len();
+        let capacity = crate::layout::MAX_LIGHTS as usize;
+        ensure!(
+            lights <= capacity && self.secondary_lights.len() <= capacity,
+            "light budget exceeded"
+        );
+        ensure!(
+            self.light_entities.len() == lights && self.light_history.len() == lights,
+            "mismatched light columns"
+        );
+        ensure!(
+            self.primary_shadow_light_idx == u32::MAX
+                || (self.primary_shadow_light_idx as usize) < lights,
+            "invalid primary shadow light"
+        );
+        let frame = &self.static_frame;
+        ensure!(
+            frame.prewarm.len() == frame.prewarm_sizing.len(),
+            "mismatched prewarm requests"
+        );
+        for edge in [&frame.overlap, &frame.boundary].into_iter().flatten() {
+            ensure!(
+                edge.incoming
+                    .iter()
+                    .all(|&(slot, _)| slot < frame.pages.len()),
+                "invalid incoming HLOD page"
+            );
+        }
+        let static_rows = frame
+            .pages
+            .iter()
+            .chain(&frame.fast_geo_pages)
+            .try_fold(0usize, |n, p| n.checked_add(p.rows.len()))
+            .context("static row count overflow")?;
+        ensure!(static_rows == frame.row_count, "static row count mismatch");
+        self.validate_batches()?;
+        self.instance_count
+            .checked_add(static_rows)
+            .context("render row count overflow")?;
+        Ok(())
+    }
+
+    fn validate_batches(&self) -> Result<()> {
+        self.transient.validate_lengths(false)?;
+        let mut required = skin_end(&self.transient.skins);
+        let mut end = 0;
+        let mut rows = 0usize;
+        for (batch, data) in self.batches.iter().enumerate() {
+            let count = match data {
+                RenderBatch::Shared(page) => {
+                    page.validate_lengths(true)
+                        .with_context(|| format!("shared batch {batch}"))?;
+                    required = required.max(page.skin_end);
+                    page.len()
+                }
+                RenderBatch::Transient(range) => {
+                    ensure!(
+                        range.start == end && range.end >= end && range.end <= self.transient.len(),
+                        "invalid transient batch {batch} range {range:?} at row {end}"
+                    );
+                    end = range.end;
+                    range.len()
+                }
+            };
+            rows = rows
+                .checked_add(count)
+                .context("entity row count overflow")?;
+        }
+        ensure!(
+            end == self.transient.len() && rows == self.instance_count,
+            "uncovered transient rows or instance count mismatch"
+        );
+        ensure!(
+            required <= self.skin_matrices.len() as u64,
+            "skin range requires {required} matrices, found {}",
+            self.skin_matrices.len()
+        );
+        Ok(())
+    }
+}
+
+impl RenderColumns {
+    fn validate_lengths(&self, shared: bool) -> Result<()> {
+        let n = self.len();
+        ensure!(
+            self.geometry.len() == n
+                && self.surfaces.len() == n
+                && self.transforms.len() == n
+                && self.bounds.len() == n
+                && self.skins.len() == n
+                && self.history.len() == if shared { 0 } else { n },
+            "render column lengths or motion storage inconsistent for {n} rows"
+        );
+        Ok(())
+    }
 }
 
 /// CPU storage returned only after the render thread has finished reading
@@ -155,19 +346,43 @@ pub struct SnapshotBuffers {
     pub light_history: Vec<GpuLightHistory>,
 }
 
+impl SnapshotBuffers {
+    /// Retained CPU vector capacity after page leases have been released.
+    /// Shared geometry, extension payloads and device allocations are excluded.
+    pub fn capacity_bytes(&self) -> usize {
+        fn bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * std::mem::size_of::<T>()
+        }
+        bytes(&self.items.entities)
+            + bytes(&self.items.geometry)
+            + bytes(&self.items.surfaces)
+            + bytes(&self.items.transforms)
+            + bytes(&self.items.bounds)
+            + bytes(&self.items.skins)
+            + bytes(&self.items.history)
+            + bytes(&self.skin)
+            + bytes(&self.batches)
+            + bytes(&self.lights)
+            + bytes(&self.secondary_lights)
+            + bytes(&self.light_entities)
+            + bytes(&self.light_history)
+    }
+}
+
 impl RenderSnapshot {
-    pub fn into_buffers(mut self) -> SnapshotBuffers {
+    pub fn into_buffers(self) -> SnapshotBuffers {
         // Release page references now, even when the buffer pool stays idle.
-        self.scene.batches.clear();
+        let mut scene = self.0.scene;
+        scene.batches.clear();
         SnapshotBuffers {
-            items: self.scene.transient,
-            skin: self.scene.skin_matrices,
-            skin_frame: Some(self.time.frame_id),
-            batches: self.scene.batches,
-            lights: self.scene.lights,
-            secondary_lights: self.scene.secondary_lights,
-            light_entities: self.scene.light_entities,
-            light_history: self.scene.light_history,
+            items: scene.transient,
+            skin: scene.skin_matrices,
+            skin_frame: Some(self.0.time.frame_id),
+            batches: scene.batches,
+            lights: scene.lights,
+            secondary_lights: scene.secondary_lights,
+            light_entities: scene.light_entities,
+            light_history: scene.light_history,
         }
     }
 }

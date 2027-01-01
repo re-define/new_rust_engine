@@ -1,6 +1,81 @@
 use super::*;
 
 #[test]
+fn viewport_history_follows_identity_not_order_and_retires_absent_views() -> anyhow::Result<()> {
+    let assets = AssetRegistry::new();
+    let mesh = assets.insert_named("view actor", primitives::unit_cube());
+    let mut world = World::new(Default::default(), 2)?;
+    let actor = world.spawn(EntitySpawnDesc {
+        mesh: mesh.id,
+        tags: EntityTags::VISIBLE | EntityTags::MOVABLE,
+        ..Default::default()
+    })?;
+    world.register_chunk_blueprint(engine_world::ChunkBlueprint {
+        detail_entities: vec![EntitySpawnDesc {
+            mesh: mesh.id,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    world.update_streaming(DVec3::ZERO)?;
+    let mut cache = ExtractionCache::default();
+    let view = |id, frame, epoch| {
+        (
+            id,
+            test_input_at(
+                engine_core::time::FrameTime {
+                    history_epoch: epoch,
+                    ..test_time(frame)
+                },
+                test_camera(),
+            ),
+        )
+    };
+    let motion = |s: &RenderSnapshotBuilder| {
+        s.scene
+            .instances()
+            .find(|item| item.entity() == actor)
+            .unwrap()
+            .motion_valid()
+    };
+    let first = cache.extract_views(&world, &assets, vec![view(0, 1, 1), view(7, 1, 1)])?;
+    assert!(first.iter().all(|(_, s)| !motion(s)));
+    let shared = |s: &RenderSnapshotBuilder| {
+        s.scene
+            .batch_refs()
+            .find_map(|b| match b {
+                engine_render_api::snapshot::RenderBatchRef::Shared(page) => {
+                    Some(Arc::as_ptr(page))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(shared(&first[0].1), shared(&first[1].1));
+    assert!(
+        cache
+            .extract_views(&world, &assets, vec![view(0, 2, 1), view(0, 2, 1)])
+            .is_err()
+    );
+    assert!(
+        cache
+            .extract_views(&world, &assets, vec![view(0, 2, 1), view(7, 3, 1)])
+            .is_err()
+    );
+    let second = cache.extract_views(&world, &assets, vec![view(7, 2, 2), view(0, 2, 1)])?;
+    assert!(!motion(&second[0].1));
+    assert!(motion(&second[1].1));
+    assert!(motion(&cache.extract(&world, &assets, test_input(3))));
+    let fourth = cache.extract_views(&world, &assets, vec![view(7, 4, 2), view(0, 4, 1)])?;
+    assert!(!motion(&fourth[0].1));
+    assert!(motion(&fourth[1].1));
+    cache.invalidate_motion(actor);
+    let fifth = cache.extract_views(&world, &assets, vec![view(0, 5, 1), view(7, 5, 2)])?;
+    assert!(fifth.iter().all(|(_, s)| !motion(s)));
+    Ok(())
+}
+
+#[test]
 fn dynamic_history_requires_consecutive_visible_frames() -> anyhow::Result<()> {
     let assets = AssetRegistry::new();
     let mesh = assets.insert_named("actor", primitives::unit_cube());

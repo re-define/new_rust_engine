@@ -9,7 +9,7 @@
 
 ## 数据流与生命周期
 
-场景注册资产并创建实例，仿真按游戏时间累计发射量，采样附着点并更新丝带历史。提取器在视图原点附近编码记录。实例结束后停止新增记录，历史和关联灯光按各自寿命退出。
+场景注册资产并创建实例，仿真按游戏时间累计发射量，采样附着点并更新丝带历史。准备帧时按视图原点编码记录。实例结束后停止新增记录，历史和关联灯光按各自寿命退出。
 
 ### 协作模块与运行条件
 
@@ -19,7 +19,13 @@
 2. **解耦事件通道（`VfxDataChannel`）**　动画通知（UAF）、移动与玩法逻辑仅压入 `VfxBurstEvent` 或 `VfxLightningEvent`，不持有渲染或 GPU 资源引用。
 3. **实例运行时与绑骨丝带（`src/runtime/`）**
    - `VfxWorld` 通过 $O(1)$ 代际槽位表（`VfxInstanceHandle` 打包 `(generation << 32) | slot_idx`）管理实例，并以 `max_particle_life_remaining_s` 跟踪粒子寿命上界；支持 `VfxRenderer::{Sprite, Ribbon, Light}`、`SimSpace::{World, Local}`、`SimTarget::{GpuCompute, Stateless}`、实体挂载与视距外裁剪；仅为含 `Sprite` 的发射器分配 GPU 持久发射器槽，实体销毁时同步清理附着丝带（`VfxFramePacket::has_gpu_work()` 短路无粒子/丝带帧的 Niagara Pass）。
-   - 在 `BoneSockets` 更新后采样附着实体与武器双轨世界坐标，执行三次 Catmull-Rom 曲面细分生成刀光网格，并在 `tick_and_compile` 中统一转换为相机相对 FP32 坐标交付 `render-effects::NiagaraStage`。
+   - 在 `BoneSockets` 更新后采样附着实体与武器双轨世界坐标。投影时用三次 Catmull-Rom 曲线细分生成刀光网格，交付相机相对 FP32 坐标给 `render-effects::NiagaraStage`。
+
+### 一次推进，多原点编译
+
+[`VfxWorld::advance_frame`](../../crates/engine-vfx/src/runtime/mod.rs) 每步消费一次事件、推进时钟、更新发射状态和轨迹年龄。主相机与附加原点共同决定激活范围。每个实例只需进入任一原点的视距，各视图共用描述符预算、生成环上限、持久槽和随机种子。发射记录保留对应资产版本，即便最后一次爆发后实例立即退役，该帧仍可编译。下一步清空记录并复用容器容量。
+
+在下一次修改世界前，对每个视图调用只读的 [`compile_frame`](../../crates/engine-vfx/src/runtime/compile.rs)。发射器和丝带从世界坐标投影，闪电按该视图朝向重新展开。单视口可直接调用 `tick_and_compile`。所有投影描述的是同一次模拟，同一设备粒子池不得重复执行这一帧的生成和积分。
 
 ### 帧包和设备布局
 
@@ -27,7 +33,7 @@
 ### 跨模块协议与大世界坐标契约
 
 - **相机相对坐标**　`VfxWorld` 内部发射器原点、移动历史、刀光采样与闪电端点均采用 `DVec3`。[`encode_emitter`](../../crates/engine-vfx/src/runtime/compile.rs) 将资产中的 `ground_bounce_y` 从 `f32` 扩为 `f64`，减去相机高度后才将差值写入 `curl_ground.w`。这能保留相机的亚米位移，地面本身仍受资产精度限制。[`niagara_sim.slang`](../../shaders/effects/niagara_sim.slang) 每帧以 `cam_shift = prev_cam - cur_cam` 更新存活粒子和持久表，世界空间有状态粒子使用该平面反弹。
-- **提取与渲染**　游戏线程的 `engine-sim::VfxExtractor` 依次同步挂载变换、采样丝带、编译帧包，通过 `SnapshotExtensions` 发布 `VfxFramePacket`（有动态灯时同时发布 `DynamicLightPacket`）。首个有 GPU 工作的帧包及空闲后恢复的首包设置 `reset_pool`，仅含灯光的帧不启动粒子计算。
+- **提取与渲染**　游戏线程在 [`PreparedFrame::prepare_for_views`](../render-snapshot.md) 同步挂载变换、采样丝带、编译主视图包。`VfxExtractor` 对主原点共享 `VfxFramePacket`，其他原点按需编译，并将动态灯追加到 `DynamicLightPacket`。首个有 GPU 工作的帧包及空闲后恢复的首包设置 `reset_pool`，仅含灯光的帧不启动粒子计算。
 - **注册与实例版本**　同名注册保留 `VfxSystemId`。运行中实例持有创建时的 `Arc<VfxSystemAsset>`，新实例读取新版本，避免旧实例的爆发记录和发射器布局错配。
 - **持久槽位与单帧预算**　创建前整体检查 Sprite 槽位需求，不足或系统 ID 无效时 `spawn_system` / `spawn_attached_system` 返回 `None` 且不部分占槽。事件通道仅尝试当帧投递。退役时仍有存活粒子的槽位保留至模拟时钟达到最后一批粒子的寿命上界后按需回收。视距外和超出单帧描述符预算的发射器仍推进爆发记录与位移原点，恢复时不补发过期粒子。
 - **生成环的并发上限**　`VfxFramePacket::requested_particles` 按发射器顺序累加通过视距和描述符筛选的请求（单个请求饱和至 `u32::MAX`）。同一派发最多生成 `GPU_VFX_MAX_PARTICLES` 个粒子。末批按剩余容量截断，后续请求当帧丢弃，仍消费爆发、位移和时间。下一帧仅继承有限的小数余量。这样并发线程不会在同一轮写入同一环槽，旧帧粒子仍按环形池语义被替换。
@@ -58,6 +64,6 @@ $$\mathbf{p}_i = \operatorname{lerp}(\mathbf{p}_{\text{start}}, \mathbf{p}_{\tex
 
 在仓库根目录运行 `cargo test --locked -p engine-vfx`。
 
-[`runtime/tests.rs`](../../crates/engine-vfx/src/runtime/tests.rs) 在 CPU 帧包中核对错峰生成的实例、乱序与同刻爆发、循环和裁剪恢复，还在 $2^{24}$ 米高度对照地面与发射器的相机相对坐标。布局变更还要跑实际上传和绘制，排查跨帧残留。
+[`runtime/tests.rs`](../../crates/engine-vfx/src/runtime/tests.rs) 在 CPU 帧包中核对错峰生成的实例、乱序与同刻爆发、循环和裁剪恢复。跨视图检查生成批次和种子相同、丝带年龄一致、闪电随相机转向，并在 $2^{24}$ 米高度对照地面、吸引点与发射器的相机相对坐标。布局变更还要跑实际上传和绘制，排查跨帧残留。
 
 参阅 [render-effects](render-effects.md) · [scene-afterlight](scene-afterlight.md) · [scene-meadow](scene-meadow.md)。

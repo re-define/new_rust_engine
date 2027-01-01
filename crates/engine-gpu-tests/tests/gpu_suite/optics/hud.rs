@@ -9,9 +9,8 @@ impl WorldExtractor for Overlay {
     fn name(&self) -> &'static str {
         "DisplayProbe"
     }
-    fn extract(&mut self, _: &mut engine_world::World, ctx: &mut ExtractContext<'_>) -> Result<()> {
-        ctx.extensions.insert_arc(Arc::clone(&self.0));
-        Ok(())
+    fn extract(&mut self, _: &engine_world::World, ctx: &mut ExtractContext<'_>) -> Result<()> {
+        ctx.extensions.insert_arc(Arc::clone(&self.0))
     }
 }
 

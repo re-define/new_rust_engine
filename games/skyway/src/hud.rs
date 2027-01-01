@@ -3,7 +3,6 @@ use engine_sim::{
     ExtractContext, HudFrame, WorldExtractor,
     authoring::{MoverComponent, World},
 };
-use std::sync::Arc;
 
 pub struct RelayHud;
 
@@ -19,15 +18,13 @@ impl WorldExtractor for RelayHud {
         "RelayHud"
     }
 
-    fn extract(&mut self, world: &mut World, ctx: &mut ExtractContext<'_>) -> anyhow::Result<()> {
+    fn extract(&mut self, world: &World, ctx: &mut ExtractContext<'_>) -> anyhow::Result<()> {
         let run = world.resource::<Run>().expect("relay session installed");
-        let mut packet = ctx.extensions.remove::<HudFrame>().unwrap_or_default();
-        let hud = Arc::make_mut(&mut packet);
         let (w, h) = (ctx.camera.width, ctx.camera.height);
         if w < 320 || h < 160 {
-            ctx.extensions.insert_arc(packet);
             return Ok(());
         }
+        let hud = ctx.extensions.merge::<HudFrame>();
         let s = (w / 600).clamp(1, 3).min((h / 320).max(1));
         let color = if run.returning { AMBER } else { MINT };
         let goal = if run.returning { "RETURN" } else { "OUTBOUND" };
@@ -96,7 +93,6 @@ impl WorldExtractor for RelayHud {
                 );
             }
         }
-        ctx.extensions.insert_arc(packet);
         Ok(())
     }
 }

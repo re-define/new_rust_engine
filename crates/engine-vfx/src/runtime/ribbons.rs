@@ -111,13 +111,9 @@ impl VfxWorld {
         });
     }
 
-    /// Age & Catmull-Rom tessellate all active Ribbon trails and jagged lightning arcs into GPU quads.
-    pub(super) fn emit_ribbons_and_lightning(
-        &mut self,
-        dt: f32,
-        camera_world_pos: DVec3,
-        packet: &mut VfxFramePacket,
-    ) {
+    /// Age once and report whether any trail or arc has a segment to draw.
+    pub(super) fn age_ribbons_and_lightning(&mut self, dt: f32) -> bool {
+        let mut has_segments = false;
         self.ribbons.retain(|_, trail| {
             for s in &mut trail.samples {
                 s.age_s += dt;
@@ -125,13 +121,27 @@ impl VfxWorld {
             while trail.samples.back().is_some_and(|s| s.age_s >= s.max_age_s) {
                 trail.samples.pop_back();
             }
-            if trail.samples.len() < 2 {
-                return !trail.samples.is_empty();
-            }
-            emit_ribbon_trail(trail, camera_world_pos, packet);
-            true
+            has_segments |= trail.samples.len() >= 2;
+            !trail.samples.is_empty()
         });
-        emit_lightning_arcs(&mut self.lightning_arcs, dt, camera_world_pos, packet);
+        self.lightning_arcs.retain_mut(|arc| {
+            arc.age_s += dt;
+            arc.age_s < arc.lifetime_s
+        });
+        has_segments || !self.lightning_arcs.is_empty()
+    }
+
+    pub(super) fn emit_ribbons_and_lightning(
+        &self,
+        camera_world_pos: DVec3,
+        packet: &mut VfxFramePacket,
+    ) {
+        for trail in self.ribbons.values() {
+            if trail.samples.len() >= 2 {
+                emit_ribbon_trail(trail, camera_world_pos, packet);
+            }
+        }
+        emit_lightning_arcs(&self.lightning_arcs, camera_world_pos, packet);
     }
 }
 
@@ -222,17 +232,12 @@ fn emit_ribbon_trail(trail: &RibbonTrail, camera_world_pos: DVec3, packet: &mut 
 }
 
 fn emit_lightning_arcs(
-    arcs: &mut Vec<LiveLightningArc>,
-    dt: f32,
+    arcs: &[LiveLightningArc],
     camera_world_pos: DVec3,
     packet: &mut VfxFramePacket,
 ) {
-    // Age & emit camera-facing quads for crackling jagged lightning arcs.
-    arcs.retain_mut(|arc| {
-        arc.age_s += dt;
-        if arc.age_s >= arc.lifetime_s {
-            return false;
-        }
+    // The side vector depends on the camera, so translating another view's quad is insufficient.
+    for arc in arcs {
         let life_t = (arc.age_s / arc.lifetime_s).clamp(0.0, 1.0);
         let fade = (1.0 - life_t) * (1.0 - life_t);
         let col = [
@@ -274,8 +279,7 @@ fn emit_lightning_arcs(
                 ],
             });
         }
-        true
-    });
+    }
 }
 
 #[inline]

@@ -29,6 +29,8 @@
 
 ## 1. ECS 组件、关系、钩子与多消费者消息契约（`engine-world`）
 
+[页执行与过滤](ecs-execution.md)说明稠密和稀疏查询的驱动方式、写入范围和计划失效条件。
+
 ### 1.1 组件元数据与传递依赖（`ComponentRegistry`）
 - **存储策略（`StoragePolicy`）**：
   - `StoragePolicy::Table`（默认）：存入 32 KiB `Archetype` 连续列页，优先批量遍历局部性；
@@ -107,7 +109,7 @@
 
 以 [RenderSystem](../crates/engine-render-core/src/context.rs) 为准，按[实际装配顺序](../crates/engine-runtime/src/render_systems.rs)注册阶段。逻辑依赖与物理读写都必须完整。
 
-1. [提取器](../crates/engine-sim/src/extractor.rs)把场景数据写入 `SnapshotExtensions`。动态灯包合入场景光源时要经过预算和选择，生产端不直接写 GPU 缓冲。
+1. [快照构建与封存](render-snapshot.md)分离一次性准备和只读投影。多视口共用组件和资产的变更窗口，按视口编号独立保存灯光、变换和 HLOD 历史。[提取器](../crates/engine-sim/src/extractor.rs)把场景数据写入 `SnapshotExtensions`。动态灯包合入场景光源时要经过预算和选择，生产端不直接写 GPU 缓冲。
 2. 在 `request_resources` 提交类型化需求。[DemandSet](../crates/engine-render-api/src/products/demands.rs)按类型去重。能力协商与光追场景准备完成后才检查 `is_enabled`。记录阶段不能临时假设一个未申请的资源存在。
 3. 装配阶段用 `prod::*` 声明逻辑产物和依赖。`record` 中的跨阶段图像通过 `BlackboardSlot` 审计写权限，再由 RDG 记录具体资源、范围和队列。禁用阶段时验证替代生产者或空值消费路径。
 4. 设备共享的管线放在 `shared.features`，曝光等历史归视口。持久状态替换和提交槽重用都受完成时间线约束，禁止把上一帧黑板句柄当作本帧历史。

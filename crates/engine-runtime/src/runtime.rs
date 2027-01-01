@@ -287,23 +287,26 @@ impl EngineRuntime {
         let wind_strength = camera.wind_strength;
         let recycled_buffers = self.render_thread.take_buffers();
         let reconstruction = &self.reconstruction;
-        let mut sim_out = self.sim.step_frame(
+        let studio = &mut self.studio;
+        let sim_out = self.sim.step_frame_composed(
             camera,
             input,
             SimStepOptions {
-                selected_entity: self.studio.selected_entity,
-                use_scene_camera: self.studio.use_scene_camera,
+                selected_entity: studio.selected_entity,
+                use_scene_camera: studio.use_scene_camera,
                 recycled_buffers,
             },
             |cam, frame_id| reconstruction.prepare_camera(cam, frame_id),
+            |sim, stream, packets| {
+                if bridge.is_some() || studio.hud.visible {
+                    studio.sample_wall_time();
+                }
+                if studio.hud.visible {
+                    Self::compose_hud(sim, studio, reconstruction.output, stream, packets);
+                }
+                Ok(())
+            },
         )?;
-
-        if bridge.is_some() || self.studio.hud.visible {
-            self.studio.sample_wall_time();
-        }
-        if self.studio.hud.visible {
-            self.compose_hud(&mut sim_out);
-        }
 
         let rendered_view = (
             sim_out.snapshot.camera.world_pos,
@@ -363,15 +366,20 @@ impl EngineRuntime {
 
     /// Preserve custom artwork from WorldExtractor producers. Cloning happens only
     /// when a producer still shares the frame, never for diagnostics alone.
-    fn compose_hud(&self, frame: &mut SimFrameOutcome) {
-        let stream = &frame.stream;
-        let frame_ms = self.studio.smoothed_wall_ms;
+    fn compose_hud(
+        sim: &SimRuntime,
+        studio: &StudioState,
+        output: [u32; 2],
+        stream: &engine_world::StreamingStats,
+        packets: &mut engine_render_core::SnapshotExtensions,
+    ) {
+        let frame_ms = studio.smoothed_wall_ms;
         let data = crate::HudReadout {
             fps: 1000. / frame_ms,
             frame_ms,
             entities: stream.total_entities,
-            total_agents: self.sim.agent_ids().len() as u32,
-            active_agents: self.sim.agent_counts().active as u32,
+            total_agents: sim.agent_ids().len() as u32,
+            active_agents: sim.agent_counts().active as u32,
             activated: stream.activated_chunks,
             loaded: stream.loaded_chunks,
             unloaded: stream.unloaded_blueprints,
@@ -380,11 +388,10 @@ impl EngineRuntime {
             ready_bytes: stream.ready_bytes,
             deferred: stream.deferred_transitions,
         };
-        let packets = &mut frame.snapshot.extensions;
-        let mut hud = packets.remove::<crate::HudFrame>().unwrap_or_default();
-        Arc::make_mut(&mut hud).draw_diagnostics(self.reconstruction.output, self.studio.hud, data);
-        if !hud.is_empty() {
-            packets.insert_arc(hud);
+        let hud = packets.merge::<crate::HudFrame>();
+        hud.draw_diagnostics(output, studio.hud, data);
+        if hud.is_empty() {
+            packets.remove::<crate::HudFrame>();
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Runtime handles, data channel events, emitter state, and ribbon/lightning structs.
 
 use crate::asset::{EmitterSpawn, LoopBehavior, VfxSystemAsset, VfxSystemId};
+use crate::gpu_types::VfxDynamicLight;
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
 use std::collections::VecDeque;
@@ -202,7 +203,38 @@ pub(super) struct EmitterTickContext {
     pub(super) norm_age: f32,
     pub(super) alive: bool,
     pub(super) in_range: bool,
-    pub(super) camera_world_pos: DVec3,
+}
+
+/// Keep the authored data alive even when the instance retires on its last burst.
+pub(super) struct SpriteEmission {
+    pub asset: Arc<VfxSystemAsset>,
+    pub emitter_index: usize,
+    pub slot: u16,
+    pub origin: DVec3,
+    pub ctx: EmitterTickContext,
+    pub count: u32,
+    pub seed: u32,
+}
+
+/// One set of admission, budget and RNG decisions for every projection of a step.
+#[derive(Default)]
+pub(super) struct FrameEmissions {
+    pub dt: f32,
+    pub reset_pool: bool,
+    pub sprites: Vec<SpriteEmission>,
+    pub lights: Vec<VfxDynamicLight>,
+    pub requested_particles: u64,
+    pub spawn_batches: usize,
+}
+
+impl FrameEmissions {
+    pub(super) fn begin(&mut self, dt: f32) {
+        self.dt = dt;
+        self.sprites.clear();
+        self.lights.clear();
+        self.requested_particles = 0;
+        self.spawn_batches = 0;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

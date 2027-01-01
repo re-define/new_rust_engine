@@ -8,22 +8,22 @@ mod tests;
 mod types;
 
 use crate::asset::{
-    RibbonBlend, RibbonRendererSpec, ShapeLocation, SpriteRendererSpec, VfxEmitterAsset,
-    VfxRenderer, VfxSystemAsset, VfxSystemId,
+    RibbonBlend, RibbonRendererSpec, ShapeLocation, VfxEmitterAsset, VfxRenderer, VfxSystemAsset,
+    VfxSystemId,
 };
 use crate::gpu_types::{
     GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_PARTICLES, GPU_VFX_MAX_SPAWN_BATCHES,
     GPU_VFX_PERSISTENT_EMITTERS, VfxFramePacket,
 };
-use compile::{encode_dynamic_light, encode_emitter, encode_spawn_batch, world_offset};
+use compile::{encode_dynamic_light, world_offset};
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
 use ribbons::push_ribbon_sample_into;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use types::{
-    EmitterTickContext, InstanceSlot, LiveLightningArc, RibbonSample, RibbonTrail,
-    RibbonTrailParams, SpriteEmitterState, VfxEmitterState, VfxSystemInstance,
+    EmitterTickContext, FrameEmissions, InstanceSlot, LiveLightningArc, RibbonSample, RibbonTrail,
+    RibbonTrailParams, SpriteEmission, SpriteEmitterState, VfxEmitterState, VfxSystemInstance,
 };
 
 pub use ribbons::VfxRibbonSample;
@@ -55,6 +55,7 @@ pub struct VfxWorld {
     rng_counter: u32,
     clock_s: f64,
     needs_pool_reset: bool,
+    frame: FrameEmissions,
 }
 
 impl Default for VfxWorld {
@@ -82,6 +83,7 @@ impl VfxWorld {
             rng_counter: 0x9E37_79B9,
             clock_s: 0.0,
             needs_pool_reset: true,
+            frame: FrameEmissions::default(),
         }
     }
 
@@ -270,13 +272,20 @@ impl VfxWorld {
         }
     }
 
-    /// Advance all active Niagara systems, drain `VfxDataChannel` bursts/lightning, age ribbons,
-    /// and compile a compact camera-relative `VfxFramePacket` for the GPU.
+    /// Convenience entry point for single-view consumers.
     pub fn tick_and_compile(&mut self, dt: f32, camera_world_pos: DVec3) -> VfxFramePacket {
+        self.advance_frame(dt, camera_world_pos, &[]);
+        self.compile_frame(camera_world_pos)
+    }
+
+    /// Advance once over the union of the requested simulation ranges. Project all
+    /// cameras with `compile_frame` before mutating the world again.
+    pub fn advance_frame(&mut self, dt: f32, primary: DVec3, additional_origins: &[DVec3]) {
         let dt = dt.clamp(0.0, 0.05);
         self.clock_s += f64::from(dt);
+        self.frame.begin(dt);
 
-        // 1. Drain DataChannel bursts & lightning arcs published by Gameplay / UAF Notifies.
+        // Gameplay and animation publish events once per simulation step.
         let mut events = std::mem::take(&mut self.channel);
         for b in events.bursts.drain(..) {
             self.spawn_system(b.system, b.position, b.rotation, b.scale, b.color_tint);
@@ -288,27 +297,18 @@ impl VfxWorld {
 
         self.max_particle_life_remaining_s = (self.max_particle_life_remaining_s - dt).max(0.0);
 
-        let mut packet = VfxFramePacket {
-            dt,
-            time_s: self.clock_s as f32,
-            ..Default::default()
-        };
-
-        // 2. Tick system instances, emit GPU emitter descriptors, spawn batches, and dynamic lights.
-        self.tick_instances(camera_world_pos, &mut packet);
-        packet.max_particle_life_remaining_s = self.max_particle_life_remaining_s;
-
-        // 3. Age & tessellate ribbons and lightning arcs into camera-relative GPU quads.
-        self.emit_ribbons_and_lightning(dt, camera_world_pos, &mut packet);
+        self.tick_instances(primary, additional_origins);
+        let has_ribbons = self.age_ribbons_and_lightning(dt);
 
         // Idle packets bypass the GPU pass, so reset on the next packet actually submitted.
-        let has_work = packet.has_gpu_work();
-        packet.reset_pool = has_work && self.needs_pool_reset;
+        let has_work = has_ribbons
+            || !self.frame.sprites.is_empty()
+            || self.max_particle_life_remaining_s > 0.0;
+        self.frame.reset_pool = has_work && self.needs_pool_reset;
         self.needs_pool_reset = !has_work;
-        packet
     }
 
-    fn tick_instances(&mut self, camera_world_pos: DVec3, packet: &mut VfxFramePacket) {
+    fn tick_instances(&mut self, primary: DVec3, additional_origins: &[DVec3]) {
         let mut active_i = 0;
         while active_i < self.active_slots.len() {
             let slot_idx = self.active_slots[active_i];
@@ -317,7 +317,9 @@ impl VfxWorld {
                 .take()
                 .expect("active VFX instance");
             if inst.alive {
-                let norm_age = inst.advance_clock(packet.dt);
+                let norm_age = inst.advance_clock(self.frame.dt);
+                let range_sq = f64::from(inst.asset.max_distance_m).powi(2);
+                let in_range = |origin| inst.position.distance_squared(origin) <= range_sq;
                 let ctx = EmitterTickContext {
                     position: inst.position,
                     rotation: inst.rotation,
@@ -326,12 +328,10 @@ impl VfxWorld {
                     age_s: inst.age_s,
                     norm_age,
                     alive: inst.alive,
-                    in_range: inst.position.distance_squared(camera_world_pos)
-                        <= f64::from(inst.asset.max_distance_m).powi(2),
-                    camera_world_pos,
+                    in_range: in_range(primary) || additional_origins.iter().copied().any(in_range),
                 };
-                for (em, es) in inst.asset.emitters.iter().zip(&mut inst.emitter_states) {
-                    self.tick_emitter(em, es, &ctx, packet);
+                for (index, es) in inst.emitter_states.iter_mut().enumerate() {
+                    self.tick_emitter(&inst.asset, index, es, &ctx);
                 }
             }
 
@@ -364,11 +364,12 @@ impl VfxWorld {
 
     fn tick_emitter(
         &mut self,
-        em: &VfxEmitterAsset,
+        asset: &Arc<VfxSystemAsset>,
+        index: usize,
         es: &mut VfxEmitterState,
         ctx: &EmitterTickContext,
-        packet: &mut VfxFramePacket,
     ) {
+        let em = &asset.emitters[index];
         let world_origin = world_offset(ctx.position, ctx.rotation, em.local_offset, ctx.scale);
         // Out-of-range culling must consume expired bursts and motion history.
         if !ctx.in_range {
@@ -381,11 +382,11 @@ impl VfxWorld {
         match (em.renderer, es) {
             (VfxRenderer::Light(light_spec), VfxEmitterState::Light) => {
                 if let Some(light) = encode_dynamic_light(light_spec, world_origin, ctx) {
-                    packet.dynamic_lights.push(light);
+                    self.frame.lights.push(light);
                 }
             }
-            (VfxRenderer::Sprite(sprite_spec), VfxEmitterState::Sprite(s)) => {
-                self.emit_sprite_emitter(em, sprite_spec, s, world_origin, ctx, packet);
+            (VfxRenderer::Sprite(_), VfxEmitterState::Sprite(s)) => {
+                self.prepare_sprite(asset, index, s, world_origin, ctx);
             }
             (VfxRenderer::Ribbon(ribbon_spec), VfxEmitterState::Ribbon { trail_id }) => {
                 self.emit_ribbon_emitter(em, ribbon_spec, *trail_id, world_origin, ctx);
@@ -394,45 +395,49 @@ impl VfxWorld {
         }
     }
 
-    fn emit_sprite_emitter(
+    fn prepare_sprite(
         &mut self,
-        em: &VfxEmitterAsset,
-        sprite_spec: SpriteRendererSpec,
+        asset: &Arc<VfxSystemAsset>,
+        emitter_index: usize,
         es: &mut SpriteEmitterState,
         world_origin: DVec3,
         ctx: &EmitterTickContext,
-        packet: &mut VfxFramePacket,
     ) {
-        if packet.emitters.len() >= GPU_VFX_MAX_EMITTERS as usize {
+        let em = &asset.emitters[emitter_index];
+        if self.frame.sprites.len() >= GPU_VFX_MAX_EMITTERS as usize {
             es.advance_culled(&em.spawn, ctx.age_s, world_origin);
             return;
         }
-        packet.emitters.push(encode_emitter(
-            em,
-            sprite_spec,
-            es.emitter_slot,
-            world_origin,
-            ctx,
-        ));
         // cs_spawn writes the shared particle ring in parallel. Advance every emitter
         // even after exhaustion, but never visit a slot twice in one dispatch.
-        let requested = es.spawn_count(&em.spawn, ctx.age_s, ctx.alive, world_origin, packet.dt);
-        let remaining = u64::from(GPU_VFX_MAX_PARTICLES).saturating_sub(packet.requested_particles);
-        packet.requested_particles += u64::from(requested);
-        let spawn_count = requested.min(remaining as u32);
-        if spawn_count > 0 && packet.spawns.len() < GPU_VFX_MAX_SPAWN_BATCHES as usize {
-            let seed = self.next_seed();
+        let requested =
+            es.spawn_count(&em.spawn, ctx.age_s, ctx.alive, world_origin, self.frame.dt);
+        let remaining =
+            u64::from(GPU_VFX_MAX_PARTICLES).saturating_sub(self.frame.requested_particles);
+        self.frame.requested_particles += u64::from(requested);
+        let count = if self.frame.spawn_batches < GPU_VFX_MAX_SPAWN_BATCHES as usize {
+            requested.min(remaining as u32)
+        } else {
+            0
+        };
+        let seed = if count > 0 {
+            self.frame.spawn_batches += 1;
             let max_life = em.max_lifetime_s();
             es.particles_until_s = es.particles_until_s.max(self.clock_s + f64::from(max_life));
             self.max_particle_life_remaining_s = self.max_particle_life_remaining_s.max(max_life);
-            packet.spawns.push(encode_spawn_batch(
-                es.emitter_slot,
-                spawn_count,
-                em,
-                seed,
-                ctx,
-            ));
-        }
+            self.next_seed()
+        } else {
+            0
+        };
+        self.frame.sprites.push(SpriteEmission {
+            asset: Arc::clone(asset),
+            emitter_index,
+            slot: es.emitter_slot,
+            origin: world_origin,
+            ctx: *ctx,
+            count,
+            seed,
+        });
     }
 
     fn emit_ribbon_emitter(

@@ -76,6 +76,18 @@ impl Report {
         let elapsed = &frame.timings;
         let rt = &frame.metrics;
         let flow = engine.world.resource::<GameFlow>().unwrap();
+        let stream_report = json!({
+            "activated":stream.activated_chunks, "loaded":stream.loaded_chunks, "unloaded":stream.unloaded_blueprints,
+            "in":stream.chunks_loaded_this_frame, "out":stream.chunks_unloaded_this_frame,
+            "migrations":stream.migrations_this_frame, "commits":stream.committed_entities,
+            "pending":stream.pending_reads,"pending_bytes":stream.pending_read_bytes, "ready_bytes":stream.ready_bytes,
+            "deferred":stream.deferred_transitions, "entities":stream.total_entities,
+            "hlod":stream.hlod_visible_pages,"warm":stream.hlod_prewarm_pages, "held":stream.hlod_warmup_held,
+            "staged":stream.staged_entities, "published":stream.published_entities,
+            "toggled":stream.toggled_entities,"retired":stream.retired_entities,
+            "stage_ms":stream.stage_ms,"publish_ms":stream.publish_ms,"toggle_ms":stream.toggle_ms,"retire_ms":stream.retire_ms,
+            "blocking":stream.blocking_flushes
+        });
         let value = json!({
             "exit":flow.exit,"paused":flow.paused,"epoch":frame.time.history_epoch, "step":frame.time.steps.last_step,
             "input_active":sample.input_enabled, "controller":sample.controller,
@@ -84,15 +96,7 @@ impl Report {
             "eye":eye, "target":target, "game":P::inspect(&engine.world),
             "gt_ms":frame.gt_ms, "stream_ms":elapsed.streaming, "move_ms":elapsed.movement,
             "anim_ms":elapsed.animation, "migration_ms":elapsed.migration, "extract_ms":elapsed.extraction,
-            "stream":{
-                "activated":stream.activated_chunks, "loaded":stream.loaded_chunks, "unloaded":stream.unloaded_blueprints,
-                "in":stream.chunks_loaded_this_frame, "out":stream.chunks_unloaded_this_frame,
-                "migrations":stream.migrations_this_frame, "commits":stream.committed_entities,
-                "pending":stream.pending_reads,"pending_bytes":stream.pending_read_bytes, "ready_bytes":stream.ready_bytes,
-                "deferred":stream.deferred_transitions, "entities":stream.total_entities,
-                "hlod":stream.hlod_visible_pages,"warm":stream.hlod_prewarm_pages, "held":stream.hlod_warmup_held,
-                "blocking":stream.blocking_flushes
-            },
+            "stream":stream_report,
             "render":rt.fresh_delivery.then(||rendered(rt))
         });
         // A complete line is also a synchronization point for external input tests.
@@ -147,6 +151,7 @@ fn rendered(rt: &RenderThreadMetrics) -> Value {
     json!({
         "id":rt.frame_id,"feedback":g.feedback_frame_id,"rt_ms":rt.rt_ms,"wait_ms":rt.gpu_wait_ms,
         "rhi":rt.rhi.frame_index, "submit_ms":rt.rhi.last_submit_ms, "present":rt.rhi.present_source,
+        "snapshot_buffer_bytes":rt.snapshot_buffer_bytes,
         "instances":g.gpu_scene_instances,"memory_peak":memory.allocations.peak_device_local_bytes,
         "local_bytes":memory.allocations.live.device_local_bytes,"budget":memory.local_budget_bytes,"staging":memory.staging_used_bytes,
         "overflow":g.traversal.overflow,"shadow_retry":g.shadow_retried, "shadow_drops":g.shadow_jobs_dropped,

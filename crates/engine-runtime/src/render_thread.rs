@@ -34,6 +34,8 @@ pub struct RenderThreadMetrics {
     /// driving the UE 5.10 5-frame bidirectional HLOD warmup gate without cloning full page lists.
     pub resident_static_entered: Vec<u32>,
     pub static_directory: engine_assets::StaticDirectoryStamp,
+    /// Recyclable CPU storage for this reply, independent of GPU progress.
+    pub snapshot_buffer_bytes: usize,
     pub resident_static_exited: Vec<u32>,
 }
 
@@ -221,6 +223,7 @@ impl RenderThread {
             retired.skin_frame
         );
         metrics.fresh_delivery = true;
+        metrics.snapshot_buffer_bytes = retired.capacity_bytes();
         self.retired = retired;
         self.last_metrics = metrics;
         Ok(Some(pixels))

@@ -156,15 +156,14 @@ fn fast_geo_zero_entity_extraction_reuses_shared_batch_and_unmounts_cleanly() ->
     assert_eq!(world.arena().used_blocks_count(), 0);
 
     let mut cache = ExtractionCache::default();
-    let s1 = cache.extract(&world, &assets, test_input(1));
+    let s1 = cache.extract(&world, &assets, test_input(1)).finish()?;
     assert_eq!(s1.scene.instance_count(), 32);
-    let ptr1 = s1
-        .scene
-        .instance_batches()
-        .next()
-        .unwrap()
-        .geometry
-        .as_ptr();
+    let batch = s1.scene.instance_batches().next().unwrap();
+    assert!(
+        batch.history.is_none(),
+        "shared pages must have no motion rows"
+    );
+    let ptr1 = batch.geometry.as_ptr();
 
     // Steady frame 2 reuses the exact same Arc<RenderColumns> batch in O(1)!
     let s2 = cache.extract(&world, &assets, test_input(2));
@@ -335,7 +334,7 @@ fn fragmented_fast_geo_columns_reuse_holes_without_rewriting_a_submitted_frame()
     for x in 0..32 {
         mount(&mut world, x, 32);
     }
-    let old = cache.extract(&world, &assets, test_input(1));
+    let old = cache.extract(&world, &assets, test_input(1)).finish()?;
     let ids = |snapshot: &engine_render_api::RenderSnapshot| {
         snapshot
             .scene
@@ -348,11 +347,11 @@ fn fragmented_fast_geo_columns_reuse_holes_without_rewriting_a_submitted_frame()
     for x in (0..32).step_by(2) {
         world.unmount_fast_geo_page(IVec3::X * x, 0);
     }
-    let retained = ids(&cache.extract(&world, &assets, test_input(2)));
+    let retained = ids(&cache.extract(&world, &assets, test_input(2)).finish()?);
     let holes = cache.fast_geo_slot_stats();
     assert_eq!((holes.free, holes.largest_hole, holes.end), (512, 32, 1024));
     mount(&mut world, 40, 64);
-    let remounted = cache.extract(&world, &assets, test_input(3));
+    let remounted = cache.extract(&world, &assets, test_input(3)).finish()?;
     let live = ids(&remounted);
     let packed = cache.fast_geo_slot_stats();
     assert_eq!((packed.live, packed.free, packed.peak), (576, 448, 1024));

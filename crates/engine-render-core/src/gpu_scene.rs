@@ -248,7 +248,7 @@ pub struct GpuWorldScene {
     assembly_edits: u64,
     /// O(1) dense per-mesh-slot LRU touch stamp synced in `refresh_geometry_pool`.
     mesh_slot_touched: Vec<u64>,
-    /// Pre-resolved static `RenderBatch::Shared(Arc<RenderColumns>)` cache keyed by `Arc::as_ptr`
+    /// Pre-resolved `SharedRenderPage` cache keyed by its column allocation's `Arc::as_ptr`
     /// and validated via `Weak::strong_count() > 0` + `(mesh_edits, surface_edits, assembly_edits, scene_origin)`.
     shared_page_cache: HashMap<usize, sync::CachedSharedPage>,
     /// Reusable per-frame entity/row/motion scratch vectors avoiding RT heap churn in `sync_instances`.
