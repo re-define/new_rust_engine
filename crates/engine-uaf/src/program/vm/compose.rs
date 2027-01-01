@@ -149,7 +149,8 @@ pub(super) fn combine(
     b: &mut CompactPose,
     spec: BlendSpec<'_>,
 ) {
-    *ctx.blended += ctx.demand.count(b.rotations.len());
+    let count = ctx.demand.count(b.rotations.len());
+    *ctx.blended += count;
     let (hip, weights) = spec.mask.weights(ctx.graph, ctx.bank);
     let alpha = |bone: Option<usize>| {
         let factor = match spec.map {
@@ -170,6 +171,16 @@ pub(super) fn combine(
     };
     // Value channels, including bone-bound curves, and hip translation are
     // always evaluated. Demand restricts only the bank rotation channels.
+    if count >= 4
+        && let WeightMap::Uniform(weight) = spec.map
+        && weight > 0.
+        && weights.is_none()
+        && !spec.additive
+        && spec.rotation_space == crate::BlendRotationSpace::Local
+    {
+        crate::rotations::blend(&a.rotations, &mut b.rotations, weight, ctx.demand);
+        return;
+    }
     let blend = |i: usize, from: Quat, to: Quat| {
         let alpha = alpha(Some(i));
         if alpha <= 0. {

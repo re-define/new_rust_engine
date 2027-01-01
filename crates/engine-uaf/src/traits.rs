@@ -16,10 +16,10 @@ use engine_core::motion::{RootMotionDelta, TrajectoryPrediction};
 use glam::{DVec3, Mat4, Quat, Vec3};
 
 pub use inertialization::InertializationTrait;
+pub(crate) use matching::sample_pose;
 pub use matching::{
     ContinuingPoseBiasCurve, MotionDecision, MotionMatchingTrait, SearchOutcome, SelectionReason,
 };
-pub(crate) use matching::{sample_pose, sample_rotations};
 pub use modifiers::FootIkTrait;
 pub(crate) use modifiers::UpperBodyOverlayTrait;
 use presentation::PoseCadence;

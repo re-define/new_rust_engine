@@ -29,6 +29,7 @@ pub use module::{
 mod demand;
 pub(crate) use demand::BoneDemand;
 pub mod program;
+mod rotations;
 pub use program::{
     ActiveState, AnimOp, AnimationNotify, AnimationTrait, BlendCurve, BlendMethod, Channel,
     ChannelType, ChooserSelectionMode, EvaluationFrequency, EvaluationGraph, EvaluationStats,

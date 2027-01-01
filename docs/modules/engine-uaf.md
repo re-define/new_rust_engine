@@ -167,7 +167,7 @@
 
 #### 骨骼 LOD 与按需执行
 
-[片段与动作库采样](../../crates/engine-uaf/src/traits/matching/rotations.rs)共用插值内核。SSE2 下按需求每四关节并行计算最短弧球面插值，含镜像来源和稀疏下标。尾部与其他后端走单关节 `glam::Quat::slerp`。升级 glam 时复核后端公式和逐位对照，不变更资产或姿态布局。
+[片段、动作库采样与统一权重的局部空间全身混合](../../crates/engine-uaf/src/rotations.rs)共用插值内核。SSE2 下按需求每四关节并行计算最短弧球面插值，含镜像来源和稀疏下标。尾部与其他后端走单关节 `glam::Quat::slerp`。升级 glam 时复核后端公式和逐位对照，不变更资产或姿态布局。
 
 1. [绑定](../../crates/engine-uaf/src/motion_bank/lod.rs)分别对网格骨架和动作库补齐父链。动作库按原下标保留求值通道，含姿态搜索的关节、位置参考链和镜像来源。[宿主](engine-sim.md)按姿态来源实体收集权重，`required_joint_mask` 给出补齐依赖后的集合。同一需求沿用原计划，同一绑定可用 `reuse_distant_lod` 共享等价远景计划。用 `set_required_joints(skeleton, 0..count)` 恢复完整网格需求并重建远景计划。
 2. [展示任务](../../crates/engine-uaf/src/traits/presentation/demand.rs)在 VM 前确定计划。固定步、完整历史和显式全骨请求保留完整旋转。时钟、根运动和通知在 Update 推进，裁掉采样不会撤销它们。

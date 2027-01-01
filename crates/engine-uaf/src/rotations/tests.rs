@@ -1,7 +1,7 @@
 use super::*;
 use glam::Vec3;
 
-// Compare the actual destination buffers to independent per-bone glam calls,
+// Compare sampling and in-place blending to independent per-bone glam calls,
 // including signed zero and rotations that straddle the nlerp threshold.
 #[test]
 fn batched_sampling_matches_single_bone_slerp_for_every_requested_lane() {
@@ -43,7 +43,20 @@ fn batched_sampling_matches_single_bone_slerp_for_every_requested_lane() {
             for t in [0., 0.001, 0.317, 0.5, 0.999, 1., 1.2] {
                 let mut dst = vec![sentinel; a.len()];
                 let demand = channels.map_or_else(BoneDemand::default, BoneDemand::sparse);
-                sample_rotations(&a, &b, t, mirror, &mut dst, demand);
+                sample(&a, &b, t, mirror, &mut dst, demand);
+                if mirror.is_none() {
+                    let mut right = b.clone();
+                    blend(&a, &mut right, t, demand);
+                    for (i, q) in right.iter().enumerate() {
+                        let active = channels.is_none_or(|c| c.binary_search(&i).is_ok());
+                        let expected = if active { dst[i] } else { b[i] };
+                        assert_eq!(
+                            q.to_array().map(f32::to_bits),
+                            expected.to_array().map(f32::to_bits),
+                            "in-place bone {i}, phase {t}"
+                        );
+                    }
+                }
                 for (i, q) in dst.into_iter().enumerate() {
                     let expected = if channels.is_none_or(|c| c.binary_search(&i).is_ok()) {
                         let j = if mirror.is_some() { a.len() - i - 1 } else { i };
@@ -73,7 +86,7 @@ fn invalid_mirror_source_does_not_discard_valid_neighbors_or_truncated_tails() {
         paired_bone: vec![0, 2, 1, 3, 4, usize::MAX, 7, 6, 8, 9, 10, 11],
     };
     let mut out = [sentinel; 10];
-    sample_rotations(
+    sample(
         &a,
         &b,
         0.25,

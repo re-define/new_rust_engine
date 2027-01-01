@@ -98,7 +98,7 @@ impl Clip {
         let b = &self.frames[(i + 1).min(self.frames.len() - 1)];
         let w = f.fract();
         pose.hip = a.hip.lerp(b.hip, w);
-        crate::traits::sample_rotations(
+        crate::rotations::sample(
             &a.rotations,
             &b.rotations,
             w,

@@ -1,5 +1,5 @@
-//! Four rotation samples share a phase. Each vector lane represents one
-//! requested bone. All transposes are local to this call, so public poses,
+//! Sample a clip or blend two poses. Each vector lane represents one
+//! requested bone. All transposes are local to this module, so public poses,
 //! graph channels and animation assets keep their existing layout.
 
 use crate::{BoneDemand, MirrorBoneTable};
@@ -12,7 +12,7 @@ mod tests;
 // four-byte alignment and a different dot reduction and trigonometric path.
 const PACKETS: bool = cfg!(target_feature = "sse2") && align_of::<Quat>() == 16;
 
-pub(crate) fn sample_rotations(
+pub(crate) fn sample(
     a: &[Quat],
     b: &[Quat],
     t: f32,
@@ -20,16 +20,37 @@ pub(crate) fn sample_rotations(
     out: &mut [Quat],
     demand: BoneDemand<'_>,
 ) {
+    write(a, Some(b), t, mirror, out, demand);
+}
+
+/// For a uniform local blend the right-hand input doubles as destination.
+pub(crate) fn blend(a: &[Quat], b: &mut [Quat], t: f32, demand: BoneDemand<'_>) {
+    write(a, None, t, None, b, demand);
+}
+
+#[inline]
+fn write(
+    a: &[Quat],
+    b: Option<&[Quat]>,
+    t: f32,
+    mirror: Option<&MirrorBoneTable>,
+    out: &mut [Quat],
+    demand: BoneDemand<'_>,
+) {
     let channels = demand.channels();
+    let available = a.len().min(b.map_or(out.len(), <[Quat]>::len));
     let count = channels.map_or(out.len(), <[usize]>::len);
     let mut first = 0;
     if PACKETS && count >= 4 && (0.0..=1.0).contains(&t) {
         if channels.is_none() && mirror.is_none() {
-            let n = a.len().min(b.len()).min(out.len()) / 4;
+            let n = available.min(out.len()) / 4;
             let dst = &mut out.as_chunks_mut::<4>().0[..n];
-            let src = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
-            for (dst, (&a, &b)) in dst.iter_mut().zip(src) {
-                *dst = interpolate(a, b, t, false);
+            let src = a.as_chunks::<4>().0;
+            let rhs = b.map(|r| r.as_chunks::<4>().0);
+            for (i, slot) in dst.iter_mut().enumerate() {
+                let from = src[i];
+                let to = rhs.map_or(*slot, |r| r[i]);
+                *slot = interpolate(from, to, t, false);
             }
             first = n * 4;
         } else {
@@ -39,10 +60,12 @@ pub(crate) fn sample_rotations(
                     break;
                 }
                 let src = mirror.map_or(indices, |m| indices.map(|i| m.source_bone(i, true)));
-                if src.iter().any(|&i| i >= a.len().min(b.len())) {
+                if src.iter().any(|&i| i >= available) {
                     break;
                 }
-                let packet = interpolate(src.map(|i| a[i]), src.map(|i| b[i]), t, mirror.is_some());
+                let rhs = b.unwrap_or(out);
+                let packet =
+                    interpolate(src.map(|i| a[i]), src.map(|i| rhs[i]), t, mirror.is_some());
                 for (i, q) in indices.into_iter().zip(packet) {
                     out[i] = q;
                 }
@@ -58,8 +81,9 @@ pub(crate) fn sample_rotations(
             break;
         };
         let src = mirror.map_or(i, |m| m.source_bone(i, true));
-        if let (Some(a), Some(b)) = (a.get(src), b.get(src)) {
-            *target = MirrorBoneTable::mirror_rotation(a.slerp(*b, t), mirror.is_some());
+        if src < available {
+            let to = b.map_or(*target, |r| r[src]);
+            *target = MirrorBoneTable::mirror_rotation(a[src].slerp(to, t), mirror.is_some());
         }
     }
 }
