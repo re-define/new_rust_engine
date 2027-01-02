@@ -7,7 +7,7 @@ mod stats;
 use crate::{gpu_report, memory_report, stream_report};
 use anyhow::{Context, Result, ensure};
 use engine_render_api::{CameraSnapshot, GeometryTuning};
-use engine_runtime::camera::{jitter, make_camera, prime_view, scene_view};
+use engine_runtime::camera::{make_camera, prime_view, scene_view};
 use engine_runtime::{
     EngineRuntime, FrameInput, GpuProfileMode, Trace,
     scene::{SceneClock, ScenePackage},
@@ -70,7 +70,6 @@ pub fn run_benchmark(
         stream_report_path,
     } = run;
     ensure!(frames > 0, "benchmark requires at least one measured frame");
-    let [width, height] = size;
     engine.render_config.page_budgets.shadow_job_limit = options.shadow_limit;
     engine.render_config.gpu_memory_budget_bytes = options.gpu_budget_bytes;
     let geometry = options.geometry;
@@ -109,23 +108,8 @@ pub fn run_benchmark(
     let t0 = Instant::now();
     for f in 0..frames {
         let progress = f as f32 / frames as f32;
-        let cel = clock.publish_daylight(
-            &mut engine.sim.world,
-            engine.studio.hour_override,
-            engine.studio.day_cycle_enabled,
-            input,
-        );
-        let (eye, target) = scene_view(scene, engine, progress);
-        let offset = jitter(f, width, height);
-        let cam = make_camera(
-            scene.camera(),
-            (eye, target),
-            [width, height],
-            [width, height],
-            &cel,
-            offset,
-        );
-
+        let (cel, cam) = crate::tour_frame(engine, clock, scene, input, size, f, progress);
+        let offset = cam.jitter_ndc;
         let lens = reporters.streaming.as_ref().map(|_| cam.clone());
         let out = engine.step_frame(cam, input, false, None, cel.phase)?;
         if options.check_queues.is_some() && f == frames - 1 {

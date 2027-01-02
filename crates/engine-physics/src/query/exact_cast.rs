@@ -175,6 +175,28 @@ fn box_exit_normal(c: DVec3, exp_he: DVec3, v: DVec3) -> (DVec3, DVec3) {
     (unit_axis(best_axis, sign), q)
 }
 
+/// First approaching root of a*t² + 2*b*t + c. Use the conjugate
+/// expression to avoid cancellation for contacts close to the ray origin.
+#[inline]
+fn entry_time(a: f64, b: f64, c: f64, limit: f64) -> Option<f64> {
+    if b >= 0.0 {
+        return None;
+    }
+    let disc = b * b - a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let denom = -b + disc.sqrt();
+    if denom <= 1e-20 {
+        return None;
+    }
+    let t = c / denom;
+    if t < -1e-12 || t > limit {
+        return None;
+    }
+    Some(t.max(0.0))
+}
+
 /// Exact `f64` raycast against a rounded axis-aligned box `B(exp_he) ⊕ Ball(r)`.
 /// Returns `(toi, normal1, closest_point_on_exp_box, penetrating_or_within_target)`.
 fn raycast_rounded_aabb(
@@ -272,23 +294,10 @@ fn raycast_rounded_aabb(
                 let eb = sb * exp_he[b];
                 let ocb = c[b] - eb;
                 let qb = oca * v[a] + ocb * v[b];
-                if qb >= 0.0 {
-                    continue;
-                }
                 let qc = oca * oca + ocb * ocb - r2;
-                let disc = qb * qb - qa * qc;
-                if disc < 0.0 {
+                let Some(t) = entry_time(qa, qb, qc, best_t) else {
                     continue;
-                }
-                let q_denom = -qb + disc.sqrt();
-                if q_denom <= 1e-20 {
-                    continue;
-                }
-                let t = qc / q_denom;
-                if t < -1e-12 || t > best_t {
-                    continue;
-                }
-                let t = t.max(0.0);
+                };
                 let hk = c[k] + v[k] * t;
                 if hk.abs() <= exp_he[k] + 1e-12 {
                     let h = c + v * t;
@@ -314,23 +323,10 @@ fn raycast_rounded_aabb(
                 let corner = DVec3::new(sx * exp_he.x, sy * exp_he.y, sz * exp_he.z);
                 let oc = c - corner;
                 let qb = oc.dot(v);
-                if qb >= 0.0 {
-                    continue;
-                }
                 let qc = oc.length_squared() - r2;
-                let disc = qb * qb - qa * qc;
-                if disc < 0.0 {
+                let Some(t) = entry_time(qa, qb, qc, best_t) else {
                     continue;
-                }
-                let q_denom = -qb + disc.sqrt();
-                if q_denom <= 1e-20 {
-                    continue;
-                }
-                let t = qc / q_denom;
-                if t < -1e-12 || t > best_t {
-                    continue;
-                }
-                let t = t.max(0.0);
+                };
                 let h = c + v * t;
                 let n = (h - corner).normalize_or_zero();
                 if n.length_squared() > 0.5 {

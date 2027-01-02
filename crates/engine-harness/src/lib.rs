@@ -10,7 +10,36 @@ pub mod memory_report;
 pub mod stream_report;
 pub mod video;
 
+use engine_render_api::CameraSnapshot;
+use engine_runtime::{
+    EngineRuntime, FrameInput,
+    camera::{jitter, make_camera, scene_view},
+    scene::{CelestialFrame, SceneClock, ScenePackage},
+};
 use std::path::Path;
+
+/// Video includes the last tour sample. Benchmarks stop before the loop
+/// wraps. Each runner supplies its progress and shares the camera setup.
+fn tour_frame(
+    engine: &mut EngineRuntime,
+    clock: &mut SceneClock,
+    scene: &ScenePackage<SceneClock>,
+    input: FrameInput,
+    size: [u32; 2],
+    frame: u32,
+    progress: f32,
+) -> (CelestialFrame, CameraSnapshot) {
+    let cel = clock.publish_daylight(
+        &mut engine.sim.world,
+        engine.studio.hour_override,
+        engine.studio.day_cycle_enabled,
+        input,
+    );
+    let view = scene_view(scene, engine, progress);
+    let offset = jitter(frame, size[0], size[1]);
+    let camera = make_camera(scene.camera(), view, size, size, &cel, offset);
+    (cel, camera)
+}
 
 /// Create all missing parent directories of `path`.
 pub fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {

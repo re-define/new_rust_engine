@@ -13,6 +13,8 @@
 
 ## 数据流与生命周期
 
+[反向关系](../../crates/engine-sim/src/simulation.rs)将挂件、骨骼碰撞体和关节分别记入 `AgentParts`、`BoneColliders`、`JointChildren`。三类列表都按实体去重，移除时用末项补位，调用方不能把下标当成稳定标识。
+
 [项目接口](../../crates/engine-sim/src/game.rs)在 CPU 侧定义动作映射、运行请求与[回放事件](../../crates/engine-sim/src/game/replay.rs)。场景系统可以在提取前请求本帧切镜。[投影、抖动和流送预热](../../crates/engine-sim/src/camera/view.rs)由 Studio、采集工具和独立宿主共用。注册与消费时序见[接口契约](../contracts-and-interfaces.md)。
 
 [移动与动画检查点](../../crates/engine-sim/src/agent.rs)把移动器和姿态作为一对恢复。源视图、两份源组件和目标必须指向同一实体及代次，求值图与输入布局的代次、根运动驱动与混合参数、骨架容量也须匹配。两端都不能在提议与解算之间。源动画已接受的步号须匹配源移动器。首次启用尚无端点、外部传送有待同步标志时可无步号。失败时两边均保持原状。检查点不回放外部动作副作用。

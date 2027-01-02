@@ -11,7 +11,7 @@
 
 ## 数据流与生命周期
 
-[EngineConfig](../../crates/engine-runtime/src/runtime/types.rs) 的 `dag_dirs` 传给渲染线程，仿真只接收其中的可写目录用于静态合并缓存。原有宿主的单目录设置使用 `engine_runtime::assets::ArchiveDirs::cache(path)`。独立宿主可以同时提供已安装目录，或只读运行。
+[EngineConfig](../../crates/engine-runtime/src/runtime/types.rs) 复用 [SimConfig](../../crates/engine-sim/src/sim_runtime.rs) 的工作线程数、世界内存、流送、激活和渲染默认值。独立 CPU 构建场景也采用相同的线程数及世界内存默认值。`dag_dirs` 传给渲染线程，仿真只接收其中的可写目录用于静态合并缓存。原有宿主的单目录设置使用 `engine_runtime::assets::ArchiveDirs::cache(path)`。独立宿主可以同时提供已安装目录，或只读运行。
 
 [独立游戏宿主](engine-player.md)和 [Studio](citadel-studio.md) 复用带表面的场景装载、`step_frame` 和设备排空。独立游戏禁用诊断 HUD 与遥测桥，保留场景自己的 `HudFrame` 和跟随相机。场景后期切镜使用仿真回复中的最终历史代次。
 

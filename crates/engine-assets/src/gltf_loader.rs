@@ -171,7 +171,7 @@ fn parse_khr_uv_transform(mat: &serde_json::Value) -> UvTransform2D {
             arr[1].as_f64().unwrap_or(1.0) as f32,
         ];
     }
-    if let Some(rot) = obj.get("rotation").and_then(|v| v.as_f64()) {
+    if let Some(rot) = obj.get("rotation").and_then(serde_json::Value::as_f64) {
         xf.rotation = rot as f32;
     }
     xf

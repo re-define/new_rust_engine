@@ -247,25 +247,38 @@ impl engine_world::Relationship for AgentPart {
     const ACYCLIC: bool = true;
 }
 
+// The local attachment edges and the foreign physics joint all expose a
+// dense Vec. Keep their uniqueness and swap-removal rules identical.
+macro_rules! inverse_sources {
+    () => {
+        fn add_source(&mut self, source: EntityId) {
+            if !self.0.contains(&source) {
+                self.0.push(source);
+            }
+        }
+        fn remove_source(&mut self, source: EntityId) -> bool {
+            if let Some(i) = self.0.iter().position(|&id| id == source) {
+                self.0.swap_remove(i);
+                true
+            } else {
+                false
+            }
+        }
+        #[inline]
+        fn sources(&self) -> &[EntityId] {
+            &self.0
+        }
+    };
+}
+
 impl engine_world::RelationshipTarget for AgentParts {
     type Relationship = AgentPart;
-    fn add_source(&mut self, source: EntityId) {
-        if !self.0.contains(&source) {
-            self.0.push(source);
-        }
-    }
-    fn remove_source(&mut self, source: EntityId) -> bool {
-        if let Some(i) = self.0.iter().position(|&id| id == source) {
-            self.0.swap_remove(i);
-            true
-        } else {
-            false
-        }
-    }
-    #[inline]
-    fn sources(&self) -> &[EntityId] {
-        &self.0
-    }
+    inverse_sources!();
+}
+
+impl engine_world::RelationshipTarget for crate::BoneColliders {
+    type Relationship = crate::BoneCollider;
+    inverse_sources!();
 }
 
 /// Automatically maintained inverse index of physics `JointLink` child entities attached to a parent body.
@@ -273,25 +286,7 @@ impl engine_world::RelationshipTarget for AgentParts {
 pub struct JointChildren(pub Vec<EntityId>);
 
 impl engine_world::InverseLinkList for JointChildren {
-    fn add_source(&mut self, source: EntityId) {
-        if !self.0.contains(&source) {
-            self.0.push(source);
-        }
-    }
-
-    fn remove_source(&mut self, source: EntityId) -> bool {
-        if let Some(pos) = self.0.iter().position(|&id| id == source) {
-            self.0.swap_remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    #[inline]
-    fn sources(&self) -> &[EntityId] {
-        &self.0
-    }
+    inverse_sources!();
 }
 
 /// Register runtime ECS component metadata, storage policies, and cascading relationships

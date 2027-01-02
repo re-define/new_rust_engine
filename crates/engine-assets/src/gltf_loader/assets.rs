@@ -294,12 +294,12 @@ pub(super) fn import_gltf_meshes(
         let mut prim_list = Vec::new();
         for (pidx, prim) in mesh.primitives().enumerate() {
             let reader = prim.reader(|b| Some(&buffers[b.index()]));
-            let Some(positions) = reader.read_positions().map(|it| it.collect::<Vec<_>>()) else {
+            let Some(positions) = reader.read_positions().map(Iterator::collect::<Vec<_>>) else {
                 continue;
             };
             let normals: Vec<[f32; 3]> = reader
                 .read_normals()
-                .map(|it| it.collect())
+                .map(Iterator::collect)
                 .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
             let mut uvs: Vec<[f32; 2]> = reader
                 .read_tex_coords(0)

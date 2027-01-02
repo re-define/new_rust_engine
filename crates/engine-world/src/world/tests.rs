@@ -473,7 +473,7 @@ fn file_streaming_is_bounded_cancellable_and_toggles_loaded_to_activated_without
         .unwrap();
     w.register_chunk_blueprint(ChunkBlueprint {
         coord: IVec3::X,
-        ..cell.clone()
+        ..cell
     });
     // Preload ring for cell (0,0) and (1,0): x = 520 is ~392m from cell 0 edge (Unloaded) and ~264m from cell 1 edge (Loaded).
     // At z = 320, x = 128: edge distance to BOTH cell (0,0) and cell (1,0) is 320 - 128 = 192m -> wait, 192 < 256 (Activated).

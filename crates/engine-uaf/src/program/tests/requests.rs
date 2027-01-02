@@ -6,7 +6,7 @@ use super::*;
 fn requested_chains_are_local_to_the_actors_two_endpoints() {
     let mut bank = bank();
     let skeleton = lod::hierarchy(&bank);
-    bank.bone_parents = Some(skeleton.parents.clone());
+    bank.bone_parents = Some(skeleton.parents);
     bank.set_evaluation_graph(br#"{"root":"walk","nodes":[
         {"id":"walk","op":"sequence","clip":"walk_41","timeline":{"notifies":[{"name":"plant","phase":0.003}]}}
     ]}"#).unwrap();

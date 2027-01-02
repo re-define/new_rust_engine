@@ -230,23 +230,7 @@ pub fn run_video_capture(
 
     for f in 0..total_frames {
         let progress = f as f32 / (total_frames.saturating_sub(1).max(1) as f32);
-        let cel = clock.publish_daylight(
-            &mut engine.sim.world,
-            engine.studio.hour_override,
-            engine.studio.day_cycle_enabled,
-            input,
-        );
-        let (eye, target) = scene_view(scene, engine, progress);
-        let offset = jitter(f, width, height);
-
-        let cam = make_camera(
-            scene.camera(),
-            (eye, target),
-            [width, height],
-            [width, height],
-            &cel,
-            offset,
-        );
+        let (cel, cam) = crate::tour_frame(engine, clock, scene, input, size, f, progress);
         let lens = streaming.as_ref().map(|_| cam.clone());
         let mut outcome = engine.step_frame(cam, input, true, None, cel.phase)?;
         ensure!(

@@ -150,26 +150,38 @@ impl ModuleVariableContainer {
         }
     }
 
+    fn check_write(
+        &self,
+        layout: &ModuleVariableLayout,
+        handle: VariableHandle,
+        value: &VariableValue,
+        input_only: bool,
+    ) -> Result<()> {
+        ensure!(
+            handle.module_id == self.module_id && handle.module_id == layout.module_id,
+            "foreign variable handle"
+        );
+        let slot = &layout.slots[handle.index];
+        ensure!(
+            !input_only || handle.scope == VariableScope::Input,
+            "variable '{}' is not Input-scoped",
+            slot.name
+        );
+        ensure!(
+            value.is_valid() && slot.default.same_type(value),
+            "invalid type or non-finite value for '{}'",
+            slot.name
+        );
+        Ok(())
+    }
+
     pub fn set_input(
         &mut self,
         layout: &ModuleVariableLayout,
         handle: VariableHandle,
         value: VariableValue,
     ) -> Result<()> {
-        ensure!(
-            handle.module_id == self.module_id && handle.module_id == layout.module_id,
-            "foreign variable handle"
-        );
-        ensure!(
-            handle.scope == VariableScope::Input,
-            "variable '{}' is not Input-scoped",
-            layout.slots[handle.index].name
-        );
-        ensure!(
-            value.is_valid() && layout.slots[handle.index].default.same_type(&value),
-            "invalid type or non-finite value for '{}'",
-            layout.slots[handle.index].name
-        );
+        self.check_write(layout, handle, &value, true)?;
         self.pending_inputs[handle.index] = Some(value);
         Ok(())
     }
@@ -180,15 +192,7 @@ impl ModuleVariableContainer {
         handle: VariableHandle,
         value: VariableValue,
     ) -> Result<()> {
-        ensure!(
-            handle.module_id == self.module_id && handle.module_id == layout.module_id,
-            "foreign variable handle"
-        );
-        ensure!(
-            value.is_valid() && layout.slots[handle.index].default.same_type(&value),
-            "invalid type or non-finite value for '{}'",
-            layout.slots[handle.index].name
-        );
+        self.check_write(layout, handle, &value, false)?;
         self.working[handle.index] = value;
         Ok(())
     }

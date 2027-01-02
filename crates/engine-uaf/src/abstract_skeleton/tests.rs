@@ -51,8 +51,7 @@ fn abstract_skeleton_decouples_two_different_skeleton_naming_conventions() {
     let mut overrides = HashMap::new();
     overrides.insert("UpperBody".into(), 1.0);
     overrides.insert("LeftArm".into(), 0.5);
-    let mask =
-        AbstractBlendMask::from_set_weights(a.set_collection.clone(), 0.0, &overrides).unwrap();
+    let mask = AbstractBlendMask::from_set_weights(a.set_collection, 0.0, &overrides).unwrap();
 
     let mut weights_a = WeightValueBundle::default();
     let mut weights_b = WeightValueBundle::default();

@@ -326,16 +326,14 @@ impl<S> ScenePackage<S> {
         npcs: usize,
         dag_cache_dir: Option<PathBuf>,
     ) -> Result<(CpuSceneContext, S)> {
-        let worker_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8))
-            .unwrap_or(4);
+        let defaults = crate::SimConfig::default();
         self.manifest.simulation.validate()?;
         let io =
             engine_jobs::io::IoPool::new(self.manifest.streaming.io_workers, Default::default())?;
         let workers = Arc::new(engine_jobs::WorkerPool::from_config(
-            engine_jobs::PoolConfig::new("cpu-scene-worker", worker_threads),
+            engine_jobs::PoolConfig::new("cpu-scene-worker", defaults.worker_threads),
         ));
-        let mut world = World::new(self.manifest.streaming, 128)?;
+        let mut world = World::new(self.manifest.streaming, defaults.world_arena_mib)?;
         crate::simulation::register_runtime_ecs_metadata(&mut world)?;
         world.set_io_pool(&io);
         if let Some(dir) = &dag_cache_dir {

@@ -30,7 +30,6 @@ fn box_distance_sq(
 impl StreamPlan {
     /// UE 5.10 `RuntimeHashSet` velocity+direction modulated sorting priority `r_d * r_theta` in `[0, 1]`.
     fn velocity_angle_priority(
-        &self,
         src_pos: DVec2,
         axis: DVec2,
         cell_center: DVec2,
@@ -129,7 +128,7 @@ impl StreamPlan {
             } else {
                 Unloaded
             };
-            let sort_priority = self.velocity_angle_priority(
+            let sort_priority = Self::velocity_angle_priority(
                 ground(eye),
                 camera.map_or(DVec2::ZERO, |v| v.motion_axis),
                 center,
@@ -230,7 +229,7 @@ impl StreamPlan {
             return None;
         };
         let sort_priority =
-            self.velocity_angle_priority(ground(src.position), fwd, center, half, load_r.max(1.0));
+            Self::velocity_angle_priority(ground(src.position), fwd, center, half, load_r.max(1.0));
         Some(Demand {
             state,
             distance_sq: edge_dist_sq,

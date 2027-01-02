@@ -9,7 +9,7 @@ use engine_assets::SkeletonAsset;
 use engine_core::{EntityId, EntityTags};
 use engine_physics::{JointDrive, JointLink, PhysicsInputBuffer};
 use engine_uaf::{AbstractSkeletonLabelBinding, ContactReport, FullBodyRig, SkeletonBankBinding};
-use engine_world::{MessageCursor, PhysicsActivityEvent, Relationship, RelationshipTarget, World};
+use engine_world::{MessageCursor, PhysicsActivityEvent, Relationship, World};
 use glam::{DVec3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -37,27 +37,6 @@ impl Relationship for BoneCollider {
     }
     const CASCADE_DESPAWN: bool = true;
     const ACYCLIC: bool = true;
-}
-
-impl RelationshipTarget for BoneColliders {
-    type Relationship = BoneCollider;
-    fn add_source(&mut self, source: EntityId) {
-        if !self.0.contains(&source) {
-            self.0.push(source);
-        }
-    }
-    fn remove_source(&mut self, source: EntityId) -> bool {
-        if let Some(i) = self.0.iter().position(|&id| id == source) {
-            self.0.swap_remove(i);
-            true
-        } else {
-            false
-        }
-    }
-    #[inline]
-    fn sources(&self) -> &[EntityId] {
-        &self.0
-    }
 }
 
 #[derive(Default)]

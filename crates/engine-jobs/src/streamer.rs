@@ -172,9 +172,11 @@ where
     }
 
     pub fn is_pending_or_resident(&self, key: &K) -> bool {
-        self.resident.contains_key(key)
-            || self.in_flight.contains_key(key)
-            || self.ready.iter().any(|r| &r.key == key)
+        self.contains(key) || self.is_in_flight(key) || self.is_ready(key)
+    }
+
+    fn is_ready(&self, key: &K) -> bool {
+        self.ready.iter().any(|r| &r.key == key)
     }
 
     /// Look up a resident page and refresh its LRU timestamp.
@@ -284,7 +286,7 @@ where
             }
             return Ok(false);
         }
-        if self.ready.iter().any(|r| r.key == key) {
+        if self.is_ready(&key) {
             self.counters.requests_deduped += 1;
             return Ok(false);
         }
@@ -442,11 +444,10 @@ where
             {
                 break;
             }
-            if let Some(entry) = self.resident.remove(&key) {
-                self.resident_bytes = self.resident_bytes.saturating_sub(entry.byte_size);
+            if let Some(payload) = self.remove_resident(&key) {
                 self.counters.pages_evicted += 1;
                 evicted += 1;
-                on_evict(key, entry.payload);
+                on_evict(key, payload);
             }
         }
         evicted

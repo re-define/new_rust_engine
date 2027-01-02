@@ -170,6 +170,27 @@ impl SpatialHashGrid {
         center: DVec3,
         radius: f64,
         mask: u32,
+        visit: impl FnMut(SpatialEntry, f64),
+    ) {
+        self.visit_radius::<false>(center, radius, mask, visit);
+    }
+
+    /// Zero-allocation sphere query invoking `visit(entry, distance_3d)`.
+    pub fn for_each_in_radius_3d(
+        &self,
+        center: DVec3,
+        radius: f64,
+        mask: u32,
+        visit: impl FnMut(SpatialEntry, f64),
+    ) {
+        self.visit_radius::<true>(center, radius, mask, visit);
+    }
+
+    fn visit_radius<const USE_HEIGHT: bool>(
+        &self,
+        center: DVec3,
+        radius: f64,
+        mask: u32,
         mut visit: impl FnMut(SpatialEntry, f64),
     ) {
         if self.is_empty() || radius < 0.0 {
@@ -186,54 +207,28 @@ impl SpatialHashGrid {
                 if (entry.mask & mask) == 0 {
                     continue;
                 }
-                let dx = entry.position.x - center.x;
-                let dz = entry.position.z - center.z;
+                let delta = entry.position - center;
                 let limit = radius + f64::from(entry.radius);
-                let d2 = dx * dx + dz * dz;
+                let d2 = if USE_HEIGHT {
+                    delta.length_squared()
+                } else {
+                    delta.x * delta.x + delta.z * delta.z
+                };
                 if d2 <= limit * limit {
                     visit(entry, d2.sqrt());
                 }
             }
         };
 
-        match self.mode {
-            SpatialGridMode::Grid2DXz => {
-                for cz in min_z..=max_z {
-                    for cx in min_x..=max_x {
-                        if let Some(bucket) = self.buckets.get(&IVec3::new(cx, 0, cz)) {
-                            check_bucket(bucket);
-                        }
-                    }
-                }
-            }
-            SpatialGridMode::Grid3D => {
-                // In 3D mode an XZ cylinder query spans occupied vertical buckets matching (cx, cz).
-                for (&cell, bucket) in &self.buckets {
-                    if cell.x < min_x || cell.x > max_x || cell.z < min_z || cell.z > max_z {
-                        continue;
-                    }
+        // A cylinder spans every occupied vertical bucket in a 3D grid.
+        if !USE_HEIGHT && self.mode == SpatialGridMode::Grid3D {
+            for (&cell, bucket) in &self.buckets {
+                if (min_x..=max_x).contains(&cell.x) && (min_z..=max_z).contains(&cell.z) {
                     check_bucket(bucket);
                 }
             }
-        }
-    }
-
-    /// Zero-allocation 3D sphere radius query invoking `visit(entry, distance_3d)`.
-    pub fn for_each_in_radius_3d(
-        &self,
-        center: DVec3,
-        radius: f64,
-        mask: u32,
-        mut visit: impl FnMut(SpatialEntry, f64),
-    ) {
-        if self.is_empty() || radius < 0.0 {
             return;
         }
-        let search = radius + self.max_entry_radius;
-        let min_x = ((center.x - search) * self.inv_cell_size).floor() as i32;
-        let max_x = ((center.x + search) * self.inv_cell_size).floor() as i32;
-        let min_z = ((center.z - search) * self.inv_cell_size).floor() as i32;
-        let max_z = ((center.z + search) * self.inv_cell_size).floor() as i32;
         let (min_y, max_y) = match self.mode {
             SpatialGridMode::Grid2DXz => (0, 0),
             SpatialGridMode::Grid3D => (
@@ -246,17 +241,7 @@ impl SpatialHashGrid {
             for cz in min_z..=max_z {
                 for cx in min_x..=max_x {
                     if let Some(bucket) = self.buckets.get(&IVec3::new(cx, cy, cz)) {
-                        for &entry in bucket {
-                            if (entry.mask & mask) == 0 {
-                                continue;
-                            }
-                            let delta = entry.position - center;
-                            let limit = radius + f64::from(entry.radius);
-                            let d2 = delta.length_squared();
-                            if d2 <= limit * limit {
-                                visit(entry, d2.sqrt());
-                            }
-                        }
+                        check_bucket(bucket);
                     }
                 }
             }
@@ -349,6 +334,9 @@ mod tests {
 
         grid3d.query_radius_3d(DVec3::ZERO, 5.0, 1, &mut out);
         assert_eq!(out.len(), 2);
+        grid3d.query_radius_xz(DVec3::ZERO, 5.0, 1, &mut out);
+        assert_eq!(out.len(), 3);
+        assert!(out.contains(&(e2, 1.0)), "a cylinder spans all heights");
         assert!(grid3d.remove(e1));
         assert_eq!(grid3d.len(), 2);
     }

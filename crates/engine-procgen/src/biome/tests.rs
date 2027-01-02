@@ -25,7 +25,7 @@ fn sparse_chunks_size_the_grid_by_candidates_and_keep_cross_layer_order() {
         layer_id: 2,
         competition_radius: 0.5,
         candidates_per_chunk: 36,
-        ..trees.clone()
+        ..trees
     };
     let rules = [trees, shrubs];
     let mut scratch = BiomeEvalScratch::default();
@@ -147,7 +147,7 @@ fn cross_layer_hash_exclusion_and_steepness_density_work() {
         layer_id: 2,
         competition_radius: 2.0,
         candidates_per_chunk: 256,
-        ..canopy.clone()
+        ..canopy
     };
     let rules = [canopy, shrub];
     let evaluate = |normal: Vec3, steepness_falloff| {
@@ -208,7 +208,7 @@ fn cross_layer_exclusion_respects_later_radius_even_if_first_is_zero() {
     let second = BiomeLayerRule {
         layer_id: 2,
         competition_radius: 2.0,
-        ..first.clone()
+        ..first
     };
     let rules = [first, second];
     let evaluate = |cross_layer_exclusion| {

@@ -139,7 +139,7 @@ impl StudioView {
             let Some(view) = weak.upgrade() else {
                 return true;
             };
-            view.update(cx, |this, cx| this.request_shutdown(cx));
+            view.update(cx, Self::request_shutdown);
             // Keep pumping Win32 messages until the game thread has dropped the swapchain.
             false
         });

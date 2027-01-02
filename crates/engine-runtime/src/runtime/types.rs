@@ -67,22 +67,21 @@ impl EngineConfig {
 
 impl Default for EngineConfig {
     fn default() -> Self {
+        let sim = engine_sim::SimConfig::default();
         Self {
-            trace: Default::default(),
+            trace: sim.trace,
             validation: Default::default(),
             pipeline: crate::default_render_systems,
             plugins: Vec::new(),
-            render: Default::default(),
-            rdg: Default::default(),
+            render: sim.render,
+            rdg: sim.rdg,
             reconstruction_factory: None,
             width: 1280,
             height: 720,
-            worker_threads: std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 8))
-                .unwrap_or(4),
-            world_arena_mib: 128,
-            streaming: StreamingConfig::default(),
-            simulation: crate::SimulationActivationConfig::default(),
+            worker_threads: sim.worker_threads,
+            world_arena_mib: sim.world_arena_mib,
+            streaming: sim.streaming,
+            simulation: sim.simulation,
             dag_dirs: Default::default(),
         }
     }
