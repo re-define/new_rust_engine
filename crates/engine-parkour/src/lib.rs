@@ -1,26 +1,31 @@
-//! Relay movement is a per-actor policy. No wall-clock or presentation frames
-//! enter the gameplay timers. Mode transitions, contact and root motion belong
-//! to the Mover. The authored distances and speeds are in metres and seconds.
+//! Optional fixed-step movement policy for individual actors.
+//! The host supplies world-space intent, facing and action edges. The Mover
+//! owns contact resolution, transitions, checkpoints and root motion.
 mod kinetics;
 #[cfg(test)]
 mod tests;
 
-use engine_sim::authoring::{
-    ControlPlan, ControlStep, FIXED_HZ, Launch, ModeId, MoveContext, MovementPolicy, MoverInputCmd,
-    MoverSyncState, VelocityOverride,
+use engine_core::{EntityId, time::FIXED_HZ};
+use engine_mover::{
+    ControlPlan, ControlStep, Launch, ModeId, MoveContext, MovementPolicy, MoverComponent,
+    MoverInputCmd, MoverSyncState, VelocityOverride,
 };
-use glam::Vec3;
+use glam::{DVec3, Quat, Vec3};
 
-pub(super) const RUN_SPEED: f32 = 7.5;
-const JUMP: u32 = 0;
-const DASH: u32 = 1;
-const DUCK: u32 = 2;
-pub(super) const ACTIONS: [(u32, &str); 3] = [(JUMP, "jump"), (DASH, "dash"), (DUCK, "duck")];
+/// Jump and hold to request a mantle.
+pub const JUMP: u32 = 0;
+/// Dash on the ground or in the air.
+pub const DASH: u32 = 1;
+/// Hold to crouch or slide, tap twice in flight to dive.
+pub const DUCK: u32 = 2;
+
+const RUN_SPEED: f32 = 7.5;
 
 const fn ticks(ms: u32) -> u32 {
     (ms * FIXED_HZ).div_ceil(1000)
 }
 
+const GROUND_DASH: u32 = ticks(620);
 const BAR: u32 = ticks(4500);
 const FULL: u32 = 3 * BAR;
 const OPEN: u32 = ticks(300);
@@ -47,7 +52,7 @@ impl Burst {
     fn advance(&mut self, grounded: bool) -> bool {
         self.age += 1;
         match self.kind {
-            BurstKind::Ground => self.age < ticks(620),
+            BurstKind::Ground => self.age < GROUND_DASH,
             BurstKind::Air => !grounded && self.age < ticks(430),
             BurstKind::Down => !grounded && self.age < ticks(230),
         }
@@ -58,31 +63,21 @@ impl Burst {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-enum Flight {
-    #[default]
-    Fall,
-    Jump,
-    Long,
-    Double,
-    Wall,
-    Slide,
-}
-
 #[derive(Clone, Default)]
 struct AirMoves {
     jump: bool,
     dash: bool,
     down: bool,
-    walls: u32,
+    wall_jump_used: bool,
     fatigue: u32,
     boost: u32,
     tap: u32,
-    flight: Flight,
 }
 
+/// Per-actor state. Use the default policy on a custom capsule, or create a
+/// controller with the matching speeds and collision dimensions.
 #[derive(Clone)]
-pub(super) struct Traversal {
+pub struct Parkour {
     stamina: u32,
     burst: Option<Burst>,
     air: AirMoves,
@@ -92,7 +87,7 @@ pub(super) struct Traversal {
     glide: Option<Vec3>,
 }
 
-impl Default for Traversal {
+impl Default for Parkour {
     fn default() -> Self {
         Self {
             stamina: FULL,
@@ -106,59 +101,27 @@ impl Default for Traversal {
     }
 }
 
-impl Traversal {
-    pub(super) fn bars(&self) -> f32 {
+impl Parkour {
+    /// Build a fresh Mover with this policy. Position is measured at the feet.
+    pub fn controller(entity: EntityId, feet: DVec3, rotation: Quat) -> MoverComponent {
+        let mut mover = MoverComponent::new(entity, feet, rotation);
+        mover.capsule_radius = 0.33;
+        mover.capsule_half_height = 0.49;
+        mover.set_speeds(RUN_SPEED, RUN_SPEED);
+        mover.jump_speed = 6.4;
+        mover.set_policy(Some(Box::<Self>::default()));
+        mover.set_gravity(-18.);
+        mover
+    }
+
+    /// Remaining stamina in bars, including partial regeneration.
+    pub fn stamina_bars(&self) -> f32 {
         self.stamina as f32 / BAR as f32
     }
 
-    pub(super) fn window(&self) -> bool {
+    /// Whether a jump pressed at the current dash age can buy a long jump.
+    pub fn can_dash_jump(&self) -> bool {
         self.stamina >= BAR && self.burst.is_some_and(Burst::window)
-    }
-
-    pub(super) fn action(&self, state: &MoverSyncState) -> &'static str {
-        if state.traversal.is_some() {
-            return "MANTLE";
-        }
-        if let Some(b) = self.burst {
-            return match b.kind {
-                BurstKind::Ground => "DASH",
-                BurstKind::Air => "AIR DASH",
-                BurstKind::Down => "DOWN DASH",
-            };
-        }
-        if !state.grounded {
-            return match self.air.flight {
-                Flight::Fall => "FALL",
-                Flight::Jump => "JUMP",
-                Flight::Long => "DASH JUMP",
-                Flight::Double => "AIR JUMP",
-                Flight::Wall => "WALL JUMP",
-                Flight::Slide => "SLIDE JUMP",
-            };
-        }
-        if self.glide.is_some() {
-            "MANTLE GLIDE"
-        } else if self.slide.is_some() {
-            "SLIDE"
-        } else if state.active_mode == ModeId::SLIDING {
-            "CROUCH"
-        } else if state.velocity.with_y(0.).length_squared() > 0.05 {
-            "RUN"
-        } else {
-            "IDLE"
-        }
-    }
-
-    pub(super) fn inspect(&self, state: &MoverSyncState) -> serde_json::Value {
-        let mut action = self.action(state).replace(' ', "_");
-        action.make_ascii_lowercase();
-        serde_json::json!({
-            "action": action, "bars": self.bars(), "window": self.window(),
-            "dash_ms": self.burst.map(|b| b.age * 1000 / FIXED_HZ),
-            "walls": self.air.walls, "gain": self.air.boost > 0,
-            "air_jump_spent": self.air.jump, "air_dash_spent": self.air.dash,
-            "down_dash_spent": self.air.down, "low": state.active_mode == ModeId::SLIDING,
-        })
     }
 
     fn pay(&mut self, cost: u32) -> bool {
@@ -204,23 +167,22 @@ impl Traversal {
 
     fn ground_burst(
         &mut self,
+        b: Burst,
         step: &ControlStep<'_>,
         cmd: &MoverInputCmd,
         plan: &mut ControlPlan,
     ) {
-        let b = self.burst.unwrap();
         if cmd.actions.pressed(JUMP) {
             if b.window() && self.pay(BAR) {
                 self.burst = None;
                 self.air.boost = ticks(250);
-                self.air.flight = Flight::Long;
                 plan.launch = Some(Launch {
                     velocity: b.heading * 20.65 + Vec3::Y * step.jump_speed,
                     ordinal: 1,
                 });
                 return;
             }
-            self.burst.as_mut().unwrap().missed = true;
+            self.burst = Some(Burst { missed: true, ..b });
         }
         if step.state.grounded
             && b.age >= OPEN
@@ -253,12 +215,11 @@ impl Traversal {
         }
         if cmd.actions.pressed(JUMP) {
             if let Some(normal) = kinetics::wall(step, cmd.move_intent) {
-                if self.air.walls == 0 || self.pay(BAR / 2) {
+                if !self.air.wall_jump_used || self.pay(BAR / 2) {
                     let fatigue = self.air.fatigue as f32 / WALL_RECOVERY as f32;
                     let velocity = kinetics::kick(step, normal, cmd.move_intent, fatigue);
-                    self.air.walls += 1;
+                    self.air.wall_jump_used = true;
                     self.air.fatigue = WALL_RECOVERY;
-                    self.air.flight = Flight::Wall;
                     plan.launch = Some(Launch {
                         velocity,
                         ordinal: 1,
@@ -266,7 +227,6 @@ impl Traversal {
                 }
             } else if !self.air.jump && self.pay(BAR) {
                 self.air.jump = true;
-                self.air.flight = Flight::Double;
                 plan.launch = Some(Launch {
                     velocity: step.state.velocity.with_y(step.jump_speed),
                     ordinal: 2,
@@ -289,11 +249,7 @@ impl Traversal {
         landed: bool,
     ) {
         if step.can_stand && cmd.actions.pressed(JUMP) {
-            self.air.flight = if self.slide.take().is_some() {
-                Flight::Slide
-            } else {
-                Flight::Jump
-            };
+            self.slide = None;
             cmd.jump_pressed = true;
             return;
         }
@@ -319,7 +275,7 @@ impl Traversal {
     }
 }
 
-impl MovementPolicy for Traversal {
+impl MovementPolicy for Parkour {
     fn plan(&mut self, step: ControlStep<'_>, cmd: &mut MoverInputCmd) -> ControlPlan {
         let mut plan = ControlPlan {
             low: Some(false),
@@ -343,8 +299,8 @@ impl MovementPolicy for Traversal {
             plan.low = Some(true);
             return plan;
         }
-        if self.burst.is_some_and(|b| b.kind == BurstKind::Ground) {
-            self.ground_burst(&step, cmd, &mut plan);
+        if let Some(burst) = self.burst.filter(|b| b.kind == BurstKind::Ground) {
+            self.ground_burst(burst, &step, cmd, &mut plan);
         } else if !state.grounded {
             if step.can_stand {
                 self.airborne_input(&step, cmd, &mut plan);

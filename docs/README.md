@@ -2,10 +2,10 @@
 
 ## 先选工作流程
 
-1. **开发和发布**　从[创建游戏项目](game-projects.md)开始，查[玩法示例](modules/game-skyway.md)、[移动规则](modules/game-skyway.md#移动与体力)、[动作重建](game-projects.md#角色动作与重建)和[可执行入口](modules/player-skyway.md)。场景检查和导入使用 [Studio](modules/citadel-studio.md)。
+1. **开发和发布**　查[项目接入](game-projects.md)、[独立宿主](modules/engine-player.md)和[跑酷移动](modules/engine-parkour.md)。用 [Studio](modules/citadel-studio.md) 检查场景和导入资产。
 2. **理解架构**　沿[单帧交接](architecture.md)追踪输入到画面，按[接口契约](contracts-and-interfaces.md)确认谁能写数据，按[数据布局](data-structures-and-abi.md)维护格式版本。
 3. **修改模块**　在下面的目录查入口，按各手册的“验证与排障”选回归，用[文档规范](writing-guide.md)维护本批改动。
-4. **验证和运维**　先查[游戏验收与缺口](game-validation.md)、[引擎实测](validation.md)和[风险与排障](architecture.md#已知边界与排障)。构建环境、检查、报告与缓存维护见[本地自动化](automation.md)。
+4. **验证和运维**　先查[发布验收](game-projects.md#发布验收)、[引擎实测](validation.md)和[风险与排障](architecture.md#已知边界与排障)。构建环境、检查、报告与缓存维护见[本地自动化](automation.md)。
 
 ## 按改动查入口
 
@@ -37,6 +37,7 @@
 | 0 | [`engine-telemetry`](modules/engine-telemetry.md) | 控制台命令、只读快照与诊断采样 |
 | 1 | [`engine-assets`](modules/engine-assets.md) | 资产注册、几何分页与材质归档 |
 | 1 | [`engine-mover`](modules/engine-mover.md) | 角色移动、分层运动与翻越 |
+| 1 | [`engine-parkour`](modules/engine-parkour.md) | 可选的固定步跑酷移动策略 |
 | 1 | [`engine-physics`](modules/engine-physics.md) | 碰撞查询与异步刚体求解 |
 | 1 | [`engine-procgen`](modules/engine-procgen.md) | 生物群落散布与分层生成调度 |
 | 1 | [`engine-uaf`](modules/engine-uaf.md) | 动画图、动作选择与骨架求值 |
@@ -63,7 +64,5 @@
 | 4 | [`engine-sim`](modules/engine-sim.md) | 仿真帧、场景构建与快照提取 |
 | 4 | [`engine-ui`](modules/engine-ui.md) | 工作台、控制台与只读预览 |
 | 5 | [`citadel-studio`](modules/citadel-studio.md) | 交互宿主、无界面评测与离线工具 |
-| 5 | [`game-skyway`](modules/game-skyway.md) | 跨区平台跳跃的玩法库 |
-| 5 | [`player-skyway`](modules/player-skyway.md) | Skyway Relay 可执行入口 |
 | 5 | [`scene-afterlight`](modules/scene-afterlight.md) | 港城主场景、交通与战斗变体 |
 | 5 | [`scene-meadow`](modules/scene-meadow.md) | 草甸季节变化、地形与白昼森林 |

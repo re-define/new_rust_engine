@@ -334,7 +334,7 @@ fn markdown_checks_local_links_images_and_case_but_skips_examples() {
     let good = r#"# Heading
 ## 单元 `Test_Name`
 ## 单元 `Test_Name`
-[duplicate](#单元-test_name-1) [encoded](#%E5%8D%95%E5%85%83-test_name) [cross](modules/game-skyway.md#移动与体力)
+[duplicate](#单元-test_name-1) [encoded](#%E5%8D%95%E5%85%83-test_name) [cross](modules/engine-mover.md#项目移动策略)
 [`cargo`][manifest] [docs](./modules/) [fragment](#heading) [remote](https://example.org)
 
 [manifest]: ../Cargo%2Etoml?raw=1#workspace "manifest"

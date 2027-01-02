@@ -1,7 +1,8 @@
 //! Stateless contact queries and velocity proposals. The Mover may ask for
 //! another proposal after a partial landing without advancing any timers.
 use super::{Burst, BurstKind, ticks};
-use engine_sim::authoring::{BodyKind, ControlStep, MoveContext, MoverSyncState};
+use engine_mover::{ControlStep, MoveContext, MoverSyncState};
+use engine_physics::BodyKind;
 use glam::{DVec3, Vec3};
 
 pub(super) fn wall(step: &ControlStep<'_>, intent: Vec3) -> Option<Vec3> {
@@ -93,7 +94,7 @@ impl Burst {
     pub(super) fn motion(self, default: Vec3) -> Vec3 {
         match self.kind {
             BurstKind::Ground => {
-                let age = self.age as f32 / ticks(620) as f32;
+                let age = self.age as f32 / super::GROUND_DASH as f32;
                 let fade = ((age - 0.55) / 0.45).clamp(0., 1.);
                 self.heading * (16.13 - 7.1 * fade * fade) + Vec3::Y * default.y
             }

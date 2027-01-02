@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Contracts', 'Workspace', 'Streaming', 'Gpu', 'Game', 'All')]
+    [ValidateSet('Contracts', 'Workspace', 'Streaming', 'Gpu', 'All')]
     [string]$Suite = 'Workspace',
     [switch]$Dlss,
     [ValidatePattern('^[A-Za-z0-9_-]+$')]
@@ -21,7 +21,9 @@ function Invoke-CargoCheck {
 }
 
 function Invoke-ContractChecks {
-    foreach ($script in Get-ChildItem -LiteralPath 'scripts', 'games' -Filter '*.ps1' -File -Recurse) {
+    $roots = @('scripts')
+    if (Test-Path -LiteralPath 'games' -PathType Container) { $roots += 'games' }
+    foreach ($script in Get-ChildItem -LiteralPath $roots -Filter '*.ps1' -File -Recurse) {
         $parseErrors = $null
         [void][Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$parseErrors)
         if ($parseErrors.Count) { throw "Invalid PowerShell in $($script.FullName) `n$parseErrors" }
@@ -80,9 +82,6 @@ try {
     if ($gpu) {
         . (Join-Path $PSScriptRoot 'check-gpu.ps1')
         Invoke-GpuChecks
-    }
-    if ($Suite -in @('Game', 'All')) {
-        & (Join-Path $PSScriptRoot '../games/skyway/check-export.ps1') -Report (Join-Path $reports 'game')
     }
     Assert-TestPlanComplete $plan
     Write-Host "Passed $Suite. Reports: $reports"

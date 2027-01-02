@@ -22,7 +22,7 @@
 
 [Studio](modules/citadel-studio.md)装配 GPUI、工具面板和内置场景注册表，也可以禁用 `ui` 只运行离线工具。[独立宿主](modules/engine-player.md)只创建一个 Win32 窗口。二者都把 HWND 交给输入模块，让渲染运行时管理交换链。关闭时先停止游戏循环并等待设备收尾，窗口线程最后销毁窗口。
 
-独立应用的游戏库实现 [GameProject](../crates/engine-sim/src/game.rs)。入口把泛型参数传给 `engine_player::run`。清单选择匹配的逻辑和场景，注册表创建世界，系统与提取器由项目安装。流送改变行位置和激活集合，玩法只保存有代次的实体标识。项目在 `PreMovement` 将动作表转成按住状态和按下边缘，可为角色注册[固定步移动策略](modules/engine-mover.md#项目移动策略)。策略状态随 Mover 一起迁移和回滚，最终位移经过物理扫掠，UAF 消费实际运动并产生骨骼姿态。时钟、资产闭包和版本责任见[跨模块契约](contracts-and-interfaces.md)。
+独立应用的游戏库实现 [GameProject](../crates/engine-sim/src/game.rs)。入口把泛型参数传给 `engine_player::run`。清单选择匹配的逻辑和场景，注册表创建世界，系统与提取器由项目安装。流送改变行位置和激活集合，玩法只保存有代次的实体标识。项目在 `PreMovement` 将动作表转成按住状态和按下边缘，可为角色注册[固定步移动策略](modules/engine-mover.md#项目移动策略)。[跑酷移动](modules/engine-parkour.md)独立于场景和窗口，按角色选用。策略状态随 Mover 一起迁移和回滚，最终位移经过物理扫掠，UAF 消费实际运动并产生骨骼姿态。时钟、资产闭包和版本责任见[跨模块契约](contracts-and-interfaces.md)。
 
 开发时从项目和源资产目录加载。发布时从同一个 CPU 世界生成区块、静态渲染目录和几何纹理归档，重新打开暂存目录验证后一次性发布。运行时按 EXE 所在目录定位只读数据。[归档目录](modules/engine-assets.md)分离已发布文件和可写缓存，用户目录不可写时允许只读启动。操作命令集中在[开发与导出](game-projects.md)。
 
@@ -114,4 +114,4 @@ sequenceDiagram
 | 音效重复或串场 | 游戏秒 → 时间线票据 → 订阅游标 → 声部 → 设备 | 暂停不补发墙钟时间。换场景清理混音器，换设备后可能需重载 |
 | 画质或显存异常 | 固定机位、时钟、缓存和后端，对照快照、绑定、图顺序与[画质记录](validation.md) | 纯 KHR 为不同活跃蒙皮姿态保留独立 BLAS。[驻留高树](modules/engine-render-core.md#数据流与生命周期)按网格和风相位共享姿态，低矮植被沿用静态 BLAS。对照 PTLAS 时记录脏分区、GI 失效及阴影射线量 |
 | 跨帧资源串用 | 交换链、视口历史、图像所有者与完成时间线 | 裸槽号不能识别旧持有者。辅助视口有隔离测试，`record_secondary_viewport` 尚未接入常用宿主 |
-| 输入或 HUD 受限 | [设备输入](modules/engine-input.md)、[HUD](modules/engine-hud.md)与[游戏验收](game-validation.md) | 原生后端面向 Win32/XInput，摇杆、扳机、热插拔与振动还需物理设备。HUD 采用位图字形，不支持复杂文本排版 |
+| 输入或 HUD 受限 | [设备输入](modules/engine-input.md)、[HUD](modules/engine-hud.md)与[发布验收](game-projects.md#发布验收) | 原生后端面向 Win32/XInput，摇杆、扳机、热插拔与振动还需物理设备。HUD 采用位图字形，不支持复杂文本排版 |

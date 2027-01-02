@@ -12,7 +12,7 @@ pub(crate) fn layer(name: &str) -> Option<u8> {
         | "engine-hud"
         | "engine-shader-build" => Some(0),
         "engine-assets" | "engine-procgen" | "engine-world" | "engine-physics" | "engine-mover"
-        | "engine-uaf" | "engine-vfx" => Some(1),
+        | "engine-parkour" | "engine-uaf" | "engine-vfx" => Some(1),
         "engine-rhi" | "engine-rhi-vulkan" | "engine-rdg" | "engine-render-api"
         | "engine-render-core" => Some(2),
         _ if name.starts_with("render-") => Some(3),

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 文档、依赖或目录 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Contracts` | 查手册、边界、脚本和可执行示例。外链和说明是否符合行为仍需人工核对 |
 | 流送与跨区 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Streaming` | 对照收敛、P95、卸载、激活查询和迁移，再核对[流送实测](validation.md)条件 |
-| 独立游戏与发布 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Game` | 查[发布](game-projects.md)完整性与[两条窗口路线](game-validation.md)，物理输入单列 |
+| 独立宿主和移动 | `cargo test --locked -p engine-player -p engine-parkour` | 检查资源收集、发布索引、缓存隔离和固定步移动。实际项目另做[发布验收](game-projects.md#发布验收) |
 | 场景音频 | `cargo test --locked -p engine-audio --features native` | 采样验证使用内存后端。真实设备用[播放探针](modules/engine-audio.md)单独验证 |
 | 图形与窗口 | `pwsh -NoProfile -File scripts/check.ps1 -Suite Gpu` | 读取每个场景的资源、队列、画质和窗口日志，缺设备时记录未覆盖项 |
 | 准备交付 | `pwsh -NoProfile -File scripts/check.ps1 -Suite All` | 确认真机套件实际运行，带 SDK 时加 `-Dlss` |
@@ -23,7 +23,7 @@ git config --local core.hooksPath .githooks
 git rev-parse --git-path hooks/pre-push
 ```
 
-钩子跳过纯删除。非删除引用要求目标树与当前 HEAD 相同，已有远端引用还要通过 `git diff --check`。核对实际工作树和待推送对象，验证前后都拒绝未提交修改及输入目录内未跟踪且未忽略的文件，包括 `games/`。不同版本分别检出验证。
+钩子跳过纯删除。非删除引用要求目标树与当前 HEAD 相同，已有远端引用还要通过 `git diff --check`。核对实际工作树和待推送对象，验证前后都拒绝未提交修改及输入目录内未跟踪且未忽略的文件，也检查可选的游戏项目目录。不同版本分别检出验证。
 
 ## 手动执行与检查套件
 
@@ -35,8 +35,7 @@ git rev-parse --git-path hooks/pre-push
 | `Workspace`（默认） | 格式、所有目标 Clippy 零警告、三组契约、无界面 Studio、原生输入与内存音频、全工作区测试。工作区覆盖上述示例，全套用 `--test-threads=1` 串行，避免底层 Vulkan 设备测试互相争用 |
 | `Streaming` | Release 下先用 `query_bench` 核对 10 万行的三种活跃分布，再用 `projection_bench lights` 在持有旧快照时交替修改与复用共享页。对 10 万行 mesh 和 linked 区块运行 `partition_bench`，对集中、交错和独立区块对各运行 240 轮 `migration_bench`。校验写入范围、旧帧内容、页数、顺序、容量与句柄，耗时只记录，不以单次波动判退化 |
 | `Gpu` | 串行运行光学与 GPU 测试、Release 宿主、双场景队列与画质门禁、日间 VSM、真实季节循环、两项 GPUI 窗口验收 |
-| `Game` | [临时发布脚本](../games/skyway/check-export.ps1)新建仓库外的 Windows x64 Release 目录，校验原包、缺文件、等长改写与恢复。关闭标准输出管道核对四帧窗口退役与报告。隔离搜索路径，分开执行两条路线的资源校验和抓图，覆盖冷缓存、热缓存、禁写缓存。报告保留在仓库，结束时清理本轮临时包 |
-| `All` | 按顺序执行 `Workspace`、`Streaming`、`Gpu` 和 `Game`。推送前钩子在本地执行全套，检测到 `NGX_SDK_ROOT` 或 `target/ngx-sdk` 时追加 `-Dlss` 的特性检查及 GPU 测试 |
+| `All` | 按顺序执行 `Workspace`、`Streaming` 和 `Gpu`。推送前钩子在本地执行全套，检测到 `NGX_SDK_ROOT` 或 `target/ngx-sdk` 时追加 `-Dlss` 的特性检查及 GPU 测试 |
 
 每轮输出写入独占目录 `target/tmp/checks/<时间>/`（`-ReportName` 可自定义新名，禁止复用旧目录）。窗口验证会短暂弹出 Studio 并自动关闭，期间保持桌面可用且勿手动提前关闭；脚本直接启动 Cargo JSON 返回的本次构建产物，校验时的 FPS 不作性能对照。
 
@@ -53,7 +52,7 @@ git rev-parse --git-path hooks/pre-push
 
 - **[架构边界](../crates/engine-runtime/tests/module_boundaries.rs)**：基于离线锁定 Cargo 元数据校验六层拓扑、直接与传递依赖、可选特性转发及后端泄漏，先查报错依赖链再对照[接口契约](contracts-and-interfaces.md)。
 - **[文档一致性](../crates/engine-runtime/tests/documentation.rs)** 根据 Cargo 元数据检查手册、生成目录、源码树、相对链接的实际大小写及 Markdown 锚点。检查直接写出的 Cargo 包名和 PowerShell 脚本路径，不执行文档里的任意命令。[编写规范](writing-guide.md)区分已执行示例与需人工核实的说明。
-- **[仓库卫生](../crates/engine-runtime/tests/repo_hygiene.rs)** 一次读取 `crates/`、`apps/`、`scenes/` 和 `games/` 的 Rust 文件。按词法单元检查直接和条件 `allow`、环境变量字面量白名单、测试忽略属性、测试设备创建与固定用例名。生产文件上限 700 行，测试文件 800 行。着色器由编译目标和设备测试入口沿 [Slang 依赖](modules/engine-shader-build.md)检查可达性。宏展开、别名和运行时行为仍须结合编译与实测。
+- **[仓库卫生](../crates/engine-runtime/tests/repo_hygiene.rs)** 一次读取 `crates/`、`apps/`、`scenes/` 和可选游戏项目目录的 Rust 文件。按词法单元检查直接和条件 `allow`、环境变量字面量白名单、测试忽略属性、测试设备创建与固定用例名。生产文件上限 700 行，测试文件 800 行。着色器由编译目标和设备测试入口沿 [Slang 依赖](modules/engine-shader-build.md)检查可达性。宏展开、别名和运行时行为仍须结合编译与实测。
 - **[缓存清理](../scripts/clean-cache.ps1)** 默认预演，`-Apply` 执行，`-KeepChecks` 保留报告。先检查构建与 Studio 进程、目标及其父目录和子树的重解析点。只清理本仓库 `target/debug`、`target/tmp/checks/*` 以及 `target/release` 和 `target/x86_64-pc-windows-msvc/release` 下的 `deps`、`build`、`incremental`、`.fingerprint` 与 `examples`，不跟随自定义 Cargo 输出目录。核对 NGX SDK、Release 可执行文件及烘焙资产仍在。
 - **[GPU 验收脚本](../scripts/check-gpu.ps1)**：基准同时启用 `--validate-resources` 与 `--check-queues standard`，要求 `live = 0, faults = 0` 且零溢出/丢弃；晴天 13.5 时 VSM 路线额外核对阴影页命中与体素投影，独立[日间对照](../crates/engine-gpu-tests/tests/gpu_suite/optics/daylight.rs)验证同机位开关与恢复前后的受光差异。
 - **画质门禁（`--quality-gate`）**：固定原生 1280×720 TAA，校验亮度、对比度、几何覆盖、深度变化（含原始与排除 1 ULP 舍入）、抖动相位、运动与三帧反转。所有抖动采样均检查相邻色帧不得重复、反向深度显著变化比例至少为 1%，包括场景预设机位和运动组。反转像素上限只对冻结组生效。排查先看 `quality.json` 的 `failures` / `limits` / `cases`，再查 PNG、热力图与可见性 CSV；阈值详见[采集手册](modules/engine-harness.md)。

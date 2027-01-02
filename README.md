@@ -2,7 +2,7 @@
 
 NewRustEngine 用 Rust 2024、Vulkan 和 Slang 构建实时大世界。可以开发独立游戏，在 Studio 检查场景，或用无界面工具烘焙资源和测量画质。
 
-[开发与导出](docs/game-projects.md) · [架构与单帧交接](docs/architecture.md) · [模块与契约](docs/README.md) · [游戏验收](docs/game-validation.md) · [实测记录](docs/validation.md) · [本地检查与运维](docs/automation.md)
+[开发与导出](docs/game-projects.md) · [架构与单帧交接](docs/architecture.md) · [模块与契约](docs/README.md) · [实测记录](docs/validation.md) · [本地检查与运维](docs/automation.md)
 
 ## 开发环境
 
@@ -10,19 +10,9 @@ NewRustEngine 用 Rust 2024、Vulkan 和 Slang 构建实时大世界。可以开
 
 ## 开发和导出游戏
 
-[Skyway Relay](games/skyway/game.json) 是一个第三人称平台跳跃项目。沿中线跳过橙色缺口，到远端折返，回到起点通关。WASD 或左摇杆移动，拖动鼠标或右摇杆观察。按 Shift 或 LB 冲刺，体力条变蓝时按空格或 A 接长跳。左侧练蹬墙、滑铲，右侧练攀爬、下坡。按 P 或 Start 查看[完整操作](docs/game-projects.md#先跑通一个项目)。发布目录包含 [UAF 骨骼动画](docs/game-projects.md#角色动作与重建)，覆盖走跑、跳跃、冲刺、滑行和攀爬。
+仓库提供 [GameProject 接口与 Windows 发布工具](docs/game-projects.md)。独立项目提供自己的入口、场景和素材。[跑酷移动策略](docs/modules/engine-parkour.md)可以单独接入角色，包含冲刺跳、蹬墙、滑铲和体力恢复。
 
-```powershell
-cargo run --release --locked -p player-skyway -- --project games/skyway/game.json --assets assets
-```
-
-以下命令将游戏发布到仓库外的新目录。双击脚本输出的 EXE 即可运行。搬迁时复制整个目录，运行机需要兼容的 Vulkan 驱动。见[安装校验与缓存](docs/game-projects.md#发布-windows-x64-目录)。
-
-```powershell
-$game = Join-Path $env:LOCALAPPDATA "Programs/NewRustEngine-Games/Skyway-$(Get-Date -Format yyyyMMdd-HHmmss)"
-pwsh -NoProfile -File scripts/export-game.ps1 -Project games/skyway/game.json -Assets assets -Destination $game
-if ($LASTEXITCODE -ne 0) { throw 'Game export failed' }
-```
+在仓库根目录运行 `cargo test --locked -p engine-player -p engine-parkour`，可用临时数据验证发布完整性，复验固定步移动和回滚。
 
 ## 使用 Studio 查看场景
 

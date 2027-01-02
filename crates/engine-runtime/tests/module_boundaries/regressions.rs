@@ -1,6 +1,18 @@
 //! Mutate real Cargo declarations in memory. No fixture manifest, lockfile
 //! edits, network access or nested builds are needed to exercise failures.
-use super::{Dependency, Packages, WORKSPACE, assert_valid, compact_source, policy::violations};
+use super::{
+    Dependency, Package, Packages, WORKSPACE, assert_valid, compact_source, policy::violations,
+};
+
+fn add_package(graph: &mut Packages, name: &str) {
+    let package = Package {
+        name: name.into(),
+        manifest_path: format!("{name}/Cargo.toml").into(),
+        dependencies: Vec::new(),
+        features: Default::default(),
+    };
+    assert!(graph.insert(name.into(), package).is_none());
+}
 
 fn add_edge<'a>(graph: &'a mut Packages, from: &str, to: &str) -> &'a mut Dependency {
     let deps = &mut graph.get_mut(from).unwrap().dependencies;
@@ -130,9 +142,7 @@ fn bridge_forward_is_checked_only_on_paths_requesting_the_intermediate_feature()
 #[test]
 fn unclassified_packages_and_reverse_dependencies_cannot_hide_behind_aliases() {
     let mut graph = WORKSPACE.clone();
-    let mut extra = graph["engine-gpu-abi"].clone();
-    extra.name = "helper".into();
-    graph.insert(extra.name.clone(), extra);
+    add_package(&mut graph, "helper");
     add_edge(&mut graph, "scene-afterlight", "helper").rename = Some("authoring".into());
     add_edge(&mut graph, "engine-jobs", "engine-procgen").optional = true;
     add_edge(&mut graph, "engine-assets", "engine-vfx");
@@ -185,19 +195,19 @@ fn multiline_device_access_is_detected_without_matching_doc_comments() {
 #[test]
 fn games_keep_gameplay_on_cpu_and_the_executable_free_of_editor_and_video() {
     let mut graph = WORKSPACE.clone();
-    let game = graph
-        .keys()
-        .find(|name| name.starts_with("game-"))
-        .unwrap()
-        .clone();
-    let player = graph
-        .keys()
-        .find(|name| name.starts_with("player-"))
-        .unwrap()
-        .clone();
-    add_edge(&mut graph, &game, "engine-runtime").rename = Some("rt".into());
-    add_edge(&mut graph, &game, "windows-sys");
-    add_edge(&mut graph, &player, "engine-world");
+    // Projects can live entirely outside the engine workspace.
+    let game = "game-fixture";
+    let player = "player-fixture";
+    add_package(&mut graph, game);
+    add_package(&mut graph, player);
+    add_edge(&mut graph, player, "engine-player");
+    add_edge(&mut graph, player, game);
+    add_edge(&mut graph, game, "engine-sim");
+    add_edge(&mut graph, game, "engine-parkour");
+    assert_valid(&graph);
+    add_edge(&mut graph, game, "engine-runtime").rename = Some("rt".into());
+    add_edge(&mut graph, game, "windows-sys");
+    add_edge(&mut graph, player, "engine-world");
     add_edge(&mut graph, "engine-player", "engine-harness");
     add_edge(&mut graph, "engine-player", "engine-input")
         .features

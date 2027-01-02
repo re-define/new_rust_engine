@@ -1,4 +1,4 @@
-//! Exercise discovery and publication with a second, data-only project.
+//! Exercise discovery and publication with a temporary, data-only project.
 //! No sample package, renderer or native window is needed for these tests.
 use super::*;
 use crate::cli::Args;
