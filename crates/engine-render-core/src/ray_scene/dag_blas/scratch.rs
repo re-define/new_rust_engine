@@ -1,100 +1,16 @@
-//! Compacted Cluster-BLAS arena slabs and transient build scratch buffers.
+//! Transient build scratch for cluster BLAS compaction.
 
-use super::{
-    BLAS_FIRST_SLAB_BYTES, BLAS_SLAB_BYTES, MAX_BLAS_BATCH, MAX_CLUSTER_REFS_PER_BATCH,
-    MAX_CLUSTERS_PER_SINGLE_BLAS,
-};
-use crate::geometry_streaming::clas_pool::SlabCursorReadbackPool;
+use super::{MAX_BLAS_BATCH, MAX_CLUSTER_REFS_PER_BATCH, MAX_CLUSTERS_PER_SINGLE_BLAS};
 use anyhow::{Context, Result};
 use engine_rhi::{BufferUsage, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{
-    GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation, VulkanDevice,
+    GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice,
     mega::{
         CLUSTERS_BOTTOM_LEVEL_INFO_BYTES, ClusterBuildLimits, ClusterOpMode, ClusterType,
         MOVE_OBJECTS_INFO_BYTES,
     },
 };
 use std::sync::Arc;
-
-pub(super) struct BlasSlab {
-    pub(super) id: u32,
-    pub(super) storage: GpuBuffer,
-    pub(super) base_bda: u64,
-    pub(super) capacity_blocks: u32,
-    pub(super) cursor_gpu: GpuBuffer,
-    pub(super) cursor_slot: u32,
-    confirmed_blocks: u32,
-    pub(super) in_flight_upper_blocks: [u32; MAX_FRAMES_IN_FLIGHT],
-    pub(super) live_slots: u32,
-    pub(super) needs_init: bool,
-}
-
-impl BlasSlab {
-    pub(super) fn new(
-        d: &Arc<VulkanDevice>,
-        id: u32,
-        cursor_slot: u32,
-        align: u64,
-        min_bytes: u64,
-    ) -> Result<Self> {
-        let base_size = if id == 0 {
-            BLAS_FIRST_SLAB_BYTES
-        } else {
-            BLAS_SLAB_BYTES
-        };
-        let slab_bytes = base_size.max(min_bytes.next_power_of_two());
-        let storage = GpuBuffer::new(
-            Arc::clone(d),
-            MemoryClass::RayTracing,
-            &format!("BlasArenaSlab_{id}"),
-            slab_bytes + align,
-            BufferUsage::ACCELERATION_STRUCTURE_STORAGE | BufferUsage::STORAGE_BUFFER,
-            MemoryLocation::GpuOnly,
-        )?;
-        let base_bda = storage.device_address.next_multiple_of(align);
-        let capacity_blocks = (slab_bytes / align) as u32;
-        let cursor_gpu = GpuBuffer::new(
-            Arc::clone(d),
-            MemoryClass::RayTracing,
-            &format!("BlasSlabCursor_{id}"),
-            16,
-            BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
-            MemoryLocation::GpuOnly,
-        )?;
-        Ok(Self {
-            id,
-            storage,
-            base_bda,
-            capacity_blocks,
-            cursor_gpu,
-            cursor_slot,
-            confirmed_blocks: 0,
-            in_flight_upper_blocks: [0; MAX_FRAMES_IN_FLIGHT],
-            live_slots: 0,
-            needs_init: true,
-        })
-    }
-
-    pub(super) fn poll_completed_slot(
-        &mut self,
-        frame_slot: usize,
-        cursor_rb: &SlabCursorReadbackPool,
-    ) {
-        let s = frame_slot % MAX_FRAMES_IN_FLIGHT;
-        let v = cursor_rb.read_slot(s, self.cursor_slot);
-        self.confirmed_blocks = self.confirmed_blocks.max(v);
-        self.in_flight_upper_blocks[s] = 0;
-    }
-
-    pub(super) fn conservative_used_blocks(&self) -> u32 {
-        let inflight: u32 = self.in_flight_upper_blocks.iter().copied().sum();
-        self.confirmed_blocks.saturating_add(inflight)
-    }
-
-    pub(super) fn has_room(&self, upper_blocks: u32) -> bool {
-        self.conservative_used_blocks().saturating_add(upper_blocks) <= self.capacity_blocks
-    }
-}
 
 pub(super) struct BlasScratch {
     pub(super) capacity: usize,

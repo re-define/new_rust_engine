@@ -484,12 +484,21 @@ impl KhrBlas {
     }
 }
 
+impl VulkanDevice {
+    /// # Safety
+    /// The caller owns this live handle and has retired every GPU use of it.
+    pub(crate) unsafe fn destroy_acceleration(&self, handle: vk::AccelerationStructureKHR) {
+        self.release_acceleration(handle);
+        if let Some(khr) = &self.rt_khr {
+            unsafe { khr.accel.destroy_acceleration_structure(handle, None) };
+        }
+    }
+}
+
 impl Drop for KhrBlas {
     fn drop(&mut self) {
-        self.storage.device.release_acceleration(self.handle);
-        if let Some(khr) = self.storage.device.rt_khr.as_ref() {
-            unsafe { khr.accel.destroy_acceleration_structure(self.handle, None) };
-        }
+        // The owning wrapper is retired before its backing storage is dropped.
+        unsafe { self.storage.device.destroy_acceleration(self.handle) };
     }
 }
 

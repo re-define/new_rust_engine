@@ -434,6 +434,7 @@ impl GpuSceneCache {
 mod assemblies;
 mod batches;
 mod blocks;
+pub(crate) use blocks::coalesce_free_ranges;
 mod device_ops;
 mod feedback;
 mod init;

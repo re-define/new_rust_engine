@@ -1,25 +1,11 @@
+use super::{ResourceMemory, TransientMemoryHeap};
 use crate::convert::{from_vk_buffer, vk_buffer, vk_buffer_usage};
 use crate::device::VulkanDevice;
-use crate::resources::TransientMemoryHeap;
-use crate::{MemoryClass, MemoryLocation, memory::DeviceAllocation};
+use crate::{MemoryClass, MemoryLocation};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
 use engine_rhi::{BufferHandle, BufferUsage};
 use std::sync::Arc;
-
-enum BufferMemory {
-    Owned(DeviceAllocation),
-    Shared(Arc<TransientMemoryHeap>),
-}
-
-impl BufferMemory {
-    fn allocation(&self) -> &DeviceAllocation {
-        match self {
-            Self::Owned(allocation) => allocation,
-            Self::Shared(heap) => &heap.allocation,
-        }
-    }
-}
 
 /// Device or host-visible Vulkan buffer backed by `gpu-allocator` or an aliased `TransientMemoryHeap`,
 /// with 64-bit BDA.
@@ -28,7 +14,7 @@ pub struct GpuBuffer {
     pub usage: BufferUsage,
     pub size: u64,
     pub device_address: u64,
-    allocation: Option<BufferMemory>,
+    allocation: Option<ResourceMemory>,
     pub device: Arc<VulkanDevice>,
 }
 
@@ -117,7 +103,7 @@ impl GpuBuffer {
         let alloc_id = dev_alloc.id;
         let raw = buffer
             .allocation
-            .insert(BufferMemory::Owned(dev_alloc))
+            .insert(ResourceMemory::Owned(dev_alloc))
             .allocation()
             .raw();
         unsafe {
@@ -145,7 +131,8 @@ impl GpuBuffer {
     }
 
     pub fn write_mapped(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
-        let BufferMemory::Owned(alloc) = self.allocation.as_mut().context("missing allocation")?
+        let ResourceMemory::Owned(alloc) =
+            self.allocation.as_mut().context("missing allocation")?
         else {
             anyhow::bail!("aliased transient buffer is not host-mapped");
         };
@@ -253,7 +240,7 @@ impl<'a> TransientBuffer<'a> {
         let raw = self
             .buffer
             .allocation
-            .insert(BufferMemory::Shared(heap))
+            .insert(ResourceMemory::Shared(heap))
             .allocation()
             .raw();
         let vk_handle = vk_buffer(self.buffer.handle);

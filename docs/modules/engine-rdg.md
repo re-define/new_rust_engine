@@ -9,6 +9,8 @@ RDG 把渲染系统声明的资源访问转成确定的执行批次、屏障和�
 
 ## 数据流与生命周期
 
+[RenderImageResource::single_layer](../../crates/engine-rdg/src/types.rs) 从 `RhiImage` 导入单层图像的完整 mip 范围。采样和存储槽位由调用方提供，导入只记录句柄和布局信息。图像和视图必须覆盖最后一次 GPU 使用。
+
 ### 建图与设备录制
 
 [RenderSystemGraph::record_viewport](../../crates/engine-render-core/src/systems/record.rs) 依次执行特性、声明输出、调用 `GpuSystemGraph::compile_in_place`。RDG 在 CPU 上生成 `RhiFramePacket` 和 `RdgCompileReport`。渲染核心保存持久资源与每个视口的瞬态池，RHI 负责设备录制和提交。

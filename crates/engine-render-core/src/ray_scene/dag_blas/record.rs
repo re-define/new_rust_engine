@@ -1,8 +1,8 @@
 //! RDG pass recording for `.ndag` Cluster-BLAS selection, implicit build, and slab compaction.
 
-use super::slab::{BlasScratch, BlasSlab};
+use super::scratch::BlasScratch;
 use super::{BlasPipelines, BlasPlanMovePush, BlasSelectJob, BlasSelectPush};
-use crate::geometry_streaming::clas_pool::SlabCursorReadbackPool;
+use crate::acceleration_slabs::{Slab, SlabCursorReadbackPool};
 use crate::ray_scene::RayPageTables;
 use crate::{GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgQueue};
 use engine_rhi_vulkan::mega::{
@@ -56,7 +56,7 @@ impl ChunkIds {
     fn track(
         rdg: &mut GpuSystemGraph,
         sc: &BlasScratch,
-        slab: &BlasSlab,
+        slab: &Slab,
         readback: RdgBufferId,
     ) -> Self {
         Self {
@@ -81,7 +81,7 @@ pub(super) fn record_blas_chunk(
     rdg: &mut GpuSystemGraph,
     ctx: &ChunkSharedCtx<'_>,
     sc: &BlasScratch,
-    slab: &mut BlasSlab,
+    slab: &mut Slab,
     spec: ChunkDispatchSpec,
 ) {
     let ids = ChunkIds::track(rdg, sc, slab, ctx.readback_id);
@@ -95,7 +95,7 @@ fn record_select_clusters(
     ctx: &ChunkSharedCtx<'_>,
     sc: &BlasScratch,
     ids: &ChunkIds,
-    slab: &mut BlasSlab,
+    slab: &mut Slab,
     spec: &ChunkDispatchSpec,
 ) {
     if slab.needs_init {
@@ -216,7 +216,7 @@ fn record_plan_and_move(
     ctx: &ChunkSharedCtx<'_>,
     sc: &BlasScratch,
     ids: &ChunkIds,
-    slab: &BlasSlab,
+    slab: &Slab,
     spec: &ChunkDispatchSpec,
 ) {
     let plan_pc = BlasPlanMovePush {

@@ -81,27 +81,17 @@ impl AllocatedTransient {
     }
 
     pub fn as_rdg_resource(&self) -> RenderImageResource {
-        let sampled = if !self.mip_sampled_slots.is_empty() {
-            self.mip_sampled_slots[0]
-        } else {
-            self.sampled_slot
-        };
-        let storage = if !self.mip_storage_slots.is_empty() {
-            self.mip_storage_slots[0]
-        } else {
-            self.storage_slot
-        };
-        RenderImageResource {
-            image: self.image.handle,
-            view: self.image.view,
-            format: self.image.format,
-            aspect: self.image.aspect,
-            extent: self.image.extent,
-            mip_levels: self.image.mip_levels,
-            array_layers: 1,
-            sampled_slot: sampled,
-            storage_slot: storage,
-        }
+        RenderImageResource::single_layer(
+            &self.image,
+            self.mip_sampled_slots
+                .first()
+                .copied()
+                .unwrap_or(self.sampled_slot),
+            self.mip_storage_slots
+                .first()
+                .copied()
+                .unwrap_or(self.storage_slot),
+        )
     }
 
     fn retire_slots(&self, bindless: &BindlessHeap, retire_tl: u64) {

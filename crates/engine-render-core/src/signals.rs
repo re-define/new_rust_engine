@@ -6,10 +6,7 @@ use crate::{
 };
 use anyhow::Result;
 use engine_core::system_graph::GraphProduct;
-use engine_rhi::{
-    AccessFlags, BarrierPlan, BufferUsage, Format, ImageAspect, ImageBarrierDesc, ImageLayout,
-    ImageUsage, StageFlags, WHOLE_SIZE,
-};
+use engine_rhi::{BufferUsage, Format, ImageAspect, ImageLayout, ImageUsage, WHOLE_SIZE};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -290,36 +287,14 @@ impl SkyState {
 
                 scene.immediate_submit(|enc| {
                     enc.fill_buffer(sky_sh_buf.handle, 0, WHOLE_SIZE, 0);
-                    let plan = BarrierPlan {
-                        image_barriers: [
-                            transmittance.handle,
-                            multiscatter.handle,
-                            cloud_field.handle,
-                            view.handle,
-                            aerial.handle,
-                            prefilter.handle,
-                        ]
-                        .into_iter()
-                        .map(|img| {
-                            ImageBarrierDesc::full_range(
-                                img,
-                                ImageAspect::COLOR,
-                                (
-                                    StageFlags::TOP_OF_PIPE,
-                                    AccessFlags::NONE,
-                                    ImageLayout::Undefined,
-                                ),
-                                (
-                                    StageFlags::COMPUTE_SHADER,
-                                    AccessFlags::SHADER_SAMPLED_READ,
-                                    ImageLayout::ShaderReadOnlyOptimal,
-                                ),
-                            )
-                        })
-                        .collect(),
-                        ..Default::default()
-                    };
-                    enc.pipeline_barrier(&plan);
+                    enc.pipeline_barrier(&crate::resources::initial_sampled_layout([
+                        transmittance.handle,
+                        multiscatter.handle,
+                        cloud_field.handle,
+                        view.handle,
+                        aerial.handle,
+                        prefilter.handle,
+                    ]));
                 })?;
 
                 let ro = ImageLayout::ShaderReadOnlyOptimal;

@@ -12,9 +12,8 @@ use crate::rdg::transient::TransientLifetimePlan;
 use anyhow::Result;
 use descriptors::all_transient_descs;
 use engine_rhi::{
-    AccessFlags, BarrierPlan, BufferHandle, BufferUsage, Extent2D, Format, ImageAspect,
-    ImageBarrierDesc, ImageHandle, ImageLayout, ImageUsage, RhiImageBinding, StageFlags,
-    WHOLE_SIZE,
+    BufferHandle, BufferUsage, Extent2D, Format, ImageAspect, ImageHandle, ImageLayout, ImageUsage,
+    RhiImageBinding, WHOLE_SIZE,
 };
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MemoryClass, MemoryLocation,
@@ -483,17 +482,7 @@ impl FrameRenderTargets {
         sampled_slot: u32,
         storage_slot: u32,
     ) -> RenderImageResource {
-        RenderImageResource {
-            image: img.handle,
-            view: img.view,
-            format: img.format,
-            aspect: img.aspect,
-            extent: img.extent,
-            mip_levels: img.mip_levels,
-            array_layers: 1,
-            sampled_slot,
-            storage_slot,
-        }
+        RenderImageResource::single_layer(img, sampled_slot, storage_slot)
     }
 }
 
@@ -503,29 +492,7 @@ fn init_persistent_targets(
     zero_buffers: [BufferHandle; 2],
 ) -> Result<()> {
     device.immediate_submit(|enc| {
-        let plan = BarrierPlan {
-            image_barriers: history_images
-                .into_iter()
-                .map(|img| {
-                    ImageBarrierDesc::full_range(
-                        img,
-                        ImageAspect::COLOR,
-                        (
-                            StageFlags::TOP_OF_PIPE,
-                            AccessFlags::NONE,
-                            ImageLayout::Undefined,
-                        ),
-                        (
-                            StageFlags::COMPUTE_SHADER,
-                            AccessFlags::SHADER_SAMPLED_READ,
-                            ImageLayout::ShaderReadOnlyOptimal,
-                        ),
-                    )
-                })
-                .collect(),
-            ..Default::default()
-        };
-        enc.pipeline_barrier(&plan);
+        enc.pipeline_barrier(&crate::resources::initial_sampled_layout(history_images));
         for buf in zero_buffers {
             enc.fill_buffer(buf, 0, WHOLE_SIZE, 0);
         }

@@ -178,8 +178,10 @@ impl ClasPagePool {
             }
         }
         self.clas_arena
+            .pool
             .retire_empty(retire_tl, &mut self.cursor_rb, deferred);
         self.tpl_arena
+            .pool
             .retire_empty(retire_tl, &mut self.cursor_rb, deferred);
         (evictions, installs)
     }
@@ -255,8 +257,12 @@ impl ClasPagePool {
         let retire_tl = cur_tl + MAX_FRAMES_IN_FLIGHT as u64;
 
         self.cursor_rb.reclaim(cur_tl);
-        self.clas_arena.poll_completed(frame_slot, &self.cursor_rb);
-        self.tpl_arena.poll_completed(frame_slot, &self.cursor_rb);
+        self.clas_arena
+            .pool
+            .poll_completed(frame_slot, &self.cursor_rb)?;
+        self.tpl_arena
+            .pool
+            .poll_completed(frame_slot, &self.cursor_rb)?;
 
         let events = self.ensure_tables_for_frame(d, rdg, geom, slot_resources)?;
         if events.is_empty() {

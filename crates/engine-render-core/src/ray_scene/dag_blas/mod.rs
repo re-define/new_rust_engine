@@ -5,15 +5,15 @@
 
 mod prepare;
 mod record;
-mod slab;
+mod scratch;
 
 pub(in crate::ray_scene) use prepare::DagBlasSyncInput;
 
-use crate::geometry_streaming::clas_pool::SlabCursorReadbackPool;
+use crate::acceleration_slabs::{SlabCursorReadbackPool, SlabPool};
 use bytemuck::{Pod, Zeroable};
 use engine_rhi::{BufferHandle, PipelineHandle, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT};
-use slab::{BlasScratch, BlasSlab};
+use scratch::BlasScratch;
 
 /// High-bit sentinel in `PersistentRayPool::src_tlas[slot].blas` indicating an indirect
 /// `.ndag` Cluster-BLAS slot resolved on GPU by `cs_compact_tlas`.
@@ -87,9 +87,7 @@ pub(crate) struct DagBlasPool {
     built_revisions: Vec<u32>,
     /// Slab ID currently holding each slot's compacted Cluster-BLAS.
     slot_slab: Vec<Option<u32>>,
-    slabs: Vec<BlasSlab>,
-    active_slab: Option<usize>,
-    next_slab_id: u32,
+    pool: SlabPool,
     cursor_rb: SlabCursorReadbackPool,
     scratch: Option<BlasScratch>,
     /// Grow-only per-flight-slot upload buffers avoiding per-rebuild `GpuBuffer` allocations.
@@ -120,7 +118,7 @@ impl DagBlasPool {
     }
 
     pub(crate) fn slab_handles(&self) -> impl Iterator<Item = BufferHandle> + '_ {
-        self.slabs.iter().map(|s| s.storage.handle)
+        self.pool.handles()
     }
 
     pub(crate) fn declare(
@@ -131,10 +129,7 @@ impl DagBlasPool {
         if let Some(b) = &self.asset_blas_table {
             frame.audit_buffer(b.handle, site, false)?;
         }
-        for s in &self.slabs {
-            frame.audit_buffer(s.storage.handle, site, false)?;
-            frame.audit_buffer(s.cursor_gpu.handle, site, false)?;
-        }
+        self.pool.declare(frame, site)?;
         self.cursor_rb.declare(frame, site)?;
         if let Some(sc) = &self.scratch {
             sc.declare(frame, site)?;

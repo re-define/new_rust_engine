@@ -361,10 +361,52 @@ fn detached_shared_header_cannot_publish_a_reused_asset_before_its_own_slice() -
     Ok(())
 }
 
+fn check_slab_retirement(device: &Arc<VulkanDevice>, align: u64) -> Result<()> {
+    use crate::acceleration_slabs::{SlabCursorReadbackPool, SlabLayout, SlabPool};
+    let mut ring = SlabCursorReadbackPool::default();
+    ring.ensure(device, "TestCursor")?;
+    let mut pool = SlabPool::default();
+    let deletion = DeferredDeletionQueue::default();
+    let size = 16 * align;
+    let layout = SlabLayout {
+        align,
+        sizes: [size; 2],
+        storage_tag: "TestSlab",
+        cursor_tag: "TestCursor",
+    };
+    let first = pool.reserve(device, &mut ring, layout, size, 0)?;
+    let old_slot = pool.slabs[first].cursor_slot;
+    let second = pool.reserve(device, &mut ring, layout, size, 1)?;
+    let active_id = pool.slabs[second].id;
+    assert_ne!(first, second);
+    pool.retire_empty(7, &mut ring, &deletion);
+    assert_eq!(pool.slabs.len(), 1);
+    assert_eq!(pool.slabs[0].id, active_id);
+    ring.reclaim(6);
+    assert_eq!(deletion.collect(6), 0);
+    let third = pool.reserve(device, &mut ring, layout, size, 0)?;
+    assert_ne!(pool.slabs[third].cursor_slot, old_slot);
+    ring.reclaim(7);
+    assert_eq!(deletion.collect(7), 1);
+    let fourth = pool.reserve(device, &mut ring, layout, size, 0)?;
+    assert_eq!(pool.slabs[fourth].cursor_slot, old_slot);
+    // A cleared cursor releases only the completed flight's reservation.
+    pool.poll_completed(0, &ring)?;
+    assert_eq!(pool.reserve(device, &mut ring, layout, size, 0)?, fourth);
+    assert!(
+        pool.reserve(device, &mut ring, layout, u64::MAX, 0)
+            .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
     let meta = sphere_dag_metadata(true);
     let (device, mut system) = new_test_system()?;
+    if let Some(mega) = device.mega_device() {
+        check_slab_retirement(&device, mega.blas_alignment)?;
+    }
     let deletion = DeferredDeletionQueue::default();
     let budgets = PageBudgets::default();
     let mut staging = StagingRingBuffer::new(device, 4 << 20)?;

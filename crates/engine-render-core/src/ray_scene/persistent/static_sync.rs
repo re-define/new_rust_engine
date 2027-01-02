@@ -173,28 +173,10 @@ impl PersistentRayPool {
     }
 
     fn coalesce_free(&mut self) {
-        if !self.free_dirty {
+        if !std::mem::take(&mut self.free_dirty) {
             return;
         }
-        self.free_dirty = false;
-        if self.free_ranges.is_empty() {
-            return;
-        }
-        self.free_ranges.sort_unstable_by_key(|r| r.start);
-        let mut write = 0usize;
-        for read in 0..self.free_ranges.len() {
-            let r = self.free_ranges[read].clone();
-            if r.start == r.end {
-                continue;
-            }
-            if write > 0 && self.free_ranges[write - 1].end == r.start {
-                self.free_ranges[write - 1].end = r.end;
-            } else {
-                self.free_ranges[write] = r;
-                write += 1;
-            }
-        }
-        self.free_ranges.truncate(write);
+        crate::gpu_scene::coalesce_free_ranges(&mut self.free_ranges);
         while let Some(last) = self.free_ranges.last() {
             if last.end == self.static_high_water {
                 self.static_high_water = last.start;

@@ -2,7 +2,7 @@
 
 use engine_rhi::{
     AccessFlags, DeviceSize, Extent3D, Format, ImageAspect, ImageHandle, ImageLayout,
-    ImageViewHandle, RhiQueueKind, StageFlags, WHOLE_SIZE,
+    ImageViewHandle, RhiImage, RhiQueueKind, StageFlags, WHOLE_SIZE,
 };
 /// Physical backing info registered into RDG for an imported/transient image resource.
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +16,28 @@ pub struct RenderImageResource {
     pub array_layers: u32,
     pub sampled_slot: u32,
     pub storage_slot: u32,
+}
+
+impl RenderImageResource {
+    /// Import the full mip chain of a single-layer image. The caller owns
+    /// the image and the sampled/storage bindings for the graph's lifetime.
+    pub fn single_layer(
+        image: &(impl RhiImage + ?Sized),
+        sampled_slot: u32,
+        storage_slot: u32,
+    ) -> Self {
+        Self {
+            image: image.handle(),
+            view: image.view(),
+            format: image.format(),
+            aspect: image.aspect(),
+            extent: image.extent(),
+            mip_levels: image.mip_levels(),
+            array_layers: 1,
+            sampled_slot,
+            storage_slot,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

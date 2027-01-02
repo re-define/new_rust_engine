@@ -32,7 +32,7 @@
 
 #### 几何、蒙皮与光追
 
-- [紧缩池](../../crates/engine-render-core/src/geometry_streaming/clas_pool/arena.rs)用 `CompactArena` 管理 `ClasSlab`。在支持 NV 簇加速结构的设备上，[录制](../../crates/engine-render-core/src/geometry_streaming/clas_pool/record.rs)随几何页安装和撤销维护 CLAS 与蒙皮模板。压紧时不要让越界项进入搬移列表，旧地址按完成时间线释放。
+- [几何页](../../crates/engine-render-core/src/geometry_streaming/clas_pool/arena.rs)和 [Cluster BLAS](../../crates/engine-render-core/src/ray_scene/dag_blas/prepare.rs)各自持有[紧缩池](../../crates/engine-render-core/src/acceleration_slabs.rs)。`SlabPool` 先复用当前块，其次选择能放下本批的最小空闲空间。每帧只归还已完成帧槽的预留量。读回失败时保留预留量并报错。无引用的非活动块与游标槽按同一时间线退役，槽位复用前清零所有帧的读回值。在支持 NV 簇加速结构的设备上，[录制](../../crates/engine-render-core/src/geometry_streaming/clas_pool/record.rs)随几何页安装和撤销维护 CLAS 与蒙皮模板。压紧时不要让越界项进入搬移列表，旧地址按完成时间线释放。
 - [几何帧](../../crates/engine-render-core/src/ray_scene/mega_frame/mod.rs)按活动网格和变形姿态生成底层结构。相同几何可以共享静态内容，不同姿态不能覆盖在途数据。[持久实例](../../crates/engine-render-core/src/ray_scene/persistent/mod.rs)在发布前检查容量与槽号。顶层分区更新和 KHR 回退的退役要求见下。
 
 `config`、`exposure`、`products` 与 `paging` 从 [engine-render-api](engine-render-api.md) 重导出；25 个核心跨 Rust $\leftrightarrow$ Slang 结构体的编译期布局断言位于 `src/snapshot.rs`（完整字节大小与字段字典见 [数据结构与 ABI](../data-structures-and-abi.md)）；[dispatch.rs](../../crates/engine-render-core/src/dispatch.rs) 对总数 `n` 生成 `[min(n, 65535), max(1, ceil(n / 65535)), 1]`（`dispatch_64` 按 64 项折算一组），与 [dispatch_queue.slang](../../shaders/sampling/dispatch_queue.slang) 共享行宽。
@@ -110,6 +110,8 @@
 视口命名缓冲的首次使用按本视口的录制次数标记，模拟帧号只用于闲置回收。首次清零未入队时保留同尺寸分配，下次取用仍报告 `fresh`，并禁止读取未提交的历史。已入队的缓冲更换时仍走时间线退役。
 
 ## 修改与扩展
+
+[计算管线宏](../../crates/engine-render-core/src/lib.rs)通过本包解析 `PipelineHandle`。纯计算管线和带射线变体的管线共用一个批量编译入口。设备不支持射线查询时只编译基础列表，射线槽保留空句柄。只使用该宏的模块无需为展开代码单独依赖 `engine-rhi`。
 
 新增渲染阶段应声明 `RenderSystem` 输入、输出和 `BlackboardSlot`，在关闭时仍提供消费端需要的结果。扩容时同步生产容量、上传预算、故障读回与重试条件。
 

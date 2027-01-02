@@ -14,7 +14,7 @@ mod arena;
 mod compact;
 mod record;
 
-pub(crate) use arena::SlabCursorReadbackPool;
+use crate::acceleration_slabs::SlabCursorReadbackPool;
 pub(crate) use record::ClasSyncInput;
 
 use arena::CompactArena;
@@ -238,11 +238,11 @@ impl ClasPagePool {
     }
 
     pub(crate) fn slab_handles(&self) -> impl Iterator<Item = BufferHandle> + '_ {
-        self.clas_arena.slabs.iter().map(|s| s.storage.handle)
+        self.clas_arena.pool.handles()
     }
 
     pub(crate) fn tpl_slab_handles(&self) -> impl Iterator<Item = BufferHandle> + '_ {
-        self.tpl_arena.slabs.iter().map(|s| s.storage.handle)
+        self.tpl_arena.pool.handles()
     }
 
     pub(crate) fn declare(

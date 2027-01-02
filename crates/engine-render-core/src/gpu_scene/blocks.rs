@@ -13,6 +13,20 @@ use engine_assets::{FAST_GEO_PAGE_BIT, FOLIAGE_BONE_COUNT, StaticOverlap, Static
 use glam::DVec3;
 use std::ops::Range;
 
+/// Both static instance allocators return disjoint ranges. Merge neighbors
+/// before the owner trims its own high or low water mark.
+pub(crate) fn coalesce_free_ranges(ranges: &mut Vec<Range<usize>>) {
+    ranges.retain(|r| !r.is_empty());
+    ranges.sort_unstable_by_key(|r| r.start);
+    ranges.dedup_by(|next, prev| {
+        if prev.end != next.start {
+            return false;
+        }
+        prev.end = next.end;
+        true
+    });
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Binding {
     pub mesh: u32,
@@ -248,28 +262,10 @@ impl Blocks {
     }
 
     fn coalesce_and_trim_free(&mut self) {
-        if !self.free_dirty {
+        if !std::mem::take(&mut self.free_dirty) {
             return;
         }
-        self.free_dirty = false;
-        if self.free_ranges.is_empty() {
-            return;
-        }
-        self.free_ranges.sort_unstable_by_key(|r| r.start);
-        let mut write = 0usize;
-        for read in 0..self.free_ranges.len() {
-            let r = self.free_ranges[read].clone();
-            if r.is_empty() {
-                continue;
-            }
-            if write > 0 && self.free_ranges[write - 1].end == r.start {
-                self.free_ranges[write - 1].end = r.end;
-            } else {
-                self.free_ranges[write] = r;
-                write += 1;
-            }
-        }
-        self.free_ranges.truncate(write);
+        coalesce_free_ranges(&mut self.free_ranges);
         // Reclaim bottom-most free runs touching `static_low_water` back to the shared middle gap.
         let mut drop_prefix = 0usize;
         while drop_prefix < self.free_ranges.len()

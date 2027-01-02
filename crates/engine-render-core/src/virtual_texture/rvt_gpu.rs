@@ -146,17 +146,7 @@ impl RvtGpuRuntime {
         initial_layout: ImageLayout,
     ) -> RdgImageId {
         rdg.track_image(
-            RenderImageResource {
-                image: img.handle,
-                view: img.view,
-                format: img.format,
-                aspect: img.aspect,
-                extent: img.extent,
-                mip_levels: img.mip_levels,
-                array_layers: 1,
-                sampled_slot,
-                storage_slot,
-            },
+            RenderImageResource::single_layer(img, sampled_slot, storage_slot),
             initial_layout,
         )
     }

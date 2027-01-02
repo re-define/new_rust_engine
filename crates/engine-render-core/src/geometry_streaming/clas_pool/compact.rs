@@ -1,11 +1,12 @@
 //! 4-stage AsyncCompute CLAS / Template build & compaction pass recording.
 
-use super::arena::{ClasSlab, CompactArena, ScratchBuffers, SlabCursorReadbackPool};
+use super::arena::{CompactArena, ScratchBuffers};
 use super::{
     CLAS_FIRST_SLAB_BYTES, CLAS_SLAB_BYTES, ClasClusterJob, ClasKindSpec, ClasPlanMovePush,
     ClasPreparePush, MAX_IDX_BYTES_PER_CLUSTER, TPL_FIRST_SLAB_BYTES, TPL_SLAB_BYTES,
     triangle_cluster_limits,
 };
+use crate::acceleration_slabs::{Slab, SlabCursorReadbackPool, SlabLayout};
 use crate::{GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgQueue};
 use anyhow::{Context, Result};
 use engine_rhi::{BufferUsage, PipelineHandle};
@@ -21,9 +22,7 @@ use std::sync::Arc;
 
 struct KindParams {
     spec: ClasKindSpec,
-    first_slab_bytes: u64,
-    next_slab_bytes: u64,
-    arena_tag: &'static str,
+    layout: SlabLayout,
     jobs_buf: &'static str,
     init_cursor: &'static str,
     reset_counters: &'static str,
@@ -39,9 +38,12 @@ impl KindParams {
         if is_template {
             Self {
                 spec,
-                first_slab_bytes: TPL_FIRST_SLAB_BYTES,
-                next_slab_bytes: TPL_SLAB_BYTES,
-                arena_tag: "TplArena",
+                layout: SlabLayout {
+                    align: spec.align,
+                    sizes: [TPL_FIRST_SLAB_BYTES, TPL_SLAB_BYTES],
+                    storage_tag: "TplArenaSlab",
+                    cursor_tag: "TplArenaCursor",
+                },
                 jobs_buf: "TplClusterJobs",
                 init_cursor: "TplInitSlabCursor",
                 reset_counters: "TplResetCounters",
@@ -53,9 +55,12 @@ impl KindParams {
         } else {
             Self {
                 spec,
-                first_slab_bytes: CLAS_FIRST_SLAB_BYTES,
-                next_slab_bytes: CLAS_SLAB_BYTES,
-                arena_tag: "ClasArena",
+                layout: SlabLayout {
+                    align: spec.align,
+                    sizes: [CLAS_FIRST_SLAB_BYTES, CLAS_SLAB_BYTES],
+                    storage_tag: "ClasArenaSlab",
+                    cursor_tag: "ClasArenaCursor",
+                },
                 jobs_buf: "ClasClusterJobs",
                 init_cursor: "ClasInitSlabCursor",
                 reset_counters: "ClasResetCounters",
@@ -113,7 +118,7 @@ impl ChunkIds {
         jobs_id: RdgBufferId,
         jobs_base_bda: u64,
         sc: &ScratchBuffers,
-        slab: &ClasSlab,
+        slab: &Slab,
         cursor_rb: &SlabCursorReadbackPool,
         flight_slot: usize,
     ) -> Self {
@@ -233,20 +238,14 @@ fn record_chunk(
 ) -> Result<()> {
     let build_limits = triangle_cluster_limits(kind.spec.op, req.chunk_len as u32);
     let build_sizes = build_limits.build_sizes(frame.device);
-    let upper_blocks = build_sizes
-        .acceleration_structure_size
-        .div_ceil(kind.spec.align) as u32;
-    let slab_idx = arena.ensure_slab(
+    let slab_idx = arena.pool.reserve(
         frame.device,
         frame.cursor_rb,
-        kind.spec.align,
-        upper_blocks,
-        [kind.first_slab_bytes, kind.next_slab_bytes],
-        kind.arena_tag,
+        kind.layout,
+        build_sizes.acceleration_structure_size,
+        req.flight_slot,
     )?;
-    let slab_id = arena.slabs[slab_idx].id;
-    arena.slabs[slab_idx].in_flight_upper_blocks[req.flight_slot] =
-        arena.slabs[slab_idx].in_flight_upper_blocks[req.flight_slot].saturating_add(upper_blocks);
+    let slab_id = arena.pool.slabs[slab_idx].id;
 
     register_slab_owners(
         arena,
@@ -256,7 +255,7 @@ fn record_chunk(
     );
 
     let sc = arena.scratch.as_ref().unwrap();
-    let slab = &mut arena.slabs[slab_idx];
+    let slab = &mut arena.pool.slabs[slab_idx];
     let ids = ChunkIds::track(
         rdg,
         req.jobs_id,
@@ -318,7 +317,7 @@ fn register_slab_owners(
         let list = arena.slot_slabs.entry(owner).or_default();
         if !list.contains(&slab_id) {
             list.push(slab_id);
-            arena.slabs[slab_idx].live_refs += 1;
+            arena.pool.slabs[slab_idx].live_refs += 1;
         }
     }
 }
@@ -414,7 +413,7 @@ fn record_plan_and_move(
     rdg: &mut GpuSystemGraph,
     kind: &KindParams,
     sc: &ScratchBuffers,
-    slab: &ClasSlab,
+    slab: &Slab,
     ids: &ChunkIds,
     target: &CompactTarget<'_>,
     dispatch: &ChunkDispatch,

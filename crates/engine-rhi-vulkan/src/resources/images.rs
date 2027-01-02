@@ -1,3 +1,4 @@
+use super::ResourceMemory;
 use crate::convert::{
     from_vk_image, from_vk_image_view, vk_extent3d, vk_format, vk_image, vk_image_aspect,
     vk_image_usage, vk_image_view,
@@ -119,20 +120,6 @@ impl TransientMemoryHeap {
     }
 }
 
-enum ImageMemory {
-    Owned(DeviceAllocation),
-    Shared(Arc<TransientMemoryHeap>),
-}
-
-impl ImageMemory {
-    fn allocation(&self) -> &DeviceAllocation {
-        match self {
-            Self::Owned(allocation) => allocation,
-            Self::Shared(heap) => &heap.allocation,
-        }
-    }
-}
-
 /// Device-local 2D Vulkan image + default view backed by `gpu-allocator` or an aliased `TransientMemoryHeap`.
 pub struct GpuImage {
     pub handle: ImageHandle,
@@ -143,7 +130,7 @@ pub struct GpuImage {
     pub mip_levels: u32,
     // Only an image under construction can be unbound. The backing cannot
     // be detached while another owner can still use this image.
-    backing: Option<ImageMemory>,
+    backing: Option<ResourceMemory>,
     pub device: Arc<VulkanDevice>,
 }
 
@@ -286,7 +273,13 @@ impl GpuImage {
         Ok((from_vk_image(handle), reqs))
     }
 
-    fn bind(&mut self, name: &str, backing: ImageMemory, sub_offset: u64, size: u64) -> Result<()> {
+    fn bind(
+        &mut self,
+        name: &str,
+        backing: ResourceMemory,
+        sub_offset: u64,
+        size: u64,
+    ) -> Result<()> {
         // Keep the allocation alive even when a later bind or view creation fails.
         let allocation_id = backing.allocation().id;
         let raw = self.backing.insert(backing).allocation().raw();
@@ -325,7 +318,7 @@ impl GpuImage {
 
     pub fn transient_heap(&self) -> Option<&TransientMemoryHeap> {
         match &self.backing {
-            Some(ImageMemory::Shared(heap)) => Some(heap),
+            Some(ResourceMemory::Shared(heap)) => Some(heap),
             _ => None,
         }
     }
@@ -385,7 +378,7 @@ impl GpuImage {
             desc.mip_levels,
         );
         let allocation = device.allocate(class, desc.name, reqs, MemoryLocation::GpuOnly, false)?;
-        image.bind(desc.name, ImageMemory::Owned(allocation), 0, reqs.size)?;
+        image.bind(desc.name, ResourceMemory::Owned(allocation), 0, reqs.size)?;
         Ok(image)
     }
 }
@@ -485,7 +478,7 @@ impl<'a> TransientImage<'a> {
         )?;
         self.image.bind(
             self.name,
-            ImageMemory::Shared(heap),
+            ResourceMemory::Shared(heap),
             range.start,
             self.requirements.size,
         )?;

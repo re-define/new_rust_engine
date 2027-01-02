@@ -1,6 +1,7 @@
 //! Render ECS. Immutable snapshot columns feed frame systems, which emit
 //! resource-dependent GPU systems for the RHI.
 
+mod acceleration_slabs;
 pub mod blackboard;
 pub mod dispatch;
 pub use engine_render_api::config;
@@ -45,7 +46,7 @@ pub use config::{
 pub use context::{RenderContext, RenderRequests, RenderSystem, SecondaryRenderEncoder};
 pub use engine_core::system_graph::{GraphProduct, SystemSpec, product};
 pub use engine_render_api::SnapshotExtensions;
-pub use engine_rhi::MemoryLocation;
+pub use engine_rhi::{MemoryLocation, PipelineHandle};
 pub use engine_telemetry::MemoryClass;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
@@ -147,26 +148,10 @@ macro_rules! define_compute_pipelines {
             compute { $($field:ident => $sym:path,)* }
         }
     ) => {
-        $vis struct $name {
-            $(pub $field: ::engine_rhi::PipelineHandle,)*
-        }
-
-        impl $name {
-            $vis fn get(env: &$crate::RenderContext) -> ::anyhow::Result<::std::sync::Arc<Self>> {
-                env.gpu_scene.shared.features.get_or_init(|| {
-                    let programs: &[(&'static str, &[u8])] = &[
-                        $((stringify!($field), $sym),)*
-                    ];
-                    let handles = env
-                        .gpu_scene
-                        .shared
-                        .pipeline_registry
-                        .compile_compute_batch(env.workers, programs)?;
-                    let mut iter = handles.into_iter();
-                    Ok(Self {
-                        $($field: iter.next().unwrap(),)*
-                    })
-                })
+        $crate::define_compute_pipelines! {
+            $vis struct $name {
+                compute { $($field => $sym,)* }
+                rays {}
             }
         }
     };
@@ -177,14 +162,13 @@ macro_rules! define_compute_pipelines {
         }
     ) => {
         $vis struct $name {
-            $(pub $field: ::engine_rhi::PipelineHandle,)*
-            $(pub $ray: ::engine_rhi::PipelineHandle,)*
+            $(pub $field: $crate::PipelineHandle,)*
+            $(pub $ray: $crate::PipelineHandle,)*
         }
 
         impl $name {
             $vis fn get(env: &$crate::RenderContext) -> ::anyhow::Result<::std::sync::Arc<Self>> {
                 env.gpu_scene.shared.features.get_or_init(|| {
-                    let rays = env.gpu_scene.supports_ray_queries();
                     let base: &[(&'static str, &[u8])] = &[
                         $((stringify!($field), $sym),)*
                     ];
@@ -192,6 +176,7 @@ macro_rules! define_compute_pipelines {
                         $((stringify!($field), $sym),)*
                         $((stringify!($ray), $rsym),)*
                     ];
+                    let rays = with_rays.len() != base.len() && env.gpu_scene.supports_ray_queries();
                     let programs = if rays { with_rays } else { base };
                     let handles = env
                         .gpu_scene
@@ -205,7 +190,7 @@ macro_rules! define_compute_pipelines {
                             $ray: if rays {
                                 iter.next().unwrap()
                             } else {
-                                ::engine_rhi::PipelineHandle::null()
+                                $crate::PipelineHandle::null()
                             },
                         )*
                     })

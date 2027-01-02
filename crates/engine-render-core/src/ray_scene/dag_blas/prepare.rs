@@ -2,15 +2,16 @@
 //! for `DagBlasPool::sync_assets`.
 
 use super::record::{ChunkDispatchSpec, ChunkSharedCtx, record_blas_chunk};
-use super::slab::{BlasScratch, BlasSlab};
+use super::scratch::BlasScratch;
 use super::{
     BlasPipelines, BlasSelectJob, DAG_CLOD_TIERS, DagBlasPool, MAX_BLAS_BATCH,
     MAX_CLUSTER_REFS_PER_BATCH, MAX_CLUSTERS_PER_SINGLE_BLAS,
 };
+use crate::acceleration_slabs::SlabLayout;
 use crate::geometry_streaming::{ClasPagePool, GeometryStreamingSystem};
 use crate::ray_scene::RayPageTables;
 use crate::{GpuSystemGraph, RdgBufferId, RdgQueue};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use engine_rhi::BufferUsage;
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation,
@@ -78,57 +79,6 @@ impl DagBlasPool {
         Ok(())
     }
 
-    fn ensure_active_slab(&mut self, d: &Arc<VulkanDevice>, upper_blocks: u32) -> Result<usize> {
-        let align = d
-            .mega_device()
-            .context("NV CLAS unavailable")?
-            .blas_alignment;
-        if let Some(idx) = self.active_slab
-            && self.slabs[idx].has_room(upper_blocks)
-        {
-            return Ok(idx);
-        }
-        if let Some((best_idx, _)) = self
-            .slabs
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.has_room(upper_blocks))
-            .min_by_key(|(_, s)| {
-                s.capacity_blocks
-                    .saturating_sub(s.conservative_used_blocks())
-            })
-        {
-            self.active_slab = Some(best_idx);
-            return Ok(best_idx);
-        }
-        let id = self.next_slab_id;
-        self.next_slab_id += 1;
-        let cursor_slot = self.cursor_rb.alloc_slot(d, "DagBlasCursorRb")?;
-        let min_bytes = u64::from(upper_blocks) * align;
-        self.slabs
-            .push(BlasSlab::new(d, id, cursor_slot, align, min_bytes)?);
-        let idx = self.slabs.len() - 1;
-        self.active_slab = Some(idx);
-        Ok(idx)
-    }
-
-    fn retire_empty_slabs(&mut self, retire: u64, deferred: &DeferredDeletionQueue) {
-        let active_id = self.active_slab.map(|i| self.slabs[i].id);
-        let mut i = 0;
-        while i < self.slabs.len() {
-            if self.slabs[i].live_slots == 0 && Some(self.slabs[i].id) != active_id {
-                let dead = self.slabs.swap_remove(i);
-                self.cursor_rb.retire_slot(dead.cursor_slot, retire);
-                deferred.push(retire, dead);
-                if let Some(aid) = active_id {
-                    self.active_slab = self.slabs.iter().position(|s| s.id == aid);
-                }
-            } else {
-                i += 1;
-            }
-        }
-    }
-
     /// Decrement slab occupancy for all CLOD tiers of an unregistered `.ndag` asset and retire
     /// any slabs that become empty behind `retire`.
     pub(crate) fn unregister_asset(
@@ -147,15 +97,13 @@ impl DagBlasPool {
         self.built_revisions[base_slot..end_slot].fill(u32::MAX);
         let mut freed = false;
         for slot in &mut self.slot_slab[base_slot..end_slot] {
-            if let Some(slab_id) = slot.take()
-                && let Some(slab) = self.slabs.iter_mut().find(|s| s.id == slab_id)
-            {
-                slab.live_slots = slab.live_slots.saturating_sub(1);
-                freed = true;
+            if let Some(slab_id) = slot.take() {
+                freed |= self.pool.release(slab_id);
             }
         }
         if freed {
-            self.retire_empty_slabs(retire, deferred);
+            self.pool
+                .retire_empty(retire, &mut self.cursor_rb, deferred);
         }
     }
 
@@ -320,24 +268,18 @@ impl DagBlasPool {
     fn commit_chunk_slots(
         &mut self,
         slab_idx: usize,
-        flight_slot: usize,
-        upper_blocks: u32,
         raw_chunk: &[BlasSelectJob],
         meta_chunk: &[BlasJobMeta],
     ) {
-        let slab_id = self.slabs[slab_idx].id;
-        self.slabs[slab_idx].in_flight_upper_blocks[flight_slot] =
-            self.slabs[slab_idx].in_flight_upper_blocks[flight_slot].saturating_add(upper_blocks);
+        let slab_id = self.pool.slabs[slab_idx].id;
         for (&job, &meta) in raw_chunk.iter().zip(meta_chunk) {
             let wcnt = job.write_count.max(1) as usize;
             for w in 0..wcnt {
                 let s = job.asset_slot as usize + w;
-                if let Some(old_slab_id) = self.slot_slab[s].replace(slab_id)
-                    && let Some(old_slab) = self.slabs.iter_mut().find(|x| x.id == old_slab_id)
-                {
-                    old_slab.live_slots = old_slab.live_slots.saturating_sub(1);
+                if let Some(old_slab_id) = self.slot_slab[s].replace(slab_id) {
+                    self.pool.release(old_slab_id);
                 }
-                self.slabs[slab_idx].live_slots += 1;
+                self.pool.slabs[slab_idx].live_refs += 1;
             }
             let base = meta.aid as usize * DAG_CLOD_TIERS as usize;
             for w in 0..usize::from(meta.tier_count) {
@@ -376,13 +318,12 @@ impl DagBlasPool {
         let retire_tl = cur_tl + MAX_FRAMES_IN_FLIGHT as u64;
 
         self.cursor_rb.reclaim(cur_tl);
-        for slab in &mut self.slabs {
-            slab.poll_completed_slot(frame_slot, &self.cursor_rb);
-        }
+        self.pool.poll_completed(frame_slot, &self.cursor_rb)?;
 
         let jobs = self.collect_dirty_jobs(geom, active_aids);
         if jobs.raw.is_empty() {
-            self.retire_empty_slabs(retire_tl, deferred);
+            self.pool
+                .retire_empty(retire_tl, &mut self.cursor_rb, deferred);
             return Ok(());
         }
         for m in &jobs.meta {
@@ -433,23 +374,32 @@ impl DagBlasPool {
             readback_base_bda: self.cursor_rb.base_bda(flight_slot),
         };
 
+        let layout = SlabLayout {
+            align,
+            sizes: [super::BLAS_FIRST_SLAB_BYTES, super::BLAS_SLAB_BYTES],
+            storage_tag: "BlasArenaSlab",
+            cursor_tag: "BlasSlabCursor",
+        };
         let scratch_max_refs = self.scratch.as_ref().unwrap().max_refs as u32;
         let mut offset = 0usize;
         while offset < jobs.raw.len() {
             let (chunk_len, blas_limits) = next_blas_chunk(&jobs.meta[offset..], scratch_max_refs);
             let blas_sizes = blas_limits.build_sizes(d);
-            let upper_blocks = blas_sizes.acceleration_structure_size.div_ceil(align) as u32;
-            let slab_idx = self.ensure_active_slab(d, upper_blocks)?;
+            let slab_idx = self.pool.reserve(
+                d,
+                &mut self.cursor_rb,
+                layout,
+                blas_sizes.acceleration_structure_size,
+                flight_slot,
+            )?;
             self.commit_chunk_slots(
                 slab_idx,
-                flight_slot,
-                upper_blocks,
                 &jobs.raw[offset..offset + chunk_len],
                 &jobs.meta[offset..offset + chunk_len],
             );
 
             let sc = self.scratch.as_ref().unwrap();
-            let slab = &mut self.slabs[slab_idx];
+            let slab = &mut self.pool.slabs[slab_idx];
             record_blas_chunk(
                 rdg,
                 &shared_ctx,
@@ -465,7 +415,8 @@ impl DagBlasPool {
             offset += chunk_len;
         }
 
-        self.retire_empty_slabs(retire_tl, deferred);
+        self.pool
+            .retire_empty(retire_tl, &mut self.cursor_rb, deferred);
         Ok(())
     }
 }

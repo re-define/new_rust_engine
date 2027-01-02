@@ -4,7 +4,8 @@
 use anyhow::Result;
 use engine_rdg::RenderImageResource;
 use engine_rhi::{
-    BufferHandle, Extent3D, Format, ImageHandle, ImageViewHandle, RhiBuffer, RhiImage,
+    AccessFlags, BarrierPlan, BufferHandle, Extent3D, Format, ImageAspect, ImageBarrierDesc,
+    ImageHandle, ImageLayout, ImageViewHandle, RhiBuffer, RhiImage, StageFlags,
 };
 
 /// Lightweight non-owning reference to any GPU buffer's RHI handle and 64-bit BDA.
@@ -87,16 +88,33 @@ impl RenderImage {
     /// Build a backend-agnostic `RenderImageResource` descriptor for `GpuSystemGraph::register_image`.
     #[inline]
     pub fn as_rdg_resource(&self, sampled_slot: u32, storage_slot: u32) -> RenderImageResource {
-        RenderImageResource {
-            image: self.handle,
-            view: self.inner.view(),
-            extent: self.extent,
-            format: self.format,
-            aspect: self.inner.aspect(),
-            mip_levels: self.mip_levels,
-            array_layers: 1,
-            sampled_slot,
-            storage_slot,
-        }
+        RenderImageResource::single_layer(self.inner.as_ref(), sampled_slot, storage_slot)
+    }
+}
+
+/// Initial layout for persistent color images sampled by compute before
+/// their first update. This transition does not populate their contents.
+pub(crate) fn initial_sampled_layout(images: impl IntoIterator<Item = ImageHandle>) -> BarrierPlan {
+    BarrierPlan {
+        image_barriers: images
+            .into_iter()
+            .map(|image| {
+                ImageBarrierDesc::full_range(
+                    image,
+                    ImageAspect::COLOR,
+                    (
+                        StageFlags::TOP_OF_PIPE,
+                        AccessFlags::NONE,
+                        ImageLayout::Undefined,
+                    ),
+                    (
+                        StageFlags::COMPUTE_SHADER,
+                        AccessFlags::SHADER_SAMPLED_READ,
+                        ImageLayout::ShaderReadOnlyOptimal,
+                    ),
+                )
+            })
+            .collect(),
+        ..Default::default()
     }
 }
